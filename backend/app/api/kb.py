@@ -55,6 +55,10 @@ class VerifyIn(BaseModel):
     sources: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class BackfillIn(BaseModel):
+    limit: int = Field(32, ge=1, le=256)
+
+
 def _require_kb(kb_id: str) -> dict:
     item = kb.get_kb(kb_id)
     if not item:
@@ -65,6 +69,17 @@ def _require_kb(kb_id: str) -> dict:
 @router.get("")
 def list_kbs() -> list[dict]:
     return kb.list_kbs()
+
+
+@router.get("/embed-status")
+def get_embed_status() -> dict:
+    return kb.embed_backfill_status()
+
+
+@router.post("/embed-backfill")
+async def run_embed_backfill(body: BackfillIn | None = None) -> dict:
+    lim = body.limit if body is not None else 32
+    return await kb.process_embed_backfill(limit=lim)
 
 
 @router.get("/catalog")
@@ -106,23 +121,33 @@ def delete_document(doc_id: str) -> dict:
     return {"ok": True}
 
 
-@router.post("/search")
-async def search(body: SearchIn) -> dict:
+async def _run_kb_search(
+    query: str,
+    kb_ids: list[str] | None = None,
+    k: int = 8,
+    include_notes: bool = False,
+    rerank: bool = False,
+) -> dict:
+    k_val = max(1, min(int(k or 8), kb.MAX_K))
     kbs = kb.list_kbs()
     fallback_mode = len(kbs) == 0
     results = await kb.search(
-        body.query,
-        body.kb_ids,
-        body.k,
-        include_notes=body.include_notes or fallback_mode,
-        rerank=body.rerank,
+        query,
+        kb_ids,
+        k_val,
+        include_notes=include_notes or fallback_mode,
+        rerank=rerank,
     )
-    if fallback_mode and len(results) < body.k:
+    if fallback_mode and len(results) < k_val:
         try:
             from .. import db
-            q_low = (body.query or "").strip().lower()
+            q_low = (query or "").strip().lower()
             terms = [t for t in q_low.split() if t] or ([q_low] if q_low else [])
-            mem_rows = db.q("SELECT id, strategy, kind, key, content, updated FROM memory_items WHERE valid_to IS NULL ORDER BY updated DESC LIMIT 80")
+            # 仅检索日常唯一生效的 V6 混合记忆，绝不混入实验室 V0–V5 基线记录
+            mem_rows = db.q(
+                "SELECT id, strategy, kind, key, content, updated FROM memory_items "
+                "WHERE valid_to IS NULL AND strategy='v6' ORDER BY updated DESC LIMIT 80"
+            )
             for mr in mem_rows:
                 txt = (mr.get("content") or "") + " " + (mr.get("key") or "")
                 low = txt.lower()
@@ -136,11 +161,42 @@ async def search(body: SearchIn) -> dict:
                     "ref": mr["id"],
                     "score": 0.45,
                 })
-                if len(results) >= body.k:
+                if len(results) >= k_val:
                     break
         except Exception:  # noqa: BLE001
             pass
-    return {"query": body.query, "results": results, "fallback_mode": fallback_mode, "kb_count": len(kbs)}
+    return {
+        "query": query,
+        "results": results,
+        "fallback_mode": fallback_mode,
+        "kb_count": len(kbs),
+        "retrieval_mode": "hybrid" if kb.has_real_embed_model(allow_cloud=True) else "keyword_fts5",
+    }
+
+
+@router.get("/search")
+async def search_get(
+    q: str = "",
+    query: str = "",
+    kb_ids: str | None = None,
+    k: int = 8,
+    include_notes: bool = False,
+    rerank: bool = False,
+) -> dict:
+    eff_q = (q or query or "").strip()
+    parsed_ids = [x.strip() for x in (kb_ids or "").split(",") if x.strip()] if kb_ids else None
+    return await _run_kb_search(eff_q, parsed_ids, k, include_notes=include_notes, rerank=rerank)
+
+
+@router.post("/search")
+async def search(body: SearchIn) -> dict:
+    return await _run_kb_search(
+        body.query,
+        body.kb_ids,
+        body.k,
+        include_notes=body.include_notes,
+        rerank=body.rerank,
+    )
 
 
 @router.post("/from-notes")

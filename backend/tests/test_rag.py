@@ -156,24 +156,38 @@ def test_kb_crud_and_cascade():
     assert kb.delete_kb(a["id"]) is False
 
 
-def test_add_document_chunks_and_embeddings():
+def test_add_document_chunks_and_embeddings(monkeypatch):
     a = kb.create_kb("长文", chunk_size=100)
     long_text = "\n\n".join(f"第{i}段：傅里叶变换把信号从时域变换到频域，频谱分析是其重要应用。" * 3 for i in range(12))
     doc = run(kb.add_document(a["id"], "", text=long_text, source="manual"))
     assert doc["title"].startswith("第0段")  # 未给标题时取首行
     rows = db.q("SELECT * FROM chunks WHERE doc_id=? ORDER BY ord", (doc["id"],))
     assert len(rows) > 3 and [r["ord"] for r in rows] == list(range(len(rows)))
+    # 未配置真实嵌入模型时：chunks.embedding 为 NULL（零 mock_embed 伪向量写入）
+    assert doc["meta"]["embed"] == "keyword_only"
     for r in rows:
-        v = from_blob(r["embedding"])
-        assert v is not None and len(v) == mock_mod.DIM
+        assert r["embedding"] is None
         assert r["context"] is None
     assert db.q1("SELECT COUNT(*) n FROM chunks_fts WHERE kb_id=?", (a["id"],))["n"] == len(rows)
     ch = kb.get_chunk(rows[0]["id"])
     assert ch["title"] == doc["title"] and ch["kb_name"] == "长文" and "embedding" not in ch
 
-    # 文件入库：docx 与 pdf 页码
+    # 配置真实嵌入模型时：写入真实向量
+    from app.providers import registry
+    real_m = registry.save_model(
+        {"name": "Test Real Embed", "provider": "openai", "base_url": "https://api.openai.com/v1", "model": "text-embedding-3-small", "enabled": 1},
+        model_id="rag_test_real_emb",
+    )
+    registry.set_route("embed", real_m["id"])
+
+    async def _fake_embed(self, texts):
+        return [[0.2, 0.4, 0.6, 0.8] for _ in texts]
+
+    monkeypatch.setattr(registry.LLM, "embed", _fake_embed)
     d2 = run(kb.add_document(a["id"], "", filename="线代.docx", data=make_docx([("矩阵的秩等于线性无关行的个数。", None)])))
-    assert d2["title"] == "线代" and d2["mime"].endswith("document")
+    assert d2["title"] == "线代" and d2["mime"].endswith("document") and d2["meta"]["embed"] == "route"
+    d2_rows = db.q("SELECT embedding FROM chunks WHERE doc_id=?", (d2["id"],))
+    assert d2_rows and len(from_blob(d2_rows[0]["embedding"])) == 4
     with pytest.raises(ValueError):
         run(kb.add_document(a["id"], "空", text="   "))
     with pytest.raises(ValueError):
@@ -187,7 +201,20 @@ def test_add_document_chunks_and_embeddings():
     assert kb.delete_document(doc["id"]) is False
 
 
-def test_contextual_prefix():
+def test_contextual_prefix(monkeypatch):
+    from app.providers import registry
+    real_m = registry.save_model(
+        {"name": "Test Ctx Embed", "provider": "openai", "base_url": "https://api.openai.com/v1", "model": "text-embedding-3-small", "enabled": 1},
+        model_id="rag_ctx_real_emb",
+    )
+    registry.set_route("embed", real_m["id"])
+    captured: list[str] = []
+
+    async def _fake_embed(self, texts):
+        captured.extend(texts)
+        return [mock_mod.mock_embed(t) for t in texts]
+
+    monkeypatch.setattr(registry.LLM, "embed", _fake_embed)
     a = kb.create_kb("上下文", contextual=True)
     doc = run(kb.add_document(a["id"], "傅里叶分析讲义", text=FOURIER))
     rows = db.q("SELECT * FROM chunks WHERE doc_id=?", (doc["id"],))
@@ -195,19 +222,27 @@ def test_contextual_prefix():
     for r in rows:
         assert r["context"] and "傅里叶分析讲义" in r["context"]
         # 嵌入文本 = context + text
-        expect = mock_mod.mock_embed(f"{r['context']}\n{r['text']}")
+        expected_txt = f"{r['context']}\n{r['text']}"
+        assert expected_txt in captured
+        expect = mock_mod.mock_embed(expected_txt)
         assert cosine(from_blob(r["embedding"]), expect) > 0.999
     fts = db.q1("SELECT text FROM chunks_fts WHERE chunk_id=?", (rows[0]["id"],))
     assert fts["text"].startswith(rows[0]["context"])
 
 
 def test_no_cloud_kb_skips_contextualize(monkeypatch):
+    from app.providers import registry
+    cloud_m = registry.save_model(
+        {"name": "Cloud Embed", "provider": "openai", "base_url": "https://api.openai.com/v1", "model": "text-embedding-3-small", "enabled": 1},
+        model_id="rag_cloud_emb_priv",
+    )
+    registry.set_route("embed", cloud_m["id"])
     monkeypatch.setattr(kb, "_is_cloud", lambda model: True)  # 假装路由到云端模型
     a = kb.create_kb("私密", allow_cloud=False, contextual=True)
     doc = run(kb.add_document(a["id"], "私密资料", text=BIOLOGY))
-    assert doc["meta"]["contextual"] == "skipped_no_cloud" and doc["meta"]["embed"] == "local"
-    assert all(r["context"] is None for r in db.q("SELECT context FROM chunks WHERE doc_id=?", (doc["id"],)))
-    # 检索仍可用；重排对其片段使用本地分
+    assert doc["meta"]["contextual"] == "skipped_no_cloud" and doc["meta"]["embed"] == "deferred_no_cloud"
+    assert all(r["context"] is None and r["embedding"] is None for r in db.q("SELECT context, embedding FROM chunks WHERE doc_id=?", (doc["id"],)))
+    # 检索仍可用（本地 FTS5/BM25）；重排对其片段使用本地分
     res = run(kb.search("下丘脑调节体温", [a["id"]], k=3, rerank=True))
     assert res and res[0]["doc_id"] == doc["id"] and "rerank_score" in res[0]
 
@@ -279,7 +314,7 @@ def test_rerank(monkeypatch):
         return json.dumps({"scores": scores})
 
     monkeypatch.setitem(mock_mod._handlers, "rerank", fake)
-    res2 = run(kb.search("下丘脑 体温 汗腺", k=4, rerank=True))
+    res2 = run(kb.search("傅里叶 体温 汗腺", k=4, rerank=True))
     assert res2[0]["id"] in fourier_ids and res2[0]["rerank_score"] == 10
 
     # 模型输出无法解析时退回本地启发式

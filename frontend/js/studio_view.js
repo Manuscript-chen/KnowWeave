@@ -19,8 +19,8 @@ const SECTIONS = [
  { group: '学习与偏好', id: 'personas', tone: 'indigo', icon: ICONS.modeChat, label: '导师角色', hint: '导师人格设定' },
  { group: '学习与偏好', id: 'templates', tone: 'rose', icon: ICONS.navNotes, label: '笔记与指令', hint: '整理风格与常用指令' },
  { group: '学习与偏好', id: 'context', tone: 'amber', icon: ICONS.strict, label: '上下文护栏', hint: '对话预算与资料核对' },
- { group: '学习与资料', id: 'kb', tone: 'amber', icon: ICONS.kb, label: '参考资料库', hint: '教材与讲义检索' },
- { group: '学习与资料', id: 'memlab', tone: 'violet', icon: ICONS.memory, label: '长期记忆策略', hint: '多策略记忆管理' },
+ { group: '学习与资料', id: 'kb', tone: 'amber', icon: ICONS.kb, label: '参考资料库', hint: '关键词检索与讲义管理' },
+ { group: '学习与资料', id: 'memlab', tone: 'violet', icon: ICONS.memory, label: '长期记忆（V6）', hint: '独立记忆空间与基线评测' },
  { group: '进阶扩展', id: 'plugins', tone: 'violet', icon: ICONS.skill, label: '学习插件', hint: '逻辑链画布与扩展包' },
  { group: '进阶扩展', id: 'skills', tone: 'emerald', icon: ICONS.modeTutor, label: '自动技能', hint: '按语境自动挂载技能' },
  { group: '进阶扩展', id: 'tools', tone: 'cyan', icon: ICONS.tune, label: '工具权限', hint: '工具策略与试运行' },
@@ -2364,6 +2364,8 @@ export class StudioController {
    api.get('/api/learn/habits/subjects').catch(() => ({ subjects: [] })),
   ]);
   const lp = profile.prefs || {};
+  const lStats = profile.learning_stats || { active_days: 0, streak_days: 0, note_cnt: 0, rev_cnt: 0 };
+  const hBudget = profile.habit_budget || { max_slots: 8, max_rule_chars: 96, max_total_chars: 520, max_instruction_tokens: 240 };
   let autoAdapt = lp.auto_adapt_habits !== false;
   let activeSubject = this._habitSubjFilter || 'all';
   const subjectPool = Array.from(
@@ -2443,7 +2445,19 @@ export class StudioController {
     </div>
 
     <div class="tiny" style="color:var(--ink-3);line-height:1.5;margin-top:-2px">
-     按学科分组生效：聊哪门课只注入「通用底线 + 该学科」习惯，互不串味；费曼/出题/精读模式下系统会自动屏蔽冲突习惯。点行末锁头可禁止 AI 改动。
+     按学科分组生效：聊哪门课只注入「通用底线 + 该学科」习惯，互不串味；费曼/出题/精读模式下系统会自动屏蔽冲突习惯。点行末锁头可禁止 AI 改动（代码级写前护栏强制拦截）。
+    </div>
+
+    <div class="card" id="lpHabitStatsCard" style="padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:12.5px">
+      <span>近 30 天活跃 <b class="mono">${Number(lStats.active_days || 0)}</b> 天</span>
+      <span>连续坚持 <b class="mono">${Number(lStats.streak_days || 0)}</b> 天</span>
+      <span>有效笔记 <b class="mono">${Number(lStats.note_cnt || 0)}</b> 篇</span>
+      <span>近 30 天复习 <b class="mono">${Number(lStats.rev_cnt || 0)}</b> 次</span>
+     </div>
+     <div class="tiny" id="lpHabitBudgetMeter" style="color:var(--ink-2)">
+      有界预算：槽位上限 <span class="mono">${Number(hBudget.max_slots || 8)}</span> · 单条 ≤ <span class="mono">${Number(hBudget.max_rule_chars || 96)}</span> 字 · 总字数上限 <span class="mono">${Number(hBudget.max_total_chars || 520)}</span>
+     </div>
     </div>
 
     <div id="lpSubjectTabs" class="kw-habit-subj-tabs" role="tablist" aria-label="按学科筛选习惯"></div>
@@ -2514,14 +2528,41 @@ export class StudioController {
      };
     });
     tabsHost.querySelector('#btnAddHabitSubject')?.addEventListener('click', () => {
-     const nm = window.prompt('输入要新增的学科名称（如：数学、嵌入式与C++、英语）：', '');
-     const clean = String(nm || '').trim().slice(0, 24);
-     if (!clean) return;
-     if (!subjectPool.includes(clean)) subjectPool.push(clean);
-     activeSubject = clean;
-     this._habitSubjFilter = activeSubject;
-     renderSubjectControls();
-     renderHabitRules();
+     openModal({
+      title: '新增学科习惯分组',
+      width: 420,
+      bodyHTML: `
+       <div style="display:grid;gap:10px">
+        <div class="tiny">输入学科名称后，该学科下的讲解习惯将与通用底线隔离管理（例如：数学、嵌入式与C++、英语）。</div>
+        <input class="input" id="newHabitSubjInp" maxlength="24" placeholder="输入学科名称…">
+       </div>
+      `,
+      footHTML: `<button type="button" class="btn primary" id="btnConfirmHabitSubj">添加学科分组</button>`,
+      onMount: (mRoot, close) => {
+       const inp = mRoot.querySelector('#newHabitSubjInp');
+       const commit = () => {
+        const clean = String(inp?.value || '').trim().slice(0, 24);
+        if (!clean) {
+         toast('请输入学科名称', '△');
+         return;
+        }
+        if (!subjectPool.includes(clean)) subjectPool.push(clean);
+        activeSubject = clean;
+        this._habitSubjFilter = activeSubject;
+        close();
+        renderSubjectControls();
+        renderHabitRules();
+       };
+       inp?.focus();
+       inp?.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+         ev.preventDefault();
+         commit();
+        }
+       });
+       mRoot.querySelector('#btnConfirmHabitSubj')?.addEventListener('click', commit);
+      },
+     });
     });
    }
    const newSubjSel = box.querySelector('#lpNewSubj');
@@ -2533,7 +2574,9 @@ export class StudioController {
     if (wrap && wrap.parentNode) {
      wrap.parentNode.insertBefore(newSubjSel, wrap);
      wrap.remove();
+     delete newSubjSel.dataset.kwEnhanced;
      delete newSubjSel.dataset.kwSelectEnhanced;
+     newSubjSel.classList.remove('kw-native-select-hidden');
     }
     enhanceSelects(box.querySelector('.kw-habit-add-row'));
    }
@@ -2565,6 +2608,8 @@ export class StudioController {
     const saved = await api.put('/api/learn/profile', payload).catch(() => null);
     if (saved?.prefs?.rules && Array.isArray(saved.prefs.rules)) {
      habitRules = saveLocalLearnRules(saved.prefs.rules);
+     renderSubjectControls();
+     renderHabitRules();
     }
    }
    if (!quiet) toast(`已生效 ${enabledList.length} 条讲解习惯`, '✓');
@@ -2578,9 +2623,16 @@ export class StudioController {
   const renderHabitRules = () => {
    const listHost = box.querySelector('#lpHabitList');
    if (!listHost) return;
-   const enabledCount = habitRules.filter((r) => r.enabled !== false && String(r.text || '').trim()).length;
+   const enabledList = habitRules.filter((r) => r.enabled !== false && String(r.text || '').trim());
+   const enabledCount = enabledList.length;
+   const enabledChars = enabledList.reduce((acc, r) => acc + String(r.text || '').trim().length, 0);
+   const pinnedCount = habitRules.filter((r) => r.pinned).length;
    const badgeEl = box.querySelector('#lpEnabledCountBadge');
    if (badgeEl) badgeEl.textContent = `已启用 ${enabledCount} / ${habitRules.length}`;
+   const meterEl = box.querySelector('#lpHabitBudgetMeter');
+   if (meterEl) {
+    meterEl.innerHTML = `有界预算：启用 <span class="mono">${enabledChars}</span>/${Number(hBudget.max_total_chars || 520)} 字 · 锁定 <span class="mono">${pinnedCount}</span> 条 · 槽位上限 <span class="mono">${Number(hBudget.max_slots || 8)}</span>`;
+   }
 
    const visibleEntries = habitRules
     .map((r, idx) => ({ r, idx }))
@@ -2963,3 +3015,85 @@ export class StudioController {
 attachStudioSyncPanel(StudioController.prototype);
 attachStudioHarnessPanel(StudioController.prototype);
 attachStudioModelsPanel(StudioController.prototype);
+
+// 包装 renderMemLab 与 renderKB：确保 Tab 内任意增删刷新重绘后依然保留 V6 隔离条与纯净检索内核状态条，且防异步切换串台
+const _origRenderMemLab = StudioController.prototype.renderMemLab;
+StudioController.prototype.renderMemLab = async function renderMemLabWithIsolationBanner(box) {
+ await _origRenderMemLab.call(this, box);
+ if (!box?.isConnected || this.activeTab !== 'memlab' || isMobileUnconfigured()) return;
+ box.querySelector('#kwMemV6IsoBanner')?.remove();
+ const h2 = box.querySelector('h2');
+ if (h2 && h2.textContent && h2.textContent.includes('V0 至 V6')) {
+  h2.textContent = '长期记忆管理（日常默认 V6 · V0–V5 为实验室基线）';
+ }
+ const isoStrip = document.createElement('div');
+ isoStrip.id = 'kwMemV6IsoBanner';
+ isoStrip.className = 'card';
+ isoStrip.style.cssText = 'padding:12px 14px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap';
+ isoStrip.innerHTML = `
+  <div style="display:grid;gap:3px">
+   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <b style="font-size:13.5px">日常唯一生效：V6 混合记忆（物理隔离空间）</b>
+    <span class="chip ok">零混入笔记 Vault</span>
+   </div>
+   <div class="tiny" style="color:var(--ink-2);line-height:1.5">
+    记忆文件独立存放于应用数据目录（<span class="mono">memory_v6/</span>），不进入笔记列表、全文搜索、知识网与同步清单；下方 V0–V5 实验室评测与清空与 V6 完全隔离、互不污染。
+   </div>
+  </div>
+ `;
+ box.prepend(isoStrip);
+};
+
+const _origRenderKB = StudioController.prototype.renderKB;
+StudioController.prototype.renderKB = async function renderKBWithEmbedStatusBanner(box) {
+ const mySeq = (this._kbBannerSeq = (this._kbBannerSeq || 0) + 1);
+ await _origRenderKB.call(this, box);
+ if (!box?.isConnected || this.activeTab !== 'kb' || isMobileUnconfigured()) return;
+ const embSt = await api.get('/api/kb/embed-status').catch(() => null);
+ if (!embSt || !box.isConnected || this.activeTab !== 'kb' || mySeq !== this._kbBannerSeq) return;
+ box.querySelector('#kwKbEmbedStatusBanner')?.remove();
+ const isHybrid = Boolean(embSt.has_real_embed);
+ const actionablePending = Number(embSt.eligible_total_pending ?? embSt.total_pending ?? 0);
+ if (!isHybrid) {
+  box.querySelectorAll('b').forEach((el) => {
+   if (el.textContent && el.textContent.includes('混合检索即时测试')) {
+    el.textContent = '本地 FTS5/BM25 关键词检索即时测试（零伪向量 · 零额外 LLM 调用）';
+   }
+  });
+ }
+ const kbStrip = document.createElement('div');
+ kbStrip.id = 'kwKbEmbedStatusBanner';
+ kbStrip.className = 'card';
+ kbStrip.style.cssText = 'padding:12px 14px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap';
+ kbStrip.innerHTML = `
+  <div style="display:grid;gap:3px">
+   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <b style="font-size:13.5px">当前检索内核：${isHybrid ? '真实向量 + 本地 FTS5 混合检索' : '纯净本地 FTS5/BM25 关键词检索'}</b>
+    <span class="chip ${isHybrid ? 'ok' : 'accent'}">${isHybrid ? '已配置真实嵌入模型' : '零伪向量 · 日常零额外 LLM 精筛'}</span>
+   </div>
+   <div class="tiny" style="color:var(--ink-2);line-height:1.5">
+    待补算切块 <span class="mono">${Number(embSt.pending_chunks || 0)}</span> · 待补算笔记 <span class="mono">${Number(embSt.pending_notes || 0)}</span> · 库内伪向量残留 <span class="mono">${Number(embSt.mock_vectors_remaining || 0)}</span>
+   </div>
+  </div>
+  ${
+   isHybrid && actionablePending > 0
+    ? `<button type="button" class="btn sm primary" id="btnKbRunBackfill">补算待算向量 (${actionablePending})</button>`
+    : `<span class="tiny" style="color:var(--ink-3)">${isHybrid ? '全部可补算向量已就绪' : '配置真实嵌入模型后可按需补算'}</span>`
+  }
+ `;
+ box.prepend(kbStrip);
+ kbStrip.querySelector('#btnKbRunBackfill')?.addEventListener('click', async (ev) => {
+  const btn = ev.currentTarget;
+  btn.disabled = true;
+  btn.textContent = '补算中…';
+  try {
+   const res = await api.post('/api/kb/embed-backfill', { limit: 64 });
+   toast(`已完成补算：切块 ${res?.processed_chunks || 0} 条、笔记 ${res?.processed_notes || 0} 篇`, '✓');
+   await this.renderKB(box);
+  } catch (e) {
+   toast(e?.message || '补算失败', '△', 3500);
+   btn.disabled = false;
+   btn.textContent = `补算待算向量 (${actionablePending})`;
+  }
+ });
+};

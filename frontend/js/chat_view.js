@@ -4074,14 +4074,24 @@ export class ChatController {
       toast('已按你的中途补充调整后续讲解', '↪', 2400);
      } else if (type === 'citations') {
       st.streaming.citations = ev;
-      if (Array.isArray(ev.missing) && ev.missing.length) {
-       toast(`回答中发现未匹配参考编号：[${ev.missing.join(', ')}]`, '△', 3400);
+      const badRefs = Array.isArray(ev.out_of_range) && ev.out_of_range.length
+       ? ev.out_of_range
+       : Array.isArray(ev.missing) && ev.missing.length
+       ? ev.missing
+       : [];
+      if (badRefs.length) {
+       toast(`回答中发现越界或未匹配参考编号：[${badRefs.join(', ')}]`, '△', 3400);
+      } else if (ev.missing === true && (st.streaming.sources || []).length) {
+       toast('本轮回答未附带显式来源编号，可点击右侧参考来源核对', '◎', 3000);
       }
      } else if (type === 'verify') {
       st.streaming.verify = ev;
+      const stg = document.getElementById(`stream-stage-${slotIdx}`);
       if (ev.ok === false && ev.note) {
-       const stg = document.getElementById(`stream-stage-${slotIdx}`);
        if (stg) stg.textContent = String(ev.note);
+      } else if (typeof ev.supported_ratio === 'number' && Array.isArray(ev.claims) && ev.claims.length) {
+       const pct = Math.round(ev.supported_ratio * 100);
+       if (stg && pct < 80) stg.textContent = `事后资料核查完成：${pct}% 论断有直接出处支撑`;
       }
      } else if (type === 'notice') {
       if (ev.message) toast(String(ev.message), '◎', 3800);

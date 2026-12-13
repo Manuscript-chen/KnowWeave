@@ -138,7 +138,8 @@ async def _memory_ingest(ctx: HookContext, conf: dict):
         return []
     except Exception as e:  # noqa: BLE001
         err_name = type(e).__name__
-        fallback_sid = "v0" if sid == "v6" else "v6"
+        # 实验室基线策略（V0–V5）异常时严禁落入日常 V6 造成交叉污染，统一降级到隔离的 v0
+        fallback_sid = "v0"
         try:
             fb_strat = strategies.get_strategy(fallback_sid)
             if ctx.user_text:

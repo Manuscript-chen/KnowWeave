@@ -26,9 +26,9 @@ import numpy as np
 
 from .. import config, db
 from ..providers.base import ChatRequest
-from ..providers.mock import mock_embed, register_mock
-from ..providers.registry import embed_texts, is_cloud_model, llm_for, rerank_documents
-from ..util import chunk_text, from_blob, rrf, to_blob, top_k_cosine, truncate_tokens
+from ..providers.mock import DIM as MOCK_EMBED_DIM, mock_embed, register_mock
+from ..providers.registry import is_cloud_model, llm_for, rerank_documents
+from ..util import chunk_text, cosine, from_blob, rrf, to_blob, top_k_cosine, truncate_tokens
 from . import ingest
 
 log = logging.getLogger("kw.rag")
@@ -42,6 +42,7 @@ EMBED_BATCH = 64           # 每批嵌入条数
 CONTEXT_CONCURRENCY = 4    # 上下文化并发数
 CONTEXT_DOC_TOKENS = 6000  # 上下文化时提供给模型的全文上限
 NOTE_KB_NAME = "笔记库"
+BACKFILL_SETTING_KEY = "embed_backfill_queue"
 
 KB_FIELDS = ("name", "description", "allow_cloud", "contextual", "chunk_size", "meta")
 
@@ -219,6 +220,7 @@ def update_kb(kb_id: str, fields: dict) -> dict:
                 raise ValueError("meta 必须是字典")
             changes[k] = config.dumps(v)
     db.update("knowledge_bases", "id", kb_id, changes)
+    invalidate_router_cache()
     return get_kb(kb_id)  # type: ignore[return-value]
 
 
@@ -229,6 +231,8 @@ def delete_kb(kb_id: str) -> bool:
         c.execute("DELETE FROM chunks WHERE kb_id = ?", (kb_id,))
         c.execute("DELETE FROM documents WHERE kb_id = ?", (kb_id,))
         n = c.execute("DELETE FROM knowledge_bases WHERE id = ?", (kb_id,)).rowcount
+    if n > 0:
+        invalidate_router_cache()
     return n > 0
 
 
@@ -294,15 +298,394 @@ async def _contextualize(kb: dict, title: str, full_text: str, chunks: list[str]
     return contexts, ("partial" if failures else "ok")
 
 
-async def _embed_for_kb(kb: dict, texts: list[str]) -> tuple[list[np.ndarray], str]:
-    """按知识库隐私设置嵌入：禁止云端且嵌入模型为云端时改用本地离线嵌入。"""
-    if not kb["allow_cloud"] and _is_cloud(llm_for("embed").model):
-        return [np.asarray(mock_embed(t), dtype=np.float32) for t in texts], "local"
+def has_real_embed_model(*, allow_cloud: bool = True) -> bool:
+    """判断当前是否配置了真实可用的嵌入模型（严禁把 mock 伪向量当作真实嵌入模型）。"""
+    try:
+        llm = llm_for("embed")
+    except Exception:  # noqa: BLE001
+        return False
+    if llm is None:
+        return False
+    prov = str((llm.model or {}).get("provider") or "").strip().lower()
+    if llm.id == "mock" or prov == "mock":
+        return False
+    if not allow_cloud and _is_cloud(llm.model):
+        return False
+    return True
+
+
+def is_mock_embedding(vec: np.ndarray | None, text: str) -> bool:
+    """检测存储的向量是否为历史残留的 256 维 mock_embed 伪随机哈希向量。"""
+    if vec is None or len(vec) != MOCK_EMBED_DIM:
+        return False
+    expected = np.asarray(mock_embed(text or ""), dtype=np.float32)
+    return float(cosine(vec, expected)) > 0.999
+
+
+def _load_backfill_queue() -> dict[str, list[str]]:
+    raw = db.get_setting(BACKFILL_SETTING_KEY)
+    if not isinstance(raw, dict):
+        return {"chunks": [], "notes": []}
+    chunks = list(dict.fromkeys(str(x) for x in (raw.get("chunks") or []) if str(x).strip()))
+    notes = list(dict.fromkeys(str(x) for x in (raw.get("notes") or []) if str(x).strip()))
+    return {"chunks": chunks, "notes": notes}
+
+
+def _save_backfill_queue(q: dict[str, list[str]]) -> None:
+    db.set_setting(
+        BACKFILL_SETTING_KEY,
+        {
+            "chunks": list(dict.fromkeys(str(x) for x in (q.get("chunks") or []) if str(x).strip())),
+            "notes": list(dict.fromkeys(str(x) for x in (q.get("notes") or []) if str(x).strip())),
+        },
+    )
+
+
+def enqueue_embed_backfill(*, chunk_ids: list[str] | None = None, note_paths: list[str] | None = None) -> int:
+    """将待补算向量的切块 ID 或笔记路径加入持久化补算队列（零新增表，存 settings 表）。"""
+    q = _load_backfill_queue()
+    changed = False
+    if chunk_ids:
+        seen_c = set(q["chunks"])
+        for cid in chunk_ids:
+            s = str(cid or "").strip()
+            if s and s not in seen_c:
+                q["chunks"].append(s)
+                seen_c.add(s)
+                changed = True
+    if note_paths:
+        seen_n = set(q["notes"])
+        for p in note_paths:
+            s = str(p or "").strip()
+            if s and s not in seen_n and not _is_isolated_vault_source(s):
+                q["notes"].append(s)
+                seen_n.add(s)
+                changed = True
+    if changed:
+        _save_backfill_queue(q)
+    return len(q["chunks"]) + len(q["notes"])
+
+
+def _note_embed_text(title: str, body: str) -> str:
+    """与 vault/store.py `_embed_text` 保持完全一致的笔记嵌入截断口径（默认 512 token）。"""
+    store = _vault_store()
+    fn = getattr(store, "_embed_text", None) if store else None
+    if callable(fn):
+        return str(fn(title, body))
+    return truncate_tokens(f"{title or ''}\n{body or ''}".strip(), 512)
+
+
+def _scan_mock_vectors() -> tuple[list[tuple[str, str]], list[str], list[str]]:
+    """统一扫描库中残留的 mock_embed 伪向量：返回 ([(chunk_id, doc_id)], [note_path], [memory_item_id])。"""
+    fake_chunks: list[tuple[str, str]] = []
+    for r in db.q(
+        "SELECT c.id, c.doc_id, c.text, c.context, c.embedding, d.meta AS doc_meta "
+        "FROM chunks c LEFT JOIN documents d ON d.id = c.doc_id WHERE c.embedding IS NOT NULL"
+    ):
+        dmeta = config.loads(r.get("doc_meta"), {}) or {}
+        is_fake = dmeta.get("embed") in ("local", "mock")
+        if not is_fake:
+            v = from_blob(r["embedding"])
+            if v is not None and len(v) == MOCK_EMBED_DIM:
+                txt = f"{r['context']}\n{r['text']}" if r.get("context") else (r.get("text") or "")
+                is_fake = is_mock_embedding(v, txt)
+        if is_fake:
+            fake_chunks.append((r["id"], str(r.get("doc_id") or "")))
+
+    fake_notes: list[str] = []
+    fts_map = {r["path"]: r for r in db.q("SELECT path, title, body FROM notes_fts")}
+    for r in db.q("SELECT path, embedding FROM note_embeddings WHERE embedding IS NOT NULL"):
+        v = from_blob(r["embedding"])
+        if v is None or len(v) != MOCK_EMBED_DIM:
+            continue
+        fr = fts_map.get(r["path"]) or {}
+        title_s = fr.get("title") or ""
+        body_s = fr.get("body") or ""
+        raw_txt = f"{title_s}\n{body_s}".strip()
+        cand_texts = dict.fromkeys([
+            _note_embed_text(title_s, body_s),
+            truncate_tokens(raw_txt, 512),
+            truncate_tokens(raw_txt, 1500),
+            raw_txt,
+        ])
+        if any(is_mock_embedding(v, ct) for ct in cand_texts if ct):
+            fake_notes.append(r["path"])
+
+    fake_mems: list[str] = []
+    try:
+        for r in db.q("SELECT id, content, embedding FROM memory_items WHERE embedding IS NOT NULL"):
+            v = from_blob(r["embedding"])
+            if v is not None and len(v) == MOCK_EMBED_DIM:
+                if is_mock_embedding(v, str(r.get("content") or "")):
+                    fake_mems.append(r["id"])
+    except Exception:  # noqa: BLE001
+        pass
+
+    return fake_chunks, fake_notes, fake_mems
+
+
+def embed_backfill_status() -> dict[str, Any]:
+    """返回当前嵌入能力状态、待补算数量与库中残留伪向量计数。"""
+    q = _load_backfill_queue()
+    has_real = has_real_embed_model(allow_cloud=True)
+    has_local = has_real_embed_model(allow_cloud=False)
+    cloud_only_emb = has_real and not has_local
+
+    pending_chunks = int((db.q1("SELECT COUNT(*) n FROM chunks WHERE embedding IS NULL") or {}).get("n") or 0)
+    skipped_no_cloud_chunks = int(
+        (
+            db.q1(
+                "SELECT COUNT(*) n FROM chunks c JOIN knowledge_bases k ON k.id = c.kb_id "
+                "WHERE c.embedding IS NULL AND k.allow_cloud = 0"
+            )
+            or {}
+        ).get("n")
+        or 0
+    )
+    eligible_pending_chunks = max(0, pending_chunks - skipped_no_cloud_chunks) if cloud_only_emb else pending_chunks
+
+    store = _vault_store()
+    is_iso = getattr(store, "is_isolated_path", None) if store else None
+    note_rows = db.q("SELECT path, hash FROM notes")
+    valid_notes = {
+        r["path"]: r["hash"]
+        for r in note_rows
+        if not (is_iso(r["path"]) if is_iso else _is_isolated_vault_source(r["path"]))
+    }
+    emb_map = {r["path"]: r["hash"] for r in db.q("SELECT path, hash FROM note_embeddings")}
+    pending_notes = sum(1 for p, h in valid_notes.items() if emb_map.get(p) != h)
+
+    fake_chunks, fake_notes, fake_mems = _scan_mock_vectors()
+
+    return {
+        "has_real_embed": has_real,
+        "has_local_embed": has_local,
+        "pending_chunks": pending_chunks,
+        "eligible_pending_chunks": eligible_pending_chunks,
+        "skipped_no_cloud_chunks": skipped_no_cloud_chunks if cloud_only_emb else 0,
+        "pending_notes": pending_notes,
+        "queued_chunks": len(q["chunks"]),
+        "queued_notes": len(q["notes"]),
+        "total_pending": pending_chunks + pending_notes,
+        "eligible_total_pending": eligible_pending_chunks + pending_notes,
+        "mock_vectors_remaining": len(fake_chunks) + len(fake_notes) + len(fake_mems),
+        "retrieval_mode": "hybrid" if has_real else "keyword_fts5",
+    }
+
+
+def cleanup_mock_embeddings() -> dict[str, int]:
+    """自动扫描并清理历史残留的 mock_embed 伪向量（chunks / note_embeddings / memory_items），并转入待补算队列。"""
+    fake_chunks, cleaned_notes, cleaned_mems = _scan_mock_vectors()
+    cleaned_cids = [cid for cid, _ in fake_chunks]
+    touched_docs = {did for _, did in fake_chunks if did}
+
+    if cleaned_cids or cleaned_notes or cleaned_mems:
+        with db.tx() as c:
+            for cid in cleaned_cids:
+                c.execute("UPDATE chunks SET embedding=NULL WHERE id=?", (cid,))
+            for did in touched_docs:
+                drow = c.execute("SELECT meta FROM documents WHERE id=?", (did,)).fetchone()
+                if drow:
+                    dm = config.loads(drow["meta"], {}) or {}
+                    dm["embed"] = "keyword_only"
+                    dm["dim"] = 0
+                    c.execute("UPDATE documents SET meta=? WHERE id=?", (config.dumps(dm), did))
+            for np_path in cleaned_notes:
+                c.execute("DELETE FROM note_embeddings WHERE path=?", (np_path,))
+            for mid in cleaned_mems:
+                c.execute("UPDATE memory_items SET embedding=NULL WHERE id=?", (mid,))
+
+    enqueue_embed_backfill(chunk_ids=cleaned_cids, note_paths=cleaned_notes)
+    return {
+        "chunks_cleaned": len(cleaned_cids),
+        "notes_cleaned": len(cleaned_notes),
+        "memory_cleaned": len(cleaned_mems),
+        "queued": len(cleaned_cids) + len(cleaned_notes),
+    }
+
+
+async def process_embed_backfill(limit: int = 32) -> dict[str, Any]:
+    """受控向量补算器：仅在已显式配置真实嵌入模型时补算待算切块与笔记，严格遵守 allow_cloud 与后台本地模型锁（防饥饿）。"""
+    cap = max(1, min(int(limit or 32), 256))
+    if not has_real_embed_model(allow_cloud=True):
+        return {
+            "ok": True,
+            "processed_chunks": 0,
+            "processed_notes": 0,
+            "skipped_no_cloud": 0,
+            "errors": 0,
+            "reason": "no_real_embed_model",
+            "status": embed_backfill_status(),
+        }
+
+    llm = llm_for("embed")
+    cloud_emb = _is_cloud(llm.model)
+    q = _load_backfill_queue()
+    processed_chunks = 0
+    processed_notes = 0
+    errors = 0
+    done_cids: set[str] = set()
+    done_notes: set[str] = set()
+
+    # 1) 补算知识库切块：云端模型时直接在 SQL 过滤 k.allow_cloud=1，彻底杜绝私密库饿死公开库；并优先消费队列 ID
+    skipped_no_cloud = 0
+    if cloud_emb:
+        skipped_no_cloud = int(
+            (
+                db.q1(
+                    "SELECT COUNT(*) n FROM chunks c JOIN knowledge_bases k ON k.id = c.kb_id "
+                    "WHERE c.embedding IS NULL AND k.allow_cloud = 0"
+                )
+                or {}
+            ).get("n")
+            or 0
+        )
+
+    cloud_cond = " AND k.allow_cloud = 1" if cloud_emb else ""
+    eligible_chunks: list[dict] = []
+    seen_cids: set[str] = set()
+
+    queued_ids = q["chunks"][:cap * 2]
+    if queued_ids:
+        q_rows = db.q(
+            f"SELECT c.id, c.doc_id, c.kb_id, c.text, c.context, k.allow_cloud "
+            f"FROM chunks c JOIN knowledge_bases k ON k.id = c.kb_id "
+            f"WHERE c.embedding IS NULL AND c.id IN ({_placeholders(len(queued_ids))}){cloud_cond}",
+            queued_ids,
+        )
+        by_cid = {r["id"]: r for r in q_rows}
+        for cid in queued_ids:
+            row = by_cid.get(cid)
+            if row and cid not in seen_cids:
+                eligible_chunks.append(row)
+                seen_cids.add(cid)
+                if len(eligible_chunks) >= cap:
+                    break
+
+    if len(eligible_chunks) < cap:
+        need = cap - len(eligible_chunks)
+        extra_rows = db.q(
+            f"SELECT c.id, c.doc_id, c.kb_id, c.text, c.context, k.allow_cloud "
+            f"FROM chunks c JOIN knowledge_bases k ON k.id = c.kb_id "
+            f"WHERE c.embedding IS NULL{cloud_cond} ORDER BY c.doc_id, c.ord LIMIT ?",
+            (need + len(seen_cids),),
+        )
+        for r in extra_rows:
+            if r["id"] not in seen_cids:
+                eligible_chunks.append(r)
+                seen_cids.add(r["id"])
+                if len(eligible_chunks) >= cap:
+                    break
+
+    touched_docs: dict[str, int] = {}
+    for i in range(0, len(eligible_chunks), EMBED_BATCH):
+        batch = eligible_chunks[i:i + EMBED_BATCH]
+        texts = [f"{r['context']}\n{r['text']}" if r.get("context") else (r.get("text") or "") for r in batch]
+        try:
+            vecs = await llm.embed(texts)
+            if not vecs or len(vecs) != len(batch):
+                errors += len(batch)
+                continue
+            with db.tx() as c:
+                for r, v in zip(batch, vecs):
+                    arr = np.asarray(v, dtype=np.float32)
+                    c.execute("UPDATE chunks SET embedding=? WHERE id=?", (to_blob(arr), r["id"]))
+                    done_cids.add(r["id"])
+                    processed_chunks += 1
+                    touched_docs[r["doc_id"]] = int(len(arr))
+        except Exception as e:  # noqa: BLE001
+            log.warning("切块补算嵌入失败：%s", e)
+            errors += len(batch)
+
+    if touched_docs:
+        with db.tx() as c:
+            for did, dim in touched_docs.items():
+                rem = c.execute("SELECT COUNT(*) n FROM chunks WHERE doc_id=? AND embedding IS NULL", (did,)).fetchone()
+                if rem and int(rem["n"]) == 0:
+                    drow = c.execute("SELECT meta FROM documents WHERE id=?", (did,)).fetchone()
+                    if drow:
+                        dm = config.loads(drow["meta"], {}) or {}
+                        dm["embed"] = "route"
+                        dm["dim"] = dim
+                        c.execute("UPDATE documents SET meta=? WHERE id=?", (config.dumps(dm), did))
+
+    # 2) 补算普通笔记（严格排除隔离路径，并与 store._embed_text 口径完全一致）
+    remaining_cap = max(0, cap - processed_chunks)
+    if remaining_cap > 0:
+        store = _vault_store()
+        is_iso = getattr(store, "is_isolated_path", None) if store else None
+        hashes = {
+            r["path"]: r["hash"]
+            for r in db.q("SELECT path, hash FROM notes")
+            if not (is_iso(r["path"]) if is_iso else _is_isolated_vault_source(r["path"]))
+        }
+        emb_map = {r["path"]: r["hash"] for r in db.q("SELECT path, hash FROM note_embeddings")}
+        fts_map = {r["path"]: r for r in db.q("SELECT path, title, body FROM notes_fts") if r["path"] in hashes}
+        stale_notes = [p for p, h in hashes.items() if p in fts_map and emb_map.get(p) != h]
+        n_rank = {p: idx for idx, p in enumerate(q["notes"])}
+        stale_notes.sort(key=lambda p: (0 if p in n_rank else 1, n_rank.get(p, 999999)))
+        stale_notes = stale_notes[:remaining_cap]
+
+        for i in range(0, len(stale_notes), EMBED_BATCH):
+            batch = stale_notes[i:i + EMBED_BATCH]
+            texts = [_note_embed_text(fts_map[p].get("title") or "", fts_map[p].get("body") or "") for p in batch]
+            try:
+                vecs = await llm.embed(texts)
+                if not vecs or len(vecs) != len(batch):
+                    errors += len(batch)
+                    continue
+                for p, v in zip(batch, vecs):
+                    arr = np.asarray(v, dtype=np.float32)
+                    db.insert(
+                        "note_embeddings",
+                        {"path": p, "hash": hashes[p], "embedding": to_blob(arr)},
+                        replace=True,
+                    )
+                    done_notes.add(p)
+                    processed_notes += 1
+            except Exception as e:  # noqa: BLE001
+                log.warning("笔记补算嵌入失败：%s", e)
+                errors += len(batch)
+
+    if done_cids or done_notes:
+        q["chunks"] = [cid for cid in q["chunks"] if cid not in done_cids]
+        q["notes"] = [p for p in q["notes"] if p not in done_notes]
+        _save_backfill_queue(q)
+
+    return {
+        "ok": True,
+        "processed_chunks": processed_chunks,
+        "processed_notes": processed_notes,
+        "skipped_no_cloud": skipped_no_cloud,
+        "errors": errors,
+        "status": embed_backfill_status(),
+    }
+
+
+async def _embed_for_kb(kb: dict, texts: list[str]) -> tuple[list[np.ndarray | None], str]:
+    """按知识库隐私与真实模型配置计算嵌入；未配置真实嵌入模型或请求失败时严禁写入 mock_embed 伪向量。"""
+    if not texts:
+        return [], "keyword_only"
+    llm = llm_for("embed")
+    prov = str((llm.model or {}).get("provider") or "").strip().lower()
+    if llm.id == "mock" or prov == "mock":
+        return [None] * len(texts), "keyword_only"
+    if not kb["allow_cloud"] and _is_cloud(llm.model):
+        return [None] * len(texts), "deferred_no_cloud"
     vecs: list[np.ndarray] = []
-    for i in range(0, len(texts), EMBED_BATCH):
-        vecs.extend(await embed_texts(texts[i:i + EMBED_BATCH]))
-    if len(vecs) != len(texts):  # 防御：提供方返回数量不符时退回本地
-        return [np.asarray(mock_embed(t), dtype=np.float32) for t in texts], "local"
+    try:
+        for i in range(0, len(texts), EMBED_BATCH):
+            batch = texts[i:i + EMBED_BATCH]
+            raw = await llm.embed(batch)
+            if not raw or len(raw) != len(batch):
+                log.warning("嵌入模型返回向量数量不符（期望 %d 实际 %d），转入关键词降级与待补算队列", len(batch), len(raw or []))
+                return [None] * len(texts), "deferred_error"
+            vecs.extend(np.asarray(v, dtype=np.float32) for v in raw)
+    except Exception as e:  # noqa: BLE001
+        log.warning("嵌入模型调用失败（%s），零伪向量写入并转入关键词检索与待补算队列", e)
+        return [None] * len(texts), "deferred_error"
+    if len(vecs) != len(texts):
+        return [None] * len(texts), "deferred_error"
     return vecs, "route"
 
 
@@ -356,12 +739,17 @@ async def add_document(kb_id: str, title: str, *, text: str | None = None, filen
     vecs, embed_mode = await _embed_for_kb(kb, embed_inputs)
 
     doc_id = db.new_id()
+    first_vec = next((v for v in vecs if v is not None), None)
     meta = {"filename": fname or None, "pages": len({p.get("page") for p in pages}), "contextual": ctx_status,
-            "embed": embed_mode, "dim": int(len(vecs[0])) if vecs else 0}
+            "embed": embed_mode, "dim": int(len(first_vec)) if first_vec is not None else 0}
     chunk_rows, fts_rows = [], []
+    pending_cids: list[str] = []
     for i, ((page, txt), ctx, vec) in enumerate(zip(pieces, contexts, vecs)):
         cid = db.new_id()
-        chunk_rows.append((cid, kb_id, doc_id, i, txt, ctx or None, page, to_blob(vec), config.dumps({})))
+        blob = to_blob(vec) if vec is not None else None
+        if blob is None:
+            pending_cids.append(cid)
+        chunk_rows.append((cid, kb_id, doc_id, i, txt, ctx or None, page, blob, config.dumps({})))
         fts_rows.append((cid, kb_id, f"{ctx}\n{txt}" if ctx else txt))
     with db.tx() as c:
         c.execute("INSERT INTO documents (id, kb_id, title, source, mime, added, chars, meta) VALUES (?,?,?,?,?,?,?,?)",
@@ -370,6 +758,8 @@ async def add_document(kb_id: str, title: str, *, text: str | None = None, filen
         c.executemany("INSERT INTO chunks (id, kb_id, doc_id, ord, text, context, page, embedding, meta) "
                       "VALUES (?,?,?,?,?,?,?,?,?)", chunk_rows)
         c.executemany("INSERT INTO chunks_fts (chunk_id, kb_id, text) VALUES (?,?,?)", fts_rows)
+    if pending_cids:
+        enqueue_embed_backfill(chunk_ids=pending_cids)
     return get_document(doc_id)  # type: ignore[return-value]
 
 
@@ -433,21 +823,35 @@ def _bm25(query: str, kb_ids: list[str], limit: int) -> list[str]:
 
 
 async def _vector(query: str, kb_ids: list[str], limit: int) -> list[str]:
-    """向量检索：按维度分组与查询向量做余弦 top-k（兼容本地嵌入与路由模型嵌入并存）。"""
-    if not kb_ids:
+    """向量检索：仅当配置了真实嵌入模型且存在真实向量时执行余弦 top-k，严禁使用 mock_embed 伪向量。"""
+    if not kb_ids or not has_real_embed_model(allow_cloud=True):
         return []
-    rows = db.q(f"SELECT id, embedding FROM chunks WHERE kb_id IN ({_placeholders(len(kb_ids))}) "
+    rows = db.q(f"SELECT id, kb_id, embedding FROM chunks WHERE kb_id IN ({_placeholders(len(kb_ids))}) "
                 f"AND embedding IS NOT NULL", kb_ids)
     if not rows:
         return []
+    llm = llm_for("embed")
+    cloud_emb = _is_cloud(llm.model)
+    if cloud_emb:
+        allowed_kbs = {
+            r["id"] for r in db.q(
+                f"SELECT id, allow_cloud FROM knowledge_bases WHERE id IN ({_placeholders(len(kb_ids))})",
+                kb_ids,
+            ) if r.get("allow_cloud")
+        }
+        rows = [r for r in rows if r.get("kb_id") in allowed_kbs]
+        if not rows:
+            return []
     qvecs: dict[int, np.ndarray] = {}
     try:
-        qv = (await embed_texts([query]))[0]
-        qvecs[len(qv)] = np.asarray(qv, dtype=np.float32)
+        raw = await llm.embed([query])
+        if not raw:
+            return []
+        qv = np.asarray(raw[0], dtype=np.float32)
+        qvecs[len(qv)] = qv
     except Exception as e:  # noqa: BLE001
-        log.warning("查询嵌入失败：%s", e)
-    local = np.asarray(mock_embed(query), dtype=np.float32)
-    qvecs.setdefault(len(local), local)
+        log.warning("查询嵌入失败，跳过向量通道走本地关键词检索：%s", e)
+        return []
     groups: dict[int, tuple[list[str], list[np.ndarray]]] = {}
     for r in rows:
         v = from_blob(r["embedding"])

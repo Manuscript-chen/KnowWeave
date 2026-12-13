@@ -544,6 +544,7 @@ async def _adapt_teaching_habit(args, ctx):
         reason=str(args.get("reason") or "对话中根据你的反馈自动记录"),
         origin="ai_observed",
         respect_auto_toggle=True,
+        extra_args=args if isinstance(args, dict) else None,
     )
     if res.get("ok"):
         ctx.extra["habit_updated"] = {

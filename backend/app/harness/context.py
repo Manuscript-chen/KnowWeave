@@ -240,10 +240,20 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     raw_budget = int(sess_cfg.get("context_budget") or hs.get("context_budget", 16000))
     total = max(2048, int(min(raw_budget, eff_win * 0.72)))
     slots = _slots(total, hs)
-    qvec = (await embed_texts([query]))[0]
 
     from .. import config as _cfg
     from ..providers import registry as _reg
+    from ..providers.mock import mock_embed as _cache_fingerprint
+    from ..rag import kb as _kb_mod
+    q_real_vec = None
+    if _kb_mod.has_real_embed_model(allow_cloud=True):
+        try:
+            _emb_q = await llm_for("embed").embed([query])
+            if _emb_q:
+                q_real_vec = _emb_q[0]
+        except Exception:  # noqa: BLE001
+            q_real_vec = None
+    qvec = q_real_vec if q_real_vec is not None else _cache_fingerprint(query)
     target_chat_model = chat_model if chat_model is not None else _reg.llm_by_id(session.get("model_id"), "chat").model
     is_cloud_chat = _reg.is_cloud_model(target_chat_model)
     kb_ids = [k for k in (session.get("kb_ids") or []) if k]
@@ -256,6 +266,10 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         _priv_folders_key = tuple(_vstore_scope.private_folders())
     except Exception:
         _priv_folders_key = ("_private",)
+    strict_mode = ((session.get("settings") or {}).get("strictness") or hs.get("strictness")) == "strict"
+    deep_reading = bool(mode == "reading" or sess_cfg.get("deep_reading") or hs.get("deep_reading"))
+    enable_ai_filter = bool(deep_reading or hs.get("ai_filter", False))
+    enable_ai_compress = bool(deep_reading or hs.get("ai_compress", False))
     cache_scope = (
         mode,
         tuple(sorted(kb_ids)),
@@ -263,8 +277,10 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         mem_sid,
         lang_code,
         bool(is_cloud_chat),
-        bool(hs.get("ai_filter", True)),
-        bool(hs.get("ai_compress", True)),
+        strict_mode,
+        deep_reading,
+        enable_ai_filter,
+        enable_ai_compress,
         total,
         bool(_cfg.is_private_vault_enabled()),
         _priv_folders_key,
@@ -272,7 +288,6 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
 
     cached = _CACHE.get(sid) if use_cache else None
     cur_compacted = str((session.get("meta") or {}).get("compacted_upto") or "")
-    strict_mode = ((session.get("settings") or {}).get("strictness") or hs.get("strictness")) == "strict"
     wants_verbatim = bool(_VERBATIM_SRC_RE.search(query or ""))
     if (
         cached
@@ -427,19 +442,21 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     stages.append({"name": "算法粗筛", "count": len(cands), "detail": "向量 + 全文 + 图谱邻居",
                    "ms": int((time.perf_counter() - t0) * 1000)})
 
-    # ---------- ③ AI 精筛
+    # ---------- ③ 精筛（日常默认零额外 LLM 调用，仅在深度精读模式或显式开启时触发 AI 精筛）
     t0 = time.perf_counter()
     scored: dict[str, dict] = {}
+    retrieval_llm_calls = 0
     filter_llm = llm_for("filter")
     filter_is_cloud = _reg.is_cloud_model(filter_llm.model)
     cloud_safe_cands = [c for c in cands if (not filter_is_cloud) or c.get("allow_cloud", True)]
     used_ai_filter = False
-    if cloud_safe_cands and hs.get("ai_filter", True) and len(cloud_safe_cands) > int(hs.get("filter_threshold", 6)):
+    if cloud_safe_cands and enable_ai_filter and len(cloud_safe_cands) > int(hs.get("filter_threshold", 6)):
         listing = "\n".join(
             f"ID: {c['id']} | {c['title']} | {excerpt_around_query(c['text'], query, 90).replace(chr(10), ' ')}"
             for c in cloud_safe_cands
         )
         try:
+            retrieval_llm_calls += 1
             data = await filter_llm.json(FILTER_PROMPT.format(query=query, mode=mode, items=listing),
                                          purpose="ctx_filter", default={"items": []}, session_id=sid)
         except Exception:  # noqa: BLE001
@@ -449,18 +466,39 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
                 scored[str(it["id"])] = {"score": int(it.get("score", 0) or 0), "use": it.get("use", "")}
         if scored:
             used_ai_filter = True
-            how = "AI 精筛"
-    # 若未触发 AI 精筛、模型失败返回空，或存在仅本地切块需本地打分，则回退到本地向量相似度打分（不丢失检索证据）
+            how = "AI 精筛（深度精读）"
+    # 未触发 AI 精筛或存在本地候选项时：走零成本本地多信号关键词/向量打分（绝不把 mock_embed 当真实向量，且 allow_cloud=False 绝不发云端嵌入）
     unscored = [c for c in cands if c["id"] not in scored]
     if unscored:
-        vecs = await embed_texts([c["title"] + " " + c["text"][:300] for c in unscored])
-        for c, v in zip(unscored, vecs):
-            s = cosine(qvec, v)
-            scored[c["id"]] = {"score": 3 if s > 0.6 else 2 if s > 0.4 else 1 if s > 0.25 else 0, "use": "证据"}
+        use_real_vec = _kb_mod.has_real_embed_model(allow_cloud=True)
+        vec_scored_ids: set[str] = set()
+        if use_real_vec:
+            emb_llm = llm_for("embed")
+            emb_is_cloud = _reg.is_cloud_model(emb_llm.model)
+            embed_safe = [c for c in unscored if (not emb_is_cloud) or c.get("allow_cloud", True)]
+            if embed_safe:
+                try:
+                    q_real = q_real_vec
+                    if q_real is None:
+                        q_res = await emb_llm.embed([query])
+                        q_real = q_res[0] if q_res else None
+                    if q_real is not None:
+                        c_vecs = await emb_llm.embed([c["title"] + " " + c["text"][:300] for c in embed_safe])
+                        if c_vecs and len(c_vecs) == len(embed_safe):
+                            for c, v in zip(embed_safe, c_vecs):
+                                s = cosine(q_real, v)
+                                scored[c["id"]] = {"score": 3 if s > 0.6 else 2 if s > 0.4 else 1 if s > 0.25 else 0, "use": "证据"}
+                                vec_scored_ids.add(c["id"])
+                except Exception:  # noqa: BLE001
+                    vec_scored_ids.clear()
+        for c in unscored:
+            if c["id"] not in vec_scored_ids:
+                ls = _kb_mod.local_rerank_score(query, c.get("text") or "", title=c.get("title") or "")
+                scored[c["id"]] = {"score": 3 if ls >= 5.5 else 2 if ls >= 2.2 else 1 if ls >= 0.8 else 0, "use": "证据"}
         if not used_ai_filter:
-            how = "相似度打分（候选较少或精筛降级，未调用 AI）"
+            how = "本地关键词多信号精排（零额外 LLM 调用）"
     elif not used_ai_filter:
-        how = "相似度打分（候选较少，未调用 AI）"
+        how = "本地关键词多信号精排（零额外 LLM 调用）"
     for c in cands:
         sc = scored.get(c["id"], {"score": 1, "use": ""})
         c["score"], c["use"] = sc["score"], sc["use"]
@@ -473,13 +511,14 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     stages.append({"name": how, "count": len(kept), "detail": f"保留 {len(kept)} · 仅标题 {len(title_only)} · 丢弃 {len(dropped)}",
                    "ms": int((time.perf_counter() - t0) * 1000)})
 
-    # ---------- ④ 压缩
+    # ---------- ④ 压缩（日常默认本地围绕关键词零成本截窗；深度精读模式按需调用定向压缩）
     t0 = time.perf_counter()
     before = sum(count_tokens(c["text"]) for c in kept)
     long_items = [c for c in kept if count_tokens(c["text"]) > 160 and ((not filter_is_cloud) or c.get("allow_cloud", True))]
-    if long_items and hs.get("ai_compress", True):
+    if long_items and enable_ai_compress:
         blocks = "\n".join(f"### {c['id']}\n{excerpt_around_query(c['text'], query, 500)}" for c in long_items)
         try:
+            retrieval_llm_calls += 1
             comp = await filter_llm.json(COMPRESS_PROMPT.format(query=query, blocks=blocks), purpose="ctx_compress",
                                          default={}, session_id=sid)
         except Exception:  # noqa: BLE001
@@ -619,7 +658,8 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     except Exception as e:  # noqa: BLE001
         if not frozen_learner_txt and learner_txt:
             frozen_learner_txt = truncate_tokens(learner_txt, slots["learner"])
-        fb_sid = "v0" if mem_sid == "v6" else "v6"
+        # 实验室基线策略异常时严禁跨读日常 V6 造成交叉污染，仅降级到隔离的 v0
+        fb_sid = "v0"
         try:
             from ..memory import strategies
             pack = await strategies.get_strategy(fb_sid).retrieve(query, budget=slots["memory"], session_id=sid)
@@ -803,6 +843,7 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
                    "detail": f"总预算 {total} · 历史 {slots['history']}" + (f" · 增量省 {delta_saved_tokens}t" if delta_saved_tokens else "")})
     report = {
         "query": query, "cached": False, "delta_mode": delta_applied, "delta_saved_tokens": delta_saved_tokens,
+        "deep_reading": deep_reading, "retrieval_llm_calls": retrieval_llm_calls,
         "stages": stages,
         "kept": [{"id": c["id"], "title": c["title"], "type": c["type"], "score": c["score"], "use": c.get("use", "")} for c in kept],
         "title_only": [{"id": c["id"], "title": c["title"], "type": c["type"]} for c in title_only],

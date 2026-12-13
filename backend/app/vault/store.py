@@ -401,10 +401,24 @@ sync_index = scan
 
 
 def on_startup() -> dict:
-    """应用启动时调用：索引为空时全量索引，否则增量扫描。永不抛异常。"""
+    """应用启动时调用：先迁移历史 Vault 记忆目录并清理伪向量，再执行笔记库索引。永不抛异常。"""
     try:
+        mig_res = None
+        try:
+            from ..memory import strategies as _mem_strat
+            mig_res = _mem_strat.migrate_legacy_vault_memories()
+        except Exception:  # noqa: BLE001
+            pass
         row = db.q1("SELECT COUNT(*) AS n FROM notes")
-        return scan(full=not row or row["n"] == 0)
+        res = scan(full=not row or row["n"] == 0)
+        if mig_res is not None:
+            res["memory_migration"] = mig_res
+        try:
+            from ..rag import kb as _kb_mod
+            res["mock_embed_cleanup"] = _kb_mod.cleanup_mock_embeddings()
+        except Exception:  # noqa: BLE001
+            pass
+        return res
     except Exception as e:  # noqa: BLE001 - 启动不能因笔记库问题失败
         log.exception("笔记库索引失败: %s", e)
         return {"added": 0, "updated": 0, "removed": 0, "error": str(e)}
@@ -707,8 +721,12 @@ def tree() -> list:
             rel = f"{prefix}/{e.name}" if prefix else e.name
             try:
                 if e.is_dir(follow_symlinks=False):
+                    if _is_internal_path(rel) or is_private_path(rel):
+                        continue
                     folders.append({"name": e.name, "path": rel, "type": "folder", "children": build(Path(e.path), rel)})
                 elif e.is_file() and e.name.lower().endswith((NOTE_EXT, CANVAS_EXT)):
+                    if is_isolated_path(rel):
+                        continue
                     ext = NOTE_EXT if e.name.lower().endswith(NOTE_EXT) else CANVAS_EXT
                     node = {"name": e.name, "path": rel, "type": "file", "ext": ext}
                     if ext == NOTE_EXT:
@@ -724,14 +742,22 @@ def tree() -> list:
 
 
 def list_folders() -> list[str]:
-    """列出笔记库中所有非隐藏文件夹相对路径（包含空文件夹）。"""
+    """列出笔记库中所有非隐藏、非隔离的文件夹相对路径（包含空文件夹）。"""
     root = vault_root()
     out: list[str] = []
     for dirpath, dirnames, _ in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        rel = Path(dirpath).relative_to(root).as_posix()
-        if rel not in ("", "."):
-            out.append(rel)
+        rel_cur = Path(dirpath).relative_to(root).as_posix()
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d.startswith("."):
+                continue
+            cand_rel = d if rel_cur in ("", ".") else f"{rel_cur}/{d}"
+            if _is_internal_path(cand_rel) or is_private_path(cand_rel):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        if rel_cur not in ("", ".") and not _is_internal_path(rel_cur) and not is_private_path(rel_cur):
+            out.append(rel_cur)
     return sorted(set(out), key=lambda s: s.lower())
 
 
@@ -1247,15 +1273,86 @@ def _embed_text(title: str, body: str) -> str:
     return truncate_tokens(f"{title or ''}\n{body or ''}".strip(), _EMBED_MAX_TOKENS)
 
 
+_KW_STOPWORDS = frozenset({"的", "了", "和", "与", "或", "及", "在", "是", "有", "对", "把", "为", "什么", "怎么", "如何", "为什么", "请", "帮我"})
+
+
+def _keyword_fallback_search(query: str, k: int = 10, *, include_private: bool = False) -> list[dict]:
+    """未配置真实嵌入模型或嵌入请求失败时的本地 FTS5/BM25 多词回退检索（零伪向量写入）。"""
+    exact = search(query, limit=k, include_private=include_private)
+    if len(exact) >= k:
+        return exact[:k]
+    seen = {r["path"] for r in exact}
+    tokens: list[str] = []
+    for seg in re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]+|[A-Za-z0-9_+#.-]+", query or ""):
+        if re.match(r"[\u3400-\u4dbf\u4e00-\u9fff]", seg):
+            if len(seg) <= 2:
+                if seg not in _KW_STOPWORDS:
+                    tokens.append(seg)
+            else:
+                for i in range(len(seg) - 1):
+                    bg = seg[i:i + 2]
+                    if bg not in _KW_STOPWORDS:
+                        tokens.append(bg)
+                if len(seg) >= 3:
+                    tokens.append(seg)
+        else:
+            if len(seg) >= 2:
+                tokens.append(seg.lower())
+    tokens = list(dict.fromkeys(tokens))[:24]
+    if not tokens:
+        return exact[:k]
+    cands = db.q("SELECT path, title, body FROM notes_fts")
+    scored: list[tuple[float, dict]] = []
+    for r in cands:
+        p = r.get("path") or ""
+        if p in seen or is_isolated_path(p, include_private=include_private):
+            continue
+        tl = (r.get("title") or "").lower()
+        bl = (r.get("body") or "").lower()
+        hit_terms = 0
+        score = 0.0
+        for tk in tokens:
+            t_low = tk.lower()
+            tc = tl.count(t_low)
+            bc = bl.count(t_low)
+            if tc or bc:
+                hit_terms += 1
+                weight = 1.6 if len(t_low) >= 3 else 1.0
+                score += (min(tc, 4) * 4.0 + min(bc, 8) * 1.0) * weight
+        if score > 0:
+            coverage = hit_terms / max(1, len(tokens))
+            scored.append((score * (1.0 + coverage), r))
+    scored.sort(key=lambda x: (-x[0], x[1]["path"]))
+    out = list(exact)
+    for sc, r in scored:
+        out.append({
+            "path": r["path"],
+            "title": r["title"],
+            "snippet": _snippet(r["body"], tokens[:6]),
+            "score": round(float(sc), 6),
+        })
+        if len(out) >= k:
+            break
+    return out[:k]
+
+
+def _enqueue_note_backfill(paths: list[str]) -> None:
+    if not paths:
+        return
+    try:
+        from ..rag import kb as _kb_mod
+        _kb_mod.enqueue_embed_backfill(note_paths=paths)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def semantic_search(query: str, k: int = 10, *, include_private: bool = False) -> list[dict]:
-    """语义搜索：按需为新增/变更的笔记增量补嵌入（note_embeddings），再做余弦 top-k。"""
+    """语义搜索：仅在配置了真实嵌入模型时补算并写入 note_embeddings；否则零伪向量写入并平滑走本地关键词检索。"""
     query = (query or "").strip()
     if not query or k <= 0:
         return []
-    from ..providers.registry import embed_texts  # 延迟导入，避免启动时加载模型层
+    from ..providers.registry import llm_for  # 延迟导入，避免启动时加载模型层
 
-    qv = (await embed_texts([query]))[0]
-    dim = len(qv)
     hashes = {
         r["path"]: r["hash"]
         for r in db.q("SELECT path, hash FROM notes")
@@ -1271,6 +1368,27 @@ async def semantic_search(query: str, k: int = 10, *, include_private: bool = Fa
         for p in [p for p in list(embs) if is_private_path(p)]:
             db.exec("DELETE FROM note_embeddings WHERE path=?", (p,))
             embs.pop(p, None)
+
+    llm = llm_for("embed")
+    prov = str((llm.model or {}).get("provider") or "").strip().lower() if llm is not None else "mock"
+    if llm is None or llm.id == "mock" or prov == "mock":
+        missing = [p for p, h in hashes.items() if p not in embs or embs[p]["hash"] != h]
+        _enqueue_note_backfill(missing)
+        return _keyword_fallback_search(query, k=k, include_private=include_private)
+
+    try:
+        raw_q = await llm.embed([query])
+        if not raw_q:
+            raise RuntimeError("empty query embedding")
+        import numpy as np
+        qv = np.asarray(raw_q[0], dtype=np.float32)
+    except Exception as e:  # noqa: BLE001
+        log.warning("笔记查询嵌入失败（%s），零伪向量写入并退回本地关键词检索", e)
+        missing = [p for p, h in hashes.items() if p not in embs or embs[p]["hash"] != h]
+        _enqueue_note_backfill(missing)
+        return _keyword_fallback_search(query, k=k, include_private=include_private)
+
+    dim = len(qv)
     vecs: dict[str, Any] = {}
     stale: list[str] = []
     for p, h in hashes.items():
@@ -1280,18 +1398,27 @@ async def semantic_search(query: str, k: int = 10, *, include_private: bool = Fa
             stale.append(p)
         else:
             vecs[p] = v
+    embed_failed: list[str] = []
     for i in range(0, len(stale), _EMBED_BATCH):
         batch = [p for p in stale[i:i + _EMBED_BATCH] if p in docs]
         if not batch:
             continue
-        out = await embed_texts([_embed_text(docs[p]["title"], docs[p]["body"]) for p in batch])
-        for p, v in zip(batch, out):
-            db.insert("note_embeddings", {"path": p, "hash": hashes[p], "embedding": to_blob(v)}, replace=True)
-            if len(v) == dim:
-                vecs[p] = v
+        try:
+            out = await llm.embed([_embed_text(docs[p]["title"], docs[p]["body"]) for p in batch])
+            if not out or len(out) != len(batch):
+                raise RuntimeError("embedding batch length mismatch")
+            for p, v in zip(batch, out):
+                arr = np.asarray(v, dtype=np.float32)
+                db.insert("note_embeddings", {"path": p, "hash": hashes[p], "embedding": to_blob(arr)}, replace=True)
+                if len(arr) == dim:
+                    vecs[p] = arr
+        except Exception as e:  # noqa: BLE001
+            log.warning("笔记批量嵌入失败（%s），跳过写入并加入待补算队列", e)
+            embed_failed.extend(batch)
+    if embed_failed:
+        _enqueue_note_backfill(embed_failed)
     if not vecs:
-        return []
-    import numpy as np
+        return _keyword_fallback_search(query, k=k, include_private=include_private)
 
     paths = list(vecs)
     matrix = np.vstack([np.asarray(vecs[p], dtype=np.float32) for p in paths])

@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 import numpy as np
 
 from .. import accel, config, db
 from ..providers.base import ToolSpec
 from ..providers.mock import register_mock
-from ..providers.registry import embed_texts, llm_for
+from ..providers.registry import llm_for
 from ..util import cosine, count_tokens, from_blob, to_blob, top_k_cosine, truncate_tokens
 from .base import ContextPack, LearningEvent, MemoryStrategy
+
+log = logging.getLogger("kw.memory")
 
 V2_MEMORY_CHAR_LIMIT = 2200  # 对标 Hermes MEMORY.md 的硬字符上限（超出拒写并倒逼模型主动合并精简）
 FROZEN_SNAPSHOT_CHAR_LIMIT = 1800  # 会话级冻结核心记忆硬上限（~600 tokens，100% 吃满 KV 提示缓存）
@@ -216,34 +221,70 @@ async def _distill_older_entries(texts: list[str], prefix: str = "阶段学习�
     return f"{prefix}：{digest[:220]}" if digest else ""
 
 
+async def _maybe_real_embed(texts: list[str]) -> list[np.ndarray | None]:
+    """仅当显式配置了真实嵌入模型时计算向量；未配置或失败时返回 None（严禁写入 mock_embed 伪向量）。"""
+    if not texts:
+        return []
+    try:
+        llm = llm_for("embed")
+        prov = str((llm.model or {}).get("provider") or "").strip().lower() if llm is not None else "mock"
+        if llm is None or llm.id == "mock" or prov == "mock":
+            return [None] * len(texts)
+        vecs = await llm.embed(texts)
+        if not vecs or len(vecs) != len(texts):
+            return [None] * len(texts)
+        return [np.asarray(v, dtype=np.float32) for v in vecs]
+    except Exception:  # noqa: BLE001
+        return [None] * len(texts)
+
+
 async def _rank_items(query: str, rows: list[dict[str, Any]], k: int = 8) -> list[tuple[dict[str, Any], float]]:
-    """基于 C++17 SSE4.2 批量余弦相似度 + 词项命中 + 重要度 + 时效的多信号排序。"""
+    """基于真实向量余弦（若有）+ 本地关键词覆盖度 + 重要度 + 时效的多信号排序（无真实嵌入模型时零伪向量计算）。"""
     if not rows:
         return []
-    qvec = np.asarray((await embed_texts([query]))[0], dtype=np.float32)
-    qdim = int(qvec.size)
+    qvecs = await _maybe_real_embed([query])
+    qvec = qvecs[0] if qvecs else None
     sims = np.zeros(len(rows), dtype=np.float32)
-    valid_indices: list[int] = []
-    valid_vecs: list[np.ndarray] = []
-    for idx, r in enumerate(rows):
-        emb = from_blob(r.get("embedding"))
-        if emb is not None and int(emb.size) == qdim:
-            valid_indices.append(idx)
-            valid_vecs.append(emb)
-    if valid_vecs:
-        mat = np.stack(valid_vecs).astype(np.float32, copy=False)
-        batch_scores = accel.batch_cosine(mat, qvec)
-        for pos, sc_val in zip(valid_indices, batch_scores):
-            sims[pos] = sc_val
+    used_vec = False
+    if qvec is not None:
+        qdim = int(qvec.size)
+        valid_indices: list[int] = []
+        valid_vecs: list[np.ndarray] = []
+        for idx, r in enumerate(rows):
+            emb = from_blob(r.get("embedding"))
+            if emb is not None and int(emb.size) == qdim:
+                valid_indices.append(idx)
+                valid_vecs.append(emb)
+        if valid_vecs:
+            mat = np.stack(valid_vecs).astype(np.float32, copy=False)
+            batch_scores = accel.batch_cosine(mat, qvec)
+            for pos, sc_val in zip(valid_indices, batch_scores):
+                sims[pos] = sc_val
+            used_vec = True
 
-    q_terms = set(re.findall(r"[\u4e00-\u9fff]{2,4}|[a-z0-9]{2,}", query.lower()))
+    q_low = (query or "").lower()
+    raw_cjk = re.findall(r"[\u4e00-\u9fff]+", q_low)
+    q_terms: set[str] = set(re.findall(r"[a-z0-9_+#.-]{2,}", q_low))
+    for seg in raw_cjk:
+        if len(seg) <= 2:
+            q_terms.add(seg)
+        else:
+            q_terms.add(seg)
+            for i in range(len(seg) - 1):
+                q_terms.add(seg[i:i + 2])
     scored: list[tuple[dict[str, Any], float]] = []
     for idx, r in enumerate(rows):
         sim = float(sims[idx])
-        txt = (r.get("content") or "") + " " + (r.get("key") or "")
-        hit = sum(1 for t in q_terms if t in txt.lower())
+        txt = ((r.get("content") or "") + " " + (r.get("key") or "")).lower()
+        hit = sum(1 for t in q_terms if t in txt)
         recency = max(0.0, 1.0 - idx * 0.015)
-        score = sim * 0.65 + min(0.35, hit * 0.12) + float(r.get("importance") or 0.5) * 0.1 + recency * 0.05
+        imp = float(r.get("importance") or 0.5)
+        if used_vec and sim > 0:
+            score = sim * 0.65 + min(0.35, hit * 0.12) + imp * 0.1 + recency * 0.05
+        else:
+            cov = (hit / max(1, min(len(q_terms), 6))) if q_terms else 0.0
+            kw_score = min(0.75, cov * 0.52 + min(0.32, hit * 0.14))
+            score = kw_score + imp * 0.1 + recency * 0.05
         scored.append((r, round(score, 4)))
     scored.sort(key=lambda x: -x[1])
     return scored[:k]
@@ -301,8 +342,8 @@ class V1ChatGPTMemory(MemoryStrategy):
             data = await llm_for("memory").json(SESSION_SUM_PROMPT.format(text=truncate_tokens(text, 1200)),
                                                 purpose="mem_session_summary", default={"summary": text[:160]})
             s = (data or {}).get("summary") or text[:160]
-            vec = (await embed_texts([s]))[0]
-            _insert_item(self.id, "episode", s, key=ev.data.get("title", ""), vec=vec,
+            s_vecs = await _maybe_real_embed([s])
+            _insert_item(self.id, "episode", s, key=ev.data.get("title", ""), vec=s_vecs[0] if s_vecs else None,
                          importance=0.7, session_id=ev.session_id, ts=ev.ts)
             return
         data = await llm_for("memory").json(EXTRACT_PROMPT.format(kind=ev.kind, text=truncate_tokens(text, 600)),
@@ -310,13 +351,23 @@ class V1ChatGPTMemory(MemoryStrategy):
         facts = [str(f).strip() for f in ((data or {}).get("facts") or []) if str(f).strip()]
         if not facts:
             return
-        vecs = await embed_texts(facts)
+        vecs = await _maybe_real_embed(facts)
         existing = _list_items(self.id, kind="fact")
         for f, v in zip(facts, vecs):
-            # 近似去重
-            dup = next((r for r in existing if r.get("embedding") and cosine(v, from_blob(r["embedding"])) > 0.90), None)
+            # 近似去重（无真实向量时退回规整文本精确去重）
+            dup = next(
+                (
+                    r for r in existing
+                    if (v is not None and r.get("embedding") and cosine(v, from_blob(r["embedding"])) > 0.90)
+                    or str(r.get("content") or "").strip().casefold() == f.casefold()
+                ),
+                None,
+            )
             if dup:
-                db.update("memory_items", "id", dup["id"], {"content": f, "embedding": to_blob(v), "updated": ev.ts})
+                upd_fields: dict[str, Any] = {"content": f, "updated": ev.ts}
+                if v is not None:
+                    upd_fields["embedding"] = to_blob(v)
+                db.update("memory_items", "id", dup["id"], upd_fields)
             else:
                 _insert_item(self.id, "fact", f, vec=v, importance=0.65, session_id=ev.session_id, ts=ev.ts)
 
@@ -381,117 +432,237 @@ class V1ChatGPTMemory(MemoryStrategy):
         _edit_or_delete(self.id, item_id, content)
 
 
-# =================================================================== V2 · Claude 式（Markdown 记忆文件 + memory 工具）
-MEMORY_TOOL_SPEC = ToolSpec(
-    name="memory",
-    description="读写 _memories/ 目录下的 Markdown 记忆文件（command: view | create | str_replace | insert | delete | rename）。",
-    parameters={
-        "type": "object",
-        "properties": {
-            "command": {"type": "string", "enum": ["view", "create", "str_replace", "insert", "delete", "rename"]},
-            "path": {"type": "string", "description": "相对 _memories/ 的文件路径，例如 learner_profile.md"},
-            "file_text": {"type": "string"},
-            "old_str": {"type": "string"},
-            "new_str": {"type": "string"},
-            "insert_line": {"type": "integer"},
-            "new_path": {"type": "string"},
-        },
-        "required": ["command"],
-    },
-)
+# =================================================================== 独立物理存储（迁出 Vault，与普通笔记与实验室完全隔离）
+def memory_v6_dir() -> Path:
+    """V6 混合记忆独立物理存储目录（位于 KW_DATA/memory_v6/，绝不混入 KW_VAULT）。"""
+    return config.data_dir() / "memory_v6"
+
+
+def memory_lab_dir(strategy_id: str) -> Path:
+    """Memory Lab 基线策略（如 V2）独立物理存储目录（位于 KW_DATA/memory_lab/<sid>/）。"""
+    sid = re.sub(r"[^a-z0-9_-]", "", str(strategy_id or "v2").lower()) or "v2"
+    return config.data_dir() / "memory_lab" / sid
+
+
+def _strip_memory_frontmatter(raw: str) -> str:
+    txt = (raw or "").replace("\r\n", "\n")
+    if txt.startswith("---\n"):
+        end = txt.find("\n---\n", 4)
+        if end != -1:
+            return txt[end + 5:].lstrip("\n")
+    return txt
+
+
+def migrate_legacy_vault_memories() -> dict[str, int]:
+    """平滑迁移历史遗留的 KW_VAULT/_memories/*.md 到 KW_DATA/memory_v6/，并清理笔记库残留记录。"""
+    legacy_root = config.vault_dir() / "_memories"
+    v6_root = memory_v6_dir()
+    migrated = 0
+    skipped = 0
+    vault_cleaned = 0
+
+    if legacy_root.is_dir():
+        v6_root.mkdir(parents=True, exist_ok=True)
+        for src in sorted(legacy_root.rglob("*.md")):
+            if not src.is_file():
+                continue
+            try:
+                rel = src.relative_to(legacy_root).as_posix()
+                raw = src.read_text(encoding="utf-8", errors="replace")
+                body = _strip_memory_frontmatter(raw)
+                dst = (v6_root / rel).resolve()
+                if not dst.is_relative_to(v6_root.resolve()):
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                target_rel = rel
+                target_dst = dst
+                if dst.exists():
+                    existing_txt = dst.read_text(encoding="utf-8", errors="replace")
+                    if existing_txt.strip() == body.strip():
+                        # 内容完全一致：安全跳过重复写入后再清理旧路径
+                        skipped += 1
+                    elif existing_txt.strip():
+                        # 冲突保护：绝不丢弃内容不同的旧文件，改存非冲突副本后再移除 Vault 旧文件
+                        idx = 1
+                        while True:
+                            alt_name = f"{dst.stem}.migrated-{idx}{dst.suffix}"
+                            alt_dst = (dst.parent / alt_name).resolve()
+                            if not alt_dst.exists():
+                                target_dst = alt_dst
+                                target_rel = alt_dst.relative_to(v6_root.resolve()).as_posix()
+                                break
+                            idx += 1
+                        target_dst.write_text(body, encoding="utf-8")
+                        migrated += 1
+                        _insert_item("v6", "file", body, key=target_rel)
+                    else:
+                        target_dst.write_text(body, encoding="utf-8")
+                        migrated += 1
+                        existing = db.q1("SELECT id FROM memory_items WHERE strategy='v6' AND kind='file' AND key=?", (target_rel,))
+                        if existing:
+                            db.update("memory_items", "id", existing["id"], {"content": body, "updated": db.now()})
+                        else:
+                            _insert_item("v6", "file", body, key=target_rel)
+                else:
+                    target_dst.write_text(body, encoding="utf-8")
+                    migrated += 1
+                    existing = db.q1("SELECT id FROM memory_items WHERE strategy='v6' AND kind='file' AND key=?", (target_rel,))
+                    if existing:
+                        db.update("memory_items", "id", existing["id"], {"content": body, "updated": db.now()})
+                    else:
+                        _insert_item("v6", "file", body, key=target_rel)
+                src.unlink(missing_ok=True)
+                vault_cleaned += 1
+            except OSError:
+                continue
+        # 清理空的历史 _memories 目录树
+        for d in sorted(legacy_root.rglob("*"), reverse=True):
+            if d.is_dir():
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+        try:
+            legacy_root.rmdir()
+        except OSError:
+            pass
+
+    # 清理 SQLite 普通笔记/全文/向量/链接/知识网概念表中任何历史 _memories/ 残留行
+    with db.tx() as c:
+        for tbl, col in (
+            ("notes", "path"),
+            ("notes_fts", "path"),
+            ("note_embeddings", "path"),
+            ("note_links", "src"),
+            ("note_links", "dst_path"),
+            ("concepts", "note_path"),
+        ):
+            try:
+                c.execute(f"DELETE FROM {tbl} WHERE {col} LIKE '_memories/%' OR {col} = '_memories'")
+            except Exception as e:  # noqa: BLE001
+                log.warning("清理历史 _memories 表项失败 (%s.%s): %s", tbl, col, e)
+    return {"migrated": migrated, "skipped": skipped, "vault_cleaned": vault_cleaned}
 
 
 def _safe_mem_path(rel: str | None) -> str:
     p = (rel or "").strip().replace("\\", "/").lstrip("/")
     if p.startswith("_memories/"):
         p = p[len("_memories/"):]
-    if ".." in p.split("/"):
+    if not p:
+        return ""
+    if ".." in p.split("/") or ":" in p.split("/")[0]:
         raise ValueError("非法记忆文件路径")
-    if p and not p.endswith(".md"):
+    if not p.endswith(".md"):
         p += ".md"
-    return f"_memories/{p}" if p else "_memories"
+    return p
 
 
-class V2ClaudeFiles(MemoryStrategy):
-    id = "v2"
-    name = "V2 · Claude 式（记忆文件 + 工具读写）"
-    description = "把记忆存为笔记库 _memories/ 下的标准 Markdown 文件，AI 可用 memory 工具增删改查，用户也可直接编辑。"
+class _IsolatedMemoryFileStore:
+    """将 Markdown 记忆文件持久化在 KW_DATA 独立目录下，绝不写入 KW_VAULT，且按 strategy_id 完全隔离。"""
 
-    def _vault(self):
-        try:
-            from ..vault import store
-            return store
-        except ImportError:
-            return None
+    def __init__(self, strategy_id: str, root_fn: Callable[[], Path]) -> None:
+        self.strategy_id = strategy_id
+        self._root_fn = root_fn
 
-    def _read_file(self, rel: str) -> str | None:
-        vp = _safe_mem_path(rel)
-        st = self._vault()
-        if st:
-            n = st.read_note(vp)
-            return n["body"] if n else None
-        r = db.q1("SELECT content FROM memory_items WHERE strategy='v2' AND key=?", (vp,))
+    def root(self) -> Path:
+        return self._root_fn()
+
+    def _abs(self, rel: str) -> tuple[str, Path]:
+        clean = _safe_mem_path(rel)
+        if not clean:
+            raise ValueError("记忆文件路径不能为空")
+        base = self.root().resolve()
+        target = (base / clean).resolve()
+        if not target.is_relative_to(base):
+            raise ValueError("非法记忆文件路径")
+        return clean, target
+
+    def read_file(self, rel: str) -> str | None:
+        clean, target = self._abs(rel)
+        if target.is_file():
+            return target.read_text(encoding="utf-8", errors="replace")
+        r = db.q1(
+            "SELECT content FROM memory_items WHERE strategy=? AND kind='file' AND (key=? OR key=?)",
+            (self.strategy_id, clean, f"_memories/{clean}"),
+        )
         return r["content"] if r else None
 
-    def _write_file(self, rel: str, body: str) -> str:
-        vp = _safe_mem_path(rel)
-        st = self._vault()
-        if st:
-            st.write_note(vp, body=body, frontmatter={"type": "memory", "strategy": "v2"}, origin="ai")
-        existing = db.q1("SELECT id FROM memory_items WHERE strategy='v2' AND key=?", (vp,))
+    def write_file(self, rel: str, body: str) -> str:
+        clean, target = self._abs(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, target)
+        existing = db.q1(
+            "SELECT id FROM memory_items WHERE strategy=? AND kind='file' AND (key=? OR key=?)",
+            (self.strategy_id, clean, f"_memories/{clean}"),
+        )
         if existing:
-            db.update("memory_items", "id", existing["id"], {"content": body, "updated": db.now()})
+            db.update("memory_items", "id", existing["id"], {"key": clean, "content": body, "updated": db.now()})
         else:
-            _insert_item("v2", "file", body, key=vp)
-        return vp
+            _insert_item(self.strategy_id, "file", body, key=clean)
+        return clean
 
-    def _list_files(self) -> list[dict[str, Any]]:
-        st = self._vault()
+    def delete_file(self, rel: str) -> None:
+        clean, target = self._abs(rel)
+        if target.is_file():
+            target.unlink(missing_ok=True)
+        db.exec(
+            "DELETE FROM memory_items WHERE strategy=? AND kind='file' AND (id=? OR key=? OR key=?)",
+            (self.strategy_id, rel, clean, f"_memories/{clean}"),
+        )
+
+    def list_files(self) -> list[dict[str, Any]]:
         files: dict[str, dict[str, Any]] = {}
-        if st:
-            for n in st.list_notes("_memories"):
-                note = st.read_note(n["path"])
-                files[n["path"]] = {"id": n["path"], "kind": "file", "key": n["path"],
-                                    "content": (note or {}).get("body", ""), "updated": n.get("mtime")}
-        for r in _list_items("v2", kind="file"):
-            files.setdefault(r["key"], {"id": r["key"], "kind": "file", "key": r["key"],
-                                        "content": r["content"], "updated": r["updated"]})
+        base = self.root()
+        if base.is_dir():
+            for fp in sorted(base.rglob("*.md")):
+                if not fp.is_file():
+                    continue
+                try:
+                    rel = fp.relative_to(base).as_posix()
+                    content = fp.read_text(encoding="utf-8", errors="replace")
+                    mtime = fp.stat().st_mtime
+                    files[rel] = {
+                        "id": rel,
+                        "kind": "file",
+                        "key": rel,
+                        "content": content,
+                        "updated": mtime,
+                    }
+                except OSError:
+                    continue
+        for r in _list_items(self.strategy_id, kind="file"):
+            k = _safe_mem_path(r.get("key") or "") or str(r.get("id") or "")
+            if k:
+                files.setdefault(k, {
+                    "id": k,
+                    "kind": "file",
+                    "key": k,
+                    "content": r["content"],
+                    "updated": r["updated"],
+                })
         return list(files.values())
 
-    async def ingest(self, ev: LearningEvent) -> None:
-        if ev.kind == "message" and ev.role == "assistant":
-            return
-        text = _event_text(ev).strip()
-        if not text:
-            return
-        data = await llm_for("memory").json(EXTRACT_PROMPT.format(kind=ev.kind, text=truncate_tokens(text, 600)),
-                                            purpose="mem_extract", default={"facts": []})
-        facts = [str(f).strip() for f in ((data or {}).get("facts") or []) if str(f).strip()]
-        if not facts and ev.kind == "session_end":
-            facts = [f"会话总结：{text[:120]}"]
-        if not facts:
-            return
-        cur = self._read_file("learner_profile.md") or "# 学习者记忆档案\n\n## 记录\n"
-        lines = [ln for ln in cur.splitlines() if ln.strip()]
-        for f in facts:
-            # 若已有同一知识点的旧难点记录而新事实表示已掌握，追加更新标记
-            lines.append(f"- [{ev.ts[:10]}] {f}")
-        if len(lines) > 60:
-            lines = lines[:3] + lines[-55:]
-        body = "\n".join(lines) + "\n"
-        # 后台自动写入保持在硬预算内，避免撑爆静态冻结块
-        while len(body) > V2_MEMORY_CHAR_LIMIT and len(lines) > 4:
-            lines.pop(2)
-            body = "\n".join(lines) + "\n"
-        self._write_file("learner_profile.md", body)
+    def clear_files(self) -> None:
+        base = self.root()
+        if base.is_dir():
+            for fp in sorted(base.rglob("*"), reverse=True):
+                try:
+                    if fp.is_file():
+                        fp.unlink(missing_ok=True)
+                    elif fp.is_dir():
+                        fp.rmdir()
+                except OSError:
+                    pass
+        db.exec("DELETE FROM memory_items WHERE strategy=? AND kind='file'", (self.strategy_id,))
 
-    async def retrieve(self, query: str, budget: int = 1200, session_id: str | None = None) -> ContextPack:
-        files = self._list_files()
+    def retrieve_files(self, query: str, budget: int = 1200) -> tuple[str, list[dict[str, Any]]]:
+        files = self.list_files()
         if not files:
-            return ContextPack(self.id, "记忆目录 _memories/ 当前为空（可用 memory 工具创建）。", [], 18, [MEMORY_TOOL_SPEC])
+            return "", []
         dir_listing = "记忆文件目录：" + "、".join(f["key"] for f in files)
-        # 按相关性挑行与文件
-        q_terms = set(re.findall(r"[\u4e00-\u9fff]{2,4}|[a-z0-9]{2,}", query.lower()))
+        q_terms = set(re.findall(r"[\u4e00-\u9fff]{2,4}|[a-z0-9]{2,}", (query or "").lower()))
         snippets: list[tuple[float, dict[str, Any], str]] = []
         for f in files:
             matched_lines = []
@@ -508,7 +679,7 @@ class V2ClaudeFiles(MemoryStrategy):
             snippets.append((total_sc, f, body))
         snippets.sort(key=lambda x: -x[0])
         parts = [dir_listing]
-        items = []
+        items: list[dict[str, Any]] = []
         used = count_tokens(dir_listing)
         for sc, f, body in snippets:
             block = f"### {f['key']}\n{truncate_tokens(body, max(80, budget // 2))}"
@@ -518,50 +689,40 @@ class V2ClaudeFiles(MemoryStrategy):
             parts.append(block)
             used += t
             items.append({"id": f["key"], "kind": "file", "content": body, "score": round(sc, 2)})
-        text = truncate_tokens("\n\n".join(parts), budget)
-        return ContextPack(self.id, text, items, count_tokens(text), [MEMORY_TOOL_SPEC])
+        return truncate_tokens("\n\n".join(parts), budget), items
 
-    def frozen_snapshot(self, max_chars: int = FROZEN_SNAPSHOT_CHAR_LIMIT) -> tuple[str, list[str]]:
-        files = self._list_files()
+    def frozen_file_entries(self, max_chars: int = FROZEN_SNAPSHOT_CHAR_LIMIT, limit: int = 3) -> list[tuple[str, str]]:
+        files = self.list_files()
         if not files:
-            return "", []
+            return []
         files.sort(key=lambda f: (0 if "learner_profile" in f["key"] else 1, f["key"]))
         entries: list[tuple[str, str]] = []
-        for f in files[:3]:
+        for f in files[:limit]:
             body = str(f.get("content") or "").strip()
             if not body:
                 continue
             entries.append((f["key"], f"### {f['key']}\n{body[:min(900, max_chars)]}"))
-        return _pack_frozen_lines(entries, max_chars=max_chars)
-
-    def inspect(self) -> list[dict[str, Any]]:
-        return self._list_files()
-
-    def edit(self, item_id: str, content: str | None) -> None:
-        vp = _safe_mem_path(item_id)
-        st = self._vault()
-        if content is None:
-            if st and st.read_note(vp):
-                st.delete_note(vp)
-            db.exec("DELETE FROM memory_items WHERE strategy='v2' AND (id=? OR key=?)", (item_id, vp))
-        else:
-            self._write_file(vp, content)
-
-    def clear(self) -> None:
-        st = self._vault()
-        if st:
-            for n in st.list_notes("_memories"):
-                try:
-                    st.delete_note(n["path"])
-                except Exception:  # noqa: BLE001
-                    pass
-        super().clear()
+        return entries
 
     async def call_tool(self, name: str, args: dict[str, Any]) -> str:
         if name != "memory":
             return f"未知工具: {name}"
         cmd = args.get("command")
         path = args.get("path") or ""
+
+        def _guardrail_err(target_path: str, candidate_text: str = "", new_target: str = "") -> str | None:
+            try:
+                from ..learn.learner import check_memory_tool_write_guardrail
+                ok, _code, msg = check_memory_tool_write_guardrail(
+                    str(cmd or ""),
+                    target_path,
+                    content=candidate_text,
+                    new_path=new_target,
+                )
+                return None if ok else msg
+            except Exception:  # noqa: BLE001 - Fail-Closed：护栏异常时默认拒绝写入
+                log.exception("memory 工具写前护栏执行异常，按 Fail-Closed 拒绝写入")
+                return "代码级写前护栏校验异常，已按安全默认拒绝写入。"
 
         def _budget_err(target_path: str, candidate: str) -> str | None:
             n_chars = len(candidate)
@@ -575,59 +736,167 @@ class V2ClaudeFiles(MemoryStrategy):
 
         if cmd == "view":
             if not path or path.strip("/") in ("", "_memories"):
-                files = self._list_files()
+                files = self.list_files()
                 return (
                     "记忆文件（单文件上限 " + str(V2_MEMORY_CHAR_LIMIT) + " 字）：\n"
                     + "\n".join(f"- {f['key']} ({len(f['content'])}/{V2_MEMORY_CHAR_LIMIT} 字)" for f in files)
                     if files
                     else "目录为空"
                 )
-            txt = self._read_file(path)
+            txt = self.read_file(path)
             if txt is None:
                 return f"文件不存在: {path}"
             return f"[{_safe_mem_path(path)} · {len(txt)}/{V2_MEMORY_CHAR_LIMIT} 字]\n{txt}"
         if cmd == "create":
             new_body = args.get("file_text") or ""
-            err = _budget_err(path or "notes.md", new_body)
+            target = path or "notes.md"
+            gerr = _guardrail_err(target, new_body)
+            if gerr:
+                return gerr
+            err = _budget_err(target, new_body)
             if err:
                 return err
-            vp = self._write_file(path or "notes.md", new_body)
+            vp = self.write_file(target, new_body)
             return f"已创建 {vp}（{len(new_body)}/{V2_MEMORY_CHAR_LIMIT} 字）"
         if cmd == "str_replace":
-            txt = self._read_file(path)
+            txt = self.read_file(path)
             if txt is None:
                 return f"文件不存在: {path}"
             old = args.get("old_str") or ""
             if old not in txt:
                 return "未找到要替换的文本"
             updated = txt.replace(old, args.get("new_str") or "", 1)
+            gerr = _guardrail_err(path, updated)
+            if gerr:
+                return gerr
             err = _budget_err(path, updated)
             if err:
                 return err
-            self._write_file(path, updated)
+            self.write_file(path, updated)
             return f"已更新 {_safe_mem_path(path)}（{len(updated)}/{V2_MEMORY_CHAR_LIMIT} 字）"
         if cmd == "insert":
-            txt = self._read_file(path) or ""
+            txt = self.read_file(path) or ""
             lines = txt.splitlines()
             idx = max(0, min(len(lines), int(args.get("insert_line") or len(lines))))
             lines.insert(idx, args.get("new_str") or args.get("file_text") or "")
             updated = "\n".join(lines) + "\n"
+            gerr = _guardrail_err(path, updated)
+            if gerr:
+                return gerr
             err = _budget_err(path, updated)
             if err:
                 return err
-            self._write_file(path, updated)
+            self.write_file(path, updated)
             return f"已插入到 {_safe_mem_path(path)}（{len(updated)}/{V2_MEMORY_CHAR_LIMIT} 字）"
         if cmd == "delete":
-            self.edit(path, None)
+            gerr = _guardrail_err(path)
+            if gerr:
+                return gerr
+            self.delete_file(path)
             return f"已删除 {_safe_mem_path(path)}"
         if cmd == "rename":
-            txt = self._read_file(path)
+            new_target = args.get("new_path") or "renamed.md"
+            txt = self.read_file(path)
             if txt is None:
                 return f"文件不存在: {path}"
-            new_vp = self._write_file(args.get("new_path") or "renamed.md", txt)
-            self.edit(path, None)
+            gerr = _guardrail_err(path, txt, new_target=new_target)
+            if gerr:
+                return gerr
+            new_vp = self.write_file(new_target, txt)
+            self.delete_file(path)
             return f"已重命名为 {new_vp}"
         return f"未知 command: {cmd}"
+
+
+# =================================================================== V2 · Claude 式（Markdown 记忆文件 + memory 工具）
+MEMORY_TOOL_SPEC = ToolSpec(
+    name="memory",
+    description="读写独立记忆空间下的 Markdown 记忆文件（command: view | create | str_replace | insert | delete | rename）；严禁用于修改或覆盖教学习惯锁定与顶层教学模式。",
+    parameters={
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "enum": ["view", "create", "str_replace", "insert", "delete", "rename"]},
+            "path": {"type": "string", "description": "相对独立记忆空间的文件路径，例如 study_facts.md"},
+            "file_text": {"type": "string"},
+            "old_str": {"type": "string"},
+            "new_str": {"type": "string"},
+            "insert_line": {"type": "integer"},
+            "new_path": {"type": "string"},
+        },
+        "required": ["command"],
+    },
+)
+
+
+class V2ClaudeFiles(MemoryStrategy):
+    id = "v2"
+    name = "V2 · Claude 式（记忆文件 + 工具读写）"
+    description = "实验室基线：把记忆存为独立目录 KW_DATA/memory_lab/v2/ 下的 Markdown 文件，与普通笔记库和日常 V6 记忆物理隔离。"
+
+    def __init__(self) -> None:
+        self._files = _IsolatedMemoryFileStore("v2", lambda: memory_lab_dir("v2"))
+
+    def _read_file(self, rel: str) -> str | None:
+        return self._files.read_file(rel)
+
+    def _write_file(self, rel: str, body: str) -> str:
+        return self._files.write_file(rel, body)
+
+    def _list_files(self) -> list[dict[str, Any]]:
+        return self._files.list_files()
+
+    async def ingest(self, ev: LearningEvent) -> None:
+        if ev.kind == "message" and ev.role == "assistant":
+            return
+        text = _event_text(ev).strip()
+        if not text:
+            return
+        data = await llm_for("memory").json(EXTRACT_PROMPT.format(kind=ev.kind, text=truncate_tokens(text, 600)),
+                                            purpose="mem_extract", default={"facts": []})
+        facts = [str(f).strip() for f in ((data or {}).get("facts") or []) if str(f).strip()]
+        if not facts and ev.kind == "session_end":
+            facts = [f"会话总结：{text[:120]}"]
+        if not facts:
+            return
+        cur = self._read_file("study_facts.md") or "# 学习者记忆档案\n\n## 记录\n"
+        lines = [ln for ln in cur.splitlines() if ln.strip()]
+        for f in facts:
+            lines.append(f"- [{ev.ts[:10]}] {f}")
+        if len(lines) > 60:
+            lines = lines[:3] + lines[-55:]
+        body = "\n".join(lines) + "\n"
+        while len(body) > V2_MEMORY_CHAR_LIMIT and len(lines) > 4:
+            lines.pop(2)
+            body = "\n".join(lines) + "\n"
+        self._write_file("study_facts.md", body)
+
+    async def retrieve(self, query: str, budget: int = 1200, session_id: str | None = None) -> ContextPack:
+        text, items = self._files.retrieve_files(query, budget=budget)
+        if not text:
+            return ContextPack(self.id, "独立记忆目录当前为空（可用 memory 工具创建）。", [], 18, [MEMORY_TOOL_SPEC])
+        return ContextPack(self.id, text, items, count_tokens(text), [MEMORY_TOOL_SPEC])
+
+    def frozen_snapshot(self, max_chars: int = FROZEN_SNAPSHOT_CHAR_LIMIT) -> tuple[str, list[str]]:
+        entries = self._files.frozen_file_entries(max_chars=max_chars, limit=3)
+        if not entries:
+            return "", []
+        return _pack_frozen_lines(entries, max_chars=max_chars)
+
+    def inspect(self) -> list[dict[str, Any]]:
+        return self._files.list_files()
+
+    def edit(self, item_id: str, content: str | None) -> None:
+        if content is None:
+            self._files.delete_file(item_id)
+        else:
+            self._files.write_file(item_id, content)
+
+    def clear(self) -> None:
+        self._files.clear_files()
+        super().clear()
+
+    async def call_tool(self, name: str, args: dict[str, Any]) -> str:
+        return await self._files.call_tool(name, args)
 
 
 # =================================================================== V3 · MemGPT / Letta 分层自管理记忆
@@ -701,19 +970,17 @@ class V3MemGPTHierarchical(MemoryStrategy):
         text = _event_text(ev).strip()
         if not text:
             return
-        vec = (await embed_texts([text]))[0]
-        _insert_item("v3", "recall", text, key=ev.role or ev.kind, vec=vec, importance=0.5,
+        r_vecs = await _maybe_real_embed([text])
+        _insert_item("v3", "recall", text, key=ev.role or ev.kind, vec=r_vecs[0] if r_vecs else None, importance=0.5,
                      session_id=ev.session_id, ts=ev.ts)
         if ev.role == "assistant":
             return
         # 提取关键学习者更新写入 core / archival
         data = await llm_for("memory").json(EXTRACT_PROMPT.format(kind=ev.kind, text=truncate_tokens(text, 600)),
                                             purpose="mem_extract", default={"facts": []})
-        for f in ((data or {}).get("facts") or []):
-            fs = str(f).strip()
-            if not fs:
-                continue
-            fv = (await embed_texts([fs]))[0]
+        facts = [str(f).strip() for f in ((data or {}).get("facts") or []) if str(f).strip()]
+        f_vecs = await _maybe_real_embed(facts) if facts else []
+        for fs, fv in zip(facts, f_vecs):
             _insert_item("v3", "archival", fs, vec=fv, importance=0.75, session_id=ev.session_id, ts=ev.ts)
             blocks = self._ensure_core()
             target = "goal" if any(k in fs for k in ("目标", "考研", "考试", "计划")) else "learner"
@@ -751,8 +1018,8 @@ class V3MemGPTHierarchical(MemoryStrategy):
         older = recalls[6:]
         summary = await _distill_older_entries([r["content"] for r in older[:15]], prefix="阶段整理摘要")
         if summary:
-            vec = (await embed_texts([summary]))[0]
-            _insert_item("v3", "archival", summary, vec=vec, importance=0.8)
+            s_vecs = await _maybe_real_embed([summary])
+            _insert_item("v3", "archival", summary, vec=s_vecs[0] if s_vecs else None, importance=0.8)
         for r in older:
             db.exec("DELETE FROM memory_items WHERE id=?", (r["id"],))
         return {"strategy": self.id, "consolidated": len(older)}
@@ -776,25 +1043,46 @@ class V3MemGPTHierarchical(MemoryStrategy):
 
     async def call_tool(self, name: str, args: dict[str, Any]) -> str:
         blocks = self._ensure_core()
+
+        def _guard_v3(txt: str) -> str | None:
+            try:
+                from ..learn.learner import check_dialogue_memory_guardrail
+                ok_g, _code, msg_g = check_dialogue_memory_guardrail(txt)
+                return None if ok_g else msg_g
+            except Exception:  # noqa: BLE001 - Fail-Closed
+                log.exception("V3 记忆工具写前护栏异常，按 Fail-Closed 拒绝写入")
+                return "代码级写前护栏校验异常，已按安全默认拒绝写入。"
+
         if name == "core_memory_append":
             b = args.get("block", "learner")
+            add_txt = args.get("content") or ""
+            gerr = _guard_v3(add_txt)
+            if gerr:
+                return gerr
             cur = blocks.get(b, {}).get("content", "")
-            candidate = (cur + "\n" + (args.get("content") or "")).strip()
+            candidate = (cur + "\n" + add_txt).strip()
             ok, msg = self._set_core(b, candidate, strict_budget=True)
             return f"已追加到核心块 {b}（{msg}）" if ok else msg
         if name == "core_memory_replace":
             b = args.get("block", "learner")
+            new_c = args.get("new_content") or ""
+            gerr = _guard_v3(new_c)
+            if gerr:
+                return gerr
             cur = blocks.get(b, {}).get("content", "")
             old_c = args.get("old_content") or ""
             if old_c and old_c not in cur:
                 return f"未在核心块 {b} 中找到要替换的片段。"
-            candidate = cur.replace(old_c, args.get("new_content") or "", 1) if old_c else (args.get("new_content") or "")
+            candidate = cur.replace(old_c, new_c, 1) if old_c else new_c
             ok, msg = self._set_core(b, candidate, strict_budget=True)
             return f"已更新核心块 {b}（{msg}）" if ok else msg
         if name == "archival_insert":
             c = (args.get("content") or "").strip()
-            v = (await embed_texts([c]))[0]
-            _insert_item("v3", "archival", c, vec=v, importance=0.8)
+            gerr = _guard_v3(c)
+            if gerr:
+                return gerr
+            a_vecs = await _maybe_real_embed([c])
+            _insert_item("v3", "archival", c, vec=a_vecs[0] if a_vecs else None, importance=0.8)
             return "已写入归档记忆"
         if name == "archival_search":
             hits = await _rank_items(args.get("query") or "", _list_items("v3", kind="archival"), k=int(args.get("k") or 5))
@@ -813,11 +1101,30 @@ TRIPLE_PROMPT = """请将下面的学习事件抽取为三元组 (s, p, o)。
 
 EXCLUSIVE_PREDS = {
     "掌握": {"卡住", "不会", "薄弱"},
-    "卡住": {"掌握"},
+    "已掌握": {"卡住", "不会", "薄弱"},
+    "卡住": {"掌握", "已掌握"},
     "目标": {"目标"},
 }
 
 _PARAM_TOPIC_STEMS = ("每天", "每日", "每周", "时长", "分钟", "小时", "目标", "考试", "考研", "进度")
+
+
+def _same_concept_object(old_o: str, new_o: str) -> bool:
+    """精准判定两个三元组宾语是否指代同一概念，防止单字/短词子串（如「图」与「图论」）误判冲突。"""
+    a = str(old_o or "").strip().casefold()
+    b = str(new_o or "").strip().casefold()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) < 2:
+        return False
+    if len(short) / max(1, len(long_)) < 0.65:
+        return False
+    if short.isascii() and long_.isascii():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(short)}(?![a-z0-9])", long_))
+    return short in long_
 
 
 def _is_triple_conflict(p: str, old_p: str, old_o: str, new_o: str) -> bool:
@@ -825,7 +1132,7 @@ def _is_triple_conflict(p: str, old_p: str, old_o: str, new_o: str) -> bool:
     if old_o == new_o and old_p == p:
         return False
     if old_p in EXCLUSIVE_PREDS.get(p, set()):
-        if old_o == new_o or old_o in new_o or new_o in old_o or (p == "目标" and old_p == "目标"):
+        if _same_concept_object(old_o, new_o) or (p == "目标" and old_p == "目标"):
             return True
     # 同谓词参数化数值变更（如“每天学习75分钟”改为“每天学习30分钟”）
     if old_p == p and any(ch.isdigit() for ch in old_o) and any(ch.isdigit() for ch in new_o):
@@ -852,7 +1159,7 @@ class V4TemporalGraph(MemoryStrategy):
             return
         active = _list_items("v4", kind="triple", active_only=True)
         texts = [f"{t['s']} {t['p']} {t['o']}" for t in triples]
-        vecs = await embed_texts(texts)
+        vecs = await _maybe_real_embed(texts)
         for t, desc, v in zip(triples, texts, vecs):
             s, p, o = str(t["s"]).strip(), str(t["p"]).strip(), str(t["o"]).strip()
             key = f"{s}|{p}|{o}"
@@ -985,26 +1292,43 @@ class V5AMemZettelkasten(MemoryStrategy):
         ctx = str(meta.get("context") or text[:100])
         kws = [str(x) for x in (meta.get("keywords") or [])][:6]
         tags = [str(x) for x in (meta.get("tags") or [])][:4]
-        vec = (await embed_texts([f"{text} {' '.join(kws)} {ctx}"]))[0]
+        c_vecs = await _maybe_real_embed([f"{text} {' '.join(kws)} {ctx}"])
+        vec = c_vecs[0] if c_vecs else None
         old_cards = _list_items("v5", kind="card")
         linked_ids: list[str] = []
         if old_cards:
-            embs = [from_blob(c.get("embedding")) for c in old_cards]
-            valid_pairs = [(c, e) for c, e in zip(old_cards, embs) if e is not None and len(e) == len(vec)]
-            if valid_pairs:
-                mat = np.stack([e for _, e in valid_pairs])
-                for idx, sim in top_k_cosine(vec, mat, k=min(2, len(valid_pairs))):
-                    if sim >= 0.25:
-                        oc = valid_pairs[idx][0]
-                        linked_ids.append(oc["id"])
-                        om = oc.get("meta") or {}
-                        evo = await llm_for("memory").json(
-                            EVOLVE_PROMPT.format(old_text=oc["content"][:200], old_ctx=om.get("context", ""), new_text=text[:200]),
-                            purpose="mem_evolve", default={"context": om.get("context", "")})
-                        om["context"] = (evo or {}).get("context") or om.get("context", "")
-                        om_links = list(dict.fromkeys((om.get("links") or [])))
-                        om["links"] = om_links  # 稍后补新卡 id
-                        db.update("memory_items", "id", oc["id"], {"meta": config.dumps(om), "updated": ev.ts})
+            matched_old: list[dict[str, Any]] = []
+            if vec is not None:
+                embs = [from_blob(c.get("embedding")) for c in old_cards]
+                valid_pairs = [(c, e) for c, e in zip(old_cards, embs) if e is not None and len(e) == len(vec)]
+                if valid_pairs:
+                    mat = np.stack([e for _, e in valid_pairs])
+                    for idx, sim in top_k_cosine(vec, mat, k=min(2, len(valid_pairs))):
+                        if sim >= 0.25:
+                            matched_old.append(valid_pairs[idx][0])
+            else:
+                new_tokens = set(re.findall(r"[\u4e00-\u9fff]{2}|[a-z0-9]{2,}", f"{text} {' '.join(kws)} {ctx}".lower()))
+                kw_hits: list[tuple[float, dict[str, Any]]] = []
+                for oc in old_cards:
+                    om = oc.get("meta") or {}
+                    old_str = f"{oc.get('content', '')} {' '.join(om.get('keywords') or [])} {om.get('context', '')}".lower()
+                    old_tokens = set(re.findall(r"[\u4e00-\u9fff]{2}|[a-z0-9]{2,}", old_str))
+                    if new_tokens and old_tokens:
+                        ov = len(new_tokens & old_tokens) / max(1, min(len(new_tokens), len(old_tokens)))
+                        if ov >= 0.22:
+                            kw_hits.append((ov, oc))
+                kw_hits.sort(key=lambda x: -x[0])
+                matched_old = [oc for _, oc in kw_hits[:2]]
+            for oc in matched_old:
+                linked_ids.append(oc["id"])
+                om = oc.get("meta") or {}
+                evo = await llm_for("memory").json(
+                    EVOLVE_PROMPT.format(old_text=oc["content"][:200], old_ctx=om.get("context", ""), new_text=text[:200]),
+                    purpose="mem_evolve", default={"context": om.get("context", "")})
+                om["context"] = (evo or {}).get("context") or om.get("context", "")
+                om_links = list(dict.fromkeys((om.get("links") or [])))
+                om["links"] = om_links  # 稍后补新卡 id
+                db.update("memory_items", "id", oc["id"], {"meta": config.dumps(om), "updated": ev.ts})
         new_id = _insert_item("v5", "card", text, meta={"keywords": kws, "tags": tags, "context": ctx, "links": linked_ids},
                               vec=vec, importance=0.7, session_id=ev.session_id, ts=ev.ts)
         for lid in linked_ids:
@@ -1157,13 +1481,11 @@ class V5AMemZettelkasten(MemoryStrategy):
 # =================================================================== V6 · 混合式（推荐默认）
 class V6Hybrid(MemoryStrategy):
     id = "v6"
-    name = "V6 · 混合式（画像 + 时序图谱 + 知识网 + 错题）"
-    description = "融合可编辑核心画像、时序状态图谱、知识网紧凑子图、FSRS 错题记忆与情节摘要，按预算分配。"
+    name = "V6 · 混合式（日常唯一默认 · 物理隔离）"
+    description = "融合可编辑核心画像、时序状态图谱、独立记忆文件（KW_DATA/memory_v6/）、知识网与 FSRS 错题记忆，与普通笔记和 V0–V5 实验室完全隔离。"
 
     def __init__(self) -> None:
-        self._v4 = V4TemporalGraph()
-        self._v1 = V1ChatGPTMemory()
-        self._v2 = V2ClaudeFiles()
+        self._files = _IsolatedMemoryFileStore("v6", memory_v6_dir)
 
     async def ingest(self, ev: LearningEvent) -> None:
         if ev.kind == "message" and ev.role == "assistant":
@@ -1171,18 +1493,37 @@ class V6Hybrid(MemoryStrategy):
         text = _event_text(ev).strip()
         if not text or _is_noisy_memory_text(text):
             return
+        # 代码级写前护栏：拦截试图通过对话内容注入长期记忆以解锁锁定习惯或篡改顶层 L1 教学模式的越权指令
+        try:
+            from ..learn.learner import check_dialogue_memory_guardrail
+            ok_dlg, _code_dlg, _msg_dlg = check_dialogue_memory_guardrail(text)
+            if not ok_dlg:
+                return
+        except Exception:  # noqa: BLE001 - Fail-Closed
+            log.exception("V6 对话记忆写前护栏异常，跳过持久化")
+            return
         # 存一份本策略自身的可编辑状态/情节条目 + 时序三元组（仅抽取学习者真实发言与事件，不被助手长回复污染）
         data = await llm_for("memory").json(TRIPLE_PROMPT.format(text=truncate_tokens(text, 500)),
                                             purpose="mem_triples", default={"triples": []})
-        triples = [
-            t for t in ((data or {}).get("triples") or [])
-            if isinstance(t, dict) and t.get("s") and t.get("p") and t.get("o")
-            and not _is_noisy_memory_text(f"{t.get('s')} {t.get('p')} {t.get('o')}")
-        ]
+        triples = []
+        for t in ((data or {}).get("triples") or []):
+            if not (isinstance(t, dict) and t.get("s") and t.get("p") and t.get("o")):
+                continue
+            t_str = f"{t.get('s')} {t.get('p')} {t.get('o')}"
+            if _is_noisy_memory_text(t_str):
+                continue
+            try:
+                from ..learn.learner import check_dialogue_memory_guardrail
+                ok_t, _, _ = check_dialogue_memory_guardrail(t_str)
+                if not ok_t:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            triples.append(t)
         active = _list_items("v6", kind="triple", active_only=True)
         if triples:
             texts = [f"{t['s']} {t['p']} {t['o']}" for t in triples]
-            vecs = await embed_texts(texts)
+            vecs = await _maybe_real_embed(texts)
             for t, desc, v in zip(triples, texts, vecs):
                 s, p, o = str(t["s"]).strip(), str(t["p"]).strip(), str(t["o"]).strip()
                 key = f"{s}|{p}|{o}"
@@ -1202,8 +1543,8 @@ class V6Hybrid(MemoryStrategy):
         recent_eps = _list_items("v6", kind="episode", limit=12)
         if any(str(r.get("content") or "").strip().casefold() == ep_text.casefold() for r in recent_eps):
             return
-        vec = (await embed_texts([ep_text]))[0]
-        _insert_item("v6", "episode", ep_text, vec=vec, importance=0.65,
+        ep_vecs = await _maybe_real_embed([ep_text])
+        _insert_item("v6", "episode", ep_text, vec=ep_vecs[0] if ep_vecs else None, importance=0.65,
                      session_id=ev.session_id, ts=ev.ts)
 
     async def _retrieve_core(
@@ -1292,13 +1633,13 @@ class V6Hybrid(MemoryStrategy):
             if ep_lines:
                 sections.append("[近期记录]\n" + "\n".join(ep_lines))
 
-        # 5) 合并 V2 显式记忆文件摘要（仅当存在未被冻结进静态前缀的记忆文件时拼入）
+        # 5) 合并 V6 自身独立记忆文件摘要（物理位于 KW_DATA/memory_v6/，与 V2 实验室完全隔离）
         try:
-            v2_pack = await self._v2.retrieve(query, budget=min(280, max(120, budget // 4)))
-            fresh_v2_items = [it for it in (v2_pack.items or []) if it.get("id") not in excl]
-            if fresh_v2_items and v2_pack.text:
-                sections.append(f"[手动记忆文件]\n{v2_pack.text}")
-                items.extend(fresh_v2_items)
+            f_text, f_items = self._files.retrieve_files(query, budget=min(280, max(120, budget // 4)))
+            fresh_f_items = [it for it in (f_items or []) if it.get("id") not in excl]
+            if fresh_f_items and f_text:
+                sections.append(f"[手动记忆文件]\n{f_text}")
+                items.extend(fresh_f_items)
         except Exception:  # noqa: BLE001
             pass
 
@@ -1329,12 +1670,7 @@ class V6Hybrid(MemoryStrategy):
         for r in triples[:12]:
             entries.append((r["id"], f"- ({r['content']}) [当前]"))
         try:
-            v2_files = self._v2._list_files()
-            v2_files.sort(key=lambda f: (0 if "learner_profile" in f["key"] else 1, f["key"]))
-            for f in v2_files[:2]:
-                body = str(f.get("content") or "").strip()
-                if body:
-                    entries.append((f["key"], f"### {f['key']}\n{body[:700]}"))
+            entries.extend(self._files.frozen_file_entries(max_chars=700, limit=2))
         except Exception:  # noqa: BLE001
             pass
         return _pack_frozen_lines(entries, max_chars=max_chars)
@@ -1364,8 +1700,8 @@ class V6Hybrid(MemoryStrategy):
             older = eps[12:]
             summary = await _distill_older_entries([r["content"] for r in older[:12]], prefix="阶段学习回顾")
             if summary:
-                vec = (await embed_texts([summary]))[0]
-                _insert_item("v6", "episode", summary, vec=vec, importance=0.75)
+                s_vecs = await _maybe_real_embed([summary])
+                _insert_item("v6", "episode", summary, vec=s_vecs[0] if s_vecs else None, importance=0.75)
             for r in older:
                 db.exec("DELETE FROM memory_items WHERE id=?", (r["id"],))
             consolidated += len(older)
@@ -1398,15 +1734,58 @@ class V6Hybrid(MemoryStrategy):
         return {"strategy": self.id, "consolidated": consolidated}
 
     def inspect(self) -> list[dict[str, Any]]:
-        return [{"id": r["id"], "kind": r["kind"] if not r.get("valid_to") else f"{r['kind']}:expired",
-                 "content": r["content"], "valid_to": r.get("valid_to"), "updated": r["updated"]}
-                for r in _list_items("v6")]
+        disk_files = {f["key"]: f for f in self._files.list_files()}
+        out: list[dict[str, Any]] = []
+        seen_file_keys: set[str] = set()
+        for r in _list_items("v6"):
+            if r.get("kind") == "file":
+                k = _safe_mem_path(r.get("key") or "") or r["id"]
+                seen_file_keys.add(k)
+                disk_f = disk_files.get(k)
+                out.append({
+                    "id": r["id"],
+                    "kind": "file",
+                    "key": k,
+                    "content": disk_f["content"] if disk_f is not None else r["content"],
+                    "valid_to": r.get("valid_to"),
+                    "updated": disk_f["updated"] if disk_f is not None else r["updated"],
+                })
+                continue
+            out.append({
+                "id": r["id"],
+                "kind": r["kind"] if not r.get("valid_to") else f"{r['kind']}:expired",
+                "key": r.get("key"),
+                "content": r["content"],
+                "valid_to": r.get("valid_to"),
+                "updated": r["updated"],
+            })
+        for k, f in disk_files.items():
+            if k not in seen_file_keys:
+                out.append(f)
+        return out
 
     def edit(self, item_id: str, content: str | None) -> None:
+        row = db.q1("SELECT id, kind, key FROM memory_items WHERE strategy='v6' AND (id=? OR key=?)", (item_id, item_id))
+        if (row and row.get("kind") == "file") or str(item_id).endswith(".md"):
+            target = (row.get("key") if row else item_id) or item_id
+            if content is None:
+                exists_on_disk = self._files.read_file(target) is not None
+                if not row and not exists_on_disk:
+                    raise ValueError(f"记忆条目不存在: {item_id}")
+                self._files.delete_file(target)
+                if row:
+                    db.exec("DELETE FROM memory_items WHERE id=?", (row["id"],))
+            else:
+                self._files.write_file(target, content)
+            return
         _edit_or_delete("v6", item_id, content)
 
+    def clear(self) -> None:
+        self._files.clear_files()
+        super().clear()
+
     async def call_tool(self, name: str, args: dict[str, Any]) -> str:
-        return await self._v2.call_tool(name, args)
+        return await self._files.call_tool(name, args)
 
 
 # =================================================================== 注册表（支持外挂插件/外部记忆服务注册）
@@ -1455,8 +1834,15 @@ def get_strategy(sid: str | None) -> MemoryStrategy:
     return s
 
 
-def list_strategies() -> list[dict[str, str]]:
+def list_strategies() -> list[dict[str, Any]]:
     return [
-        {"id": s.id, "name": s.name, "description": s.description, "builtin": s.id in BUILTIN_STRATEGY_IDS}
+        {
+            "id": s.id,
+            "name": s.name,
+            "description": s.description,
+            "builtin": s.id in BUILTIN_STRATEGY_IDS,
+            "role": "primary" if s.id == "v6" else ("lab_baseline" if s.id in BUILTIN_STRATEGY_IDS else "plugin"),
+            "daily_default": s.id == "v6",
+        }
         for s in STRATEGIES.values()
     ]

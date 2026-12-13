@@ -1001,15 +1001,21 @@ class _ChatInspectorPanel {
      </div>
 
      <div>
-      <div style="font-weight:600;font-size:13px;margin-bottom:6px">4. 长期学习记忆关联策略</div>
-      <select class="input" id="tuneMemSel">
-       ${this.meta.strategies
-        .map((m) => {
-         const sub = MEM_PLAIN_LABELS[m.id] || (m.description || '').slice(0, 30);
-         return `<option value="${esc(m.id)}" ${m.id === curMem ? 'selected' : ''}>${esc(m.id.toUpperCase())} — ${esc(sub)}</option>`;
-        })
-        .join('')}
-      </select>
+      <div style="font-weight:600;font-size:13px;margin-bottom:6px">4. 长期学习记忆策略（日常默认 V6 独立隔离空间）</div>
+      ${(() => {
+       const dailyStrats = (this.meta.strategies || []).filter((m) => m.id === 'v6' || m.role === 'plugin' || m.builtin === false);
+       const list = dailyStrats.length ? dailyStrats : [{ id: 'v6', name: 'V6 · 混合式', description: '日常唯一生效的 V6 混合记忆（独立物理隔离空间）' }];
+       const effMem = list.some((m) => m.id === curMem) ? curMem : 'v6';
+       return `<select class="input" id="tuneMemSel">
+        ${list
+         .map((m) => {
+          const sub = MEM_PLAIN_LABELS[m.id] || (m.description || '').slice(0, 30);
+          return `<option value="${esc(m.id)}" ${m.id === effMem ? 'selected' : ''}>${esc(m.id.toUpperCase())} — ${esc(sub)}</option>`;
+         })
+         .join('')}
+       </select>
+       <div class="tiny" style="margin-top:5px;color:var(--ink-3)">日常对话统一采用物理隔离的 V6 混合记忆；V0–V5 仅作为设置 → 记忆实验室中的基线对照策略。</div>`;
+      })()}
       ${
        st.messages.length
         ? `<label class="switch" style="margin-top:8px;font-size:12px">

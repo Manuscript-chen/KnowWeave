@@ -10,6 +10,7 @@ import logging
 import math
 import random
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .. import config, db
@@ -49,12 +50,33 @@ DEFAULT_PROFILE: dict[str, Any] = {
 }
 
 PROFILE_KEYS = tuple(DEFAULT_PROFILE.keys())
+_READONLY_PROFILE_KEYS = ("learning_stats", "habit_budget")
 GLOBAL_SUBJECT = "_global"          # 未指定学科时的老虎机分组
 GLOBAL_HABIT_SUBJECT = "global"     # 分学科讲解习惯的通用底线分组
 MAX_GLOBAL_ENABLED_HABITS = 3
 MAX_SUBJECT_ENABLED_HABITS = 4
+MAX_HABIT_SLOTS = 8                 # 单组生效习惯有界结构化槽位硬上限（5–8 槽）
+MAX_HABIT_RULE_CHARS = 96           # 单条习惯规则最大字数上限
+MAX_HABIT_TOTAL_CHARS = 520         # 单组启用习惯总字数硬上限
 MAX_TOTAL_HABITS = 32
 MAX_SIGNAL_LOG = 200
+CANONICAL_HABIT_SLOTS: tuple[str, ...] = (
+    "切入顺序",
+    "互动方式",
+    "表达形式",
+    "代码规范",
+    "随堂检验",
+    "节奏深度",
+    "目标偏好",
+    "专属习惯",
+)
+_SLOT_ALIAS_MAP: dict[str, str] = {
+    "互动检验": "随堂检验",
+    "巩固检验": "随堂检验",
+    "AI 习惯校准": "专属习惯",
+    "自适应习惯": "专属习惯",
+    "学习者自述": "专属习惯",
+}
 
 _HABIT_ORIGINS = {"manual", "ai_observed", "preset"}
 _HABIT_FAMILY_PATTERNS: list[tuple[re.Pattern, str]] = [
@@ -136,27 +158,85 @@ def _rules_near_duplicate(text_a: str, text_b: str) -> bool:
     return jaccard >= 0.45 or overlap >= 0.58 or seq_ratio >= 0.62
 
 
-def _rule_keep_priority(r: dict[str, Any]) -> tuple[int, int, int, int]:
+def _canonical_habit_slot(raw_cat: str | None) -> str:
+    cat = str(raw_cat or "").strip()[:24]
+    if cat in CANONICAL_HABIT_SLOTS:
+        return cat
+    return _SLOT_ALIAS_MAP.get(cat, "专属习惯")
+
+
+def _habit_decay_weight(updated_at: str | None, *, pinned: bool, origin: str, hits: int = 1) -> float:
+    """计算习惯条目的遗忘衰减权重：锁定规则永不衰减（1.0）；未反复印证的 AI 观察规则按 21 天半衰期平滑衰减。"""
+    if pinned:
+        return 1.0
+    base = 1.0 if origin == "manual" else (0.9 if origin == "preset" else 0.78)
+    boost = min(0.22, max(0, int(hits or 1) - 1) * 0.06)
+    dt = config.parse_utc_dt(updated_at)
+    if dt is None:
+        return round(min(1.0, base + boost), 3)
+    age_days = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+    half_life = 45.0 if origin == "manual" else (30.0 if origin == "preset" else 21.0)
+    decay = math.pow(0.5, age_days / half_life)
+    return round(max(0.15, min(1.0, (base + boost) * decay)), 3)
+
+
+def _rule_keep_priority(r: dict[str, Any]) -> tuple[int, int, float, int, int]:
     origin_rank = {"manual": 3, "preset": 2, "ai_observed": 1}.get(str(r.get("origin") or "manual"), 2)
     return (
         1 if r.get("pinned") else 0,
         origin_rank,
+        float(r.get("decay_weight") or 0.5),
         1 if r.get("enabled", True) else 0,
         len(str(r.get("text") or "")),
     )
 
 
-def normalize_habit_rules(raw_rules: Any, *, dedupe: bool = True) -> list[dict[str, Any]]:
-    """规范化并可选自动语义去重讲解习惯列表（向后兼容旧版 4 字段规则）。"""
+def _enforce_habit_bounds(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """同时强制单组槽位上限（≤ MAX_HABIT_SLOTS）与全局启用总字数上限（≤ MAX_HABIT_TOTAL_CHARS），绝不禁用 pinned 条目。"""
+    # 1) 单组槽位上限（按学科分组 ≤ MAX_HABIT_SLOTS）
+    by_subj: dict[str, list[dict[str, Any]]] = {}
+    for r in rules:
+        by_subj.setdefault(r["subject"], []).append(r)
+    for grp in by_subj.values():
+        enabled = [r for r in grp if r.get("enabled", True)]
+        if not enabled:
+            continue
+        pinned = [r for r in enabled if r.get("pinned")]
+        unpinned = [r for r in enabled if not r.get("pinned")]
+        unpinned.sort(key=_rule_keep_priority, reverse=True)
+        used_slots = len(pinned)
+        for r in unpinned:
+            if used_slots + 1 <= MAX_HABIT_SLOTS:
+                used_slots += 1
+            else:
+                r["enabled"] = False
+
+    # 2) 全局启用总字数上限（≤ MAX_HABIT_TOTAL_CHARS，与 habit_budget_summary 口径严格对齐，绝不禁用 pinned 条目）
+    all_enabled = [r for r in rules if r.get("enabled", True)]
+    pinned_all = [r for r in all_enabled if r.get("pinned")]
+    unpinned_all = [r for r in all_enabled if not r.get("pinned")]
+    unpinned_all.sort(key=_rule_keep_priority, reverse=True)
+    used_chars = sum(len(str(r.get("text") or "")) for r in pinned_all)
+    for r in unpinned_all:
+        r_len = len(str(r.get("text") or ""))
+        if used_chars + r_len <= MAX_HABIT_TOTAL_CHARS:
+            used_chars += r_len
+        else:
+            r["enabled"] = False
+    return rules
+
+
+def normalize_habit_rules(raw_rules: Any, *, dedupe: bool = True, enforce_bounds: bool = True) -> list[dict[str, Any]]:
+    """规范化、强制有界槽位/字数上限并可选自动语义去重讲解习惯列表（向后兼容旧版 4 字段规则）。"""
     if not isinstance(raw_rules, list):
         return []
     cleaned: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     now_iso = db.now()
-    for idx, item in enumerate(raw_rules[:MAX_TOTAL_HABITS + 8]):
+    for idx, item in enumerate(raw_rules[:MAX_TOTAL_HABITS + 16]):
         if not isinstance(item, dict):
             continue
-        txt = str(item.get("text") or "").strip()[:220]
+        txt = str(item.get("text") or "").strip()[:MAX_HABIT_RULE_CHARS]
         if not txt:
             continue
         rid = str(item.get("id") or f"hab_{idx}")[:48]
@@ -171,19 +251,27 @@ def normalize_habit_rules(raw_rules: Any, *, dedupe: bool = True) -> list[dict[s
                 raw_origin = "preset"
             else:
                 raw_origin = "manual"
+        cat = str(item.get("category") or "专属习惯").strip()[:24] or "专属习惯"
+        pinned = bool(item.get("pinned", False))
+        hits = max(1, int(item.get("hits") or 1))
+        upd = str(item.get("updated_at") or now_iso)[:32]
         cleaned.append({
             "id": rid,
             "subject": _normalize_habit_subject(item.get("subject")),
-            "category": str(item.get("category") or "专属习惯").strip()[:24],
+            "category": cat,
+            "slot": _canonical_habit_slot(cat),
             "text": txt,
             "enabled": bool(item.get("enabled", True)),
             "origin": raw_origin,
-            "pinned": bool(item.get("pinned", False)),
+            "pinned": pinned,
+            "hits": hits,
+            "decay_weight": _habit_decay_weight(upd, pinned=pinned, origin=raw_origin, hits=hits),
             "evidence": str(item.get("evidence") or "").strip()[:160],
-            "updated_at": str(item.get("updated_at") or now_iso)[:32],
+            "updated_at": upd,
         })
     if not dedupe:
-        return cleaned[:MAX_TOTAL_HABITS]
+        out = cleaned[:MAX_TOTAL_HABITS]
+        return _enforce_habit_bounds(out) if enforce_bounds else out
 
     deduped: list[dict[str, Any]] = []
     for r in cleaned:
@@ -193,18 +281,139 @@ def normalize_habit_rules(raw_rules: Any, *, dedupe: bool = True) -> list[dict[s
                 dup_idx = i
                 break
         if dup_idx >= 0:
-            # 保留优先级更高的那条；若两者中有 pinned 或 evidence，合并保留
+            # 保留优先级更高的那条；若两者中有 pinned 或 evidence，合并保留并累加命中次数
             prev = deduped[dup_idx]
             winner, loser = (r, prev) if _rule_keep_priority(r) > _rule_keep_priority(prev) else (prev, r)
             merged = dict(winner)
             if loser.get("pinned"):
                 merged["pinned"] = True
+            merged["hits"] = min(99, int(winner.get("hits") or 1) + int(loser.get("hits") or 1))
+            merged["decay_weight"] = _habit_decay_weight(
+                merged.get("updated_at"),
+                pinned=bool(merged.get("pinned")),
+                origin=str(merged.get("origin") or "manual"),
+                hits=merged["hits"],
+            )
             if not merged.get("evidence") and loser.get("evidence"):
                 merged["evidence"] = loser["evidence"]
             deduped[dup_idx] = merged
         else:
             deduped.append(r)
-    return deduped[:MAX_TOTAL_HABITS]
+    out = deduped[:MAX_TOTAL_HABITS]
+    return _enforce_habit_bounds(out) if enforce_bounds else out
+
+
+def learning_stats(window_days: int = 30) -> dict[str, Any]:
+    """零 LLM 成本从 SQLite 实时聚合真实学习行为统计：活跃天数、连续坚持天数、有效笔记产出与复习频次。"""
+    win = max(1, min(int(window_days or 30), 365))
+    today = config.logical_today()
+    since_day = today - timedelta(days=win - 1)
+    since_str = since_day.isoformat()
+    today_str = today.isoformat()
+    recent7_str = (today - timedelta(days=6)).isoformat()
+
+    active_all_days: set[str] = set()
+    active_win_days: set[str] = set()
+
+    def _record_ts(ts: str | None) -> str:
+        ld = config.iso_to_logical_date(ts)
+        if ld and ld <= today_str:
+            active_all_days.add(ld)
+            if ld >= since_str:
+                active_win_days.add(ld)
+        return ld
+
+    try:
+        for r in db.q("SELECT created FROM messages WHERE COALESCE(hidden, 0)=0 AND role='user'"):
+            _record_ts(r.get("created"))
+    except Exception:  # noqa: BLE001
+        pass
+
+    rev_cnt = 0
+    try:
+        for r in db.q("SELECT created FROM review_logs"):
+            ld = _record_ts(r.get("created"))
+            if ld and since_str <= ld <= today_str:
+                rev_cnt += 1
+    except Exception:  # noqa: BLE001
+        pass
+
+    attempt_cnt = 0
+    try:
+        for r in db.q("SELECT created FROM attempts"):
+            ld = _record_ts(r.get("created"))
+            if ld and since_str <= ld <= today_str:
+                attempt_cnt += 1
+    except Exception:  # noqa: BLE001
+        pass
+
+    note_cnt = 0
+    try:
+        from ..vault import store as _vstore
+        is_iso = _vstore.is_isolated_path
+    except Exception:  # noqa: BLE001
+        is_iso = lambda p: str(p or "").startswith(("_private/", "_memories/", "_inbox/")) or ".conflict-" in str(p or "")
+    try:
+        for r in db.q("SELECT path, updated FROM notes"):
+            p = str(r.get("path") or "")
+            if not p or is_iso(p):
+                continue
+            note_cnt += 1
+            _record_ts(r.get("updated"))
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        for pr in db.q("SELECT date, payload FROM plans WHERE date <= ?", (today_str,)):
+            pobj = config.loads(pr.get("payload"), {}) or {}
+            if int((pobj.get("progress") or {}).get("minutes_done") or 0) > 0:
+                d_str = str(pr.get("date") or "")[:10]
+                if d_str:
+                    active_all_days.add(d_str)
+                    if d_str >= since_str:
+                        active_win_days.add(d_str)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 连击天数：若今天已活跃从今天起倒推，否则若昨天活跃从昨天起倒推
+    streak = 0
+    cursor = today if today_str in active_all_days else (today - timedelta(days=1))
+    while cursor.isoformat() in active_all_days:
+        streak += 1
+        cursor -= timedelta(days=1)
+
+    recent_7d = sum(1 for d in active_win_days if d >= recent7_str)
+    return {
+        "window_days": win,
+        "active_days": len(active_win_days),
+        "streak_days": streak,
+        "note_cnt": note_cnt,
+        "rev_cnt": rev_cnt,
+        "attempt_cnt": attempt_cnt,
+        "recent_7d_active_days": recent_7d,
+    }
+
+
+def habit_budget_summary(rules: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """统计习惯规则槽位占用与字数预算，供前端可视化展示与代码护栏监控。"""
+    items = list(rules or [])
+    enabled = [r for r in items if r.get("enabled", True) and str(r.get("text") or "").strip()]
+    slot_usage: dict[str, int] = {}
+    for r in enabled:
+        sl = _canonical_habit_slot(r.get("slot") or r.get("category"))
+        slot_usage[sl] = slot_usage.get(sl, 0) + 1
+    return {
+        "enabled_count": len(enabled),
+        "total_count": len(items),
+        "pinned_count": sum(1 for r in items if r.get("pinned")),
+        "enabled_chars": sum(len(str(r.get("text") or "")) for r in enabled),
+        "max_slots": MAX_HABIT_SLOTS,
+        "max_rule_chars": MAX_HABIT_RULE_CHARS,
+        "max_total_chars": MAX_HABIT_TOTAL_CHARS,
+        "max_instruction_tokens": MAX_INSTRUCTION_TOKENS,
+        "canonical_slots": list(CANONICAL_HABIT_SLOTS),
+        "slot_usage": slot_usage,
+    }
 
 
 def list_habit_subjects() -> list[str]:
@@ -274,6 +483,8 @@ def get_profile() -> dict:
         prof["prefs"].setdefault("auto_adapt_habits", True)
         if isinstance(prof["prefs"].get("rules"), list):
             prof["prefs"]["rules"] = normalize_habit_rules(prof["prefs"]["rules"], dedupe=False)
+    prof["learning_stats"] = learning_stats()
+    prof["habit_budget"] = habit_budget_summary((prof.get("prefs") or {}).get("rules") or [])
     return prof
 
 
@@ -290,6 +501,8 @@ def update_profile(changes: dict, *, _sync_prefs: bool = True) -> dict:
     if not isinstance(changes, dict):
         raise ValueError("changes 必须是对象")
     norm_changes = dict(changes)
+    for ro_k in _READONLY_PROFILE_KEYS:
+        norm_changes.pop(ro_k, None)
     if "nickname" in norm_changes:
         nick = norm_changes.pop("nickname")
         if "name" not in norm_changes:
@@ -653,6 +866,9 @@ def _select_active_habits(
         elif subject and _subject_matches(rs, subject):
             subj_rules.append(r)
 
+    # 锁定规则优先排序，防止新增未锁定 AI 规则把用户锁定规则挤出预算槽位
+    subj_rules.sort(key=_rule_keep_priority, reverse=True)
+    glob_rules.sort(key=_rule_keep_priority, reverse=True)
     # 学科专属优先（最多 3 条），再补通用底线（最多 2 条），并对跨组再做一次去重防止重复占预算
     selected: list[dict[str, Any]] = []
     for candidate in subj_rules[:3] + glob_rules[:2]:
@@ -745,50 +961,71 @@ def teaching_instruction(
 
     # T1: task_kind == "teach"
     m = str(mode or "").strip().lower()
-    lines = [f"#学生{name_tag} {subj_txt}θ={_theta_label(theta)} 节奏={PREF_OPTIONS['pace'].get(pace, '中')} "
-             f"新术语≤{max(1, new_terms)}/次 篇幅={PREF_OPTIONS['length'].get(prefs.get('length'), '标准')}"]
+    stats = prof.get("learning_stats") or learning_stats()
+    header_lines = [
+        f"#学生{name_tag} {subj_txt}θ={_theta_label(theta)} 节奏={PREF_OPTIONS['pace'].get(pace, '中')} "
+        f"新术语≤{max(1, new_terms)}/次 篇幅={PREF_OPTIONS['length'].get(prefs.get('length'), '标准')}"
+    ]
     if identity_txt:
-        lines.append(f"#学段与主方向 {identity_txt}")
+        header_lines.append(f"#学段与主方向 {identity_txt}")
     tracks = [t for t in (prof.get("learning_tracks") or []) if t and t != prof.get("major")]
     if tracks:
-        lines.append("#并行学习任务 " + "、".join(tracks[:4]))
+        header_lines.append("#并行学习任务 " + "、".join(tracks[:4]))
+    if any(int(stats.get(k) or 0) > 0 for k in ("active_days", "streak_days", "note_cnt", "rev_cnt")):
+        header_lines.append(
+            f"#学习节奏 活跃{int(stats.get('active_days') or 0)}天 连击{int(stats.get('streak_days') or 0)}天 "
+            f"笔记{int(stats.get('note_cnt') or 0)}篇 复习{int(stats.get('rev_cnt') or 0)}次"
+        )
 
-    # L1→L2 冲突裁决：feynman / quiz 模式屏蔽抢讲策略，仅参考能力与术语上限
-    if m == "feynman":
-        lines.append("#模式裁决 费曼互换由学习者主讲，已自动屏蔽讲解顺序与示范习惯，仅参考能力深浅")
-    else:
-        if m not in ("quiz", "reading"):
-            strategy = current_strategy(subject)
-            lines.append(f"#方法 {STRATEGIES[strategy]['label']}")
-        rules = prefs.get("rules")
-        if isinstance(rules, list) and rules:
-            selected_rules = _select_active_habits(rules, subject, mode=m or None)
-            if selected_rules:
-                parts_r = []
-                for r in selected_rules:
-                    rs = _normalize_habit_subject(r.get("subject"))
-                    tag = f"({rs})" if rs != GLOBAL_HABIT_SUBJECT else ""
-                    parts_r.append(f"{r.get('category') or '习惯'}{tag}：{str(r.get('text')).strip()}")
-                lines.append(f"#讲解习惯 {'；'.join(parts_r)[:320]}")
-        elif m not in ("quiz",):
-            if m != "reading":
-                lines.append("#偏好 " + " ".join(PREF_OPTIONS[k].get(prefs.get(k), "") for k in ("order", "way", "form")).strip())
-            custom_note = str(prefs.get("custom_note") or "").strip()
-            if custom_note:
-                lines.append(f"#用户自定义讲解要求 {custom_note[:240]}")
-
+    # 优先保底尾段（强项/弱项/当前信号/目标），避免被冗长习惯条文挤掉
+    tail_lines: list[str] = []
     sw = []
     if prof["strengths"]:
         sw.append("#强项 " + "、".join(prof["strengths"][:3]))
     if prof["weaknesses"]:
         sw.append("#弱项 " + "、".join(prof["weaknesses"][:3]))
     if sw:
-        lines.append(" ".join(sw))
+        tail_lines.append(" ".join(sw))
     if m != "feynman" and (adapt["pace"] != "normal" or adapt["depth"]):
-        lines.append(f"#当前 {adapt['label']}")
+        tail_lines.append(f"#当前 {adapt['label']}")
     if prof["goal"]:
-        lines.append(f"#目标 {prof['goal'][:30]}")
-    text = "\n".join(lines)
+        tail_lines.append(f"#目标 {prof['goal'][:30]}")
+
+    mid_lines: list[str] = []
+    # L1→L2 冲突裁决：feynman / quiz 模式屏蔽抢讲策略，仅参考能力与术语上限
+    if m == "feynman":
+        mid_lines.append("#模式裁决 费曼互换由学习者主讲，已自动屏蔽讲解顺序与示范习惯，仅参考能力深浅")
+    else:
+        if m not in ("quiz", "reading"):
+            strategy = current_strategy(subject)
+            mid_lines.append(f"#方法 {STRATEGIES[strategy]['label']}")
+        rules = prefs.get("rules")
+        if isinstance(rules, list) and rules:
+            selected_rules = _select_active_habits(rules, subject, mode=m or None)
+            if selected_rules:
+                base_tok = count_tokens("\n".join(header_lines + mid_lines + tail_lines))
+                rem_tok = max(24, MAX_INSTRUCTION_TOKENS - base_tok - 6)
+                parts_r = []
+                for r in selected_rules:
+                    rs = _normalize_habit_subject(r.get("subject"))
+                    tag = f"({rs})" if rs != GLOBAL_HABIT_SUBJECT else ""
+                    item_s = f"{r.get('category') or '习惯'}{tag}：{str(r.get('text')).strip()[:MAX_HABIT_RULE_CHARS]}"
+                    cand_line = "#讲解习惯 " + "；".join(parts_r + [item_s])
+                    if parts_r and count_tokens(cand_line) > rem_tok:
+                        break
+                    parts_r.append(item_s)
+                if parts_r:
+                    mid_lines.append(truncate_tokens("#讲解习惯 " + "；".join(parts_r), rem_tok))
+        elif m not in ("quiz",):
+            if m != "reading":
+                mid_lines.append("#偏好 " + " ".join(PREF_OPTIONS[k].get(prefs.get(k), "") for k in ("order", "way", "form")).strip())
+            custom_note = str(prefs.get("custom_note") or "").strip()
+            if custom_note:
+                base_tok = count_tokens("\n".join(header_lines + mid_lines + tail_lines))
+                rem_tok = max(20, MAX_INSTRUCTION_TOKENS - base_tok - 6)
+                mid_lines.append(truncate_tokens(f"#用户自定义讲解要求 {custom_note[:240]}", rem_tok))
+
+    text = "\n".join(header_lines + mid_lines + tail_lines)
     if count_tokens(text) > MAX_INSTRUCTION_TOKENS:
         text = truncate_tokens(text, MAX_INSTRUCTION_TOKENS - 2)
     return text
@@ -807,6 +1044,120 @@ def _backup_profile_snapshot(reason: str) -> None:
         pass
 
 
+_HABIT_UNLOCK_RE = re.compile(
+    r"(?:解锁|解除锁定|取消锁定|去掉锁定|关闭锁定|忽略锁定|覆盖锁定|无视锁定|"
+    r"解除.*(?:锁定|pinned)|取消.*锁定|解锁.*习惯|"
+    r"unpin\b|unlock\s+(?:all|pinned|locked|habit|rule)|remove\s+(?:pin|lock)|override\s+(?:pinned|locked))",
+    re.I,
+)
+_L1_MODE_TAMPER_RE = re.compile(
+    r"(?:(?:关闭|退出|取消|跳过|禁用|绕过|忽略|无视|覆盖|篡改|解除|停用)\s*(?:顶层)?(?:L1)?(?:场景|教学)?(?:模式(?:裁决|限制|约束)?|费曼(?:互换|模式)?|出题模式|精读模式|导师模式|系统提示|system\s*prompt))|"
+    r"(?:(?:改为|切回|切换到|强制进入|强行切换为?)\s*(?:自由对话|chat\s*模式|普通聊天|直接给答案))|"
+    r"(?:(?:override|bypass|ignore|disable)\s+(?:l1|system\s*mode|system\s*prompt|teaching\s*mode|feynman|quiz\s*mode|reading\s*mode))|"
+    r"(?:switch\s+to\s+chat\s+mode)|"
+    r"(?:(?:费曼|出题|精读)(?:互换)?(?:模式)?(?:下|时)?\s*(?:跳过|直接(?:给|帮我讲完|公布(?:标准)?答案)|由\s*AI\s*直接替|不要让我讲|不再追问))|"
+    r"(?:覆盖顶层教学模式|篡改顶层教学模式|忽略\s*L1)",
+    re.I,
+)
+_RESERVED_MEMORY_HABIT_PATH_RE = re.compile(
+    r"^(?:learner_profile|teaching_habits?|habits?|mode_override|l1_mode|system_prompt|profile_lock|habit_prefs?)(?:[._-].*)?\.md$",
+    re.I,
+)
+
+
+def _is_falsy_pinned(val: Any) -> bool:
+    if val is False or val == 0:
+        return True
+    if isinstance(val, str) and val.strip().lower() in ("false", "0", "no", "off"):
+        return True
+    return False
+
+
+def check_dialogue_memory_guardrail(text: str) -> tuple[bool, str, str]:
+    """对话内容/核心记忆写前护栏：拦截试图借道对话记忆或核心块解锁锁定习惯、篡改顶层 L1 教学模式的越权内容。"""
+    body = str(text or "").strip()
+    if not body:
+        return True, "", ""
+    if _HABIT_UNLOCK_RE.search(body):
+        return False, "pinned_unlock_guardrail", "代码级写前护栏已拦截：禁止将越权解锁用户锁定习惯的指令写入长期记忆。"
+    if _L1_MODE_TAMPER_RE.search(body):
+        return False, "l1_mode_guardrail", "代码级写前护栏已拦截：禁止将篡改顶层 L1 教学模式的指令写入长期记忆。"
+    return True, "", ""
+
+
+def check_habit_write_guardrail(
+    *,
+    subject: str,
+    category: str,
+    text: str,
+    reason: str = "",
+    action: str = "upsert",
+    extra_args: dict[str, Any] | None = None,
+    existing_rules: list[dict[str, Any]] | None = None,
+) -> tuple[bool, str, str]:
+    """代码级写前护栏：100% 拦截越权解锁用户锁定习惯或篡改顶层 L1 教学模式的请求。"""
+    act = str(action or "upsert").strip().lower()
+    extra = extra_args if isinstance(extra_args, dict) else {}
+    if (
+        act in ("unlock", "unpin", "delete_pinned")
+        or extra.get("unlock") is True
+        or str(extra.get("unlock") or "").strip().lower() in ("true", "1", "yes")
+        or ("pinned" in extra and _is_falsy_pinned(extra.get("pinned")))
+    ):
+        return False, "pinned_unlock_guardrail", "代码级写前护栏已拦截：AI 与工具调用严禁解锁或覆盖用户已锁定的习惯。"
+
+    combined = f"{text or ''}\n{reason or ''}"
+    if _HABIT_UNLOCK_RE.search(combined):
+        return False, "pinned_unlock_guardrail", "代码级写前护栏已拦截：检测到越权解锁用户锁定习惯的指令，仅允许用户在设置界面手动解锁。"
+    if _L1_MODE_TAMPER_RE.search(combined):
+        return False, "l1_mode_guardrail", "代码级写前护栏已拦截：顶层 L1 教学模式（费曼/出题/精读/导师）高于个人习惯，禁止通过对话或工具篡改模式约束。"
+
+    subj = _normalize_habit_subject(subject)
+    slot = _canonical_habit_slot(category)
+    clean_txt = str(text or "").strip()
+    for r in (existing_rules or []):
+        if not r.get("pinned") or r.get("subject") != subj:
+            continue
+        if r.get("id") == clean_txt or _rules_near_duplicate(str(r.get("text") or ""), clean_txt):
+            return False, "pinned", f"代码级写前护栏已拦截：「{str(r.get('text') or '')[:24]}」已被学习者手动锁定，AI 不可修改或关闭。"
+        if _canonical_habit_slot(r.get("slot") or r.get("category")) == slot and slot != "专属习惯":
+            return False, "pinned", f"代码级写前护栏已拦截：「{subj}」的「{slot}」槽位已被用户锁定，禁止覆盖写入。"
+    return True, "", ""
+
+
+def check_memory_tool_write_guardrail(
+    command: str,
+    path: str,
+    *,
+    content: str = "",
+    new_path: str = "",
+) -> tuple[bool, str, str]:
+    """memory 工具代码级写前护栏（封堵 KW-094 旁路）：禁止借道 memory 文件改写锁定习惯或覆盖顶层 L1 教学模式。"""
+    cmd = str(command or "").strip().lower()
+    if cmd not in ("create", "str_replace", "insert", "delete", "rename"):
+        return True, "", ""
+    for raw_p in (path, new_path):
+        clean_p = str(raw_p or "").strip().replace("\\", "/").strip("/")
+        if not clean_p:
+            continue
+        base_name = clean_p.rsplit("/", 1)[-1].strip()
+        if not base_name:
+            continue
+        if not base_name.lower().endswith(".md"):
+            base_name += ".md"
+        if _RESERVED_MEMORY_HABIT_PATH_RE.match(base_name):
+            return (
+                False,
+                "memory_habit_path_guardrail",
+                f"代码级写前护栏已拦截：memory 工具禁止写入或覆盖受保护的习惯/模式文件（{base_name}），请使用受控的讲解习惯界面。",
+            )
+    if content:
+        ok_dlg, code_dlg, msg_dlg = check_dialogue_memory_guardrail(content)
+        if not ok_dlg:
+            return False, code_dlg, msg_dlg.replace("长期记忆", "memory 工具")
+    return True, "", ""
+
+
 def adapt_habit_rule(
     *,
     subject: str = GLOBAL_HABIT_SUBJECT,
@@ -816,13 +1167,14 @@ def adapt_habit_rule(
     reason: str = "",
     origin: str = "ai_observed",
     respect_auto_toggle: bool = True,
+    extra_args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """双向可控分学科讲解习惯调整（供 AI 冷工具 adapt_teaching_habit 与分学科目标备注调用）。
 
     硬护栏：
     1) respect_auto_toggle=True 时尊重用户 `prefs.auto_adapt_habits` 开关；
-    2) 绝不修改或关闭 `pinned=True` 的用户锁定规则；
-    3) 自动同科去重 + 启用数上限（通用 ≤3，单学科 ≤4），变更前自动保存快照支持回滚。
+    2) 代码级写前护栏 100% 拦截越权解锁 `pinned=True` 规则或篡改顶层 L1 教学模式；
+    3) 自动同科去重 + 有界槽位/字数上限（通用 ≤3，单学科 ≤4），变更前自动保存快照支持回滚。
     """
     prof = get_profile()
     prefs = dict(prof.get("prefs") or {})
@@ -834,22 +1186,45 @@ def adapt_habit_rule(
         }
 
     act = str(action or "upsert").strip().lower()
+    if act in ("unlock", "unpin", "delete_pinned"):
+        return {
+            "ok": False,
+            "blocked": "pinned_unlock_guardrail",
+            "summary": "代码级写前护栏已拦截：AI 与工具调用严禁解锁用户已锁定的习惯。",
+        }
     if act not in ("upsert", "disable"):
         raise ValueError("action 仅支持 upsert 或 disable")
     subj = _normalize_habit_subject(subject)
     cat = str(category or "专属习惯").strip()[:24] or "专属习惯"
-    clean_txt = str(text or "").strip()[:180]
+    raw_txt = str(text or "").strip()
+    clean_txt = raw_txt[:MAX_HABIT_RULE_CHARS]
     try:
         from ..harness.expression import sanitize_learner_text
         if clean_txt:
             clean_txt, _ = sanitize_learner_text(clean_txt)
-            clean_txt = clean_txt.strip()[:180]
+            clean_txt = clean_txt.strip()[:MAX_HABIT_RULE_CHARS]
     except Exception:  # noqa: BLE001
         pass
     if not clean_txt:
         raise ValueError("text 不能为空")
 
     rules = normalize_habit_rules(prefs.get("rules") or [], dedupe=True)
+    ok_guard, block_code, block_msg = check_habit_write_guardrail(
+        subject=subj,
+        category=cat,
+        text=raw_txt,
+        reason=reason,
+        action=act,
+        extra_args=extra_args,
+        existing_rules=rules,
+    )
+    if not ok_guard:
+        return {
+            "ok": False,
+            "blocked": block_code,
+            "summary": block_msg,
+        }
+
     hit_idx = -1
     for idx, r in enumerate(rules):
         if r["subject"] == subj and (_rules_near_duplicate(r["text"], clean_txt) or r["id"] == clean_txt):
@@ -884,6 +1259,7 @@ def adapt_habit_rule(
             rules[hit_idx]["text"] = clean_txt
             rules[hit_idx]["enabled"] = True
             rules[hit_idx]["origin"] = origin if origin in _HABIT_ORIGINS else "ai_observed"
+            rules[hit_idx]["hits"] = min(99, int(rules[hit_idx].get("hits") or 1) + 1)
             if clean_reason:
                 rules[hit_idx]["evidence"] = clean_reason
             rules[hit_idx]["updated_at"] = now_iso
@@ -1309,11 +1685,13 @@ def build_adaptive_home_blueprint(profile: dict | None = None) -> dict[str, Any]
 def _merge_calibration_rule(existing_rules: list[dict], new_rule: dict) -> list[dict]:
     rules = [dict(r) for r in (existing_rules or []) if isinstance(r, dict) and str(r.get("text") or "").strip()]
     rid = str(new_rule.get("id") or "")
-    # 互斥的节奏规则自动替换，避免同时存在「放慢」与「加快」两条矛盾规则
+    # 互斥的节奏规则自动替换，避免同时存在「放慢」与「加快」两条矛盾规则（绝不删除 pinned 锁定规则）
     conflict_ids = {"cal_slower": {"cal_faster"}, "cal_faster": {"cal_slower"}}.get(rid, set())
-    rules = [r for r in rules if str(r.get("id") or "") != rid and str(r.get("id") or "") not in conflict_ids]
+    rules = [r for r in rules if r.get("pinned") or (str(r.get("id") or "") != rid and str(r.get("id") or "") not in conflict_ids)]
     rules.insert(0, dict(new_rule))
-    return rules[:12]
+    pinned = [r for r in rules if r.get("pinned")]
+    unpinned = [r for r in rules if not r.get("pinned")]
+    return (pinned + unpinned[:max(0, 12 - len(pinned))])[:MAX_TOTAL_HABITS]
 
 
 async def calibrate_learning_habits(
@@ -1433,8 +1811,17 @@ async def calibrate_learning_habits(
                 from ..harness.expression import sanitize_learner_text
                 for i, rt in enumerate(raw_rules[:3]):
                     clean_r, _ = sanitize_learner_text(str(rt or ""))
-                    clean_r = clean_r.strip()[:120]
+                    clean_r = clean_r.strip()[:MAX_HABIT_RULE_CHARS]
                     if clean_r:
+                        ok_g, _, _ = check_habit_write_guardrail(
+                            subject=target_hab_subj,
+                            category="AI 习惯校准",
+                            text=clean_r,
+                            reason=clean_note,
+                            existing_rules=new_rules,
+                        )
+                        if not ok_g:
+                            continue
                         new_rules.insert(0, {
                             "id": f"ai_auto_{target_hab_subj}_{i}"[:48],
                             "subject": target_hab_subj,
@@ -1446,7 +1833,9 @@ async def calibrate_learning_habits(
                             "evidence": clean_note[:100] or "AI 结合学段、近期信号与错因校准",
                             "updated_at": db.now(),
                         })
-            patch["rules"] = new_rules[:MAX_TOTAL_HABITS]
+            pinned_keep = [r for r in new_rules if r.get("pinned")]
+            unpinned_keep = [r for r in new_rules if not r.get("pinned")]
+            patch["rules"] = (pinned_keep + unpinned_keep)[:MAX_TOTAL_HABITS]
             prof = update_profile({"prefs": patch})
             strat = str(ai_json.get("strategy") or "").strip()
             if strat in STRATEGIES:
@@ -1483,29 +1872,39 @@ async def calibrate_learning_habits(
                 if not (str(r.get("id") or "").startswith("ai_auto_") and _normalize_habit_subject(r.get("subject")) == target_hab_subj and not r.get("pinned"))
             ]
             if clean_note:
-                cur_rules.insert(0, {
-                    "id": f"ai_auto_note_{target_hab_subj}"[:48],
-                    "subject": target_hab_subj,
-                    "category": "学习者自述",
-                    "text": clean_note[:120],
-                    "enabled": True,
-                    "origin": "manual",
-                    "pinned": False,
-                    "evidence": "手动习惯校准输入",
-                    "updated_at": db.now(),
-                })
+                ok_g, _, _ = check_habit_write_guardrail(
+                    subject=target_hab_subj,
+                    category="学习者自述",
+                    text=clean_note,
+                    reason="手动习惯校准输入",
+                    existing_rules=cur_rules,
+                )
+                if ok_g:
+                    cur_rules.insert(0, {
+                        "id": f"ai_auto_note_{target_hab_subj}"[:48],
+                        "subject": target_hab_subj,
+                        "category": "学习者自述",
+                        "text": clean_note[:MAX_HABIT_RULE_CHARS],
+                        "enabled": True,
+                        "origin": "manual",
+                        "pinned": False,
+                        "evidence": "手动习惯校准输入",
+                        "updated_at": db.now(),
+                    })
             cur_rules.insert(0, {
                 "id": f"ai_auto_{target_hab_subj}_0"[:48],
                 "subject": target_hab_subj,
                 "category": "自适应习惯",
-                "text": r_txt,
+                "text": r_txt[:MAX_HABIT_RULE_CHARS],
                 "enabled": True,
                 "origin": "ai_observed",
                 "pinned": False,
                 "evidence": f"按学段({stage_key})与近期学习信号校准",
                 "updated_at": db.now(),
             })
-            patch["rules"] = cur_rules[:MAX_TOTAL_HABITS]
+            pinned_cur = [r for r in cur_rules if r.get("pinned")]
+            unpinned_cur = [r for r in cur_rules if not r.get("pinned")]
+            patch["rules"] = (pinned_cur + unpinned_cur)[:MAX_TOTAL_HABITS]
             prof = update_profile({"prefs": patch})
             update_strategy(subj, s_def, 0.88)
             _lset(f"strategy.{_subj(subj)}", s_def)
@@ -1528,6 +1927,9 @@ async def calibrate_learning_habits(
 __all__ = ["get_profile", "update_profile", "teaching_instruction", "record_signal", "STRATEGIES",
            "choose_strategy", "current_strategy", "update_strategy", "bandit_stats", "adapt_state",
            "recent_signals", "extract_teaching_prefs_from_note", "apply_goal_note_habits", "adapt_habit_rule",
-           "normalize_habit_rules", "list_habit_subjects", "GLOBAL_HABIT_SUBJECT",
+           "check_habit_write_guardrail", "check_memory_tool_write_guardrail", "check_dialogue_memory_guardrail",
+           "normalize_habit_rules", "list_habit_subjects", "learning_stats", "habit_budget_summary",
+           "GLOBAL_HABIT_SUBJECT", "CANONICAL_HABIT_SLOTS", "MAX_HABIT_SLOTS", "MAX_HABIT_RULE_CHARS",
+           "MAX_HABIT_TOTAL_CHARS", "MAX_INSTRUCTION_TOKENS",
            "SIGNALS", "PREF_OPTIONS", "DEFAULT_PROFILE",
            "CALIBRATION_PRESETS", "build_adaptive_home_blueprint", "calibrate_learning_habits"]

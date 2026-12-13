@@ -94,18 +94,18 @@ async def ingest_item(sid: str, body: IngestIn):
         await strat.ingest(ev)
         return {"ok": True, "items": strat.inspect()}
     except Exception as e:  # noqa: BLE001
-        fb_id = "v0" if sid.lower() == "v6" else "v6"
+        # 实验室基线策略（V0–V5）异常时绝不得落入日常 V6 造成交叉污染，仅回退到隔离的 v0 滑动窗口
+        fb_id = "v0"
         fb_strat = strategies.get_strategy(fb_id)
         try:
             await fb_strat.ingest(ev)
         except Exception:  # noqa: BLE001
-            fb_id = "v0"
-            fb_strat = strategies.get_strategy("v0")
+            pass
         return {
             "ok": True,
             "fallback_from": sid,
             "fallback_to": fb_id,
-            "fallback_reason": f"策略 {sid.upper()} 连接模型失败（{type(e).__name__}），已自动降级为 {fb_id.upper()} 记录。",
+            "fallback_reason": f"策略 {sid.upper()} 连接模型失败（{type(e).__name__}），已自动降级为 {fb_id.upper()} 记录（与日常 V6 完全隔离）。",
             "retryable": True,
             "items": fb_strat.inspect(),
         }

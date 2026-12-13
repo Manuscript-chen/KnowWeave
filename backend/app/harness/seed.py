@@ -8,8 +8,9 @@ DEFAULT_SETTINGS = {
     "max_steps": 6,                    # 单轮最多工具循环步数
     "context_budget": 16000,           # 输入上下文预算（会按模型窗口自动缩放）
     "history_budget_ratio": 0.35,      # 预算中留给对话历史的比例
-    "ai_filter": True,                 # 是否启用 AI 精筛
-    "ai_compress": True,               # 是否启用 AI 压缩
+    "ai_filter": False,                # 日常默认关闭 AI 精筛（零额外 LLM 调用）；精读模式或显式开启时启用
+    "ai_compress": False,              # 日常默认关闭 AI 压缩（零额外 LLM 调用）；精读模式或显式开启时启用
+    "deep_reading": False,             # 显式深度精读开关（开启后在检索阶段启用 AI 精筛与定向压缩）
     "filter_threshold": 6,             # 候选数超过该值才调用 AI 精筛
     "strictness": "balanced",          # strict | balanced | free
     "verify_answers": False,           # 平衡/自由模式下也做事后核查
@@ -225,8 +226,16 @@ def seed() -> None:
     for tool, pol in TOOL_POLICIES.items():
         if not db.q1("SELECT tool FROM tool_policies WHERE tool=?", (tool,)):
             db.insert("tool_policies", {"tool": tool, "policy": pol})
-    if db.get_setting("harness") is None:
+    existing_hs = db.get_setting("harness")
+    if existing_hs is None:
         db.set_setting("harness", DEFAULT_SETTINGS)
+    elif isinstance(existing_hs, dict) and "deep_reading" not in existing_hs:
+        # 一次性迁移旧版默认 ai_filter/ai_compress=True 为日常零额外 LLM 调用，并显式写入 deep_reading=False
+        migrated = dict(existing_hs)
+        migrated["ai_filter"] = False
+        migrated["ai_compress"] = False
+        migrated["deep_reading"] = False
+        db.set_setting("harness", migrated)
 
 
 def settings() -> dict:

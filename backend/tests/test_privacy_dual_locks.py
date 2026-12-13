@@ -94,9 +94,10 @@ def test_privacy_dual_locks_schema_and_preferences_api(client):
 # =====================================================================
 # Slice 5A.2: Vault 6-path isolation & .conflict- / _inbox / _memories exclusion
 # =====================================================================
-def test_vault_isolation_blocks_private_and_conflict_across_all_paths(client):
+def test_vault_isolation_blocks_private_and_conflict_across_all_paths(client, monkeypatch):
     from app import config, db
     from app.harness import context as ctxeng, seed, sessions
+    from app.providers import registry
     from app.rag import kb
     from app.vault import store
 
@@ -169,18 +170,35 @@ def test_vault_isolation_blocks_private_and_conflict_across_all_paths(client):
     assert store.search("MEM_FILE_KAPPA") == []
 
     # 3) 向量嵌入与 semantic_search / hybrid_search
+    # 3a) 未配置真实嵌入模型时：走本地关键词检索且零伪向量写入 note_embeddings
     sem_pub = asyncio.run(store.semantic_search("ORDINARY_FOURIER_ALPHA", k=5))
     assert any(h["path"] == "数学/傅里叶投影.md" for h in sem_pub)
     sem_priv = asyncio.run(store.semantic_search("PRIVATE_SECRET_OMEGA", k=5))
     assert all(
         not store.is_isolated_path(h["path"]) for h in sem_priv
     ), f"Isolated path leaked into semantic_search: {sem_priv}"
+    assert db.q1("SELECT COUNT(*) n FROM note_embeddings")["n"] == 0
+
+    # 3b) 配置真实嵌入模型后：普通笔记写入 note_embeddings，隔离目录仍严格禁止入库
+    real_emb = registry.save_model(
+        {"name": "Privacy Real Embed", "provider": "openai", "base_url": "https://api.openai.com/v1", "model": "text-embedding-3-small", "enabled": 1},
+        model_id="priv_real_emb_1",
+    )
+    registry.set_route("embed", real_emb["id"])
+
+    async def _fake_real_embed(self, texts):
+        return [[0.3, 0.5, 0.7, 0.2] for _ in texts]
+
+    monkeypatch.setattr(registry.LLM, "embed", _fake_real_embed)
+    sem_pub_real = asyncio.run(store.semantic_search("ORDINARY_FOURIER_ALPHA", k=5))
+    assert any(h["path"] == "数学/傅里叶投影.md" for h in sem_pub_real)
     emb_paths = {r["path"] for r in db.q("SELECT path FROM note_embeddings")}
     assert "数学/傅里叶投影.md" in emb_paths
     assert "_private/绝密日记.md" not in emb_paths
     assert "数学/傅里叶投影.conflict-phone-20261213.md" not in emb_paths
     assert "_inbox/暂存草稿.md" not in emb_paths
     assert "_memories/学习档案.md" not in emb_paths
+    registry.set_route("embed", "mock")
 
     hyb_pub = asyncio.run(store.hybrid_search("ORDINARY_FOURIER_ALPHA", k=5))
     assert any(h["path"] == "数学/傅里叶投影.md" for h in hyb_pub)

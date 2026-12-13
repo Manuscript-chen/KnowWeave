@@ -464,6 +464,7 @@ class _ChatSummaryKbPanel {
    anchor,
    (pop, { close, reposition }) => {
     const selectedSet = new Set(s.kb_ids || []);
+    let deepReading = Boolean(s.settings?.deep_reading);
     let searchQ = '';
     let onlyMounted = false;
     let autoRecs = [];
@@ -490,6 +491,16 @@ class _ChatSummaryKbPanel {
       <button type="button" class="kb-pop-search-clear hidden" id="kbPopSearchClear" title="清空搜索" aria-label="清空搜索">×</button>
      </div>
      <div class="kb-pop-scroll" id="kbPopScroll"></div>
+     <div style="padding:8px 12px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <div style="display:grid;gap:2px">
+       <span style="font-size:12.5px;font-weight:500">显式深度精读模式</span>
+       <span class="tiny" id="kbDeepReadHint" style="color:var(--ink-3)">${deepReading ? '已开启 AI 精筛与定向压缩' : '默认本地极速关键词检索（零额外模型调用）'}</span>
+      </div>
+      <label class="switch" title="开启后本会话检索将启用 AI 精筛与定向压缩">
+       <input type="checkbox" id="kbDeepReadingToggle" ${deepReading ? 'checked' : ''}>
+       <span class="track"></span>
+      </label>
+     </div>
      <div class="pop-foot">
       <button type="button" class="pop-foot-btn" id="kbPopManageBtn">${ICONS.plus}<span>管理与上传知识库</span></button>
      </div>
@@ -500,6 +511,25 @@ class _ChatSummaryKbPanel {
     const searchInp = pop.querySelector('#kbPopSearch');
     const clearSearchBtn = pop.querySelector('#kbPopSearchClear');
     const scrollEl = pop.querySelector('#kbPopScroll');
+    const deepReadInp = pop.querySelector('#kbDeepReadingToggle');
+    const deepReadHint = pop.querySelector('#kbDeepReadHint');
+
+    deepReadInp?.addEventListener('change', async () => {
+     deepReading = Boolean(deepReadInp.checked);
+     if (deepReadHint) {
+      deepReadHint.textContent = deepReading ? '已开启 AI 精筛与定向压缩' : '默认本地极速关键词检索（零额外模型调用）';
+     }
+     const nextSettings = { ...(s.settings || {}), deep_reading: deepReading };
+     s.settings = nextSettings;
+     try {
+      if (!isMobileUnconfigured() && curSid && !String(curSid).startsWith('local-')) {
+       await api.put(`/api/chat/sessions/${encodeURIComponent(curSid)}`, { settings: nextSettings });
+      }
+      toast(deepReading ? '已开启本会话深度精读（AI 精筛压缩）' : '已切回极速关键词检索（零额外 LLM 调用）', '✓', 2400);
+     } catch (err) {
+      toast(err?.message || '保存深度精读开关失败', '△', 3000);
+     }
+    });
 
     const sourceLabel = (src, ctxLbl = '') => {
      const clip = ctxLbl ? `「${ctxLbl.slice(0, 14)}${ctxLbl.length > 14 ? '…' : ''}」` : '';

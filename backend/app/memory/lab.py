@@ -42,7 +42,8 @@ async def _answer_with_strategy(sid: str, question: str, session_id: str | None 
     try:
         pack = await strat.retrieve(question, budget=budget, session_id=session_id)
     except Exception as e:  # noqa: BLE001
-        fb_id = "v0" if sid == "v6" else "v6"
+        # 实验室基线策略检索异常时严禁跨读日常 V6，统一降级到隔离的 v0
+        fb_id = "v0"
         pack = await get_strategy(fb_id).retrieve(question, budget=budget, session_id=session_id)
         effective_sid = fb_id
         fallback_note = f"（注：{sid.upper()} 检索连接失败 {type(e).__name__}，已自动降级为 {fb_id.upper()}）"
