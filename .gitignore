@@ -15,6 +15,8 @@ secrets.json
 *.key
 *.jks
 *.keystore
+keystore.properties
+mobile/android/keystore.properties
 
 # === 运行环境与构建缓存 ===
 backend/.venv/
@@ -23,6 +25,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.pytest_tmp/
 mobile/node_modules/
 node_modules/
 mobile/android/.gradle/

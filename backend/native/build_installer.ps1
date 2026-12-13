@@ -45,7 +45,7 @@ try {
         New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
         Get-ChildItem -Path $srcDir -Force | ForEach-Object {
             $name = $_.Name
-            if ($name -in @("__pycache__", ".pytest_cache", ".git", "node_modules", ".venv", "data", "tests", "pytest-of-Lenovo")) {
+            if ($name -in @("__pycache__", ".pytest_cache", ".pytest_tmp", ".git", ".scratch", "node_modules", ".venv", "data", "vault", "tests")) {
                 return
             }
             if ($name.EndsWith(".pyc") -or $name.EndsWith(".pyo")) {

@@ -41,10 +41,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
-import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
-import javax.crypto.spec.GCMParameterSpec;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
@@ -395,6 +393,18 @@ public class MainActivity extends BridgeActivity {
         super.onDestroy();
     }
 
+    private static final SecretVaultCodec.Base64Codec ANDROID_B64 = new SecretVaultCodec.Base64Codec() {
+        @Override
+        public String encode(byte[] data) {
+            return Base64.encodeToString(data, Base64.NO_WRAP);
+        }
+
+        @Override
+        public byte[] decode(String encoded) {
+            return Base64.decode(encoded, Base64.NO_WRAP);
+        }
+    };
+
     private SecretKey getOrCreateSecretKey(boolean forceRegenerate) throws Exception {
         synchronized (KEYSTORE_LOCK) {
             KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
@@ -418,20 +428,17 @@ public class MainActivity extends BridgeActivity {
                     } catch (Throwable ignored) {}
                 }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-                KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
-                )
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build();
-                kg.init(spec);
-                return kg.generateKey();
-            }
-            return null;
+            KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build();
+            kg.init(spec);
+            return kg.generateKey();
         }
     }
 
@@ -553,39 +560,27 @@ public class MainActivity extends BridgeActivity {
                 SharedPreferences.Editor ed = prefs().edit();
                 if (plainText == null || plainText.isEmpty()) {
                     ed.remove("sec:" + key);
-                    ed.commit();
-                    return true;
+                    return ed.commit();
                 }
+                // minSdkVersion = 23+: strictly require AndroidKeyStore AES-256-GCM; fail closed with zero plaintext fallback.
+                String packed = null;
                 try {
                     SecretKey sk = getOrCreateSecretKey(false);
-                    if (sk != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                        cipher.init(Cipher.ENCRYPT_MODE, sk);
-                        byte[] iv = cipher.getIV();
-                        byte[] enc = cipher.doFinal(plainText.getBytes(StandardCharsets.UTF_8));
-                        String packed = Base64.encodeToString(iv, Base64.NO_WRAP) + "." + Base64.encodeToString(enc, Base64.NO_WRAP);
-                        ed.putString("sec:" + key, "gcm:" + packed);
-                    } else {
-                        ed.putString("sec:" + key, "b64:" + Base64.encodeToString(plainText.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
-                    }
-                    ed.commit();
-                    return true;
+                    packed = SecretVaultCodec.encryptToGcm(sk, plainText, ANDROID_B64);
                 } catch (Throwable firstErr) {
+                    Log.w(TAG, "Initial KeyStore AES-GCM encryption failed; regenerating key alias", firstErr);
+                }
+                if (packed == null) {
                     SecretKey sk = getOrCreateSecretKey(true);
-                    if (sk != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                        cipher.init(Cipher.ENCRYPT_MODE, sk);
-                        byte[] iv = cipher.getIV();
-                        byte[] enc = cipher.doFinal(plainText.getBytes(StandardCharsets.UTF_8));
-                        String packed = Base64.encodeToString(iv, Base64.NO_WRAP) + "." + Base64.encodeToString(enc, Base64.NO_WRAP);
-                        ed.putString("sec:" + key, "gcm:" + packed);
-                        ed.commit();
-                        return true;
-                    }
+                    packed = SecretVaultCodec.encryptToGcm(sk, plainText, ANDROID_B64);
+                }
+                if (packed == null) {
                     return false;
                 }
+                ed.putString("sec:" + key, packed);
+                return ed.commit();
             } catch (Throwable t) {
-                Log.w(TAG, "setSecret failed", t);
+                Log.w(TAG, "setSecret failed closed (AndroidKeyStore AES-GCM required)", t);
                 return false;
             }
         }
@@ -596,21 +591,8 @@ public class MainActivity extends BridgeActivity {
             try {
                 String raw = prefs().getString("sec:" + key, "");
                 if (raw == null || raw.isEmpty()) return "";
-                if (raw.startsWith("gcm:") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    String[] parts = raw.substring(4).split("\\.");
-                    if (parts.length != 2) return "";
-                    byte[] iv = Base64.decode(parts[0], Base64.NO_WRAP);
-                    byte[] enc = Base64.decode(parts[1], Base64.NO_WRAP);
-                    SecretKey sk = getOrCreateSecretKey(false);
-                    if (sk == null) return "";
-                    Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                    cipher.init(Cipher.DECRYPT_MODE, sk, new GCMParameterSpec(128, iv));
-                    byte[] dec = cipher.doFinal(enc);
-                    return new String(dec, StandardCharsets.UTF_8);
-                } else if (raw.startsWith("b64:")) {
-                    byte[] dec = Base64.decode(raw.substring(4), Base64.NO_WRAP);
-                    return new String(dec, StandardCharsets.UTF_8);
-                }
+                SecretKey sk = getOrCreateSecretKey(false);
+                return SecretVaultCodec.decryptFromGcm(sk, raw, ANDROID_B64);
             } catch (Throwable ignored) {}
             return "";
         }

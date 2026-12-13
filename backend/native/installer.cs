@@ -47,6 +47,9 @@ namespace KnowWeaveInstaller
         public bool Silent = false;
         public bool UninstallMode = false;
         public bool SkipRegistry = false;
+        public bool CheckPythonMode = false;
+        public bool CheckLocksMode = false;
+        public bool PathOnly = false;
 
         public InstallConfig()
         {
@@ -74,6 +77,368 @@ namespace KnowWeaveInstaller
         }
     }
 
+    internal sealed class LockEntry
+    {
+        public int Pid;
+        public string ProcessName;
+        public string Path;
+        public string Reason;
+    }
+
+    internal static class NativeProcessAndLock
+    {
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const int CCH_RM_MAX_APP_NAME = 255;
+        private const int CCH_RM_MAX_SVC_NAME = 63;
+        private const int ERROR_MORE_DATA = 234;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RM_UNIQUE_PROCESS
+        {
+            public int dwProcessId;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime;
+        }
+
+        private enum RM_APP_TYPE
+        {
+            RmUnknownApp = 0,
+            RmMainWindow = 1,
+            RmOtherWindow = 2,
+            RmService = 3,
+            RmExplorer = 4,
+            RmConsole = 5,
+            RmCritical = 1000
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct RM_PROCESS_INFO
+        {
+            public RM_UNIQUE_PROCESS Process;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = CCH_RM_MAX_APP_NAME + 1)]
+            public string strAppName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = CCH_RM_MAX_SVC_NAME + 1)]
+            public string strServiceShortName;
+            public RM_APP_TYPE ApplicationType;
+            public uint AppStatus;
+            public uint TSSessionId;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool bRestartable;
+        }
+
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, StringBuilder strSessionKey);
+
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmRegisterResources(
+            uint pSessionHandle,
+            uint nFiles,
+            string[] rgsFileNames,
+            uint nApplications,
+            [In] RM_UNIQUE_PROCESS[] rgApplications,
+            uint nServices,
+            string[] rgsServiceNames);
+
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmGetList(
+            uint dwSessionHandle,
+            out uint pnProcInfoNeeded,
+            ref uint pnProcInfo,
+            [In, Out] RM_PROCESS_INFO[] rgAffectedApps,
+            ref uint lpdwRebootReasons);
+
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmEndSession(uint pSessionHandle);
+
+        public static string TryGetProcessImagePath(Process proc)
+        {
+            if (proc == null) return null;
+            IntPtr handle = IntPtr.Zero;
+            try
+            {
+                handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, proc.Id);
+                if (handle != IntPtr.Zero)
+                {
+                    var sb = new StringBuilder(1024);
+                    int size = sb.Capacity;
+                    if (QueryFullProcessImageName(handle, 0, sb, ref size) && size > 0)
+                    {
+                        return sb.ToString();
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (handle != IntPtr.Zero)
+                {
+                    try { CloseHandle(handle); } catch { }
+                }
+            }
+            try
+            {
+                return proc.MainModule != null ? proc.MainModule.FileName : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static List<LockEntry> QueryRestartManagerLocks(string[] filePaths)
+        {
+            var results = new List<LockEntry>();
+            if (filePaths == null || filePaths.Length == 0) return results;
+
+            int selfPid = Process.GetCurrentProcess().Id;
+            foreach (string filePath in filePaths)
+            {
+                if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) continue;
+                uint handle;
+                var key = new StringBuilder(Guid.NewGuid().ToString("N"));
+                int rc = -1;
+                try { rc = RmStartSession(out handle, 0, key); }
+                catch { continue; }
+                if (rc != 0) continue;
+                try
+                {
+                    string[] resources = new[] { filePath };
+                    if (RmRegisterResources(handle, 1, resources, 0, null, 0, null) != 0)
+                        continue;
+
+                    uint needed = 0;
+                    uint count = 0;
+                    uint rebootReasons = 0;
+                    int listRc = RmGetList(handle, out needed, ref count, null, ref rebootReasons);
+                    if (listRc == ERROR_MORE_DATA && needed > 0)
+                    {
+                        var infos = new RM_PROCESS_INFO[needed];
+                        count = needed;
+                        listRc = RmGetList(handle, out needed, ref count, infos, ref rebootReasons);
+                        if (listRc == 0)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                int pid = infos[i].Process.dwProcessId;
+                                if (pid == selfPid || pid <= 0) continue;
+                                string name = infos[i].strAppName;
+                                if (string.IsNullOrWhiteSpace(name))
+                                {
+                                    try { using (var p = Process.GetProcessById(pid)) name = p.ProcessName; }
+                                    catch { name = "process"; }
+                                }
+                                results.Add(new LockEntry
+                                {
+                                    Pid = pid,
+                                    ProcessName = name ?? "process",
+                                    Path = filePath,
+                                    Reason = "file-handle-lock",
+                                });
+                            }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { RmEndSession(handle); } catch { }
+                }
+            }
+            return results;
+        }
+
+        private static bool IsFileLockedExclusively(string filePath)
+        {
+            try
+            {
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    return false;
+                }
+            }
+            catch (IOException)
+            {
+                return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static List<LockEntry> DetectActiveLocks(string installDir)
+        {
+            var found = new List<LockEntry>();
+            if (string.IsNullOrWhiteSpace(installDir) || !Directory.Exists(installDir))
+                return found;
+
+            string fullDir = Path.GetFullPath(installDir.Trim());
+            string normDir = fullDir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string selfPath = Path.GetFullPath(Application.ExecutablePath);
+            int selfPid = Process.GetCurrentProcess().Id;
+            var dedup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Action<LockEntry> addEntry = (e) =>
+            {
+                string k = e.Pid + "|" + (e.Path ?? "") + "|" + (e.Reason ?? "");
+                if (dedup.Add(k)) found.Add(e);
+            };
+
+            // 1) Scan running processes executing directly from inside installDir
+            try
+            {
+                foreach (Process proc in Process.GetProcesses())
+                {
+                    try
+                    {
+                        if (proc.Id == selfPid) continue;
+                        string img = TryGetProcessImagePath(proc);
+                        if (!string.IsNullOrEmpty(img) && img.StartsWith(normDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            addEntry(new LockEntry
+                            {
+                                Pid = proc.Id,
+                                ProcessName = proc.ProcessName ?? "process",
+                                Path = img,
+                                Reason = "running-in-install-dir",
+                            });
+                        }
+                    }
+                    catch { }
+                    finally { try { proc.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+
+            // 2) Probe key binary/runtime files inside installDir for active file locks + Restart Manager PID attribution
+            var candidateFiles = new List<string>();
+            string[] priorityRel = new[]
+            {
+                "知络 KnowWeave.exe",
+                "Uninstall.exe",
+                @"backend\native\webview2\WebView2Loader.dll",
+                @"backend\native\webview2\Microsoft.Web.WebView2.Core.dll",
+                @"backend\native\webview2\Microsoft.Web.WebView2.WinForms.dll",
+                @"backend\.venv\Scripts\python.exe",
+                @"backend\.venv\Scripts\pythonw.exe",
+            };
+            var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rel in priorityRel)
+            {
+                string fp = Path.Combine(fullDir, rel);
+                if (File.Exists(fp) && !string.Equals(Path.GetFullPath(fp), selfPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (seenFiles.Add(fp)) candidateFiles.Add(fp);
+                }
+            }
+            try
+            {
+                foreach (string fp in Directory.EnumerateFiles(fullDir, "*.*", SearchOption.AllDirectories))
+                {
+                    if (candidateFiles.Count >= 160) break;
+                    string ext = Path.GetExtension(fp).ToLowerInvariant();
+                    if (ext != ".exe" && ext != ".dll" && ext != ".pyd") continue;
+                    if (string.Equals(Path.GetFullPath(fp), selfPath, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (seenFiles.Add(fp)) candidateFiles.Add(fp);
+                }
+            }
+            catch { }
+
+            var lockedFiles = new List<string>();
+            foreach (string fp in candidateFiles)
+            {
+                if (IsFileLockedExclusively(fp)) lockedFiles.Add(fp);
+            }
+
+            if (lockedFiles.Count > 0)
+            {
+                var rmLocks = QueryRestartManagerLocks(lockedFiles.ToArray());
+                var attributedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in rmLocks)
+                {
+                    attributedPaths.Add(entry.Path ?? "");
+                    addEntry(entry);
+                }
+                foreach (string fp in lockedFiles)
+                {
+                    if (!attributedPaths.Contains(fp))
+                    {
+                        addEntry(new LockEntry
+                        {
+                            Pid = 0,
+                            ProcessName = "unknown",
+                            Path = fp,
+                            Reason = "file-locked",
+                        });
+                    }
+                }
+            }
+
+            return found;
+        }
+
+        public static string FormatLockReport(List<LockEntry> locks)
+        {
+            var sb = new StringBuilder();
+            foreach (var l in locks)
+            {
+                sb.Append(" - PID ").Append(l.Pid)
+                  .Append(" (").Append(l.ProcessName).Append(") [").Append(l.Reason).Append("] -> ")
+                  .AppendLine(l.Path);
+            }
+            return sb.ToString().TrimEnd();
+        }
+    }
+
+    internal static class JsonMini
+    {
+        public static string Escape(string s)
+        {
+            if (s == null) return "";
+            var sb = new StringBuilder(s.Length + 8);
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20) sb.AppendFormat("\\u{0:x4}", (int)c);
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        public static string StringArray(List<string> items)
+        {
+            var sb = new StringBuilder("[");
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (i > 0) sb.Append(",");
+                sb.Append("\"").Append(Escape(items[i])).Append("\"");
+            }
+            sb.Append("]");
+            return sb.ToString();
+        }
+    }
+
     internal static class InstallerCore
     {
         public static Icon LoadEmbeddedIcon()
@@ -88,39 +453,248 @@ namespace KnowWeaveInstaller
             }
         }
 
+        public static bool IsWindowsAppsStubPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            string norm = path.Trim().Trim('"').Replace('/', '\\').ToLowerInvariant();
+            return norm.Contains("\\windowsapps\\")
+                || norm.EndsWith("\\windowsapps")
+                || norm.Contains("\\microsoft\\windowsapps");
+        }
+
+        private const uint IO_REPARSE_TAG_APPEXECLINK = 0x8000001B;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WIN32_FIND_DATA
+        {
+            public uint dwFileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFile(string lpFileName, out WIN32_FIND_DATA lpFindFileData);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr hFindFile);
+
+        private static uint TryGetReparseTag(string path)
+        {
+            WIN32_FIND_DATA data;
+            IntPtr h = FindFirstFile(path, out data);
+            if (h == INVALID_HANDLE_VALUE) return 0;
+            try { return data.dwReserved0; }
+            finally { FindClose(h); }
+        }
+
+        public static bool IsZeroByteOrAppExecStub(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return true;
+                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    // Reject Microsoft Store AppExecLink execution aliases anywhere on disk,
+                    // while allowing legitimate NTFS symlinks (e.g., scoop/uv/pyenv) to be verified by ProbeUsablePython.
+                    return TryGetReparseTag(path) == IO_REPARSE_TAG_APPEXECLINK;
+                }
+                return fi.Length == 0;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static int ParsePythonDirVersionKey(string dirPath)
+        {
+            string name = Path.GetFileName(dirPath ?? "") ?? "";
+            if (!name.StartsWith("Python3", StringComparison.OrdinalIgnoreCase)) return -1;
+            string digits = "";
+            for (int i = 7; i < name.Length && char.IsDigit(name[i]); i++) digits += name[i];
+            int minor;
+            return int.TryParse(digits, out minor) ? minor : -1;
+        }
+
+        public static bool ProbeUsablePython(string exePath, out string versionText, out string rejectReason)
+        {
+            versionText = "";
+            rejectReason = "";
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                rejectReason = "empty-path";
+                return false;
+            }
+            if (IsWindowsAppsStubPath(exePath))
+            {
+                rejectReason = "windowsapps-stub";
+                return false;
+            }
+            if (IsZeroByteOrAppExecStub(exePath))
+            {
+                rejectReason = "zero-byte-or-appexeclink";
+                return false;
+            }
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = "-c \"import sys; print(str(sys.version_info[0]) + '.' + str(sys.version_info[1]))\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                };
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null)
+                    {
+                        rejectReason = "spawn-failed";
+                        return false;
+                    }
+                    var outTask = Task.Run(() => { try { return p.StandardOutput.ReadToEnd(); } catch { return ""; } });
+                    var errTask = Task.Run(() => { try { return p.StandardError.ReadToEnd(); } catch { return ""; } });
+                    if (!p.WaitForExit(4000))
+                    {
+                        try { p.Kill(); } catch { }
+                        rejectReason = "probe-timeout";
+                        return false;
+                    }
+                    string stdout = (outTask.Wait(1000) ? outTask.Result : "") ?? "";
+                    string stderr = (errTask.Wait(1000) ? errTask.Result : "") ?? "";
+                    string combinedLower = (stdout + "\n" + stderr).ToLowerInvariant();
+                    if (combinedLower.Contains("microsoft store") || combinedLower.Contains("应用商店") || p.ExitCode == 9009)
+                    {
+                        rejectReason = "microsoft-store-redirect";
+                        return false;
+                    }
+                    if (p.ExitCode != 0)
+                    {
+                        rejectReason = "exit-code-" + p.ExitCode;
+                        return false;
+                    }
+                    string firstLine = "";
+                    foreach (string rawLn in stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        firstLine = rawLn.Trim();
+                        break;
+                    }
+                    string[] parts = firstLine.Split('.');
+                    int maj, min;
+                    if (parts.Length >= 2 && int.TryParse(parts[0], out maj) && int.TryParse(parts[1], out min))
+                    {
+                        versionText = maj + "." + min;
+                        if (maj == 3 && min >= 10) return true;
+                        rejectReason = "unsupported-version-" + versionText;
+                        return false;
+                    }
+                    rejectReason = "invalid-version-output";
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                rejectReason = "probe-exception:" + ex.GetType().Name;
+                return false;
+            }
+        }
+
         public static string FindSystemPython()
         {
+            string ver;
+            List<string> skipped;
+            return FindSystemPython(false, out ver, out skipped);
+        }
+
+        public static string FindSystemPython(bool pathOnly, out string versionText, out List<string> skipped)
+        {
+            string foundVer = "";
+            var skippedList = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Func<string, bool> tryCandidate = (cand) =>
+            {
+                if (string.IsNullOrWhiteSpace(cand)) return false;
+                string full;
+                try { full = Path.GetFullPath(cand.Trim().Trim('"')); }
+                catch { return false; }
+                if (!seen.Add(full)) return false;
+                if (!File.Exists(full)) return false;
+                string ver, reason;
+                if (ProbeUsablePython(full, out ver, out reason))
+                {
+                    foundVer = ver;
+                    return true;
+                }
+                skippedList.Add(reason + ":" + full);
+                return false;
+            };
+
+            string resolved = null;
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
             foreach (string rawDir in pathEnv.Split(';'))
             {
-                string d = (rawDir ?? "").Trim();
+                string d = (rawDir ?? "").Trim().Trim('"');
                 if (string.IsNullOrEmpty(d)) continue;
                 try
                 {
                     string cand = Path.Combine(d, "python.exe");
-                    if (File.Exists(cand) && !cand.ToLowerInvariant().Contains("windowsapps"))
-                        return cand;
+                    if (tryCandidate(cand)) { resolved = Path.GetFullPath(cand); break; }
                 }
                 catch { }
             }
-            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string pyRoot = Path.Combine(localApp, "Programs", "Python");
-            if (Directory.Exists(pyRoot))
+
+            if (resolved == null && !pathOnly)
             {
-                foreach (string sub in Directory.GetDirectories(pyRoot, "Python3*"))
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string pyRoot = Path.Combine(localApp, "Programs", "Python");
+                if (Directory.Exists(pyRoot))
                 {
-                    string cand = Path.Combine(sub, "python.exe");
-                    if (File.Exists(cand)) return cand;
+                    var dirs = new List<string>(Directory.GetDirectories(pyRoot, "Python3*"));
+                    dirs.Sort((a, b) => ParsePythonDirVersionKey(b).CompareTo(ParsePythonDirVersionKey(a)));
+                    foreach (string sub in dirs)
+                    {
+                        string cand = Path.Combine(sub, "python.exe");
+                        if (tryCandidate(cand)) { resolved = Path.GetFullPath(cand); break; }
+                    }
                 }
             }
-            return null;
+
+            versionText = foundVer;
+            skipped = skippedList;
+            return resolved;
         }
 
         public static void RunInstall(InstallConfig cfg, Action<int, string> report)
         {
             string dir = Path.GetFullPath(cfg.InstallDir.Trim());
             report(5, "准备安装目录：" + dir);
+            if (Directory.Exists(dir))
+            {
+                var locks = NativeProcessAndLock.DetectActiveLocks(dir);
+                if (locks.Count > 0)
+                {
+                    string detail = NativeProcessAndLock.FormatLockReport(locks);
+                    report(8, "检测到正在占用安装目录的进程：\n" + detail);
+                    throw new InvalidOperationException("检测到以下进程正在占用安装目录，请先关闭知络 KnowWeave 后重试：\n" + detail);
+                }
+            }
             Directory.CreateDirectory(dir);
+            string normInstallDir = dir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
             using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("kw.payload.zip"))
             {
@@ -137,7 +711,7 @@ namespace KnowWeaveInstaller
                         string rel = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
                         if (string.IsNullOrEmpty(rel)) continue;
                         string dest = Path.GetFullPath(Path.Combine(dir, rel));
-                        if (!dest.StartsWith(dir, StringComparison.OrdinalIgnoreCase))
+                        if (!dest.StartsWith(normInstallDir, StringComparison.OrdinalIgnoreCase))
                             throw new InvalidOperationException("检测到非法压缩路径：" + entry.FullName);
 
                         if (entry.FullName.EndsWith("/") || string.IsNullOrEmpty(entry.Name))
@@ -303,40 +877,27 @@ namespace KnowWeaveInstaller
         public static void RunUninstall(InstallConfig cfg, Action<int, string> report)
         {
             string dir = Path.GetFullPath(cfg.InstallDir.Trim());
-            report(15, "正在移除快捷方式…");
-            try
-            {
-                string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "知络 KnowWeave.lnk");
-                if (File.Exists(deskLnk)) File.Delete(deskLnk);
-            }
-            catch { }
-            try
-            {
-                string smFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "知络 KnowWeave");
-                if (Directory.Exists(smFolder)) Directory.Delete(smFolder, true);
-            }
-            catch { }
 
-            if (!cfg.SkipRegistry)
+            // 1) Detect & stop running KnowWeave processes FIRST before mutating shortcuts, registry, or files.
+            report(15, "正在检测并停止运行中的知络进程…");
+            var initialLocks = NativeProcessAndLock.DetectActiveLocks(dir);
+            if (initialLocks.Count > 0)
             {
-                report(40, "正在清理注册表项…");
-                try { Registry.CurrentUser.DeleteSubKeyTree(InstallConfig.UninstallRegKey, false); } catch { }
+                report(20, "检测到占用进程：\n" + NativeProcessAndLock.FormatLockReport(initialLocks));
             }
-
-            report(50, "正在停止运行中的知络进程…");
             try
             {
                 string normDir = dir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                int selfPid = Process.GetCurrentProcess().Id;
                 foreach (Process proc in Process.GetProcesses())
                 {
                     try
                     {
-                        if (proc.Id == Process.GetCurrentProcess().Id) continue;
+                        if (proc.Id == selfPid) continue;
                         string pname = (proc.ProcessName ?? "").ToLowerInvariant();
                         if (!pname.Contains("knowweave") && !pname.Contains("知络") && pname != "python" && pname != "pythonw")
                             continue;
-                        string modPath = null;
-                        try { modPath = proc.MainModule != null ? proc.MainModule.FileName : null; } catch { }
+                        string modPath = NativeProcessAndLock.TryGetProcessImagePath(proc);
                         if (!string.IsNullOrEmpty(modPath) && modPath.StartsWith(normDir, StringComparison.OrdinalIgnoreCase))
                         {
                             proc.Kill();
@@ -349,7 +910,44 @@ namespace KnowWeaveInstaller
             }
             catch { }
 
-            report(65, "正在清理程序文件与本地虚拟环境（保留用户数据目录 backend\\data 若存在）…");
+            var remainingLocks = NativeProcessAndLock.DetectActiveLocks(dir);
+            if (remainingLocks.Count > 0)
+            {
+                string detail = NativeProcessAndLock.FormatLockReport(remainingLocks);
+                throw new InvalidOperationException("仍有进程占用程序文件，请先关闭后再卸载：\n" + detail);
+            }
+
+            // 2) Only after locks are clear, remove shortcuts (respecting /NOSHORTCUTS) and uninstall registry entry.
+            if (cfg.CreateDesktopShortcut || cfg.CreateStartMenuShortcut)
+            {
+                report(40, "正在移除快捷方式…");
+                if (cfg.CreateDesktopShortcut)
+                {
+                    try
+                    {
+                        string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "知络 KnowWeave.lnk");
+                        if (File.Exists(deskLnk)) File.Delete(deskLnk);
+                    }
+                    catch { }
+                }
+                if (cfg.CreateStartMenuShortcut)
+                {
+                    try
+                    {
+                        string smFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "知络 KnowWeave");
+                        if (Directory.Exists(smFolder)) Directory.Delete(smFolder, true);
+                    }
+                    catch { }
+                }
+            }
+
+            if (!cfg.SkipRegistry)
+            {
+                report(50, "正在清理注册表项…");
+                try { Registry.CurrentUser.DeleteSubKeyTree(InstallConfig.UninstallRegKey, false); } catch { }
+            }
+
+            report(65, "正在清理程序文件与本地虚拟环境（保留用户数据目录 backend\\data 与 backend\\vault 若存在）…");
             string[] itemsToRemove = new[]
             {
                 "知络 KnowWeave.exe",
@@ -372,22 +970,38 @@ namespace KnowWeaveInstaller
                     if (File.Exists(full)) File.Delete(full);
                     else if (Directory.Exists(full)) Directory.Delete(full, true);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException("清理失败（文件可能仍被占用）：" + full + " (" + ex.Message + ")", ex);
+                }
             }
 
-            // 如果目录里只剩空壳和 Uninstall.exe，且不是在当前进程路径内，清理剩余空目录
+            // 如果目录里无用户数据（backend\data / backend\vault），彻底零残留清理空目录与 Uninstall.exe
             try
             {
                 string selfFull = Path.GetFullPath(Application.ExecutablePath);
                 string dataDir = Path.Combine(dir, @"backend\data");
-                if (!Directory.Exists(dataDir))
+                string vaultDir = Path.Combine(dir, @"backend\vault");
+                bool hasUserData = Directory.Exists(dataDir) || Directory.Exists(vaultDir);
+                if (!hasUserData)
                 {
                     string backendDir = Path.Combine(dir, "backend");
                     if (Directory.Exists(backendDir) && Directory.GetFileSystemEntries(backendDir).Length == 0)
                         Directory.Delete(backendDir, false);
+
                     string uninst = Path.Combine(dir, "Uninstall.exe");
-                    if (File.Exists(uninst) && !string.Equals(Path.GetFullPath(uninst), selfFull, StringComparison.OrdinalIgnoreCase))
-                        File.Delete(uninst);
+                    if (File.Exists(uninst))
+                    {
+                        if (!string.Equals(Path.GetFullPath(uninst), selfFull, StringComparison.OrdinalIgnoreCase))
+                        {
+                            File.Delete(uninst);
+                        }
+                        else
+                        {
+                            ScheduleSelfDelete(selfFull, dir);
+                        }
+                    }
+
                     if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length == 0)
                         Directory.Delete(dir, false);
                 }
@@ -396,6 +1010,24 @@ namespace KnowWeaveInstaller
 
             ShellRefresh.RefreshIcons();
             report(100, "知络 KnowWeave 已卸载完成。");
+        }
+
+        private static void ScheduleSelfDelete(string exePath, string installDir)
+        {
+            try
+            {
+                string cmdArgs = "/C ping 127.0.0.1 -n 2 >NUL & del /F /Q \"" + exePath + "\" & rd \"" + installDir + "\"";
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = cmdArgs,
+                    WorkingDirectory = Path.GetTempPath(),
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                });
+            }
+            catch { }
         }
     }
 
@@ -584,8 +1216,53 @@ namespace KnowWeaveInstaller
                     cfg.LaunchAfterInstall = false;
                 else if (a.Equals("/NOREGISTRY", StringComparison.OrdinalIgnoreCase))
                     cfg.SkipRegistry = true;
+                else if (a.Equals("/CHECKPYTHON", StringComparison.OrdinalIgnoreCase) || a.Equals("--check-python", StringComparison.OrdinalIgnoreCase))
+                    cfg.CheckPythonMode = true;
+                else if (a.Equals("/CHECKLOCKS", StringComparison.OrdinalIgnoreCase) || a.Equals("--check-locks", StringComparison.OrdinalIgnoreCase))
+                    cfg.CheckLocksMode = true;
+                else if (a.Equals("/PATHONLY", StringComparison.OrdinalIgnoreCase) || a.Equals("--path-only", StringComparison.OrdinalIgnoreCase))
+                    cfg.PathOnly = true;
                 else if (a.StartsWith("/DIR=", StringComparison.OrdinalIgnoreCase))
                     cfg.InstallDir = a.Substring(5).Trim('"');
+            }
+
+            if (cfg.CheckPythonMode)
+            {
+                try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+                string ver;
+                List<string> skipped;
+                string found = InstallerCore.FindSystemPython(cfg.PathOnly, out ver, out skipped);
+                Console.WriteLine(
+                    "{\"ok\":" + (!string.IsNullOrEmpty(found) ? "true" : "false")
+                    + ",\"python\":\"" + JsonMini.Escape(found ?? "")
+                    + "\",\"version\":\"" + JsonMini.Escape(ver ?? "")
+                    + "\",\"skipped\":" + JsonMini.StringArray(skipped) + "}"
+                );
+                return string.IsNullOrEmpty(found) ? 2 : 0;
+            }
+
+            if (cfg.CheckLocksMode)
+            {
+                try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+                string rawDir = (cfg.InstallDir ?? "").Trim();
+                string resolvedDir = string.IsNullOrEmpty(rawDir) ? "" : Path.GetFullPath(rawDir);
+                var locks = string.IsNullOrEmpty(resolvedDir) ? new List<LockEntry>() : NativeProcessAndLock.DetectActiveLocks(resolvedDir);
+                var sb = new StringBuilder();
+                sb.Append("{\"ok\":").Append(locks.Count == 0 ? "true" : "false")
+                  .Append(",\"dir\":\"").Append(JsonMini.Escape(resolvedDir))
+                  .Append("\",\"locks\":[");
+                for (int i = 0; i < locks.Count; i++)
+                {
+                    if (i > 0) sb.Append(",");
+                    var lk = locks[i];
+                    sb.Append("{\"pid\":").Append(lk.Pid)
+                      .Append(",\"process\":\"").Append(JsonMini.Escape(lk.ProcessName))
+                      .Append("\",\"path\":\"").Append(JsonMini.Escape(lk.Path))
+                      .Append("\",\"reason\":\"").Append(JsonMini.Escape(lk.Reason)).Append("\"}");
+                }
+                sb.Append("]}");
+                Console.WriteLine(sb.ToString());
+                return locks.Count == 0 ? 0 : 3;
             }
 
             if (cfg.UninstallMode)

@@ -334,30 +334,249 @@ namespace KnowWeaveLauncher
             }
         }
 
-        private static string FindPythonExecutable(string rootDir)
+        public static string FindPythonExecutable(string rootDir)
         {
-            string[] localCandidates = new[]
+            List<string> skipped;
+            string version;
+            return FindPythonExecutable(rootDir, false, out version, out skipped);
+        }
+
+        public static bool IsWindowsAppsStubPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            string norm = path.Trim().Trim('"').Replace('/', '\\').ToLowerInvariant();
+            return norm.Contains("\\windowsapps\\")
+                || norm.EndsWith("\\windowsapps")
+                || norm.Contains("\\microsoft\\windowsapps");
+        }
+
+        private const uint IO_REPARSE_TAG_APPEXECLINK = 0x8000001B;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WIN32_FIND_DATA
+        {
+            public uint dwFileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFile(string lpFileName, out WIN32_FIND_DATA lpFindFileData);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr hFindFile);
+
+        private static uint TryGetReparseTag(string path)
+        {
+            WIN32_FIND_DATA data;
+            IntPtr h = FindFirstFile(path, out data);
+            if (h == INVALID_HANDLE_VALUE) return 0;
+            try { return data.dwReserved0; }
+            finally { FindClose(h); }
+        }
+
+        public static bool IsZeroByteOrAppExecStub(string path)
+        {
+            try
             {
-                Path.Combine(rootDir, @"backend\.venv\Scripts\python.exe"),
-                Path.Combine(rootDir, @"runtime\python\python.exe"),
-            };
-            foreach (string c in localCandidates)
-            {
-                if (File.Exists(c)) return c;
-            }
-            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
-            foreach (string dir in pathEnv.Split(';'))
-            {
-                string d = (dir ?? "").Trim();
-                if (string.IsNullOrEmpty(d)) continue;
-                try
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return true;
+                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0)
                 {
-                    string cand = Path.Combine(d, "python.exe");
-                    if (File.Exists(cand) && !cand.ToLowerInvariant().Contains("windowsapps")) return cand;
+                    // Reject Microsoft Store AppExecLink execution aliases anywhere on disk,
+                    // while allowing legitimate NTFS symlinks (e.g., scoop/uv/pyenv) to be verified by ProbeUsablePython.
+                    return TryGetReparseTag(path) == IO_REPARSE_TAG_APPEXECLINK;
                 }
-                catch { }
+                return fi.Length == 0;
             }
-            return null;
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static int ParsePythonDirVersionKey(string dirPath)
+        {
+            string name = Path.GetFileName(dirPath ?? "") ?? "";
+            if (!name.StartsWith("Python3", StringComparison.OrdinalIgnoreCase)) return -1;
+            string digits = "";
+            for (int i = 7; i < name.Length && char.IsDigit(name[i]); i++) digits += name[i];
+            int minor;
+            return int.TryParse(digits, out minor) ? minor : -1;
+        }
+
+        public static bool ProbeUsablePython(string exePath, out string versionText, out string rejectReason)
+        {
+            versionText = "";
+            rejectReason = "";
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                rejectReason = "empty-path";
+                return false;
+            }
+            if (IsWindowsAppsStubPath(exePath))
+            {
+                rejectReason = "windowsapps-stub";
+                return false;
+            }
+            if (IsZeroByteOrAppExecStub(exePath))
+            {
+                rejectReason = "zero-byte-or-appexeclink";
+                return false;
+            }
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = "-c \"import sys; print(str(sys.version_info[0]) + '.' + str(sys.version_info[1]))\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    StandardErrorEncoding = System.Text.Encoding.UTF8,
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null)
+                    {
+                        rejectReason = "spawn-failed";
+                        return false;
+                    }
+                    var outTask = Task.Run(() => { try { return p.StandardOutput.ReadToEnd(); } catch { return ""; } });
+                    var errTask = Task.Run(() => { try { return p.StandardError.ReadToEnd(); } catch { return ""; } });
+                    if (!p.WaitForExit(4000))
+                    {
+                        try { p.Kill(); } catch { }
+                        rejectReason = "probe-timeout";
+                        return false;
+                    }
+                    string stdout = (outTask.Wait(1000) ? outTask.Result : "") ?? "";
+                    string stderr = (errTask.Wait(1000) ? errTask.Result : "") ?? "";
+                    string combinedLower = (stdout + "\n" + stderr).ToLowerInvariant();
+                    if (combinedLower.Contains("microsoft store") || combinedLower.Contains("应用商店") || p.ExitCode == 9009)
+                    {
+                        rejectReason = "microsoft-store-redirect";
+                        return false;
+                    }
+                    if (p.ExitCode != 0)
+                    {
+                        rejectReason = "exit-code-" + p.ExitCode;
+                        return false;
+                    }
+                    string firstLine = "";
+                    foreach (string rawLn in stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        firstLine = rawLn.Trim();
+                        break;
+                    }
+                    string[] parts = firstLine.Split('.');
+                    int maj, min;
+                    if (parts.Length >= 2 && int.TryParse(parts[0], out maj) && int.TryParse(parts[1], out min))
+                    {
+                        versionText = maj + "." + min;
+                        if (maj == 3 && min >= 10)
+                        {
+                            return true;
+                        }
+                        rejectReason = "unsupported-version-" + versionText;
+                        return false;
+                    }
+                    rejectReason = "invalid-version-output";
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                rejectReason = "probe-exception:" + ex.GetType().Name;
+                return false;
+            }
+        }
+
+        public static string FindPythonExecutable(string rootDir, bool pathOnly, out string versionText, out List<string> skipped)
+        {
+            string foundVer = "";
+            var skippedList = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Func<string, bool> tryCandidate = (cand) =>
+            {
+                if (string.IsNullOrWhiteSpace(cand)) return false;
+                string full;
+                try { full = Path.GetFullPath(cand.Trim().Trim('"')); }
+                catch { return false; }
+                if (!seen.Add(full)) return false;
+                if (!File.Exists(full)) return false;
+                string ver, reason;
+                if (ProbeUsablePython(full, out ver, out reason))
+                {
+                    foundVer = ver;
+                    return true;
+                }
+                skippedList.Add(reason + ":" + full);
+                return false;
+            };
+
+            string resolved = null;
+            if (!pathOnly && !string.IsNullOrWhiteSpace(rootDir))
+            {
+                string[] localCandidates = new[]
+                {
+                    Path.Combine(rootDir, @"backend\.venv\Scripts\python.exe"),
+                    Path.Combine(rootDir, @"runtime\python\python.exe"),
+                };
+                foreach (string c in localCandidates)
+                {
+                    if (tryCandidate(c)) { resolved = Path.GetFullPath(c); break; }
+                }
+            }
+
+            if (resolved == null)
+            {
+                string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+                foreach (string rawDir in pathEnv.Split(';'))
+                {
+                    string d = (rawDir ?? "").Trim().Trim('"');
+                    if (string.IsNullOrEmpty(d)) continue;
+                    try
+                    {
+                        string cand = Path.Combine(d, "python.exe");
+                        if (tryCandidate(cand)) { resolved = Path.GetFullPath(cand); break; }
+                    }
+                    catch { }
+                }
+            }
+
+            if (resolved == null && !pathOnly)
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string pyRoot = Path.Combine(localApp, "Programs", "Python");
+                if (Directory.Exists(pyRoot))
+                {
+                    var dirs = new List<string>(Directory.GetDirectories(pyRoot, "Python3*"));
+                    dirs.Sort((a, b) => ParsePythonDirVersionKey(b).CompareTo(ParsePythonDirVersionKey(a)));
+                    foreach (string sub in dirs)
+                    {
+                        string cand = Path.Combine(sub, "python.exe");
+                        if (tryCandidate(cand)) { resolved = Path.GetFullPath(cand); break; }
+                    }
+                }
+            }
+
+            versionText = foundVer;
+            skipped = skippedList;
+            return resolved;
         }
 
         public static bool EnsureRunning(
@@ -552,6 +771,15 @@ namespace KnowWeaveLauncher
             {
                 try { NativeWin32.CloseHandle(jobHandle); } catch { }
                 jobHandle = IntPtr.Zero;
+            }
+
+            lock (_logLock)
+            {
+                if (_backendLog != null)
+                {
+                    try { _backendLog.Dispose(); } catch { }
+                    _backendLog = null;
+                }
             }
         }
     }
@@ -1993,8 +2221,34 @@ namespace KnowWeaveLauncher
         }
 
         [STAThread]
-        private static void Main(string[] args)
+        private static int Main(string[] args)
         {
+            string rootDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+            bool checkPython = false;
+            bool pathOnly = false;
+            foreach (string raw in args ?? new string[0])
+            {
+                if (string.Equals(raw, "--check-python", StringComparison.OrdinalIgnoreCase)) checkPython = true;
+                else if (string.Equals(raw, "--path-only", StringComparison.OrdinalIgnoreCase)) pathOnly = true;
+            }
+            if (checkPython)
+            {
+                try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); } catch { }
+                string ver;
+                List<string> skipped;
+                string found = BackendManager.FindPythonExecutable(rootDir, pathOnly, out ver, out skipped);
+                var js = new JavaScriptSerializer();
+                var payload = new Dictionary<string, object>
+                {
+                    { "ok", !string.IsNullOrEmpty(found) },
+                    { "python", found ?? "" },
+                    { "version", ver ?? "" },
+                    { "skipped", skipped },
+                };
+                Console.WriteLine(js.Serialize(payload));
+                return string.IsNullOrEmpty(found) ? 2 : 0;
+            }
+
             Application.ThreadException += (s, e) => ReportFatal("UI 线程异常", e.Exception);
             AppDomain.CurrentDomain.UnhandledException += (s, e) =>
             {
@@ -2006,7 +2260,6 @@ namespace KnowWeaveLauncher
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            string rootDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
             var opts = ParseArgs(args);
 
             // exe 文件若带「Low Mandatory Level」标签，Windows 会以低完整性级别启动本进程：
@@ -2020,7 +2273,7 @@ namespace KnowWeaveLauncher
                     "解决：在 PowerShell 中运行以下命令后重新打开：\n\n" +
                     "icacls \"" + rootDir + "\" /setintegritylevel (OI)(CI)M",
                     "知络 KnowWeave", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                return 1;
             }
             ShellLog.Write("===== 启动 " + Application.ExecutablePath + " args=" + string.Join(" ", args));
 
@@ -2032,7 +2285,7 @@ namespace KnowWeaveLauncher
 
             if (opts.SingleInstance && !SingleInstanceGuard.Acquire(opts.Port, activateMsg))
             {
-                return;
+                return 0;
             }
 
             try
@@ -2051,14 +2304,16 @@ namespace KnowWeaveLauncher
                         opts,
                         "缺少 WebView2 组件，请运行 backend\\native\\build_desktop.bat 重新生成。",
                         activateMsg);
-                    return;
+                    return 0;
                 }
 
                 DesktopShellRunner.Run(rootDir, opts, activateMsg);
+                return 0;
             }
             catch (Exception ex)
             {
                 ReportFatal("启动失败", ex);
+                return 1;
             }
             finally
             {

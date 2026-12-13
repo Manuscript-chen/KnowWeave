@@ -1,5 +1,21 @@
 apply plugin: 'com.android.application'
 
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file('keystore.properties')
+if (!keystorePropsFile.exists()) {
+    keystorePropsFile = file('keystore.properties')
+}
+def hasReleaseKeystore = false
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { stream ->
+        keystoreProps.load(stream)
+    }
+    hasReleaseKeystore = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword'].every { k ->
+        def v = keystoreProps.getProperty(k)
+        v != null && !v.trim().isEmpty()
+    }
+}
+
 android {
     namespace "ai.knowweave.app"
     compileSdk rootProject.ext.compileSdkVersion
@@ -16,10 +32,44 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        release {
+            if (hasReleaseKeystore) {
+                def sf = keystoreProps.getProperty('storeFile').trim()
+                def resolvedStore = rootProject.file(sf)
+                storeFile resolvedStore.exists() ? resolvedStore : file(sf)
+                storePassword keystoreProps.getProperty('storePassword').trim()
+                keyAlias keystoreProps.getProperty('keyAlias').trim()
+                keyPassword keystoreProps.getProperty('keyPassword').trim()
+            }
+        }
+    }
     buildTypes {
         release {
+            if (hasReleaseKeystore) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+gradle.taskGraph.whenReady { taskGraph ->
+    def wantsRelease = taskGraph.allTasks.any { t ->
+        def n = t.name.toLowerCase(java.util.Locale.ROOT)
+        n.contains('assemblerelease') || n.contains('bundlerelease') || n.contains('packagerelease')
+    }
+    if (wantsRelease) {
+        if (!hasReleaseKeystore) {
+            throw new GradleException(
+                'Release signing requires mobile/android/keystore.properties (storeFile, storePassword, keyAlias, keyPassword). ' +
+                'Copy mobile/android/keystore.properties.example to mobile/android/keystore.properties (gitignored) and provide your release keystore.'
+            )
+        }
+        def sf = android.signingConfigs.release.storeFile
+        if (sf == null || !sf.exists()) {
+            throw new GradleException("Configured release keystore storeFile does not exist: ${sf}")
         }
     }
 }
