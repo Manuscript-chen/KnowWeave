@@ -1,16 +1,19 @@
 """笔记 API：文件树、读写、新建、删除、重命名、frontmatter、反链、搜索、重建索引、Canvas。"""
 from __future__ import annotations
 
+import asyncio
+import json
 from datetime import date, timedelta
 from typing import Any, Callable
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
 from ..util import truncate_tokens
-from ..vault import store
+from ..vault import store, watcher
 
 router = APIRouter(prefix="/api/notes", tags=["notes"])
 
@@ -93,6 +96,44 @@ def get_tree() -> list:
 @router.get("/list")
 def get_list(folder: str | None = None, include_conflicts: bool = True) -> list:
     return _call(store.list_notes, folder, include_conflicts=include_conflicts)
+
+
+@router.get("/events")
+async def stream_note_events(request: Request) -> StreamingResponse:
+    """实时推送外部磁盘变更事件（SSE），供笔记编辑器保护未保存脏草稿并按需刷新。"""
+    w = watcher.get_watcher()
+    q = w.subscribe()
+
+    async def _gen():
+        try:
+            ready_payload = json.dumps({"ok": True, "watching": w.running}, ensure_ascii=False)
+            yield f"event: ready\ndata: {ready_payload}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                if ev is None:
+                    break
+                ev_type = str(ev.get("type") or "external_note_changed")
+                payload = json.dumps(ev, ensure_ascii=False, default=str)
+                yield f"event: {ev_type}\ndata: {payload}\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            w.unsubscribe(q)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 def _emit_note_viewed_event(path: str, title: str = "") -> None:

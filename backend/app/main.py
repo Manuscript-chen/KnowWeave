@@ -24,6 +24,7 @@ log = logging.getLogger("kw")
 @asynccontextmanager
 async def lifespan(_app):
     import asyncio
+    import os
     await startup()
 
     async def _idle_memory_consolidator():
@@ -44,11 +45,18 @@ async def lifespan(_app):
 
     task = asyncio.create_task(_idle_memory_consolidator())
     from . import mdns_discovery, sync_crypto
+    from .vault import watcher as _vault_watcher
     sync_crypto.install_log_ip_redaction()
     mdns_discovery.start_mdns_advertiser()
+    _watch_flag = (os.environ.get("KW_VAULT_WATCH") or "").strip().lower()
+    _is_testing = (os.environ.get("KW_TESTING") or "").strip() == "1"
+    _enable_watch = _watch_flag in ("1", "true", "on") or (not _is_testing and _watch_flag not in ("0", "false", "off"))
+    if _enable_watch:
+        await _vault_watcher.get_watcher().start()
     try:
         yield
     finally:
+        await _vault_watcher.get_watcher().stop()
         mdns_discovery.stop_mdns_advertiser()
         task.cancel()
         try:

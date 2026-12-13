@@ -1,8 +1,38 @@
 /* 笔记库子模块：局部知识网叠览画布 / 批量目录整理弹窗 / 置顶归档移动重命名删除菜单 / [[双链]] 与 #标签 自动补全 */
 import { api, isMobileUnconfigured } from './api.js?v=84';
+import { getUiLang } from './i18n.js?v=84';
 import { esc, toast, openModal, openPopover } from './ui.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { recordLocalDeletedNoteForSync } from './sync_manager.js?v=84';
+
+export function buildLineDiffComparison(draftText, diskText) {
+ const aLines = String(draftText ?? '').replace(/\r\n/g, '\n').split('\n');
+ const bLines = String(diskText ?? '').replace(/\r\n/g, '\n').split('\n');
+ const maxLen = Math.max(aLines.length, bLines.length);
+ const draftRows = [];
+ const diskRows = [];
+ let changedCount = 0;
+
+ for (let i = 0; i < maxLen; i++) {
+  const hasA = i < aLines.length;
+  const hasB = i < bLines.length;
+  const a = hasA ? aLines[i] : '';
+  const b = hasB ? bLines[i] : '';
+  const same = hasA && hasB && a === b;
+  if (!same) changedCount++;
+  draftRows.push({
+   line: hasA ? i + 1 : '',
+   text: a,
+   state: !hasA ? 'empty' : same ? 'equal' : hasB ? 'changed' : 'added',
+  });
+  diskRows.push({
+   line: hasB ? i + 1 : '',
+   text: b,
+   state: !hasB ? 'empty' : same ? 'equal' : hasA ? 'changed' : 'added',
+  });
+ }
+ return { draftRows, diskRows, changedCount, draftLineCount: aLines.length, diskLineCount: bLines.length };
+}
 
 class _NotesPanels {
  mountMiniGraphOverlay() {
@@ -628,6 +658,200 @@ class _NotesPanels {
     e.preventDefault();
     hideMenu();
    }
+  });
+ }
+
+ openExternalConflictModal(ev, draftContent) {
+  const path = String(ev?.path || this.currentPath || '');
+  const sha256 = String(ev?.sha256 || '');
+  const diskContent = String(ev?.content ?? '');
+  const conflictKey = `${path}::${sha256}`;
+  if (this._activeExternalConflictKey === conflictKey) return;
+  this._activeExternalConflictKey = conflictKey;
+  this._extConflictCount = (this._extConflictCount || 0) + 1;
+
+  const lang = (getUiLang?.() || 'zh-CN').toLowerCase();
+  const isEn = lang.startsWith('en');
+  const isJa = lang.startsWith('ja');
+  const L = isEn
+   ? {
+      title: 'External Disk Change Detected — Draft Protected',
+      desc: 'An external editor modified this file on disk while you have unsaved edits in the window. Your in-window draft is safely preserved. Choose how to proceed:',
+      draftTitle: 'My Window Draft (Unsaved)',
+      diskTitle: 'External Disk Revision',
+      linesUnit: 'lines',
+      charsUnit: 'chars',
+      diffBadge: (n) => `${n} line(s) differ`,
+      keepBtn: 'Keep My Draft',
+      useDiskBtn: 'Use Disk Version',
+      copyBtn: 'Save Disk Version as Copy',
+      keptToast: 'Window draft preserved. Click Save whenever you are ready to write to disk.',
+      usedToast: 'Switched to the latest external disk version.',
+      copyToast: (p) => `Saved external version as ${p} (window draft preserved).`,
+      copySuffix: ' (External Copy)',
+      copyFail: 'Failed to save external copy',
+     }
+   : isJa
+   ? {
+      title: '外部エディタの変更を検出（未保存の下書きを保護中）',
+      desc: '未保存の編集内容がある状態で、外部エディタがディスク上のファイルを更新しました。現在の下書きは安全に保護されています。対応方法を選んでください：',
+      draftTitle: 'ウィンドウ内の下書き（未保存）',
+      diskTitle: 'ディスク上の外部新版',
+      linesUnit: '行',
+      charsUnit: '文字',
+      diffBadge: (n) => `${n} 行に差分`,
+      keepBtn: 'ウィンドウ下書きを保持',
+      useDiskBtn: 'ディスク新版を採用',
+      copyBtn: 'ディスク版を別コピー保存',
+      keptToast: 'ウィンドウの下書きを保持しました。準備ができたら保存を押してください。',
+      usedToast: 'ディスク上の最新版に切り替えました。',
+      copyToast: (p) => `外部新版を ${p} に保存しました（現在の下書きは保持）。`,
+      copySuffix: '（外部コピー）',
+      copyFail: '外部コピーの保存に失敗しました',
+     }
+   : {
+      title: '检测到外部编辑器修改了硬盘文件（已优先保护窗口草稿）',
+      desc: '当前笔记窗口存在未保存的修改，同时硬盘上的同名文件被外部软件改写。系统已无条件保住你写到一半的窗口草稿，请对比并选择处理方式：',
+      draftTitle: '我的窗口草稿（未保存）',
+      diskTitle: '硬盘外部新版',
+      linesUnit: '行',
+      charsUnit: '字',
+      diffBadge: (n) => `共 ${n} 行存在差异`,
+      keepBtn: '保留我的窗口草稿',
+      useDiskBtn: '改用磁盘新版',
+      copyBtn: '把磁盘版另存为副本对比',
+      keptToast: '已保留你的窗口草稿，可继续编辑并随时点击「保存」写回硬盘',
+      usedToast: '已改用硬盘上的外部最新版本',
+      copyToast: (p) => `已将硬盘新版另存为副本：${p}（窗口草稿已完整保留）`,
+      copySuffix: '（外部副本）',
+      copyFail: '另存外部副本失败',
+     };
+
+  const diff = buildLineDiffComparison(draftContent, diskContent);
+  const renderDiffPane = (rows, side) => {
+   const bgChanged = side === 'draft' ? 'var(--warn-soft, rgba(196, 132, 34, 0.14))' : 'var(--accent-soft, rgba(56, 132, 196, 0.14))';
+   const bgAdded = side === 'draft' ? 'var(--warn-soft, rgba(196, 132, 34, 0.22))' : 'var(--ok-soft, rgba(46, 148, 98, 0.18))';
+   return rows
+    .map((r) => {
+     const bg = r.state === 'changed' ? bgChanged : r.state === 'added' ? bgAdded : 'transparent';
+     const marker = r.state === 'changed' ? '~' : r.state === 'added' ? '+' : r.state === 'empty' ? '·' : ' ';
+     return `<div style="display:grid;grid-template-columns:32px 14px minmax(0,1fr);gap:4px;padding:1px 6px;background:${bg};font-family:var(--font-mono);font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word">
+       <span style="color:var(--ink-3);font-variant-numeric:tabular-nums;text-align:right;user-select:none">${r.line}</span>
+       <span style="color:var(--ink-2);user-select:none">${marker}</span>
+       <span>${esc(r.text || ' ')}</span>
+      </div>`;
+    })
+    .join('');
+  };
+
+  let resolved = false;
+  const saveLabel = isEn ? 'Save' : '保存';
+  const preserveDraftBaseline = () => {
+   if (!this.currentNote || this.currentNote.path !== path) return;
+   this.currentNote._savedContent = diskContent;
+   if (sha256) this.currentNote.sha256 = sha256;
+   this.currentNote._hasUnsavedDraft = this.currentNote.content !== diskContent;
+   if (this.currentNote._hasUnsavedDraft) {
+    this._setUnsavedDraft(path, this.currentNote.content);
+   }
+   const saveBtn = this.root?.querySelector('#btnSaveNote');
+   if (saveBtn) saveBtn.textContent = this.currentNote._hasUnsavedDraft ? `${saveLabel} •` : saveLabel;
+  };
+
+  openModal({
+   title: L.title,
+   width: 860,
+   bodyHTML: `
+    <div id="externalConflictModal" data-external-conflict-modal="1" data-external-conflict-path="${esc(path)}" data-external-conflict-sha="${esc(sha256)}" style="display:grid;gap:12px">
+     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--line-2)">
+      <span class="mono tiny" style="font-weight:600;color:var(--ink)">${esc(path)}</span>
+      <span class="chip" style="margin-left:auto">${esc(L.diffBadge(diff.changedCount))}</span>
+     </div>
+     <div class="tiny" style="line-height:1.6;color:var(--ink-2)">${esc(L.desc)}</div>
+     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:10px;align-items:start">
+      <div class="card" data-ext-diff="draft" style="padding:0;overflow:hidden;border-color:var(--accent)">
+       <div style="padding:8px 10px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;background:var(--bg-subtle)">
+        <strong style="font-size:12.5px;color:var(--ink)">${esc(L.draftTitle)}</strong>
+        <span class="tiny mono">${diff.draftLineCount} ${esc(L.linesUnit)} · ${draftContent.length} ${esc(L.charsUnit)}</span>
+       </div>
+       <div style="max-height:38vh;overflow:auto;padding:6px 0">${renderDiffPane(diff.draftRows, 'draft')}</div>
+      </div>
+      <div class="card" data-ext-diff="disk" style="padding:0;overflow:hidden">
+       <div style="padding:8px 10px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;background:var(--bg-subtle)">
+        <strong style="font-size:12.5px;color:var(--ink)">${esc(L.diskTitle)}</strong>
+        <span class="tiny mono">${diff.diskLineCount} ${esc(L.linesUnit)} · ${diskContent.length} ${esc(L.charsUnit)}</span>
+       </div>
+       <div style="max-height:38vh;overflow:auto;padding:6px 0">${renderDiffPane(diff.diskRows, 'disk')}</div>
+      </div>
+     </div>
+    </div>
+   `,
+   footHTML: `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;width:100%">
+     <button type="button" class="btn ghost" id="btnExtUseDisk">${esc(L.useDiskBtn)}</button>
+     <button type="button" class="btn" id="btnExtSaveDiskCopy">${esc(L.copyBtn)}</button>
+     <button type="button" class="btn primary" id="btnExtKeepDraft">${esc(L.keepBtn)}</button>
+    </div>
+   `,
+   onClose: () => {
+    if (this._activeExternalConflictKey === conflictKey) {
+     this._activeExternalConflictKey = null;
+    }
+    if (!resolved) {
+     preserveDraftBaseline();
+    }
+   },
+   onMount: (mRoot, close) => {
+    mRoot.querySelector('#btnExtKeepDraft')?.addEventListener('click', () => {
+     resolved = true;
+     preserveDraftBaseline();
+     close();
+     toast(L.keptToast, '✓', 2800);
+    });
+    mRoot.querySelector('#btnExtUseDisk')?.addEventListener('click', () => {
+     resolved = true;
+     this._clearUnsavedDraft(path);
+     if (this.currentNote && this.currentNote.path === path) {
+      this.currentNote = {
+       ...this.currentNote,
+       content: diskContent,
+       body: this._stripFrontmatter(diskContent),
+       _savedContent: diskContent,
+       _hasUnsavedDraft: false,
+       sha256: sha256 || this.currentNote.sha256 || '',
+       mtime: ev?.mtime ?? this.currentNote.mtime,
+      };
+     }
+     close();
+     this.render();
+     toast(L.usedToast, '✓', 2400);
+    });
+    const btnCopy = mRoot.querySelector('#btnExtSaveDiskCopy');
+    btnCopy?.addEventListener('click', async () => {
+     if (btnCopy.disabled) return;
+     btnCopy.disabled = true;
+     const parts = path.split('/');
+     const curFolder = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+     const stem = (parts[parts.length - 1] || 'note').replace(/\.md$/i, '');
+     const copyTitle = `${stem}${L.copySuffix}`;
+     try {
+      const created = await api.post('/api/notes/create', {
+       title: copyTitle,
+       folder: curFolder,
+       body: '',
+      });
+      await api.put('/api/notes/write', { path: created.path, content: diskContent });
+      resolved = true;
+      preserveDraftBaseline();
+      close();
+      toast(L.copyToast(created.path), '✓', 3400);
+      this._refreshSidebarOnly?.().catch(() => {});
+     } catch (err) {
+      btnCopy.disabled = false;
+      toast(err?.message || L.copyFail, '✕');
+     }
+    });
+   },
   });
  }
 }

@@ -346,9 +346,385 @@ export function formatCodeBlankLines(rawCode, lang = '') {
  return out.join('\n');
 }
 
-/* ==================== KaTeX 渲染与保护（含残缺括号自愈 + 可读 Unicode 降级） ==================== */
+/* ==================== KaTeX 渲染与保护（含化学式 \ce{}、裸环境、残缺括号自愈 + 可读 Unicode 降级） ==================== */
+function extractBalancedGroup(str, openIdx, openCh = '{', closeCh = '}') {
+ if (!str || str[openIdx] !== openCh) return null;
+ let depth = 0;
+ for (let i = openIdx; i < str.length; i++) {
+  const ch = str[i];
+  if (ch === '\\') { i++; continue; }
+  if (ch === openCh) depth++;
+  else if (ch === closeCh) {
+   depth--;
+   if (depth === 0) {
+    return { content: str.slice(openIdx + 1, i), endIdx: i };
+   }
+  }
+ }
+ return null;
+}
+
+function convertCeToTeX(ceExpr) {
+ const src = String(ceExpr || '').trim();
+ if (!src) return '';
+ let out = '';
+ let i = 0;
+ let inFormula = false;
+
+ const readBracketLabel = () => {
+  if (src[i] !== '[') return null;
+  const grp = extractBalancedGroup(src, i, '[', ']');
+  if (!grp) return null;
+  i = grp.endIdx + 1;
+  const lbl = grp.content.trim();
+  if (!lbl) return '';
+  if (lbl.startsWith('\\') || /[=<>^_]/.test(lbl)) return lbl;
+  return convertCeToTeX(lbl);
+ };
+
+ const emitArrow = (baseCmd, xCmd) => {
+  const above = readBracketLabel();
+  const below = above !== null ? readBracketLabel() : null;
+  inFormula = false;
+  if (above !== null) {
+   const top = above || '';
+   const bot = below || '';
+   if (xCmd) {
+    out += bot ? ` ${xCmd}[${bot}]{${top}} ` : ` ${xCmd}{${top}} `;
+   } else if (bot) {
+    out += ` \\overset{${top}}{\\underset{${bot}}{${baseCmd}}} `;
+   } else {
+    out += ` \\overset{${top}}{${baseCmd}} `;
+   }
+  } else {
+   out += ` ${baseCmd} `;
+  }
+ };
+
+ while (i < src.length) {
+  const ch = src[i];
+  if (/\s/.test(ch)) {
+   while (i < src.length && /\s/.test(src[i])) i++;
+   inFormula = false;
+   if (out && !out.endsWith(' ')) out += ' ';
+   continue;
+  }
+
+  // 1) 反应箭头：<=> / <-> / -> / <-
+  if (src.startsWith('<=>', i)) {
+   i += 3;
+   emitArrow('\\rightleftharpoons', null);
+   continue;
+  }
+  if (src.startsWith('<->', i)) {
+   i += 3;
+   emitArrow('\\leftrightarrow', '\\xleftrightarrow');
+   continue;
+  }
+  if (src.startsWith('->', i)) {
+   i += 2;
+   emitArrow('\\rightarrow', '\\xrightarrow');
+   continue;
+  }
+  if (src.startsWith('<-', i)) {
+   i += 2;
+   emitArrow('\\leftarrow', '\\xleftarrow');
+   continue;
+  }
+
+  // 2) 沉淀 v 与气体 ^（独立标记）
+  if ((ch === 'v' || ch === '^') && !inFormula) {
+   const nextCh = src[i + 1] || '';
+   const isStandalone = !nextCh || /[\s,;.)}\]]/.test(nextCh);
+   if (isStandalone && out.trim()) {
+    out += ch === 'v' ? '\\downarrow ' : '\\uparrow ';
+    i++;
+    continue;
+   }
+  }
+
+  // 3) 水合结晶点 . 或 *
+  if (ch === '.' || ch === '*') {
+   out += '\\cdot ';
+   inFormula = false;
+   i++;
+   continue;
+  }
+
+  // 4) 显式 TeX 命令（如 \Delta、\text{...}）
+  if (ch === '\\') {
+   let j = i + 1;
+   while (j < src.length && /[A-Za-z]/.test(src[j])) j++;
+   let cmd = src.slice(i, j);
+   if (j === i + 1 && j < src.length) {
+    cmd = src.slice(i, i + 2);
+    j = i + 2;
+   }
+   i = j;
+   if (src[i] === '{') {
+    const grp = extractBalancedGroup(src, i, '{', '}');
+    if (grp) {
+     cmd += `{${grp.content}}`;
+     i = grp.endIdx + 1;
+    }
+   }
+   out += cmd;
+   continue;
+  }
+
+  // 5) 显式上标 / 下标（如 Fe^{2+}、OH^-、^{14}_{6}C）
+  if (ch === '^' || ch === '_') {
+   i++;
+   if (src[i] === '{') {
+    const grp = extractBalancedGroup(src, i, '{', '}');
+    if (grp) {
+     out += `${ch}{${grp.content}}`;
+     i = grp.endIdx + 1;
+     continue;
+    }
+   }
+   const m = src.slice(i).match(/^(?:\d*[+-]|[+-]|\d+|[A-Za-z])/);
+   if (m) {
+    out += `${ch}{${m[0]}}`;
+    i += m[0].length;
+    continue;
+   }
+   out += ch;
+   continue;
+  }
+
+  // 6) 物态标注 (aq) / (g) / (s) / (l)
+  const stateMatch = src.slice(i).match(/^\((aq|g|s|l)\)(?=$|[\s,;.)}\]+])/);
+  if (stateMatch) {
+   out += `\\,\\mathrm{(${stateMatch[1]})}`;
+   inFormula = false;
+   i += stateMatch[0].length;
+   continue;
+  }
+
+  // 7) 反应加号 vs 尾随离子电荷（如 H+ / OH- / CH3COO-）
+  if (ch === '+' || ch === '-') {
+   const nextCh = src[i + 1] || '';
+   if (inFormula && (!nextCh || /[\s,;.)}\]]/.test(nextCh))) {
+    out += `^{${ch}}`;
+    inFormula = false;
+    i++;
+    continue;
+   }
+   out += ` ${ch} `;
+   inFormula = false;
+   i++;
+   continue;
+  }
+
+  // 8) 化学计量数（分子前数字或分数 1/2）vs 分子内下标数字
+  if (/[0-9]/.test(ch)) {
+   if (!inFormula) {
+    const fracMatch = src.slice(i).match(/^(\d+)\/(\d+)/);
+    if (fracMatch) {
+     out += `\\frac{${fracMatch[1]}}{${fracMatch[2]}}`;
+     i += fracMatch[0].length;
+     if (i < src.length && /[A-Za-z(\[]/.test(src[i])) out += '\\,';
+     continue;
+    }
+    let j = i;
+    while (j < src.length && /[0-9]/.test(src[j])) j++;
+    out += src.slice(i, j);
+    i = j;
+    if (i < src.length && /[A-Za-z(\[]/.test(src[i])) out += '\\,';
+    continue;
+   }
+   let j = i;
+   while (j < src.length && /[0-9]/.test(src[j])) j++;
+   out += `_{${src.slice(i, j)}}`;
+   i = j;
+   continue;
+  }
+
+  // 9) 元素符号 / 字母
+  if (/[A-Za-z]/.test(ch)) {
+   let j = i;
+   while (j < src.length && /[A-Za-z]/.test(src[j])) j++;
+   out += `\\mathrm{${src.slice(i, j)}}`;
+   inFormula = true;
+   i = j;
+   continue;
+  }
+
+  // 10) 括号与其它符号
+  if (ch === '(' || ch === '[') {
+   out += ch;
+   inFormula = false;
+   i++;
+   continue;
+  }
+  if (ch === ')' || ch === ']') {
+   out += ch;
+   inFormula = true;
+   i++;
+   continue;
+  }
+  if (ch === '{') {
+   const grp = extractBalancedGroup(src, i, '{', '}');
+   if (grp) {
+    out += `{${convertCeToTeX(grp.content)}}`;
+    i = grp.endIdx + 1;
+    continue;
+   }
+  }
+  out += ch;
+  i++;
+ }
+ return out.replace(/\s{2,}/g, ' ').trim();
+}
+
+function scanCeMacros(src, onMatch) {
+ const text = String(src || '');
+ if (!text.includes('\\ce{') && !text.includes('\\ce ')) return text;
+ let out = '';
+ let i = 0;
+ while (i < text.length) {
+  const idx = text.indexOf('\\ce', i);
+  if (idx < 0) {
+   out += text.slice(i);
+   break;
+  }
+  const prevCh = idx > 0 ? text[idx - 1] : '';
+  const afterCmd = text[idx + 3] || '';
+  if (prevCh === '\\' || /[A-Za-z]/.test(afterCmd)) {
+   out += text.slice(i, idx + 3);
+   i = idx + 3;
+   continue;
+  }
+  let braceIdx = idx + 3;
+  while (braceIdx < text.length && text[braceIdx] === ' ') braceIdx++;
+  if (text[braceIdx] === '{') {
+   const grp = extractBalancedGroup(text, braceIdx, '{', '}');
+   if (grp) {
+    out += text.slice(i, idx) + onMatch(grp.content, text.slice(idx, grp.endIdx + 1));
+    i = grp.endIdx + 1;
+    continue;
+   }
+  }
+  out += text.slice(i, idx + 3);
+  i = idx + 3;
+ }
+ return out;
+}
+
+export function expandChemistryMacros(rawTex) {
+ return scanCeMacros(rawTex, (content) => convertCeToTeX(content));
+}
+
+function replaceBareCeMacros(text, onCe) {
+ return scanCeMacros(text, (_content, fullCe) => onCe(fullCe));
+}
+
+const _BARE_MATH_ENV_RE =
+ /\\begin\{(aligned|align\*?|alignedat\*?|equation\*?|gather\*?|gathered|cases|dcases|rcases|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|matrix|array|CD)\}([\s\S]*?)\\end\{\1\}/g;
+
+const _CURRENCY_START_RE = /^\d[\d,]*(?:\.\d+)?[kKmMbB]?(?=$|[\s,.;:!?，。；：！？、\-–—~到至/()（）\[\]'"”’+])/;
+const _SHELL_VAR_AFTER_DOLLAR_RE = /^(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Z_][A-Z0-9_]{1,}(?![a-z]))/;
+const _SHELL_VAR_PROSE_INNER_RE = /^[A-Z_][A-Z0-9_]{1,}[\s/:.,;!?，。；：！？、\u4e00-\u9fff()（）]/;
+const _PROSE_WORD_RE = /\b(?:and|or|to|from|per|for|off|each|with|plus|minus|approx|between|then|when|where|in|on|at|is|are|was|were)\b/i;
+
+function replaceInlineDollarMath(text, onMath) {
+ if (!text || !text.includes('$')) return text;
+ let out = '';
+ let i = 0;
+ const n = text.length;
+
+ while (i < n) {
+  const ch = text[i];
+  if (ch === '\\' && text[i + 1] === '$') {
+   out += '\\$';
+   i += 2;
+   continue;
+  }
+  if (ch !== '$') {
+   out += ch;
+   i++;
+   continue;
+  }
+  // 跳过成对 $$（已由块级公式步骤处理）
+  if (text[i + 1] === '$') {
+   out += '$$';
+   i += 2;
+   continue;
+  }
+  // 跳过明确的花括号 Shell 变量 ${VAR}
+  const braceShell = text.slice(i).match(/^\$\{[A-Za-z_][A-Za-z0-9_]*\}/);
+  if (braceShell) {
+   out += braceShell[0];
+   i += braceShell[0].length;
+   continue;
+  }
+
+  // 在同一行寻找最近的未转义单个闭合 $
+  let closeIdx = -1;
+  for (let j = i + 1; j < n; j++) {
+   const cj = text[j];
+   if (cj === '\n' || cj === '\r') break;
+   if (cj === '\\' && j + 1 < n) { j++; continue; }
+   if (cj === '$') {
+    if (text[j + 1] === '$') break;
+    closeIdx = j;
+    break;
+   }
+  }
+
+  if (closeIdx > i + 1) {
+   const inner = text.slice(i + 1, closeIdx);
+   const nextCh = text[closeIdx + 1] || '';
+   const afterClose = text.slice(closeIdx + 1);
+   const hasSlot = /@@KW(?:SLOT|IM)\d+X@@/.test(inner);
+   const startsSpace = /^[ \t]/.test(inner);
+   const endsSpace = /[ \t]$/.test(inner);
+   // 屏蔽全大写下划线环境变量名（如 JAVA_HOME / ANDROID_HOME）中的下划线，避免误判为 TeX 下标
+   const innerNoShellIdent = inner.replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g, 'SHELLVAR');
+   const hasStrongTeX = /\\[a-zA-Z]+|[_^][{0-9a-zA-Z]/.test(innerNoShellIdent);
+   const hasMathOp = /[=<>+\-*/^_\\]/.test(innerNoShellIdent);
+   const hasCJK = /[\u3400-\u9fff]/.test(inner);
+   const startsCurrency = _CURRENCY_START_RE.test(inner.trimStart());
+   const closeFollowedByDigit = /[0-9]/.test(nextCh);
+   const closeFollowedByShellVar = _SHELL_VAR_AFTER_DOLLAR_RE.test(afterClose);
+
+   let reject = false;
+   if (hasSlot) reject = true;
+   // 1) 闭合 $ 紧跟数字（如 $100-$200 / $5 and $10 / $100到$200）或紧跟 Shell 变量（如 $HOME:$PATH / $HOME 和 $PATH）
+   if (!reject && (closeFollowedByDigit || closeFollowedByShellVar)) reject = true;
+   // 2) 首尾含空白：仅当内部显式含 LaTeX 命令/上下标且不含中文自然语言与货币前缀时放行
+   if (!reject && (startsSpace || endsSpace)) {
+    if (!hasStrongTeX || hasCJK || startsCurrency) reject = true;
+   }
+   // 3) 货币金额开头且后续为自然语言/连接符/左括号而非数学式（如 "$100到"、"$5 and "、"$100-"、"200 ("）
+   if (!reject && startsCurrency && !hasStrongTeX) {
+    if (hasCJK || _PROSE_WORD_RE.test(inner) || /[-–—,+:;/(\[（]$/.test(inner.trim())) reject = true;
+   }
+   // 4) Shell 环境变量开头且后接路径或自然语言（如 "$HOME 目录下..."、"$JAVA_HOME then "、"$HOME/bin"）
+   if (!reject && _SHELL_VAR_PROSE_INNER_RE.test(inner) && !hasStrongTeX && !/[=<>^_]/.test(innerNoShellIdent)) {
+    reject = true;
+   }
+   // 5) 含中文却无任何 TeX/数学运算符号时，视为跨句误配对的普通文本
+   if (!reject && hasCJK && !hasMathOp && !hasStrongTeX) {
+    reject = true;
+   }
+
+   if (!reject) {
+    out += onMath(inner);
+    i = closeIdx + 1;
+    continue;
+   }
+  }
+
+  out += '$';
+  i++;
+ }
+ return out;
+}
+
 function balanceTeXBraces(rawTex) {
- let s = String(rawTex || '').trim();
+ let s = expandChemistryMacros(String(rawTex || '').trim());
  if (!s) return '';
  // 去掉截断末尾孤立的反斜杠或悬挂的 _ / ^
  s = s.replace(/[\\_^]+\s*$/, '').trim();
@@ -690,22 +1066,19 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   putSlot(`<div class="math-display">${renderTeX(tex, true)}</div>`)
  );
 
- // 4. 保护行内公式 $...$ 与 \(...\)（兼容内部首尾带空格的 LaTeX 或普通代数表达式，同时避免误伤 $100-$200 / $50→$80 等货币区间）
+ // 4. 保护行内公式 $...$ 与 \(...\)（先于裸环境提取，防止 $A=\begin{pmatrix}...\end{pmatrix}$ 被提前切碎；并严格避开多货币与 Shell 变量）
  text = text.replace(/\\\((.+?)\\\)/g, (_, tex) => putSlot(renderTeX(tex, false)));
- text = text.replace(/(?<![\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (match, tex, offset, full) => {
-  const nextCh = full[offset + match.length] || '';
-  if (/^\d/.test(tex) && /\d/.test(nextCh)) return match;
-  return putSlot(renderTeX(tex, false));
- });
- text = text.replace(/(?<![\\$])\$([ \t]*[^$\n]*?(?:\\[a-zA-Z]+|[_^][{0-9a-zA-Z]|[=<>+\-*/])[^$\n]*?[ \t]*)\$(?!\$)/g, (match, tex, offset, full) => {
-  const nextCh = full[offset + match.length] || '';
-  if (/^\s*\d/.test(tex) && /\d/.test(nextCh)) return match;
-  return putSlot(renderTeX(tex, false));
- });
- // 4b. 兜底修复因摘要截断导致的未闭合行内公式（如末尾残留 `$u`、`$dist[u`、`$\alpha`），避免正文或逻辑链卡片裸露 `$`
- text = text.replace(/(?<![\\$])\$(?!\s)([a-zA-Z\\][a-zA-Z0-9_^{}\[\]\\]*)(?=$|[\s，。；？！、：,.;:）)\]}'"”’])/g, (_, tex) =>
-  putSlot(renderTeX(tex, false))
+ text = replaceInlineDollarMath(text, (tex) => putSlot(renderTeX(tex, false)));
+ // 4a. 保护裸 LaTeX 数学环境（如 \begin{aligned}...\end{aligned}）与裸 \ce{...}
+ text = text.replace(_BARE_MATH_ENV_RE, (full) =>
+  putSlot(`<div class="math-display">${renderTeX(full, true)}</div>`)
  );
+ text = replaceBareCeMacros(text, (fullCe) => putSlot(renderTeX(fullCe, false)));
+ // 4b. 兜底修复摘要截断导致的未闭合 TeX 公式（仅限末尾显式含 LaTeX 命令或上下标/括号结构且非全大写环境变量）
+ text = text.replace(/(?<![\\$])\$(?!\s)(\\[a-zA-Z][a-zA-Z0-9_^{}\[\]\\]*|[a-zA-Z][a-zA-Z0-9_]*[\^_{\[][a-zA-Z0-9_^{}\[\]\\]*)(?=$|…)/g, (full, tex) => {
+  if (/^[A-Z][A-Z0-9_]+$/.test(tex)) return full;
+  return putSlot(renderTeX(tex, false));
+ });
 
  // 5. Obsidian Callouts: > [!abstract] / > [!example] / > [!note]- 等（支持折叠修饰符并强制 DOMPurify 防 XSS）
  text = text.replace(/^>\s*\[!(note|tip|important|warning|caution|abstract|summary|info|example|success|check|question|quote|danger|bug)\]([+-]?)\s*(.*)\n((?:>.*\n?)*)/gim, (_, kind, fold, title, rest) => {
@@ -806,17 +1179,15 @@ export function renderInlineMath(rawText) {
   .replace(/[［］]/g, '')
   .replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) => put(renderTeX(tex, false)))
   .replace(/\\\[([\s\S]+?)\\\]/g, (_, tex) => put(renderTeX(tex, false)))
-  .replace(/\\\((.+?)\\\)/g, (_, tex) => put(renderTeX(tex, false)))
-  .replace(/(?<![\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (_, tex) => put(renderTeX(tex, false)))
-  .replace(/(?<![\\$])\$([ \t]*[^$\n]*?(?:\\[a-zA-Z]+|[_^][{0-9a-zA-Z])[^$\n]*?[ \t]*)\$(?!\$)/g, (_, tex) =>
-   put(renderTeX(tex, false))
-  )
-  // 兜底修复历史缓存或外部截断造成的未闭合行内公式（如末尾残留 `$\int_{-\pi}^{\pi`、`$e^{i`、`$\sqrt{1`）
-  .replace(/(?<![\\$])\$(?!\s)([^$\n]{1,64})(?=$|[，。；？！、：…])/g, (full, tex) => {
-   if (/\\[a-zA-Z]+|[_^]/.test(tex) || /^[a-zA-Z][a-zA-Z0-9_^{}\[\]\\]*$/.test(tex.trim())) {
-    return put(renderTeX(tex, false));
-   }
-   return full;
+  .replace(/\\\((.+?)\\\)/g, (_, tex) => put(renderTeX(tex, false)));
+ t = replaceInlineDollarMath(t, (tex) => put(renderTeX(tex, false)));
+ t = t.replace(_BARE_MATH_ENV_RE, (full) => put(renderTeX(full, false)));
+ t = replaceBareCeMacros(t, (fullCe) => put(renderTeX(fullCe, false)));
+ t = t
+  // 兜底修复历史缓存或外部截断造成的未闭合 TeX 公式（绝不误伤 $HOME / $JAVA_HOME / $100）
+  .replace(/(?<![\\$])\$(?!\s)(\\[a-zA-Z][^$\n]{0,60}|[a-zA-Z][a-zA-Z0-9_]*[\^_{\[][^$\n]{0,60})(?=$|…)/g, (full, tex) => {
+   if (/^[A-Z][A-Z0-9_]+$/.test(tex.trim())) return full;
+   return put(renderTeX(tex, false));
   })
   .replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_, target, alias) =>
    put(`<span class="wikilink">${esc((alias || target).trim())}</span>`)

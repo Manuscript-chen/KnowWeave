@@ -28,7 +28,7 @@ from . import parser as P
 log = logging.getLogger("kw.vault")
 
 __all__ = [
-    "INBOX", "MEMORIES", "NoteNotFoundError", "vault_root", "on_startup", "scan", "sync_index",
+    "INBOX", "MEMORIES", "NoteNotFoundError", "vault_root", "decode_markdown_bytes", "on_startup", "scan", "sync_index",
     "read_note", "write_note", "create_note", "update_frontmatter", "append_to_note",
     "delete_note", "rename_note", "list_notes", "tree", "private_folders",
     "is_private_path", "is_conflict_path", "is_isolated_path",
@@ -122,27 +122,89 @@ def _canonical(rel: str) -> str:
     return rel
 
 
-def _decode(data: bytes) -> str:
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+def decode_markdown_bytes(data: bytes) -> tuple[str, str]:
+    """无损解码外部 Markdown 字节流（支持 UTF-8 / UTF-8-BOM / GBK·GB18030 / UTF-16 LE·BE 含或不含 BOM）。
+
+    返回 ``(text, encoding_name)``；绝不反向写盘破坏原文件。
+    """
+    if not data:
+        return "", "utf-8"
+    # 1) UTF-32 BOM 必须在 UTF-16 LE BOM (\xff\xfe) 之前判定
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         try:
-            return data.decode("utf-16")
+            enc = "utf-32-le" if data.startswith(b"\xff\xfe\x00\x00") else "utf-32-be"
+            return data[4:].decode(enc), enc
         except UnicodeDecodeError:
             pass
+    # 2) UTF-16 BOM (LE / BE)
+    if data.startswith(b"\xff\xfe"):
+        try:
+            return data[2:].decode("utf-16-le"), "utf-16-le"
+        except UnicodeDecodeError:
+            pass
+    if data.startswith(b"\xfe\xff"):
+        try:
+            return data[2:].decode("utf-16-be"), "utf-16-be"
+        except UnicodeDecodeError:
+            pass
+    # 3) UTF-8 BOM
+    if data.startswith(b"\xef\xbb\xbf"):
+        try:
+            return data[3:].decode("utf-8"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+    # 4) 无 BOM 的 UTF-16 LE / BE 启发式检测（避免 ASCII NUL 被 UTF-8/GB18030 误吞成乱码）
+    if len(data) >= 2 and len(data) % 2 == 0 and b"\x00" in data:
+        sample = data[: min(len(data), 4096)]
+        even_zeros = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+        odd_zeros = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+        if odd_zeros != even_zeros:
+            candidates = ("utf-16-le", "utf-16-be") if odd_zeros > even_zeros else ("utf-16-be", "utf-16-le")
+            for enc in candidates:
+                try:
+                    decoded = data.decode(enc)
+                    if "\x00" not in decoded and "\ufffd" not in decoded:
+                        return (decoded[1:] if decoded.startswith("\ufeff") else decoded), enc
+                except UnicodeDecodeError:
+                    continue
+    # 5) UTF-8（无 BOM）
     try:
         text = data.decode("utf-8")
-        return text[1:] if text.startswith("\ufeff") else text
+        return (text[1:] if text.startswith("\ufeff") else text), "utf-8"
     except UnicodeDecodeError:
-        for enc in ("gb18030", "cp1252"):
-            try:
-                return data.decode(enc)
-            except UnicodeDecodeError:
-                continue
-        text = data.decode("utf-8", errors="replace")
-        return text[1:] if text.startswith("\ufeff") else text
+        pass
+    # 6) 中文常见外部编码 GB18030（严格超集，无损覆盖 GBK / GB2312）与西文 CP1252
+    for enc in ("gb18030", "cp1252"):
+        try:
+            return data.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    text = data.decode("utf-8", errors="replace")
+    return (text[1:] if text.startswith("\ufeff") else text), "utf-8-lossy"
+
+
+def _decode(data: bytes) -> str:
+    return decode_markdown_bytes(data)[0]
 
 
 def _read_text(full: Path) -> str:
     return _decode(full.read_bytes())
+
+
+def _notify_self_write(rel: str, data: bytes) -> None:
+    try:
+        from . import watcher as _watcher
+        _watcher.record_self_write(rel, data)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _notify_self_delete(rel: str) -> None:
+    try:
+        from . import watcher as _watcher
+        _watcher.record_self_delete(rel)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _atomic_write(full: Path, data: bytes) -> None:
@@ -436,7 +498,7 @@ def read_note(path: str) -> dict | None:
     if not full.is_file():
         return None
     data = full.read_bytes()
-    text = _decode(data)
+    text, encoding_name = decode_markdown_bytes(data)
     st = full.stat()
     parsed = P.parse_markdown(text, rel)
     fm = parsed["frontmatter"]
@@ -450,6 +512,7 @@ def read_note(path: str) -> dict | None:
         "visible_frontmatter": visible_fm, "body": parsed["body"],
         "tags": parsed["tags"], "aliases": parsed["aliases"], "headings": parsed["headings"], "links": links,
         "blocks": parsed["blocks"], "mtime": st.st_mtime,
+        "sha256": hashlib.sha256(data).hexdigest(), "encoding": encoding_name,
         "status": _fm_str(fm.get("status")), "mastery": _to_float(fm.get("mastery")),
         "origin": _fm_str(fm.get("origin")) or (row["origin"] if row else None) or "user",
     }
@@ -478,8 +541,11 @@ def write_note(path: str, content: str | None = None, *, frontmatter: dict | Non
         raise ValueError("content 必须是字符串")
     if full.exists() and not full.is_file():
         raise ValueError(f"目标是目录：{rel}")
-    _atomic_write(full, content.encode("utf-8"))
-    info = _index_file(rel, origin=origin or "user")
+    raw_bytes = content.encode("utf-8")
+    _notify_self_write(rel, raw_bytes)
+    _atomic_write(full, raw_bytes)
+    _notify_self_write(rel, raw_bytes)
+    info = _index_file(rel, origin=origin or "user", data=raw_bytes)
     _relink(None if (info["new"] or info["aliases_changed"]) else [rel])
     note = read_note(rel)
     assert note is not None
@@ -576,10 +642,12 @@ def delete_note(path: str) -> None:
     rel = _canonical(_norm_rel(path, NOTE_EXT))
     full = _abs(rel)
     if full.is_file():
+        _notify_self_delete(rel)
         try:
             full.unlink()
         except OSError:
             pass
+        _notify_self_delete(rel)
     _remove_index(rel)
     _relink()
 
@@ -630,7 +698,14 @@ def rename_note(old: str, new: str) -> dict:
 
     old_origin = (db.q1("SELECT origin FROM notes WHERE path=?", (old_rel,)) or {}).get("origin")
     dst_full.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        moved_bytes = src_full.read_bytes()
+    except OSError:
+        moved_bytes = b""
+    _notify_self_delete(old_rel)
+    _notify_self_write(new_rel, moved_bytes)
     os.replace(src_full, dst_full)
+    _notify_self_write(new_rel, moved_bytes)
     db.exec("DELETE FROM note_embeddings WHERE path=?", (new_rel,))
     db.exec("UPDATE note_embeddings SET path=? WHERE path=?", (new_rel, old_rel))
     with db.tx():
@@ -647,8 +722,11 @@ def rename_note(old: str, new: str) -> dict:
             repl = _new_link_target(s["target"], new_rel, after, cur)
             new_text = new_text[:s["target_start"]] + repl + new_text[s["target_end"]:]
         if new_text != text:
-            _atomic_write(_abs(cur), new_text.encode("utf-8"))
-            _index_file(cur)
+            rewritten = new_text.encode("utf-8")
+            _notify_self_write(cur, rewritten)
+            _atomic_write(_abs(cur), rewritten)
+            _notify_self_write(cur, rewritten)
+            _index_file(cur, data=rewritten)
     _relink()
     try:  # 同步知识网中引用该笔记的概念（表由 db.SCHEMA 定义）
         db.exec("UPDATE concepts SET note_path=? WHERE note_path=?", (new_rel, old_rel))
@@ -1608,7 +1686,13 @@ def restore_from_trash(trash_rel: str) -> dict:
         dst_rel = _norm_rel(f"{posixpath.dirname(dst_rel)}/{stem} (恢复){NOTE_EXT}".lstrip("/"), NOTE_EXT)
         dst = _abs(dst_rel)
     dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        restored_bytes = src.read_bytes()
+    except OSError:
+        restored_bytes = b""
+    _notify_self_write(dst_rel, restored_bytes)
     os.replace(src, dst)
+    _notify_self_write(dst_rel, restored_bytes)
     _index_file(dst_rel)
     _relink()
     _invalidate_ctx_cache()
