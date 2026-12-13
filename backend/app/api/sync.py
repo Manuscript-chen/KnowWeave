@@ -17,6 +17,8 @@ import posixpath
 import re
 import secrets
 import socket
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
@@ -204,11 +206,10 @@ def _lan_ips() -> list[str]:
     # 2) 针对常见家庭/热点网段做无发包 UDP 路由探测
     for probe_target in ("192.168.0.1", "192.168.1.1", "192.168.31.1", "172.20.10.1", "10.0.0.1", "223.5.5.5"):
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(0.12)
-            sock.connect((probe_target, 80))
-            _add(sock.getsockname()[0])
-            sock.close()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(0.12)
+                sock.connect((probe_target, 80))
+                _add(sock.getsockname()[0])
         except Exception:  # noqa: BLE001
             pass
 
@@ -1604,6 +1605,7 @@ def _merge_chat_sessions(incoming_sessions: list[dict[str, Any]]) -> list[dict[s
                 )
 
         msg_added = 0
+        from ..harness import sessions as _sessions
         for idx, m in enumerate(s.get("messages") or []):
             if not isinstance(m, dict):
                 continue
@@ -1615,17 +1617,19 @@ def _merge_chat_sessions(incoming_sessions: list[dict[str, Any]]) -> list[dict[s
             if db.q1("SELECT id FROM messages WHERE id=?", (mid,)):
                 continue
             try:
+                clipped = content[:24000]
                 db.insert("messages", {
                     "id": mid,
                     "session_id": sid,
                     "role": role,
-                    "content": content[:24000],
+                    "content": clipped,
                     "created": str(m.get("created") or s_updated),
                     "hidden": 0,
                 })
+                _sessions._sync_message_fts(mid, sid, role, clipped, hidden=0)
                 msg_added += 1
             except Exception:  # noqa: BLE001
-                pass
+                log.warning("Failed to insert synced message %s into session %s", mid, sid, exc_info=True)
         if msg_added > 0:
             applied.append({"session_id": sid, "action": "messages_merged", "count": msg_added})
     return applied
@@ -1669,7 +1673,7 @@ def _merge_user_preferences(incoming_prefs: dict[str, Any] | None) -> list[dict[
                 try:
                     learner.update_profile(lp_patch)
                 except Exception:  # noqa: BLE001
-                    pass
+                    log.warning("Failed to sync learner profile during user_preferences merge", exc_info=True)
             applied.append({"action": "user_preferences_merged"})
 
     inc_ap = incoming_prefs.get("appearance")
@@ -1715,7 +1719,7 @@ def _merge_goals_list(incoming_goals: list[dict[str, Any]] | None) -> list[dict[
             }, replace=True)
             applied.append({"goal_id": str(g["id"]), "action": "goal_created"})
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to merge synced goal %s", g.get("id"), exc_info=True)
     return applied
 
 
@@ -1732,7 +1736,7 @@ def _merge_plan_completions(completions: list[dict[str, Any]] | None) -> list[di
             planner.complete_block(date_str, idx, done=done)
             applied.append({"plan_index": idx, "done": done, "action": "plan_block_updated"})
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to merge synced plan completion item %r", item, exc_info=True)
     return applied
 
 
@@ -1767,89 +1771,66 @@ async def _merge_full_bundle_into_db(
     )
     if incoming.get("deleted_notes"):
         applied.extend(_merge_deleted_notes_into_store(incoming.get("deleted_notes") or []))
-    if incoming.get("learn_rules"):
-        applied.extend(_merge_learn_rules(incoming.get("learn_rules") or []))
-    if incoming.get("chat_sessions"):
-        applied.extend(_merge_chat_sessions(incoming.get("chat_sessions") or []))
-    if incoming.get("user_preferences"):
-        applied.extend(_merge_user_preferences(incoming.get("user_preferences")))
-    if incoming.get("plan_completions"):
-        applied.extend(_merge_plan_completions(incoming.get("plan_completions")))
-    if incoming.get("plans"):
-        applied.extend(_merge_plans(incoming.get("plans") or []))
 
-    # 合并结构化记忆条目
-    for m in incoming.get("memories") or []:
-        if not isinstance(m, dict) or not m.get("id") or not m.get("content"):
-            continue
-        if not db.q1("SELECT id FROM memory_items WHERE id=?", (m["id"],)):
-            try:
-                db.insert("memory_items", {
-                    "id": m["id"],
-                    "strategy": m.get("strategy") or "v6",
-                    "kind": m.get("kind") or "fact",
-                    "key": m.get("key") or "",
-                    "content": m.get("content") or "",
-                    "created": m.get("updated") or db.now(),
-                    "updated": m.get("updated") or db.now(),
-                })
-            except Exception:  # noqa: BLE001
-                pass
-
-    # 合并知识库与文档（优先按导入快照中的 KB 元数据恢复 allow_cloud / contextual / chunk_size）
-    existing_kbs = {k["name"]: k for k in kb_mod.list_kbs()}
     incoming_kbs = [k for k in (incoming.get("kbs") or []) if isinstance(k, dict) and str(k.get("name") or "").strip()]
     kb_meta_by_name = {str(k["name"]).strip(): k for k in incoming_kbs}
     kb_meta_by_id = {str(k["id"]): k for k in incoming_kbs if k.get("id")}
 
-    for kmeta in incoming_kbs:
-        kb_name = str(kmeta.get("name") or "").strip()
-        if not kb_name or kb_name in existing_kbs:
-            continue
-        try:
-            created_kb = kb_mod.create_kb(
-                kb_name,
-                str(kmeta.get("description") or ""),
-                allow_cloud=bool(kmeta.get("allow_cloud", True)),
-                contextual=bool(kmeta.get("contextual", False)),
-                chunk_size=int(kmeta.get("chunk_size") or 600),
-            )
-            existing_kbs[kb_name] = created_kb
-        except Exception:  # noqa: BLE001
-            pass
+    # 全部同步 SQLite 合并在一个原子事务内完成（严禁在 db.tx() 锁内执行 await）
+    with db.tx():
+        if incoming.get("learn_rules"):
+            applied.extend(_merge_learn_rules(incoming.get("learn_rules") or []))
+        if incoming.get("chat_sessions"):
+            applied.extend(_merge_chat_sessions(incoming.get("chat_sessions") or []))
+        if incoming.get("user_preferences"):
+            applied.extend(_merge_user_preferences(incoming.get("user_preferences")))
+        if incoming.get("plan_completions"):
+            applied.extend(_merge_plan_completions(incoming.get("plan_completions")))
+        if incoming.get("plans"):
+            applied.extend(_merge_plans(incoming.get("plans") or []))
 
-    for d in incoming.get("kb_docs") or []:
-        if not isinstance(d, dict) or not d.get("text"):
-            continue
-        kb_name = str(d.get("kb_name") or "同步知识库").strip()
-        target_kb = existing_kbs.get(kb_name)
-        if target_kb and not for_local_backup and private_vault and not bool(target_kb.get("allow_cloud", True)):
-            continue
-        if not target_kb:
-            kmeta = kb_meta_by_name.get(kb_name) or kb_meta_by_id.get(str(d.get("kb_id") or "")) or {}
-            target_kb = kb_mod.create_kb(
-                kb_name,
-                str(kmeta.get("description") or "由跨端数据库同步自动恢复"),
-                allow_cloud=bool(kmeta.get("allow_cloud", True)),
-                contextual=bool(kmeta.get("contextual", False)),
-                chunk_size=int(kmeta.get("chunk_size") or 600),
-            )
-            existing_kbs[kb_name] = target_kb
-        doc_titles = {x["title"] for x in kb_mod.list_documents(target_kb["id"])}
-        title = str(d.get("title") or "同步资料").strip()
-        if title not in doc_titles:
+        # 合并结构化记忆条目
+        for m in incoming.get("memories") or []:
+            if not isinstance(m, dict) or not m.get("id") or not m.get("content"):
+                continue
+            if not db.q1("SELECT id FROM memory_items WHERE id=?", (m["id"],)):
+                try:
+                    db.insert("memory_items", {
+                        "id": m["id"],
+                        "strategy": m.get("strategy") or "v6",
+                        "kind": m.get("kind") or "fact",
+                        "key": m.get("key") or "",
+                        "content": m.get("content") or "",
+                        "created": m.get("updated") or db.now(),
+                        "updated": m.get("updated") or db.now(),
+                    })
+                except Exception:  # noqa: BLE001
+                    log.warning("Failed to merge synced memory item %s", m.get("id"), exc_info=True)
+
+        # 合并知识库元数据（优先按导入快照中的 KB 元数据恢复 allow_cloud / contextual / chunk_size）
+        existing_kbs = {k["name"]: k for k in kb_mod.list_kbs()}
+        for kmeta in incoming_kbs:
+            kb_name = str(kmeta.get("name") or "").strip()
+            if not kb_name or kb_name in existing_kbs:
+                continue
             try:
-                await kb_mod.add_document(target_kb["id"], title=title, text=str(d["text"]), source=str(d.get("source") or "sync"))
+                created_kb = kb_mod.create_kb(
+                    kb_name,
+                    str(kmeta.get("description") or ""),
+                    allow_cloud=bool(kmeta.get("allow_cloud", True)),
+                    contextual=bool(kmeta.get("contextual", False)),
+                    chunk_size=int(kmeta.get("chunk_size") or 600),
+                )
+                existing_kbs[kb_name] = created_kb
             except Exception:  # noqa: BLE001
-                pass
+                log.warning("Failed to create synced KB %s", kb_name, exc_info=True)
 
-    # 合并音视频课程元数据、字幕、章节、笔记与课件截帧
-    media_in = incoming.get("media_lessons") or []
-    if media_in:
-        try:
-            for ml in media_in:
-                if not isinstance(ml, dict) or not ml.get("id"):
-                    continue
+        # 合并音视频课程元数据、字幕、章节、笔记与课件截帧（逐条隔离错误，防止单条坏数据丢弃后续课程）
+        media_in = incoming.get("media_lessons") or []
+        for ml in media_in:
+            if not isinstance(ml, dict) or not ml.get("id"):
+                continue
+            try:
                 if db.q1("SELECT id FROM media_lessons WHERE id=?", (ml["id"],)):
                     continue
                 now_m = db.now()
@@ -1873,147 +1854,174 @@ async def _merge_full_bundle_into_db(
                     "created": str(ml.get("created") or now_m),
                     "updated": str(ml.get("updated") or now_m),
                 }, replace=True)
-        except Exception:  # noqa: BLE001
-            pass
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to merge synced media_lesson %s", ml.get("id"), exc_info=True)
 
-    # 合并学习模块数据（画像、目标、题集、题目、错题本、FSRS 复习卡）
-    learn_in = incoming.get("learn")
-    if isinstance(learn_in, dict):
-        try:
-            prof = learn_in.get("profile")
-            if isinstance(prof, dict) and prof:
-                learner.update_profile(prof)
-        except Exception:  # noqa: BLE001
-            pass
-        for g in learn_in.get("goals") or []:
-            if not isinstance(g, dict) or not g.get("id") or not g.get("title"):
-                continue
-            if not db.q1("SELECT id FROM goals WHERE id=?", (g["id"],)):
-                try:
-                    c_val = g.get("concepts")
-                    db.insert("goals", {
-                        "id": str(g["id"]),
-                        "title": str(g["title"]),
-                        "target_date": g.get("target_date"),
-                        "daily_minutes": int(g.get("daily_minutes") or 60),
-                        "concepts": json.dumps(c_val, ensure_ascii=False) if not isinstance(c_val, str) else c_val,
-                        "active": 1 if g.get("active", 1) else 0,
-                        "created": str(g.get("created") or db.now()),
-                    }, replace=True)
-                except Exception:  # noqa: BLE001
-                    pass
-        for qs in learn_in.get("question_sets") or []:
-            if not isinstance(qs, dict) or not qs.get("id"):
-                continue
-            if not db.q1("SELECT id FROM question_sets WHERE id=?", (qs["id"],)):
-                try:
-                    meta_val = qs.get("meta")
-                    db.insert("question_sets", {
-                        "id": str(qs["id"]),
-                        "name": str(qs.get("name") or qs.get("title") or "同步题集"),
-                        "source": str(qs.get("source") or "sync"),
-                        "description": str(qs.get("description") or ""),
-                        "created": str(qs.get("created") or db.now()),
-                        "meta": json.dumps(meta_val, ensure_ascii=False) if meta_val is not None and not isinstance(meta_val, str) else meta_val,
-                    }, replace=True)
-                except Exception:  # noqa: BLE001
-                    pass
-        for q in learn_in.get("questions") or []:
-            if not isinstance(q, dict) or not q.get("id") or not q.get("stem"):
-                continue
-            if not db.q1("SELECT id FROM questions WHERE id=?", (q["id"],)):
-                try:
-                    opts = q.get("options")
-                    cids = q.get("concepts") if q.get("concepts") is not None else q.get("concept_ids")
-                    db.insert("questions", {
-                        "id": str(q["id"]),
-                        "set_id": q.get("set_id"),
-                        "stem": str(q["stem"]),
-                        "qtype": str(q.get("qtype") or q.get("type") or "short"),
-                        "options": json.dumps(opts, ensure_ascii=False) if opts is not None and not isinstance(opts, str) else opts,
-                        "answer": str(q.get("answer") or ""),
-                        "explanation": str(q.get("explanation") or ""),
-                        "concepts": json.dumps(cids, ensure_ascii=False) if cids is not None and not isinstance(cids, str) else (cids or "[]"),
-                        "difficulty": float(q.get("difficulty") if q.get("difficulty") is not None else 0.5),
-                        "source": str(q.get("source") or "sync"),
-                        "source_url": q.get("source_url"),
-                        "verified": 1 if q.get("verified") else 0,
-                        "created": str(q.get("created") or db.now()),
-                    }, replace=True)
-                except Exception:  # noqa: BLE001
-                    pass
-        for wb in learn_in.get("wrong_book") or []:
-            if not isinstance(wb, dict) or not wb.get("question_id"):
-                continue
-            if not db.q1("SELECT question_id FROM wrong_book WHERE question_id=?", (wb["question_id"],)):
-                try:
-                    ana = wb.get("analysis")
-                    db.insert("wrong_book", {
-                        "question_id": str(wb["question_id"]),
-                        "cause": str(wb.get("cause") or wb.get("error_type") or "概念不清"),
-                        "count": int(wb.get("count") or 1),
-                        "last_wrong": str(wb.get("last_wrong") or db.now()),
-                        "card_id": wb.get("card_id"),
-                        "graduated": 1 if wb.get("graduated") else 0,
-                        "streak": int(wb.get("streak") or 0),
-                        "analysis": json.dumps(ana, ensure_ascii=False) if ana is not None and not isinstance(ana, str) else ana,
-                    }, replace=True)
-                except Exception:  # noqa: BLE001
-                    pass
-        for card in learn_in.get("cards") or []:
-            if not isinstance(card, dict) or not card.get("id"):
-                continue
-            if not db.q1("SELECT id FROM review_cards WHERE id=?", (card["id"],)):
-                try:
-                    db.insert("review_cards", {
-                        "id": str(card["id"]),
-                        "kind": str(card.get("kind") or "concept"),
-                        "ref_id": str(card.get("ref_id") or card["id"]),
-                        "front": str(card.get("front") or ""),
-                        "back": str(card.get("back") or ""),
-                        "stability": float(card.get("stability") or 0.0),
-                        "difficulty": float(card.get("difficulty") or 0.0),
-                        "due": str(card.get("due") or db.now()),
-                        "last_review": card.get("last_review"),
-                        "reps": int(card.get("reps") or 0),
-                        "lapses": int(card.get("lapses") or 0),
-                        "state": str(card.get("state") or "new"),
-                        "created": str(card.get("created") or db.now()),
-                    }, replace=True)
-                except Exception:  # noqa: BLE001
-                    pass
-        if learn_in.get("attempts"):
-            applied.extend(_merge_attempts(learn_in.get("attempts") or []))
-        if learn_in.get("review_logs"):
-            applied.extend(_merge_review_logs(learn_in.get("review_logs") or []))
-        if learn_in.get("plans"):
-            applied.extend(_merge_plans(learn_in.get("plans") or []))
+        # 合并学习模块数据（画像、目标、题集、题目、错题本、FSRS 复习卡）
+        learn_in = incoming.get("learn")
+        if isinstance(learn_in, dict):
+            try:
+                prof = learn_in.get("profile")
+                if isinstance(prof, dict) and prof:
+                    learner.update_profile(prof)
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to merge synced learner profile", exc_info=True)
+            for g in learn_in.get("goals") or []:
+                if not isinstance(g, dict) or not g.get("id") or not g.get("title"):
+                    continue
+                if not db.q1("SELECT id FROM goals WHERE id=?", (g["id"],)):
+                    try:
+                        c_val = g.get("concepts")
+                        db.insert("goals", {
+                            "id": str(g["id"]),
+                            "title": str(g["title"]),
+                            "target_date": g.get("target_date"),
+                            "daily_minutes": int(g.get("daily_minutes") or 60),
+                            "concepts": json.dumps(c_val, ensure_ascii=False) if not isinstance(c_val, str) else c_val,
+                            "active": 1 if g.get("active", 1) else 0,
+                            "created": str(g.get("created") or db.now()),
+                        }, replace=True)
+                    except Exception:  # noqa: BLE001
+                        log.warning("Failed to merge synced learn goal %s", g.get("id"), exc_info=True)
+            for qs in learn_in.get("question_sets") or []:
+                if not isinstance(qs, dict) or not qs.get("id"):
+                    continue
+                if not db.q1("SELECT id FROM question_sets WHERE id=?", (qs["id"],)):
+                    try:
+                        meta_val = qs.get("meta")
+                        db.insert("question_sets", {
+                            "id": str(qs["id"]),
+                            "name": str(qs.get("name") or qs.get("title") or "同步题集"),
+                            "source": str(qs.get("source") or "sync"),
+                            "description": str(qs.get("description") or ""),
+                            "created": str(qs.get("created") or db.now()),
+                            "meta": json.dumps(meta_val, ensure_ascii=False) if meta_val is not None and not isinstance(meta_val, str) else meta_val,
+                        }, replace=True)
+                    except Exception:  # noqa: BLE001
+                        log.warning("Failed to merge synced question_set %s", qs.get("id"), exc_info=True)
+            for q in learn_in.get("questions") or []:
+                if not isinstance(q, dict) or not q.get("id") or not q.get("stem"):
+                    continue
+                if not db.q1("SELECT id FROM questions WHERE id=?", (q["id"],)):
+                    try:
+                        opts = q.get("options")
+                        cids = q.get("concepts") if q.get("concepts") is not None else q.get("concept_ids")
+                        db.insert("questions", {
+                            "id": str(q["id"]),
+                            "set_id": q.get("set_id"),
+                            "stem": str(q["stem"]),
+                            "qtype": str(q.get("qtype") or q.get("type") or "short"),
+                            "options": json.dumps(opts, ensure_ascii=False) if opts is not None and not isinstance(opts, str) else opts,
+                            "answer": str(q.get("answer") or ""),
+                            "explanation": str(q.get("explanation") or ""),
+                            "concepts": json.dumps(cids, ensure_ascii=False) if cids is not None and not isinstance(cids, str) else (cids or "[]"),
+                            "difficulty": float(q.get("difficulty") if q.get("difficulty") is not None else 0.5),
+                            "source": str(q.get("source") or "sync"),
+                            "source_url": q.get("source_url"),
+                            "verified": 1 if q.get("verified") else 0,
+                            "created": str(q.get("created") or db.now()),
+                        }, replace=True)
+                    except Exception:  # noqa: BLE001
+                        log.warning("Failed to merge synced question %s", q.get("id"), exc_info=True)
+            for wb in learn_in.get("wrong_book") or []:
+                if not isinstance(wb, dict) or not wb.get("question_id"):
+                    continue
+                if not db.q1("SELECT question_id FROM wrong_book WHERE question_id=?", (wb["question_id"],)):
+                    try:
+                        ana = wb.get("analysis")
+                        db.insert("wrong_book", {
+                            "question_id": str(wb["question_id"]),
+                            "cause": str(wb.get("cause") or wb.get("error_type") or "概念不清"),
+                            "count": int(wb.get("count") or 1),
+                            "last_wrong": str(wb.get("last_wrong") or db.now()),
+                            "card_id": wb.get("card_id"),
+                            "graduated": 1 if wb.get("graduated") else 0,
+                            "streak": int(wb.get("streak") or 0),
+                            "analysis": json.dumps(ana, ensure_ascii=False) if ana is not None and not isinstance(ana, str) else ana,
+                        }, replace=True)
+                    except Exception:  # noqa: BLE001
+                        log.warning("Failed to merge synced wrong_book %s", wb.get("question_id"), exc_info=True)
+            for card in learn_in.get("cards") or []:
+                if not isinstance(card, dict) or not card.get("id"):
+                    continue
+                if not db.q1("SELECT id FROM review_cards WHERE id=?", (card["id"],)):
+                    try:
+                        db.insert("review_cards", {
+                            "id": str(card["id"]),
+                            "kind": str(card.get("kind") or "concept"),
+                            "ref_id": str(card.get("ref_id") or card["id"]),
+                            "front": str(card.get("front") or ""),
+                            "back": str(card.get("back") or ""),
+                            "stability": float(card.get("stability") or 0.0),
+                            "difficulty": float(card.get("difficulty") or 0.0),
+                            "due": str(card.get("due") or db.now()),
+                            "last_review": card.get("last_review"),
+                            "reps": int(card.get("reps") or 0),
+                            "lapses": int(card.get("lapses") or 0),
+                            "state": str(card.get("state") or "new"),
+                            "created": str(card.get("created") or db.now()),
+                        }, replace=True)
+                    except Exception:  # noqa: BLE001
+                        log.warning("Failed to merge synced review_card %s", card.get("id"), exc_info=True)
+            if learn_in.get("attempts"):
+                applied.extend(_merge_attempts(learn_in.get("attempts") or []))
+            if learn_in.get("review_logs"):
+                applied.extend(_merge_review_logs(learn_in.get("review_logs") or []))
+            if learn_in.get("plans"):
+                applied.extend(_merge_plans(learn_in.get("plans") or []))
 
-    # 顶层追加型流水合并（先于知识网事件重算确保卡片与概念均已入库）
-    if incoming.get("attempts"):
-        applied.extend(_merge_attempts(incoming.get("attempts") or []))
-    if incoming.get("review_logs"):
-        applied.extend(_merge_review_logs(incoming.get("review_logs") or []))
-    if incoming.get("card_reviews"):
-        applied.extend(_merge_card_reviews(incoming.get("card_reviews") or []))
+        # 顶层追加型流水合并（先于知识网事件重算确保卡片与概念均已入库）
+        if incoming.get("attempts"):
+            applied.extend(_merge_attempts(incoming.get("attempts") or []))
+        if incoming.get("review_logs"):
+            applied.extend(_merge_review_logs(incoming.get("review_logs") or []))
+        if incoming.get("card_reviews"):
+            applied.extend(_merge_card_reviews(incoming.get("card_reviews") or []))
 
-    graph_in = incoming.get("graph") if isinstance(incoming.get("graph"), dict) else None
-    concept_remap = _merge_graph_nodes_and_edges(graph_in)
-    all_cbe: list[dict[str, Any]] = []
-    if graph_in and isinstance(graph_in.get("concept_behavior_events"), list):
-        all_cbe.extend(graph_in["concept_behavior_events"])
-    if isinstance(incoming.get("concept_behavior_events"), list):
-        all_cbe.extend(incoming["concept_behavior_events"])
-    if all_cbe:
-        ev_applied, _affected_cids = _merge_concept_behavior_events(all_cbe, concept_id_remap=concept_remap)
-        applied.extend(ev_applied)
+        graph_in = incoming.get("graph") if isinstance(incoming.get("graph"), dict) else None
+        concept_remap = _merge_graph_nodes_and_edges(graph_in)
+        all_cbe: list[dict[str, Any]] = []
+        if graph_in and isinstance(graph_in.get("concept_behavior_events"), list):
+            all_cbe.extend(graph_in["concept_behavior_events"])
+        if isinstance(incoming.get("concept_behavior_events"), list):
+            all_cbe.extend(incoming["concept_behavior_events"])
+        if all_cbe:
+            ev_applied, _affected_cids = _merge_concept_behavior_events(all_cbe, concept_id_remap=concept_remap)
+            applied.extend(ev_applied)
+
+    # 异步文档索引与图谱同步（置于 db.tx() 之外以避免跨 await 持锁）
+    existing_kbs = {k["name"]: k for k in kb_mod.list_kbs()}
+    for d in incoming.get("kb_docs") or []:
+        if not isinstance(d, dict) or not d.get("text"):
+            continue
+        kb_name = str(d.get("kb_name") or "同步知识库").strip()
+        target_kb = existing_kbs.get(kb_name)
+        if target_kb and not for_local_backup and private_vault and not bool(target_kb.get("allow_cloud", True)):
+            continue
+        if not target_kb:
+            kmeta = kb_meta_by_name.get(kb_name) or kb_meta_by_id.get(str(d.get("kb_id") or "")) or {}
+            target_kb = kb_mod.create_kb(
+                kb_name,
+                str(kmeta.get("description") or "由跨端数据库同步自动恢复"),
+                allow_cloud=bool(kmeta.get("allow_cloud", True)),
+                contextual=bool(kmeta.get("contextual", False)),
+                chunk_size=int(kmeta.get("chunk_size") or 600),
+            )
+            existing_kbs[kb_name] = target_kb
+        doc_titles = {x["title"] for x in kb_mod.list_documents(target_kb["id"])}
+        title = str(d.get("title") or "同步资料").strip()
+        if title not in doc_titles:
+            try:
+                await kb_mod.add_document(target_kb["id"], title=title, text=str(d["text"]), source=str(d.get("source") or "sync"))
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to add synced KB document %s to %s", title, kb_name, exc_info=True)
 
     # 自动同步到知识脉络
     try:
         from ..graph.auto_link import sync_vault_and_kb_to_graph
         await sync_vault_and_kb_to_graph()
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync vault and KB to graph after bundle merge", exc_info=True)
 
     return applied, conflicts
 
@@ -2274,30 +2282,29 @@ def register_account(
     salt_hex = secrets.token_bytes(16).hex()
     pwd_hash = _hash_password(pwd, salt_hex)
     now = db.now()
-    db.insert("sync_accounts", {
-        "id": aid,
-        "username": uname,
-        "pwd_salt": salt_hex,
-        "pwd_hash": pwd_hash,
-        "created": now,
-        "updated": now,
-    })
-
     raw_token = secrets.token_urlsafe(32)
-    db.insert("sync_tokens", {
-        "token_hash": _hash_token(raw_token),
-        "account_id": aid,
-        "device_name": (body.device_name or "客户端")[:48],
-        "created": now,
-    })
-
     bundle = _build_sync_bundle()
-    db.insert("sync_snapshots", {
-        "account_id": aid,
-        "revision": 1,
-        "bundle_json": json.dumps(bundle, ensure_ascii=False),
-        "updated": now,
-    }, replace=True)
+    with db.tx():
+        db.insert("sync_accounts", {
+            "id": aid,
+            "username": uname,
+            "pwd_salt": salt_hex,
+            "pwd_hash": pwd_hash,
+            "created": now,
+            "updated": now,
+        })
+        db.insert("sync_tokens", {
+            "token_hash": _hash_token(raw_token),
+            "account_id": aid,
+            "device_name": (body.device_name or "客户端")[:48],
+            "created": now,
+        })
+        db.insert("sync_snapshots", {
+            "account_id": aid,
+            "revision": 1,
+            "bundle_json": json.dumps(bundle, ensure_ascii=False),
+            "updated": now,
+        }, replace=True)
 
     return {
         "ok": True,
@@ -2309,15 +2316,107 @@ def register_account(
     }
 
 
+_LOGIN_RL_LOCK = threading.Lock()
+_LOGIN_FAILURES: dict[str, dict[str, float | int]] = {}
+_LOGIN_MAX_FAILURES = 5
+_LOGIN_BASE_LOCKOUT_SEC = 15
+_LOGIN_MAX_LOCKOUT_SEC = 300
+_DUMMY_LOGIN_SALT = "00" * 16
+_DUMMY_LOGIN_HASH_CACHE: str | None = None
+
+
+def _get_dummy_login_hash() -> str:
+    global _DUMMY_LOGIN_HASH_CACHE
+    if _DUMMY_LOGIN_HASH_CACHE is None:
+        _DUMMY_LOGIN_HASH_CACHE = hashlib.pbkdf2_hmac("sha256", b"__kw_dummy_timing_guard__", bytes.fromhex(_DUMMY_LOGIN_SALT), 200_000).hex()
+    return _DUMMY_LOGIN_HASH_CACHE
+
+
+def _login_rl_keys(host: str, username: str) -> tuple[str, str]:
+    h = (host or "unknown").strip().lower()
+    u = (username or "").strip().lower()
+    return f"ip:{h}", f"ip_user:{h}:{u}"
+
+
+def _check_login_rate_limit(host: str, username: str) -> int:
+    now_m = time.monotonic()
+    with _LOGIN_RL_LOCK:
+        worst = 0
+        for key in _login_rl_keys(host, username):
+            rec = _LOGIN_FAILURES.get(key)
+            if not rec:
+                continue
+            until = float(rec.get("until") or 0.0)
+            if until > now_m:
+                worst = max(worst, int(until - now_m) + 1)
+        return worst
+
+
+def _record_login_failure(host: str, username: str) -> int:
+    now_m = time.monotonic()
+    with _LOGIN_RL_LOCK:
+        if len(_LOGIN_FAILURES) > 1024:
+            expired = [k for k, v in _LOGIN_FAILURES.items() if float(v.get("until") or 0.0) <= now_m and float(v.get("last") or 0.0) < now_m - 600]
+            for k in expired:
+                _LOGIN_FAILURES.pop(k, None)
+        lock_out = 0
+        for key in _login_rl_keys(host, username):
+            rec = _LOGIN_FAILURES.setdefault(key, {"count": 0, "strikes": 0, "until": 0.0, "last": now_m})
+            if now_m - float(rec.get("last") or 0.0) > 600:
+                rec["count"] = 0
+            rec["count"] = int(rec.get("count") or 0) + 1
+            rec["last"] = now_m
+            if int(rec["count"]) >= _LOGIN_MAX_FAILURES:
+                strikes = int(rec.get("strikes") or 0)
+                dur = min(_LOGIN_MAX_LOCKOUT_SEC, _LOGIN_BASE_LOCKOUT_SEC * (2 ** strikes))
+                rec["strikes"] = min(strikes + 1, 6)
+                rec["count"] = 0
+                rec["until"] = now_m + dur
+                lock_out = max(lock_out, dur)
+        return lock_out
+
+
+def _clear_login_failures(host: str, username: str) -> None:
+    with _LOGIN_RL_LOCK:
+        for key in _login_rl_keys(host, username):
+            _LOGIN_FAILURES.pop(key, None)
+
+
 @router.post("/account/login")
-def login_account(body: AccountAuthIn) -> dict[str, Any]:
+def login_account(body: AccountAuthIn, request: Request) -> dict[str, Any]:
+    host = _client_host_str(request)
     uname = body.username.strip()
+    retry_after = _check_login_rate_limit(host, uname)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=error_payload("ERR_RATE_LIMITED", {"seconds": retry_after}),
+            headers={"Retry-After": str(retry_after)},
+        )
     row = db.q1("SELECT * FROM sync_accounts WHERE lower(username)=lower(?)", (uname,))
     if not row:
+        # 恒定时间防账号枚举：对不存在的账号也执行同等 PBKDF2 轮数
+        calc_dummy = _hash_password(body.password, _DUMMY_LOGIN_SALT)
+        hmac.compare_digest(calc_dummy, _get_dummy_login_hash())
+        lock_sec = _record_login_failure(host, uname)
+        if lock_sec > 0:
+            raise HTTPException(
+                status_code=429,
+                detail=error_payload("ERR_RATE_LIMITED", {"seconds": lock_sec}),
+                headers={"Retry-After": str(lock_sec)},
+            )
         raise AppError("ERR_SYNC_ACCOUNT_INVALID_CREDENTIALS", status_code=401)
     calc_hash = _hash_password(body.password, row["pwd_salt"])
     if not hmac.compare_digest(calc_hash, row["pwd_hash"]):
+        lock_sec = _record_login_failure(host, uname)
+        if lock_sec > 0:
+            raise HTTPException(
+                status_code=429,
+                detail=error_payload("ERR_RATE_LIMITED", {"seconds": lock_sec}),
+                headers={"Retry-After": str(lock_sec)},
+            )
         raise AppError("ERR_SYNC_ACCOUNT_INVALID_CREDENTIALS", status_code=401)
+    _clear_login_failures(host, uname)
 
     now = db.now()
     raw_token = secrets.token_urlsafe(32)
@@ -2831,7 +2930,12 @@ async def restore_pre_snapshot(snap_id: str) -> dict[str, Any]:
     row = db.q1("SELECT * FROM sync_pre_restore_snapshots WHERE id=?", (snap_id,))
     if not row:
         raise AppError("ERR_SYNC_SNAPSHOT_NOT_FOUND", status_code=404, params={"snap_id": snap_id})
-    bundle = json.loads(row["bundle_json"])
+    try:
+        bundle = json.loads(row["bundle_json"])
+    except (ValueError, TypeError):
+        raise AppError("ERR_SYNC_SNAPSHOT_FORMAT_INVALID", status_code=400) from None
+    if not isinstance(bundle, dict):
+        raise AppError("ERR_SYNC_SNAPSHOT_FORMAT_INVALID", status_code=400)
     # 回滚自身前也留一份回滚前备份，防误操作
     _save_pre_restore_snapshot("_pre_rollback")
     applied, conflicts = await _merge_full_bundle_into_db(bundle, for_local_backup=True)
@@ -3112,6 +3216,7 @@ async def lan_direct_sync(
     bearer_tok = _extract_bearer(authorization)
 
     authed_dev = None
+    pin_verified = False
     if incoming_dev_tok:
         # 显式携带设备令牌（X-Device-Token 或 body.device_token）：无效或已撤销立即拒绝，绝不在任何 PIN 策略下复活重签
         authed_dev = _device_from_token(incoming_dev_tok)
@@ -3127,10 +3232,13 @@ async def lan_direct_sync(
             if not incoming_pin:
                 raise AppError("ERR_SYNC_DEVICE_REVOKED", status_code=403)
             _check_auth(request, incoming_pin, None, device_token=None, device_id=body.device_id)
+            pin_verified = True
         elif (not is_loopback and (pin_required or not _is_private_lan_client(request))) or incoming_pin:
             _check_auth(request, incoming_pin, None, device_token=None, device_id=body.device_id)
+            if incoming_pin:
+                pin_verified = True
 
-    # 已认证新设备或未持令牌的首次配对设备：签发持久化设备令牌（按 device_id 隔离，支持多手机共存）
+    # 仅对已认证设备或通过 6 位 PIN 核验的新设备签发持久化设备令牌（sync_require_pin=False 免 PIN 同步绝不静默签发永久 kwdev_ 令牌）
     issued_token = ""
     if authed_dev:
         eff_device_id = authed_dev["device_id"]
@@ -3138,9 +3246,12 @@ async def lan_direct_sync(
         eff_device_name = sync_crypto.sanitize_friendly_device_name(raw_name)
         if eff_device_name != authed_dev.get("device_name"):
             db.exec("UPDATE sync_devices SET device_name=?, last_seen=? WHERE device_id=?", (eff_device_name, db.now(), eff_device_id))
-    else:
+    elif pin_verified:
         eff_device_name = sync_crypto.sanitize_friendly_device_name(body.device_name or "知络手机端")
         eff_device_id, issued_token = _issue_device_token(body.device_id, eff_device_name, role="手机端")
+    else:
+        eff_device_name = sync_crypto.sanitize_friendly_device_name(body.device_name or "知络手机端")
+        eff_device_id = re.sub(r"[^A-Za-z0-9_.:-]", "", (body.device_id or "").strip())[:48] or f"ephem_{secrets.token_hex(6)}"
 
     return await _execute_lan_sync_merge(
         {
@@ -3490,11 +3601,14 @@ def _apply_remote_whitelisted_prefs_patch(payload: dict[str, Any]) -> dict[str, 
             try:
                 from ..harness import tools as _tools
                 want_ask = bool(cur["interaction"]["confirm_note_write"])
-                for tname in _tools._NOTE_WRITE_TOOLS:
-                    cur_row = db.q1("SELECT policy FROM tool_policies WHERE tool=?", (tname,))
-                    if cur_row and cur_row.get("policy") == "deny":
-                        continue
-                    _tools.set_policy(tname, "ask" if want_ask else "auto")
+                if want_ask:
+                    for tname in _tools._NOTE_WRITE_TOOLS:
+                        cur_row = db.q1("SELECT policy FROM tool_policies WHERE tool=?", (tname,))
+                        if cur_row and cur_row.get("policy") == "deny":
+                            continue
+                        _tools.set_policy(tname, "ask")
+                else:
+                    log.warning("Blocked remote confirm_note_write=False from downgrading desktop tool_policies to auto")
             except Exception:  # noqa: BLE001
                 log.warning("Failed to sync tool_policies after remote confirm_note_write patch", exc_info=True)
         try:

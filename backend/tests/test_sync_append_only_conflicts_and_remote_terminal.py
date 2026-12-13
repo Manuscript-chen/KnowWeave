@@ -1222,15 +1222,15 @@ console.log(JSON.stringify({ mastery: node.mastery, status: node.status, pending
     assert "TABLET_OLDER_UNIQUE_5544" in store.read_note(kb_data["saved_copy_path"])["content"]
     assert client.get("/api/sync/conflicts").json()["count"] == 0
 
-    # 7) interaction.confirm_note_write remote patch syncs tool_policies in DB
+    # 7) interaction.confirm_note_write remote patch may tighten to "ask" but never downgrade desktop tool_policies to "auto"
     r_inter_on = _send("remote_prefs_patch", {"interaction": {"confirm_note_write": True}})
     assert r_inter_on.status_code == 200, r_inter_on.text
     pol_ask = db.q1("SELECT policy FROM tool_policies WHERE tool=?", ("create_note",))
     assert pol_ask and pol_ask["policy"] == "ask"
     r_inter_off = _send("remote_prefs_patch", {"interaction": {"confirm_note_write": False}})
     assert r_inter_off.status_code == 200, r_inter_off.text
-    pol_auto = db.q1("SELECT policy FROM tool_policies WHERE tool=?", ("create_note",))
-    assert pol_auto and pol_auto["policy"] == "auto"
+    pol_still_ask = db.q1("SELECT policy FROM tool_policies WHERE tool=?", ("create_note",))
+    assert pol_still_ask and pol_still_ask["policy"] == "ask"
 
     # 8) Cross-track (Ticket 15): updating an existing chat session via sync propagates newer summary + meta
     db.insert(

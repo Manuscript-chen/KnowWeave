@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -760,15 +763,43 @@ async def run_eval_suite(*, live: bool = False) -> dict[str, Any]:
 
 def _cli() -> None:
     live = "--live" in sys.argv
-    from .. import main as app_main
+    use_live_data = "--use-live-data" in sys.argv
 
-    async def _go():
-        await app_main.startup()
-        res = await run_eval_suite(live=live)
+    def _run_suite() -> dict[str, Any]:
+        from .. import main as app_main
+
+        async def _go() -> dict[str, Any]:
+            await app_main.startup()
+            return await run_eval_suite(live=live)
+
+        return asyncio.run(_go())
+
+    if use_live_data:
+        res = _run_suite()
         print(json.dumps(res, ensure_ascii=False, indent=2))
         sys.exit(0 if res["ok"] else 1)
 
-    asyncio.run(_go())
+    prev_env = {k: os.environ.get(k) for k in ("KW_DATA", "KW_VAULT", "PYTHON_KEYRING_BACKEND", "KW_TESTING")}
+    with tempfile.TemporaryDirectory(prefix="kw_eval_suite_") as td:
+        from .. import config, db
+        try:
+            os.environ["KW_DATA"] = str(Path(td) / "data")
+            os.environ["KW_VAULT"] = str(Path(td) / "vault")
+            os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
+            os.environ.setdefault("KW_TESTING", "1")
+            config._ensured_dirs.clear()
+            db.reset_connection()
+            res = _run_suite()
+        finally:
+            db.reset_connection()
+            for k, old in prev_env.items():
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
+            config._ensured_dirs.clear()
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    sys.exit(0 if res["ok"] else 1)
 
 
 if __name__ == "__main__":

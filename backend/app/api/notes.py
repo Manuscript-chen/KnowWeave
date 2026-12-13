@@ -3,19 +3,22 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import date, timedelta
+import logging
+from datetime import timedelta
 from typing import Any, Callable
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from .. import config
 from ..errors import AppError, reraise_app_error
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
 from ..util import truncate_tokens
 from ..vault import store, watcher
 
+log = logging.getLogger("kw.api.notes")
 router = APIRouter(prefix="/api/notes", tags=["notes"])
 
 
@@ -103,9 +106,9 @@ def get_list(folder: str | None = None, include_conflicts: bool = True) -> list:
 async def stream_note_events(request: Request) -> StreamingResponse:
     """实时推送外部磁盘变更事件（SSE），供笔记编辑器保护未保存脏草稿并按需刷新。"""
     w = watcher.get_watcher()
-    q = w.subscribe()
 
     async def _gen():
+        q = w.subscribe()
         try:
             ready_payload = json.dumps({"ok": True, "watching": w.running}, ensure_ascii=False)
             yield f"event: ready\ndata: {ready_payload}\n\n"
@@ -153,7 +156,7 @@ def _emit_note_viewed_event(path: str, title: str = "") -> None:
             if hit:
                 g.record_concept_event(hit["id"], "note_viewed", {"note_path": clean_p, "source": "note_read"})
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to emit note_viewed event for %s", path, exc_info=True)
 
 
 @router.get("/read")
@@ -179,7 +182,7 @@ def _emit_note_written_event(path: str, title: str = "") -> None:
         if not matched and title:
             g.record_event_by_name(title, "note_written", {"note_path": clean_p})
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to emit note_written event for %s", path, exc_info=True)
 
 
 @router.put("/write")
@@ -189,7 +192,7 @@ async def write(body: WriteIn) -> dict:
         from ..graph.auto_link import sync_note_to_graph
         await sync_note_to_graph(res["path"])
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync written note %s to graph", res.get("path"), exc_info=True)
     _emit_note_written_event(res["path"], res.get("title") or "")
     return res
 
@@ -201,7 +204,7 @@ async def create(body: CreateIn) -> dict:
         from ..graph.auto_link import sync_note_to_graph
         await sync_note_to_graph(res["path"])
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync created note %s to graph", res.get("path"), exc_info=True)
     _emit_note_written_event(res["path"], body.title or res.get("title") or "")
     return res
 
@@ -213,7 +216,7 @@ async def append(body: AppendIn) -> dict:
         from ..graph.auto_link import sync_note_to_graph
         await sync_note_to_graph(res["path"])
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync appended note %s to graph", res.get("path"), exc_info=True)
     _emit_note_written_event(res["path"], res.get("title") or "")
     return res
 
@@ -241,7 +244,7 @@ async def post_trash_restore(body: TrashRestoreIn) -> dict:
         from ..graph.auto_link import sync_note_to_graph
         await sync_note_to_graph(res["path"])
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync restored note %s to graph", res.get("path"), exc_info=True)
     return {"ok": True, "note": res}
 
 
@@ -294,7 +297,7 @@ async def post_move_notes(body: MoveNotesIn) -> dict:
             from ..graph.auto_link import sync_note_to_graph
             await sync_note_to_graph(res["path"])
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to sync moved note %s to graph", res.get("path"), exc_info=True)
     return {"moved": moved, "count": len(moved), "folders": store.list_folders()}
 
 
@@ -315,7 +318,7 @@ async def post_organize_apply(body: OrganizeApplyIn) -> dict:
             from ..graph.auto_link import sync_note_to_graph
             await sync_note_to_graph(res["path"])
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to sync organized note %s to graph", res.get("path"), exc_info=True)
     return {"moved": moved, "count": len(moved), "folders": store.list_folders()}
 
 
@@ -601,7 +604,7 @@ async def understand_synthesize(body: UnderstandSynthIn) -> dict:
         from ..graph import graph as g
         g.record_event_by_name(title, "dialogue_understood", {"path": body.path or ""})
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to record dialogue_understood event for %s", title, exc_info=True)
     return {
         "title": title,
         "corrections": data.get("corrections") or [],
@@ -622,7 +625,8 @@ def review_note(body: NoteReviewIn) -> dict:
     """更新笔记 4 态掌握状态（显式手标统一走 user_manual_mastery）及 +1/+3/+7/+30 天下次复习日期。"""
     from ..graph import graph as g
 
-    changes: dict[str, Any] = {"last_reviewed": date.today().isoformat()}
+    today_logical = config.logical_today()
+    changes: dict[str, Any] = {"last_reviewed": today_logical.isoformat()}
     explicit_manual = body.mastery_state in ("new", "learning", "review", "mastered") or body.mastery is not None
     eff_mastery: float | None = None
     if body.mastery is not None:
@@ -640,7 +644,7 @@ def review_note(body: NoteReviewIn) -> dict:
     if changes.get("status") == "mastered":
         changes["next_review"] = ""
     elif body.days is not None and body.days > 0:
-        changes["next_review"] = (date.today() + timedelta(days=int(body.days))).isoformat()
+        changes["next_review"] = (today_logical + timedelta(days=int(body.days))).isoformat()
         if "status" not in changes:
             changes["status"] = "review"
     updated = _call(store.update_frontmatter, body.path, changes)
@@ -667,5 +671,5 @@ def review_note(body: NoteReviewIn) -> dict:
                     {"note_path": body.path, "days": int(body.days), "source": "notes_schedule"},
                 )
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync reviewed note %s to concept graph", body.path, exc_info=True)
     return {"ok": True, "path": body.path, "changes": changes, "note": updated, "concept": concept_res}

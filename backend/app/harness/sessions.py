@@ -1,11 +1,14 @@
 """会话与消息存取。"""
 from __future__ import annotations
 
+import logging
 import re
 
 from .. import config, db
 from ..providers.base import Message, ToolCall
 from ..util import excerpt_around_query
+
+log = logging.getLogger("kw.harness.sessions")
 
 SESSION_JSON = ("kb_ids", "settings", "meta")
 _FTS_QUESTION_WORDS = re.compile(r"什么是|是什么|为什么|怎么样|怎么|如何|请问|哪些|之前|上次|(?:吗|呢|吧)(?=$|[\s？?。！!，,])")
@@ -29,7 +32,7 @@ def _sync_message_fts(msg_id: str, session_id: str, role: str, content: str, hid
                     (msg_id, session_id, role, clean),
                 )
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync messages_fts for msg %s (session %s)", msg_id, session_id, exc_info=True)
 
 
 def _fts_query_terms(query: str) -> tuple[list[str], list[str]]:
@@ -203,9 +206,18 @@ def update_session(sid: str, fields: dict) -> dict:
 
 
 def delete_session(sid: str) -> None:
-    db.exec("DELETE FROM messages_fts WHERE session_id=?", (sid,))
-    db.exec("DELETE FROM messages WHERE session_id=?", (sid,))
-    db.exec("DELETE FROM sessions WHERE id=?", (sid,))
+    with db.tx():
+        db.exec("DELETE FROM messages_fts WHERE session_id=?", (sid,))
+        db.exec("DELETE FROM messages WHERE session_id=?", (sid,))
+        db.exec("DELETE FROM drafts WHERE session_id=?", (sid,))
+        db.exec("DELETE FROM run_checkpoints WHERE session_id=?", (sid,))
+        db.exec("DELETE FROM parking WHERE session_id=?", (sid,))
+        db.exec("DELETE FROM sessions WHERE id=?", (sid,))
+    try:
+        from . import permissions
+        permissions.clear_session_grants(sid)
+    except Exception:  # noqa: BLE001
+        log.warning("Failed to clear session grants on delete_session(%s)", sid, exc_info=True)
 
 
 def add_message(sid: str, role: str, content: str = "", *, tool_calls: list[ToolCall] | None = None,
@@ -462,7 +474,7 @@ def fork_session(
         if goals:
             active_goal_title = str(goals[0].get("title") or "").strip()
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to load active goal while forking session %s", sid, exc_info=True)
     if not active_goal_title:
         active_goal_title = str(src.get("topic") or "").strip()
     if use_compact and active_goal_title and active_goal_title not in summary_text:

@@ -1189,11 +1189,28 @@ def run_code_sandbox(
         }
 
 
+def _harden_sql_sandbox_conn(conn: sqlite3.Connection) -> None:
+    """为内存 SQL 教学沙箱配置页数/长度配额上限并挂载 Authorizer，阻断 ATTACH/DETACH/PRAGMA/load_extension 与 OOM DoS。"""
+    conn.execute("PRAGMA max_page_count = 4096")
+    if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
+
+    def _sql_authorizer(action: int, arg1: Any, arg2: Any, db_name: Any, trigger: Any) -> int:
+        if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_PRAGMA):
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_FUNCTION and str(arg2 or "").lower() == "load_extension":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(_sql_authorizer)
+
+
 def _run_sql_sandbox(sql_code: str, setup_sql: str = "", t0: float = 0.0) -> dict[str, Any]:
     conn = sqlite3.connect(":memory:")
     deadline = time.perf_counter() + 2.5
     conn.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 10000)
     try:
+        _harden_sql_sandbox_conn(conn)
         seed = setup_sql.strip() if setup_sql and setup_sql.strip() else DEFAULT_SQL_SEED
         conn.executescript(seed)
         statements = [s.strip() for s in sqlparse_split(sql_code) if s.strip()]
@@ -1289,17 +1306,18 @@ _REMOTE_FORBIDDEN_COMMON_RE = re.compile(
     re.IGNORECASE,
 )
 
-_REMOTE_PY_FORBIDDEN_MODULES: frozenset[str] = frozenset({
-    "os", "posix", "nt", "subprocess", "shutil", "pathlib", "glob", "tempfile",
-    "socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp",
-    "ftplib", "smtplib", "telnetlib", "ctypes", "cffi", "mmap", "multiprocessing",
-    "signal", "pty", "fcntl", "winreg", "msvcrt", "_winapi", "keyring", "sqlite3",
-    "importlib", "runpy", "code", "codeop", "webbrowser", "pkgutil", "inspect",
-    "gc", "builtins", "io", "fileinput", "linecache", "shelve", "dbm", "pickle",
-    "marshal", "zipfile", "tarfile", "gzip", "bz2", "lzma", "sysconfig",
-    "platform", "getpass", "pwd", "grp", "resource", "asyncio", "faulthandler",
-    "bdb", "pdb", "trace", "tracemalloc", "atexit", "threading", "concurrent",
+_REMOTE_PY_ALLOWED_MODULES: frozenset[str] = frozenset({
+    "math", "cmath", "decimal", "fractions", "statistics", "random",
+    "itertools", "functools", "collections", "heapq", "bisect", "datetime",
+    "re", "json", "string", "typing", "dataclasses", "enum", "copy",
+    "operator", "time", "array", "numbers", "abc", "unicodedata",
+    "textwrap", "hashlib", "base64", "io", "sys",
 })
+
+_REMOTE_PY_STRIPPED_BUILTINS: tuple[str, ...] = (
+    "eval", "exec", "compile", "getattr", "setattr", "delattr",
+    "globals", "locals", "vars", "breakpoint",
+)
 
 _REMOTE_PY_FORBIDDEN_ATTRS: frozenset[str] = frozenset({
     "__subclasses__", "__globals__", "__builtins__", "__loader__", "__spec__",
@@ -1309,6 +1327,7 @@ _REMOTE_PY_FORBIDDEN_ATTRS: frozenset[str] = frozenset({
     "__cause__", "__self__", "__func__", "__class__", "_getframe", "addaudithook",
     "settrace", "setprofile", "excepthook", "unraisablehook", "modules",
     "meta_path", "path_hooks", "executable", "prefix", "base_prefix", "exec_prefix",
+    "attrgetter", "methodcaller",
 })
 
 _REMOTE_PY_FORBIDDEN_CALLS: frozenset[str] = frozenset({
@@ -1316,15 +1335,17 @@ _REMOTE_PY_FORBIDDEN_CALLS: frozenset[str] = frozenset({
     "globals", "locals", "vars", "getattr", "setattr", "delattr",
 })
 
+_JS_WS_OR_COMMENT = r"(?:\s|/\*[\s\S]*?\*/)"
 _REMOTE_JS_FORBIDDEN_RE = re.compile(
     r"(?:"
-    r"\b(?:child_process|worker_threads|cluster|inspector|v8|dgram|tls|net|dns|http|https|http2|vm|perf_hooks|repl)\b"
-    r"|['\"]node:(?!fs['\"])"
-    r"|from\s+['\"](?:node:)?(?!fs['\"])"
-    r"|require\s*\(\s*['\"](?:node:)?(?!fs['\"])"
+    r"\b(?:child_process|worker_threads|cluster|inspector|v8|dgram|tls|net|dns|http|https|http2|vm|perf_hooks|repl|tty|trace_events|diagnostics_channel|async_hooks|wasi)\b"
+    r"|['\"`]node:(?!fs['\"`])"
+    rf"|\bfrom{_JS_WS_OR_COMMENT}+['\"`](?:node:)?(?!fs['\"`])"
+    rf"|\bimport{_JS_WS_OR_COMMENT}+['\"`](?:node:)?(?!fs['\"`])"
+    rf"|\brequire{_JS_WS_OR_COMMENT}*\({_JS_WS_OR_COMMENT}*['\"`](?:node:)?(?!fs['\"`])"
     r"|\bprocess\s*\.\s*(?:env|binding|dlopen|getBuiltinModule|kill|chdir|cwd|mainModule|exit)"
     r"|\b(?:eval|Function)\s*\("
-    r"|\bimport\s*\("
+    rf"|\bimport{_JS_WS_OR_COMMENT}*\("
     r"|\b(?:fetch|XMLHttpRequest|WebSocket)\b"
     r"|\bfs\s*\.\s*(?!readFileSync\s*\(\s*0\b)[A-Za-z_$]\w*"
     r"|\bfs\s*\.\s*readFileSync\s*\(\s*(?!0\s*(?:,|\)))"
@@ -1396,7 +1417,7 @@ def _validate_remote_source(lang: str, src: str, setup_sql: str = "") -> None:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = (alias.name or "").split(".", 1)[0]
-                    if top in _REMOTE_PY_FORBIDDEN_MODULES:
+                    if top not in _REMOTE_PY_ALLOWED_MODULES:
                         raise RemoteSandboxViolationError(
                             "ERR_REMOTE_SANDBOX_IMPORT_FORBIDDEN",
                             reason_code="forbidden_import",
@@ -1409,7 +1430,7 @@ def _validate_remote_source(lang: str, src: str, setup_sql: str = "") -> None:
                         reason_code="forbidden_import",
                     )
                 top = (node.module or "").split(".", 1)[0]
-                if top in _REMOTE_PY_FORBIDDEN_MODULES:
+                if top not in _REMOTE_PY_ALLOWED_MODULES:
                     raise RemoteSandboxViolationError(
                         "ERR_REMOTE_SANDBOX_IMPORT_FORBIDDEN",
                         reason_code="forbidden_import",
@@ -1429,6 +1450,19 @@ def _validate_remote_source(lang: str, src: str, setup_sql: str = "") -> None:
                         reason_code="forbidden_builtin",
                         params={"builtin": node.func.id},
                     )
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if node.id in _REMOTE_PY_FORBIDDEN_CALLS:
+                    raise RemoteSandboxViolationError(
+                        "ERR_REMOTE_SANDBOX_BUILTIN_FORBIDDEN",
+                        reason_code="forbidden_builtin",
+                        params={"builtin": node.id},
+                    )
+                if node.id in ("__builtins__", "__loader__", "__spec__"):
+                    raise RemoteSandboxViolationError(
+                        "ERR_REMOTE_SANDBOX_ATTR_FORBIDDEN",
+                        reason_code="forbidden_attr",
+                        params={"attr": node.id},
+                    )
     elif lang in ("javascript", "typescript"):
         if _REMOTE_JS_FORBIDDEN_RE.search(src):
             raise RemoteSandboxViolationError(
@@ -1443,15 +1477,42 @@ def _validate_remote_source(lang: str, src: str, setup_sql: str = "") -> None:
             )
 
 
+def _collect_requested_py_imports(src: str) -> list[str]:
+    needed: set[str] = set()
+    try:
+        tree = ast.parse(src, filename="main.py")
+    except SyntaxError:
+        return []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = (alias.name or "").strip()
+                top = name.split(".", 1)[0]
+                if top in _REMOTE_PY_ALLOWED_MODULES and top not in ("sys", "io", "operator"):
+                    needed.add(name)
+                    if top in ("datetime", "time"):
+                        needed.add("_strptime")
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            name = node.module.strip()
+            top = name.split(".", 1)[0]
+            if top in _REMOTE_PY_ALLOWED_MODULES and top not in ("sys", "io", "operator"):
+                needed.add(name)
+                if top in ("datetime", "time"):
+                    needed.add("_strptime")
+    return sorted(needed)
+
+
 def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
     user_file = Path(launcher_dir) / "main.py"
     user_file.write_text(src, encoding="utf-8")
-    forbidden_mods_repr = repr(sorted(_REMOTE_PY_FORBIDDEN_MODULES))
+    allowed_mods_repr = repr(sorted(_REMOTE_PY_ALLOWED_MODULES))
+    preload_mods_repr = repr(_collect_requested_py_imports(src))
+    stripped_bi_repr = repr(list(_REMOTE_PY_STRIPPED_BUILTINS))
     wrapper_code = f'''def _make_audit(
     compiled,
     user_src_real,
     stdlib_roots,
-    forbidden_mods,
+    allowed_mods,
     marker,
     stderr_write,
     stderr_flush,
@@ -1475,16 +1536,25 @@ def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
     blocked_prefixes = (
         "subprocess.", "socket.", "urllib.", "http.client.", "ctypes.",
         "winreg.", "shutil.", "webbrowser.", "gc.", "sqlite3.", "glob.",
-        "pathlib.", "tempfile.", "os.system", "os.popen", "os.spawn",
-        "os.exec", "os.fork", "os.posix_spawn", "os.startfile", "os.chdir",
-        "os.chmod", "os.chown", "os.link", "os.symlink", "os.remove",
+        "pathlib.", "tempfile.", "tkinter.", "_tkinter.", "os.system", "os.popen",
+        "os.spawn", "os.exec", "os.fork", "os.posix_spawn", "os.startfile",
+        "os.chdir", "os.chmod", "os.chown", "os.link", "os.symlink", "os.remove",
         "os.unlink", "os.rename", "os.mkdir", "os.rmdir", "os.listdir",
         "os.scandir", "os.open", "os.putenv", "os.unsetenv", "os.truncate",
         "os.ftruncate", "os.utime", "os.kill",
     )
 
+    def _is_site_pkg(p_norm: str) -> bool:
+        return (
+            (sep + "site-packages") in p_norm
+            or (sep + "dist-packages") in p_norm
+            or (sep + ".venv" + sep) in p_norm
+        )
+
     def _is_under_stdlib(path_real: str) -> bool:
         p_norm = _norm(path_real)
+        if _is_site_pkg(p_norm):
+            return False
         for r_norm in stdlib_norms:
             if p_norm == r_norm or p_norm.startswith(r_norm + sep):
                 return True
@@ -1503,8 +1573,12 @@ def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
         if event in blocked_exact or event.startswith(blocked_prefixes):
             _deny(f"blocked event {{event}}")
         if event == "import" and args:
-            top = str(args[0] or "").split(".", 1)[0]
-            if top in forbidden_mods:
+            mod_name = str(args[0] or "")
+            top = mod_name.split(".", 1)[0]
+            mod_file = str(args[1] or "") if len(args) > 1 and args[1] else ""
+            if mod_file and _is_site_pkg(_norm(mod_file)):
+                _deny(f"blocked site-packages import {{mod_name}}")
+            if top not in allowed_mods and top != "_strptime":
                 _deny(f"blocked import {{top}}")
         if event == "open" and args:
             target = args[0]
@@ -1527,18 +1601,42 @@ def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
                 return
             _deny("blocked file open outside stdlib")
 
-    return _kw_audit
+    return _kw_audit, _deny
 
 
 def _boot():
     import builtins as _bi
+    import io as _io
+    import operator as _operator
     import os as _os
     import sys as _sys
+    import types as _types
+
+    allowed_mods = frozenset({allowed_mods_repr})
+    preload_mods = {preload_mods_repr}
+    stripped_bi = {stripped_bi_repr}
+    sep = _os.sep
+    is_nt = _os.name == "nt"
+
+    def _is_site_path(p: str) -> bool:
+        pn = p.lower() if is_nt else p
+        return (
+            "site-packages" in pn
+            or "dist-packages" in pn
+            or (sep + ".venv") in pn
+            or pn.endswith(".venv")
+        )
+
+    # Strip all site-packages / venv paths before preloading allowlisted stdlib modules
+    _sys.path[:] = [p for p in _sys.path if p and not _is_site_path(_os.path.realpath(p))]
 
     user_src_real = _os.path.realpath({str(user_file)!r})
     stdlib_roots = tuple(
         _os.path.realpath(p)
-        for p in (_sys.prefix, _sys.base_prefix, getattr(_sys, "exec_prefix", ""), getattr(_sys, "base_exec_prefix", ""))
+        for p in (
+            getattr(_sys, "base_prefix", ""),
+            getattr(_sys, "base_exec_prefix", ""),
+        )
         if p
     )
     write_flags_mask = (
@@ -1551,30 +1649,142 @@ def _boot():
     with open(user_src_real, "r", encoding="utf-8") as fh:
         code_str = fh.read()
     code_obj = compile(code_str, "main.py", "exec")
-    audit_fn = _make_audit(
+    audit_fn, deny_fn = _make_audit(
         code_obj,
         user_src_real,
         stdlib_roots,
-        frozenset({forbidden_mods_repr}),
+        allowed_mods,
         {_SANDBOX_VIOLATION_MARKER!r},
         _sys.stderr.write,
         _sys.stderr.flush,
         _os.path.realpath,
         _os.path.abspath,
         _os.fsdecode,
-        _os.sep,
-        _os.name == "nt",
+        sep,
+        is_nt,
         write_flags_mask,
     )
+
+    real_import = _bi.__import__
+    preloaded = {{}}
+    for _mname in preload_mods:
+        try:
+            preloaded[_mname] = real_import(_mname, None, None, (), 0)
+        except Exception:
+            pass
+
+    def _safe_setrec(limit, _s=_sys, _d=deny_fn):
+        lim = int(limit)
+        if lim < 50 or lim > 500:
+            _d("blocked recursion limit outside [50, 500]")
+        _s.setrecursionlimit(lim)
+
+    safe_sys = _types.SimpleNamespace(
+        stdin=_sys.stdin,
+        stdout=_sys.stdout,
+        stderr=_sys.stderr,
+        maxsize=_sys.maxsize,
+        version=_sys.version,
+        version_info=_sys.version_info,
+        float_info=_sys.float_info,
+        int_info=_sys.int_info,
+        byteorder=_sys.byteorder,
+        platform=_sys.platform,
+        argv=["main.py"],
+        getrecursionlimit=_sys.getrecursionlimit,
+        setrecursionlimit=_safe_setrec,
+        exit=_sys.exit,
+    )
+
+    def _blocked_io_open(*_a, _d=deny_fn, **_kw):
+        _d("blocked io.open / io.FileIO")
+
+    safe_io = _types.SimpleNamespace(
+        StringIO=_io.StringIO,
+        BytesIO=_io.BytesIO,
+        UnsupportedOperation=_io.UnsupportedOperation,
+        open=_blocked_io_open,
+        FileIO=_blocked_io_open,
+        open_code=_blocked_io_open,
+    )
+
+    def _blocked_op_reflect(*_a, _d=deny_fn, **_kw):
+        _d("blocked operator reflection helper")
+
+    _op_ns = {{
+        k: v for k, v in vars(_operator).items()
+        if not k.startswith("_") and k not in ("attrgetter", "methodcaller")
+    }}
+    _op_ns["attrgetter"] = _blocked_op_reflect
+    _op_ns["methodcaller"] = _blocked_op_reflect
+    safe_operator = _types.SimpleNamespace(**_op_ns)
+
+    def _make_import_guards(
+        _allowed_mods,
+        _preloaded,
+        _safe_sys,
+        _safe_io,
+        _safe_operator,
+        _real_import,
+        _deny_fn,
+    ):
+        def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if level and level != 0:
+                _deny_fn("blocked relative import")
+            mod_name = str(name or "").strip()
+            top = mod_name.split(".", 1)[0]
+            if mod_name == "_strptime" and "_strptime" in _preloaded:
+                return _preloaded["_strptime"]
+            if top not in _allowed_mods:
+                _deny_fn(f"blocked import {{top}}")
+            if top == "sys":
+                if mod_name != "sys":
+                    _deny_fn(f"blocked import {{mod_name}}")
+                return _safe_sys
+            if top == "io":
+                if mod_name != "io":
+                    _deny_fn(f"blocked import {{mod_name}}")
+                return _safe_io
+            if top == "operator":
+                if mod_name != "operator":
+                    _deny_fn(f"blocked import {{mod_name}}")
+                return _safe_operator
+            if mod_name in _preloaded and not fromlist:
+                return _preloaded[mod_name]
+            return _real_import(mod_name, globals, locals, fromlist, 0)
+
+        class _AllowlistMetaPathFinder:
+            def find_spec(self, fullname, path=None, target=None):
+                top = str(fullname or "").split(".", 1)[0]
+                if top not in _allowed_mods and top != "_strptime":
+                    _deny_fn(f"blocked meta_path import {{top}}")
+                return None
+
+        return _safe_import, _AllowlistMetaPathFinder()
+
+    safe_import_fn, meta_finder = _make_import_guards(
+        allowed_mods,
+        preloaded,
+        safe_sys,
+        safe_io,
+        safe_operator,
+        real_import,
+        deny_fn,
+    )
+
     safe_bi = dict(vars(_bi))
-    safe_bi.pop("breakpoint", None)
+    for _bn in stripped_bi:
+        safe_bi.pop(_bn, None)
+    safe_bi["__import__"] = safe_import_fn
+
     exec_fn = _bi.exec
     _sys.setrecursionlimit(500)
     if hasattr(_sys, "set_int_max_str_digits"):
         _sys.set_int_max_str_digits(4300)
+    _sys.meta_path.insert(0, meta_finder)
     _sys.addaudithook(audit_fn)
     ns = {{"__name__": "__main__", "__file__": "main.py", "__builtins__": safe_bi}}
-    del _bi, _os, _sys, fh, code_str, user_src_real, stdlib_roots, write_flags_mask, audit_fn, safe_bi
+    del _bi, _io, _operator, _op_ns, _os, _sys, _types, fh, code_str, user_src_real, stdlib_roots, write_flags_mask, audit_fn, deny_fn, safe_bi, preloaded, preload_mods, stripped_bi, safe_import_fn, meta_finder, safe_sys, safe_io, safe_operator, real_import, allowed_mods
     globals().clear()
     exec_fn(code_obj, ns, ns)
 
@@ -1608,10 +1818,13 @@ const safeFs = Object.freeze({{
   }},
 }});
 
+const allowedModules = new Set(["fs"]);
 const blockedModules = new Set([
   "child_process", "worker_threads", "cluster", "net", "http", "https", "http2",
-  "dgram", "dns", "tls", "vm", "os", "inspector", "v8", "repl", "perf_hooks",
-  "module", "fs/promises", "async_hooks", "diagnostics_channel", "wasi",
+  "dgram", "dns", "dns/promises", "tls", "vm", "os", "tty",
+  "inspector", "inspector/promises", "v8", "repl", "perf_hooks",
+  "module", "fs/promises", "async_hooks", "diagnostics_channel",
+  "trace_events", "wasi", "readline", "readline/promises",
 ]);
 
 for (const modName of ["net", "tls", "http", "https", "http2", "dgram", "dns"]) {{
@@ -1633,11 +1846,49 @@ Module._load = function kwGuardedLoad(request, parent, isMain) {{
   if (isMain) return origLoad.apply(this, arguments);
   const norm = String(request || "").replace(/^node:/, "");
   if (norm === "fs") return safeFs;
-  if (blockedModules.has(norm) || norm.startsWith("internal/")) {{
+  if (blockedModules.has(norm) || norm.startsWith("internal/") || !allowedModules.has(norm)) {{
     deny("blocked module " + norm);
   }}
   return origLoad.apply(this, arguments);
 }};
+
+const SAFE_FS_SYM = Symbol.for("__kw_safe_fs__");
+Object.defineProperty(globalThis, SAFE_FS_SYM, {{
+  value: safeFs,
+  enumerable: false,
+  writable: false,
+  configurable: false,
+}});
+
+if (typeof Module.registerHooks === "function") {{
+  try {{
+    Module.registerHooks({{
+      resolve(specifier, context, nextResolve) {{
+        if (!context || !context.parentURL) {{
+          return nextResolve(specifier, context);
+        }}
+        const norm = String(specifier || "").replace(/^node:/, "");
+        if (norm === "fs") {{
+          return {{ url: "kw-safe-fs:fs", format: "module", shortCircuit: true }};
+        }}
+        if (blockedModules.has(norm) || norm.startsWith("internal/") || !allowedModules.has(norm)) {{
+          deny("blocked ESM import " + norm);
+        }}
+        return nextResolve(specifier, context);
+      }},
+      load(url, context, nextLoad) {{
+        if (url === "kw-safe-fs:fs") {{
+          return {{
+            format: "module",
+            shortCircuit: true,
+            source: "const _sfs = globalThis[Symbol.for('__kw_safe_fs__')]; export const readFileSync = _sfs.readFileSync; export default _sfs;",
+          }};
+        }}
+        return nextLoad(url, context);
+      }},
+    }});
+  }} catch {{}}
+}}
 
 for (const g of ["fetch", "WebSocket", "XMLHttpRequest"]) {{
   try {{ delete globalThis[g]; }} catch {{}}
@@ -1716,16 +1967,8 @@ def _run_remote_sql_sandbox(sql_code: str, setup_sql: str = "", t0: float = 0.0)
     conn = sqlite3.connect(":memory:")
     deadline = time.perf_counter() + 2.0
     conn.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 10000)
-
-    def _sql_authorizer(action: int, arg1: Any, arg2: Any, db_name: Any, trigger: Any) -> int:
-        if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_PRAGMA):
-            return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_FUNCTION and str(arg2 or "").lower() == "load_extension":
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    conn.set_authorizer(_sql_authorizer)
     try:
+        _harden_sql_sandbox_conn(conn)
         seed = setup_sql.strip() if setup_sql and setup_sql.strip() else DEFAULT_SQL_SEED
         conn.executescript(seed)
         statements = [s.strip() for s in sqlparse_split(sql_code) if s.strip()]

@@ -57,20 +57,45 @@ _BLOCKED_WINDOWS_DIRS = {
 _BLOCKED_POSIX_DIRS = {"/", "/etc", "/usr", "/bin", "/sbin", "/var", "/proc", "/sys", "/dev", "/boot", "/root", "/System", "/Library"}
 
 
-def _is_forbidden_root(p: Path) -> tuple[str, dict[str, Any]] | None:
+def _is_forbidden_root(p: Path, *, allow_uploaded_session_id: str | None = None) -> tuple[str, dict[str, Any]] | None:
     resolved = p.resolve()
     raw = str(resolved)
     if resolved == resolved.parent:
         return "ERR_PROJECT_ROOT_FORBIDDEN", {"path": raw}
+    try:
+        home_root = Path.home().resolve()
+        if resolved == home_root:
+            return "ERR_PROJECT_SYSTEM_DIR_FORBIDDEN", {"path": raw}
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        vault_root = config.vault_dir().resolve()
+        if resolved == vault_root or resolved.is_relative_to(vault_root):
+            return "ERR_PROJECT_SYSTEM_DIR_FORBIDDEN", {"path": raw}
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        data_root = config.data_dir().resolve()
+        if resolved == data_root or resolved.is_relative_to(data_root):
+            is_valid_upload = False
+            if allow_uploaded_session_id:
+                safe_sid = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(allow_uploaded_session_id).strip())[:32]
+                if safe_sid:
+                    sess_uploads_root = (data_root / "project_uploads" / safe_sid).resolve()
+                    is_valid_upload = resolved != sess_uploads_root and resolved.is_relative_to(sess_uploads_root)
+            if not is_valid_upload:
+                return "ERR_PROJECT_SYSTEM_DIR_FORBIDDEN", {"path": raw}
+    except Exception:  # noqa: BLE001
+        pass
     if os.name == "nt":
         parts = [x.lower() for x in resolved.parts]
-        if len(parts) == 2 and parts[1] in _BLOCKED_WINDOWS_DIRS:
-            return "ERR_PROJECT_SYSTEM_DIR_FORBIDDEN", {"path": raw}
-        if len(parts) >= 2 and parts[1] == "windows":
+        if len(parts) >= 2 and parts[1] in _BLOCKED_WINDOWS_DIRS:
             return "ERR_PROJECT_SYSTEM_DIR_FORBIDDEN", {"path": raw}
     else:
+        raw_low = raw.lower()
         for bad in _BLOCKED_POSIX_DIRS:
-            if raw == bad or (bad != "/" and raw.startswith(bad + "/")):
+            bad_low = bad.lower()
+            if raw_low == bad_low or (bad_low != "/" and raw_low.startswith(bad_low + "/")):
                 return "ERR_PROJECT_SYSTEM_DIR_FORBIDDEN", {"path": raw}
     return None
 
@@ -181,9 +206,10 @@ def get_active_project(session_id: str | None = None) -> dict[str, Any] | None:
     p = Path(root_str)
     if not p.exists() or not p.is_dir():
         return None
-    if _is_forbidden_root(p):
-        return None
     raw_dict = raw if isinstance(raw, dict) else {}
+    allow_up_sid = sid if str(raw_dict.get("source") or "") == "uploaded" else None
+    if _is_forbidden_root(p, allow_uploaded_session_id=allow_up_sid):
+        return None
     tier = _normalize_approval_tier(s_settings.get("project_approval_tier") or raw_dict.get("approval_tier"))
     return {
         "session_id": sid,
@@ -233,6 +259,7 @@ def bind_project(
     session_id: str | None = None,
     enable_project_mode: bool = False,
     mounted_files: list[str] | None = None,
+    _allow_uploaded_dir: bool = False,
 ) -> dict[str, Any]:
     """将本地项目目录严格绑定至指定单次工程项目模式会话（禁止全局绑定）。"""
     from ..errors import DomainPermissionError, DomainValueError
@@ -258,7 +285,7 @@ def bind_project(
         raise DomainValueError("ERR_PROJECT_DIR_NOT_FOUND", params={"path": raw})
     if not p.is_dir():
         raise DomainValueError("ERR_PROJECT_PATH_NOT_DIR", params={"path": raw})
-    err = _is_forbidden_root(p)
+    err = _is_forbidden_root(p, allow_uploaded_session_id=(sid if _allow_uploaded_dir else None))
     if err:
         raise DomainValueError(err[0], params=err[1])
 
@@ -670,7 +697,14 @@ def search_project(
     if not q:
         from ..errors import DomainValueError
         raise DomainValueError("ERR_PROJECT_SEARCH_EMPTY")
-    pattern = re.compile(q if is_regex else re.escape(q), re.I)
+    if len(q) > 256:
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_VALIDATION", params={"reason": "search query exceeds 256 characters"})
+    try:
+        pattern = re.compile(q if is_regex else re.escape(q), re.I)
+    except re.error as exc:
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_VALIDATION", params={"reason": f"invalid regex pattern: {exc}"}) from None
 
     listing = list_project_files(subdir=subdir, max_files=MAX_TREE_FILES, session_id=session_id)
     cap = max(1, min(int(max_matches or 40), 100))
@@ -936,8 +970,16 @@ def run_project_check(
         raise DomainPermissionError("ERR_PROJECT_CMD_FORBIDDEN")
     t_limit = max(2.0, min(float(timeout_s or 20.0), 45.0))
     t0 = time.perf_counter()
-    env = os.environ.copy()
+    env: dict[str, str] = {}
+    for k in (
+        "PATH", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP",
+        "PYTHONUTF8", "LANG", "PATHEXT", "WINDIR", "HOME", "USERPROFILE",
+    ):
+        val = os.environ.get(k)
+        if val is not None:
+            env[k] = val
     env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("PYTHONUTF8", "1")
     try:
         if os.name == "nt":
             proc = subprocess.run(
@@ -1039,6 +1081,7 @@ def import_uploaded_project_files(
         source="uploaded",
         session_id=sid,
         enable_project_mode=enable_project_mode,
+        _allow_uploaded_dir=True,
     )
     status["imported_files"] = written
     return status

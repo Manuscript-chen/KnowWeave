@@ -5,10 +5,14 @@
 """
 from __future__ import annotations
 
+import ast
+import io
 import json
+import math
 import re
+import tokenize
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from .. import db
 from ..providers.base import ToolSpec
@@ -205,17 +209,297 @@ def delete_custom_tool(name: str) -> None:
     db.exec("DELETE FROM tool_policies WHERE tool=?", (name,))
 
 
+_SAFE_SYMPY_GREEK_SYMBOLS: frozenset[str] = frozenset({
+    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+    "iota", "kappa", "mu", "nu", "xi", "rho", "sigma", "tau", "upsilon",
+    "phi", "chi", "psi", "omega", "Gamma", "Delta", "Theta", "Lambda",
+    "Xi", "Pi", "Sigma", "Phi", "Psi", "Omega",
+})
+_SAFE_SYMPY_FORBIDDEN_NAMES: frozenset[str] = frozenset({
+    "eval", "exec", "compile", "open", "__import__", "getattr", "setattr",
+    "delattr", "globals", "locals", "vars", "breakpoint", "input", "type",
+    "object", "super", "dir", "id", "help", "print", "classmethod",
+    "staticmethod", "property", "memoryview", "bytearray", "bytes", "str",
+    "dict", "set", "frozenset", "tuple", "list", "range", "slice",
+})
+_SAFE_SYMPY_SYMBOL_RE = re.compile(r"^[A-Za-z](?:[0-9]{0,2}|_[0-9]{1,2})?$")
+_MAX_SYMPY_EXPR_LEN = 512
+_MAX_SYMPY_AST_NODES = 200
+_MAX_SYMPY_AST_DEPTH = 30
+
+
+def _build_safe_sympy_env() -> tuple[dict[str, Any], dict[str, Any]]:
+    import sympy as sp
+
+    def _safe_det(m: Any) -> Any:
+        if not isinstance(m, sp.MatrixBase):
+            raise ValueError("det() requires a Matrix argument")
+        return m.det()
+
+    def _safe_factorial(n: Any) -> Any:
+        if getattr(n, "is_Number", False) and getattr(n, "is_real", False):
+            val = float(n)
+            if val < 0 or val > 200:
+                raise ValueError("factorial argument out of safe range [0, 200]")
+        return sp.factorial(n)
+
+    def _safe_binomial(n: Any, k: Any) -> Any:
+        for arg in (n, k):
+            if getattr(arg, "is_Number", False) and getattr(arg, "is_real", False) and abs(float(arg)) > 200:
+                raise ValueError("binomial argument out of safe range")
+        return sp.binomial(n, k)
+
+    def _safe_fibonacci(n: Any) -> Any:
+        if getattr(n, "is_Number", False) and getattr(n, "is_real", False) and abs(float(n)) > 200:
+            raise ValueError("fibonacci argument out of safe range")
+        return sp.fibonacci(n)
+
+    def _safe_pow(left: Any, right: Any) -> Any:
+        if getattr(right, "is_Number", False) and getattr(right, "is_real", False):
+            exp_f = abs(float(right))
+            if exp_f > 1000:
+                raise ValueError("exponent exceeds safe limit")
+            if isinstance(left, sp.Integer) and isinstance(right, sp.Integer):
+                l_int = abs(int(left))
+                r_int = abs(int(right))
+                if l_int > 1:
+                    if r_int > 200 or (l_int.bit_length() * r_int) > 4096:
+                        raise ValueError("integer power result exceeds safe bit-length limit")
+        return sp.Pow(left, right)
+
+    def _safe_matrix_dim(n: Any) -> int:
+        if not isinstance(n, sp.Integer):
+            raise ValueError("matrix dimension must be an integer")
+        val = int(n)
+        if val < 1 or val > 32:
+            raise ValueError("matrix dimension out of safe range [1, 32]")
+        return val
+
+    def _safe_eye(n: Any) -> Any:
+        return sp.eye(_safe_matrix_dim(n))
+
+    def _safe_zeros(rows: Any, cols: Any | None = None) -> Any:
+        r = _safe_matrix_dim(rows)
+        c = r if cols is None else _safe_matrix_dim(cols)
+        return sp.zeros(r, c)
+
+    def _safe_ones(rows: Any, cols: Any | None = None) -> Any:
+        r = _safe_matrix_dim(rows)
+        c = r if cols is None else _safe_matrix_dim(cols)
+        return sp.ones(r, c)
+
+    def _safe_float(val: Any, prec: Any | None = None) -> Any:
+        if prec is not None:
+            if not isinstance(prec, sp.Integer) or int(prec) < 1 or int(prec) > 100:
+                raise ValueError("Float precision out of safe range [1, 100]")
+            return sp.Float(val, int(prec))
+        return sp.Float(val)
+
+    def _safe_n(expr_v: Any, n: Any | None = None) -> Any:
+        if n is not None:
+            if not isinstance(n, sp.Integer) or int(n) < 1 or int(n) > 100:
+                raise ValueError("N precision out of safe range [1, 100]")
+            return sp.N(expr_v, int(n))
+        return sp.N(expr_v)
+
+    constants: dict[str, Any] = {
+        "pi": sp.pi,
+        "E": sp.E,
+        "e": sp.E,
+        "I": sp.I,
+        "oo": sp.oo,
+        "zoo": sp.zoo,
+    }
+    funcs: dict[str, Any] = {
+        "sin": sp.sin, "cos": sp.cos, "tan": sp.tan, "cot": sp.cot,
+        "sec": sp.sec, "csc": sp.csc,
+        "asin": sp.asin, "acos": sp.acos, "atan": sp.atan, "atan2": sp.atan2, "acot": sp.acot,
+        "sinh": sp.sinh, "cosh": sp.cosh, "tanh": sp.tanh, "coth": sp.coth,
+        "asinh": sp.asinh, "acosh": sp.acosh, "atanh": sp.atanh,
+        "exp": sp.exp, "log": sp.log, "ln": sp.log, "sqrt": sp.sqrt, "cbrt": sp.cbrt, "root": sp.root,
+        "Abs": sp.Abs, "abs": sp.Abs, "sign": sp.sign, "floor": sp.floor, "ceiling": sp.ceiling,
+        "Mod": sp.Mod, "Pow": _safe_pow, "Max": sp.Max, "Min": sp.Min,
+        "re": sp.re, "im": sp.im, "conjugate": sp.conjugate, "arg": sp.arg,
+        "diff": sp.diff, "Derivative": sp.Derivative,
+        "integrate": sp.integrate, "Integral": sp.Integral,
+        "limit": sp.limit, "Limit": sp.Limit,
+        "series": sp.series, "summation": sp.summation, "Sum": sp.Sum,
+        "product": sp.product, "Product": sp.Product,
+        "simplify": sp.simplify, "expand": sp.expand, "factor": sp.factor,
+        "collect": sp.collect, "cancel": sp.cancel, "apart": sp.apart,
+        "together": sp.together, "trigsimp": sp.trigsimp, "radsimp": sp.radsimp,
+        "nsimplify": sp.nsimplify, "solve": sp.solve,
+        "Eq": sp.Eq, "Ne": sp.Ne, "Lt": sp.Lt, "Le": sp.Le, "Gt": sp.Gt, "Ge": sp.Ge,
+        "Rational": sp.Rational, "Integer": sp.Integer, "Float": _safe_float, "N": _safe_n,
+        "factorial": _safe_factorial, "binomial": _safe_binomial,
+        "gamma": sp.gamma, "beta": sp.beta, "gcd": sp.gcd, "lcm": sp.lcm,
+        "fibonacci": _safe_fibonacci,
+        "Matrix": sp.Matrix, "eye": _safe_eye, "zeros": _safe_zeros, "ones": _safe_ones, "diag": sp.diag,
+        "det": _safe_det,
+    }
+    return constants, funcs
+
+
+def _preprocess_safe_math_expr(raw: str, func_names: frozenset[str]) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("math expression must be a string")
+    s = raw.strip()
+    if not s:
+        raise ValueError("math expression cannot be empty")
+    if len(s) > _MAX_SYMPY_EXPR_LEN:
+        raise ValueError(f"math expression exceeds max length ({_MAX_SYMPY_EXPR_LEN})")
+    if "\x00" in s or "__" in s or "\n" in s or "\r" in s or ";" in s:
+        raise ValueError("math expression contains forbidden characters or dunder tokens")
+    s = s.replace("^", "**")
+
+    try:
+        raw_tokens = [
+            tok for tok in tokenize.generate_tokens(io.StringIO(s).readline)
+            if tok.type not in (tokenize.ENDMARKER, tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT)
+        ]
+    except (tokenize.TokenError, IndentationError) as exc:
+        raise ValueError(f"math expression tokenization error: {exc}") from None
+
+    if not raw_tokens:
+        raise ValueError("math expression cannot be empty")
+
+    out_parts: list[str] = []
+    prev_type: int | None = None
+    prev_str: str = ""
+    for tok in raw_tokens:
+        ttype, tstr = tok.type, tok.string
+        if ttype == tokenize.STRING:
+            raise ValueError("string literals are forbidden in math expressions")
+        need_mul = False
+        if prev_type is not None:
+            if prev_type == tokenize.NUMBER and (ttype == tokenize.NAME or (ttype == tokenize.OP and tstr == "(")):
+                need_mul = True
+            elif prev_type == tokenize.OP and prev_str == ")" and (
+                ttype in (tokenize.NUMBER, tokenize.NAME) or (ttype == tokenize.OP and tstr == "(")
+            ):
+                need_mul = True
+            elif prev_type == tokenize.NAME and prev_str not in func_names and ttype == tokenize.OP and tstr == "(":
+                need_mul = True
+        if need_mul:
+            out_parts.append("*")
+        out_parts.append(tstr)
+        prev_type = ttype
+        prev_str = tstr
+    return " ".join(out_parts)
+
+
+def safe_sympy_expr(expr_str: str, local_dict: dict[str, Any] | None = None) -> Any:
+    """AST 白名单安全 SymPy 表达式求值器（彻底杜绝 parse_expr / eval 代码执行风险）。"""
+    import sympy as sp
+
+    constants, funcs = _build_safe_sympy_env()
+    merged_locals: dict[str, Any] = dict(constants)
+    if isinstance(local_dict, dict):
+        for k, v in local_dict.items():
+            ks = str(k or "").strip()
+            if ks and not ks.startswith("_") and "__" not in ks and ks not in _SAFE_SYMPY_FORBIDDEN_NAMES:
+                merged_locals[ks] = v
+
+    preprocessed = _preprocess_safe_math_expr(expr_str, frozenset(funcs.keys()))
+    try:
+        tree = ast.parse(preprocessed, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"invalid math expression syntax: {exc.msg}") from None
+
+    all_nodes = list(ast.walk(tree))
+    if len(all_nodes) > _MAX_SYMPY_AST_NODES:
+        raise ValueError("math expression complexity exceeds safe limit")
+
+    def _eval(node: ast.AST, depth: int) -> Any:
+        if depth > _MAX_SYMPY_AST_DEPTH:
+            raise ValueError("math expression nesting depth exceeds safe limit")
+        if isinstance(node, ast.Expression):
+            return _eval(node.body, depth + 1)
+        if isinstance(node, ast.Constant):
+            val = node.value
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError("only numeric constants are allowed in math expressions")
+            if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+                raise ValueError("non-finite float constants are forbidden in math expressions")
+            if isinstance(val, int):
+                return sp.Integer(val)
+            return sp.Float(val)
+        if isinstance(node, ast.Name):
+            if not isinstance(node.ctx, ast.Load):
+                raise ValueError("assignment or deletion is forbidden")
+            name = node.id
+            if not name or name.startswith("_") or "__" in name or name in _SAFE_SYMPY_FORBIDDEN_NAMES:
+                raise ValueError(f"forbidden identifier: {name}")
+            if name in merged_locals:
+                return merged_locals[name]
+            if name in _SAFE_SYMPY_GREEK_SYMBOLS or _SAFE_SYMPY_SYMBOL_RE.match(name):
+                return sp.Symbol(name)
+            raise ValueError(f"identifier not in math allowlist: {name}")
+        if isinstance(node, ast.UnaryOp):
+            operand = _eval(node.operand, depth + 1)
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            raise ValueError(f"unsupported unary operator: {type(node.op).__name__}")
+        if isinstance(node, ast.BinOp):
+            left = _eval(node.left, depth + 1)
+            right = _eval(node.right, depth + 1)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                if isinstance(left, sp.Integer) and isinstance(right, sp.Integer):
+                    if int(right) == 0:
+                        raise ValueError("division by zero")
+                    return sp.Rational(left, right)
+                return left / right
+            if isinstance(node.op, ast.Mod):
+                return sp.Mod(left, right)
+            if isinstance(node.op, ast.Pow):
+                return funcs["Pow"](left, right)
+            raise ValueError(f"unsupported binary operator: {type(node.op).__name__}")
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name):
+                raise ValueError("only direct allowlisted math function calls are permitted")
+            fname = node.func.id
+            if fname.startswith("_") or "__" in fname or fname not in funcs:
+                raise ValueError(f"function not in math allowlist: {fname}")
+            if node.keywords:
+                raise ValueError("keyword arguments are not allowed in math function calls")
+            if len(node.args) > 16:
+                raise ValueError("too many arguments in math function call")
+            eval_args = []
+            for a in node.args:
+                if isinstance(a, ast.Starred):
+                    raise ValueError("starred argument unpacking is forbidden")
+                eval_args.append(_eval(a, depth + 1))
+            return funcs[fname](*eval_args)
+        if isinstance(node, ast.Tuple):
+            if len(node.elts) > 32:
+                raise ValueError("tuple length exceeds safe limit")
+            return tuple(_eval(elt, depth + 1) for elt in node.elts)
+        if isinstance(node, ast.List):
+            if len(node.elts) > 32:
+                raise ValueError("list length exceeds safe limit")
+            return [_eval(elt, depth + 1) for elt in node.elts]
+        raise ValueError(f"forbidden math AST syntax: {type(node).__name__}")
+
+    return _eval(tree, 0)
+
+
 async def run_declarative_tool(tool_def: dict, args: dict, ctx: ToolContext) -> str:
     kind = tool_def.get("kind") or "template"
     defn = tool_def.get("definition") or tool_def
     safe_args = {k: str(v) for k, v in (args or {}).items()}
     if kind == "sympy":
         import sympy as sp
-        from sympy.parsing.sympy_parser import parse_expr, standard_transformations, implicit_multiplication_application
         tpl = defn.get("expression") or "{expression}"
         expr_str = tpl.format(**{**{"expression": "0", "x": "x"}, **safe_args})
-        expr = parse_expr(expr_str, transformations=standard_transformations + (implicit_multiplication_application,),
-                          local_dict={"pi": sp.pi, "e": sp.E, "E": sp.E, "I": sp.I, "oo": sp.oo})
+        expr = safe_sympy_expr(expr_str, local_dict={"pi": sp.pi, "e": sp.E, "E": sp.E, "I": sp.I, "oo": sp.oo})
         res = sp.simplify(expr.doit() if hasattr(expr, "doit") else expr)
         return f"$$ {sp.latex(res)} $$"
     if kind == "http":
@@ -413,13 +697,27 @@ async def execute(name: str, args: dict, ctx: ToolContext, *, timeout: float | N
         return f"工具执行异常：{e}"
 
 
+_TOOL_ERROR_PREFIXES: tuple[str, ...] = (
+    "[权限拦截]",
+    "错误：",
+    "工具执行超时",
+    "工具执行异常",
+    "工具执行出错：",
+    "插件工具执行出错：",
+    "自定义工具执行出错：",
+    "MCP 工具执行出错",
+    "未找到工具：",
+    "未知工具：",
+)
+
+
 async def run_tool_direct(name: str, args: dict | None = None) -> dict:
     import time
     ctx = ToolContext()
     t0 = time.perf_counter()
     output = await execute(name, args or {}, ctx)
     return {
-        "ok": not output.startswith(("错误：", "工具执行出错：", "插件工具执行出错：", "自定义工具执行出错：")),
+        "ok": not str(output or "").startswith(_TOOL_ERROR_PREFIXES),
         "name": name,
         "output": output,
         "latency_ms": int((time.perf_counter() - t0) * 1000),
@@ -457,12 +755,27 @@ async def _read_note(args, ctx):
     return f"[{n}] {note['title']}\n{truncate_tokens(note['content'], 2000)}"
 
 
+def _is_ai_note_write_blocked(store_mod: Any, *candidates: str | None) -> bool:
+    for cand in candidates:
+        s = str(cand or "").strip()
+        if not s:
+            continue
+        if store_mod.is_private_path(s) or store_mod.is_isolated_path(s):
+            return True
+    return False
+
+
 @tool("create_note", "在笔记库中新建一篇 Markdown 笔记。", {"title": {"type": "string"}, "body": {"type": "string"},
       "folder": {"type": "string"}}, ["title", "body"], "notes", policy="ask")
 async def _create_note(args, ctx):
     from ..vault import store
     from . import checkpoints
-    note = store.create_note(args["title"], args.get("body", ""), args.get("folder", ""), origin="ai")
+    title = str(args["title"])
+    folder = str(args.get("folder") or "")
+    combined = f"{folder}/{title}" if folder else title
+    if _is_ai_note_write_blocked(store, folder, title, combined):
+        return "[权限拦截] 该路径位于私密或受隔离目录中，按隐私保护策略禁止 AI 创建或写入。"
+    note = store.create_note(title, args.get("body", ""), folder, origin="ai")
     checkpoints.record_note_created(ctx.run_id, ctx.session_id, note["path"], "create_note")
     return f"已创建笔记：{note['path']}"
 
@@ -472,18 +785,24 @@ async def _create_note(args, ctx):
 async def _update_note(args, ctx):
     from ..vault import store
     from . import checkpoints
-    checkpoints.record_note_before(ctx.run_id, ctx.session_id, args["path"], "update_note")
-    store.write_note(args["path"], args["content"], origin="ai")
-    return f"已更新笔记：{args['path']}"
+    target = str(args["path"])
+    if _is_ai_note_write_blocked(store, target):
+        return "[权限拦截] 该笔记位于私密或受隔离目录中，按隐私保护策略禁止 AI 修改。"
+    checkpoints.record_note_before(ctx.run_id, ctx.session_id, target, "update_note")
+    store.write_note(target, args["content"], origin="ai")
+    return f"已更新笔记：{target}"
 
 
 @tool("append_note", "在笔记末尾追加内容。", {"path": {"type": "string"}, "text": {"type": "string"}}, ["path", "text"], "notes")
 async def _append_note(args, ctx):
     from ..vault import store
     from . import checkpoints
-    checkpoints.record_note_before(ctx.run_id, ctx.session_id, args["path"], "append_note")
-    store.append_to_note(args["path"], args["text"])
-    return f"已追加到：{args['path']}"
+    target = str(args["path"])
+    if _is_ai_note_write_blocked(store, target):
+        return "[权限拦截] 该笔记位于私密或受隔离目录中，按隐私保护策略禁止 AI 追加。"
+    checkpoints.record_note_before(ctx.run_id, ctx.session_id, target, "append_note")
+    store.append_to_note(target, args["text"])
+    return f"已追加到：{target}"
 
 
 @tool("search_kb", "在知识库（教材、资料）中检索证据。返回带编号的资料，回答时用 [n] 引用。",
@@ -668,15 +987,13 @@ async def _quiz(args, ctx):
       ["expression"], "math")
 async def _calc(args, ctx):
     import sympy as sp
-    from sympy.parsing.sympy_parser import parse_expr, standard_transformations, implicit_multiplication_application
-    trans = standard_transformations + (implicit_multiplication_application,)
     loc = {"pi": sp.pi, "e": sp.E, "E": sp.E, "I": sp.I, "oo": sp.oo}
     if args.get("mode") == "verify_equal" and args.get("compare_expression"):
-        a = parse_expr(args["expression"], transformations=trans, local_dict=loc)
-        b = parse_expr(args["compare_expression"], transformations=trans, local_dict=loc)
+        a = safe_sympy_expr(args["expression"], local_dict=loc)
+        b = safe_sympy_expr(args["compare_expression"], local_dict=loc)
         diff = sp.simplify(a - b)
         return "等价" if diff == 0 else f"不等价（差为 {diff}）"
-    expr = parse_expr(args["expression"], transformations=trans, local_dict=loc)
+    expr = safe_sympy_expr(args["expression"], local_dict=loc)
     res = sp.simplify(expr.doit() if hasattr(expr, "doit") else expr)
     num = ""
     try:
@@ -689,8 +1006,8 @@ async def _calc(args, ctx):
 @tool("verify_math", "判断两个数学表达式是否等价（SymPy）。", {"a": {"type": "string"}, "b": {"type": "string"}}, ["a", "b"], "math")
 async def _verify(args, ctx):
     import sympy as sp
-    from sympy.parsing.sympy_parser import parse_expr
-    a, b = parse_expr(args["a"]), parse_expr(args["b"])
+    a = safe_sympy_expr(args["a"])
+    b = safe_sympy_expr(args["b"])
     return "等价" if sp.simplify(a - b) == 0 else f"不等价（差为 {sp.simplify(a - b)}）"
 
 
@@ -1091,6 +1408,8 @@ async def _write_note_outline(args, ctx):
         return "错误：sections 不能为空，请先检索并整理真实提纲条目。"
     body = f"## {title}\n\n" + "\n".join(f"- {s}" for s in sections) + "\n"
     if action == "append" and target_path:
+        if _is_ai_note_write_blocked(store, target_path):
+            return "[权限拦截] 该笔记位于私密或受隔离目录中，按隐私保护策略禁止 AI 追加。"
         if store.read_note(target_path):
             from . import checkpoints
             checkpoints.record_note_before(ctx.run_id, ctx.session_id, target_path, "write_note_outline")

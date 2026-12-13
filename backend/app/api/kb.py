@@ -1,6 +1,7 @@
 """知识库 API：知识库 CRUD、文档上传（multipart 或 JSON）、混合检索、回答核查。"""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -10,6 +11,7 @@ from starlette.datastructures import UploadFile
 from ..errors import AppError, DomainValueError, error_payload
 from ..rag import catalog, ingest, kb, verify
 
+log = logging.getLogger("kw.api.kb")
 router = APIRouter(prefix="/api/kb", tags=["kb"])
 
 
@@ -118,7 +120,7 @@ def delete_document(doc_id: str) -> dict:
         from ..harness import context as _ctx
         _ctx.invalidate_all()
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to invalidate context cache after delete_document(%s)", doc_id, exc_info=True)
     return {"ok": True}
 
 
@@ -165,7 +167,7 @@ async def _run_kb_search(
                 if len(results) >= k_val:
                     break
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to run fallback V6 memory search in _run_kb_search", exc_info=True)
     return {
         "query": query,
         "results": results,
@@ -226,7 +228,7 @@ async def create_kb_from_notes() -> dict:
         from ..graph.auto_link import sync_kb_to_graph
         await sync_kb_to_graph(target_kb["id"])
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync KB %s to graph after create_kb_from_notes", target_kb.get("id"), exc_info=True)
     return {"kb": kb.get_kb(target_kb["id"]), "imported": imported, "total_notes": len(notes)}
 
 
@@ -263,13 +265,13 @@ async def refresh_kbs() -> dict:
             await sync_kb_to_graph(k_item["id"])
             graph_synced += 1
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync KBs to graph during refresh_kbs", exc_info=True)
 
     try:
         from ..harness import context as _ctx
         _ctx.invalidate_all()
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to invalidate context cache during refresh_kbs", exc_info=True)
 
     fresh_kbs = kb.list_kbs()
     total_docs = sum(int(k.get("doc_count") or 0) for k in fresh_kbs)
@@ -390,13 +392,13 @@ async def add_document(kb_id: str, request: Request) -> dict:
                 from ..graph.auto_link import sync_kb_to_graph
                 await sync_kb_to_graph(kb_id)
             except Exception:  # noqa: BLE001
-                pass
+                log.warning("Failed to sync KB %s to graph after single upload", kb_id, exc_info=True)
             return docs[0]
         try:
             from ..graph.auto_link import sync_kb_to_graph
             await sync_kb_to_graph(kb_id)
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to sync KB %s to graph after multi upload", kb_id, exc_info=True)
         return {"documents": docs, "errors": errors}
 
     try:
@@ -414,5 +416,5 @@ async def add_document(kb_id: str, request: Request) -> dict:
         from ..graph.auto_link import sync_kb_to_graph
         await sync_kb_to_graph(kb_id)
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync KB %s to graph after JSON document add", kb_id, exc_info=True)
     return doc_res

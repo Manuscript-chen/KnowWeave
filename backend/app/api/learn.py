@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -12,6 +13,7 @@ from .. import config, db
 from ..errors import AppError, reraise_app_error
 from ..learn import NotFound, drafts as draft_store, exercises, fsrs, learner, planner
 
+log = logging.getLogger("kw.api.learn")
 router = APIRouter(prefix="/api/learn", tags=["learn"])
 
 
@@ -35,7 +37,7 @@ async def put_profile(changes: dict[str, Any]):
         cur_prof = learner.get_profile()
         _save_profile_snapshot(cur_prof, reason="修改前自动快照")
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to save profile snapshot before put_profile", exc_info=True)
     prof = learner.update_profile(payload)
     # 仅在用户主动填写非空学段/年级/专业且未关闭骨架初始化时才按需初始化起步骨架
     identity_submitted = any(k in payload and str(payload.get(k) or "").strip() for k in ("stage", "grade", "major"))
@@ -47,7 +49,7 @@ async def put_profile(changes: dict[str, Any]):
                 if not exercises.list_sets():
                     exercises.ensure_starter_set(stage, major)
             except Exception:  # noqa: BLE001
-                pass
+                log.warning("Failed to ensure starter question set on put_profile", exc_info=True)
             try:
                 from ..graph import graph as g
                 if not g.list_concepts():
@@ -59,12 +61,12 @@ async def put_profile(changes: dict[str, Any]):
                             g.add_link(prev_c["id"], c_row["id"], "prereq", f"先建立 {prev_c['name']} 再推进 {item['name']}", confirmed=True, origin="skeleton", confidence=0.85)
                         prev_c = c_row
             except Exception:  # noqa: BLE001
-                pass
+                log.warning("Failed to seed starter concept skeleton on put_profile", exc_info=True)
     if identity_submitted or "daily_minutes" in changes:
         try:
             planner.daily_plan(regenerate=True)
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to regenerate daily plan on put_profile", exc_info=True)
     return prof
 
 
@@ -122,7 +124,7 @@ def post_habit_dedupe():
         try:
             _save_profile_snapshot(cur, reason="习惯去重整理前快照")
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to save profile snapshot before habit dedupe", exc_info=True)
         cur = learner.update_profile({"prefs": {"rules": new_rules}})
     return {"ok": True, "before": len(old_rules), "after": len(new_rules), "removed": removed, "profile": cur}
 
@@ -183,7 +185,7 @@ async def calibrate_adapt(body: CalibrateAdaptIn):
     try:
         _save_profile_snapshot(learner.get_profile(), reason=f"校准前快照 ({body.feedback_kind})")
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to save profile snapshot before calibrate_adapt", exc_info=True)
     return await learner.calibrate_learning_habits(
         feedback_kind=body.feedback_kind,
         note=body.note,
@@ -226,7 +228,7 @@ def card_review(card_id: str, body: ReviewIn):
             sig = "recall_good" if int(body.rating) >= 3 else "recall_bad"
             learner.record_signal(sig, concept_id=str(card["ref_id"]))
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to record learner signal after FSRS review for card %s", card_id, exc_info=True)
     # 立即同步今日已复习计数、review 计划块状态与顶部计划进度
     try:
         updated_plan = _apply_manual_uncheck_guard(planner.daily_plan())
@@ -238,7 +240,7 @@ def card_review(card_id: str, body: ReviewIn):
             "plan": updated_plan,
         }
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to sync daily plan after FSRS review for card %s", card_id, exc_info=True)
     return card
 
 
@@ -1066,7 +1068,7 @@ async def goals_ai_plan(body: AIGoalPlanIn):
         if not exercises.list_sets():
             exercises.ensure_starter_set(stage, major)
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to ensure starter question set after smart goal create", exc_info=True)
     new_plan = planner.daily_plan(regenerate=True)
     return {
         "goal": goal,
@@ -1126,7 +1128,7 @@ async def goals_create(body: GoalIn):
                 )
             prev_c = c_row
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to seed goal skeleton concept %s", spec.get("name"), exc_info=True)
 
     final_concepts = cleaned_concepts or [c["name"] for c in skeleton_concepts]
     goal = planner.create_goal(body.title, body.target_date, body.daily_minutes, final_concepts)
@@ -1134,7 +1136,7 @@ async def goals_create(body: GoalIn):
         if not exercises.list_sets():
             exercises.ensure_starter_set(stage, major)
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to ensure starter question set after goal create", exc_info=True)
     new_plan = planner.daily_plan(regenerate=True)
     return {
         **goal,

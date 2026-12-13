@@ -7,8 +7,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from .. import db
+
+log = logging.getLogger("kw.harness.demo_seed")
+_BG_TASKS: set[asyncio.Task] = set()
 
 
 DEMO_NOTES = [
@@ -239,6 +243,16 @@ def ensure_demo_data(force: bool = False) -> dict:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(_seed_async())
-    # 若已在事件循环中，创建后台任务或返回协程
-    loop.create_task(_seed_async())
+    # 若已在事件循环中，创建后台任务并保留强引用（防 GC 回收与吞异常）
+    task = loop.create_task(_seed_async())
+    _BG_TASKS.add(task)
+
+    def _on_done(t: asyncio.Task) -> None:
+        _BG_TASKS.discard(t)
+        if not t.cancelled():
+            exc = t.exception()
+            if exc is not None:
+                log.warning("Background demo_seed task failed", exc_info=exc)
+
+    task.add_done_callback(_on_done)
     return {"ok": True, "scheduled": True}

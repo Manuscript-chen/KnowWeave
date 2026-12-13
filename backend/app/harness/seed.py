@@ -1,6 +1,8 @@
 """Harness 内置数据：人格、笔记风格模板、提示词模板（斜杠命令）、技能、钩子、工具权限、默认设置。"""
 from __future__ import annotations
 
+import math
+
 from .. import config, db
 from . import expression
 
@@ -238,9 +240,27 @@ def seed() -> None:
         db.set_setting("harness", migrated)
 
 
+def _validate_history_budget_ratio(raw: object) -> float:
+    from ..errors import DomainValueError
+
+    if isinstance(raw, bool):
+        raise DomainValueError("ERR_CONFIG_BOOL_NOT_FLOAT")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        raise DomainValueError("ERR_INVALID_PARAM", params={"field": "history_budget_ratio"}) from None
+    if math.isnan(val) or math.isinf(val):
+        raise DomainValueError("ERR_CONFIG_NOT_FINITE")
+    return max(0.1, min(0.8, val))
+
+
 def settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
     s.update(db.get_setting("harness", {}) or {})
+    try:
+        s["history_budget_ratio"] = _validate_history_budget_ratio(s.get("history_budget_ratio", 0.35))
+    except Exception:  # noqa: BLE001
+        s["history_budget_ratio"] = DEFAULT_SETTINGS["history_budget_ratio"]
     ext = dict(DEFAULT_SETTINGS["extension"])
     ext.update(s.get("extension") or {})
     s["extension"] = ext
@@ -252,6 +272,8 @@ def update_settings(changes: dict) -> dict:
     for k, v in changes.items():
         if k == "extension" and isinstance(v, dict):
             s["extension"].update(v)
+        elif k == "history_budget_ratio":
+            s[k] = _validate_history_budget_ratio(v)
         elif k in DEFAULT_SETTINGS:
             s[k] = v
     db.set_setting("harness", s)

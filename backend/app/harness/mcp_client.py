@@ -200,6 +200,8 @@ async def _rpc_http(
     *,
     timeout: float = 12.0,
 ) -> dict[str, Any]:
+    from .. import config, net_guard
+
     url = str(srv.get("url") or "").strip()
     if not url:
         from ..errors import DomainRuntimeError
@@ -209,7 +211,8 @@ async def _rpc_http(
         "Accept": "application/json, text/event-stream",
         **{str(k): str(v) for k, v in (srv.get("headers") or {}).items()},
     }
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    allow_lan = config.is_lan_allowed("mcp")
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         # Step 1: initialize handshake
         init_payload = {
             "jsonrpc": "2.0",
@@ -221,14 +224,25 @@ async def _rpc_http(
                 "clientInfo": {"name": "KnowWeave", "version": "1.0"},
             },
         }
-        r_init = await client.post(url, headers=headers, json=init_payload)
+        r_init = await net_guard.safe_request(
+            client, "POST", url, allow_lan=allow_lan, headers=headers, json=init_payload
+        )
         if r_init.status_code < 400:
             sess_id = r_init.headers.get("mcp-session-id") or r_init.headers.get("Mcp-Session-Id")
             if sess_id:
                 headers["Mcp-Session-Id"] = sess_id
             # 发送 notifications/initialized（忽略部分轻量服务端不支持通知的返回）
             try:
-                await client.post(url, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+                await net_guard.safe_request(
+                    client,
+                    "POST",
+                    url,
+                    allow_lan=allow_lan,
+                    headers=headers,
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                )
+            except (net_guard.UnsafeOutboundUrlError, net_guard.AirgappedBlockedError):
+                raise
             except Exception:  # noqa: BLE001
                 pass
 
@@ -236,7 +250,9 @@ async def _rpc_http(
         req_payload: dict[str, Any] = {"jsonrpc": "2.0", "id": 2, "method": method}
         if params is not None:
             req_payload["params"] = params
-        r = await client.post(url, headers=headers, json=req_payload)
+        r = await net_guard.safe_request(
+            client, "POST", url, allow_lan=allow_lan, headers=headers, json=req_payload
+        )
         r.raise_for_status()
         msg = _parse_jsonrpc_http_body(r.headers.get("content-type", ""), r.text)
         if msg.get("error"):
@@ -344,6 +360,7 @@ async def _rpc_stdio(
             except Exception:  # noqa: BLE001
                 try:
                     proc.kill()
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
                 except Exception:  # noqa: BLE001
                     pass
 

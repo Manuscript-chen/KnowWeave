@@ -9,11 +9,12 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import logging
 import re
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,9 @@ from ..learn import drafts as draft_store
 from ..media import companion as media_companion
 from ..providers.registry import llm_for
 
+log = logging.getLogger("kw.api.media")
 router = APIRouter(prefix="/api/media", tags=["media"])
+MAX_ASR_AUDIO_BYTES = 50 * 1024 * 1024  # 50 MB chunked upload cap
 
 ALLOWED_MEDIA_EXTS = {".mp4", ".webm", ".mp3", ".m4a", ".wav", ".ogg", ".mov"}
 MIME_MAP = {
@@ -305,19 +308,21 @@ async def upload_media_lesson(
     notice_code = ""
     notice_params: dict[str, Any] = {}
 
-    if media_file and media_file.filename:
-        ext = Path(media_file.filename).suffix.lower()
-        if ext not in ALLOWED_MEDIA_EXTS:
-            raise AppError(
-                "ERR_MEDIA_FORMAT_UNSUPPORTED",
-                status_code=400,
-                params={"ext": ext, "supported": ", ".join(sorted(ALLOWED_MEDIA_EXTS))},
-            )
-        saved_filename = f"{lid}{ext}"
-        dst = _media_dir() / saved_filename
-        max_media_bytes = 512 * 1024 * 1024  # 512MB 流式写入上限，防止大文件 OOM
-        written = 0
-        try:
+    saved_dst: Path | None = None
+    try:
+        if media_file and media_file.filename:
+            ext = Path(media_file.filename).suffix.lower()
+            if ext not in ALLOWED_MEDIA_EXTS:
+                raise AppError(
+                    "ERR_MEDIA_FORMAT_UNSUPPORTED",
+                    status_code=400,
+                    params={"ext": ext, "supported": ", ".join(sorted(ALLOWED_MEDIA_EXTS))},
+                )
+            saved_filename = f"{lid}{ext}"
+            dst = _media_dir() / saved_filename
+            saved_dst = dst
+            max_media_bytes = 512 * 1024 * 1024  # 512MB 流式写入上限，防止大文件 OOM
+            written = 0
             with dst.open("wb") as fp:
                 while True:
                     chunk = await media_file.read(1024 * 1024)
@@ -327,44 +332,56 @@ async def upload_media_lesson(
                     if written > max_media_bytes:
                         raise AppError("ERR_MEDIA_FILE_TOO_LARGE", status_code=413, params={"max_mb": 512})
                     fp.write(chunk)
-        except (HTTPException, AppError):
-            dst.unlink(missing_ok=True)
-            raise
-        mime_type = MIME_MAP.get(ext, "application/octet-stream")
-        source_type = "local_audio" if ext in (".mp3", ".m4a", ".wav", ".ogg") else "local_video"
-        if not title.strip():
-            title = Path(media_file.filename).stem
+            mime_type = MIME_MAP.get(ext, "application/octet-stream")
+            source_type = "local_audio" if ext in (".mp3", ".m4a", ".wav", ".ogg") else "local_video"
+            if not title.strip():
+                title = Path(media_file.filename).stem
 
-    sub_raw = (transcript_text or "").strip()
-    if subtitle_file and subtitle_file.filename:
-        raw_bytes = await subtitle_file.read(5 * 1024 * 1024 + 1)
-        if len(raw_bytes) > 5 * 1024 * 1024:
-            raise AppError("ERR_MEDIA_SUBTITLE_TOO_LARGE", status_code=413, params={"max_mb": 5})
-        try:
-            sub_raw = raw_bytes.decode("utf-8-sig")
-        except Exception:  # noqa: BLE001
-            sub_raw = raw_bytes.decode("gb18030", errors="replace")
-        if not title.strip():
-            title = Path(subtitle_file.filename).stem
+        sub_raw = (transcript_text or "").strip()
+        if subtitle_file and subtitle_file.filename:
+            raw_bytes = await subtitle_file.read(5 * 1024 * 1024 + 1)
+            if len(raw_bytes) > 5 * 1024 * 1024:
+                raise AppError("ERR_MEDIA_SUBTITLE_TOO_LARGE", status_code=413, params={"max_mb": 5})
+            try:
+                sub_raw = raw_bytes.decode("utf-8-sig")
+            except Exception:  # noqa: BLE001
+                sub_raw = raw_bytes.decode("gb18030", errors="replace")
+            if not title.strip():
+                title = Path(subtitle_file.filename).stem
 
-    if not saved_filename and source_url.strip():
-        source_type = "url"
-        notice_code = "ERR_MEDIA_URL_WORKSPACE_NOTICE"
-        notice = notice_code
+        if not saved_filename and source_url.strip():
+            source_type = "url"
+            notice_code = "ERR_MEDIA_URL_WORKSPACE_NOTICE"
+            notice = notice_code
 
-    segments = parse_subtitle_text(sub_raw)
-    final_title = (title or source_url or "Untitled Lesson").strip()[:100]
-    lesson = _insert_media_lesson(
-        lid=lid,
-        title=final_title,
-        source_type=source_type,
-        segments=segments,
-        media_filename=saved_filename,
-        mime_type=mime_type,
-        source_url=source_url,
-        now=now,
-    )
-    return {"ok": True, "lesson": lesson, "notice": notice, "notice_code": notice_code, "params": notice_params}
+        segments = parse_subtitle_text(sub_raw)
+        final_title = (title or source_url or "Untitled Lesson").strip()[:100]
+        lesson = _insert_media_lesson(
+            lid=lid,
+            title=final_title,
+            source_type=source_type,
+            segments=segments,
+            media_filename=saved_filename,
+            mime_type=mime_type,
+            source_url=source_url,
+            now=now,
+        )
+        return {"ok": True, "lesson": lesson, "notice": notice, "notice_code": notice_code, "params": notice_params}
+    except Exception:
+        if saved_dst is not None:
+            saved_dst.unlink(missing_ok=True)
+        raise
+    finally:
+        if media_file is not None:
+            try:
+                await media_file.close()
+            except Exception:  # noqa: BLE001
+                log.debug("Failed to close uploaded media_file handle", exc_info=True)
+        if subtitle_file is not None:
+            try:
+                await subtitle_file.close()
+            except Exception:  # noqa: BLE001
+                log.debug("Failed to close uploaded subtitle_file handle", exc_info=True)
 
 
 class ImportCourseUrlIn(BaseModel):
@@ -906,6 +923,17 @@ def capture_lesson_slide(lesson_id: str, body: SlideCaptureIn) -> dict[str, Any]
 
 
 # ---------------------------------------------------------------- P2-2 语音识别 (ASR) + 费曼口语复述模式
+def _sanitize_asr_filename(raw_name: str | None) -> str:
+    cand = Path(str(raw_name or "")).name.strip()
+    if not cand or cand in (".", "..") or "/" in cand or "\\" in cand:
+        return "clip.webm"
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(cand).stem).strip("._-") or "clip"
+    ext = Path(cand).suffix.lower()
+    if ext not in {".webm", ".wav", ".mp3", ".m4a", ".ogg", ".mp4", ".flac", ".aac"}:
+        ext = ".webm"
+    return f"{stem[:48]}{ext}"
+
+
 @router.post("/asr")
 async def transcribe_audio(
     audio: UploadFile = File(...),
@@ -913,13 +941,32 @@ async def transcribe_audio(
     language: str = Form(""),
 ) -> dict[str, Any]:
     """本地 ASR 桥接（检测本机 whisper CLI）；支持显式传入语种或 auto 自动检测，绝不上传第三方未知服务器。"""
-    raw = await audio.read()
+    chunks: list[bytes] = []
+    total = 0
+    max_bytes = int(MAX_ASR_AUDIO_BYTES)
+    try:
+        while True:
+            chunk = await audio.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise AppError("ERR_MEDIA_FILE_TOO_LARGE", status_code=413, params={"max_mb": max(1, max_bytes // (1024 * 1024))})
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        try:
+            await audio.close()
+        except Exception:  # noqa: BLE001
+            log.debug("Failed to close uploaded ASR audio handle", exc_info=True)
+
     if not raw:
         raise AppError("ERR_MEDIA_AUDIO_EMPTY", status_code=400)
     whisper_bin = shutil.which("whisper")
     if whisper_bin:
         with tempfile.TemporaryDirectory() as td:
-            in_path = Path(td) / (Path(audio.filename or "clip.webm").name)
+            safe_name = _sanitize_asr_filename(audio.filename)
+            in_path = Path(td) / safe_name
             in_path.write_bytes(raw)
             req_lang = (language or "").strip().lower()
             cmd = [whisper_bin, str(in_path), "--output_format", "txt", "--output_dir", td]
@@ -937,8 +984,22 @@ async def transcribe_audio(
                 cmd.extend(["--language", whisper_lang])
             if hotwords.strip():
                 cmd.extend(["--initial_prompt", hotwords.strip()[:180]])
+            proc: asyncio.subprocess.Process | None = None
             try:
-                subprocess.run(cmd, check=True, timeout=60, capture_output=True)
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    await asyncio.wait_for(proc.communicate(), timeout=60.0)
+                except asyncio.TimeoutError:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                    raise
+                if proc.returncode != 0:
+                    raise RuntimeError(f"whisper exited with code {proc.returncode}")
                 txt_file = in_path.with_suffix(".txt")
                 text = txt_file.read_text(encoding="utf-8", errors="replace").strip() if txt_file.exists() else ""
                 return {"ok": True, "engine": "local_whisper", "text": text}

@@ -264,15 +264,27 @@ def _extract_all_path_candidates(tool_name: str, args: dict[str, Any] | None) ->
     return out
 
 
-def _pattern_matches(pattern: str, tool_name: str, args: dict[str, Any] | None) -> bool:
+_SHELL_CHAIN_META_RE = re.compile(r"(?:[;|&`<>]|\$\(|\r|\n)")
+
+
+def _pattern_matches(
+    pattern: str,
+    tool_name: str,
+    args: dict[str, Any] | None,
+    *,
+    reject_chained_wildcard: bool = False,
+) -> bool:
     t_pat, arg_pat = _parse_pattern(pattern)
     if not t_pat:
         return False
     if not fnmatch.fnmatchcase(tool_name.lower(), t_pat.lower()):
         return False
+    target = _extract_arg_target(tool_name, args)
+    has_wildcard = any(ch in arg_pat for ch in ("*", "?", "["))
+    if reject_chained_wildcard and tool_name in _CMD_TOOLS and has_wildcard and target and _SHELL_CHAIN_META_RE.search(target):
+        return False
     if arg_pat in ("", "*"):
         return True
-    target = _extract_arg_target(tool_name, args)
     if not target:
         return False
     t_low = target.lower()
@@ -389,6 +401,8 @@ def suggest_grant_pattern(tool_name: str, args: dict[str, Any] | None) -> str:
     """为“本会话允许 / 永久允许”生成粒度合理的授权模式。"""
     target = _extract_arg_target(tool_name, args)
     if tool_name in _CMD_TOOLS and target:
+        if _SHELL_CHAIN_META_RE.search(target):
+            return f"{tool_name}({target})"
         head = target.split()[0]
         return f"{tool_name}({head}*)"
     if tool_name in _FILE_TOOLS and target and "." in target.rsplit("/", 1)[-1]:
@@ -460,7 +474,7 @@ def evaluate_permission(
     # Layer 3: 会话级临时授权（allow_session，严格限定于当前 session_id）
     if session_id:
         for pat in _SESSION_GRANTS.get(session_id) or ():
-            if _pattern_matches(pat, tool_name, args):
+            if _pattern_matches(pat, tool_name, args, reject_chained_wildcard=True):
                 return "auto", None, f"session_grant:{pat}"
         if (
             proj_guard is not None
@@ -478,7 +492,7 @@ def evaluate_permission(
         if r["action"] == "ask" and _pattern_matches(r["pattern"], tool_name, args):
             return "ask", r.get("note") or None, f"rule_ask:{r['pattern']}"
     for r in rules:
-        if r["action"] == "allow" and _pattern_matches(r["pattern"], tool_name, args):
+        if r["action"] == "allow" and _pattern_matches(r["pattern"], tool_name, args, reject_chained_wildcard=True):
             return "auto", None, f"rule_allow:{r['pattern']}"
 
     return base_policy, base_deny_reason, "base"

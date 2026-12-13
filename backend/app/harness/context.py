@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -19,6 +21,8 @@ from .. import db
 from ..providers.mock import register_mock
 from ..providers.registry import embed_texts, llm_for
 from ..util import count_tokens, cosine, excerpt_around_query, from_blob, parse_json, top_k_cosine, truncate_tokens
+
+log = logging.getLogger("kw.harness.context")
 
 _CACHE: dict[str, dict] = {}   # session_id -> {qvec, result, ts}
 _DELIVERED: dict[str, dict] = {}  # session_id -> 上一轮实际投喂的动态块签名（用于同主题增量瘦身）
@@ -96,7 +100,15 @@ COMPRESS_PROMPT = """请围绕问题「{query}」压缩下面每段资料：只�
 
 # ------------------------------------------------------------------ 主流程
 def _slots(total: int, hs: dict) -> dict[str, int]:
-    hist = int(total * float(hs.get("history_budget_ratio", 0.35)))
+    raw_ratio = hs.get("history_budget_ratio", 0.35)
+    try:
+        ratio = 0.35 if isinstance(raw_ratio, bool) else float(raw_ratio)
+        if math.isnan(ratio) or math.isinf(ratio):
+            ratio = 0.35
+    except (TypeError, ValueError):
+        ratio = 0.35
+    ratio = max(0.1, min(0.8, ratio))
+    hist = int(total * ratio)
     rest = total - hist
     return {"memory": int(rest * 0.14), "learner": int(rest * 0.05), "graph": int(rest * 0.12),
             "summaries": int(rest * 0.1), "evidence": int(rest * 0.45), "wrong": int(rest * 0.06),
@@ -167,12 +179,18 @@ async def _seed_concepts(query: str, qvec: np.ndarray, limit: int = 4) -> list[d
     def _add_hit(c: dict | None) -> None:
         if not c:
             return
-        try:
-            from ..vault import store as _vstore
-            if c.get("note_path") and _vstore.is_isolated_path(c.get("note_path")):
+        if c.get("note_path"):
+            try:
+                from ..vault import store as _vstore
+                if _vstore.is_isolated_path(c.get("note_path")):
+                    return
+            except Exception:  # noqa: BLE001
+                log.warning(
+                    "Fail-closed skipping concept %s because is_isolated_path failed",
+                    c.get("id") or c.get("name"),
+                    exc_info=True,
+                )
                 return
-        except Exception:
-            pass
         nm = str(c.get("name") or "").strip()
         if not nm or _PACK_CONTAINER_RE.search(nm):
             return

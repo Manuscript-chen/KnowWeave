@@ -39,14 +39,37 @@ _LAST_PREFIX_SIG: dict[str, str] = {}
 _LAST_DYN_SIG: dict[str, str] = {}
 
 
+def _resolve_future_safe(f: asyncio.Future, value: str) -> None:
+    def _apply() -> None:
+        if not f.done():
+            f.set_result(value)
+
+    if f.done():
+        return
+    try:
+        target_loop = f.get_loop()
+    except Exception:  # noqa: BLE001
+        _apply()
+        return
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is target_loop:
+        _apply()
+    elif target_loop.is_running():
+        target_loop.call_soon_threadsafe(_apply)
+    else:
+        _apply()
+
+
 def cancel(run_id: str) -> bool:
     st = RUNS.get(run_id)
     if not st:
         return False
     st.cancelled = True
     for f in st.approvals.values():
-        if not f.done():
-            f.set_result("reject")
+        _resolve_future_safe(f, "reject")
     return True
 
 
@@ -66,8 +89,7 @@ def approve(run_id: str, call_id: str, allow: bool = True, decision: str | None 
     if not st or call_id not in st.approvals:
         return False
     f = st.approvals[call_id]
-    if not f.done():
-        f.set_result(_normalize_approval_decision(allow=allow, decision=decision))
+    _resolve_future_safe(f, _normalize_approval_decision(allow=allow, decision=decision))
     return True
 
 

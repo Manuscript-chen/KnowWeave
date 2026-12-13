@@ -18,8 +18,11 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 def _sse(gen):
     async def stream():
-        async for ev in gen:
-            yield f"event: {ev.get('type', 'message')}\ndata: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
+        try:
+            async for ev in gen:
+                yield f"event: {ev.get('type', 'message')}\ndata: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
+        finally:
+            await gen.aclose()
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -1885,7 +1888,7 @@ async def edit(sid: str, body: EditIn):
 
 
 @router.post("/runs/{run_id}/cancel")
-def cancel(run_id: str):
+async def cancel(run_id: str):
     return {"ok": agent.cancel(run_id)}
 
 
@@ -1896,7 +1899,7 @@ class ApproveIn(BaseModel):
 
 
 @router.post("/runs/{run_id}/approve")
-def approve(run_id: str, body: ApproveIn):
+async def approve(run_id: str, body: ApproveIn):
     return {"ok": agent.approve(run_id, body.call_id, body.allow, decision=body.decision)}
 
 
@@ -1905,7 +1908,7 @@ class SteerIn(BaseModel):
 
 
 @router.post("/runs/{run_id}/steer")
-def steer(run_id: str, body: SteerIn):
+async def steer(run_id: str, body: SteerIn):
     """生成中途插话纠偏：将学习者补充要求注入本轮步间队列。"""
     return {"ok": agent.steer(run_id, body.text)}
 

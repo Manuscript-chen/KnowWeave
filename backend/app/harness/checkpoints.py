@@ -286,7 +286,8 @@ def revert_run(run_id: str) -> dict[str, Any]:
                     deleted.append(path)
             elif kind == "project_file":
                 from pathlib import Path
-                from . import permissions, project_workspace
+                from ..errors import DomainPermissionError
+                from . import permissions, project_workspace, sessions
                 abs_str, _, disp_rel = path.partition("||")
                 raw_fp = Path(abs_str)
                 fp = raw_fp.resolve()
@@ -297,11 +298,39 @@ def revert_run(run_id: str) -> dict[str, Any]:
                     or permissions.check_sensitive_path_detail(str(fp))
                 )
                 if sens_det:
-                    from ..errors import DomainPermissionError
                     raise DomainPermissionError(sens_det[0], params=sens_det[1])
-                if project_workspace._is_reparse_or_link(raw_fp):
-                    from ..errors import DomainPermissionError
-                    raise DomainPermissionError("ERR_CHECKPOINT_SYMLINK_BLOCKED", params={"path": label})
+                sess = sessions.get_session(r.get("session_id") or "")
+                sess_settings = (sess.get("settings") or {}) if isinstance(sess, dict) else {}
+                bound_root_raw = str(
+                    sess_settings.get("project_root")
+                    or ((sess_settings.get("project_workspace") or {}).get("root_path") if isinstance(sess_settings.get("project_workspace"), dict) else "")
+                    or ""
+                ).strip()
+                if not bound_root_raw:
+                    raise DomainPermissionError("ERR_PROJECT_UNBOUND")
+                bound_root = Path(bound_root_raw).resolve()
+                if not bound_root.exists() or not bound_root.is_dir():
+                    raise DomainPermissionError("ERR_PROJECT_UNBOUND")
+                if fp == bound_root or not fp.is_relative_to(bound_root):
+                    raise DomainPermissionError("ERR_PROJECT_PATH_OUTSIDE", params={"path": label})
+                # Check EVERY ancestor component from raw_fp up to bound_root (inclusive of leaf) for symlinks/junctions
+                cur_chk = raw_fp
+                while True:
+                    if project_workspace._is_reparse_or_link(cur_chk):
+                        raise DomainPermissionError("ERR_CHECKPOINT_SYMLINK_BLOCKED", params={"path": label})
+                    try:
+                        if cur_chk.resolve() == bound_root:
+                            break
+                    except OSError:
+                        raise DomainPermissionError("ERR_CHECKPOINT_SYMLINK_BLOCKED", params={"path": label}) from None
+                    parent_chk = cur_chk.parent
+                    if parent_chk == cur_chk:
+                        raise DomainPermissionError("ERR_PROJECT_PATH_OUTSIDE", params={"path": label})
+                    cur_chk = parent_chk
+                if disp_rel:
+                    _, checked_fp = project_workspace._resolve_project_rel(bound_root, disp_rel)
+                    if checked_fp != fp:
+                        raise DomainPermissionError("ERR_PROJECT_PATH_OUTSIDE", params={"path": label})
                 if existed:
                     fp.parent.mkdir(parents=True, exist_ok=True)
                     if isinstance(before, str) and before.startswith(_RAW_BYTES_PREFIX):

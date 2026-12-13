@@ -1,6 +1,7 @@
 """系统 API：模型管理、任务路由、全局设置、用量统计。"""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Request, Response
@@ -10,6 +11,7 @@ from .. import config, db
 from ..errors import AppError, reraise_app_error
 from ..providers import registry
 
+log = logging.getLogger("kw.api.system")
 router = APIRouter(prefix="/api/system", tags=["system"])
 
 
@@ -164,19 +166,86 @@ def set_routes(r: RouteIn):
     return registry.get_routes()
 
 
+_REDACTED_SETTING_KEYS: frozenset[str] = frozenset({
+    "sync_pair_pin",
+    "sync_pair_pin_hash",
+    "sync_pair_pin_exp",
+    "sync_aead_sessions",
+    "sync_db_config",
+    "sync_host_identity",
+    "sync_host_x25519_priv",
+})
+
+_SAFE_BULK_SETTING_KEYS: frozenset[str] = frozenset({
+    "language",
+    "theme",
+    "ui_density",
+    "rollover_hour",
+    "fsrs_retention",
+    "tavily_api_key",
+    "searxng_url",
+    "default_note_style",
+    "default_persona",
+    "default_memory",
+})
+
+
+def _sanitize_setting_value(key: str, val: Any) -> Any:
+    k_low = str(key or "").strip().lower()
+    if k_low.endswith(("_api_key", "_secret", "_token", "_pin", "_password")):
+        return "***" if val else ""
+    if k_low == "mcp_servers" and isinstance(val, list):
+        out_srvs = []
+        for item in val:
+            if not isinstance(item, dict):
+                out_srvs.append(item)
+                continue
+            c = dict(item)
+            hdrs = c.get("headers")
+            if isinstance(hdrs, dict):
+                c["headers"] = {str(hk): "***" for hk in hdrs.keys()}
+            out_srvs.append(c)
+        return out_srvs
+    if k_low in ("sync_devices", "sync_recent_devices", "last_paired_device"):
+        def _strip_dev(d: Any) -> Any:
+            if not isinstance(d, dict):
+                return d
+            return {
+                dk: dv for dk, dv in d.items()
+                if not any(s in str(dk).lower() for s in ("token", "secret", "session_key", "hash", "pin"))
+            }
+        if isinstance(val, list):
+            return [_strip_dev(x) for x in val]
+        if isinstance(val, dict):
+            return _strip_dev(val)
+    return val
+
+
 @router.get("/settings")
 def get_settings():
-    return {r["key"]: db.get_setting(r["key"]) for r in db.q("SELECT key FROM settings")}
+    out: dict[str, Any] = {}
+    for r in db.q("SELECT key FROM settings"):
+        k = str(r["key"])
+        if k in _REDACTED_SETTING_KEYS:
+            continue
+        out[k] = _sanitize_setting_value(k, db.get_setting(k))
+    return out
 
 
 @router.put("/settings")
 def put_settings(data: dict):
-    for k, v in data.items():
-        if k.endswith("_api_key") and v:
-            registry.set_api_key(f"setting:{k}", v)
-            db.set_setting(k, "***")
-        else:
-            db.set_setting(k, v)
+    if not isinstance(data, dict):
+        raise AppError("ERR_INVALID_REQUEST", status_code=422)
+    for k in data.keys():
+        if str(k) not in _SAFE_BULK_SETTING_KEYS:
+            raise AppError("ERR_FORBIDDEN", status_code=403, params={"target": str(k)})
+    with db.tx():
+        for k, v in data.items():
+            if k.endswith("_api_key") and v:
+                registry.set_api_key(f"setting:{k}", v)
+                db.set_setting(k, "***")
+            else:
+                db.set_setting(k, v)
     return get_settings()
 
 
@@ -366,62 +435,71 @@ def put_preferences(changes: Any = Body(...)):
         ws["budget"] = b if b in web_engine.VALID_BUDGETS else "medium"
         ws["searxng_url"] = web_engine.sanitize_searxng_url(ws.get("searxng_url"))
         ws["fetch_compress"] = bool(ws.get("fetch_compress", True))
-    db.set_setting("user_preferences", out)
-    if isinstance(changes.get("profile"), dict):
-        try:
-            from ..learn import learner, planner
-            learner.sync_from_preferences(out["profile"])
-            if "daily_minutes" in changes["profile"]:
-                sprint_cur = db.get_setting("learn_sprint_config", {}) or {}
-                if isinstance(sprint_cur, dict) and sprint_cur:
-                    sprint_cur["daily_minutes"] = int(out["profile"]["daily_minutes"])
-                    db.set_setting("learn_sprint_config", sprint_cur)
-                planner._invalidate_today_plan()
-        except Exception:  # noqa: BLE001
-            pass
-    if isinstance(changes.get("sprint_config"), dict) or "rollover_hour" in changes:
-        db.set_setting("learn_sprint_config", out["sprint_config"])
+
+    prof_daily_changed = isinstance(changes.get("profile"), dict) and "daily_minutes" in changes["profile"]
+    sprint_daily_changed = isinstance(changes.get("sprint_config"), dict) and "daily_minutes" in changes["sprint_config"]
+    if prof_daily_changed and not sprint_daily_changed:
+        out["sprint_config"]["daily_minutes"] = int(out["profile"]["daily_minutes"])
+    elif sprint_daily_changed and not prof_daily_changed:
+        out["profile"]["daily_minutes"] = int(out["sprint_config"]["daily_minutes"])
+
+    invalidate_today_plan = False
+    with db.tx():
+        db.set_setting("user_preferences", out)
+        if isinstance(changes.get("profile"), dict) or sprint_daily_changed:
+            try:
+                from ..learn import learner
+                learner.sync_from_preferences(out["profile"])
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to sync learner profile from preferences", exc_info=True)
+        if prof_daily_changed or isinstance(changes.get("sprint_config"), dict) or "rollover_hour" in changes:
+            sprint_cur = db.get_setting("learn_sprint_config", {}) or {}
+            next_sprint = {**(sprint_cur if isinstance(sprint_cur, dict) else {}), **(out.get("sprint_config") or {})}
+            db.set_setting("learn_sprint_config", next_sprint)
+            invalidate_today_plan = True
+        # 同步界面语言到 harness 设置，确保所有对话与辅助场景默认遵循学习者界面语言
+        lang_val = (out.get("appearance") or {}).get("language")
+        if lang_val:
+            try:
+                hs_cur = db.get_setting("harness", {}) or {}
+                if hs_cur.get("language") != lang_val:
+                    db.set_setting("harness", {**hs_cur, "language": str(lang_val)})
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to sync harness language from preferences", exc_info=True)
+        if "vault_path" in changes:
+            db.set_setting("vault_path", changes["vault_path"] or None)
+        if isinstance(changes.get("interaction"), dict) and "confirm_note_write" in changes["interaction"]:
+            try:
+                from ..harness import tools as _tools
+                want_ask = bool(changes["interaction"]["confirm_note_write"])
+                for tname in _tools._NOTE_WRITE_TOOLS:
+                    cur_row = db.q1("SELECT policy FROM tool_policies WHERE tool=?", (tname,))
+                    if cur_row and cur_row.get("policy") == "deny":
+                        continue
+                    _tools.set_policy(tname, "ask" if want_ask else "auto")
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to sync tool_policies from confirm_note_write", exc_info=True)
+
+    if invalidate_today_plan:
         try:
             from ..learn import planner
             planner._invalidate_today_plan()
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to invalidate today plan after preferences update", exc_info=True)
     if isinstance(changes.get("web_search"), dict) or "tavily_api_key" in changes:
         try:
             from ..harness import web_engine
             web_engine.clear_cache()
             web_engine.reset_breakers()
         except Exception:  # noqa: BLE001
-            pass
-    # 同步界面语言到 harness 设置，确保所有对话与辅助场景默认遵循学习者界面语言
-    lang_val = (out.get("appearance") or {}).get("language")
-    if lang_val:
-        try:
-            hs_cur = db.get_setting("harness", {}) or {}
-            if hs_cur.get("language") != lang_val:
-                db.set_setting("harness", {**hs_cur, "language": str(lang_val)})
-        except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to reset web_engine caches after preferences update", exc_info=True)
     if "tavily_api_key" in changes and changes["tavily_api_key"] is not None:
         registry.set_api_key("setting:tavily_api_key", changes["tavily_api_key"] or None)
-    if "vault_path" in changes:
-        db.set_setting("vault_path", changes["vault_path"] or None)
-    if isinstance(changes.get("interaction"), dict) and "confirm_note_write" in changes["interaction"]:
-        try:
-            from ..harness import tools as _tools
-            want_ask = bool(changes["interaction"]["confirm_note_write"])
-            for tname in _tools._NOTE_WRITE_TOOLS:
-                cur_row = db.q1("SELECT policy FROM tool_policies WHERE tool=?", (tname,))
-                if cur_row and cur_row.get("policy") == "deny":
-                    continue
-                _tools.set_policy(tname, "ask" if want_ask else "auto")
-        except Exception:  # noqa: BLE001
-            pass
     try:
         from ..harness import context as _ctx
         _ctx.invalidate_all()
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to invalidate context cache after preferences update", exc_info=True)
     return get_preferences()
 
 
@@ -640,21 +718,36 @@ def reset_user_data():
         "media_lessons", "store_question_translations",
         "traces", "sync_accounts", "sync_tokens", "sync_snapshots", "sync_pre_restore_snapshots", "sync_devices",
     ]
-    for tbl in user_tables:
-        try:
-            db.exec(f"DELETE FROM {tbl}")
-        except Exception:
-            pass
-    db.set_setting("store_installed_packs_v1", {})
-    for sk in (
-        "last_mobile_sync_at", "last_paired_device", "sync_pair_pin", "sync_pair_pin_exp",
-        "sync_recent_devices", "sync_db_config", "last_db_sync_at", "sync_require_pin",
-        "fsrs_retention", "rollover_hour", "learn_sprint_config", "sprint_config", "vault_path",
-    ):
-        try:
+    reset_epoch = int(time.time() * 1000)
+    fresh_prefs = {
+        k: ({**v} if isinstance(v, dict) else v)
+        for k, v in DEFAULT_USER_PREFS.items()
+    }
+    fresh_prefs["profile"] = {**DEFAULT_USER_PREFS["profile"], "display_name": "", "onboarded": False}
+    fresh_prefs["appearance_updated_at"] = reset_epoch
+
+    with db.tx():
+        existing_tables = {
+            str(r["name"])
+            for r in db.q("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
+        }
+        for tbl in user_tables:
+            if tbl in existing_tables:
+                db.exec(f"DELETE FROM {tbl}")
+        db.set_setting("store_installed_packs_v1", {})
+        for sk in (
+            "last_mobile_sync_at", "last_paired_device", "sync_pair_pin", "sync_pair_pin_exp",
+            "sync_pair_pin_hash", "sync_aead_sessions",
+            "sync_recent_devices", "sync_db_config", "last_db_sync_at", "sync_require_pin",
+            "fsrs_retention", "rollover_hour", "learn_sprint_config", "sprint_config", "vault_path",
+        ):
             db.exec("DELETE FROM settings WHERE key=?", (sk,))
-        except Exception:
-            pass
+        db.set_setting("demo_seeded", False)
+        db.set_setting("user_reset_epoch", reset_epoch)
+        db.set_setting("user_preferences", fresh_prefs)
+        hs_cur = db.get_setting("harness", {}) or {}
+        if isinstance(hs_cur, dict) and hs_cur.get("language") != fresh_prefs["appearance"]["language"]:
+            db.set_setting("harness", {**hs_cur, "language": fresh_prefs["appearance"]["language"]})
 
     vdir = cfg.vault_dir()
     if vdir.exists():
@@ -666,15 +759,23 @@ def reset_user_data():
                     shutil.rmtree(child, ignore_errors=True)
                 else:
                     child.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to remove vault child during reset: %s", child, exc_info=True)
 
-    for extra_dir in (
-        cfg.data_dir() / "media_uploads",
-        cfg.data_dir() / "downloaded_kbs",
-        cfg.data_dir() / "tool_outputs",
-        cfg.data_dir() / "memories",
-    ):
+    user_subdirs = tuple(
+        dict.fromkeys((
+            *tuple(getattr(cfg, "USER_DATA_SUBDIRS", ())),
+            "media_uploads",
+            "downloaded_kbs",
+            "tool_outputs",
+            "memories",
+            "memory_v6",
+            "memory_lab",
+            "project_uploads",
+        ))
+    )
+    for sub in user_subdirs:
+        extra_dir = cfg.data_dir() / sub
         if extra_dir.exists():
             shutil.rmtree(extra_dir, ignore_errors=True)
 
@@ -686,28 +787,15 @@ def reset_user_data():
                     shutil.rmtree(child, ignore_errors=True)
                 else:
                     child.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to remove workspace child during reset: %s", child, exc_info=True)
 
-    reset_epoch = int(time.time() * 1000)
-    db.set_setting("demo_seeded", False)
-    db.set_setting("user_reset_epoch", reset_epoch)
-    fresh_prefs = {
-        k: ({**v} if isinstance(v, dict) else v)
-        for k, v in DEFAULT_USER_PREFS.items()
-    }
-    fresh_prefs["profile"] = {**DEFAULT_USER_PREFS["profile"], "display_name": "", "onboarded": False}
-    fresh_prefs["appearance_updated_at"] = reset_epoch
-    db.set_setting("user_preferences", fresh_prefs)
-    try:
-        hs_cur = db.get_setting("harness", {}) or {}
-        if hs_cur.get("language") != fresh_prefs["appearance"]["language"]:
-            db.set_setting("harness", {**hs_cur, "language": fresh_prefs["appearance"]["language"]})
-    except Exception:
-        pass
+    if hasattr(cfg, "_ensured_dirs") and isinstance(cfg._ensured_dirs, set):
+        cfg._ensured_dirs.clear()
     try:
         _ctx.invalidate_all()
-    except Exception:
+    except Exception:  # noqa: BLE001
+        log.warning("Failed to invalidate context cache after reset", exc_info=True)
         _ctx.invalidate_cache()
     preserved = [
         {"id": m["id"], "name": m["name"], "model": m["model"], "has_key": bool(m.get("has_key"))}

@@ -185,9 +185,12 @@ async def _auto_title(ctx: HookContext, conf: dict):
         hint_ut = f"{clean_ut}（附件：{stem}）" if clean_ut else stem
     else:
         hint_ut = clean_ut or raw_ut[:120]
-    title = (await llm_for("title").text(
+    raw_title = (await llm_for("title").text(
         f"用不超过 14 个字概括下面对话的主题，只输出标题本身。\n对话：{hint_ut[:300]}", purpose="title",
-        max_tokens=30, temperature=0.3)).strip().strip("“”\"《》#").splitlines()[0][:20]
+        max_tokens=30, temperature=0.3))
+    cleaned = str(raw_title or "").strip().strip("“”\"《》#")
+    lines = cleaned.splitlines()
+    title = lines[0][:20] if lines else ""
     title = _re.sub(r"<[^>]*$", "", title).strip()
     if not title and att_names:
         title = _re.sub(r"\.[a-zA-Z0-9]{1,6}$", "", att_names[0]).strip()[:20]
