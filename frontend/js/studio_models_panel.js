@@ -1,6 +1,6 @@
 /* 工坊子模块：模型服务与按任务路由面板（第三方供应商 / 自定义接口 / 移动端直连 / 模型发现 / 路由分工） */
 import { api, isMobileUnconfigured, isLoopbackUrl } from './api.js?v=84';
-import { esc, toast, openModal, openPopover, enhanceSelects } from './ui.js?v=84';
+import { esc, toast, openModal, openPopover, enhanceSelects, pushOverlayLayer } from './ui.js?v=84';
 import { DIRECT_PROVIDER_PRESETS, findDirectProviderPreset, listDirectModels, listDirectProviders, getDirectProvider, saveDirectProvider, deleteDirectProvider, makeProviderModelEntryId, inferModelContextWindow, fetchProviderAvailableModels, getActiveDirectModel, setActiveDirectModelId, testDirectModelConnection } from './mobile_direct_llm.js?v=84';
 import { syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
 
@@ -1678,7 +1678,21 @@ class _StudioModelsPanel {
    `;
    document.body.appendChild(ov);
 
-   const closePicker = () => ov.remove();
+   let popPickerLayer = null;
+   const closePicker = () => {
+    ov.remove();
+    popPickerLayer?.();
+    popPickerLayer = null;
+   };
+   const sheetEl = ov.querySelector('.kw-model-picker-sheet');
+   if (sheetEl) sheetEl.setAttribute('tabindex', '-1');
+   popPickerLayer = pushOverlayLayer({
+    id: 'model-picker-overlay',
+    element: sheetEl || ov,
+    onClose: closePicker,
+    trapFocus: true,
+    restoreFocus: true,
+   });
    ov.addEventListener('click', (ev) => {
     if (ev.target === ov) closePicker();
    });

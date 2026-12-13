@@ -116,11 +116,11 @@ html[data-skin] .kw-sc-tag,
 html[data-skin] .pop-badge {
   align-items: center;
   gap: 5px;
-  background: transparent !important;
-  border: 0 !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
-  padding: 0 2px !important;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0 2px;
   min-height: 0;
   font-size: 12px;
   font-weight: 500;
@@ -169,7 +169,7 @@ html[data-skin] .kw-mgroup-card {
 /* 移除旧卡片四角与圆角打架的直角准星刻线 */
 html[data-skin] .card.corner::before,
 html[data-skin] .card.corner::after {
-  display: none !important;
+  display: none;
 }
 
 /* 2. 侧栏与导航统一细线语义 */
@@ -216,11 +216,11 @@ html[data-skin][data-theme="dark"] .btn:not(.ghost) {
 html[data-skin] .btn.primary {
   box-shadow: 0 1.5px 0 color-mix(in srgb, var(--accent) 68%, #000);
 }
-html[data-skin] .btn:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn) {
+html[data-skin] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn)) {
   border-color: var(--line-2);
   background: var(--bg-elev);
 }
-html[data-skin] .btn:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn):hover {
+html[data-skin] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn)):hover {
   border-color: color-mix(in srgb, var(--accent) 52%, var(--line-2));
   background: color-mix(in srgb, var(--bg-elev) 84%, var(--bg-hover));
 }
@@ -253,16 +253,11 @@ html[data-skin] .btn:active,
 html[data-skin] .icon-btn:active,
 html[data-skin] .pill-select:active,
 html[data-skin] .new-chat-group:active {
-  transform: translateY(1.5px) !important;
-  box-shadow: 0 0 0 transparent !important;
+  transform: translateY(1.5px);
+  box-shadow: 0 0 0 transparent;
 }
 html[data-skin][data-theme="dark"] .btn:active {
-  box-shadow: 0 0 0 transparent !important;
-}
-html[data-motion="0"] .btn:active,
-html[data-motion="0"] button.chip:active,
-html[data-motion="0"] .kw-btn-style-card:active {
-  transform: none !important;
+  box-shadow: 0 0 0 transparent;
 }
 
 /* 按钮风格档位：tactile（实体微凸 2px 键程）/ crisp（6px 尺规细线）/ soft（13px 温润柔角） */
@@ -273,18 +268,18 @@ html[data-skin][data-btn-style="crisp"] .btn:not(.ghost) {
   box-shadow: none;
   border-width: 1px;
 }
-html[data-skin][data-btn-style="crisp"] .btn:not(.primary):not(.accent):not(.danger):not(.ghost):hover {
+html[data-skin][data-btn-style="crisp"] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost)):hover {
   border-color: var(--ink);
   color: var(--ink);
 }
 html[data-skin][data-btn-style="crisp"] .btn:active {
-  transform: translateY(1px) !important;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 18%, transparent) !important;
+  transform: translateY(1px);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 18%, transparent);
 }
 html[data-skin][data-btn-style="soft"] {
   --skin-btn-radius: 13px;
 }
-html[data-skin][data-btn-style="soft"] .btn:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn) {
+html[data-skin][data-btn-style="soft"] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn)) {
   background: color-mix(in srgb, var(--bg-elev) 62%, var(--bg-subtle));
   border-color: var(--line);
   box-shadow: 0 1px 3px rgba(15, 18, 28, 0.05);
@@ -296,29 +291,38 @@ html[data-skin][data-btn-style="soft"] .btn.primary {
 /* 代码练习暗色工作台按钮：在浅色/深色全皮肤下均保持 ≥11:1 高对比度与清晰按压态 */
 html[data-skin] .vsc-ide-card .vsc-action-left .btn:not(.primary),
 html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-act-btn {
-  background: #2C354D !important;
-  border: 1px solid rgba(196, 214, 255, 0.46) !important;
-  color: #F8FAFF !important;
+  background: #2C354D;
+  border: 1px solid rgba(196, 214, 255, 0.46);
+  color: #F8FAFF;
   font-weight: 600;
-  box-shadow: 0 1.5px 0 rgba(0, 0, 0, 0.5) !important;
+  box-shadow: 0 1.5px 0 rgba(0, 0, 0, 0.5);
 }
 html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-ask-btn {
-  background: #283C63 !important;
-  border-color: rgba(148, 188, 255, 0.62) !important;
-  color: #FFFFFF !important;
+  background: #283C63;
+  border-color: rgba(148, 188, 255, 0.62);
+  color: #FFFFFF;
 }
 html[data-skin] .vsc-ide-card .vsc-action-left .btn:not(.primary):hover,
 html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-act-btn:hover {
-  background: #3A4768 !important;
-  border-color: #A4C5FF !important;
-  color: #FFFFFF !important;
+  background: #3A4768;
+  border-color: #A4C5FF;
+  color: #FFFFFF;
 }
 html[data-skin] .vsc-ide-card .vsc-action-left .btn:not(.primary):active,
 html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-act-btn:active {
-  background: #1F2638 !important;
-  border-color: rgba(164, 197, 255, 0.72) !important;
-  transform: translateY(1px) scale(0.985) !important;
-  box-shadow: inset 0 1.5px 3.5px rgba(0, 0, 0, 0.5) !important;
+  background: #1F2638;
+  border-color: rgba(164, 197, 255, 0.72);
+  transform: translateY(1px) scale(0.985);
+  box-shadow: inset 0 1.5px 3.5px rgba(0, 0, 0, 0.5);
+}
+html[data-skin][data-motion="0"] .btn:active,
+html[data-skin][data-motion="0"] .icon-btn:active,
+html[data-skin][data-motion="0"] .pill-select:active,
+html[data-skin][data-motion="0"] .new-chat-group:active,
+html[data-skin][data-motion="0"] button.chip:active,
+html[data-skin][data-motion="0"] .kw-btn-style-card:active,
+html[data-skin][data-motion="0"] .vsc-ide-card .vsc-action-left .btn:not(.primary):active {
+  transform: none;
 }
 
 /* 3. 无界文档流对话排版：与底部输入舱共享 780px 中轴 */
@@ -417,7 +421,7 @@ html[data-skin][data-theme="dark"] .composer-box {
 
 /* 4. 原生组件精修：移除右侧代码练习器伪 macOS 红黄绿圆点 */
 html[data-skin] .vsc-traffic {
-  display: none !important;
+  display: none;
 }
 
 /* 提示样式已统一到 app.css #toastRoot / .toast-item（纸色底、细边、浮在内容上方） */
@@ -514,7 +518,7 @@ html[data-skin] body[data-font="sans"] .kw-insight-cap-sub,
 html[data-skin] body[data-font="sans"] .welcome h1,
 html[data-skin] body[data-font="sans"] .ldag-node-title,
 html[data-skin] body[data-font="sans"] .ldag-node-summary {
-  font-family: var(--font-sans) !important;
+  font-family: var(--font-sans);
   letter-spacing: 0;
 }
 html[data-skin] body[data-font="sans"] .prose,
@@ -534,7 +538,7 @@ html[data-skin] body[data-font="serif"] .daily-plan-detail,
 html[data-skin] body[data-font="serif"] .daily-rec-reason,
 html[data-skin] body[data-font="serif"] .kw-insight-cap-sub,
 html[data-skin] body[data-font="serif"] .ldag-node-summary {
-  font-family: var(--font-serif) !important;
+  font-family: var(--font-serif);
   font-weight: 400;
   line-height: 1.9;
   letter-spacing: 0.025em;
@@ -552,7 +556,7 @@ html[data-skin] body[data-font="serif"] .vault-preview h1,
 html[data-skin] body[data-font="serif"] .vault-preview h2,
 html[data-skin] body[data-font="serif"] .vault-preview h3,
 html[data-skin] body[data-font="serif"] .ldag-node-title {
-  font-family: var(--font-serif) !important;
+  font-family: var(--font-serif);
   font-weight: 600;
   letter-spacing: -0.005em;
 }
@@ -588,28 +592,29 @@ html[data-skin="atelier"][data-theme="dark"] .btn.primary {
   font-weight: 600;
 }
 
-/* Reduced-motion overrides remain in @layer skins after active-press !important rules
-   so CSS Cascade Level 5 !important layer inversion cannot defeat prefers-reduced-motion. */
-@media (prefers-reduced-motion: reduce) {
-  html[data-skin] .btn,
-  html[data-skin] button.chip,
-  html[data-skin] a.chip,
-  html[data-skin] .icon-btn,
-  html[data-skin] .pill-select,
-  html[data-skin] .new-chat-group,
-  html[data-skin] .kw-btn-style-card {
-    transition: border-color 80ms ease, background 80ms ease !important;
-  }
-  html[data-skin] .btn:active,
-  html[data-skin] button.chip:active,
-  html[data-skin] a.chip:active,
-  html[data-skin] .icon-btn:active,
-  html[data-skin] .pill-select:active,
-  html[data-skin] .new-chat-group:active,
-  html[data-skin] .kw-btn-style-card:active {
-    transform: none !important;
-  }
 }
+
+@layer a11y {
+  @media (prefers-reduced-motion: reduce) {
+    html[data-skin] .btn,
+    html[data-skin] button.chip,
+    html[data-skin] a.chip,
+    html[data-skin] .icon-btn,
+    html[data-skin] .pill-select,
+    html[data-skin] .new-chat-group,
+    html[data-skin] .kw-btn-style-card {
+      transition: border-color 80ms ease, background 80ms ease !important;
+    }
+    html[data-skin] .btn:active,
+    html[data-skin] button.chip:active,
+    html[data-skin] a.chip:active,
+    html[data-skin] .icon-btn:active,
+    html[data-skin] .pill-select:active,
+    html[data-skin] .new-chat-group:active,
+    html[data-skin] .kw-btn-style-card:active {
+      transform: none !important;
+    }
+  }
 }
 
 @layer components {

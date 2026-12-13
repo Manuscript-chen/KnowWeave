@@ -92,16 +92,16 @@ export class StoreController {
   st.id = 'kw-store-t12-styles';
   st.textContent = `
    @layer views {
-   .kw-mini-store-panel {
+   .kw-mini-store-host .kw-mini-store-panel {
      width: 440px;
      max-width: calc(100vw - 24px);
    }
-   .kw-mini-store-head {
-     flex-wrap: nowrap !important;
-     align-items: center !important;
-     justify-content: space-between !important;
-     gap: 8px !important;
-     padding: 10px 12px 8px !important;
+   .kw-mini-store-panel .kw-mini-store-head {
+     flex-wrap: nowrap;
+     align-items: center;
+     justify-content: space-between;
+     gap: 8px;
+     padding: 10px 12px 8px;
    }
    .kw-mini-store-head-left {
      min-width: 0;
@@ -143,25 +143,25 @@ export class StoreController {
      padding: 0 8px;
      font-size: 11.5px;
    }
-   .kw-mini-store-toolbar .kw-store-tabs {
-     width: 100% !important;
-     display: grid !important;
-     grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
-     gap: 2px !important;
-     padding: 3px !important;
-     overflow: hidden !important;
-     box-sizing: border-box !important;
+   .kw-mini-store-panel .kw-mini-store-toolbar .kw-store-tabs {
+     width: 100%;
+     display: grid;
+     grid-template-columns: repeat(6, minmax(0, 1fr));
+     gap: 2px;
+     padding: 3px;
+     overflow: hidden;
+     box-sizing: border-box;
    }
-   .kw-mini-store-toolbar .kw-store-tabs > button {
-     min-width: 0 !important;
-     padding: 5px 2px !important;
-     font-size: 11.5px !important;
-     line-height: 1.25 !important;
-     white-space: nowrap !important;
-     overflow: hidden !important;
-     text-overflow: ellipsis !important;
-     text-align: center !important;
-     justify-content: center !important;
+   .kw-mini-store-panel .kw-mini-store-toolbar .kw-store-tabs > button {
+     min-width: 0;
+     padding: 5px 2px;
+     font-size: 11.5px;
+     line-height: 1.25;
+     white-space: nowrap;
+     overflow: hidden;
+     text-overflow: ellipsis;
+     text-align: center;
+     justify-content: center;
    }
    .kw-mini-stage-chips {
      display: flex;
@@ -178,37 +178,37 @@ export class StoreController {
      white-space: nowrap;
    }
    @media (max-width: 860px) {
-     .kw-mini-store-panel {
-       width: auto !important;
-       max-width: none !important;
-       left: 10px !important;
-       right: 10px !important;
+     .kw-mini-store-host .kw-mini-store-panel {
+       width: auto;
+       max-width: none;
+       left: 10px;
+       right: 10px;
      }
-     .kw-mini-store-head {
-       padding: 4px 10px 7px !important;
+     .kw-mini-store-panel .kw-mini-store-head {
+       padding: 4px 10px 7px;
      }
-     .kw-mini-store-head .icon-btn {
-       width: 34px !important;
-       height: 34px !important;
-       flex: 0 0 34px !important;
+     .kw-mini-store-panel .kw-mini-store-head .icon-btn {
+       width: 34px;
+       height: 34px;
+       flex: 0 0 34px;
      }
-     .kw-mini-store-toolbar {
-       padding: 7px 10px !important;
-       gap: 6px !important;
+     .kw-mini-store-panel .kw-mini-store-toolbar {
+       padding: 7px 10px;
+       gap: 6px;
      }
-     .kw-mini-store-toolbar .kw-store-tabs {
-       display: grid !important;
-       grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
-       flex-wrap: nowrap !important;
-       height: auto !important;
-       padding: 3px !important;
-       gap: 2px !important;
+     .kw-mini-store-panel .kw-mini-store-toolbar .kw-store-tabs {
+       display: grid;
+       grid-template-columns: repeat(6, minmax(0, 1fr));
+       flex-wrap: nowrap;
+       height: auto;
+       padding: 3px;
+       gap: 2px;
      }
-     .kw-mini-store-toolbar .kw-store-tabs > button {
-       flex: none !important;
-       padding: 5px 1px !important;
-       font-size: 11px !important;
-       white-space: nowrap !important;
+     .kw-mini-store-panel .kw-mini-store-toolbar .kw-store-tabs > button {
+       flex: none;
+       padding: 5px 1px;
+       font-size: 11px;
+       white-space: nowrap;
      }
    }
    }

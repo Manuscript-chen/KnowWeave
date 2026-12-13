@@ -16,21 +16,25 @@
 }
 
 .spiro-float-root.is-hidden {
-  display: none !important;
+  display: none;
   opacity: 0;
   visibility: hidden;
 }
 
+.spiro-float-root.is-hidden,
+.spiro-float-root.is-hidden .spiro-core-hit,
+.spiro-float-root.is-hidden .spiro-dial-item,
+.spiro-float-root.is-hidden .spiro-dismiss-layer,
 .spiro-float-root.is-hidden * {
-  pointer-events: none !important;
+  pointer-events: none;
 }
 
 .spiro-float-root.is-typing-tuck:not([data-spiro-state="expanded"]):not([data-spiro-state="unfolding"]) {
   opacity: 0;
-  pointer-events: none !important;
+  pointer-events: none;
 }
 .spiro-float-root.is-typing-tuck:not([data-spiro-state="expanded"]):not([data-spiro-state="unfolding"]) * {
-  pointer-events: none !important;
+  pointer-events: none;
 }
 
 .spiro-dismiss-layer {
@@ -44,7 +48,7 @@
 .spiro-dial-ring.hidden,
 .spiro-corner-close.hidden,
 .spiro-corner-reset.hidden {
-  display: none !important;
+  display: none;
 }
 
 /* 局部 320x320 硬件合成画布：统一使用 GPU transform 定位，彻底避免手机拖拽时的 left/top 重排卡顿 */
@@ -72,14 +76,7 @@
   transition: transform var(--dur-layout, 320ms) var(--ease-out, ease-out);
 }
 
-.spiro-float-root.is-dragging .spiro-local-canvas,
-.spiro-float-root.is-dragging .spiro-corner-trigger,
-.spiro-float-root.is-dragging .spiro-dial-ring,
-.spiro-float-root.is-instant .spiro-local-canvas,
-.spiro-float-root.is-instant .spiro-corner-trigger,
-.spiro-float-root.is-instant .spiro-dial-ring {
-  transition: none !important;
-}
+/* dragging / instant positioning disables transitions (placed after mobile rules for cascade order) */
 
 .spiro-core-hit {
   position: absolute;
@@ -292,11 +289,7 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
   transform: none;
 }
 
-body:has(.modal-backdrop:not(.hidden)) .spiro-switch-dock,
-body:has(.modal-backdrop:not(.hidden)) .spiro-float-root {
-  opacity: 0;
-  pointer-events: none !important;
-}
+/* modal-backdrop occlusion rule placed after @media (max-width: 860px) below */
 
 .spiro-reopen-dot {
   display: grid;
@@ -539,13 +532,13 @@ body:has(.modal-backdrop:not(.hidden)) .spiro-float-root {
   }
   /* 手机端关闭/收起后的重开小圆点：严格底部居中，对话页自动置于贴底输入框上方 */
   .spiro-switch-dock {
-    left: 50% !important;
-    right: auto !important;
-    bottom: calc(14px + var(--kw-safe-bottom, env(safe-area-inset-bottom, 0px))) !important;
+    left: 50%;
+    right: auto;
+    bottom: calc(14px + var(--kw-safe-bottom, env(safe-area-inset-bottom, 0px)));
     transform: translate(-50%, 6px);
   }
   .spiro-switch-dock.is-on-chat {
-    bottom: calc(116px + var(--kw-safe-bottom, env(safe-area-inset-bottom, 0px))) !important;
+    bottom: calc(116px + var(--kw-safe-bottom, env(safe-area-inset-bottom, 0px)));
   }
   .spiro-switch-dock.is-minimized {
     pointer-events: auto;
@@ -561,8 +554,24 @@ body:has(.modal-backdrop:not(.hidden)) .spiro-float-root {
   body:has(#view-chat.active #homeChatLayer.active .inspector.open.is-mobile-sheet:not(.is-collapsed-bar)) .spiro-float-root,
   body:has(#view-chat.active #homeChatLayer.active .inspector.open.is-mobile-sheet:not(.is-collapsed-bar)) .spiro-switch-dock {
     opacity: 0;
-    pointer-events: none !important;
+    pointer-events: none;
   }
+}
+
+.spiro-float-root.is-dragging .spiro-local-canvas,
+.spiro-float-root.is-dragging .spiro-corner-trigger,
+.spiro-float-root.is-dragging .spiro-dial-ring,
+.spiro-float-root.is-instant .spiro-local-canvas,
+.spiro-float-root.is-instant .spiro-corner-trigger,
+.spiro-float-root.is-instant .spiro-dial-ring {
+  transition: none;
+}
+
+body:has(.modal-backdrop:not(.hidden)) .spiro-switch-dock,
+body:has(.modal-backdrop:not(.hidden)) .spiro-switch-dock.is-minimized,
+body:has(.modal-backdrop:not(.hidden)) .spiro-float-root {
+  opacity: 0;
+  pointer-events: none;
 }
 
 @keyframes kwBallVeilIn {

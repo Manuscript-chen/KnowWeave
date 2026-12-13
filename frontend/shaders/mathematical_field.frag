@@ -83,7 +83,8 @@ void main() {
         vec2 q = uvSp - goldenPoint;
         float r = length(q) + 1.5;
         float poleFade = smoothstep(minDim * 0.032, minDim * 0.13, r);
-        float th = atan(q.y, q.x);
+        float safeQx = (abs(q.x) < 1e-4 && abs(q.y) < 1e-4) ? 1e-4 : q.x;
+        float th = atan(q.y, safeQx);
         vec2 eR = q / r;
         vec2 eT = vec2(-q.y, q.x) / r;
         vec2 dqdx = dFdx(q);
@@ -163,7 +164,8 @@ void main() {
         // 轻柔同心径向呼吸波（严格对称）
         float breathe = sin(u_time * 0.42 - rRaw * (8.5 / minDim)) * 2.8;
         float r = rRaw + breathe;
-        float th = atan(qp.y, qp.x);
+        float safeQpx = (abs(qp.x) < 1e-4 && abs(qp.y) < 1e-4) ? 1e-4 : qp.x;
+        float th = atan(qp.y, safeQpx);
 
         // 同心测地星环（精确像素距离抗锯齿）
         float ringStep = 72.0;

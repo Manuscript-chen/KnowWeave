@@ -33,6 +33,7 @@ export class MathematicalShaderCanvas {
   this.t0 = performance.now();
   this.contextLost = false;
   this._bound = false;
+  this._configured = false;
  }
 
  async init() {
@@ -202,6 +203,7 @@ export class MathematicalShaderCanvas {
  }
 
  configure({ motif, motion }) {
+  this._configured = true;
   if (motif !== undefined) this.motif = motif;
   if (motion !== undefined) this.motion = Number(motion);
   this._syncLoop();
@@ -338,19 +340,24 @@ export class MathematicalShaderCanvas {
  }
 
  renderOnce() {
-  if (!this.gl || this.contextLost) return;
-  if (this._isFocusMode() || MOTIF_MAP[this.motif] === -1) {
-   this.gl.clearColor(0, 0, 0, 0);
-   this.gl.clear(this.gl.COLOR_BUFFER_BIT);
-   return;
+  if (!this.gl || this.contextLost || this.gl.isContextLost?.()) return;
+  try {
+   if (this._isFocusMode() || MOTIF_MAP[this.motif] === -1) {
+    this.gl.clearColor(0, 0, 0, 0);
+    this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+    return;
+   }
+   const effMotion = this._effectiveMotion();
+   const timeScale = effMotion >= 3 ? 1.35 : effMotion === 2 ? 1.05 : 0.48;
+   this._draw(effMotion > 0 && innerWidth > 860 ? (performance.now() - this.t0) * 0.001 * timeScale : 0.0);
+  } catch (err) {
+   console.warn('[shader_bg] renderOnce fallback:', err?.message || err);
   }
-  const effMotion = this._effectiveMotion();
-  const timeScale = effMotion >= 3 ? 1.35 : effMotion === 2 ? 1.05 : 0.48;
-  this._draw(effMotion > 0 && innerWidth > 860 ? (performance.now() - this.t0) * 0.001 * timeScale : 0.0);
  }
 
  _draw(sec) {
   const gl = this.gl;
+  if (!gl || !this.prog || this.contextLost || gl.isContextLost?.()) return;
   const dpr = this.dpr || 1;
   const effMotion = this._effectiveMotion();
   gl.clearColor(0, 0, 0, 0);

@@ -321,11 +321,15 @@ export function toast(msg, sym = 'check', durationMs = 2800) {
 /* ==================== 自定义浮动选择菜单（零原生 OS 下拉框） ==================== */
 let activePop = null;
 
-export function closePopover() {
+export function closePopover({ restoreFocus = false } = {}) {
  if (activePop) {
-  activePop.btn?.classList.remove('open', 'pop-open-up', 'pop-open-down');
+  const btn = activePop.btn;
+  btn?.classList.remove('open', 'pop-open-up', 'pop-open-down');
   activePop.el.remove();
   activePop = null;
+  if (restoreFocus && btn && btn.isConnected) {
+   try { btn.focus({ preventScroll: true }); } catch {}
+  }
  }
 }
 
@@ -333,9 +337,6 @@ addEventListener('pointerdown', (e) => {
  if (activePop && !activePop.el.contains(e.target) && !activePop.btn?.contains(e.target)) {
   closePopover();
  }
-});
-addEventListener('keydown', (e) => {
- if (e.key === 'Escape') closePopover();
 });
 
 export function openPopover(
@@ -617,13 +618,195 @@ export function renderStatusMark(state = 'pending', label = '') {
  return `<span class="kw-sm is-pending" title="${esc(label || '待开始')}" aria-label="${esc(label || '待开始')}"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" aria-hidden="true"><circle class="kw-sm-dash" cx="9" cy="9" r="6.75" stroke-width="1.3" stroke-dasharray="2.4 2.4"></circle></svg></span>`;
 }
 
-/* ==================== 模态框（支持卡片原地放大/还原 FLIP 过渡、焦点陷阱与统一 Esc 关闭） ==================== */
-let _activeModalCleanup = null;
+/* ==================== 统一浮层/模态栈（Focus Trap、LIFO Esc 逐层关闭、焦点归还与卡片 FLIP 过渡） ==================== */
+const _overlayStack = [];
+const _modalInstances = [];
+let _modalSeq = 0;
+let _rootFinishTimer = 0;
+let _overlayKeyBound = false;
+
+const _FOCUSABLE_SELECTOR =
+ 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+function _getVisibleFocusables(container) {
+ if (!container) return [];
+ return Array.from(container.querySelectorAll(_FOCUSABLE_SELECTOR)).filter(
+  (el) =>
+   (el.offsetParent !== null || el.getClientRects().length > 0) &&
+   !el.closest('.hidden, [hidden], [aria-hidden="true"]')
+ );
+}
+
+function _pruneStaleOverlays() {
+ for (let i = _overlayStack.length - 1; i >= 0; i--) {
+  const entry = _overlayStack[i];
+  if (entry.removed || !entry.element || !entry.element.isConnected || entry.element.classList.contains('hidden')) {
+   entry.removed = true;
+   _overlayStack.splice(i, 1);
+  }
+ }
+}
+
+function _onUnifiedOverlayKeyDown(e) {
+ if (e.key === 'Escape') {
+  if (activePop) {
+   e.preventDefault();
+   e.stopImmediatePropagation();
+   closePopover({ restoreFocus: true });
+   return;
+  }
+  if (document.querySelector('.kw-ctx-effort-pop')) {
+   return;
+  }
+  _pruneStaleOverlays();
+  if (_overlayStack.length > 0) {
+   const top = _overlayStack[_overlayStack.length - 1];
+   e.preventDefault();
+   e.stopImmediatePropagation();
+   try {
+    top.onClose?.();
+   } catch {}
+   return;
+  }
+  return;
+ }
+ if (e.key === 'Tab') {
+  _pruneStaleOverlays();
+  for (let i = _overlayStack.length - 1; i >= 0; i--) {
+   const entry = _overlayStack[i];
+   if (!entry.trapFocus || !entry.element || !entry.element.isConnected || entry.element.classList.contains('hidden')) {
+    continue;
+   }
+   const focusables = _getVisibleFocusables(entry.element);
+   if (!focusables.length) {
+    e.preventDefault();
+    entry.element.focus?.({ preventScroll: true });
+    return;
+   }
+   const first = focusables[0];
+   const last = focusables[focusables.length - 1];
+   const active = document.activeElement;
+   if (e.shiftKey) {
+    if (active === first || active === entry.element || !entry.element.contains(active)) {
+     e.preventDefault();
+     last.focus();
+    }
+   } else if (active === last || !entry.element.contains(active)) {
+    e.preventDefault();
+    first.focus();
+   }
+   return;
+  }
+ }
+}
+
+function _ensureOverlayKeyListener() {
+ if (_overlayKeyBound || typeof document === 'undefined') return;
+ _overlayKeyBound = true;
+ document.addEventListener('keydown', _onUnifiedOverlayKeyDown, true);
+}
+
+export function pushOverlayLayer({
+ id = '',
+ element = null,
+ onClose = null,
+ trapFocus = true,
+ restoreFocus = true,
+ prevFocus = null,
+ isModal = false,
+} = {}) {
+ _ensureOverlayKeyListener();
+ if (id) {
+  for (let i = _overlayStack.length - 1; i >= 0; i--) {
+   if (_overlayStack[i].id === id) _overlayStack.splice(i, 1);
+  }
+ }
+ const capturedPrev =
+  prevFocus instanceof HTMLElement
+   ? prevFocus
+   : document.activeElement instanceof HTMLElement
+     ? document.activeElement
+     : null;
+ const entry = {
+  id: id || `ov_${++_modalSeq}`,
+  element,
+  onClose,
+  trapFocus: Boolean(trapFocus),
+  restoreFocus: Boolean(restoreFocus),
+  prevFocus: capturedPrev,
+  isModal: Boolean(isModal),
+  removed: false,
+ };
+ _overlayStack.push(entry);
+ return ({ restore = entry.restoreFocus } = {}) => {
+  if (entry.removed) return;
+  entry.removed = true;
+  const idx = _overlayStack.indexOf(entry);
+  if (idx >= 0) _overlayStack.splice(idx, 1);
+  if (restore && entry.prevFocus && entry.prevFocus.isConnected) {
+   try {
+    entry.prevFocus.focus({ preventScroll: true });
+   } catch {}
+  }
+ };
+}
+
+export function closeTopOverlay() {
+ if (activePop) {
+  closePopover({ restoreFocus: true });
+  return true;
+ }
+ _pruneStaleOverlays();
+ if (_overlayStack.length > 0) {
+  const top = _overlayStack[_overlayStack.length - 1];
+  try {
+   top.onClose?.();
+  } catch {}
+  return true;
+ }
+ return false;
+}
+
+export function closeAllModals() {
+ while (_modalInstances.length > 0) {
+  const inst = _modalInstances[_modalInstances.length - 1];
+  try {
+   inst.close({ restoreFocus: false, skipAnim: true });
+  } catch {
+   _modalInstances.pop();
+  }
+ }
+ const root = document.getElementById('modalRoot');
+ if (root && !root.classList.contains('hidden')) {
+  root.classList.add('hidden');
+  root.innerHTML = '';
+ }
+}
 
 export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount, onClose = null, originEl = null }) {
- try { _activeModalCleanup?.(); } catch {}
- _activeModalCleanup = null;
- const root = document.getElementById('modalRoot');
+ _ensureOverlayKeyListener();
+ const seq = ++_modalSeq;
+ const baseRoot = document.getElementById('modalRoot');
+ const useBaseRoot = Boolean(baseRoot && !_modalInstances.some((inst) => inst.isBaseRoot));
+ let host;
+ if (useBaseRoot) {
+  clearTimeout(_rootFinishTimer);
+  _rootFinishTimer = 0;
+  host = baseRoot;
+  host.classList.remove('hidden');
+ } else {
+  host = document.createElement('div');
+  host.className = 'modal-backdrop kw-modal-stack-layer';
+  const depth = _modalInstances.length;
+  host.dataset.modalDepth = String(depth);
+  const rootCs = getComputedStyle(document.documentElement);
+  const zModal = parseInt(rootCs.getPropertyValue('--z-modal'), 10) || 220;
+  const zPopover = parseInt(rootCs.getPropertyValue('--z-popover'), 10) || 280;
+  host.style.zIndex = String(Math.min(zPopover - 6, zModal + depth * 2));
+  (baseRoot?.parentNode || document.body).appendChild(host);
+ }
+ host.dataset.modalSeq = String(seq);
+
  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
  const fromRect = originEl && typeof originEl.getBoundingClientRect === 'function' ? originEl.getBoundingClientRect() : null;
  const reduced =
@@ -634,18 +817,19 @@ export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount
   .replace(/</g, '&lt;')
   .replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;');
- root.classList.remove('hidden');
- root.innerHTML = `<div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modalTitleText" tabindex="-1" style="width:min(${width}px, 95vw)">
+ const titleId = useBaseRoot ? 'modalTitleText' : `modalTitleText_${seq}`;
+ const closeBtnId = useBaseRoot ? 'modalCloseBtn' : `modalCloseBtn_${seq}`;
+ host.innerHTML = `<div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="${titleId}" tabindex="-1" style="width:min(${width}px, 95vw)">
   <div class="modal-head">
-   <div id="modalTitleText" style="font-weight:600;font-size:15.5px">${safeTitle}</div>
-   <button type="button" class="icon-btn" id="modalCloseBtn" title="${esc(translateUiString('关闭 (Esc)'))}" aria-label="${esc(translateUiString('关闭 (Esc)'))}">
+   <div id="${titleId}" style="font-weight:600;font-size:15.5px">${safeTitle}</div>
+   <button type="button" class="icon-btn modal-close-btn" id="${closeBtnId}" title="${esc(translateUiString('关闭 (Esc)'))}" aria-label="${esc(translateUiString('关闭 (Esc)'))}">
     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
    </button>
   </div>
   <div class="modal-body">${bodyHTML}</div>
   ${footHTML ? `<div class="modal-foot">${footHTML}</div>` : ''}
  </div>`;
- const box = root.querySelector('.modal-box');
+ const box = host.querySelector('.modal-box');
  if (box && fromRect && fromRect.width > 20 && fromRect.height > 20) {
   if (reduced) {
    box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: 'ease-out' });
@@ -664,66 +848,51 @@ export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount
    );
   }
  }
- const getFocusable = () =>
-  box
-   ? Array.from(
-      box.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
-     ).filter((el) => el.offsetParent !== null || el.getClientRects().length > 0)
-   : [];
+
  let closing = false;
- const onKeyDown = (e) => {
-  if (root.classList.contains('hidden')) return;
-  if (e.key === 'Escape') {
-   if (document.querySelector('.popover')) return;
-   e.preventDefault();
-   e.stopPropagation();
-   close();
-   return;
-  }
-  if (e.key === 'Tab' && box) {
-   const focusables = getFocusable();
-   if (!focusables.length) {
-    e.preventDefault();
-    box.focus();
-    return;
-   }
-   const first = focusables[0];
-   const last = focusables[focusables.length - 1];
-   const active = document.activeElement;
-   if (e.shiftKey) {
-    if (active === first || !box.contains(active)) {
-     e.preventDefault();
-     last.focus();
-    }
-   } else if (active === last || !box.contains(active)) {
-    e.preventDefault();
-    first.focus();
-   }
-  }
- };
- document.addEventListener('keydown', onKeyDown, true);
- const detachListeners = () => {
-  document.removeEventListener('keydown', onKeyDown, true);
-  if (_activeModalCleanup === detachListeners) _activeModalCleanup = null;
- };
- _activeModalCleanup = detachListeners;
- const close = () => {
+ let popLayer = null;
+ const instance = { seq, isBaseRoot: useBaseRoot, host, close: null };
+ const close = ({ restoreFocus = true, skipAnim = false } = {}) => {
   if (closing) return;
   closing = true;
-  detachListeners();
+  const idx = _modalInstances.indexOf(instance);
+  if (idx >= 0) _modalInstances.splice(idx, 1);
+  // Pop immediately from LIFO stack so Escape/Tab never target a closing modal; defer focus restore until DOM settles
+  const popNow = popLayer;
+  popLayer = null;
+  popNow?.({ restore: false });
   try {
    onClose?.();
   } catch {}
   closePopover();
-  const finish = () => {
-   root.classList.add('hidden');
-   root.innerHTML = '';
+  const restoreIfNoNewerModal = () => {
+   if (!restoreFocus || !prevFocus || !prevFocus.isConnected) return;
+   // Do not steal focus if a newer modal opened while FLIP close animation was running
+   const newerOpened = _modalInstances.some((inst) => inst.seq > seq);
+   if (newerOpened) return;
    try {
-    if (prevFocus && prevFocus.isConnected) prevFocus.focus();
+    prevFocus.focus({ preventScroll: true });
    } catch {}
   };
+  let finished = false;
+  let closeTimer = 0;
+  const finish = () => {
+   if (finished) return;
+   finished = true;
+   clearTimeout(closeTimer);
+   if (useBaseRoot && _rootFinishTimer === closeTimer) _rootFinishTimer = 0;
+   if (useBaseRoot) {
+    if (host.dataset.modalSeq === String(seq)) {
+     host.classList.add('hidden');
+     host.innerHTML = '';
+    }
+   } else {
+    host.remove();
+   }
+   restoreIfNoNewerModal();
+  };
   const liveOriginRect =
-   originEl && originEl.isConnected && typeof originEl.getBoundingClientRect === 'function'
+   !skipAnim && originEl && originEl.isConnected && typeof originEl.getBoundingClientRect === 'function'
     ? originEl.getBoundingClientRect()
     : null;
   if (box && liveOriginRect && liveOriginRect.width > 20 && !reduced) {
@@ -740,24 +909,37 @@ export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount
     { duration: 220, easing: 'cubic-bezier(0.65, 0, 0.35, 1)', fill: 'forwards' }
    );
    anim.onfinish = finish;
-   setTimeout(finish, 260);
+   closeTimer = setTimeout(finish, 260);
+   if (useBaseRoot) _rootFinishTimer = closeTimer;
   } else {
    finish();
   }
  };
- root.querySelector('#modalCloseBtn').onclick = close;
- root.onclick = (e) => {
-  if (e.target === root) close();
+ instance.close = close;
+ _modalInstances.push(instance);
+ popLayer = pushOverlayLayer({
+  id: `modal_${seq}`,
+  element: box || host,
+  onClose: () => close(),
+  trapFocus: true,
+  restoreFocus: true,
+  prevFocus,
+  isModal: true,
+ });
+
+ host.querySelector('.modal-close-btn').onclick = () => close();
+ host.onclick = (e) => {
+  if (e.target === host) close();
  };
- enhanceSelects(root);
- onMount?.(root, close);
- enhanceSelects(root);
+ enhanceSelects(host);
+ onMount?.(host, () => close());
+ enhanceSelects(host);
  requestAnimationFrame(() => {
-  if (box && !box.contains(document.activeElement)) {
+  if (!closing && box && box.isConnected && !box.contains(document.activeElement)) {
    box.focus({ preventScroll: true });
   }
  });
- return close;
+ return () => close();
 }
 
 /* ==================== 小型傅里叶本轮思考动画 ==================== */

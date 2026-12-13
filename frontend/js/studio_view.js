@@ -482,24 +482,6 @@ export class StudioController {
     this.exitToChatWorkspace();
    }
   });
-  if (typeof window !== 'undefined') {
-   window.addEventListener(
-    'resize',
-    () => {
-     if (this.app?.currentView !== 'studio') return;
-     const nowW = window.innerWidth || 1280;
-     if (nowW > 860 && this.mobileIndexOpen) {
-      this.mobileIndexOpen = false;
-      this.renderShell();
-      this.loadTab(this.activeTab);
-     } else if (nowW <= 860 && !this.mobileIndexOpen && this.activeTab === 'prefs') {
-      this.mobileIndexOpen = true;
-      this.renderShell();
-     }
-    },
-    { passive: true }
-   );
-  }
  }
 
  async show(tab = null) {
@@ -905,7 +887,6 @@ export class StudioController {
    this.root.querySelector('#btnStIdxSidebar')?.addEventListener('click', () => {
     document.getElementById('sidebar')?.classList.toggle('mobile-open');
    });
-   this.root.querySelector('#btnStIdxExitChat')?.addEventListener('click', () => this.exitToChatWorkspace());
    this.root.querySelector('#btnStIdxRepair')?.addEventListener('click', () => openRepairModeModal(this.app));
    this.root.querySelector('#btnStIdxResetDefault')?.addEventListener('click', () => this.openResetToDefaultModal());
 
@@ -1184,8 +1165,7 @@ export class StudioController {
    if (subTitle) subTitle.textContent = secLbl;
    const deskCrumb = this.root.querySelector('#studioDeskCrumb');
    if (deskCrumb) {
-    deskCrumb.innerHTML = `<b class="kw-studio-head-title">${esc(grpLabel(grp))}</b><button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)">${ICONS.close}</button>`;
-    deskCrumb.querySelector('#btnStudioDeskExitChat')?.addEventListener('click', () => this.exitToChatWorkspace());
+    deskCrumb.innerHTML = `<b class="kw-studio-head-title">${esc(grpLabel(grp))}</b><button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)" aria-label="关闭设置 (Esc)">${ICONS.close}</button>`;
    }
    const subHost = this.root.querySelector('#studioSubTabsHost');
    if (subHost) {
@@ -1210,8 +1190,6 @@ export class StudioController {
    this.mobileIndexOpen = true;
    this.renderShell();
   });
-  this.root.querySelector('#btnStudioMobExitChat')?.addEventListener('click', () => this.exitToChatWorkspace());
-  this.root.querySelector('#btnStudioDeskExitChat')?.addEventListener('click', () => this.exitToChatWorkspace());
   this.root.querySelector('#btnStDeskRepair')?.addEventListener('click', () => openRepairModeModal(this.app));
   this.root.querySelector('#stDeskSearch')?.addEventListener('input', (ev) => {
    const q = String(ev.target.value || '').trim().toLowerCase();

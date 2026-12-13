@@ -20,7 +20,7 @@
     --bg-elev: #FFFFFF;
     --bg-subtle: #F1F1EC;
     --bg-hover: rgba(22, 22, 26, 0.045);
-    --panel: rgba(255, 255, 255, 0.84);
+    --panel: #F9F9F6;
 
     /* Ink hierarchy (WCAG AA >= 4.5:1 on --bg, --bg-elev, --bg-subtle) */
     --ink: #151519;
@@ -192,7 +192,7 @@
     --bg-elev: #191D27;
     --bg-subtle: #212633;
     --bg-hover: rgba(255, 255, 255, 0.065);
-    --panel: rgba(23, 27, 37, 0.80);
+    --panel: #171B25;
     --ink: #ECEFF6;
     --ink-2: #B3BAC9;
     --ink-3: #9BA4B7;

@@ -1,8 +1,8 @@
 /* 知络 KnowWeave · 主入口控制器：视图路由（几何伸缩形变转场）、主题圆反演切换、全局命令面板与快捷键 */
-import { api, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { api, apiUrl, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { applyStaticI18n, getUiLang, normalizeUiLang, setUiLang, t, translateUiString } from './i18n.js?v=84';
 import { nativeStorageGet, nativeStorageSet, hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
-import { UI_SKINS, MATH_META, renderAvatarEmblemHTML, symToIconHTML, esc, toast, openPopover, closePopover, openModal, openServerConfigModal } from './ui.js?v=84';
+import { UI_SKINS, MATH_META, renderAvatarEmblemHTML, symToIconHTML, esc, toast, openPopover, closePopover, openModal, openServerConfigModal, pushOverlayLayer, closeAllModals, closeTopOverlay } from './ui.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import {
  autoDiscoverAndSyncLan,
@@ -162,13 +162,13 @@ class KnowWeaveApp {
    this.shader
     .init()
     .then(() => {
-     if (prefs?.appearance) {
+     if (prefs?.appearance && !this.shader._configured) {
       this.shader.configure({
        motif: prefs.appearance.canvas_motif || 'inversion_grid',
        motion: prefs.appearance.motion ?? 2,
       });
-      this.shader.syncTheme();
      }
+     this.shader.syncTheme();
     })
     .catch(() => {});
   }
@@ -249,18 +249,23 @@ class KnowWeaveApp {
    }, 600);
   }
 
-  // 支持从跨应用悬浮窗 / 独立万花尺原型页跳转直达目标模块 (?view=graph|notes|learn|store|studio|chat&prompt=...)
+  // 支持从跨应用悬浮窗 / 直达链接跳转目标模块 (?view=daily|graph|notes|learn|store|media|studio|chat&tab=...&prompt=...)
   const jumpView = qs.get('view');
   const jumpPrompt = qs.get('prompt');
-  if (jumpView && ['chat', 'notes', 'graph', 'learn', 'store', 'media', 'studio'].includes(jumpView)) {
-   if (jumpView === 'chat') {
+  const jumpTab = qs.get('tab') || null;
+  if (jumpView && ['daily', 'chat', 'notes', 'graph', 'learn', 'store', 'media', 'studio'].includes(jumpView)) {
+   if (jumpView === 'daily') {
+    await this.switchView('daily', null, null, { fast: true });
+   } else if (jumpView === 'chat') {
     if (jumpPrompt) {
      await this.chat.createNewSession('chat', jumpPrompt);
     } else {
      await this.chat.setHomeMode('chat');
     }
+   } else if (jumpView === 'studio') {
+    await this.switchView('studio', jumpTab, null, { fast: true });
    } else {
-    await this.switchView(jumpView);
+    await this.switchView(jumpView, null, null, { fast: true });
    }
   }
 
@@ -347,14 +352,34 @@ class KnowWeaveApp {
   cacheSet('/api/system/preferences', nextPrefs);
 
   if (!isMobileUnconfigured()) {
+   this._pendingAppearancePrefs = nextPrefs;
    clearTimeout(this._saveApTimer);
    this._saveApTimer = setTimeout(() => {
-    api.put('/api/system/preferences', nextPrefs).catch(() => {});
+    const payload = this._pendingAppearancePrefs;
+    this._pendingAppearancePrefs = null;
+    if (payload) {
+     api.put('/api/system/preferences', payload).catch(() => {});
+    }
    }, 350);
   } else {
    saveLocalUserPreferencesForSync({ appearance: nextAppearance }).catch(() => {});
   }
   return nextPrefs;
+ }
+
+ flushPendingAppearancePatch() {
+  if (!this._pendingAppearancePrefs || isMobileUnconfigured()) return;
+  const payload = this._pendingAppearancePrefs;
+  this._pendingAppearancePrefs = null;
+  clearTimeout(this._saveApTimer);
+  try {
+   fetch(apiUrl('/api/system/preferences'), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    keepalive: true,
+   }).catch(() => {});
+  } catch {}
  }
 
  applyUserPreferences(prefs, { persist = false } = {}) {
@@ -374,7 +399,7 @@ class KnowWeaveApp {
   this.userDailyMinutes = Number(p.daily_minutes) || 60;
 
   if (ap.theme && ap.theme !== 'auto') {
-   this.applyTheme(ap.theme, innerWidth / 2, innerHeight / 2, { persist: false });
+   this.applyTheme(ap.theme, innerWidth / 2, innerHeight / 2, { persist: false, interactive: false });
   }
   const rawSkin = ap.ui_skin || document.documentElement.dataset.skin || 'atelier';
   const validSkin = UI_SKINS.some((x) => x.id === rawSkin) ? rawSkin : 'atelier';
@@ -617,7 +642,7 @@ class KnowWeaveApp {
   return lum > 0.179 ? '#0B0E17' : '#FFFFFF';
  }
 
- applyTheme(theme, clientX = innerWidth / 2, clientY = innerHeight / 2, { persist = true } = {}) {
+ applyTheme(theme, clientX = innerWidth / 2, clientY = innerHeight / 2, { persist = true, interactive = true } = {}) {
   const root = document.documentElement;
   // 兼容直接传入 PointerEvent / MouseEvent 作为第二参数
   if (clientX && typeof clientX === 'object') {
@@ -653,8 +678,8 @@ class KnowWeaveApp {
   };
   const motion = Number(root.dataset.motion ?? 2);
   const reduced = motion === 0 || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
-  // Android WebView 内禁用 ViewTransition 避免主题反演瞬闪，改用平滑 CSS 变量过渡
-  if (document.startViewTransition && !reduced && !isNativeMobileShell()) {
+  // Android WebView 内禁用 ViewTransition 避免主题反演瞬闪，改用平滑 CSS 变量过渡；冷启非交互应用不触发 ViewTransition
+  if (interactive && document.startViewTransition && !reduced && !isNativeMobileShell()) {
    root.style.setProperty('--vt-x', `${Math.round(clientX)}px`);
    root.style.setProperty('--vt-y', `${Math.round(clientY)}px`);
    root.style.setProperty(
@@ -729,9 +754,38 @@ class KnowWeaveApp {
   this.petalOrb?.sync?.();
  }
 
+ _mountStudioOverlayLayer(studioEl, prevFocus = null) {
+  if (!studioEl) return;
+  studioEl.setAttribute('role', 'dialog');
+  studioEl.setAttribute('aria-modal', 'true');
+  studioEl.setAttribute('tabindex', '-1');
+  this._studioOverlayPop?.({ restore: false });
+  this._studioOverlayPop = pushOverlayLayer({
+   id: 'studio-overlay',
+   element: studioEl,
+   onClose: () => this.closeStudioOverlay(),
+   trapFocus: true,
+   restoreFocus: true,
+   prevFocus,
+  });
+ }
+
+ _unmountStudioOverlayLayer({ restore = true } = {}) {
+  const studioEl = document.getElementById('view-studio');
+  if (studioEl) {
+   studioEl.removeAttribute('role');
+   studioEl.removeAttribute('aria-modal');
+   studioEl.removeAttribute('tabindex');
+  }
+  const pop = this._studioOverlayPop;
+  this._studioOverlayPop = null;
+  pop?.({ restore });
+ }
+
  closeStudioOverlay() {
   const studioEl = document.getElementById('view-studio');
   studioEl?.classList.remove('active', 'is-modal-overlay');
+  this._unmountStudioOverlayLayer({ restore: true });
   const back = this._studioReturnView && this._studioReturnView !== 'studio' ? this._studioReturnView : 'chat';
   this.currentView = back;
   const shellEl = document.getElementById('shell');
@@ -749,6 +803,17 @@ class KnowWeaveApp {
   } catch {}
  }
 
+ closeAllMobileDrawers() {
+  document.getElementById('sidebar')?.classList.remove('mobile-open');
+  document.getElementById('sbBackdrop')?.classList.remove('show');
+  document.querySelectorAll('.vault-tree.mobile-open, .vault-backlinks.mobile-open').forEach((el) => {
+   el.classList.remove('mobile-open');
+  });
+  document.querySelectorAll('.vault-drawer-backdrop.show').forEach((el) => {
+   el.classList.remove('show');
+  });
+ }
+
  async switchView(view, param = null, originEvOrEl = null, { fast = false } = {}) {
   const switchSeq = (this._switchSeq = (this._switchSeq || 0) + 1);
   this.chat?._snapshotLiveComposerDrafts?.();
@@ -756,12 +821,8 @@ class KnowWeaveApp {
   if (view !== 'learn') {
    this.store?.closeMiniWindow?.();
   }
-  document.getElementById('sidebar')?.classList.remove('mobile-open');
-  const modalRoot = document.getElementById('modalRoot');
-  if (modalRoot && !modalRoot.classList.contains('hidden')) {
-   modalRoot.classList.add('hidden');
-   modalRoot.innerHTML = '';
-  }
+  this.closeAllMobileDrawers();
+  closeAllModals();
   document.querySelectorAll('.kw-ctx-effort-pop').forEach((el) => el.remove());
 
   let explicitHomeMode = null;
@@ -817,12 +878,24 @@ class KnowWeaveApp {
     else this.closeStudioOverlay();
     return;
    }
+   const prevFocus =
+    originEvOrEl?.currentTarget instanceof HTMLElement
+     ? originEvOrEl.currentTarget
+     : document.activeElement instanceof HTMLElement
+       ? document.activeElement
+       : null;
    this._studioReturnView = this.currentView || 'chat';
    this.currentView = 'studio';
    const studioEl = document.getElementById('view-studio');
    studioEl?.classList.add('active', 'is-modal-overlay');
+   this._mountStudioOverlayLayer(studioEl, prevFocus);
    this.syncNavShape();
    await this.studio.show(param);
+   requestAnimationFrame(() => {
+    if (studioEl?.classList.contains('is-modal-overlay') && !studioEl.contains(document.activeElement)) {
+     studioEl.focus({ preventScroll: true });
+    }
+   });
    return;
   }
 
@@ -830,6 +903,7 @@ class KnowWeaveApp {
   const studioEl = document.getElementById('view-studio');
   if (!isMob && studioEl?.classList.contains('is-modal-overlay') && view !== 'studio') {
    studioEl.classList.remove('active', 'is-modal-overlay');
+   this._unmountStudioOverlayLayer({ restore: false });
   }
 
   if (this.currentView === view) {
@@ -1006,51 +1080,56 @@ class KnowWeaveApp {
 
   let lastWasMob = (window.innerWidth || 1280) <= 860;
   let bpResizeTimer = 0;
-  window.addEventListener(
-   'resize',
-   () => {
-    const sh = document.getElementById('shell');
-    const nowMob = (window.innerWidth || 1280) <= 860;
-    if (nowMob) {
-     sh?.classList.remove('collapsed');
-    } else {
-     try {
-      sh?.classList.toggle('collapsed', localStorage.getItem('kw_sb_collapsed_v1') === '1');
-     } catch {}
-    }
-    syncMobileDrawerCopy();
-    if (nowMob !== lastWasMob) {
-     lastWasMob = nowMob;
-     clearTimeout(bpResizeTimer);
-     bpResizeTimer = setTimeout(() => {
-      const studioEl = document.getElementById('view-studio');
-      if (this.currentView === 'studio' && studioEl) {
-       if (nowMob) {
-        document.getElementById('sidebar')?.classList.remove('mobile-open');
-        document.getElementById('shell')?.classList.remove('collapsed');
-        studioEl.classList.remove('is-modal-overlay');
-        document.querySelectorAll('.stage > .view').forEach((sec) => {
-         sec.classList.toggle('active', sec.id === 'view-studio');
-        });
-       } else {
-        const ret = this._studioReturnView && this._studioReturnView !== 'studio' ? this._studioReturnView : 'chat';
-        document.querySelectorAll('.stage > .view').forEach((sec) => {
-         sec.classList.toggle('active', sec.id === 'view-studio' || sec.id === `view-${ret}`);
-        });
-        studioEl.classList.add('is-modal-overlay');
-       }
+  const handleViewportChange = () => {
+   const sh = document.getElementById('shell');
+   const nowMob = (window.innerWidth || 1280) <= 860;
+   if (nowMob) {
+    sh?.classList.remove('collapsed');
+   } else {
+    // 跨过 860px 回到桌面视口时立即清理全部移动抽屉与遮罩，防止 #sbBackdrop 残留阻断点击
+    this.closeAllMobileDrawers();
+    try {
+     sh?.classList.toggle('collapsed', localStorage.getItem('kw_sb_collapsed_v1') === '1');
+    } catch {}
+   }
+   syncMobileDrawerCopy();
+   if (nowMob !== lastWasMob) {
+    lastWasMob = nowMob;
+    this.closeAllMobileDrawers();
+    clearTimeout(bpResizeTimer);
+    bpResizeTimer = setTimeout(() => {
+     const studioEl = document.getElementById('view-studio');
+     if (this.currentView === 'studio' && studioEl) {
+      if (nowMob) {
+       this.closeAllMobileDrawers();
+       document.getElementById('shell')?.classList.remove('collapsed');
+       studioEl.classList.remove('is-modal-overlay');
+       this._unmountStudioOverlayLayer({ restore: false });
+       document.querySelectorAll('.stage > .view').forEach((sec) => {
+        sec.classList.toggle('active', sec.id === 'view-studio');
+       });
+       this.studio?.show?.(null);
+      } else {
+       const ret = this._studioReturnView && this._studioReturnView !== 'studio' ? this._studioReturnView : 'chat';
+       document.querySelectorAll('.stage > .view').forEach((sec) => {
+        sec.classList.toggle('active', sec.id === 'view-studio' || sec.id === `view-${ret}`);
+       });
+       studioEl.classList.add('is-modal-overlay');
+       this._mountStudioOverlayLayer(studioEl);
        this.studio?.show?.(this.studio.activeTab || 'prefs');
-      } else if (this.currentView === 'store') {
-       this.store?.render?.();
       }
-     }, 90);
-    }
-   },
-   { passive: true }
-  );
+     } else if (this.currentView === 'store') {
+      this.store?.render?.();
+     }
+    }, 60);
+   }
+  };
+  window.addEventListener('resize', handleViewportChange, { passive: true });
+  window.matchMedia?.('(max-width: 860px)')?.addEventListener?.('change', handleViewportChange);
+  window.addEventListener('pagehide', () => this.flushPendingAppearancePatch());
 
   document.getElementById('sbBackdrop')?.addEventListener('click', () => {
-   document.getElementById('sidebar')?.classList.remove('mobile-open');
+   this.closeAllMobileDrawers();
   });
 
   document.getElementById('btnNewChat')?.addEventListener('click', (e) => {
@@ -1100,24 +1179,13 @@ class KnowWeaveApp {
    }
   });
 
-  // 全局快捷键：Ctrl+K 命令面板、Ctrl+B 折叠侧栏、Ctrl+\ 双栏会话、Esc 关闭设置大面板
+  // 全局快捷键：Ctrl+K 命令面板、Ctrl+B 折叠侧栏、Ctrl+\ 双栏会话、Esc 关闭移动侧栏（弹窗与设置层由 ui.js 统一 LIFO 栈处理）
   addEventListener('keydown', (e) => {
    if (e.key === 'Escape') {
     const sb = document.getElementById('sidebar');
     if (sb?.classList.contains('mobile-open')) {
      e.preventDefault();
-     sb.classList.remove('mobile-open');
-     return;
-    }
-    const mRoot = document.getElementById('modalRoot');
-    const stEl = document.getElementById('view-studio');
-    if (
-     stEl?.classList.contains('is-modal-overlay') &&
-     (!mRoot || mRoot.classList.contains('hidden')) &&
-     !document.querySelector('.popover')
-    ) {
-     e.preventDefault();
-     this.closeStudioOverlay();
+     this.closeAllMobileDrawers();
      return;
     }
    }
@@ -1147,24 +1215,15 @@ class KnowWeaveApp {
 
  bindAndroidBackHandler() {
   window.__kwHandleAndroidBack = () => {
+   if (closeTopOverlay()) return true;
    const mpOv = document.querySelector('.kw-model-picker-overlay');
    if (mpOv) {
     mpOv.remove();
     return true;
    }
-   const modalRoot = document.getElementById('modalRoot');
-   if (modalRoot && !modalRoot.classList.contains('hidden')) {
-    modalRoot.querySelector('#modalCloseBtn')?.click();
-    return true;
-   }
    const ctxPop = document.querySelector('.kw-ctx-effort-pop');
    if (ctxPop) {
     ctxPop.remove();
-    return true;
-   }
-   const anyPop = document.querySelector('.popover');
-   if (anyPop) {
-    anyPop.remove();
     return true;
    }
    const sb = document.getElementById('sidebar');
