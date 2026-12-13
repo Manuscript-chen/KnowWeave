@@ -325,8 +325,8 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
     if not c:
         return {"kind": "missing"}
 
-    # 1. 已绑定 note_path 的 Markdown 笔记
-    if c.get("note_path"):
+    # 1. 已绑定 note_path 的 Markdown 笔记（严禁溯源私密目录）
+    if c.get("note_path") and not store.is_private_path(c["note_path"]):
         try:
             note = store.read_note(c["note_path"])
             if note:
@@ -340,10 +340,10 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
 
-    # 2. 按名称匹配笔记库已有同名笔记
+    # 2. 按名称匹配笔记库已有同名笔记（跳过私密目录）
     cname_low = c["name"].strip().casefold()
     for n in store.list_notes():
-        if n["path"].startswith(("_memories/", "_inbox/")):
+        if n["path"].startswith(("_memories/", "_inbox/")) or store.is_private_path(n["path"]):
             continue
         t_low = str(n.get("title") or "").strip().casefold()
         stem_low = n["path"].split("/")[-1].replace(".md", "").strip().casefold()

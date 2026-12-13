@@ -47,6 +47,15 @@ UNCONFIRMED_FACTOR = 0.5        # 未确认关系的边权折扣
 DEDUP_SIM_THRESHOLD = 0.92      # 嵌入相似度 ≥ 此值且同学科视为同一概念
 INSIGHT_MIN_SIM = 0.35          # 跨学科洞察的最低相似度
 MASTERED_AT = 0.8               # 掌握度 ≥ 此值视为已掌握
+AUTO_PASSIVE_CAP = 0.72         # 被动浏览/单边无验证掌握度封顶上限
+WRONG_DEBT_CAP = 0.45           # 错题债务温和回调基准上限
+STATUS_DEFAULT_MASTERY: dict[str, float] = {
+    "new": 0.0,
+    "idea": 0.0,
+    "learning": 0.35,
+    "review": 0.65,
+    "mastered": 0.95,
+}
 MAX_HOPS = 6                    # 多跳查询上限（防止全图爆炸）
 _STATUS_RANK = {"new": 0, "idea": 0, "learning": 1, "review": 2, "mastered": 3}
 _CONCEPT_FIELDS = ["name", "subject", "kind", "summary", "aliases", "status", "mastery", "importance", "note_path"]
@@ -387,9 +396,10 @@ def update_concept(id: str, fields: dict) -> dict:
 
 
 def delete_concept(id: str) -> None:
-    """删除概念及其全部关系、L1 概念卡。"""
+    """删除概念及其全部关系、行为事件与 L1 概念卡。"""
     with db.tx():
         db.exec("DELETE FROM concept_links WHERE src=? OR dst=?", (id, id))
+        db.exec("DELETE FROM concept_behavior_events WHERE concept_id=?", (id,))
         db.exec("DELETE FROM summaries WHERE level=1 AND key=?", (id,))
         db.exec("DELETE FROM concepts WHERE id=?", (id,))
 
@@ -434,6 +444,7 @@ def merge_concepts(keep_id: str, drop_id: str) -> dict:
                 db.exec("DELETE FROM concept_links WHERE id=?", (l["id"],))
             else:
                 db.update("concept_links", "id", l["id"], {"src": src, "dst": dst})
+        db.exec("UPDATE concept_behavior_events SET concept_id=? WHERE concept_id=?", (keep_id, drop_id))
         db.exec("DELETE FROM summaries WHERE level=1 AND key=?", (drop_id,))
         db.exec("DELETE FROM concepts WHERE id=?", (drop_id,))
         try:
@@ -450,20 +461,195 @@ def _ensure_behavior_events_table() -> None:
 
 
 BEHAVIOR_EVENT_TYPES = {
-    "touched",            # 接触过
-    "dialogue_learning",  # 理解中
-    "dialogue_understood",# 对话理解完成
-    "note_written",       # 已写关联笔记
-    "wrong_debt",         # 有欠债
-    "debt_cleared",       # 错题清债
-    "deferred",           # 暂挂·待后验
-    "usable_verified",    # 能用/稳定
+    "touched",             # 接触过（卡片点击/轻量查看，不抬升掌握度与状态）
+    "note_viewed",         # 打开浏览概念关联笔记（无测验/费曼验证时严格封顶 <= 0.72）
+    "dialogue_learning",   # 理解中
+    "dialogue_understood", # 对话/费曼口述理解完成
+    "quiz_passed",         # 真题测验作答通过
+    "note_written",        # 已写关联笔记
+    "wrong_debt",          # 有欠债（练习答错温和回调）
+    "debt_cleared",        # 错题清债（连续答对毕业）
+    "deferred",            # 暂挂·待后验
+    "usable_verified",     # 能用/稳定
+    "user_manual_mastery", # 用户显式标为学会或手动调节掌握度滑块
 }
+
+
+def find_primary_concept_for_note(note_path: str | None, title: str = "") -> dict | None:
+    """定位笔记对应的主概念：优先精确匹配路径且名称与笔记标题一致者，其次同路径最早创建者，避免命中字母序靠前的 H2 子标题概念。"""
+    clean_p = str(note_path or "").strip()
+    title_key = _norm(title)
+    if not title_key and clean_p:
+        title_key = _norm(clean_p.rsplit("/", 1)[-1].removesuffix(".md"))
+    if clean_p:
+        rows = db.q(
+            "SELECT * FROM concepts WHERE note_path=? ORDER BY created ASC, id ASC",
+            (clean_p,),
+        )
+        if rows:
+            if title_key:
+                for r in rows:
+                    if _norm(r["name"]) == title_key:
+                        return _concept_row(r)
+            return _concept_row(rows[0])
+    if title:
+        return find_concept(title)
+    return None
+
+
+def _analyze_concept_events(c: dict, evs: list[dict]) -> dict:
+    """单一真相源：从按时间倒序排列的行为事件推导双轨掌握度归因、债务态与晋升资格。"""
+    types = {e["event_type"] for e in evs}
+    dialogue_understood = "dialogue_understood" in types
+    quiz_passed = ("quiz_passed" in types) or ("usable_verified" in types)
+    active_verified = dialogue_understood or quiz_passed
+    has_note_path = bool(str(c.get("note_path") or "").strip())
+    note_written = ("note_written" in types) or has_note_path
+    dual_evidence_met = active_verified and note_written
+
+    latest_manual: dict | None = None
+    latest_debt: dict | None = None
+    has_debt = False
+    debt_resolved = False
+    seen_fresh_verify = False
+    passed_debt_boundary = False
+    for e in evs:
+        et = e["event_type"]
+        pl = config.loads(e.get("payload"), {}) or {}
+        if not debt_resolved:
+            if et in ("debt_cleared", "user_manual_mastery"):
+                has_debt = False
+                debt_resolved = True
+            elif et == "wrong_debt":
+                has_debt = True
+                debt_resolved = True
+        if latest_manual is None and et == "user_manual_mastery":
+            latest_manual = {
+                "mastery": float(pl.get("mastery")) if pl.get("mastery") is not None else float(c.get("mastery") or 0.0),
+                "status": str(pl.get("status") or c.get("status") or "learning"),
+                "source": str(pl.get("source") or "ui_manual"),
+                "reason": str(pl.get("reason") or ""),
+                "created": e.get("created") or "",
+            }
+        elif latest_manual is None and not passed_debt_boundary:
+            if et in ("dialogue_understood", "quiz_passed", "usable_verified"):
+                seen_fresh_verify = True
+            elif et in ("debt_cleared", "wrong_debt"):
+                passed_debt_boundary = True
+        if latest_debt is None and et == "wrong_debt":
+            latest_debt = {
+                "cause": str(pl.get("cause") or "真题答错"),
+                "reason": str(pl.get("reason") or ""),
+                "question_id": str(pl.get("question_id") or ""),
+                "previous_mastery": pl.get("previous_mastery"),
+                "was_manual": bool(pl.get("was_manual")),
+                "created": e.get("created") or "",
+            }
+
+    latest_manual_is_mastered = bool(
+        latest_manual is not None
+        and (latest_manual["status"] == "mastered" or float(latest_manual["mastery"]) >= MASTERED_AT)
+    )
+    manual_superseded = bool(seen_fresh_verify and not latest_manual_is_mastered)
+    manual_override_active = bool(latest_manual is not None and not has_debt and not manual_superseded)
+    if latest_manual is not None:
+        latest_manual["active"] = manual_override_active
+    manual_mastered = bool(manual_override_active and latest_manual_is_mastered)
+    can_master_auto = dual_evidence_met and not has_debt
+    can_master = can_master_auto or manual_mastered
+
+    missing = []
+    if not active_verified:
+        missing.append("dialogue_understood")
+    if not note_written:
+        missing.append("note_written")
+
+    decay_reason = (latest_debt["reason"] if (has_debt and latest_debt) else "")
+    if has_debt:
+        attribution_source = "wrong_debt"
+        stage_label = (
+            "有欠债（手标后答错待复习）"
+            if (latest_debt and (latest_debt.get("was_manual") or latest_manual is not None))
+            else "有欠债"
+        )
+    elif manual_override_active and latest_manual is not None:
+        attribution_source = latest_manual["source"]
+        stage_label = "已掌握（手标）" if manual_mastered else "手动标定"
+    elif can_master_auto:
+        attribution_source = "dual_evidence"
+        stage_label = "已掌握"
+    elif "deferred" in types and not active_verified:
+        attribution_source = "auto_passive"
+        stage_label = "暂挂·待后验"
+    elif "dialogue_learning" in types or active_verified or note_written:
+        attribution_source = "auto_passive"
+        stage_label = "理解中"
+    elif "note_viewed" in types or "touched" in types:
+        attribution_source = "auto_passive"
+        stage_label = "接触过"
+    else:
+        attribution_source = "none"
+        stage_label = "未开始"
+
+    return {
+        "dialogue_understood": dialogue_understood,
+        "quiz_passed": quiz_passed,
+        "active_verified": active_verified,
+        "note_written": note_written,
+        "has_debt": has_debt,
+        "can_master": can_master,
+        "can_master_auto": can_master_auto,
+        "manual_override": latest_manual,
+        "manual_override_active": manual_override_active,
+        "attribution_source": attribution_source,
+        "decay_reason": decay_reason,
+        "passive_cap": AUTO_PASSIVE_CAP,
+        "mastered_at": MASTERED_AT,
+        "missing_requirements": missing,
+        "behavior_stage": stage_label,
+    }
+
+
+def batch_mastery_attribution(concepts: list[dict]) -> dict[str, dict]:
+    """批量读取概念双轨归因摘要（复用 _analyze_concept_events，不被海量 note_viewed 冲掉关键事件）。"""
+    if not concepts:
+        return {}
+    by_cid: dict[str, list[dict]] = defaultdict(list)
+    rows = db.q(
+        "SELECT concept_id, event_type, payload, created FROM concept_behavior_events "
+        "WHERE event_type != 'note_viewed' ORDER BY created DESC, rowid DESC"
+    )
+    for r in rows:
+        cid = r.get("concept_id")
+        if cid:
+            by_cid[cid].append(r)
+    viewed_cids = {
+        r["concept_id"]
+        for r in db.q("SELECT DISTINCT concept_id FROM concept_behavior_events WHERE event_type = 'note_viewed'")
+        if r.get("concept_id")
+    }
+    for cid in viewed_cids:
+        by_cid[cid].append({"concept_id": cid, "event_type": "note_viewed", "payload": "{}", "created": ""})
+
+    out: dict[str, dict] = {}
+    for c in concepts:
+        cid = c.get("id")
+        if not cid:
+            continue
+        req = _analyze_concept_events(c, by_cid.get(cid) or [])
+        out[cid] = {
+            "has_debt": req["has_debt"],
+            "attribution_source": req["attribution_source"],
+            "decay_reason": req["decay_reason"],
+            "manual_override_active": req["manual_override_active"],
+        }
+    return out
 
 
 def get_concept_events(concept_id: str, limit: int = 30) -> list[dict]:
     rows = db.q(
-        "SELECT id, concept_id, event_type, payload, created FROM concept_behavior_events WHERE concept_id=? ORDER BY created DESC LIMIT ?",
+        "SELECT id, concept_id, event_type, payload, created FROM concept_behavior_events "
+        "WHERE concept_id=? ORDER BY created DESC, rowid DESC LIMIT ?",
         (concept_id, int(limit)),
     )
     out = []
@@ -473,60 +659,89 @@ def get_concept_events(concept_id: str, limit: int = 30) -> list[dict]:
 
 
 def compute_mastery_requirements(concept_id: str, cur: dict | None = None) -> dict:
-    """强制判定：已掌握 = 对话理解完成 且 已写关联笔记，缺一不可。"""
+    """双轨掌握度需求判定：
+    - 自动轨（Dual-Evidence）：需同时具备主动验证证据（dialogue_understood 或 quiz_passed/usable_verified）与关联笔记（note_written），且无错题债务；
+    - 手标轨（Manual Mastery Override）：用户显式触发 user_manual_mastery 立即生效，但仍受后续 wrong_debt 温和回调约束。
+    """
     c = cur or get_concept(concept_id) or {}
     evs = db.q(
-        "SELECT event_type, created FROM concept_behavior_events WHERE concept_id=? ORDER BY created DESC LIMIT 80",
+        "SELECT event_type, payload, created FROM concept_behavior_events "
+        "WHERE concept_id=? AND event_type != 'note_viewed' ORDER BY created DESC, rowid DESC",
         (concept_id,),
     )
-    types = {e["event_type"] for e in evs}
-    dialogue_understood = "dialogue_understood" in types
-    has_note_path = bool(str(c.get("note_path") or "").strip())
-    note_written = ("note_written" in types) or has_note_path
-    has_debt = False
-    for e in evs:
-        if e["event_type"] == "debt_cleared":
-            break
-        if e["event_type"] == "wrong_debt":
-            has_debt = True
-            break
-    missing = []
-    if not dialogue_understood:
-        missing.append("dialogue_understood")
-    if not note_written:
-        missing.append("note_written")
-    stage_label = (
-        "已掌握"
-        if (dialogue_understood and note_written and not has_debt)
-        else "有欠债"
-        if has_debt
-        else "暂挂·待后验"
-        if "deferred" in types and not dialogue_understood
-        else "理解中"
-        if ("dialogue_learning" in types or dialogue_understood or note_written)
-        else "接触过"
-        if "touched" in types
-        else "未开始"
+    nv = db.q1(
+        "SELECT event_type, payload, created FROM concept_behavior_events "
+        "WHERE concept_id=? AND event_type = 'note_viewed' ORDER BY created DESC, rowid DESC LIMIT 1",
+        (concept_id,),
     )
-    return {
-        "dialogue_understood": dialogue_understood,
-        "note_written": note_written,
-        "has_debt": has_debt,
-        "can_master": dialogue_understood and note_written and not has_debt,
-        "missing_requirements": missing,
-        "behavior_stage": stage_label,
-    }
+    if nv:
+        evs.append(nv)
+    return _analyze_concept_events(c, evs)
 
 
 def record_concept_event(concept_id: str, event_type: str, payload: dict | None = None) -> dict:
-    """记录知识点行为事件并依据规则自动演进状态（不靠模型猜测）。"""
+    """记录知识点行为事件并依据双轨规则确定性演进状态（唯一掌握度写入口）。"""
     cur = get_concept(concept_id)
     if cur is None:
         raise ValueError(f"概念不存在: {concept_id}")
     et = str(event_type or "").strip().lower()
     if et not in BEHAVIOR_EVENT_TYPES:
         raise ValueError(f"不支持的行为事件类型: {et}")
-    pl = payload if isinstance(payload, dict) else {}
+    pl = dict(payload) if isinstance(payload, dict) else {}
+
+    # 若携带关联笔记路径，校验并同步绑定 note_path
+    np_val = str(pl.get("note_path") or "").strip()
+    if et == "note_written" and np_val and not cur.get("note_path"):
+        db.update("concepts", "id", concept_id, {"note_path": _safe_note_path(np_val), "updated": db.now()})
+        cur = get_concept(concept_id) or cur
+
+    cur_m = float(cur.get("mastery") or 0.0)
+    cur_st = cur.get("status") or "new"
+    before_req = compute_mastery_requirements(concept_id, cur) if et == "wrong_debt" else None
+    manual_m: float | None = None
+    manual_st: str | None = None
+    if et == "user_manual_mastery":
+        raw_st = pl.get("status")
+        if raw_st is not None and str(raw_st).strip():
+            manual_st = _check_status(str(raw_st).strip())
+        if pl.get("mastery") is not None:
+            manual_m = round(_clamp01(pl["mastery"], "mastery"), 3)
+        elif manual_st is not None:
+            manual_m = STATUS_DEFAULT_MASTERY[manual_st]
+        else:
+            manual_m = STATUS_DEFAULT_MASTERY["mastered"]
+        if manual_st is None:
+            if manual_m >= MASTERED_AT:
+                manual_st = "mastered"
+            elif manual_m > 0:
+                manual_st = "learning"
+            else:
+                manual_st = "idea" if cur_st == "idea" else "new"
+        pl["mastery"] = manual_m
+        pl["status"] = manual_st
+        pl["source"] = str(pl.get("source") or "ui_manual").strip() or "ui_manual"
+        if not str(pl.get("reason") or "").strip():
+            pl["reason"] = "用户显式标为学会" if manual_st == "mastered" else "用户手动调整掌握度"
+    elif et == "wrong_debt":
+        cause_txt = str(pl.get("cause") or "真题答错").strip()
+        grad_streak = int(pl.get("graduate_streak") or 3)
+        was_man = bool((before_req or {}).get("manual_override_active")) or bool(pl.get("was_manual"))
+        pl.setdefault("previous_mastery", round(cur_m, 3))
+        pl.setdefault("previous_status", cur_st)
+        pl["was_manual"] = was_man
+        pl.setdefault("source", "exercise_wrong")
+        if not str(pl.get("reason") or "").strip():
+            if was_man or cur_st == "mastered":
+                pl["reason"] = (
+                    f"练习答错关联真题（错因：{cause_txt}），已温和回调掌握度至待巩固；"
+                    f"连续答对 {grad_streak} 次毕业后自动解除错题债务，亦可再次手动覆盖"
+                )
+            else:
+                pl["reason"] = (
+                    f"练习答错关联真题（错因：{cause_txt}），已记入错题债务并回调至待巩固；"
+                    f"连续答对 {grad_streak} 次毕业后自动解除"
+                )
+
     ev_row = {
         "id": db.new_id(),
         "concept_id": concept_id,
@@ -536,38 +751,83 @@ def record_concept_event(concept_id: str, event_type: str, payload: dict | None 
     }
     db.insert("concept_behavior_events", ev_row)
 
-    # 若携带关联笔记路径，同步绑定 note_path
-    np_val = str(pl.get("note_path") or "").strip()
-    if et == "note_written" and np_val and not cur.get("note_path"):
-        db.update("concepts", "id", concept_id, {"note_path": _safe_note_path(np_val), "updated": db.now()})
-        cur = get_concept(concept_id) or cur
-
     req = compute_mastery_requirements(concept_id, cur)
-    cur_m = float(cur.get("mastery") or 0.0)
     next_m = cur_m
-    next_st = cur.get("status") or "new"
+    next_st = cur_st
 
-    if req["can_master"]:
-        next_m = max(cur_m, 0.9 if et == "usable_verified" else 0.85)
-        next_st = "mastered"
-    elif req["has_debt"]:
-        next_m = min(cur_m, 0.45) if cur_m > 0 else 0.25
+    if et == "user_manual_mastery" and manual_m is not None and manual_st is not None:
+        # 显式手动标定立即生效，不受 0.72 自动上限拦截
+        next_m = manual_m
+        next_st = manual_st
+    elif et == "wrong_debt":
+        # 错题债务温和回调（对自动掌握与手标掌握均生效，不直接清零，亦不把 0 掌握度虚抬）
+        if cur_m > WRONG_DEBT_CAP:
+            next_m = WRONG_DEBT_CAP
+        elif cur_m > 0:
+            next_m = max(0.10, round(cur_m - 0.05, 3))
+        else:
+            next_m = 0.0
         next_st = "review"
-    elif et == "deferred":
-        next_st = "review" if cur_m > 0 else "learning"
-    elif et in ("dialogue_understood", "note_written"):
-        # 单边完成封顶 0.72，必须另一边也完成才能进入 mastered
-        next_m = min(0.72, max(cur_m, 0.62))
-        next_st = "learning"
-    elif et == "dialogue_learning":
-        # 需已有真实对话互动才标记进入学习态，仅温和推进至学习态而不虚高掌握度
-        next_m = max(cur_m, 0.15)
-        if next_st == "new":
+    elif et == "debt_cleared":
+        # 连续答对毕业清债：若此前存在有效手标或双证据齐全则恢复，否则保持在双证据封顶内
+        man = req.get("manual_override")
+        if req.get("manual_override_active") and isinstance(man, dict):
+            man_m = float(man.get("mastery") or 0.0)
+            man_st = str(man.get("status") or "learning")
+            next_m = max(cur_m, man_m)
+            next_st = "mastered" if (man_st == "mastered" or next_m >= MASTERED_AT) else man_st
+        elif req["can_master_auto"]:
+            next_m = max(cur_m, 0.85)
+            next_st = "mastered"
+        else:
+            next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.55))
             next_st = "learning"
     elif et == "touched":
-        # 仅浏览/点击卡片记入行为日志，绝不凭空把未开始节点标成「学习中」或虚抬掌握度
+        # 仅浏览/点击卡片记入行为日志，绝不凭空把未开始节点标成「学习中」或覆盖用户手标掌握度
         next_m = cur_m
-        next_st = cur.get("status") or "new"
+        next_st = cur_st
+    elif et == "note_viewed":
+        # 被动打开/浏览概念关联笔记：严守双证据上限（<= 0.72），且绝不压低或覆写有效手标掌握度
+        if req["has_debt"] or req["manual_override_active"] or cur_st == "mastered" or req["can_master"]:
+            next_m = cur_m
+            next_st = cur_st
+        else:
+            next_m = min(AUTO_PASSIVE_CAP, round(cur_m + 0.08, 3)) if cur_m < AUTO_PASSIVE_CAP else AUTO_PASSIVE_CAP
+            next_st = "review" if cur_st == "review" else "learning"
+    elif et == "deferred":
+        next_st = "review" if cur_m > 0 else "learning"
+        next_m = cur_m if req["manual_override_active"] else min(cur_m, AUTO_PASSIVE_CAP)
+    elif et == "dialogue_learning":
+        if req["manual_override_active"]:
+            next_m = cur_m
+            next_st = cur_st
+        else:
+            next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.15))
+            if next_st == "new":
+                next_st = "learning"
+    elif req["has_debt"]:
+        # 存在未解除错题债务时，答对单次但尚未毕业保持待巩固态，不提前标为已掌握
+        if et == "quiz_passed":
+            next_m = min(0.65, max(cur_m, round(cur_m + 0.06, 3)))
+        else:
+            next_m = min(cur_m, WRONG_DEBT_CAP)
+        next_st = "review"
+    elif et in ("dialogue_understood", "note_written", "quiz_passed", "usable_verified"):
+        if req["manual_override_active"]:
+            # 手标仍生效时（如用户手标为学会或手标调低后编辑笔记）保留手标状态，不擅自回弹
+            next_m = cur_m
+            next_st = cur_st
+        elif req["can_master_auto"]:
+            next_m = max(cur_m, 0.9 if et == "usable_verified" else 0.85)
+            next_st = "mastered"
+        elif cur_st == "mastered":
+            next_m = max(cur_m, MASTERED_AT)
+            next_st = "mastered"
+        else:
+            # 单边完成封顶 0.72，必须同时具备主动验证与关联笔记才能自动进入 mastered
+            base = 0.62 if et in ("dialogue_understood", "note_written", "usable_verified") else min(AUTO_PASSIVE_CAP, round(cur_m + 0.12, 3))
+            next_m = min(AUTO_PASSIVE_CAP, max(cur_m, base))
+            next_st = "learning"
 
     db.update("concepts", "id", concept_id, {"mastery": round(next_m, 3), "status": next_st, "updated": db.now()})
     updated = get_concept(concept_id) or cur

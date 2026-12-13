@@ -148,6 +148,7 @@ export class NotesController {
     folder: curFolder,
    });
    toast(`已自动新建双链笔记：${created.path}`, '□');
+   this.app?.graph?.queuePendingAchievement?.({ name: rawTarget, note_path: created.path, kind: 'note' });
    await this.show(created.path);
   }
  }
@@ -536,12 +537,21 @@ export class NotesController {
                 ['new', '未开始'],
                 ['learning', '学习中'],
                 ['review', '待巩固'],
-                ['mastered', '已掌握'],
+                ['mastered', curSt === 'mastered' ? '已标为学会 ✓' : '标为学会'],
                ]
                 .map(([stVal, stLbl]) => {
                  return `<button type="button" class="btn sm ${curSt === stVal ? 'primary' : 'ghost'}" data-note-state="${stVal}">${stLbl}</button>`;
                 })
                 .join('')}
+               ${(() => {
+                const rawM = note?.frontmatter?.mastery ?? note?.mastery;
+                const fallbackM = { new: 0, learning: 0.35, review: 0.65, mastered: 0.95 }[curSt] ?? 0;
+                const mPct = Math.round(Number(rawM !== undefined && rawM !== null && rawM !== '' ? rawM : fallbackM) * 100);
+                return `<label style="display:inline-flex;align-items:center;gap:6px;margin-left:4px" title="手动调节本篇关联概念的掌握度">
+                 <input type="range" id="noteMasterySlider" min="0" max="100" step="1" value="${mPct}" aria-label="手动调节笔记掌握度滑块" style="width:86px">
+                 <span class="mono tiny kw-num" id="noteMasterySliderVal">${mPct}%</span>
+                </label>`;
+               })()}
               </div>
               <div class="nrs-group">
                <span class="tiny">下次复习${note?.frontmatter?.next_review ? `（${esc(String(note.frontmatter.next_review))}）` : ''}</span>
@@ -1026,6 +1036,7 @@ export class NotesController {
     const saved = await api.put('/api/notes/write', { path: this.currentNote.path, content });
     this._clearUnsavedDraft(saved.path);
     this.currentNote = { ...saved, _savedContent: saved.content || '', _hasUnsavedDraft: false };
+    this.app?.graph?.queuePendingAchievement?.({ name: saved.title || this.currentNote.title || '', note_path: saved.path, kind: 'note' });
     toast(`已保存 ${saved.path}`, '✓');
     await this.show(saved.path);
    } catch {
@@ -1040,16 +1051,17 @@ export class NotesController {
    }
   });
 
-  // P1-1 / P1-2：笔记 4 态掌握度 + 快捷复习 + 想不起出一张草稿卡
+  // 笔记 4 态显式手标掌握度 + 滑块手动调节 + 快捷复习排期 + 想不起出一张草稿卡
   this.root.querySelectorAll('[data-note-state]').forEach((btn) => {
    btn.onclick = async () => {
     if (!this.currentNote) return;
     const stVal = btn.dataset.noteState;
     try {
-     const res = await api.post('/api/notes/review', { path: this.currentNote.path, mastery_state: stVal });
-     if (res?.note) this.currentNote = res.note;
+     const res = await api.post('/api/notes/review', { path: this.currentNote.path, mastery_state: stVal, source: 'notes_manual' });
+     if (res?.note) this.currentNote = { ...this.currentNote, ...res.note };
      else this.currentNote.frontmatter = { ...(this.currentNote.frontmatter || {}), status: stVal };
-     toast(`笔记状态已改为：${btn.textContent.trim()}`, '✓');
+     window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+     toast(`已手动标定：${btn.textContent.trim()}`, '✓');
      this.render();
     } catch {
      this.currentNote.frontmatter = { ...(this.currentNote.frontmatter || {}), status: stVal };
@@ -1062,6 +1074,29 @@ export class NotesController {
      this.render();
     }
    };
+  });
+
+  const noteSlider = this.root.querySelector('#noteMasterySlider');
+  const noteSliderVal = this.root.querySelector('#noteMasterySliderVal');
+  noteSlider?.addEventListener('input', () => {
+   if (noteSliderVal) noteSliderVal.textContent = `${noteSlider.value}%`;
+  });
+  noteSlider?.addEventListener('change', async () => {
+   if (!this.currentNote) return;
+   const pct = Math.max(0, Math.min(100, Number(noteSlider.value || 0)));
+   try {
+    const res = await api.post('/api/notes/review', {
+     path: this.currentNote.path,
+     mastery: Number((pct / 100).toFixed(2)),
+     source: 'notes_slider',
+    });
+    if (res?.note) this.currentNote = { ...this.currentNote, ...res.note };
+    window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+    toast(`已手动调节本篇掌握度为 ${pct}%`, '✓');
+    this.render();
+   } catch (e) {
+    toast(e?.message || '保存掌握度失败', '✕');
+   }
   });
 
   this.root.querySelectorAll('[data-note-days]').forEach((btn) => {
@@ -1347,6 +1382,7 @@ export class NotesController {
     body: `# ${title}\n\n`,
    });
    this.inlineNoteTargetFolder = null;
+   this.app?.graph?.queuePendingAchievement?.({ name: title, note_path: created.path, kind: 'note' });
    toast(`已在 ${folder || '根目录'} 新建笔记`, '✓');
    await this.show(created.path);
   };
@@ -1499,6 +1535,7 @@ export class NotesController {
         body: `# ${title}\n\n`,
        });
        close();
+       this.app?.graph?.queuePendingAchievement?.({ name: title, note_path: created.path, kind: 'note' });
        await this.show(created.path);
       } catch {
        const cleanName = title.endsWith('.md') ? title : `${title}.md`;

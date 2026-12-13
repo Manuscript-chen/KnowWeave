@@ -696,9 +696,26 @@ def interleave(body: InterleaveIn):
 
 
 # ---------------------------------------------------------------- 计划 / 推荐 / 周报
+def _apply_manual_uncheck_guard(plan_obj: dict[str, Any], *, recalc: bool = True) -> dict[str, Any]:
+    """保留用户显式取消勾选的任务块状态，防止练习块在当日作答后刷新回弹为已完成。"""
+    blocks = plan_obj.get("blocks") or []
+    changed = False
+    for b in blocks:
+        if isinstance(b, dict) and b.get("manual_unchecked") and b.get("done"):
+            b["done"] = False
+            changed = True
+    if changed and recalc:
+        plan_obj["progress"] = planner._progress(
+            blocks,
+            today_minutes=int(plan_obj.get("today_minutes") or 0),
+            actual_explore=plan_obj.get("actual_explore"),
+        )
+    return plan_obj
+
+
 @router.get("/plan")
 def plan(date: str | None = None, regenerate: bool = False):
-    return planner.daily_plan(date, regenerate)
+    return _apply_manual_uncheck_guard(planner.daily_plan(date, regenerate))
 
 
 class CompleteIn(BaseModel):
@@ -709,7 +726,27 @@ class CompleteIn(BaseModel):
 
 @router.post("/plan/complete")
 def plan_complete(body: CompleteIn):
-    return planner.complete_block(body.date, body.index, body.done)
+    try:
+        plan_obj = planner.complete_block(body.date, body.index, body.done)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    blocks = plan_obj.get("blocks") or []
+    if 0 <= body.index < len(blocks) and isinstance(blocks[body.index], dict):
+        blk = blocks[body.index]
+        if not body.done:
+            blk["manual_unchecked"] = True
+            blk["done"] = False
+        else:
+            blk.pop("manual_unchecked", None)
+            blk["done"] = True
+        _apply_manual_uncheck_guard(plan_obj, recalc=False)
+        plan_obj["progress"] = planner._progress(
+            blocks,
+            today_minutes=int(plan_obj.get("today_minutes") or 0),
+            actual_explore=plan_obj.get("actual_explore"),
+        )
+        planner._save_plan(plan_obj)
+    return plan_obj
 
 
 class PlanAdjustIn(BaseModel):
@@ -724,7 +761,7 @@ class PlanAdjustIn(BaseModel):
 @router.post("/plan/adjust")
 def plan_adjust(body: PlanAdjustIn):
     try:
-        return planner.adjust_plan(
+        res = planner.adjust_plan(
             body.action,
             target=body.target,
             minutes=body.minutes,
@@ -732,6 +769,9 @@ def plan_adjust(body: PlanAdjustIn):
             date=body.date,
             session_id=body.session_id,
         )
+        if isinstance(res, dict) and isinstance(res.get("plan"), dict):
+            _apply_manual_uncheck_guard(res["plan"])
+        return res
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
 
@@ -745,7 +785,9 @@ class InsertPrereqIn(BaseModel):
 @router.post("/plan/insert-prereq")
 def plan_insert_prereq(body: InsertPrereqIn):
     try:
-        plan_obj = planner.insert_prereq_block(body.concept, anchor_name=body.anchor_name, date=body.date, auto=False)
+        plan_obj = _apply_manual_uncheck_guard(
+            planner.insert_prereq_block(body.concept, anchor_name=body.anchor_name, date=body.date, auto=False)
+        )
         return {"ok": True, "plan": plan_obj}
     except ValueError as e:
         raise HTTPException(400, str(e)) from None

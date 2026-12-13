@@ -11,7 +11,7 @@ let memF64 = null;
 async function ensureWasm() {
   if (wasmExports) return true;
   try {
-    const wasmUrl = new URL('../wasm/physics.wasm', self.location.href);
+    const wasmUrl = new URL('../wasm/physics.wasm?v=84', self.location.href);
     const res = await fetch(wasmUrl);
     if (!res.ok) return false;
     const bytes = await res.arrayBuffer();

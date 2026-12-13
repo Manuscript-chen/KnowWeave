@@ -9,6 +9,7 @@ import { ICONS } from './icons.js?v=84';
 
 const REL_LABEL = {
  note_link: '笔记索引',
+ relates: '同标签',
  prereq: '前置',
  extend: '延伸',
  similar: '相似',
@@ -18,6 +19,19 @@ const REL_LABEL = {
  idea: '思想归属',
  part: '组成',
 };
+
+const GRAPH_PENDING_ACHIEVE_KEY = 'kw_graph_pending_achieve_v1';
+
+function formatAttributionLabel(src, hasDebt = false, status = '') {
+ if (hasDebt || src === 'wrong_debt') return '错题回落待巩固';
+ if (src === 'dual_evidence') return '双证据已掌握';
+ if (src === 'graph_drawer_slider' || src === 'notes_slider') return '滑块手动标定';
+ if (src === 'graph_drawer_button' || src === 'notes_manual' || src === 'ui_manual' || src === 'user_manual') {
+  return status === 'mastered' ? '手动标为学会' : '手动标定';
+ }
+ if (src === 'auto_passive') return '自动评估（浏览封顶 72%）';
+ return status === 'mastered' ? '已掌握' : '自动评估（浏览封顶 72%）';
+}
 
 function cleanGraphSubject(raw) {
  const s = String(raw || '通用')
@@ -79,6 +93,9 @@ export class GraphController {
   this.overlayEditing = false;
   this.overlayData = null;
   this._celebrations = [];
+  this._knownNodeIds = null;
+  this._pendingAchieve = null;
+  this._achieveTimer = 0;
   this.viewMode = 'graph'; // graph | list
   this.gridMode = 'dots'; // dots | grid
   this.collapsedSubjects = false;
@@ -190,13 +207,13 @@ export class GraphController {
      </div>
     </div>
 
-    <div class="graph-zoom-ctrl">
+    <div class="graph-zoom-ctrl" ${this.viewMode === 'list' ? 'style="display:none"' : ''}>
      <button type="button" class="icon-btn" id="btnGraphZoomIn" title="放大">${ICONS.plus}</button>
      <button type="button" class="icon-btn" id="btnGraphZoomOut" title="缩小"><svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M4.5 10h11"/></svg></button>
      <button type="button" class="icon-btn" id="btnGraphZoomFit" title="适应视图">${ICONS.expandWin}</button>
     </div>
 
-    <div class="graph-legend-box" id="graphLegendBox">
+    <div class="graph-legend-box" id="graphLegendBox" ${this.viewMode === 'list' ? 'style="display:none"' : ''}>
      <button type="button" class="graph-legend-toggle" id="btnGraphLegendToggle" data-open-dir="up" aria-expanded="false" title="查看节点状态图例">
       <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2.2" fill="currentColor" stroke="none"/></svg>
       <span>图例</span>
@@ -212,7 +229,8 @@ export class GraphController {
       <span class="tiny mono hide-on-mobile" id="wasmBadge" style="opacity:0.65"></span>
      </div>
     </div>
-    <div class="graph-list-layer hidden" id="graphListLayer"></div>
+    <div class="graph-list-layer ${this.viewMode === 'list' ? '' : 'hidden'}" id="graphListLayer"></div>
+    <div class="graph-achieve-toast hidden" id="graphAchievementBadge" role="status" aria-live="polite"></div>
     <div class="graph-note-overlay" id="graphNoteOverlay" style="display:none"></div>
     <div class="graph-drawer-backdrop hidden" id="graphDrawerBackdrop"></div>
     <div class="graph-drawer" id="graphDrawer" style="display:none"></div>
@@ -242,6 +260,10 @@ export class GraphController {
   if (this._interactTimer) {
    clearTimeout(this._interactTimer);
    this._interactTimer = 0;
+  }
+  if (this._achieveTimer) {
+   clearTimeout(this._achieveTimer);
+   this._achieveTimer = 0;
   }
   if (this._ro) {
    this._ro.disconnect();
@@ -308,13 +330,94 @@ export class GraphController {
   return false;
  }
 
- async reloadData() {
+ _isReducedMotion() {
+  const motion = Number(document.documentElement.dataset.motion ?? 2);
+  return motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+ }
+
+ queuePendingAchievement(info) {
+  if (!info) return;
+  const payload = {
+   id: String(info.id || ''),
+   name: String(info.name || ''),
+   note_path: String(info.note_path || ''),
+   kind: String(info.kind || 'unlock'),
+   ts: Date.now(),
+  };
+  this._pendingAchieve = payload;
+  try {
+   sessionStorage.setItem(GRAPH_PENDING_ACHIEVE_KEY, JSON.stringify(payload));
+  } catch {}
+ }
+
+ _consumePendingAchievement() {
+  let pending = this._pendingAchieve;
+  this._pendingAchieve = null;
+  if (!pending) {
+   try {
+    const raw = sessionStorage.getItem(GRAPH_PENDING_ACHIEVE_KEY);
+    if (raw) pending = JSON.parse(raw);
+   } catch {}
+  }
+  try {
+   sessionStorage.removeItem(GRAPH_PENDING_ACHIEVE_KEY);
+  } catch {}
+  if (!pending || (pending.ts && Date.now() - Number(pending.ts) > 120000)) return null;
+  return pending;
+ }
+
+ _findNodeByRef(ref) {
+  if (!ref) return null;
+  return (
+   (ref.id && this.byId.get(ref.id)) ||
+   (ref.note_path && this.nodes.find((n) => n.note_path === ref.note_path)) ||
+   (ref.name && this.nodes.find((n) => String(n.name || '').toLowerCase() === String(ref.name).toLowerCase())) ||
+   null
+  );
+ }
+
+ _syncRawNodeMastery(node) {
+  const rawMatch = (this._rawGraphData?.nodes || []).find((x) => x.id === node?.id);
+  if (!rawMatch || !node) return;
+  rawMatch.status = node.status;
+  rawMatch.mastery = node.mastery;
+  rawMatch.has_debt = node.has_debt;
+  rawMatch.decay_reason = node.decay_reason;
+  rawMatch.manual_override_active = node.manual_override_active;
+  rawMatch.attribution_source = node.attribution_source;
+ }
+
+ async reloadData({ celebrateTarget = null, celebrateKind = 'unlock' } = {}) {
   if (isMobileUnconfigured()) {
    await hydrateSyncedBundleToMemory().catch(() => null);
   }
+  const prevActiveIds = this._knownNodeIds ? new Set(this._knownNodeIds) : null;
   const data = await api.get('/api/graph?auto_sync=1').catch(() => ({ nodes: [], links: [], subjects: [] }));
   this._rawGraphData = data || { nodes: [], links: [], subjects: [] };
-  await this._rebuildFromRaw({ animateEntrance: true });
+  await this._rebuildFromRaw({ animateEntrance: !celebrateTarget });
+
+  const allRaw = this._rawGraphData.nodes || [];
+  let hitNode = null;
+  let kind = celebrateKind;
+  if (celebrateTarget) {
+   hitNode = this._findNodeByRef(celebrateTarget);
+  } else {
+   const pending = this._consumePendingAchievement();
+   if (pending) {
+    kind = pending.kind || 'note';
+    hitNode = this._findNodeByRef(pending);
+   } else if (prevActiveIds && prevActiveIds.size > 0) {
+    const newlyUnlocked = this.nodes.find((n) => this._isActiveKnowledgeNode(n) && !prevActiveIds.has(n.id));
+    if (newlyUnlocked) {
+     hitNode = newlyUnlocked;
+     kind = newlyUnlocked.kind === 'note' || newlyUnlocked.source_kind === 'note' || newlyUnlocked.note_path ? 'note' : 'unlock';
+    }
+   }
+  }
+  this._knownNodeIds = new Set(allRaw.filter((n) => this._isActiveKnowledgeNode(n)).map((n) => n.id));
+  if (hitNode) {
+   this._triggerNodeAchievement(hitNode, kind);
+  }
  }
 
  async _rebuildFromRaw({ animateEntrance = false } = {}) {
@@ -495,7 +598,7 @@ export class GraphController {
   }
   const isMob = (window.innerWidth || 1280) <= 860;
   const motion = Number(document.documentElement.dataset.motion ?? 2);
-  const reduced = motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  const reduced = this._isReducedMotion();
   if (animateEntrance && !isMob && !reduced && motion >= 2 && this.nodes.length <= 160) {
    const anchor = this.nodes.find((n) => n.source_kind === 'note' || n.status === 'learning') || this.nodes[0];
    const ax = anchor?.x || 0;
@@ -524,7 +627,7 @@ export class GraphController {
   let pending = 0;
   for (const n of concepts) {
    const m = Number(n.mastery || 0);
-   if (n.status === 'mastered' || m >= 0.78) mastered++;
+   if (n.status === 'mastered' || m >= 0.8) mastered++;
    else if (n.status === 'learning' || n.status === 'review' || m > 0) active++;
    else pending++;
   }
@@ -550,9 +653,7 @@ export class GraphController {
 
  _animateCountUp(el, fromVal, toVal, suffix = '') {
   if (!el) return;
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  const reduced = motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
-  if (reduced || fromVal === toVal) {
+  if (this._isReducedMotion() || fromVal === toVal) {
    el.textContent = `${toVal}${suffix}`;
    return;
   }
@@ -655,30 +756,62 @@ export class GraphController {
   }
  }
 
- _triggerMasteryCelebration(node) {
+ _triggerNodeAchievement(node, kind = 'unlock') {
   if (!node) return;
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  const reduced = motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  const reduced = this._isReducedMotion();
+  const badgeEl = this.root?.querySelector('#graphAchievementBadge');
+  if (badgeEl) {
+   const label =
+    kind === 'mastered'
+     ? `★ 已掌握：${node.name}`
+     : kind === 'note'
+     ? `✦ 新笔记入网：${node.name}`
+     : `✦ 解锁新概念：${node.name}`;
+   badgeEl.textContent = label;
+   badgeEl.dataset.achievementKind = kind;
+   badgeEl.dataset.nodeId = String(node.id || '');
+   badgeEl.dataset.reducedMotion = reduced ? '1' : '0';
+   badgeEl.classList.remove('hidden', 'is-mastered', 'is-unlock', 'is-reduced', 'is-show');
+   badgeEl.classList.add(kind === 'mastered' ? 'is-mastered' : 'is-unlock');
+   if (reduced) badgeEl.classList.add('is-reduced');
+   void badgeEl.offsetWidth;
+   badgeEl.classList.add('is-show');
+   if (this._achieveTimer) clearTimeout(this._achieveTimer);
+   this._achieveTimer = setTimeout(() => {
+    badgeEl.classList.remove('is-show');
+    badgeEl.classList.add('hidden');
+    this._achieveTimer = 0;
+   }, 2800);
+  }
   if (reduced) return;
   const now = performance.now();
-  // 节点变为已掌握：连线用尺规描边 480ms inOutQuad 逐条画出（间隔 60ms），不用粒子飞散
   const isMob = (window.innerWidth || 1280) <= 860;
+  const colorKind = kind === 'mastered' ? 'ok' : 'accent';
   const directLinks = this.links.filter((l) => l.src === node.id || l.dst === node.id).slice(0, isMob ? 6 : 12);
   directLinks.forEach((l, idx) => {
    this._edgeDrawAnims.push({
     link: l,
     fromNodeId: node.id,
-    startMs: now + idx * 60,
+    startMs: now + idx * 55,
     durationMs: 480,
+    colorKind,
    });
   });
   this._celebrations.push({
    node,
    startMs: now,
-   durationMs: 560,
+   durationMs: 900,
+   colorKind,
   });
-  node._visScale = 1.18;
+  node._visScale = 1.24;
+  if (this.viewMode === 'graph' && Number.isFinite(node.x) && Number.isFinite(node.y)) {
+   this._glideCameraTo(node.x, node.y, Math.max(this.cam.k, 0.88));
+  }
   this.requestRender();
+ }
+
+ _triggerMasteryCelebration(node) {
+  this._triggerNodeAchievement(node, 'mastered');
  }
 
  // 选中一个节点时，计算从主干到该节点的唯一细线路径（220ms 描出）
@@ -735,8 +868,7 @@ export class GraphController {
      if (badge) badge.textContent = this.wasmActive ? '高速布局' : '平滑布局';
      const positions = ev.data.positions || [];
      if (morph) {
-      const reduced = Number(document.documentElement.dataset.motion ?? 2) === 0
-       || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+      const reduced = this._isReducedMotion();
       positions.forEach(([x, y], i) => {
        const nd = this.nodes[i];
        if (!nd) return;
@@ -1295,11 +1427,12 @@ export class GraphController {
    }
    ctx.restore();
 
-   // 边缘轻柔径向渐隐（1 次 GPU 渐变替代逐点 Math.hypot）
+   // 边缘轻柔径向渐隐（同背景色零透明度过渡，彻底杜绝黑边暗角迷雾）
    ctx.save();
+   const [br, bg, bb] = C.bgRgb || (isDark ? [18, 19, 23] : [249, 249, 246]);
    const vig = ctx.createRadialGradient(w * 0.5, h * 0.5, Math.min(w, h) * 0.24, w * 0.5, h * 0.5, Math.hypot(w, h) * 0.56);
-   vig.addColorStop(0, 'rgba(0,0,0,0)');
-   vig.addColorStop(1, C.bg);
+   vig.addColorStop(0, `rgba(${br}, ${bg}, ${bb}, 0)`);
+   vig.addColorStop(1, `rgba(${br}, ${bg}, ${bb}, 1)`);
    ctx.globalAlpha = 0.72;
    ctx.fillStyle = vig;
    ctx.fillRect(0, 0, w, h);
@@ -1352,10 +1485,11 @@ export class GraphController {
    ctx.lineTo(w, sy);
   }
   ctx.stroke();
-  // 边缘径向渐隐遮罩
+  // 边缘同底色径向渐隐（零黑边迷雾）
+  const [br, bg, bb] = C.bgRgb || (isDark ? [18, 19, 23] : [249, 249, 246]);
   const vig = ctx.createRadialGradient(w * 0.5, h * 0.5, Math.min(w, h) * 0.28, w * 0.5, h * 0.5, Math.hypot(w, h) * 0.54);
-  vig.addColorStop(0, 'rgba(0,0,0,0)');
-  vig.addColorStop(1, C.bg);
+  vig.addColorStop(0, `rgba(${br}, ${bg}, ${bb}, 0)`);
+  vig.addColorStop(1, `rgba(${br}, ${bg}, ${bb}, 1)`);
   ctx.globalAlpha = 0.82;
   ctx.fillStyle = vig;
   ctx.fillRect(0, 0, w, h);
@@ -1493,6 +1627,7 @@ export class GraphController {
     C.inkRgb = hexToRgbTuple(C.ink);
     C.ink3Rgb = hexToRgbTuple(C.ink3);
     C.accentRgb = hexToRgbTuple(C.accent);
+    C.bgRgb = hexToRgbTuple(C.bg);
    }
 
    this._stepLivePhysics();
@@ -1590,7 +1725,7 @@ export class GraphController {
    const masteryColor = (n) => {
     if (n.kind === 'idea') return C.idea;
     const m = Number(n.mastery || 0);
-    if (n.status === 'mastered' || m >= 0.78) return C.ok;
+    if (n.status === 'mastered' || m >= 0.8) return C.ok;
     if (n.status === 'review' || m >= 0.45) return C.warn;
     if (n.status === 'learning' || m > 0) return C.accent;
     return C.ink3;
@@ -1641,9 +1776,10 @@ export class GraphController {
      const sCol = subjColor(subj);
 
      ctx.save();
+     const [sr, sg, sb] = hexToRgbTuple(sCol);
      const grad = ctx.createRadialGradient(sx, sy, screenR * 0.08, sx, sy, screenR);
-     grad.addColorStop(0, sCol);
-     grad.addColorStop(1, 'transparent');
+     grad.addColorStop(0, `rgba(${sr}, ${sg}, ${sb}, 1)`);
+     grad.addColorStop(1, `rgba(${sr}, ${sg}, ${sb}, 0)`);
      ctx.globalAlpha = k < 0.65 ? (denseSubjects ? 0.055 : 0.085) : 0.05;
      ctx.fillStyle = grad;
      ctx.beginPath();
@@ -1997,7 +2133,7 @@ export class GraphController {
      const ey = ((fromA ? l.b.y : l.a.y) - camY) * k + halfH;
      const fadeOut = nowPerf > a.startMs + a.durationMs ? Math.max(0, 1 - (nowPerf - a.startMs - a.durationMs) / 260) : 1;
      ctx.save();
-     ctx.strokeStyle = C.ok;
+     ctx.strokeStyle = a.colorKind === 'accent' ? C.accent : C.ok;
      ctx.lineWidth = 2.0;
      ctx.globalAlpha = 0.9 * fadeOut;
      ctx.beginPath();
@@ -2042,13 +2178,22 @@ export class GraphController {
      const cx = (cb.node.x - camX) * k + halfW;
      const cy = (cb.node.y - camY) * k + halfH;
      const baseR = Math.max(7, Math.min(14, (cb.node.r * 0.72 + 1.2) * k));
+     const ringCol = cb.colorKind === 'accent' ? C.accent : C.ok;
      ctx.save();
-     ctx.strokeStyle = C.ok;
-     ctx.globalAlpha = (1 - p) * 0.72;
-     ctx.lineWidth = 1.5;
+     ctx.strokeStyle = ringCol;
+     ctx.globalAlpha = (1 - p) * 0.82;
+     ctx.lineWidth = 1.9;
      ctx.beginPath();
-     ctx.arc(cx, cy, baseR + easeOut * 18, 0, Math.PI * 2);
+     ctx.arc(cx, cy, baseR + easeOut * 22, 0, Math.PI * 2);
      ctx.stroke();
+     if (p < 0.78) {
+      const p2 = p / 0.78;
+      ctx.globalAlpha = (1 - p2) * 0.48;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, baseR + 4 + (1 - Math.pow(1 - p2, 2)) * 12, 0, Math.PI * 2);
+      ctx.stroke();
+     }
      ctx.restore();
     }
    }
@@ -2290,7 +2435,7 @@ export class GraphController {
     ${entries
      .map(([subj, arr]) => {
       const expanded = !this.collapsedSubjects || this.expandedSubjects.has(subj) || entries.length <= 3;
-      const masteredCnt = arr.filter((x) => x.status === 'mastered' || (x.mastery || 0) >= 0.78).length;
+      const masteredCnt = arr.filter((x) => x.status === 'mastered' || (x.mastery || 0) >= 0.8).length;
       return `<section class="kw-gtree-group ${expanded ? 'is-open' : ''}" data-gt-subj="${esc(subj)}">
        <button type="button" class="kw-gtree-hd" data-gt-toggle="${esc(subj)}" aria-expanded="${expanded ? 'true' : 'false'}">
         <span class="kw-gtree-chev" aria-hidden="true">${ICONS.chevDown}</span>
@@ -2478,6 +2623,10 @@ export class GraphController {
    return needle.length >= 2 && hay.includes(needle);
   });
 
+  const mPct = Math.round(Number(node.mastery || 0) * 100);
+  const initAttrLbl = formatAttributionLabel(node.attribution_source, Boolean(node.has_debt), node.status);
+  const attrChipCls = node.has_debt ? 'warn' : node.status === 'mastered' ? 'ok' : node.manual_override_active ? 'accent' : '';
+
   drawer.innerHTML = `
    <div class="row-between kw-gd-head">
     <b style="font-size:15.5px">${renderInlineMath(node.name || '')}</b>
@@ -2486,19 +2635,37 @@ export class GraphController {
    <div class="kw-gd-body">
     <div style="display:flex;gap:6px;margin:8px 0;flex-wrap:wrap">
      <span class="chip accent">${esc(node.subject || '通用')}</span>
-     <span class="chip kw-num">${esc({ new: '未开始', learning: '学习中', review: '待巩固', mastered: '已掌握' }[node.status] || node.status)} · ${Math.round((node.mastery || 0) * 100)}%</span>
+     <span class="chip kw-num" id="graphDrawerStatusChip">${esc({ new: '未开始', learning: '学习中', review: '待巩固', mastered: '已掌握' }[node.status] || node.status)} · ${mPct}%</span>
+     <span class="chip ${attrChipCls}" id="graphDrawerAttrBadge">${esc(initAttrLbl)}</span>
      ${node._degree === 0 ? '<span class="chip warn">孤立节点</span>' : ''}
      ${node.note_path ? `<button type="button" class="chip ok" id="btnDrawerSourceNote" style="cursor:pointer" title="跳回来源笔记">来源：${esc(node.note_path.split('/').pop())} →</button>` : node.source_kind === 'kb' ? '<span class="chip idea">已关联知识库</span>' : ''}
     </div>
-    <div style="display:flex;gap:4px;flex-wrap:wrap;margin:6px 0 10px">
-     ${[
-      ['new', '未开始', 0.0],
-      ['learning', '学习中', 0.35],
-      ['review', '待巩固', 0.65],
-      ['mastered', '已掌握', 0.95],
-     ]
-      .map(([st, lbl, val]) => `<button type="button" class="btn sm ${node.status === st ? 'on' : 'ghost'}" data-set-node-st="${st}" data-set-node-m="${val}">${lbl}</button>`)
-      .join('')}
+    <div class="kw-mastery-slider-box">
+     <div class="row-between" style="gap:6px;margin-bottom:6px">
+      <span class="tiny">手动调节掌握度</span>
+      <div style="display:flex;align-items:center;gap:6px">
+       <b class="mono kw-num" id="graphMasterySliderVal" style="font-size:12.5px">${mPct}%</b>
+       <button type="button" class="btn sm ${node.status === 'mastered' ? 'on' : 'primary'}" id="btnMarkConceptMastered" title="显式手标为已掌握（立即生效，后续错题仍温和回调提醒）">${node.status === 'mastered' ? '已标为学会 ✓' : '标为学会'}</button>
+      </div>
+     </div>
+     <input type="range" id="graphMasterySlider" min="0" max="100" step="1" value="${mPct}" aria-label="手动调节掌握度滑块" style="width:100%">
+     <div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:8px">
+      ${[
+       ['new', '未开始', 0.0],
+       ['learning', '学习中', 0.35],
+       ['review', '待巩固', 0.65],
+       ['mastered', '已掌握', 0.95],
+      ]
+       .map(([st, lbl, val]) => `<button type="button" class="btn sm ${node.status === st ? 'on' : 'ghost'}" data-set-node-st="${st}" data-set-node-m="${val}">${lbl}</button>`)
+       .join('')}
+     </div>
+    </div>
+    <div id="graphMasteryAttribution" class="kw-mastery-attr-box">
+     ${
+      node.has_debt && node.decay_reason
+       ? `<div class="kw-mastery-debt-box"><b>错题回落提醒：</b>${esc(node.decay_reason)}</div>`
+       : `<div class="tiny" style="color:var(--ink-2)">双轨归因：${esc(initAttrLbl)}</div>`
+     }
     </div>
     <p class="muted" style="font-size:13px;margin:6px 0 12px">${renderInlineMath(String(node.summary || '暂无概念摘要').replace(/<\/?[a-z][^>]*>/gi, ''))}</p>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
@@ -2540,8 +2707,7 @@ export class GraphController {
    </div>
   `;
 
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  const reduced = motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  const reduced = this._isReducedMotion();
   if (wasHidden && !reduced) {
    const dr = drawer.getBoundingClientRect();
    const dx = isMob ? 0 : Math.max(-280, Math.min(280, originX - (dr.left - stageR.left + dr.width * 0.5)));
@@ -2582,30 +2748,112 @@ export class GraphController {
   drawer.querySelector('#btnDrawerSourceNote')?.addEventListener('click', () => {
    if (node.note_path) this.app.openNoteByPath(node.note_path);
   });
+  const applyManualOverride = async ({ mastery, status = null, source = 'graph_drawer_button', reason = '', labelText = '' }) => {
+   const prevSt = node.status;
+   let res;
+   try {
+    res = await api.put(`/api/graph/concepts/${encodeURIComponent(node.id)}/mastery`, {
+     mastery,
+     ...(status ? { status } : {}),
+     source,
+     reason,
+    });
+   } catch (err) {
+    toast(err.message || '保存掌握度失败，请检查网络连接', '✕');
+    return;
+   }
+   const req = res?.mastery_requirements || {};
+   node.status = res?.status || status || (mastery >= 0.8 ? 'mastered' : mastery > 0 ? 'learning' : 'new');
+   node.mastery = res?.mastery !== undefined ? Number(res.mastery) : mastery;
+   node.has_debt = Boolean(req.has_debt);
+   node.decay_reason = String(req.decay_reason || '');
+   node.manual_override_active = req.manual_override_active !== undefined ? Boolean(req.manual_override_active) : true;
+   node.attribution_source = String(req.attribution_source || res?.attribution_source || source);
+   this._syncRawNodeMastery(node);
+   this.updateMasteryHud();
+   if (this.viewMode === 'list') this.renderListView();
+   this.requestRender();
+   window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+   if (node.status === 'mastered' && prevSt !== 'mastered') {
+    this._triggerNodeAchievement(node, 'mastered');
+   } else {
+    toast(labelText || `已手动调整 ${node.name} 掌握度为 ${Math.round(node.mastery * 100)}%`, '✓');
+   }
+   this.renderDrawer(node);
+  };
+
+  drawer.querySelector('#btnMarkConceptMastered')?.addEventListener('click', () => {
+   applyManualOverride({
+    mastery: 0.95,
+    status: 'mastered',
+    source: 'graph_drawer_button',
+    reason: '用户点击标为学会',
+    labelText: `已手动标为学会：${node.name}`,
+   });
+  });
+
+  const sliderEl = drawer.querySelector('#graphMasterySlider');
+  const sliderValEl = drawer.querySelector('#graphMasterySliderVal');
+  sliderEl?.addEventListener('input', () => {
+   if (sliderValEl) sliderValEl.textContent = `${sliderEl.value}%`;
+  });
+  sliderEl?.addEventListener('change', () => {
+   const pctVal = Math.max(0, Math.min(100, Number(sliderEl.value || 0)));
+   applyManualOverride({
+    mastery: Number((pctVal / 100).toFixed(2)),
+    status: null,
+    source: 'graph_drawer_slider',
+    reason: `用户通过滑块调整掌握度至 ${pctVal}%`,
+    labelText: `已手动调节 ${node.name} 掌握度至 ${pctVal}%`,
+   });
+  });
+
   drawer.querySelectorAll('[data-set-node-st]').forEach((b) => {
-   b.onclick = async () => {
-    const prevSt = node.status;
+   b.onclick = () => {
     const st = b.dataset.setNodeSt;
     const m = Number(b.dataset.setNodeM || 0);
-    try {
-     await api.put(`/api/graph/concepts/${encodeURIComponent(node.id)}/mastery`, { mastery: m, status: st });
-    } catch (err) {
-     toast(err.message || '保存掌握度失败，请检查网络连接', '✕');
-     return;
-    }
-    node.status = st;
-    node.mastery = m;
-    this.updateMasteryHud();
-    if (st === 'mastered' && prevSt !== 'mastered') {
-     this._triggerMasteryCelebration(node);
-     const stats = this._computeMasteryStats();
-     toast(`✦ 点亮 ${node.name}！已掌握 ${stats.mastered}/${stats.total} (${stats.pctText})`, '★', 3400);
-    } else {
-     toast(`已把 ${node.name} 标为：${b.textContent.trim()}`, '✓');
-    }
-    this.renderDrawer(node);
+    applyManualOverride({
+     mastery: m,
+     status: st,
+     source: 'graph_drawer_button',
+     reason: `用户手动设为${b.textContent.trim()}`,
+     labelText: `已把 ${node.name} 标为：${b.textContent.trim()}`,
+    });
    };
   });
+
+  // 异步拉取双轨行为事件与错题回落归因（仅真实概念节点）
+  if (!String(node.id || '').startsWith('note_')) {
+   const targetId = node.id;
+   api
+    .get(`/api/graph/concepts/${encodeURIComponent(targetId)}/events`)
+    .then((evData) => {
+     if (this.selected?.id !== targetId) return;
+     const req = evData?.mastery_requirements;
+     if (!req) return;
+     node.has_debt = Boolean(req.has_debt);
+     node.decay_reason = String(req.decay_reason || '');
+     node.manual_override_active = Boolean(req.manual_override_active);
+     node.attribution_source = String(req.attribution_source || '');
+     this._syncRawNodeMastery(node);
+     const attrLbl = formatAttributionLabel(req.attribution_source, Boolean(req.has_debt), node.status);
+     const badge = drawer.querySelector('#graphDrawerAttrBadge');
+     if (badge) {
+      badge.textContent = attrLbl;
+      badge.className = `chip ${req.has_debt ? 'warn' : node.status === 'mastered' ? 'ok' : req.manual_override_active ? 'accent' : ''}`;
+     }
+     const box = drawer.querySelector('#graphMasteryAttribution');
+     if (box) {
+      const debtHTML = req.has_debt && req.decay_reason
+       ? `<div class="kw-mastery-debt-box"><b>错题回落原因：</b>${esc(req.decay_reason)}</div>`
+       : '';
+      const evLine = `自动双证据：理解/测验 ${req.active_verified ? '✓ 已通过' : '○ 待验证'} · 关联笔记 ${req.note_written ? '✓ 已沉淀' : '○ 待补充'}`;
+      const srcLine = `归因来源：${attrLbl}${req.behavior_stage ? `（${req.behavior_stage}）` : ''}`;
+      box.innerHTML = `${debtHTML}<div class="tiny" style="color:var(--ink-2);line-height:1.55">${esc(srcLine)}<br>${esc(evLine)}</div>`;
+     }
+    })
+    .catch(() => {});
+  }
   drawer.querySelector('#btnNodeForgotCard')?.addEventListener('click', async () => {
    const draftItem = {
     kind: 'card',
@@ -2776,12 +3024,13 @@ export class GraphController {
    });
    await api.put(`/api/graph/concepts/${encodeURIComponent(node.id)}`, { note_path: created.path }).catch(() => {});
    toast(`已转存为个人笔记：${created.path}`, '✓');
-   await this.reloadData();
+   await this.reloadData({ celebrateTarget: { id: node.id, name: node.name, note_path: created.path }, celebrateKind: 'note' });
    const updatedNode = this.byId.get(node.id) || node;
    await this.openNoteOverlay(updatedNode);
   });
   overlay.querySelector('#btnGnoSaveNote')?.addEventListener('click', async () => {
    const txt = overlay.querySelector('#gnoEditArea')?.value || '';
+   let savedPath = src.path || '';
    if (src.kind === 'note' && src.path) {
     await api.put('/api/notes/write', { path: src.path, content: txt });
     toast(`已保存笔记并同步更新知识脉络`, '✓');
@@ -2792,10 +3041,11 @@ export class GraphController {
      folder,
      body: txt,
     });
+    savedPath = created.path || '';
     await api.put(`/api/graph/concepts/${encodeURIComponent(node.id)}`, { note_path: created.path }).catch(() => {});
     toast(`已新建节点笔记并连入知识脉络：${created.path}`, '✓');
    }
-   await this.reloadData();
+   await this.reloadData({ celebrateTarget: { id: node.id, name: node.name, note_path: savedPath }, celebrateKind: 'note' });
    const updatedNode = this.byId.get(node.id) || node;
    this.selected = updatedNode;
    await this.openNoteOverlay(updatedNode);
@@ -2831,10 +3081,10 @@ export class GraphController {
      if (!name) return;
      const subject = mRoot.querySelector('#gcSubj').value.trim() || '通用';
      const summary = mRoot.querySelector('#gcSum').value.trim();
-     await api.post('/api/graph/concepts', { name, subject, summary, status: 'learning' });
+     const created = await api.post('/api/graph/concepts', { name, subject, summary, status: 'learning' });
      close();
-     await this.reloadData();
-     toast(`已添加概念：${name}`, '○');
+     await this.reloadData({ celebrateTarget: { id: created?.id, name }, celebrateKind: 'unlock' });
+     window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
     };
    },
   });

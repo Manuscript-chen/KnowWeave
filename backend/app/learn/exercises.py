@@ -1140,6 +1140,28 @@ def _resolve_concept_ids(names: list[str]) -> list[str]:
     return ids
 
 
+def _concept_has_active_wrong(cid: str) -> bool:
+    """检查指定概念在错题本中是否仍有未毕业错题。"""
+    c = _gcall("get_concept", cid)
+    if not c:
+        return False
+    needles = {str(cid).casefold(), str(c.get("name") or "").strip().casefold()}
+    for a in c.get("aliases") or []:
+        s = str(a or "").strip().casefold()
+        if s:
+            needles.add(s)
+    rows = db.q(
+        "SELECT q.concepts AS concepts FROM wrong_book w "
+        "JOIN questions q ON q.id = w.question_id WHERE COALESCE(w.graduated, 0) = 0"
+    )
+    for r in rows:
+        vals = config.loads(r.get("concepts"), []) or []
+        for v in vals:
+            if str(v or "").strip().casefold() in needles:
+                return True
+    return False
+
+
 async def _wrong_cause(q: dict, answer: str) -> tuple[str, str]:
     from ..harness import assembler
     assembled = assembler.build_scenario_prompt(
@@ -1223,7 +1245,10 @@ async def grade(question_id: str, answer: str, session_id: str | None = None) ->
         feedback = _clean_study_copy(str(data.get("feedback", "")) if isinstance(data, dict) else "", q.get("stem", ""))
 
     cause, reason, wb = None, "", None
+    was_graduated = False
     if correct:
+        wb_before = db.q1("SELECT graduated FROM wrong_book WHERE question_id=?", (q["id"],))
+        was_graduated = bool(wb_before and wb_before.get("graduated"))
         wb = _wb_correct(q["id"])
     else:
         cause, reason = await _wrong_cause(q, answer)
@@ -1233,13 +1258,84 @@ async def grade(question_id: str, answer: str, session_id: str | None = None) ->
     db.insert("attempts", {"id": attempt_id, "question_id": q["id"], "session_id": session_id, "answer": answer,
                            "correct": 1 if correct else 0, "score": score, "feedback": feedback,
                            "cause": cause, "created": db.now()})
-    # 学习信号（掌握度 + 学科能力）并失效本地上下文缓存
+    # 学习信号（学科能力/老虎机）+ 统一经 graph.record_concept_event 写回双轨概念掌握度与错题债务
+    concept_updates: list[dict[str, Any]] = []
+
+    def _append_concept_update(
+        cid_: str,
+        c_name_: str,
+        ev_type: str,
+        ev_res: Any,
+        *,
+        default_has_debt: bool,
+        fallback_reason: str = "",
+    ) -> None:
+        if not isinstance(ev_res, dict):
+            return
+        req = ev_res.get("mastery_requirements") or {}
+        concept_updates.append({
+            "concept_id": cid_,
+            "concept_name": c_name_,
+            "event_type": ev_type,
+            "mastery": ev_res.get("mastery"),
+            "status": ev_res.get("status"),
+            "has_debt": bool(req.get("has_debt", default_has_debt)),
+            "reason": (req.get("decay_reason") or fallback_reason) if ev_type == "wrong_debt" else fallback_reason,
+        })
+
+    newly_graduated = bool(correct and wb and wb.get("graduated") and not was_graduated)
     try:
         from . import learner
         kind = "quiz_correct" if correct else "quiz_wrong"
         cids = _resolve_concept_ids(q["concepts"])
-        for cid in cids or [None]:
-            learner.record_signal(kind, cid, q.get("difficulty", 0.5))
+        if not cids:
+            learner.record_signal(kind, None, q.get("difficulty", 0.5))
+        for cid in cids:
+            c_obj = _gcall("get_concept", cid) or {}
+            c_subj = c_obj.get("subject")
+            c_name = str(c_obj.get("name") or cid)
+            learner.record_signal(kind, concept_id=None, value=q.get("difficulty", 0.5), subject=c_subj)
+            if not correct:
+                ev_res = _gcall(
+                    "record_concept_event",
+                    cid,
+                    "wrong_debt",
+                    {
+                        "source": "exercise_wrong",
+                        "question_id": q["id"],
+                        "cause": cause or "概念不清",
+                        "cause_reason": reason,
+                        "graduate_streak": GRADUATE_STREAK,
+                    },
+                )
+                _append_concept_update(cid, c_name, "wrong_debt", ev_res, default_has_debt=True)
+            elif newly_graduated and not _concept_has_active_wrong(cid):
+                clear_reason = f"错题连续答对 {GRADUATE_STREAK} 次已毕业，自动解除错题债务"
+                ev_res = _gcall(
+                    "record_concept_event",
+                    cid,
+                    "debt_cleared",
+                    {
+                        "source": "exercise_graduated",
+                        "question_id": q["id"],
+                        "reason": clear_reason,
+                    },
+                )
+                _append_concept_update(
+                    cid, c_name, "debt_cleared", ev_res, default_has_debt=False, fallback_reason=clear_reason
+                )
+            else:
+                ev_res = _gcall(
+                    "record_concept_event",
+                    cid,
+                    "quiz_passed",
+                    {
+                        "source": "exercise_correct",
+                        "question_id": q["id"],
+                        "difficulty": q.get("difficulty", 0.5),
+                    },
+                )
+                _append_concept_update(cid, c_name, "quiz_passed", ev_res, default_has_debt=False)
     except Exception as e:  # noqa: BLE001
         log.warning("记录学习信号失败: %s", e)
     try:
@@ -1254,6 +1350,7 @@ async def grade(question_id: str, answer: str, session_id: str | None = None) ->
     return {"question_id": q["id"], "attempt_id": attempt_id, "correct": correct, "score": round(score, 3),
             "feedback": feedback, "expected": q.get("answer", ""), "explanation": q.get("explanation", ""),
             "cause": cause, "cause_reason": reason,
+            "concept_updates": concept_updates,
             "wrong_book": ({"count": wb["count"], "streak": wb["streak"], "graduated": bool(wb["graduated"])}
                            if wb else None)}
 

@@ -31,6 +31,25 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   this._selectedDraftIds = new Set();
  }
 
+ _renderConceptUpdatesHTML(updates = []) {
+  const list = Array.isArray(updates) ? updates.filter((u) => u && (u.event_type === 'wrong_debt' || u.event_type === 'debt_cleared')) : [];
+  if (!list.length) return '';
+  return list
+   .map((u) => {
+    const pct = Math.round(Number(u.mastery || 0) * 100);
+    const isDebt = u.event_type === 'wrong_debt';
+    const stLbl = { new: '未开始', learning: '学习中', review: '待巩固', mastered: '已掌握' }[u.status] || u.status || '';
+    const title = isDebt
+     ? `概念「${u.concept_name || ''}」掌握度已温和回调至 ${pct}%（${stLbl}）`
+     : `概念「${u.concept_name || ''}」错题债务已解除，恢复至 ${pct}%（${stLbl}）`;
+    return `<div class="kw-grade-mastery-note ${isDebt ? 'is-debt' : 'is-cleared'}">
+     <div><b>${esc(title)}</b></div>
+     ${u.reason ? `<div class="tiny" style="margin-top:3px;line-height:1.5">${esc(u.reason)}</div>` : ''}
+    </div>`;
+   })
+   .join('');
+ }
+
  _detectStemLang(text) {
   const s = String(text || '');
   if (!s) return 'zh-CN';
@@ -811,6 +830,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   });
 
   const commitAllDrafts = async () => {
+   let lastNoteDraft = null;
    const renderedCards = Array.from(this.root.querySelectorAll('[data-draft-card]'));
    for (const cardEl of renderedCards) {
     const id = String(cardEl.dataset.draftCard || '');
@@ -818,9 +838,17 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     const target = (this.data.drafts || []).find((x) => String(x.id) === id);
     if (!target) continue;
     const edits = collectDraftEdits(id, target);
+    if (target.kind === 'note') lastNoteDraft = { name: edits?.title || target.payload?.title || target.title };
     if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
    }
+   if (!lastNoteDraft) {
+    const anyNote = (this.data.drafts || []).find((x) => x.kind === 'note');
+    if (anyNote) lastNoteDraft = { name: anyNote.payload?.title || anyNote.title };
+   }
    await api.post('/api/learn/drafts/commit-all', {}).catch(() => {});
+   if (lastNoteDraft?.name) {
+    this.app?.graph?.queuePendingAchievement?.({ name: lastNoteDraft.name, kind: 'note' });
+   }
    const local = this._loadLocalDrafts();
    for (const d of local) {
     if (d.kind === 'card') {
@@ -846,15 +874,20 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    if (!ids.length) return;
    const serverIds = ids.filter((id) => !id.startsWith('ldr_'));
    const localIds = new Set(ids.filter((id) => id.startsWith('ldr_')));
+   let lastNoteDraft = null;
    for (const id of serverIds) {
     const target = (this.data.drafts || []).find((x) => String(x.id) === id);
     if (target) {
      const edits = collectDraftEdits(id, target);
+     if (target.kind === 'note') lastNoteDraft = { name: edits?.title || target.payload?.title || target.title };
      if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
     }
    }
    if (serverIds.length) {
     await api.post('/api/learn/drafts/commit-all', { ids: serverIds });
+    if (lastNoteDraft?.name) {
+     this.app?.graph?.queuePendingAchievement?.({ name: lastNoteDraft.name, kind: 'note' });
+    }
    }
    if (localIds.size) {
     const curLocal = this._loadLocalDrafts();
@@ -971,7 +1004,14 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
      }
     } else {
      if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
-     await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/commit`, {});
+     const committed = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/commit`, {});
+     if (target.kind === 'note') {
+      const noteName = edits?.title || target.payload?.title || target.title || '';
+      const notePath = committed?.result?.path || committed?.path || '';
+      if (noteName || notePath) {
+       this.app?.graph?.queuePendingAchievement?.({ name: noteName, note_path: notePath, kind: 'note' });
+      }
+     }
     }
     this._selectedDraftIds.delete(String(id));
     toast(target.kind === 'note' ? '笔记草稿已批准写入正式笔记库 ✓' : target.kind === 'card' ? '复习闪卡已批准入库 ✓' : '练习题已批准入正式题库 ✓', '✓');
@@ -1032,21 +1072,35 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    cb.onchange = async () => {
     const idx = Number(cb.dataset.planIdx);
     const done = Boolean(cb.checked);
-    if (isMobileUnconfigured()) {
-     const lp = await recordLocalPlanCompletionForSync(idx, done).catch(() => null);
-     if (lp) this.data.plan = lp;
-    } else {
-     try {
-      this.data.plan = await api.post('/api/learn/plan/complete', {
-       index: idx,
-       done,
-      });
-     } catch {
-      const lp = await recordLocalPlanCompletionForSync(idx, done).catch(() => null);
+    const planDate = this.data?.plan?.date || undefined;
+    cb.disabled = true;
+    try {
+     if (isMobileUnconfigured()) {
+      const lp = await recordLocalPlanCompletionForSync(idx, done, planDate || '').catch(() => null);
       if (lp) this.data.plan = lp;
+     } else {
+      try {
+       this.data.plan = await api.post('/api/learn/plan/complete', {
+        ...(planDate ? { date: planDate } : {}),
+        index: idx,
+        done,
+       });
+      } catch (err) {
+       if (err?.isOffline) {
+        const lp = await recordLocalPlanCompletionForSync(idx, done, planDate || '').catch(() => null);
+        if (lp) this.data.plan = lp;
+       } else {
+        cb.checked = !done;
+        toast(err?.message || '更新学习任务状态失败', '✕');
+        return;
+       }
+      }
      }
+     window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+     this.render();
+    } finally {
+     cb.disabled = false;
     }
-    this.render();
    };
   });
 
@@ -1338,16 +1392,18 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
        const fb = mRoot.querySelector('#redoFbBox');
        fb.style.display = 'block';
        fb.className = `qa-answer-box ${res.correct ? 'is-ok' : 'is-warn'}`;
-       fb.innerHTML = buildSolutionBreakdownHTML({
-        statusKind: res.correct ? 'ok' : 'wrong',
-        ansDisplay: res.expected ?? q.answer ?? '',
-        reasonText: res.correct
-         ? '回答正确！连对进度 +1。'
-         : `${res.feedback || '答案有误'}（${res.cause || '再核对一下'}）`,
-        userAnswer: ans,
-        userReasoning: thought,
-        explanation: res.explanation || q.explanation || '',
-       });
+       fb.innerHTML =
+        buildSolutionBreakdownHTML({
+         statusKind: res.correct ? 'ok' : 'wrong',
+         ansDisplay: res.expected ?? q.answer ?? '',
+         reasonText: res.correct
+          ? '回答正确！连对进度 +1。'
+          : `${res.feedback || '答案有误'}（${res.cause || '再核对一下'}）`,
+         userAnswer: ans,
+         userReasoning: thought,
+         explanation: res.explanation || q.explanation || '',
+        }) + this._renderConceptUpdatesHTML(res.concept_updates);
+       window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
        toast(res.correct ? '✓ 回答正确！连对进度 +1' : `✕ 仍需巩固（${res.cause || '再检查一下'}）`, res.correct ? '✓' : '△');
        await this.show();
       };
@@ -1685,16 +1741,18 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    const fb = arena.querySelector(`#qfb-${qid}`);
    fb.style.display = 'block';
    fb.className = `qa-answer-box ${res.correct ? 'is-ok' : 'is-warn'}`;
-   fb.innerHTML = buildSolutionBreakdownHTML({
-    statusKind: res.correct ? 'ok' : 'wrong',
-    ansDisplay: res.expected ?? res.standard_answer ?? q.answer ?? '',
-    reasonText: res.correct
-     ? res.feedback || '回答正确，思路与结果均符合要求。'
-     : `${res.feedback || '结果与标准答案不一致'}${res.cause ? `（错因归类：${res.cause}，已收录错题本）` : ''}`,
-    userAnswer: ans,
-    userReasoning: reasoning,
-    explanation: res.explanation || q.explanation || '',
-   });
+   fb.innerHTML =
+    buildSolutionBreakdownHTML({
+     statusKind: res.correct ? 'ok' : 'wrong',
+     ansDisplay: res.expected ?? res.standard_answer ?? q.answer ?? '',
+     reasonText: res.correct
+      ? res.feedback || '回答正确，思路与结果均符合要求。'
+      : `${res.feedback || '结果与标准答案不一致'}${res.cause ? `（错因归类：${res.cause}，已收录错题本）` : ''}`,
+     userAnswer: ans,
+     userReasoning: reasoning,
+     explanation: res.explanation || q.explanation || '',
+    }) + this._renderConceptUpdatesHTML(res.concept_updates);
+   window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
   };
 
   arena.querySelectorAll('[data-submit-q]').forEach((btn) => {

@@ -6,8 +6,9 @@ The `知识网` view visualizes concepts and typed relationships in `脉络树`,
 
 - `graph-load` mounts `#graphCanvas` and displays the seeded node count in `#graphNodeCountLbl`.
 - `graph-layouts` switches between `脉络树` (`tree`), `关联图` (`force`), and `列表` (`list`) modes.
-- `graph-display-toggles` opens `#graphDisplayPanel` and toggles `显示未学规划节点` (`#gShowUnlearnedChk`).
-- `graph-add-concept` creates a new concept via `#btnAddConcept` modal and persists it in `/api/graph`.
+- `graph-display-toggles` opens `#graphDisplayPanel` and toggles `显示未学规划节点` (`#gShowUnlearnedChk`), or clicks `#btnGraphToggleUnlearned` on `#graphMasteryStrip` for one-click expand/collapse.
+- `graph-add-concept` creates a new concept via `#btnAddConcept` modal, persists it in `/api/graph`, and triggers `#graphAchievementBadge` + canvas pulse feedback (respecting `prefers-reduced-motion`).
+- `graph-manual-mastery` opens `#graphDrawer` on any node to adjust mastery via `#btnMarkConceptMastered` ("标为学会"), `#graphMasterySlider` (`0..100%`), or status buttons (`[data-set-node-st]`), persisting `user_manual_mastery` via `record_concept_event()` and displaying dual-track attribution & wrong-debt decay reasons in `#graphMasteryAttribution`.
 - `graph-search` filters concepts through `#gQuickSearchInp`.
 
 ## How to get to it (user POV)

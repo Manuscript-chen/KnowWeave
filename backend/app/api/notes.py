@@ -95,11 +95,31 @@ def get_list(folder: str | None = None, include_conflicts: bool = True) -> list:
     return _call(store.list_notes, folder, include_conflicts=include_conflicts)
 
 
+def _emit_note_viewed_event(path: str, title: str = "") -> None:
+    try:
+        clean_p = str(path or "").strip()
+        if not clean_p or clean_p.startswith(("_memories/", "_inbox/")) or store.is_private_path(clean_p):
+            return
+        from ..graph import graph as g
+        matched = False
+        for c in g.list_concepts():
+            if c.get("note_path") == clean_p:
+                g.record_concept_event(c["id"], "note_viewed", {"note_path": clean_p, "source": "note_read"})
+                matched = True
+        if not matched and title:
+            hit = g.find_concept(title)
+            if hit:
+                g.record_concept_event(hit["id"], "note_viewed", {"note_path": clean_p, "source": "note_read"})
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @router.get("/read")
 def read(path: str) -> dict:
     note = _call(store.read_note, path)
     if note is None:
         raise HTTPException(status_code=404, detail=f"笔记不存在：{path}")
+    _emit_note_viewed_event(note.get("path") or path, note.get("title") or "")
     return note
 
 
@@ -107,7 +127,7 @@ def _emit_note_written_event(path: str, title: str = "") -> None:
     try:
         from ..graph import graph as g
         clean_p = str(path or "").strip()
-        if not clean_p:
+        if not clean_p or clean_p.startswith(("_memories/", "_inbox/")) or store.is_private_path(clean_p):
             return
         matched = False
         for c in g.list_concepts():
@@ -551,32 +571,59 @@ class NoteReviewIn(BaseModel):
     path: str
     days: int | None = None  # 1 | 3 | 7 | 30
     mastery_state: str | None = None  # new | learning | review | mastered
+    mastery: float | None = None
+    source: str | None = None
 
 
 @router.post("/review")
 def review_note(body: NoteReviewIn) -> dict:
-    """P1-1 / P1-2：更新笔记 4 态掌握状态（未开始/学习中/待巩固/已掌握）及 +1/+3/+7/+30 天下次复习日期。"""
+    """更新笔记 4 态掌握状态（显式手标统一走 user_manual_mastery）及 +1/+3/+7/+30 天下次复习日期。"""
+    from ..graph import graph as g
+
     changes: dict[str, Any] = {"last_reviewed": date.today().isoformat()}
-    if body.mastery_state in ("new", "learning", "review", "mastered"):
+    explicit_manual = body.mastery_state in ("new", "learning", "review", "mastered") or body.mastery is not None
+    eff_mastery: float | None = None
+    if body.mastery is not None:
+        eff_mastery = round(max(0.0, min(1.0, float(body.mastery))), 3)
+        changes["mastery"] = eff_mastery
+        if body.mastery_state in ("new", "learning", "review", "mastered"):
+            changes["status"] = body.mastery_state
+        else:
+            changes["status"] = "mastered" if eff_mastery >= g.MASTERED_AT else "learning" if eff_mastery > 0 else "new"
+    elif body.mastery_state in ("new", "learning", "review", "mastered"):
         changes["status"] = body.mastery_state
-    if body.mastery_state == "mastered":
+        eff_mastery = g.STATUS_DEFAULT_MASTERY[body.mastery_state]
+        changes["mastery"] = eff_mastery
+
+    if changes.get("status") == "mastered":
         changes["next_review"] = ""
     elif body.days is not None and body.days > 0:
         changes["next_review"] = (date.today() + timedelta(days=int(body.days))).isoformat()
         if "status" not in changes:
             changes["status"] = "review"
     updated = _call(store.update_frontmatter, body.path, changes)
-    # 若图谱存在同名节点，同步其掌握状态
+    # 统一经 record_concept_event 同步主关联概念：显式手标走 user_manual_mastery，仅排期走 deferred（不突破 0.72 封顶）
+    concept_res = None
     try:
-        from ..graph import graph as g
-        st = changes.get("status")
-        if st:
-            mastery_map = {"new": 0.0, "learning": 0.35, "review": 0.65, "mastered": 0.95}
-            title_low = str(updated.get("title") or "").strip().casefold()
-            for c in g.list_concepts():
-                if c.get("note_path") == body.path or str(c.get("name") or "").strip().casefold() == title_low:
-                    g.set_mastery(c["id"], mastery_map[st], st)
-                    break
+        matched_c = g.find_primary_concept_for_note(body.path, str(updated.get("title") or ""))
+        if matched_c:
+            if explicit_manual and eff_mastery is not None:
+                concept_res = g.record_concept_event(
+                    matched_c["id"],
+                    "user_manual_mastery",
+                    {
+                        "mastery": eff_mastery,
+                        "status": changes.get("status"),
+                        "source": str(body.source or "notes_manual").strip() or "notes_manual",
+                        "note_path": body.path,
+                    },
+                )
+            elif body.days is not None and body.days > 0:
+                concept_res = g.record_concept_event(
+                    matched_c["id"],
+                    "deferred",
+                    {"note_path": body.path, "days": int(body.days), "source": "notes_schedule"},
+                )
     except Exception:  # noqa: BLE001
         pass
-    return {"ok": True, "path": body.path, "changes": changes, "note": updated}
+    return {"ok": True, "path": body.path, "changes": changes, "note": updated, "concept": concept_res}

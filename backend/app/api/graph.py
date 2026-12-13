@@ -102,6 +102,8 @@ class ConfirmIn(BaseModel):
 class MasteryIn(BaseModel):
     mastery: float
     status: str | None = None
+    source: str | None = None
+    reason: str | None = None
 
 
 class ConceptEventIn(BaseModel):
@@ -109,6 +111,12 @@ class ConceptEventIn(BaseModel):
     note_path: str | None = None
     session_id: str | None = None
     detail: str | None = None
+    mastery: float | None = None
+    status: str | None = None
+    source: str | None = None
+    reason: str | None = None
+    cause: str | None = None
+    question_id: str | None = None
 
 
 class BuildIn(BaseModel):
@@ -130,8 +138,12 @@ def _resolve_note_by_node_id(cid: str) -> dict | None:
     if not str(cid or "").startswith("note_"):
         return None
     from .. import db
+    from ..vault import store as vault_store
     for r in db.q("SELECT path, title, status, mastery, mtime, frontmatter FROM notes"):
-        if _note_node_id(r["path"]) == cid:
+        rel = str(r.get("path") or "")
+        if not rel or rel.startswith(("_memories/", "_inbox/")) or vault_store.is_private_path(rel):
+            continue
+        if _note_node_id(rel) == cid:
             return r
     return None
 
@@ -147,6 +159,7 @@ async def export(auto_sync: bool = False):
     data = g.export_graph()
     # 为每个节点标注底层来源类型（note / kb / none），并把用户笔记与双链索引顺序（note_links）并入图谱
     from .. import config as _cfg, db
+    from ..vault import store as vault_store
     kb_titles = {
         str(r["t"]).strip().casefold()
         for r in db.q("SELECT replace(title, '.md', '') AS t FROM documents UNION SELECT name AS t FROM knowledge_bases")
@@ -158,7 +171,7 @@ async def export(auto_sync: bool = False):
     note_titles: dict[str, str] = {}
     for r in raw_notes:
         rel = str(r.get("path") or "")
-        if not rel or rel.startswith(("_memories/", "_inbox/")):
+        if not rel or rel.startswith(("_memories/", "_inbox/")) or vault_store.is_private_path(rel):
             continue
         fm = _cfg.loads(r.get("frontmatter"), {}) or {}
         if fm.get("archived"):
@@ -186,9 +199,14 @@ async def export(auto_sync: bool = False):
 
     nodes = list(data.get("nodes") or [])
     links = list(data.get("links") or [])
+    attr_map = g.batch_mastery_attribution(nodes)
     path_to_node_id: dict[str, str] = {}
     for n in nodes:
+        if n["id"] in attr_map:
+            n.update(attr_map[n["id"]])
         n_low = str(n.get("name") or "").strip().casefold()
+        if n.get("note_path") and vault_store.is_private_path(str(n["note_path"])):
+            n["note_path"] = None
         if n.get("note_path"):
             n["source_kind"] = "note"
         elif n_low in note_titles:
@@ -383,7 +401,21 @@ def read_concept(cid: str):
 @router.put("/concepts/{cid}")
 def update_concept(cid: str, body: ConceptPatch):
     _require_concept(cid)
-    return g.update_concept(cid, body.model_dump(exclude_unset=True))
+    patch = body.model_dump(exclude_unset=True)
+    if "mastery" in patch and patch["mastery"] is not None:
+        m_val = patch.pop("mastery")
+        st_val = patch.pop("status", None)
+        if patch:
+            g.update_concept(cid, patch)
+        try:
+            return g.record_concept_event(
+                cid,
+                "user_manual_mastery",
+                {"mastery": m_val, "status": st_val, "source": "api_concept_patch"},
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+    return g.update_concept(cid, patch)
 
 
 @router.delete("/concepts/{cid}")
@@ -402,14 +434,37 @@ def merge(body: MergeIn):
 
 @router.put("/concepts/{cid}/mastery")
 def mastery(cid: str, body: MasteryIn):
+    src = str(body.source or "ui_manual").strip() or "ui_manual"
     nt = _resolve_note_by_node_id(cid)
     if nt is not None:
         from ..vault import store as vault_store
-        st = body.status or ("mastered" if body.mastery >= 0.78 else "review" if body.mastery >= 0.45 else "learning" if body.mastery > 0 else "new")
-        vault_store.update_frontmatter(nt["path"], {"status": st, "mastery": round(float(body.mastery), 3)})
-        return {"id": cid, "name": nt["title"], "status": st, "mastery": body.mastery, "note_path": nt["path"]}
+        m_val = round(max(0.0, min(1.0, float(body.mastery))), 3)
+        st = body.status or ("mastered" if m_val >= g.MASTERED_AT else "review" if m_val >= 0.45 else "learning" if m_val > 0 else "new")
+        vault_store.update_frontmatter(nt["path"], {"status": st, "mastery": m_val})
+        matched_c = g.find_primary_concept_for_note(nt["path"], nt["title"])
+        if matched_c:
+            g.record_concept_event(
+                matched_c["id"],
+                "user_manual_mastery",
+                {"mastery": m_val, "status": st, "source": src, "reason": body.reason or "", "note_path": nt["path"]},
+            )
+        return {
+            "id": cid,
+            "name": nt["title"],
+            "status": st,
+            "mastery": m_val,
+            "note_path": nt["path"],
+            "attribution_source": src,
+        }
     _require_concept(cid)
-    return g.set_mastery(cid, body.mastery, body.status)
+    try:
+        return g.record_concept_event(
+            cid,
+            "user_manual_mastery",
+            {"mastery": body.mastery, "status": body.status, "source": src, "reason": body.reason or ""},
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @router.get("/concepts/{cid}/events")
@@ -424,7 +479,7 @@ def list_concept_events(cid: str):
 @router.post("/concepts/{cid}/events")
 def add_concept_event(cid: str, body: ConceptEventIn):
     _require_concept(cid)
-    payload = {k: v for k, v in body.model_dump().items() if k != "event_type" and v}
+    payload = {k: v for k, v in body.model_dump().items() if k != "event_type" and v is not None and v != ""}
     try:
         return g.record_concept_event(cid, body.event_type, payload)
     except ValueError as e:
