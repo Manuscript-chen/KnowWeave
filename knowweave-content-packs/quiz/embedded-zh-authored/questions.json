@@ -1,0 +1,267 @@
+{
+  "questions": [
+    {
+      "stem": "8 位补码能表示的整数范围是 ____。",
+      "qtype": "blank",
+      "answer": "-128 ～ 127",
+      "explanation": "n 位补码范围为 −2^(n−1) ～ 2^(n−1)−1，n=8 时为 −128 ～ 127。注意 −128 没有对应的原码。",
+      "concepts": [
+        "补码",
+        "数字电路"
+      ],
+      "difficulty": 0.35,
+      "options": [],
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "十六进制数 0x3C 等于十进制的 ____。",
+      "qtype": "numeric",
+      "answer": "60",
+      "explanation": "0x3C = 3×16 + 12 = 60。",
+      "concepts": [
+        "进制转换",
+        "数字电路"
+      ],
+      "difficulty": 0.25,
+      "options": [],
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "逻辑表达式 A + A′B 化简后等于 ____。",
+      "qtype": "blank",
+      "answer": "A + B",
+      "explanation": "A + A′B = (A + A′)(A + B) = 1·(A + B) = A + B。",
+      "concepts": [
+        "布尔代数",
+        "逻辑化简"
+      ],
+      "difficulty": 0.45,
+      "options": [],
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "下列哪种逻辑门单独就能实现任意组合逻辑功能（功能完备）？",
+      "qtype": "choice",
+      "options": [
+        "与门",
+        "或门",
+        "与非门",
+        "异或门"
+      ],
+      "answer": "C",
+      "explanation": "与非门、或非门都是通用门；仅用与非门可构成非、与、或。与门和或门缺少取反能力，异或门也不能单独构成非门。",
+      "concepts": [
+        "通用门",
+        "逻辑门"
+      ],
+      "difficulty": 0.35,
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "D 触发器的特性方程是 Q(n+1) = ____。",
+      "qtype": "blank",
+      "answer": "D",
+      "explanation": "D 触发器在有效时钟边沿把 D 端的值送入 Q，即 Q(n+1)=D。",
+      "concepts": [
+        "触发器",
+        "时序逻辑"
+      ],
+      "difficulty": 0.3,
+      "options": [],
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "一个模 10 的同步计数器至少需要 ____ 个触发器。",
+      "qtype": "numeric",
+      "answer": "4",
+      "explanation": "k 个触发器最多有 2^k 个状态；2^3=8<10，2^4=16≥10，所以至少 4 个。",
+      "concepts": [
+        "计数器",
+        "时序逻辑"
+      ],
+      "difficulty": 0.4,
+      "options": [],
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "在 STM32 中配置某个 GPIO 之前，通常必须先做的一步是 ____。",
+      "qtype": "choice",
+      "options": [
+        "关闭看门狗",
+        "在 RCC 中使能该 GPIO 端口的时钟",
+        "初始化串口",
+        "擦除 Flash"
+      ],
+      "answer": "B",
+      "explanation": "STM32 外设默认关闭时钟以省电，未使能端口时钟时对相关寄存器的写入无效。",
+      "concepts": [
+        "STM32",
+        "GPIO",
+        "RCC"
+      ],
+      "difficulty": 0.4,
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "异步串口 UART 采用 8N1 格式（1 起始位、8 数据位、无校验、1 停止位）时，每传送 1 字节在线路上共占 ____ 位。",
+      "qtype": "numeric",
+      "answer": "10",
+      "explanation": "1 + 8 + 1 = 10 位。115200 波特时约 11520 字节/秒。",
+      "concepts": [
+        "UART",
+        "串行通信"
+      ],
+      "difficulty": 0.35,
+      "options": [],
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "SPI 总线通常使用哪 4 根信号线？",
+      "qtype": "choice",
+      "options": [
+        "TX、RX、RTS、CTS",
+        "SCLK、MOSI、MISO、CS（片选）",
+        "SCL、SDA、VCC、GND",
+        "CANH、CANL、GND、SHIELD"
+      ],
+      "answer": "B",
+      "explanation": "SPI 为同步全双工：时钟 SCLK、主机输出 MOSI、主机输入 MISO、片选 CS/NSS。I2C 只用 SCL、SDA 两根线。",
+      "concepts": [
+        "SPI",
+        "串行通信"
+      ],
+      "difficulty": 0.35,
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "I2C 的 SCL、SDA 采用开漏输出，因此总线上必须外接 ____ 电阻。",
+      "qtype": "blank",
+      "answer": "上拉",
+      "explanation": "开漏只能拉低，高电平靠上拉电阻实现；这也允许线与和多主机仲裁。",
+      "concepts": [
+        "I2C",
+        "开漏输出"
+      ],
+      "difficulty": 0.35,
+      "options": [],
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "关于中断服务程序（ISR），下列哪种做法是推荐的？",
+      "qtype": "choice",
+      "options": [
+        "在 ISR 中调用长时间延时函数",
+        "尽量简短，只清标志并置位标志/入队，把耗时处理放到主循环",
+        "在 ISR 中等待另一个中断完成",
+        "在 ISR 中动态分配大块内存"
+      ],
+      "answer": "B",
+      "explanation": "ISR 应尽快返回，避免阻塞其他中断、引入抖动；耗时工作交给主循环或任务。",
+      "concepts": [
+        "中断",
+        "嵌入式编程"
+      ],
+      "difficulty": 0.45,
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "在 C 语言中，访问硬件寄存器的指针通常应声明为 `volatile`，主要原因是 ____。",
+      "qtype": "choice",
+      "options": [
+        "让变量存放在 Flash 中",
+        "防止编译器把对该地址的读写优化掉或缓存到寄存器",
+        "让指针自动指向 0 地址",
+        "提高指针运算速度"
+      ],
+      "answer": "B",
+      "explanation": "volatile 告诉编译器该对象可能被程序之外的因素（硬件、中断）改变，每次都要真正读写内存/外设地址。",
+      "concepts": [
+        "volatile",
+        "寄存器",
+        "嵌入式 C"
+      ],
+      "difficulty": 0.5,
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "环形缓冲区（ring buffer）常用于串口接收，其主要优点是 ____。",
+      "qtype": "choice",
+      "options": [
+        "容量可以无限增长",
+        "固定大小、读写指针循环前进，适合中断与主循环之间的先进先出数据传递",
+        "只能存放一个字节",
+        "必须使用动态内存"
+      ],
+      "answer": "B",
+      "explanation": "环形缓冲区用固定数组加头尾指针，写满一圈回到开头，无需搬移数据，适合 ISR 生产、主循环消费。",
+      "concepts": [
+        "环形缓冲区",
+        "队列",
+        "嵌入式"
+      ],
+      "difficulty": 0.45,
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "3.3 V 参考电压的 12 位 ADC，一个 LSB 对应的电压约为 ____ mV（保留两位小数）。",
+      "qtype": "numeric",
+      "answer": "0.81",
+      "explanation": "3.3 V / 2^12 = 3.3 / 4096 ≈ 0.000806 V ≈ 0.81 mV。",
+      "concepts": [
+        "ADC",
+        "量化"
+      ],
+      "difficulty": 0.55,
+      "options": [],
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "定时器时钟 1 MHz，要产生 1 kHz 的周期中断，自动重装值（从 0 计数到 ARR）应设为 ____。",
+      "qtype": "numeric",
+      "answer": "999",
+      "explanation": "计数周期数 = 1 MHz / 1 kHz = 1000；从 0 计到 ARR 共 ARR+1 次，故 ARR = 999。",
+      "concepts": [
+        "定时器",
+        "中断"
+      ],
+      "difficulty": 0.55,
+      "options": [],
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    },
+    {
+      "stem": "在嵌入式 C 中，`static` 修饰的局部变量存放在 ____，并且只在第一次进入函数时初始化。",
+      "qtype": "choice",
+      "options": [
+        "栈",
+        "静态存储区（.data 或 .bss）",
+        "堆",
+        "寄存器一定不会用到"
+      ],
+      "answer": "B",
+      "explanation": "static 局部变量生命周期为整个程序运行期，存放在静态存储区，离开函数后值保留。",
+      "concepts": [
+        "static",
+        "内存布局",
+        "嵌入式 C"
+      ],
+      "difficulty": 0.45,
+      "source": "知络内容整理（原创，依据公开的基础事实编写）",
+      "source_url": ""
+    }
+  ]
+}

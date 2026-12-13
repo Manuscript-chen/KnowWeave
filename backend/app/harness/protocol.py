@@ -1,0 +1,694 @@
+"""Tool / Skill 书写协议与对照实验模块（方案 A / B / C / 推荐混合 B+C）。
+
+设计借鉴（仅吸收架构思路，全部自研实现）：
+- Agent Skills 渐进披露（Discovery 仅暴露 name+description → 命中后再按需加载完整 instructions）
+- 按需技能激活与前端轻量「已激活技能」胶囊
+- Function Calling 精简工具面（<12 核心工具）、明确 When/When-Not 描述与严格 JSON Schema（additionalProperties=false + required + enum）
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+from .. import config, db
+from ..providers.base import ToolSpec
+
+SKILL_MAX_CHARS = 2400  # 程序性记忆技能指令硬上限（对标 Hermes 防止技能膨胀）
+SKILL_STALE_DAYS = 14
+SKILL_ARCHIVE_DAYS = 30
+
+PROTOCOL_MODES: dict[str, dict[str, str]] = {
+    "hybrid_bc": {
+        "id": "hybrid_bc",
+        "label": "默认推荐（按需加载技能 + 严格参数工具）",
+        "short": "默认推荐 B+C",
+        "desc": "先只暴露精简技能目录，命中后再按需读取细则；常用工具收束为 10 项并严格校验参数，冷门工具用时再解锁。",
+    },
+    "baseline_a": {
+        "id": "baseline_a",
+        "label": "方案 A：基线对照（全量工具 + 关键词注入）",
+        "short": "方案 A 基线",
+        "desc": "直接暴露全量工具，并用关键词正则把命中的技能整段写进系统提示。",
+    },
+    "progressive_b": {
+        "id": "progressive_b",
+        "label": "方案 B：按需技能目录（渐进披露）",
+        "short": "方案 B 渐进",
+        "desc": "仅暴露技能名称与适用场景，命中后再加载全文；常用工具保持在 10 项，冷门工具延迟解锁。",
+    },
+    "strict_schema_c": {
+        "id": "strict_schema_c",
+        "label": "方案 C：严格参数工具优先",
+        "short": "方案 C 严格",
+        "desc": "系统提示只留简短路由规则，不预塞技能正文；核心动作全部收束为严格参数工具。",
+    },
+}
+
+DEFAULT_PROTOCOL = "hybrid_bc"
+
+# 每个内置技能的精炼目录描述（Discovery 阶段仅暴露 name + 何时用/何时不用；Skill 管怎么教，Tool 管动作）
+SKILL_DISCOVERY_HINTS: dict[str, str] = {
+    "socratic": "要求提问引导/不直接给答案",
+    "quiz_check": "出变式题、按笔记出题或核对错题",
+    "summary_outline": "列本轮薄弱点、总结入库或写笔记提纲",
+    "math": "分步公式推导、证明或验算",
+    "visual": "明确要求画图/流程图/函数图（非图论）",
+    "code": "写/改/排错或逐行讲代码",
+    "exam": "考研真题与考点剖析",
+    "research": "严格对照教材/笔记并标 [n] 出处",
+}
+
+COLD_TOOL_CATALOG: dict[str, str] = {
+    "create_note": "在笔记库中新建一篇 Markdown 笔记",
+    "update_note": "更新/覆盖指定路径的 Markdown 笔记",
+    "append_note": "在指定笔记末尾追加内容",
+    "get_concept": "查询知识网中的概念摘要、掌握度与关联节点",
+    "verify_math": "SymPy 逐步验证数学推导与恒等式",
+    "web_search": "多源联网搜索实时网页（免费默认可用，支持自建 SearXNG / Tavily 与域名筛选）",
+    "web_fetch": "按 URL 抓取并提纯指定网页正文（支持按问题定向提炼与 15 分钟缓存）",
+    "generate_moc": "扫描笔记库生成学科目录索引",
+    "symbolic_series": "泰勒级数展开与通项推导",
+    "find_isomorphism": "跨学科同构概念查找",
+    "export_flashcards": "导出间隔复习闪卡表格",
+    "delegate_subsession": "委派独立专家子会话处理复杂子任务",
+    "expand_neighbors": "展开知识网概念多跳邻居",
+    "learning_path": "规划从已学概念到目标概念的前置路径",
+    "get_wrong_questions": "查询某概念关联的历史错题",
+    "add_to_parking": "将超出当前主线的拓展概念放入暂缓待学清单",
+    "adjust_today_plan": "仅在用户明确要求调整今日学习计划时调用：置顶某主题、顺延某任务、插入前置补漏、调整今日时长预算或暂存稍后查（绝不改动长期目标）",
+    "adapt_teaching_habit": "当学习者明确表达对某学科的讲解偏好或互动中出现稳定接收习惯时，按学科记录或微调未锁定的讲解习惯（绝不修改用户锁定的规则，遵循自动微调开关）",
+    "list_user_files": "列出代码练习区与上传附件列表",
+    "read_user_file": "读取代码练习区或会话上传文件",
+    "write_practice_file": "创建或修改练习工作区代码文件",
+    "list_project_files": "列出当前已关联本地项目的目录与源码文件",
+    "search_project": "在已关联本地项目中按关键词/正则全文检索代码",
+    "read_project_file": "按行号分段读取已关联本地项目的源码文件",
+    "edit_project_file": "精准局部修改或新建已关联本地项目文件（自动保存可撤回快照）",
+    "run_project_check": "在已关联本地项目根目录运行编译或测试验证命令",
+    "search_store_packs": "检索资料广场中可下载的开放题库、经典题型、竞赛题与开放讲义目录",
+    "read_tool_output": "按消息定位符 (msg_id/call_id) 回读本会话早期被修剪的工具完整原始输出",
+    "search_past_sessions": "跨历史会话 FTS5 全文检索过往对话原文（回忆过去讨论过的推导、反例或结论）",
+    "manage_skill": "程序性记忆：自主创建、局部修补、归档或恢复可复用解题/教学技能（含 14/30 天老化治理）",
+}
+
+
+def normalize_protocol(raw: str | None) -> str:
+    v = str(raw or "").strip().lower()
+    return v if v in PROTOCOL_MODES else DEFAULT_PROTOCOL
+
+
+def _parse_local_skill_md(path) -> dict[str, Any] | None:
+    """支持 Agent Skills 开放格式（skills/<id>/SKILL.md）：发现阶段仅读 frontmatter，激活后再读正文。"""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        return None
+    meta: dict[str, str] = {}
+    body = raw.strip()
+    if raw.startswith("---"):
+        parts = raw.split("---", 2)
+        if len(parts) == 3:
+            for line in parts[1].splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    meta[k.strip().lower()] = v.strip().strip('"').strip("'")
+            body = parts[2].strip()
+    sid = meta.get("id") or meta.get("name") or path.parent.name
+    if not sid:
+        return None
+    return {
+        "id": sid,
+        "name": meta.get("title") or meta.get("name") or sid,
+        "description": meta.get("description") or "",
+        "instructions": body,
+        "tools": [x.strip() for x in (meta.get("tools") or "").split(",") if x.strip()],
+        "trigger": meta.get("trigger") or "",
+        "source": "skill_md",
+    }
+
+
+def list_all_enabled_skills() -> list[dict[str, Any]]:
+    rows = db.q(
+        "SELECT * FROM skills WHERE enabled=1 AND COALESCE(status, 'active') != 'archived' "
+        "ORDER BY builtin DESC, created"
+    )
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for r in rows:
+        sid = r["id"]
+        seen_ids.add(sid)
+        out.append({
+            "id": sid,
+            "name": r.get("name") or sid,
+            "description": SKILL_DISCOVERY_HINTS.get(sid) or r.get("description") or "",
+            "instructions": r.get("instructions") or "",
+            "tools": config.loads(r.get("tools"), []),
+            "trigger": r.get("trigger") or "",
+            "status": r.get("status") or "active",
+            "origin": r.get("origin") or ("builtin" if r.get("builtin") else "user"),
+            "use_count": int(r.get("use_count") or 0),
+            "last_used": r.get("last_used"),
+            "source": "skill",
+        })
+    try:
+        sdir = config.skills_dir()
+        if sdir.exists():
+            for md_file in sorted(sdir.glob("*/SKILL.md")):
+                parsed = _parse_local_skill_md(md_file)
+                if parsed and parsed["id"] not in seen_ids:
+                    seen_ids.add(parsed["id"])
+                    out.append(parsed)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from . import plugins
+        for ps in plugins.active_plugin_skills():
+            if ps["id"] not in seen_ids:
+                seen_ids.add(ps["id"])
+                out.append({
+                    "id": ps["id"],
+                    "name": ps["name"],
+                    "description": ps.get("description") or "",
+                    "instructions": ps.get("instructions") or "",
+                    "tools": ps.get("tools") or [],
+                    "trigger": ps.get("trigger") or "",
+                    "source": ps.get("source") or "plugin",
+                })
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def touch_skill(skill_id: str) -> None:
+    """记录技能使用时间与频次；若技能处于 stale 陈旧状态则自动激活为 active。"""
+    sid = (skill_id or "").strip()
+    if not sid:
+        return
+    try:
+        row = db.q1("SELECT id, status FROM skills WHERE id=?", (sid,))
+        if not row:
+            return
+        now = db.now()
+        next_status = "active" if (row.get("status") or "active") == "stale" else (row.get("status") or "active")
+        db.exec(
+            "UPDATE skills SET last_used=?, use_count=COALESCE(use_count, 0) + 1, status=? WHERE id=?",
+            (now, next_status, sid),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def curate_stale_skills(
+    stale_days: int = SKILL_STALE_DAYS,
+    archive_days: int = SKILL_ARCHIVE_DAYS,
+    *,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """程序性记忆老化治理（对标 Hermes 14/30 天生命周期）：非内置技能 14 天未用标 stale，30 天未用自动归档。"""
+    now_dt = _parse_iso_dt(now_iso) or datetime.now(timezone.utc)
+    rows = db.q("SELECT id, name, created, last_used, status, enabled, builtin, origin FROM skills WHERE builtin=0")
+    stale_ids: list[str] = []
+    archived_ids: list[str] = []
+    for r in rows:
+        cur_status = str(r.get("status") or "active")
+        if cur_status == "archived":
+            continue
+        ref_dt = _parse_iso_dt(r.get("last_used")) or _parse_iso_dt(r.get("created"))
+        if ref_dt is None:
+            continue
+        age_days = (now_dt - ref_dt).total_seconds() / 86400.0
+        if age_days >= float(archive_days):
+            db.update("skills", "id", r["id"], {"status": "archived", "enabled": 0})
+            archived_ids.append(r["id"])
+        elif age_days >= float(stale_days) and cur_status != "stale":
+            db.update("skills", "id", r["id"], {"status": "stale"})
+            stale_ids.append(r["id"])
+    return {
+        "checked": len(rows),
+        "marked_stale": len(stale_ids),
+        "archived": len(archived_ids),
+        "stale_ids": stale_ids,
+        "archived_ids": archived_ids,
+    }
+
+
+def manage_skill_action(
+    action: str,
+    *,
+    skill_id: str = "",
+    name: str = "",
+    description: str = "",
+    instructions: str = "",
+    old_str: str = "",
+    new_str: str = "",
+    trigger: str = "",
+    tools: list[str] | None = None,
+) -> dict[str, Any]:
+    """管理程序性记忆技能（create / patch / archive / restore / list），保护内置技能并执行硬字数上限。"""
+    act = str(action or "").strip().lower()
+    if act == "list":
+        rows = db.q(
+            "SELECT id, name, description, instructions, builtin, enabled, origin, status, use_count, last_used, created "
+            "FROM skills ORDER BY builtin DESC, COALESCE(last_used, created) DESC"
+        )
+        items = [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "description": r.get("description") or "",
+                "builtin": bool(r.get("builtin")),
+                "enabled": bool(r.get("enabled")),
+                "origin": r.get("origin") or ("builtin" if r.get("builtin") else "user"),
+                "status": r.get("status") or "active",
+                "use_count": int(r.get("use_count") or 0),
+                "last_used": r.get("last_used"),
+                "chars": len(r.get("instructions") or ""),
+            }
+            for r in rows
+        ]
+        return {"ok": True, "action": "list", "skills": items}
+
+    sid = str(skill_id or "").strip().lower()
+    if act == "create":
+        if not sid or not re.match(r"^[a-z0-9][a-z0-9_-]{1,39}$", sid):
+            return {"ok": False, "error": "skill_id 需为 2-40 位小写字母、数字、下划线或短横线"}
+        existing = db.q1("SELECT id, builtin FROM skills WHERE id=?", (sid,))
+        if existing:
+            if existing.get("builtin"):
+                return {"ok": False, "error": f"内置技能 `{sid}` 不可覆写，请换一个新 skill_id。"}
+            return {"ok": False, "error": f"技能 `{sid}` 已存在，请使用 patch 做局部修补而非整份重写。"}
+        body = str(instructions or "").strip()
+        if not body:
+            return {"ok": False, "error": "instructions 不能为空"}
+        if len(body) > SKILL_MAX_CHARS:
+            return {
+                "ok": False,
+                "error": f"技能指令长度 {len(body)}/{SKILL_MAX_CHARS} 字超出上限（超 {len(body) - SKILL_MAX_CHARS} 字），请精炼为可复用步骤后再创建。",
+            }
+        now = db.now()
+        db.insert("skills", {
+            "id": sid,
+            "name": (str(name or sid).strip())[:60],
+            "description": str(description or "").strip()[:160],
+            "instructions": body,
+            "tools": config.dumps([str(x).strip() for x in (tools or []) if str(x).strip()]),
+            "trigger": str(trigger or "").strip()[:200],
+            "enabled": 1,
+            "builtin": 0,
+            "created": now,
+            "last_used": now,
+            "use_count": 1,
+            "status": "active",
+            "origin": "agent",
+        })
+        return {"ok": True, "action": "create", "skill_id": sid, "chars": len(body), "limit": SKILL_MAX_CHARS}
+
+    if not sid:
+        return {"ok": False, "error": f"操作 {act} 需要提供 skill_id"}
+    row = db.q1("SELECT * FROM skills WHERE id=?", (sid,))
+    if not row:
+        return {"ok": False, "error": f"技能不存在: {sid}"}
+    if row.get("builtin"):
+        return {"ok": False, "error": f"内置技能 `{sid}` 受保护，禁止通过 manage_skill 修改或归档。"}
+
+    if act == "patch":
+        cur_instr = str(row.get("instructions") or "")
+        upd: dict[str, Any] = {"last_used": db.now(), "status": "active", "enabled": 1}
+        if old_str:
+            if old_str not in cur_instr:
+                return {"ok": False, "error": f"未在技能 `{sid}` 正文中找到 old_str，请先检查内容后重试。"}
+            next_instr = cur_instr.replace(old_str, new_str, 1)
+        elif instructions:
+            next_instr = str(instructions).strip()
+        else:
+            next_instr = cur_instr
+        if len(next_instr) > SKILL_MAX_CHARS:
+            return {
+                "ok": False,
+                "error": f"修补后技能指令将达到 {len(next_instr)}/{SKILL_MAX_CHARS} 字（超 {len(next_instr) - SKILL_MAX_CHARS} 字），请先合并精简旧步骤。",
+            }
+        if next_instr != cur_instr:
+            upd["instructions"] = next_instr
+        if description:
+            upd["description"] = str(description).strip()[:160]
+        if trigger:
+            upd["trigger"] = str(trigger).strip()[:200]
+        if name:
+            upd["name"] = str(name).strip()[:60]
+        db.update("skills", "id", sid, upd)
+        return {"ok": True, "action": "patch", "skill_id": sid, "chars": len(next_instr), "limit": SKILL_MAX_CHARS}
+
+    if act == "archive":
+        db.update("skills", "id", sid, {"status": "archived", "enabled": 0})
+        return {"ok": True, "action": "archive", "skill_id": sid}
+
+    if act == "restore":
+        db.update("skills", "id", sid, {"status": "active", "enabled": 1, "last_used": db.now()})
+        return {"ok": True, "action": "restore", "skill_id": sid}
+
+    return {"ok": False, "error": f"不支持的 action: {action}（可选 create | patch | archive | restore | list）"}
+
+
+def get_skill_by_id(skill_id: str) -> dict[str, Any] | None:
+    target = (skill_id or "").strip()
+    if not target:
+        return None
+    for s in list_all_enabled_skills():
+        if s["id"] == target or s["name"] == target:
+            return s
+    return None
+
+
+_SKILL_CATALOG_EN: dict[str, tuple[str, str]] = {
+    "socratic": ("Socratic Guidance", "Use step-by-step questioning without spoiling the answer when asked for hints first."),
+    "quiz_check": ("Quiz & Mistake Check", "Check real notes first before generating variant problems or grading solutions."),
+    "summary_outline": ("Summary & Outline", "Call get_logic_dag first before summarizing weak points or writing note outlines."),
+    "math": ("Math Derivation & Verification", "Use LaTeX and verify key derivations/results with calculate before replying."),
+    "visual": ("Interactive Whiteboard", "Draw step-by-step SVG whiteboards or plots when diagrams are requested."),
+    "code": ("Code Walkthrough & Sandbox", "Run code via verify_code_snippet before explaining bugs or edge cases."),
+    "exam": ("Exam Preparation", "Focus on exam patterns, standard solution steps, and common pitfalls."),
+    "research": ("Source-Grounded Reading", "Retrieve notes/KB passages first and cite with [n] without inventing unsupported facts."),
+}
+
+_SKILL_CATALOG_JA: dict[str, tuple[str, str]] = {
+    "socratic": ("ソクラテス式ガイド", "ヒント優先を求められた際、答えを先出しせず段階的な問いかけで導く。"),
+    "quiz_check": ("演習・誤答チェック", "類題作成や採点前に実ノートを確認し、誤答の原因を明確に解説する。"),
+    "summary_outline": ("要約と構成整理", "弱点整理やノート構成作成の前に必ず get_logic_dag で実ノードを確認する。"),
+    "math": ("数式導出と検算", "LaTeX を用いて段階的に導出し、要所は calculate で検算してから回答する。"),
+    "visual": ("インタラクティブ図解", "図解や手順分解が求められた際にステップ式 SVG ホワイトボードやグラフを描く。"),
+    "code": ("コード解説と実行検証", "バグ調査や境界確認では verify_code_snippet で実行検証してから解説する。"),
+    "exam": ("試験対策スタイル", "頻出論点・標準解法・減点されやすい注意点を整理して指導する。"),
+    "research": ("資料精読と出典明記", "search_kb / search_notes で原文を確認し、[n] で出典を明示する。"),
+}
+
+
+def build_progressive_skill_section(
+    pinned_ids: list[str] | None = None,
+    *,
+    lang_code: str = "zh",
+) -> tuple[str, list[dict[str, Any]]]:
+    """方案 B / 混合 B+C：仅注入精简技能目录（name + when/when-not）；仅用户显式置顶的技能才直接展开正文。"""
+    all_skills = sorted(list_all_enabled_skills(), key=lambda x: str(x.get("id") or ""))
+    pinned_set = set(pinned_ids or [])
+    pinned_objs = [s for s in all_skills if s["id"] in pinned_set]
+
+    if lang_code == "en":
+        catalog_lines = ["## On-Demand Skill Catalog (call `load_skill` ONLY when user intent matches)"]
+        for s in all_skills:
+            en_pair = _SKILL_CATALOG_EN.get(str(s["id"]))
+            if en_pair:
+                catalog_lines.append(f"- `{s['id']}` ({en_pair[0]}): {en_pair[1]}")
+            else:
+                clean_name = str(s["name"] or "").lstrip("∮⇄✦◈◎○□△ ").strip() or str(s["name"])
+                catalog_lines.append(f"- `{s['id']}` ({clean_name}): {s['description']}")
+    elif lang_code == "ja":
+        catalog_lines = ["## オンデマンド技能カタログ（意図が一致するときのみ `load_skill` を呼び出す）"]
+        for s in all_skills:
+            ja_pair = _SKILL_CATALOG_JA.get(str(s["id"]))
+            if ja_pair:
+                catalog_lines.append(f"- `{s['id']}`（{ja_pair[0]}）: {ja_pair[1]}")
+            else:
+                clean_name = str(s["name"] or "").lstrip("∮⇄✦◈◎○□△ ").strip() or str(s["name"])
+                catalog_lines.append(f"- `{s['id']}`（{clean_name}）: {s['description']}")
+    else:
+        catalog_lines = [
+            "## 按需技能目录（仅意图匹配时先调 `load_skill`，无关不调）",
+        ]
+        for s in all_skills:
+            clean_name = str(s["name"] or "").lstrip("∮⇄✦◈◎○□△ ").strip() or str(s["name"])
+            catalog_lines.append(f"- `{s['id']}`({clean_name}): {s['description']}")
+    block = "\n".join(catalog_lines)
+
+    if pinned_objs:
+        hdr = "## Pinned Skill:" if lang_code == "en" else ("## 固定された技能：" if lang_code == "ja" else "## 用户已置顶技能：")
+        pinned_blocks = [f"{hdr} {s['name']}\n{s['instructions']}" for s in pinned_objs]
+        block = block + "\n\n" + "\n\n".join(pinned_blocks)
+    return block, pinned_objs
+
+
+def build_strict_routing_section() -> str:
+    """方案 C：极简工具路由规范，不预塞长技能正文。"""
+    return (
+        "## 工具路由规则（严格 Schema 优先）\n"
+        "1. 若用户要求「先别给答案、用提问带我学习」，直接用循序渐进的苏格拉底式单步提问引导，不要调用检索或写入工具。\n"
+        "2. 若用户要求「根据我的笔记出题/查资料」，先调用 `search_notes`（需要全文再调 `read_note`），再基于真实笔记内容调用 `create_quiz` 或核对回答。\n"
+        "3. 若用户要求「列出逻辑链薄弱点并写入笔记提纲」，必须先调用 `get_logic_dag` 获取真实节点与薄弱点，再调用 `write_note_outline` 结构化写入，严禁编造未检索到的节点。\n"
+        "4. 所有工具参数严格遵守枚举值与必填字段，不传空泛大段文本。"
+    )
+
+
+def _strict_schema(props: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": False,
+    }
+
+
+def _spec_load_skill(strict: bool = False) -> ToolSpec:
+    skill_ids = [s["id"] for s in list_all_enabled_skills()] or ["socratic", "quiz_check", "summary_outline", "math", "visual", "code", "exam", "research"]
+    desc = "按需读取技能教法全文（仅意图匹配目录时调用）。"
+    prop = {"type": "string", "enum": skill_ids}
+    params = _strict_schema({"skill_id": prop}, ["skill_id"]) if strict else {"type": "object", "properties": {"skill_id": prop}, "required": ["skill_id"]}
+    return ToolSpec("load_skill", desc, params)
+
+
+def _spec_search_notes(strict: bool = False) -> ToolSpec:
+    desc = "检索用户个人笔记返回路径与摘录。"
+    if strict:
+        params = _strict_schema(
+            {
+                "query": {"type": "string"},
+                "k": {"type": "integer", "enum": [3, 5, 8]},
+            },
+            ["query", "k"],
+        )
+    else:
+        params = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "k": {"type": "integer"},
+            },
+            "required": ["query"],
+        }
+    return ToolSpec("search_notes", desc, params)
+
+
+def _spec_read_note(strict: bool = False) -> ToolSpec:
+    desc = "按 path 读取笔记全文（须先检索获路径）。"
+    props = {"path": {"type": "string"}}
+    params = _strict_schema(props, ["path"]) if strict else {"type": "object", "properties": props, "required": ["path"]}
+    return ToolSpec("read_note", desc, params)
+
+
+def _spec_search_kb(strict: bool = False) -> ToolSpec:
+    desc = "检索参考教材/知识库片段。"
+    if strict:
+        params = _strict_schema(
+            {
+                "query": {"type": "string"},
+                "k": {"type": "integer", "enum": [3, 5]},
+            },
+            ["query", "k"],
+        )
+    else:
+        params = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "k": {"type": "integer"},
+            },
+            "required": ["query"],
+        }
+    return ToolSpec("search_kb", desc, params)
+
+
+def _spec_get_logic_dag(strict: bool = False) -> ToolSpec:
+    desc = "读取当前会话真实逻辑链与薄弱点（列薄弱点前必调，勿编造）。"
+    props = {
+        "focus": {"type": "string", "enum": ["weakpoints_only", "all"]},
+        "topic": {"type": "string"},
+    }
+    params = _strict_schema(props, ["focus"]) if strict else {"type": "object", "properties": props, "required": ["focus"]}
+    return ToolSpec("get_logic_dag", desc, params)
+
+
+def _spec_create_quiz(strict: bool = False) -> ToolSpec:
+    desc = "生成练习/变式题并入库（按笔记出题时先 search_notes）。"
+    if strict:
+        params = _strict_schema(
+            {
+                "concept": {"type": "string"},
+                "n": {"type": "integer", "enum": [1, 2, 3]},
+                "style": {"type": "string", "enum": ["variant", "diagnostic", "recall"]},
+            },
+            ["concept", "n", "style"],
+        )
+    else:
+        params = {
+            "type": "object",
+            "properties": {
+                "concept": {"type": "string"},
+                "n": {"type": "integer"},
+                "style": {"type": "string", "enum": ["variant", "diagnostic", "recall"]},
+            },
+            "required": ["concept"],
+        }
+    return ToolSpec("create_quiz", desc, params)
+
+
+def _spec_write_note_outline(strict: bool = False) -> ToolSpec:
+    desc = "结构化写入笔记提纲（新建或追加）。"
+    props = {
+        "action": {"type": "string", "enum": ["create", "append"]},
+        "title": {"type": "string"},
+        "target_path": {"type": "string"},
+        "sections": {"type": "array", "items": {"type": "string"}},
+    }
+    params = _strict_schema(props, ["action", "title", "sections"]) if strict else {"type": "object", "properties": props, "required": ["action", "title", "sections"]}
+    return ToolSpec("write_note_outline", desc, params)
+
+
+def _spec_calculate(strict: bool = False) -> ToolSpec:
+    desc = "SymPy 精确计算/化简/等价验算。"
+    props = {
+        "expression": {"type": "string"},
+        "mode": {"type": "string", "enum": ["simplify", "verify_equal"]},
+        "compare_expression": {"type": "string"},
+    }
+    params = _strict_schema(props, ["expression", "mode"]) if strict else {"type": "object", "properties": props, "required": ["expression"]}
+    return ToolSpec("calculate", desc, params)
+
+
+def _spec_verify_code(strict: bool = False) -> ToolSpec:
+    desc = "沙箱编译运行检验代码（传 code 或 file_path，支持 test_cases）。"
+    langs = ["python", "cpp", "c", "sql", "javascript", "typescript", "java", "csharp", "rust", "go", "bash", "powershell"]
+    props = {
+        "language": {"type": "string", "enum": langs},
+        "code": {"type": "string"},
+        "file_path": {"type": "string"},
+        "stdin": {"type": "string"},
+        "test_cases": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "input": {"type": "string"},
+                    "expected": {"type": "string"},
+                },
+            },
+        },
+    }
+    params = _strict_schema(props, ["language"]) if strict else {"type": "object", "properties": props, "required": ["language"]}
+    return ToolSpec("verify_code_snippet", desc, params)
+
+
+def _spec_discover_extra_tools(strict: bool = False, extra_names: list[str] | None = None) -> ToolSpec:
+    cold_names = list(dict.fromkeys([*COLD_TOOL_CATALOG.keys(), *(extra_names or [])]))
+    desc = "按需解锁扩展工具（笔记读写/知识网/联网/工作区/题库）。"
+    prop = {"type": "string", "enum": cold_names}
+    params = _strict_schema({"tool_name": prop}, ["tool_name"]) if strict else {"type": "object", "properties": {"tool_name": prop}, "required": ["tool_name"]}
+    return ToolSpec("discover_extra_tools", desc, params)
+
+
+def _spec_add_to_parking(strict: bool = False) -> ToolSpec:
+    desc = "把超出本轮讨论范围的进阶问题放入暂存列表（以后再学）。"
+    props = {
+        "name": {"type": "string"},
+        "reason": {"type": "string"},
+    }
+    params = _strict_schema(props, ["name", "reason"]) if strict else {"type": "object", "properties": props, "required": ["name"]}
+    return ToolSpec("add_to_parking", desc, params)
+
+
+def build_protocol_tool_specs(
+    protocol_mode: str,
+    *,
+    mode: str = "chat",
+    baseline_specs: list[ToolSpec] | None = None,
+    denied_names: set[str] | None = None,
+    unlocked_cold_tools: list[ToolSpec] | None = None,
+) -> list[ToolSpec]:
+    """根据协议方案返回当轮暴露给模型的工具列表。"""
+    pm = normalize_protocol(protocol_mode)
+    denied = denied_names or set()
+    if pm == "baseline_a":
+        new_proto_tools = {"load_skill", "get_logic_dag", "write_note_outline", "discover_extra_tools"}
+        return [s for s in (baseline_specs or []) if s.name not in new_proto_tools]
+
+    if mode == "feynman":
+        strict = pm in ("strict_schema_c", "hybrid_bc")
+        specs = [_spec_search_notes(strict), _spec_add_to_parking(strict)]
+        if pm in ("progressive_b", "hybrid_bc"):
+            specs.insert(0, _spec_load_skill(strict))
+        return [s for s in specs if s.name not in denied]
+
+    core_names = {
+        "load_skill", "search_notes", "read_note", "search_kb", "get_logic_dag",
+        "create_quiz", "write_note_outline", "calculate", "verify_code_snippet", "discover_extra_tools",
+    }
+    extra_discoverable = [
+        s.name for s in (baseline_specs or [])
+        if s.name not in core_names and s.name not in denied
+    ]
+    if pm == "progressive_b":
+        # 方案 B：10 个核心工具（< 12）+ 描述驱动 + 延迟发现冷门/插件/自定义工具
+        specs = [
+            _spec_load_skill(False),
+            _spec_search_notes(False),
+            _spec_read_note(False),
+            _spec_search_kb(False),
+            _spec_get_logic_dag(False),
+            _spec_create_quiz(False),
+            _spec_write_note_outline(False),
+            _spec_calculate(False),
+            _spec_verify_code(False),
+            _spec_discover_extra_tools(False, extra_discoverable),
+        ]
+    elif pm == "strict_schema_c":
+        # 方案 C：严格 Schema 工具（含按需扩展工具发现，确保联网/MCP/工作区可达）
+        specs = [
+            _spec_search_notes(True),
+            _spec_read_note(True),
+            _spec_search_kb(True),
+            _spec_get_logic_dag(True),
+            _spec_create_quiz(True),
+            _spec_write_note_outline(True),
+            _spec_calculate(True),
+            _spec_verify_code(True),
+            _spec_discover_extra_tools(True, extra_discoverable),
+        ]
+    else:
+        # 推荐混合 B+C：10 个核心工具（B 的渐进技能披露 load_skill + C 的严格 Schema + 冷门/插件/自定义工具延迟发现）
+        specs = [
+            _spec_load_skill(True),
+            _spec_search_notes(True),
+            _spec_read_note(True),
+            _spec_search_kb(True),
+            _spec_get_logic_dag(True),
+            _spec_create_quiz(True),
+            _spec_write_note_outline(True),
+            _spec_calculate(True),
+            _spec_verify_code(True),
+            _spec_discover_extra_tools(True, extra_discoverable),
+        ]
+
+    seen = {s.name for s in specs}
+    for ut in unlocked_cold_tools or []:
+        if ut.name not in seen and ut.name not in denied:
+            seen.add(ut.name)
+            specs.append(ut)
+    return [s for s in specs if s.name not in denied]

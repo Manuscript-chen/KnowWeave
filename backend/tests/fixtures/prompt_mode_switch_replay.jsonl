@@ -1,0 +1,5 @@
+{"kind": "session", "title": "最短路模式切换回放", "mode": "tutor", "topic": "Dijkstra 最短路径", "memory_strategy": "v0"}
+{"kind": "turn", "user": "我要学 Dijkstra 最短路径，先别给答案，用提问带我。", "assistant": "好，如果所有边权都等于 1，你会先用哪种遍历找最短步数？"}
+{"kind": "mode_switch", "mode": "chat"}
+{"kind": "turn", "user": "现在请直接总结松弛操作的不变式。", "assistant": "松弛不变式：对已确定集合 S 中的顶点 u，d[u] 已等于起点到 u 的真实最短路长度。"}
+{"kind": "turn", "user": "那时间复杂度用二叉堆优化后是多少？", "assistant": "使用二叉堆优先队列时时间复杂度为 $O((V + E)\\log V)$。"}

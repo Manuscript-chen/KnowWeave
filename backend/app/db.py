@@ -1,0 +1,318 @@
+"""SQLite 数据层：连接、迁移（全部表结构）、通用查询助手。
+
+约定：
+- 所有 JSON 字段存 TEXT，使用 config.dumps / config.loads。
+- 向量存 BLOB（float32 小端），使用 util.vec.to_blob / from_blob。
+- 时间统一为 ISO 字符串（UTC），使用 now()。
+- id 统一用 new_id()（12 位 hex）。
+"""
+from __future__ import annotations
+
+import sqlite3
+import os
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Iterable
+
+from . import config
+
+_lock = threading.RLock()
+_conn: sqlite3.Connection | None = None
+_conn_path: str | None = None
+_conn_key: object = object()  # 打开连接时的 KW_DATA 环境变量值（快速路径判定用）
+
+SCHEMA = r"""
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+
+-- ---------- 模型与路由 ----------
+CREATE TABLE IF NOT EXISTS models (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL,      -- openai | anthropic | mock
+  base_url TEXT, model TEXT NOT NULL, context_window INTEGER DEFAULT 32000, max_output INTEGER DEFAULT 4096,
+  supports_tools INTEGER DEFAULT 1, supports_vision INTEGER DEFAULT 0, supports_cache INTEGER DEFAULT 0,
+  price_in REAL DEFAULT 0, price_out REAL DEFAULT 0, extra TEXT, enabled INTEGER DEFAULT 1, created TEXT);
+CREATE TABLE IF NOT EXISTS task_routes (task TEXT PRIMARY KEY, model_id TEXT);
+
+-- ---------- 笔记库索引（真相来源是 Markdown 文件） ----------
+CREATE TABLE IF NOT EXISTS notes (
+  path TEXT PRIMARY KEY, title TEXT, mtime REAL, size INTEGER, hash TEXT,
+  frontmatter TEXT, tags TEXT, headings TEXT, aliases TEXT, blocks TEXT,
+  status TEXT, mastery REAL, origin TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS note_links (
+  src TEXT, target TEXT, dst_path TEXT, kind TEXT, anchor TEXT, alias TEXT, line INTEGER);
+CREATE INDEX IF NOT EXISTS idx_note_links_src ON note_links(src);
+CREATE INDEX IF NOT EXISTS idx_note_links_dst ON note_links(dst_path);
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(path UNINDEXED, title, body, tokenize='trigram');
+CREATE TABLE IF NOT EXISTS note_embeddings (path TEXT PRIMARY KEY, hash TEXT, embedding BLOB);
+
+-- ---------- 知识库 RAG ----------
+CREATE TABLE IF NOT EXISTS knowledge_bases (
+  id TEXT PRIMARY KEY, name TEXT, description TEXT, allow_cloud INTEGER DEFAULT 1,
+  contextual INTEGER DEFAULT 0, chunk_size INTEGER DEFAULT 600, created TEXT, meta TEXT);
+CREATE TABLE IF NOT EXISTS documents (
+  id TEXT PRIMARY KEY, kb_id TEXT, title TEXT, source TEXT, mime TEXT, added TEXT, chars INTEGER, meta TEXT);
+CREATE TABLE IF NOT EXISTS chunks (
+  id TEXT PRIMARY KEY, kb_id TEXT, doc_id TEXT, ord INTEGER, text TEXT, context TEXT, page INTEGER,
+  embedding BLOB, meta TEXT);
+CREATE INDEX IF NOT EXISTS idx_chunks_kb ON chunks(kb_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(chunk_id UNINDEXED, kb_id UNINDEXED, text, tokenize='trigram');
+
+-- ---------- 知识网 ----------
+CREATE TABLE IF NOT EXISTS concepts (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, subject TEXT, kind TEXT DEFAULT 'concept',   -- concept | idea
+  summary TEXT, aliases TEXT, embedding BLOB, status TEXT DEFAULT 'new',                 -- new|learning|review|mastered|idea
+  mastery REAL DEFAULT 0, importance REAL DEFAULT 0, note_path TEXT, created TEXT, updated TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_concepts_name ON concepts(name, subject);
+CREATE TABLE IF NOT EXISTS concept_links (
+  id TEXT PRIMARY KEY, src TEXT, dst TEXT, type TEXT,     -- prereq|extend|similar|contrast|apply|cross|idea|part
+  reason TEXT, confirmed INTEGER DEFAULT 0, origin TEXT, confidence REAL DEFAULT 0.5,
+  valid_from TEXT, valid_to TEXT, created TEXT);
+CREATE INDEX IF NOT EXISTS idx_clinks_src ON concept_links(src);
+CREATE INDEX IF NOT EXISTS idx_clinks_dst ON concept_links(dst);
+CREATE TABLE IF NOT EXISTS summaries (
+  id TEXT PRIMARY KEY, level INTEGER, key TEXT, title TEXT, text TEXT, members TEXT, hash TEXT, updated TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_summaries_key ON summaries(level, key);
+
+-- ---------- 学习者 ----------
+CREATE TABLE IF NOT EXISTS learner (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS bandit_arms (
+  id TEXT PRIMARY KEY, subject TEXT, strategy TEXT, alpha REAL DEFAULT 1, beta REAL DEFAULT 1, pulls INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS review_cards (
+  id TEXT PRIMARY KEY, kind TEXT, ref_id TEXT, front TEXT, back TEXT,
+  stability REAL DEFAULT 0, difficulty REAL DEFAULT 0, due TEXT, last_review TEXT,
+  reps INTEGER DEFAULT 0, lapses INTEGER DEFAULT 0, state TEXT DEFAULT 'new', created TEXT);
+CREATE TABLE IF NOT EXISTS review_logs (id TEXT PRIMARY KEY, card_id TEXT, rating INTEGER, elapsed_days REAL, created TEXT);
+CREATE TABLE IF NOT EXISTS goals (id TEXT PRIMARY KEY, title TEXT, target_date TEXT, daily_minutes INTEGER, concepts TEXT, active INTEGER DEFAULT 1, created TEXT);
+CREATE TABLE IF NOT EXISTS plans (date TEXT PRIMARY KEY, payload TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS parking (id TEXT PRIMARY KEY, session_id TEXT, name TEXT, reason TEXT, created TEXT, done INTEGER DEFAULT 0);
+
+-- ---------- 题库 ----------
+CREATE TABLE IF NOT EXISTS question_sets (id TEXT PRIMARY KEY, name TEXT, source TEXT, description TEXT, created TEXT, meta TEXT);
+CREATE TABLE IF NOT EXISTS questions (
+  id TEXT PRIMARY KEY, set_id TEXT, stem TEXT, qtype TEXT, options TEXT, answer TEXT, explanation TEXT,
+  concepts TEXT, difficulty REAL DEFAULT 0.5, source TEXT, source_url TEXT, verified INTEGER DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS attempts (
+  id TEXT PRIMARY KEY, question_id TEXT, session_id TEXT, answer TEXT, correct INTEGER, score REAL,
+  feedback TEXT, cause TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS wrong_book (
+  question_id TEXT PRIMARY KEY, cause TEXT, count INTEGER DEFAULT 1, last_wrong TEXT, card_id TEXT,
+  graduated INTEGER DEFAULT 0, streak INTEGER DEFAULT 0, analysis TEXT);
+
+-- ---------- 会话 / 消息 / 草稿 ----------
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY, title TEXT, mode TEXT DEFAULT 'chat',   -- chat|tutor|feynman|quiz|reading
+  persona_id TEXT, model_id TEXT, memory_strategy TEXT, kb_ids TEXT, topic TEXT, settings TEXT,
+  created TEXT, updated TEXT, archived INTEGER DEFAULT 0, pinned INTEGER DEFAULT 0, ended INTEGER DEFAULT 0,
+  summary TEXT, meta TEXT);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT, tool_call_id TEXT, name TEXT,
+  created TEXT, tokens_in INTEGER, tokens_out INTEGER, meta TEXT, parent_id TEXT, hidden INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(msg_id UNINDEXED, session_id UNINDEXED, role UNINDEXED, content, tokenize='trigram');
+CREATE TABLE IF NOT EXISTS drafts (
+  id TEXT PRIMARY KEY, session_id TEXT, kind TEXT, payload TEXT, status TEXT DEFAULT 'pending', created TEXT);
+
+-- ---------- 记忆 ----------
+CREATE TABLE IF NOT EXISTS memory_items (
+  id TEXT PRIMARY KEY, strategy TEXT, kind TEXT, key TEXT, content TEXT, meta TEXT, embedding BLOB,
+  importance REAL DEFAULT 0.5, valid_from TEXT, valid_to TEXT, session_id TEXT, created TEXT, updated TEXT, accessed TEXT);
+CREATE INDEX IF NOT EXISTS idx_memory_strategy ON memory_items(strategy, kind);
+CREATE TABLE IF NOT EXISTS memory_votes (id TEXT PRIMARY KEY, question TEXT, a TEXT, b TEXT, winner TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS eval_runs (id TEXT PRIMARY KEY, kind TEXT, config TEXT, result TEXT, status TEXT, created TEXT);
+
+-- ---------- Harness：人格 / 模板 / 技能 / 钩子 / 工具权限 / 追踪 ----------
+CREATE TABLE IF NOT EXISTS personas (id TEXT PRIMARY KEY, name TEXT, description TEXT, system_prompt TEXT, settings TEXT, builtin INTEGER DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS templates (id TEXT PRIMARY KEY, kind TEXT, name TEXT, body TEXT, builtin INTEGER DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS skills (
+  id TEXT PRIMARY KEY, name TEXT, description TEXT, instructions TEXT, tools TEXT, trigger TEXT,
+  enabled INTEGER DEFAULT 1, builtin INTEGER DEFAULT 0, created TEXT,
+  last_used TEXT, use_count INTEGER DEFAULT 0, status TEXT DEFAULT 'active', origin TEXT DEFAULT 'user');
+CREATE TABLE IF NOT EXISTS hooks (id TEXT PRIMARY KEY, event TEXT, action TEXT, config TEXT, enabled INTEGER DEFAULT 1, ord INTEGER DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS tool_policies (tool TEXT PRIMARY KEY, policy TEXT);
+CREATE TABLE IF NOT EXISTS custom_tools (
+  name TEXT PRIMARY KEY, description TEXT, category TEXT DEFAULT 'custom', kind TEXT DEFAULT 'sympy',
+  parameters TEXT, definition TEXT, enabled INTEGER DEFAULT 1, created TEXT);
+CREATE TABLE IF NOT EXISTS plugins (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT DEFAULT '1.0.0', author TEXT DEFAULT 'KnowWeave',
+  symbol TEXT DEFAULT '⊕', description TEXT, manifest TEXT, config TEXT,
+  enabled INTEGER DEFAULT 1, builtin INTEGER DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS traces (
+  id TEXT PRIMARY KEY, session_id TEXT, run_id TEXT, kind TEXT, name TEXT, input TEXT, output TEXT,
+  model_id TEXT, tokens_in INTEGER, tokens_out INTEGER, tokens_cached INTEGER, cost REAL, latency_ms INTEGER, error TEXT, created TEXT);
+CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, created);
+
+-- ---------- 性能索引：覆盖代码中高频 WHERE 过滤列（仅新增，不改表结构） ----------
+CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+CREATE INDEX IF NOT EXISTS idx_documents_kb ON documents(kb_id);
+CREATE INDEX IF NOT EXISTS idx_questions_set ON questions(set_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_question ON attempts(question_id);
+CREATE INDEX IF NOT EXISTS idx_review_logs_card ON review_logs(card_id);
+CREATE INDEX IF NOT EXISTS idx_review_cards_due ON review_cards(due);
+CREATE INDEX IF NOT EXISTS idx_concepts_note ON concepts(note_path);
+CREATE INDEX IF NOT EXISTS idx_concepts_subject ON concepts(subject);
+
+-- ---------- 单轮写操作快照回滚 ----------
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+  id TEXT PRIMARY KEY, run_id TEXT NOT NULL, session_id TEXT, kind TEXT NOT NULL,
+  path TEXT NOT NULL, existed INTEGER DEFAULT 0, before_content TEXT, tool_name TEXT,
+  reverted INTEGER DEFAULT 0, created TEXT);
+CREATE INDEX IF NOT EXISTS idx_run_checkpoints_run ON run_checkpoints(run_id);
+"""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def conn() -> sqlite3.Connection:
+    global _conn, _conn_path, _conn_key
+    # 快速路径：每条 SQL 都会调用 conn()。旧实现每次都重算路径并 mkdir（约 50μs/次，是 SQL 本身的数十倍），
+    # 现仅在 KW_DATA 变化（测试切换数据目录）或连接被重置时才重新计算。
+    c = _conn
+    if c is not None and os.environ.get("KW_DATA") == _conn_key:
+        return c
+    with _lock:
+        key = os.environ.get("KW_DATA")
+        path = str(config.db_path())
+        if _conn is None or _conn_path != path:
+            if _conn is not None:
+                _conn.close()
+            _conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+            _conn.row_factory = sqlite3.Row
+            _conn.execute("PRAGMA journal_mode=WAL")
+            _conn.execute("PRAGMA busy_timeout=5000")
+            _conn.execute("PRAGMA synchronous=NORMAL")
+            _conn.execute("PRAGMA temp_store=MEMORY")
+            _conn.execute("PRAGMA cache_size=-32000")
+            _conn.execute("PRAGMA mmap_size=134217728")
+            _conn.execute("PRAGMA foreign_keys=OFF")
+            _conn.executescript(SCHEMA)
+            _migrate_schema(_conn)
+            _conn_path = path
+        _conn_key = key
+        return _conn
+
+
+def _migrate_schema(c: sqlite3.Connection) -> None:
+    """幂等增量迁移：为存量数据库补齐技能生命周期列与历史对话 FTS5 索引。"""
+    try:
+        cols = {row[1] for row in c.execute("PRAGMA table_info(skills)").fetchall()}
+        if "last_used" not in cols:
+            c.execute("ALTER TABLE skills ADD COLUMN last_used TEXT")
+        if "use_count" not in cols:
+            c.execute("ALTER TABLE skills ADD COLUMN use_count INTEGER DEFAULT 0")
+        if "status" not in cols:
+            c.execute("ALTER TABLE skills ADD COLUMN status TEXT DEFAULT 'active'")
+        if "origin" not in cols:
+            c.execute("ALTER TABLE skills ADD COLUMN origin TEXT DEFAULT 'user'")
+        c.execute("UPDATE skills SET origin='builtin' WHERE builtin=1 AND (origin IS NULL OR origin='user')")
+        c.execute("UPDATE skills SET status='active' WHERE status IS NULL OR status=''")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        fts_has = c.execute("SELECT 1 FROM messages_fts LIMIT 1").fetchone()
+        if fts_has is None:
+            rows = c.execute(
+                "SELECT id, session_id, role, content FROM messages "
+                "WHERE hidden=0 AND role IN ('user','assistant') AND content IS NOT NULL AND length(trim(content)) > 0"
+            ).fetchall()
+            if rows:
+                c.executemany(
+                    "INSERT INTO messages_fts (msg_id, session_id, role, content) VALUES (?, ?, ?, ?)",
+                    [(r[0], r[1], r[2], str(r[3])[:8000]) for r in rows],
+                )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def reset_connection() -> None:
+    """测试用：关闭连接，下次访问时按当前 KW_DATA 重新打开。"""
+    global _conn, _conn_path, _conn_key
+    with _lock:
+        _conn_key = object()
+        if _conn is not None:
+            _conn.close()
+        _conn = None
+        _conn_path = None
+
+
+def q(sql: str, params: Iterable[Any] = ()) -> list[dict]:
+    with _lock:
+        cur = conn().execute(sql, tuple(params))
+        return [dict(r) for r in cur.fetchall()]
+
+
+def q1(sql: str, params: Iterable[Any] = ()) -> dict | None:
+    rows = q(sql, params)
+    return rows[0] if rows else None
+
+
+def exec(sql: str, params: Iterable[Any] = ()) -> int:
+    with _lock:
+        cur = conn().execute(sql, tuple(params))
+        return cur.rowcount
+
+
+def executemany(sql: str, rows: Iterable[Iterable[Any]]) -> None:
+    with _lock:
+        conn().executemany(sql, [tuple(r) for r in rows])
+
+
+_tx_depth = 0
+
+
+@contextmanager
+def tx():
+    global _tx_depth
+    with _lock:
+        c = conn()
+        nested = _tx_depth > 0 or bool(getattr(c, "in_transaction", False))
+        sp = f"kw_sp_{_tx_depth + 1}"
+        if nested:
+            c.execute(f"SAVEPOINT {sp}")
+        else:
+            c.execute("BEGIN")
+        _tx_depth += 1
+        try:
+            yield c
+            if nested:
+                c.execute(f"RELEASE SAVEPOINT {sp}")
+            else:
+                c.execute("COMMIT")
+        except Exception:
+            if nested:
+                c.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                c.execute(f"RELEASE SAVEPOINT {sp}")
+            else:
+                c.execute("ROLLBACK")
+            raise
+        finally:
+            _tx_depth = max(0, _tx_depth - 1)
+
+
+def insert(table: str, row: dict, replace: bool = False) -> None:
+    cols = ",".join(row.keys())
+    ph = ",".join("?" for _ in row)
+    verb = "INSERT OR REPLACE" if replace else "INSERT"
+    exec(f"{verb} INTO {table} ({cols}) VALUES ({ph})", row.values())
+
+
+def update(table: str, key_col: str, key: Any, fields: dict) -> int:
+    if not fields:
+        return 0
+    sets = ",".join(f"{k}=?" for k in fields)
+    return exec(f"UPDATE {table} SET {sets} WHERE {key_col}=?", [*fields.values(), key])
+
+
+def get_setting(key: str, default=None):
+    row = q1("SELECT value FROM settings WHERE key=?", (key,))
+    return config.loads(row["value"], default) if row else default
+
+
+def set_setting(key: str, value) -> None:
+    exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, config.dumps(value)))

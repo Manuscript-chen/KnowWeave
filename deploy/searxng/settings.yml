@@ -1,0 +1,54 @@
+# 知络 SearXNG 精简配置（面向中文学习与理工/编程检索，默认开启 JSON API）
+use_default_settings: true
+
+general:
+  instance_name: "KnowWeave SearXNG"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "zh-CN"
+  formats:
+    - html
+    - json
+
+server:
+  # 建议自行替换为一串随机字符
+  secret_key: "change-me-to-a-random-local-secret-key"
+  limiter: false
+  image_proxy: false
+  method: "GET"
+
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 6.0
+  pool_connections: 64
+  pool_maxsize: 16
+
+engines:
+  # 国内直连友好引擎
+  - name: bing
+    disabled: false
+  - name: baidu
+    disabled: false
+  - name: sogou
+    disabled: false
+  - name: 360search
+    disabled: false
+  # 编程与学术源
+  - name: github
+    disabled: false
+  - name: stackoverflow
+    disabled: false
+  - name: arxiv
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  # 无代理时避免超时，默认关闭海外受限引擎（若容器已配代理可改为 false）
+  - name: google
+    disabled: true
+  - name: duckduckgo
+    disabled: true
+  - name: brave
+    disabled: true

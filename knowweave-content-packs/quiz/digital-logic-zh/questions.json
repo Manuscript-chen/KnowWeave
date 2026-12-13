@@ -1,0 +1,1537 @@
+{
+  "questions": [
+    {
+      "stem": "十进制 290 的 8 进制写法是 442，它换成 10 进制是多少？",
+      "qtype": "choice",
+      "options": [
+        "290",
+        "092",
+        "289",
+        "580"
+      ],
+      "answer": "A",
+      "explanation": "按权展开得十进制 290，再除基取余并逆序读取，得到 290。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.3,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "输入 A、B 经图示门电路后，输出 F 的逻辑表达式是？ （电路：A、B 先经过一个与非门，其输出再经过一个非门，得到 F。）",
+      "qtype": "choice",
+      "options": [
+        "(AB)′",
+        "A+B",
+        "AB",
+        "A′B′"
+      ],
+      "answer": "C",
+      "explanation": "与非门先得到 (AB)′，再经非门取反，两次取反还原为 AB。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q2.svg"
+    },
+    {
+      "stem": "8 位补码里，十进制 -93 的编码是哪一个？",
+      "qtype": "choice",
+      "options": [
+        "01011101",
+        "10100011",
+        "10100010",
+        "11011101"
+      ],
+      "answer": "B",
+      "explanation": "先写原码 11011101，数值位取反得反码 10100010，末位加一得补码 10100011。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "共阳七段数码管中，某段的控制码为 0 时该段处于什么状态？",
+      "qtype": "choice",
+      "options": [
+        "高阻",
+        "熄灭",
+        "闪烁",
+        "点亮"
+      ],
+      "answer": "D",
+      "explanation": "共阳接法把七段的阳极接高电平，阴极给低电平时才有电流，所以 0 点亮、1 熄灭。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.3,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "4 位二进制 0100 对应的格雷码是？",
+      "qtype": "choice",
+      "options": [
+        "0110",
+        "0111",
+        "0100",
+        "0101"
+      ],
+      "answer": "A",
+      "explanation": "格雷码最高位与二进制相同，其余每位等于本位与高位异或，得到 0110。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "优先编码器和普通编码器的关键区别是？",
+      "qtype": "choice",
+      "options": [
+        "优先编码器允许多个输入同时有效，按优先级取最高",
+        "普通编码器允许多个输入同时有效",
+        "两者功能完全相同",
+        "优先编码器输出位数更多"
+      ],
+      "answer": "A",
+      "explanation": "普通编码器要求同一时刻只有一个输入有效，优先编码器则给每个输入排定优先级，避免冲突。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "十进制数字 5 的 2421 码是哪一组 4 位编码？",
+      "qtype": "choice",
+      "options": [
+        "0101",
+        "1000",
+        "0100",
+        "1011"
+      ],
+      "answer": "D",
+      "explanation": "2421 码按权重 2、4、2、1 相加：5 对应 1011。8421 码则是 0101。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示三变量卡诺图在 m0、m1、m3、m7 处填 1，化简后的最简与或式是？ （三变量卡诺图，变量顺序 AB\\C；填 1 的位置为 m0、m1、m3、m7。）",
+      "qtype": "choice",
+      "options": [
+        "A′C′ + BC",
+        "A′B′ + B′C",
+        "A′B′ + BC",
+        "A′B′ + AC"
+      ],
+      "answer": "C",
+      "explanation": "m0 与 m1 相邻合并为 A′B′，m3 与 m7 相邻合并为 BC，共两个圈。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q8.svg"
+    },
+    {
+      "stem": "对数据 0100 做偶校验的 (7,4) 海明编码，结果（第 1 到第 7 位）是？",
+      "qtype": "choice",
+      "options": [
+        "1001100",
+        "1000100",
+        "0001100",
+        "1001010"
+      ],
+      "answer": "A",
+      "explanation": "p1=⊕(3,5,7)=1，p2=⊕(3,6,7)=0，p4=⊕(5,6,7)=1，按 p1 p2 d1 p4 d2 d3 d4 排列得 1001100。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "同步计数器与异步计数器的区别是？",
+      "qtype": "choice",
+      "options": [
+        "同步型各级触发器共用同一个时钟",
+        "同步型只能做加法计数",
+        "异步型工作速度一定更快",
+        "异步型不使用触发器"
+      ],
+      "answer": "A",
+      "explanation": "异步型把前一级输出当时钟逐级传递，存在累积延迟；同步型所有触发器同时动作。",
+      "concepts": [
+        "数字电路",
+        "组合逻辑"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "接收到的 7 位海明码是 1101110（偶校验，(7,4) 码），按综合症判断，第几位出错？",
+      "qtype": "choice",
+      "options": [
+        "5",
+        "4",
+        "7",
+        "2"
+      ],
+      "answer": "B",
+      "explanation": "对 p1、p2、p4 三组分别求偶校验，综合症 S4S2S1 的十进制值就是出错位号 4；把该位取反即可纠正。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "4K×8 的存储器需要多少根地址线？",
+      "qtype": "choice",
+      "options": [
+        "11 根",
+        "12 根",
+        "13 根",
+        "8 根"
+      ],
+      "answer": "B",
+      "explanation": "4K = 2 的 12 次方，地址线要能区分 4096 个单元，因此需要 12 根。",
+      "concepts": [
+        "数字电路",
+        "存储器"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "函数在 000、001、010、110 这几组输入下取值为 1（变量顺序 A B C），它的最小项之和怎么写？",
+      "qtype": "choice",
+      "options": [
+        "Σm(0, 1, 2, 6)",
+        "Σm(3, 4, 5, 7)",
+        "Σm(0, 1, 2)",
+        "Σm(0, 1, 2, 3, 6)"
+      ],
+      "answer": "A",
+      "explanation": "把每组取值为 1 的输入按 A B C 的二进制读出编号，就是 Σm(0, 1, 2, 6)。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示波形中，输出 Q 在什么时候跟随 D 更新？ （附时序波形图：CLK、D、Q 三条信号。）",
+      "qtype": "choice",
+      "options": [
+        "时钟低电平期间",
+        "时钟高电平期间",
+        "时钟上升沿",
+        "时钟下降沿"
+      ],
+      "answer": "C",
+      "explanation": "边沿触发的 D 触发器只在 CLK 上升沿采样 D，其余时间保持原状态。",
+      "concepts": [
+        "数字电路",
+        "时序逻辑"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q14.svg"
+    },
+    {
+      "stem": "三变量函数 F = Σm(0, 1, 2, 4, 6)，在卡诺图上化简后的最简与或式是？",
+      "qtype": "choice",
+      "options": [
+        "~C·~C·~C·~A·~B",
+        "A·~B + ~C + ~C + ~C",
+        "~A·~B + ~C + ~C + ~C",
+        "~A·~B + ~C + ~C + ~C + ~A·~B"
+      ],
+      "answer": "C",
+      "explanation": "合并相邻的 1，可得到质蕴含项 ~A·~B、~C，最简式取 ~A·~B + ~C + ~C + ~C。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "逐次逼近型 ADC 转换 n 位结果通常需要几个节拍？",
+      "qtype": "choice",
+      "options": [
+        "n 个",
+        "2 的 n 次方个",
+        "1 个",
+        "n/2 个"
+      ],
+      "answer": "A",
+      "explanation": "从最高位开始逐位试探，每位一个节拍，n 位就需要 n 个节拍。",
+      "concepts": [
+        "数字电路",
+        "数字系统与控制器"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "十进制 251 的 2 进制写法是 11111011，它换成 8 进制是多少？",
+      "qtype": "choice",
+      "options": [
+        "374",
+        "766",
+        "373",
+        "372"
+      ],
+      "answer": "C",
+      "explanation": "按权展开得十进制 251，再除基取余并逆序读取，得到 373。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.3,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "卡诺图里两个相邻的 1 合并，能消去几个变量？",
+      "qtype": "choice",
+      "options": [
+        "一个都消不掉",
+        "一个",
+        "三个",
+        "两个"
+      ],
+      "answer": "B",
+      "explanation": "每合并一次消去一个变量，四个 1 成圈消两个，八个成圈消三个。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "8 位补码里，十进制 -56 的编码是哪一个？",
+      "qtype": "choice",
+      "options": [
+        "11001000",
+        "10111000",
+        "11001001",
+        "11000111"
+      ],
+      "answer": "A",
+      "explanation": "先写原码 10111000，数值位取反得反码 11000111，末位加一得补码 11001000。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示 4 位二进制计数器初态为 0000，输入 20 个计数脉冲后，Q3Q2Q1Q0 是？ （4 位二进制同步计数器，模 16。）",
+      "qtype": "choice",
+      "options": [
+        "0000",
+        "1000",
+        "0100",
+        "1010"
+      ],
+      "answer": "C",
+      "explanation": "4 位计数器的模为 16，20 个脉冲后状态为 20 mod 16 = 4，即 0100。",
+      "concepts": [
+        "数字电路",
+        "时序逻辑"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q20.svg"
+    },
+    {
+      "stem": "4 位二进制 0110 对应的格雷码是？",
+      "qtype": "choice",
+      "options": [
+        "1010",
+        "0111",
+        "0110",
+        "0101"
+      ],
+      "answer": "D",
+      "explanation": "格雷码最高位与二进制相同，其余每位等于本位与高位异或，得到 0101。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "用数据选择器实现任意组合函数，依据是什么？",
+      "qtype": "choice",
+      "options": [
+        "把真值表的输出值接到对应数据端",
+        "输出端能自动化简",
+        "内部有触发器可以存储结果",
+        "地址端可以编程"
+      ],
+      "answer": "A",
+      "explanation": "地址端接变量，数据端接 0 或 1，选择器就按真值表逐行输出。",
+      "concepts": [
+        "数字电路",
+        "组合逻辑"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "十进制数字 7 的 2421 码是哪一组 4 位编码？",
+      "qtype": "choice",
+      "options": [
+        "1010",
+        "1101",
+        "0111",
+        "0010"
+      ],
+      "answer": "B",
+      "explanation": "2421 码按权重 2、4、2、1 相加：7 对应 1101。8421 码则是 0111。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "判断两个逻辑函数是否相等，最可靠的方法是？",
+      "qtype": "choice",
+      "options": [
+        "列出真值表逐行比较",
+        "看表达式长得是否一样",
+        "看变量个数是否相同",
+        "看卡诺图圈数是否相同"
+      ],
+      "answer": "A",
+      "explanation": "表达式形式可以不同而功能相同；真值表相同才是函数相等的定义。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "对数据 1100 做偶校验的 (7,4) 海明编码，结果（第 1 到第 7 位）是？",
+      "qtype": "choice",
+      "options": [
+        "0111100",
+        "0110100",
+        "0111010",
+        "1111100"
+      ],
+      "answer": "A",
+      "explanation": "p1=⊕(3,5,7)=0，p2=⊕(3,6,7)=1，p4=⊕(5,6,7)=1，按 p1 p2 d1 p4 d2 d3 d4 排列得 0111100。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示全加器的输入为 A=1、B=1、Cin=0，输出 S 和 Cout 是？ （全加器输入 A=1、B=1、Cin=0，求 S 与 Cout。）",
+      "qtype": "choice",
+      "options": [
+        "S=1，Cout=0",
+        "S=0，Cout=1",
+        "S=1，Cout=1",
+        "S=0，Cout=0"
+      ],
+      "answer": "B",
+      "explanation": "S = 1⊕1⊕0 = 0，Cout = 1·1 + 0·(1⊕1) = 1。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q26.svg"
+    },
+    {
+      "stem": "接收到的 7 位海明码是 0010001（偶校验，(7,4) 码），按综合症判断，第几位出错？",
+      "qtype": "choice",
+      "options": [
+        "6",
+        "1",
+        "7",
+        "4"
+      ],
+      "answer": "D",
+      "explanation": "对 p1、p2、p4 三组分别求偶校验，综合症 S4S2S1 的十进制值就是出错位号 4；把该位取反即可纠正。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "八选一数据选择器需要几根地址线？",
+      "qtype": "choice",
+      "options": [
+        "3 根",
+        "4 根",
+        "2 根",
+        "8 根"
+      ],
+      "answer": "A",
+      "explanation": "8=2³，3 根地址线正好选中 8 路数据中的一路。",
+      "concepts": [
+        "数字电路",
+        "组合逻辑"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "函数在 001、010、011、101、110 这几组输入下取值为 1（变量顺序 A B C），它的最小项之和怎么写？",
+      "qtype": "choice",
+      "options": [
+        "Σm(1, 2, 3, 5, 6)",
+        "Σm(0, 4, 7)",
+        "Σm(0, 1, 2, 3, 5, 6)",
+        "Σm(1, 2, 3, 5)"
+      ],
+      "answer": "A",
+      "explanation": "把每组取值为 1 的输入按 A B C 的二进制读出编号，就是 Σm(1, 2, 3, 5, 6)。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "微程序控制器的控制信号来自哪里？",
+      "qtype": "choice",
+      "options": [
+        "用户程序的内存",
+        "组合逻辑门的直接输出",
+        "数据总线",
+        "控制存储器中的微指令"
+      ],
+      "answer": "D",
+      "explanation": "每条微指令的各个字段直接控制门电路，属于硬件的一部分。",
+      "concepts": [
+        "数字电路",
+        "数字系统与控制器"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "三变量函数 F = Σm(0, 3, 4, 5, 7)，在卡诺图上化简后的最简与或式是？",
+      "qtype": "choice",
+      "options": [
+        "~B·~C + B·C + A·~B",
+        "B·~C + B·C + A·~B",
+        "A·~B·B·C·~B·~C",
+        "~B·~C + B·C + A·~B + A·C"
+      ],
+      "answer": "A",
+      "explanation": "合并相邻的 1，可得到质蕴含项 ~B·~C、B·C、A·~B、A·C，最简式取 ~B·~C + B·C + A·~B。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示 3-8 译码器输入 A2A1A0=101，输出低电平有效，哪些输出为 0？ （3-8 译码器，输入 A2A1A0=101，输出低电平有效。）",
+      "qtype": "choice",
+      "options": [
+        "只有 Y3 为 0",
+        "只有 Y6 为 0",
+        "Y0 到 Y7 全为 0",
+        "只有 Y5 为 0"
+      ],
+      "answer": "D",
+      "explanation": "二进制 101 等于十进制 5，低电平有效时只有对应的 Y5 输出 0，其余为 1。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q32.svg"
+    },
+    {
+      "stem": "十进制 264 的 8 进制写法是 410，它换成 16 进制是多少？",
+      "qtype": "choice",
+      "options": [
+        "107",
+        "109",
+        "210",
+        "108"
+      ],
+      "answer": "D",
+      "explanation": "按权展开得十进制 264，再除基取余并逆序读取，得到 108。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.3,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "ADC 的位数增加一位，分辨率和量化级差怎样变化？",
+      "qtype": "choice",
+      "options": [
+        "量化级差加倍，分辨率降低",
+        "量化级差减半，分辨率提高一倍",
+        "量化范围减半",
+        "两者都不变"
+      ],
+      "answer": "B",
+      "explanation": "位数加一位，台阶数翻倍，在相同满量程下每个台阶的高度减半。",
+      "concepts": [
+        "数字电路",
+        "数字系统与控制器"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "8 位补码里，十进制 -117 的编码是哪一个？",
+      "qtype": "choice",
+      "options": [
+        "01110101",
+        "11110101",
+        "10001011",
+        "10001100"
+      ],
+      "answer": "C",
+      "explanation": "先写原码 11110101，数值位取反得反码 10001010，末位加一得补码 10001011。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "Moore 型状态机的输出取决于什么？",
+      "qtype": "choice",
+      "options": [
+        "同时取决于当前状态和当前输入",
+        "只取决于当前输入",
+        "只取决于当前状态",
+        "取决于时钟频率"
+      ],
+      "answer": "C",
+      "explanation": "Moore 的输出挂在状态上，Mealy 的输出还随输入变化。",
+      "concepts": [
+        "数字电路",
+        "时序逻辑"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "4 位二进制 1110 对应的格雷码是？",
+      "qtype": "choice",
+      "options": [
+        "1110",
+        "1001",
+        "1101",
+        "1000"
+      ],
+      "answer": "B",
+      "explanation": "格雷码最高位与二进制相同，其余每位等于本位与高位异或，得到 1001。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示门控 D 锁存器在 CP=1、D=0 时，输出 Q 是？ （门控 D 锁存器，D=0，CP=1。）",
+      "qtype": "choice",
+      "options": [
+        "Q=0",
+        "状态不定",
+        "Q=1",
+        "保持原状态"
+      ],
+      "answer": "A",
+      "explanation": "CP=1 期间 D 锁存器透明，Q 跟随 D，因此 Q=0。",
+      "concepts": [
+        "数字电路",
+        "组合逻辑"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q38.svg"
+    },
+    {
+      "stem": "十进制数字 9 的 2421 码是哪一组 4 位编码？",
+      "qtype": "choice",
+      "options": [
+        "1100",
+        "1001",
+        "1111",
+        "0000"
+      ],
+      "answer": "C",
+      "explanation": "2421 码按权重 2、4、2、1 相加：9 对应 1111。8421 码则是 1001。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "组合逻辑中出现静态 1 型冒险，通常由什么形式引起？",
+      "qtype": "choice",
+      "options": [
+        "门电路的延迟完全相同",
+        "输出端接了电容",
+        "A + A' 这类形式，在 A 翻转瞬间出现窄脉冲",
+        "两个输入同时为 0"
+      ],
+      "answer": "C",
+      "explanation": "同一信号经不同路径到达，延迟不同，导致短暂输出错误；加冗余项可以消除。",
+      "concepts": [
+        "数字电路",
+        "组合逻辑"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "对数据 0101 做偶校验的 (7,4) 海明编码，结果（第 1 到第 7 位）是？",
+      "qtype": "choice",
+      "options": [
+        "1100101",
+        "0100101",
+        "0100011",
+        "0101101"
+      ],
+      "answer": "B",
+      "explanation": "p1=⊕(3,5,7)=0，p2=⊕(3,6,7)=1，p4=⊕(5,6,7)=0，按 p1 p2 d1 p4 d2 d3 d4 排列得 0100101。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "时序逻辑电路的输出取决于什么？",
+      "qtype": "choice",
+      "options": [
+        "只取决于时钟频率",
+        "只取决于原来的状态",
+        "当前输入和电路原来的状态",
+        "只取决于当前输入"
+      ],
+      "answer": "C",
+      "explanation": "时序逻辑有记忆，输出由输入与现态共同决定，这也是它有别于组合逻辑的地方。",
+      "concepts": [
+        "数字电路",
+        "时序逻辑"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "接收到的 7 位海明码是 0100111（偶校验，(7,4) 码），按综合症判断，第几位出错？",
+      "qtype": "choice",
+      "options": [
+        "1",
+        "2",
+        "7",
+        "6"
+      ],
+      "answer": "D",
+      "explanation": "对 p1、p2、p4 三组分别求偶校验，综合症 S4S2S1 的十进制值就是出错位号 6；把该位取反即可纠正。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示 4 位右移寄存器当前为 1011，串行输入 0，来一个时钟后 Q3Q2Q1Q0 是？ （4 位右移寄存器，串行输入 0 从 Q3 一侧移入，当前 Q3Q2Q1Q0=1011。）",
+      "qtype": "choice",
+      "options": [
+        "1101",
+        "0011",
+        "0101",
+        "1010"
+      ],
+      "answer": "C",
+      "explanation": "右移时每位送到低位，最高位接收串行输入 0，得到 0101。",
+      "concepts": [
+        "数字电路",
+        "组合逻辑"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q44.svg"
+    },
+    {
+      "stem": "函数在 000、001、011、100、101 这几组输入下取值为 1（变量顺序 A B C），它的最小项之和怎么写？",
+      "qtype": "choice",
+      "options": [
+        "Σm(0, 1, 3, 4)",
+        "Σm(0, 1, 3, 4, 5)",
+        "Σm(2, 6, 7)",
+        "Σm(0, 1, 2, 3, 4, 5)"
+      ],
+      "answer": "B",
+      "explanation": "把每组取值为 1 的输入按 A B C 的二进制读出编号，就是 Σm(0, 1, 3, 4, 5)。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "八进制数 573.7 的十六进制写法是？",
+      "qtype": "choice",
+      "options": [
+        "(17C.7)₁₆",
+        "(17B.E)₁₆",
+        "(17B.7)₁₆",
+        "(17C.E)₁₆"
+      ],
+      "answer": "B",
+      "explanation": "先化成十进制 379.875，整数部分 379=0x17B，小数 0.875=0xE。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "三变量函数 F = Σm(0, 1, 2, 4, 7)，在卡诺图上化简后的最简与或式是？",
+      "qtype": "choice",
+      "options": [
+        "~A·~B + ~A·~C + ~B·~C + A·B·C",
+        "A·~B + ~A·~C + ~B·~C + A·B·C",
+        "A·B·C·~B·~C·~A·~C·~A·~B",
+        "~A·~B + ~A·~C + ~B·~C + A·B·C + A·B·C"
+      ],
+      "answer": "A",
+      "explanation": "合并相邻的 1，可得到质蕴含项 A·B·C、~A·~B、~A·~C、~B·~C，最简式取 ~A·~B + ~A·~C + ~B·~C + A·B·C。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "卡诺图中四个相邻的 1 圈在一起，能消去几个变量？",
+      "qtype": "choice",
+      "options": [
+        "4 个",
+        "3 个",
+        "2 个",
+        "1 个"
+      ],
+      "answer": "C",
+      "explanation": "2 个相邻消 1 个变量，4 个消 2 个，8 个消 3 个。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "十进制 221 的 8 进制写法是 335，它换成 16 进制是多少？",
+      "qtype": "choice",
+      "options": [
+        "DC",
+        "DD",
+        "DE",
+        "1BA"
+      ],
+      "answer": "B",
+      "explanation": "按权展开得十进制 221，再除基取余并逆序读取，得到 DD。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.3,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示器件与阵列可编程、或阵列固定，它属于哪一种 PLD？ （PLD 阵列示意图标注：与阵列可编程，或阵列固定。）",
+      "qtype": "choice",
+      "options": [
+        "PAL",
+        "PLA",
+        "PROM",
+        "GAL"
+      ],
+      "answer": "A",
+      "explanation": "PROM 的与阵列固定；PLA 两个阵列都可编程；PAL 与阵列可编程、或阵列固定；GAL 在 PAL 上增加了输出逻辑宏单元。",
+      "concepts": [
+        "数字电路",
+        "存储器"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q50.svg"
+    },
+    {
+      "stem": "8 位补码里，十进制 -60 的编码是哪一个？",
+      "qtype": "choice",
+      "options": [
+        "11000101",
+        "00111100",
+        "10111100",
+        "11000100"
+      ],
+      "answer": "D",
+      "explanation": "先写原码 10111100，数值位取反得反码 11000011，末位加一得补码 11000100。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "Verilog 中 assign 与 always 的主要区别是？",
+      "qtype": "choice",
+      "options": [
+        "assign 只能描述时序逻辑",
+        "always 不能描述组合逻辑",
+        "两者完全等价",
+        "assign 用于连续赋值，always 用于过程块"
+      ],
+      "answer": "D",
+      "explanation": "assign 描述持续生效的组合连接，always 块按敏感列表触发，可描述组合逻辑或时序逻辑。",
+      "concepts": [
+        "数字电路",
+        "Verilog HDL"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "4 位二进制 1010 对应的格雷码是？",
+      "qtype": "choice",
+      "options": [
+        "1110",
+        "1000",
+        "1010",
+        "1111"
+      ],
+      "answer": "D",
+      "explanation": "格雷码最高位与二进制相同，其余每位等于本位与高位异或，得到 1111。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "Verilog 的 assign 语句描述的是什么？",
+      "qtype": "choice",
+      "options": [
+        "模块端口声明",
+        "初始化赋值，只执行一次",
+        "组合逻辑，输出随输入连续变化",
+        "时序逻辑，每个时钟沿更新"
+      ],
+      "answer": "C",
+      "explanation": "assign 是连续赋值，等价于一根线加一个门，没有时钟概念。",
+      "concepts": [
+        "数字电路",
+        "Verilog HDL"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "十进制数字 6 的 2421 码是哪一组 4 位编码？",
+      "qtype": "choice",
+      "options": [
+        "1100",
+        "0011",
+        "0110",
+        "1001"
+      ],
+      "answer": "A",
+      "explanation": "2421 码按权重 2、4、2、1 相加：6 对应 1100。8421 码则是 0110。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示 4 位 R-2R DAC 输入为 1000，满量程对应 Vref，输出 Vo 约为？ （4 位 R-2R DAC，输入 b3b2b1b0=1000，满量程对应 Vref。）",
+      "qtype": "choice",
+      "options": [
+        "Vref / 2",
+        "3Vref / 4",
+        "Vref / 4",
+        "Vref"
+      ],
+      "answer": "A",
+      "explanation": "4 位共 16 个台阶，1000 对应 8 个台阶，因此 Vo 为满量程的一半。",
+      "concepts": [
+        "数字电路",
+        "数字系统与控制器"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q56.svg"
+    },
+    {
+      "stem": "对数据 1011 做偶校验的 (7,4) 海明编码，结果（第 1 到第 7 位）是？",
+      "qtype": "choice",
+      "options": [
+        "1110011",
+        "0111011",
+        "0110101",
+        "0110011"
+      ],
+      "answer": "D",
+      "explanation": "p1=⊕(3,5,7)=0，p2=⊕(3,6,7)=1，p4=⊕(5,6,7)=0，按 p1 p2 d1 p4 d2 d3 d4 排列得 0110011。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "主从 JK 触发器在 CP=1 期间输出会怎样？",
+      "qtype": "choice",
+      "options": [
+        "随 J、K 立即变化",
+        "保持不变，到 CP 下降沿才更新",
+        "进入不定状态",
+        "每半个周期翻转一次"
+      ],
+      "answer": "B",
+      "explanation": "CP=1 时主触发器接收、从触发器封锁；下降沿从触发器才接收主触发器的结果。",
+      "concepts": [
+        "数字电路",
+        "时序逻辑"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "接收到的 7 位海明码是 0110111（偶校验，(7,4) 码），按综合症判断，第几位出错？",
+      "qtype": "choice",
+      "options": [
+        "7",
+        "3",
+        "6",
+        "5"
+      ],
+      "answer": "D",
+      "explanation": "对 p1、p2、p4 三组分别求偶校验，综合症 S4S2S1 的十进制值就是出错位号 5；把该位取反即可纠正。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "非阻塞赋值最适合描述哪类电路？",
+      "qtype": "choice",
+      "options": [
+        "组合逻辑的即时计算",
+        "时序逻辑中边沿触发的行为",
+        "常量定义",
+        "模块端口连接"
+      ],
+      "answer": "B",
+      "explanation": "非阻塞赋值在时间步结束时统一更新，能正确表达多个触发器同时动作的效果。",
+      "concepts": [
+        "数字电路",
+        "Verilog HDL"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "函数在 000、010、011、111 这几组输入下取值为 1（变量顺序 A B C），它的最小项之和怎么写？",
+      "qtype": "choice",
+      "options": [
+        "Σm(0, 2, 3, 7)",
+        "Σm(0, 1, 2, 3, 7)",
+        "Σm(0, 2, 3)",
+        "Σm(1, 4, 5, 6)"
+      ],
+      "answer": "A",
+      "explanation": "把每组取值为 1 的输入按 A B C 的二进制读出编号，就是 Σm(0, 2, 3, 7)。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示 3 位逐次逼近 ADC，Vref=5 V，输入 3.2 V，转换结果最接近？ （3 位逐次逼近型 ADC：Vin=3.2 V，Vref=5 V，量化级差 = Vref/8 = 0.625 V。）",
+      "qtype": "choice",
+      "options": [
+        "011",
+        "101",
+        "100",
+        "110"
+      ],
+      "answer": "B",
+      "explanation": "量化级差为 5/8=0.625 V，3.2 V 约为 5.12 个级差，取整为 5，即 101。",
+      "concepts": [
+        "数字电路",
+        "数字系统与控制器"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q62.svg"
+    },
+    {
+      "stem": "三变量函数 F = Σm(3, 4, 6, 7)，在卡诺图上化简后的最简与或式是？",
+      "qtype": "choice",
+      "options": [
+        "B·C + A·~C + A·B",
+        "B·C + A·~C",
+        "A·~C·B·C",
+        "B·C + A·C"
+      ],
+      "answer": "B",
+      "explanation": "合并相邻的 1，可得到质蕴含项 B·C、A·~C、A·B，最简式取 B·C + A·~C。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "8 位补码 11111111 表示十进制几？",
+      "qtype": "choice",
+      "options": [
+        "−127",
+        "−0",
+        "255",
+        "−1"
+      ],
+      "answer": "D",
+      "explanation": "补码全 1 按位取反加一得 1，符号为负，所以是 −1。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.3,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "十进制 354 的 16 进制写法是 162，它换成 10 进制是多少？",
+      "qtype": "choice",
+      "options": [
+        "355",
+        "354",
+        "453",
+        "708"
+      ],
+      "answer": "B",
+      "explanation": "按权展开得十进制 354，再除基取余并逆序读取，得到 354。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.3,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "数据通路主要完成什么任务？",
+      "qtype": "choice",
+      "options": [
+        "在各部件之间传送数据并完成运算",
+        "存储微程序",
+        "对指令地址进行译码",
+        "产生全部控制信号"
+      ],
+      "answer": "A",
+      "explanation": "数据通路管数据怎么走、在哪算；控制信号由控制器给出。",
+      "concepts": [
+        "数字电路",
+        "数字系统与控制器"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "8 位补码里，十进制 -50 的编码是哪一个？",
+      "qtype": "choice",
+      "options": [
+        "10110010",
+        "11001110",
+        "00110010",
+        "11001101"
+      ],
+      "answer": "B",
+      "explanation": "先写原码 10110010，数值位取反得反码 11001101，末位加一得补码 11001110。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示矩形脉冲的脉宽为 2 ms、周期为 8 ms，它的占空比是？ （矩形脉冲：脉宽 t_w = 2 ms，周期 T = 8 ms。）",
+      "qtype": "choice",
+      "options": [
+        "40%",
+        "25%",
+        "20%",
+        "12.5%"
+      ],
+      "answer": "B",
+      "explanation": "占空比 = t_w / T = 2 / 8 = 25%，即高电平占整个周期的四分之一。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q68.svg"
+    },
+    {
+      "stem": "4 位二进制 1001 对应的格雷码是？",
+      "qtype": "choice",
+      "options": [
+        "1001",
+        "1101",
+        "1111",
+        "1011"
+      ],
+      "answer": "B",
+      "explanation": "格雷码最高位与二进制相同，其余每位等于本位与高位异或，得到 1101。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "DRAM 需要定期刷新的原因是？",
+      "qtype": "choice",
+      "options": [
+        "存储容量太小",
+        "掉电后数据会丢失",
+        "靠电容存电荷，电荷会泄漏",
+        "读写速度太快"
+      ],
+      "answer": "C",
+      "explanation": "DRAM 单元是一个电容加一个管子，电荷会漏掉，所以必须周期性刷新。",
+      "concepts": [
+        "数字电路",
+        "存储器"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "十进制数字 8 的 2421 码是哪一组 4 位编码？",
+      "qtype": "choice",
+      "options": [
+        "1110",
+        "1011",
+        "1000",
+        "0001"
+      ],
+      "answer": "A",
+      "explanation": "2421 码按权重 2、4、2、1 相加：8 对应 1110。8421 码则是 1000。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "SRAM 的存储单元本质上是什么？",
+      "qtype": "choice",
+      "options": [
+        "一个电容",
+        "一根熔丝",
+        "双稳态触发器",
+        "一个浮栅管"
+      ],
+      "answer": "C",
+      "explanation": "SRAM 用六个管子构成双稳态，只要供电就保持，不需要刷新。",
+      "concepts": [
+        "数字电路",
+        "存储器"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "对数据 0010 做偶校验的 (7,4) 海明编码，结果（第 1 到第 7 位）是？",
+      "qtype": "choice",
+      "options": [
+        "0100010",
+        "0101010",
+        "0101100",
+        "1101010"
+      ],
+      "answer": "B",
+      "explanation": "p1=⊕(3,5,7)=0，p2=⊕(3,6,7)=1，p4=⊕(5,6,7)=1，按 p1 p2 d1 p4 d2 d3 d4 排列得 0101010。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "图示七段数码管各段的亮灭状态，显示的数字是？（必须看附图 figures/q74.svg，图中画出各段亮灭。）",
+      "qtype": "choice",
+      "options": [
+        "9",
+        "8",
+        "5",
+        "6"
+      ],
+      "answer": "D",
+      "explanation": "6 点亮 a、c、d、e、f、g 六段，右上方的 b 段熄灭；5 会点亮 a、c、d、f、g，e 段不亮。",
+      "concepts": [
+        "数字电路",
+        "组合逻辑"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern",
+      "figure": "figures/q74.svg"
+    },
+    {
+      "stem": "接收到的 7 位海明码是 0100110（偶校验，(7,4) 码），按综合症判断，第几位出错？",
+      "qtype": "choice",
+      "options": [
+        "7",
+        "5",
+        "1",
+        "2"
+      ],
+      "answer": "C",
+      "explanation": "对 p1、p2、p4 三组分别求偶校验，综合症 S4S2S1 的十进制值就是出错位号 1；把该位取反即可纠正。",
+      "concepts": [
+        "数字电路",
+        "数制与编码"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "ASM 图中的状态框表示什么？",
+      "qtype": "choice",
+      "options": [
+        "一个输入变量",
+        "一个时钟周期内保持的状态及该状态的输出",
+        "一个组合逻辑门",
+        "一条微指令"
+      ],
+      "answer": "B",
+      "explanation": "状态框对应现态，框内写输出；框之间用判断框按条件分支。",
+      "concepts": [
+        "数字电路",
+        "数字系统与控制器"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "函数在 010、011、100、101、110 这几组输入下取值为 1（变量顺序 A B C），它的最小项之和怎么写？",
+      "qtype": "choice",
+      "options": [
+        "Σm(2, 3, 4, 5)",
+        "Σm(2, 3, 4, 5, 6)",
+        "Σm(0, 2, 3, 4, 5, 6)",
+        "Σm(0, 1, 7)"
+      ],
+      "answer": "B",
+      "explanation": "把每组取值为 1 的输入按 A B C 的二进制读出编号，就是 Σm(2, 3, 4, 5, 6)。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "描述组合逻辑的 always 块里应使用哪种赋值？",
+      "qtype": "choice",
+      "options": [
+        "只能用 assign",
+        "两种混用",
+        "非阻塞赋值 <=",
+        "阻塞赋值 ="
+      ],
+      "answer": "D",
+      "explanation": "组合逻辑要求按书写顺序立即得到结果，阻塞赋值符合这一语义。",
+      "concepts": [
+        "数字电路",
+        "Verilog HDL"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "三变量函数 F = Σm(1, 2, 4, 7)，在卡诺图上化简后的最简与或式是？",
+      "qtype": "choice",
+      "options": [
+        "A·~B·C + ~A·B·~C + A·~B·~C + A·B·C",
+        "~A·~B·C + ~A·B·~C + A·~B·~C + A·B·C",
+        "~A·~B·C + ~A·B·~C + A·~B·~C + A·B·C + ~A·~B·C",
+        "A·B·C·A·~B·~C·~A·B·~C·~A·~B·C"
+      ],
+      "answer": "B",
+      "explanation": "合并相邻的 1，可得到质蕴含项 ~A·~B·C、~A·B·~C、A·~B·~C、A·B·C，最简式取 ~A·~B·C + ~A·B·~C + A·~B·~C + A·B·C。",
+      "concepts": [
+        "数字电路",
+        "逻辑代数与卡诺图"
+      ],
+      "difficulty": 0.7,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    },
+    {
+      "stem": "用 1K×4 的芯片组成 1K×8 的存储器，需要几片？",
+      "qtype": "choice",
+      "options": [
+        "1 片",
+        "4 片",
+        "2 片",
+        "8 片"
+      ],
+      "answer": "C",
+      "explanation": "字数不变、位宽翻倍，属于位扩展，两片并排共用地址即可。",
+      "concepts": [
+        "数字电路",
+        "存储器"
+      ],
+      "difficulty": 0.5,
+      "source": "dsh-digital-logic-lectern（刘柏铭 等，MIT License）",
+      "source_url": "https://github.com/MoroboshiAo/dsh-digital-logic-lectern"
+    }
+  ]
+}

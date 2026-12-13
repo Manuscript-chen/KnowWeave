@@ -2,7 +2,7 @@
 
 面向公开用户的本地优先 AI 知识库与跨端自适应学习系统（支持完整中英双语），以 **Line & Inversion（线与反演）** 几何纸墨美学为视觉语言，贯通 **今日动态主线**、**多能力协奏对话与 Harness**、**Obsidian 兼容本地笔记库**、**双轨知识脉络网**、**全学段资料商城与自适应练习**、**网课伴学** 及 **双端加密互联**。
 
-> **当前仓库定位（2026-12-13）**：[Manuscript-chen/1](https://github.com/Manuscript-chen/1) 托管了经完整梳理并消除跨文档矛盾的规划体系、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、架构决策记录（[docs/adr/](./docs/adr/)）、产品与设计宪法（[PRODUCT.md](./PRODUCT.md) / [DESIGN.md](./DESIGN.md)）及 `docs/plans/00–21` 阶段 2–4 可执行设计蓝图。本地大型用户库、虚拟环境与密钥文件均已通过 `.gitignore` 严格隔离。
+> **当前仓库定位（2026-12-13 · `v0.4.0-baseline`）**：[Manuscript-chen/1](https://github.com/Manuscript-chen/1) 托管了知络全栈业务源码（`backend/`、`frontend/`、`mobile/` 原生壳、轻量离线种子包 `knowweave-content-packs/`）、自动化预检门禁（[scripts/preflight.py](./scripts/preflight.py)）、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、架构决策记录（[docs/adr/](./docs/adr/)）、产品与设计宪法（[PRODUCT.md](./PRODUCT.md) / [DESIGN.md](./DESIGN.md)）、`docs/plans/00–21` 蓝图以及 **26 张垂直切片可执行工单（[docs/tickets/](./docs/tickets/)）**。本地大型用户库、虚拟环境、移动端派生拷贝 `mobile/www/` 与密钥文件均已通过 `.gitignore` 严格隔离。
 
 ## 规划体系索引（Phase 2–4 核心蓝图）
 
@@ -47,15 +47,17 @@ backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --hos
 ## 目录结构
 
 ```text
+AGENTS.md / docs/agents/               Agent 工程约定、工单追踪与领域词根读取规则
 GLOSSARY.md / PRODUCT.md / DESIGN.md   唯一领域词表、公开版产品定位与「线与反演」设计宪法
 docs/总架构与板块规划书.md             全站架构总纲与阶段 2–4 实施路线
 docs/adr/                              核心架构决策记录（ADR 0001–0008）
 docs/plans/00–21                       22 份专项规划、参数字典与历史台账
-docs/技术栈.md                         全栈技术选型与依赖清点
+docs/tickets/                          26 张垂直切片与 Expand–Contract 工单（01–26）
+scripts/preflight.py                   零端口冲突自动化发版预检总门禁
 backend/                               Python 3.13 + FastAPI（72 模块 / 11 路由）+ C++17 kw_accel + 22 测试集（210 passed）
 frontend/                              原生 ES Modules（41 JS 模块）+ 原生 CSS @layer + WebGL2 + WASM
-mobile/                                Capacitor 6 Android 工程（API 23+，`www/` 同源构建）
-knowweave-content-packs/               全学段开源合法离线内容包（种子库）
+mobile/                                Capacitor 6 Android 工程（API 23+，`www/` 由 sync_web.mjs 构建派生）
+knowweave-content-packs/               轻量开源合法离线种子内容包（<=8 MB）
 ```
 
 ## 核心特性总览

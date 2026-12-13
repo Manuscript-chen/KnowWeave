@@ -1,0 +1,690 @@
+{
+  "questions": [
+    {
+      "stem": "If an LED drops 2 V and you want 10 mA from 3.3 V, what resistor do you use? What power does it dissipate?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Electronics basics"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/01-electronics/"
+    },
+    {
+      "stem": "What does a pull-up resistor do, and what happens to a button input without one?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Electronics basics"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/01-electronics/"
+    },
+    {
+      "stem": "A sensor outputs 5 V logic. Your microcontroller runs at 3.3 V. Name two things you could do.",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Electronics basics"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/01-electronics/"
+    },
+    {
+      "stem": "Where in a datasheet would you look to find the maximum current a GPIO pin can source?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Electronics basics"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/01-electronics/"
+    },
+    {
+      "stem": "What is the difference between `char *p` and `char p[]` as function parameters? As global definitions?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "C for embedded"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/02-c-for-embedded/"
+    },
+    {
+      "stem": "Why does `uint8_t a = 200, b = 100; uint8_t c = a + b;` not overflow the way you might expect? What is the type of `a + b`?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "C for embedded"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/02-c-for-embedded/"
+    },
+    {
+      "stem": "What does `volatile` promise, and what does it *not* promise about concurrency?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "C for embedded"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/02-c-for-embedded/"
+    },
+    {
+      "stem": "Why is `int` a bad choice for a value that must be exactly 32 bits on every platform?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "C for embedded"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/02-c-for-embedded/"
+    },
+    {
+      "stem": "Give one example of undefined behavior and one of implementation-defined behavior.",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "C for embedded"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/02-c-for-embedded/"
+    },
+    {
+      "stem": "What does the BOOTSEL button do, and what happens between plugging in the board and your `main()` running?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "First board (Pico)"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/03-first-board-pico/"
+    },
+    {
+      "stem": "Why must the register pointers in Checkpoint 3.3 be `volatile`?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "First board (Pico)"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/03-first-board-pico/"
+    },
+    {
+      "stem": "What is the difference between the IO_BANK0 function select and the SIO output enable? Why do both exist?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "First board (Pico)"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/03-first-board-pico/"
+    },
+    {
+      "stem": "What does the Debug Probe connect to on the Pico 2, and what protocol does it speak?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "First board (Pico)"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/03-first-board-pico/"
+    },
+    {
+      "stem": "Roughly how much does a 100 ms busy-wait delay depend on the compiler's optimization level, and why is that a problem?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "First board (Pico)"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-1-foundations/03-first-board-pico/"
+    },
+    {
+      "stem": "What is in the first two words of a Cortex-M vector table, and why does the hardware need them before any code runs?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "How an MCU works"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/04-how-an-mcu-works/"
+    },
+    {
+      "stem": "What is the difference between the core's registers and a peripheral's registers?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "How an MCU works"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/04-how-an-mcu-works/"
+    },
+    {
+      "stem": "Why can a Cortex-M fetch an instruction and read data at the same time, and what is the cost of that design?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "How an MCU works"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/04-how-an-mcu-works/"
+    },
+    {
+      "stem": "The Pico 2 runs code from external flash. What does \"execute in place\" mean and why is there a cache in front of it?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "How an MCU works"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/04-how-an-mcu-works/"
+    },
+    {
+      "stem": "Your team is building a battery-powered sensor that sends one reading an hour. MCU, SoC, or SBC? Why?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "How an MCU works"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/04-how-an-mcu-works/"
+    },
+    {
+      "stem": "Why does an I2C bus need open-drain outputs and pull-up resistors rather than push-pull?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Peripherals: GPIO, timers, ADC, interrupts"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/05-peripherals/"
+    },
+    {
+      "stem": "A 16-bit timer runs from a 150 MHz clock. What prescaler and compare value give a 1 Hz interrupt?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Peripherals: GPIO, timers, ADC, interrupts"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/05-peripherals/"
+    },
+    {
+      "stem": "A 12-bit ADC with a 3.3 V reference reads 2048. What voltage is that, and what is one LSB in millivolts?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Peripherals: GPIO, timers, ADC, interrupts"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/05-peripherals/"
+    },
+    {
+      "stem": "Name three things an interrupt handler should never do.",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Peripherals: GPIO, timers, ADC, interrupts"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/05-peripherals/"
+    },
+    {
+      "stem": "What happens if you clear an interrupt flag *after* the work instead of before, and the event fires again in between?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Peripherals: GPIO, timers, ADC, interrupts"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/05-peripherals/"
+    },
+    {
+      "stem": "Why does a watchdog in the main loop not catch a stuck interrupt handler, and what does?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Peripherals: GPIO, timers, ADC, interrupts"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/05-peripherals/"
+    },
+    {
+      "stem": "A UART is set to 115200 baud, 8N1. How long does one byte take on the wire, and how many bits are that?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Communication: UART, SPI, I2C, CAN"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/06-communication/"
+    },
+    {
+      "stem": "Why does SPI need a chip select line and I2C does not?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Communication: UART, SPI, I2C, CAN"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/06-communication/"
+    },
+    {
+      "stem": "What does an I2C NACK after the address byte mean? After a data byte?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Communication: UART, SPI, I2C, CAN"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/06-communication/"
+    },
+    {
+      "stem": "Why can you not just connect an RS-485 transceiver to a UART and forget about it? What does firmware have to control?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Communication: UART, SPI, I2C, CAN"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/06-communication/"
+    },
+    {
+      "stem": "Two nodes on a CAN bus transmit at the same instant. Who wins, and how is that decided without a master?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Communication: UART, SPI, I2C, CAN"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/06-communication/"
+    },
+    {
+      "stem": "What is the difference between the `.data` and `.bss` sections, and what does startup code do with each?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Toolchain and build"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/07-toolchain-and-build/"
+    },
+    {
+      "stem": "Why does the vector table have to be at a specific address, and what is in its first entry?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Toolchain and build"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/07-toolchain-and-build/"
+    },
+    {
+      "stem": "A global `int counter = 5;` reads as 0 at runtime. Name two causes in the toolchain.",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Toolchain and build"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/07-toolchain-and-build/"
+    },
+    {
+      "stem": "What does the linker do when two object files define the same symbol? What does `weak` change?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Toolchain and build"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/07-toolchain-and-build/"
+    },
+    {
+      "stem": "Your binary is 4 KB too big for flash. Name three things you would check in the map file.",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Toolchain and build"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-2-core/07-toolchain-and-build/"
+    },
+    {
+      "stem": "Which document tells you the maximum current a GPIO can sink? Which tells you the bit that enables the GPIO port clock? Which tells you how SysTick works?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "STM32"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/08-stepping-up-stm32/"
+    },
+    {
+      "stem": "Why does every STM32 peripheral need its clock enabled in the RCC before you can touch its registers, and what happens if you forget?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "STM32"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/08-stepping-up-stm32/"
+    },
+    {
+      "stem": "What does `HAL_Delay()` depend on, and why does it stop working inside a higher-priority interrupt?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "STM32"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/08-stepping-up-stm32/"
+    },
+    {
+      "stem": "What does CubeMX generate, and what would you have to write by hand without it?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "STM32"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/08-stepping-up-stm32/"
+    },
+    {
+      "stem": "Why should the application layer not include the vendor's HAL header? What does it cost you when it does?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Firmware architecture"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/09-firmware-architecture/"
+    },
+    {
+      "stem": "Explain how a single-producer, single-consumer ring buffer can be safe between an ISR and `main()` without disabling interrupts. What assumption makes it work?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Firmware architecture"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/09-firmware-architecture/"
+    },
+    {
+      "stem": "What is wrong with a `switch` on a state variable where each case has nested `if`s on flags? What does a table-driven or hierarchical state machine buy you?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Firmware architecture"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/09-firmware-architecture/"
+    },
+    {
+      "stem": "How do you unit test a function that writes to a hardware register?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Firmware architecture"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/09-firmware-architecture/"
+    },
+    {
+      "stem": "A firmware update loses power halfway. Describe what a well-designed bootloader does on next boot.",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "Firmware architecture"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/09-firmware-architecture/"
+    },
+    {
+      "stem": "A system samples audio at 48 kHz and updates a display at 30 Hz. Which is hard real time, which is soft, and why?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "RTOS and real time"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/10-rtos-and-real-time/"
+    },
+    {
+      "stem": "What is the difference between a binary semaphore and a mutex, and why should an ISR never take a mutex?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "RTOS and real time"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/10-rtos-and-real-time/"
+    },
+    {
+      "stem": "Describe priority inversion in two sentences, and name the standard fix.",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "RTOS and real time"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/10-rtos-and-real-time/"
+    },
+    {
+      "stem": "Two tasks each take mutex A then mutex B, but in opposite order. What happens, and what is the rule that prevents it?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "RTOS and real time"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/10-rtos-and-real-time/"
+    },
+    {
+      "stem": "Why does an RTOS need per-task stacks, and how do you decide how big each one is?",
+      "qtype": "short",
+      "options": [],
+      "answer": "",
+      "explanation": "",
+      "concepts": [
+        "嵌入式系统",
+        "RTOS and real time"
+      ],
+      "difficulty": 0.5,
+      "source": "Learn Embedded Systems (erinjense), CC BY-SA 4.0",
+      "source_url": "https://erinjense.github.io/Learn-Embedded-Systems/phase-3-professional/10-rtos-and-real-time/"
+    }
+  ]
+}

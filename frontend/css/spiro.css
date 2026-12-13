@@ -1,0 +1,593 @@
+/* 纤细线稿圆形功能选择器样式
+ * - 桌面端默认位于右下角，可拖动、可关闭
+ * - 手机端 (<= 860px) 默认水平居中置于中下方，替代底部五键导航栏
+ * - 原则：无黑底填充、无粗黑描边、轻盈通透、局部画布零卡顿
+ */
+
+:root {
+  --kw-safe-top: env(safe-area-inset-top, 0px);
+  --kw-safe-bottom: env(safe-area-inset-bottom, 0px);
+  /* 功能球展开：按钮从球心依次弹出，7 项整段 ≤ 300ms（220ms + 6×12ms）；轻柔 / 关闭档间隔归零 */
+  --kw-ball-stagger: calc(var(--stagger, 30ms) * 0.4);
+  --kw-ball-stagger-out: calc(var(--stagger, 30ms) * 0.333);
+  --kw-ball-in: 220ms;
+  --kw-ball-out: 170ms;
+}
+
+.spiro-float-root {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  pointer-events: none;
+  transition: opacity 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.spiro-float-root.is-hidden {
+  display: none !important;
+  opacity: 0;
+  visibility: hidden;
+}
+
+.spiro-float-root.is-hidden * {
+  pointer-events: none !important;
+}
+
+.spiro-float-root.is-typing-tuck:not([data-spiro-state="expanded"]):not([data-spiro-state="unfolding"]) {
+  opacity: 0;
+  pointer-events: none !important;
+}
+.spiro-float-root.is-typing-tuck:not([data-spiro-state="expanded"]):not([data-spiro-state="unfolding"]) * {
+  pointer-events: none !important;
+}
+
+.spiro-dismiss-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: auto;
+  background: transparent;
+}
+
+.spiro-dismiss-layer.hidden,
+.spiro-dial-ring.hidden,
+.spiro-corner-close.hidden,
+.spiro-corner-reset.hidden {
+  display: none !important;
+}
+
+/* 局部 320x320 硬件合成画布：统一使用 GPU transform 定位，彻底避免手机拖拽时的 left/top 重排卡顿 */
+.spiro-local-canvas {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 320px;
+  height: 320px;
+  transform: translate3d(0, 0, 0) translate(-50%, -50%);
+  pointer-events: none;
+  contain: layout style paint;
+  will-change: transform;
+  transition: transform var(--dur-layout, 320ms) var(--ease-out, ease-out);
+}
+
+.spiro-corner-trigger {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform var(--dur-layout, 320ms) var(--ease-out, ease-out);
+}
+
+.spiro-float-root.is-dragging .spiro-local-canvas,
+.spiro-float-root.is-dragging .spiro-corner-trigger,
+.spiro-float-root.is-dragging .spiro-dial-ring,
+.spiro-float-root.is-instant .spiro-local-canvas,
+.spiro-float-root.is-instant .spiro-corner-trigger,
+.spiro-float-root.is-instant .spiro-dial-ring {
+  transition: none !important;
+}
+
+.spiro-core-hit {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 68px;
+  height: 68px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 0.2s ease;
+}
+.spiro-core-hit:focus,
+.spiro-dial-item:focus,
+.spiro-reopen-dot:focus,
+.spiro-corner-close:focus {
+  outline: none;
+}
+.spiro-core-hit:focus-visible,
+.spiro-dial-item:focus-visible,
+.spiro-reopen-dot:focus-visible,
+.spiro-corner-close:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--accent) 48%, transparent);
+  outline-offset: 2px;
+}
+
+.spiro-float-root.is-dragging .spiro-core-hit {
+  cursor: grabbing;
+}
+
+.spiro-core-hit:hover {
+  transform: translate(-50%, -50%) scale(1.07);
+}
+
+/* 功能球内容（仅手机端显示）：外圈今日进度细环 + 中心当前页符号 / 展开时变为关闭符号 */
+.kw-ball-ring,
+.kw-ball-ico,
+.kw-ball-x {
+  display: none;
+}
+
+.spiro-corner-close {
+  position: absolute;
+  left: 24px;
+  top: -32px;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  background: color-mix(in srgb, var(--bg-elev) 90%, transparent);
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  pointer-events: auto;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+
+.spiro-corner-close .spiro-close-lbl {
+  display: none;
+}
+
+.spiro-corner-reset {
+  position: absolute;
+  left: 3px;
+  top: -34px;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  background: color-mix(in srgb, var(--bg-elev) 90%, transparent);
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  pointer-events: auto;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+
+.spiro-corner-trigger:hover .spiro-corner-close,
+.spiro-corner-trigger:hover .spiro-corner-reset,
+.spiro-corner-close:focus-visible,
+.spiro-corner-reset:focus-visible {
+  opacity: 1;
+}
+
+.spiro-corner-close:hover,
+.spiro-corner-reset:hover {
+  color: var(--ink);
+  border-color: var(--ink-2);
+}
+
+/* 圆形选择器转盘按钮（沿着线稿展开的圆周分布） */
+.spiro-dial-ring {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform var(--dur-layout, 320ms) var(--ease-out, ease-out);
+}
+
+/* 收拢态：所有按钮叠在球心；收起时按相反顺序、更快地收回 */
+.spiro-dial-item {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translate(-50%, -50%) scale(0.4);
+  opacity: 0;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 72px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-elev);
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 2px 10px rgba(15, 18, 28, 0.08);
+  transition:
+    transform var(--kw-ball-out) var(--ease-in-out, ease-in-out) calc((var(--n, 7) - 1 - var(--i, 0)) * var(--kw-ball-stagger-out)),
+    opacity 140ms ease-out calc((var(--n, 7) - 1 - var(--i, 0)) * var(--kw-ball-stagger-out)),
+    border-color var(--dur-micro, 120ms) ease,
+    color var(--dur-micro, 120ms) ease,
+    background-color var(--dur-micro, 120ms) ease;
+}
+
+.spiro-dial-ring.is-open .spiro-dial-item {
+  transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 0px))) scale(1);
+  opacity: 1;
+  transition:
+    transform var(--kw-ball-in) var(--ease-spring, ease-out) calc(var(--i, 0) * var(--kw-ball-stagger)),
+    opacity 140ms ease-out calc(var(--i, 0) * var(--kw-ball-stagger)),
+    border-color var(--dur-micro, 120ms) ease,
+    color var(--dur-micro, 120ms) ease,
+    background-color var(--dur-micro, 120ms) ease;
+}
+
+/* 悬停只换颜色，不移动按钮本身 */
+.spiro-dial-item:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.spiro-dial-item.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-elev));
+  color: var(--accent);
+}
+
+/* 关闭档 / 系统「减少动态效果」：按钮就在原位，只做 120ms 透明度 */
+html[data-motion="0"] .spiro-dial-item,
+html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
+  transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 0px))) scale(1);
+  transition: opacity 120ms ease-out, border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .spiro-dial-item,
+  .spiro-dial-ring.is-open .spiro-dial-item {
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 0px))) scale(1);
+    transition: opacity 120ms ease-out, border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+  }
+}
+
+.spiro-dial-item .dial-ico {
+  display: none;
+}
+
+.spiro-dial-item .dial-lbl {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+.spiro-dial-item .dial-lbl-short {
+  display: none;
+}
+
+.spiro-dial-item .dial-sub {
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.2;
+}
+
+/* 关闭后保留极小的重开入口（桌面在右下角；手机端在下方媒体查询中严格水平居中） */
+.spiro-switch-dock {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 145;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.spiro-switch-dock.is-minimized {
+  pointer-events: auto;
+  opacity: 1;
+  transform: none;
+}
+
+body:has(.modal-backdrop:not(.hidden)) .spiro-switch-dock,
+body:has(.modal-backdrop:not(.hidden)) .spiro-float-root {
+  opacity: 0;
+  pointer-events: none !important;
+}
+
+.spiro-reopen-dot {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  background: color-mix(in srgb, var(--bg-elev) 92%, transparent);
+  color: var(--ink-2);
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.18s ease, color 0.18s ease, transform 0.14s ease;
+}
+.spiro-reopen-dot:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  transform: scale(1.06);
+}
+.spiro-reopen-ico {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+.spiro-reopen-ico svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+.spiro-embed-box {
+  display: grid;
+  place-items: center;
+  position: relative;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+@media (max-width: 860px) {
+  /* 展开时铺一层纸色半透明遮罩（不加模糊），盖住背后透出的文字 */
+  .spiro-dismiss-layer {
+    background: color-mix(in srgb, var(--bg) 72%, transparent);
+    animation: kwBallVeilIn var(--dur-comp, 240ms) var(--ease-out, ease-out);
+    transition: opacity 200ms ease-in;
+  }
+  .spiro-dismiss-layer.is-leaving {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .spiro-local-canvas {
+    width: 260px;
+    height: 260px;
+    opacity: 0;
+    transition: transform var(--dur-layout, 320ms) var(--ease-out, ease-out), opacity 160ms ease;
+  }
+  /* 静息时只显示功能球本身；展开时画布画出穿过各按钮的细线轨道；收起时与按钮同步淡出 */
+  .spiro-float-root[data-spiro-state="expanded"] .spiro-local-canvas,
+  .spiro-float-root[data-spiro-state="unfolding"] .spiro-local-canvas,
+  .spiro-float-root.is-dragging .spiro-local-canvas {
+    opacity: 1;
+  }
+  .spiro-float-root[data-spiro-state="collapsing"] .spiro-local-canvas {
+    opacity: 0;
+    transition: opacity 160ms ease-in, transform 160ms var(--ease-out, ease-out);
+  }
+  /* 按钮收到约 60% 时，球连同正在收拢的按钮一起轻轻回落到静息位置（退场总长约 270ms，不长于入场） */
+  .spiro-float-root[data-spiro-state="collapsing"] .spiro-local-canvas,
+  .spiro-float-root[data-spiro-state="collapsing"] .spiro-corner-trigger,
+  .spiro-float-root[data-spiro-state="collapsing"] .spiro-dial-ring,
+  .spiro-float-root[data-spiro-state="idle"] .spiro-local-canvas,
+  .spiro-float-root[data-spiro-state="idle"] .spiro-corner-trigger,
+  .spiro-float-root[data-spiro-state="idle"] .spiro-dial-ring {
+    transition-duration: 160ms;
+  }
+  /* 关闭档 / 减少动态：遮罩与画布只做 120ms 透明度 */
+  html[data-motion="0"] .spiro-dismiss-layer,
+  html[data-motion="0"] .spiro-local-canvas {
+    transition: opacity 120ms ease-out;
+    animation-duration: 120ms;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html .spiro-dismiss-layer,
+    html .spiro-local-canvas {
+      transition: opacity 120ms ease-out;
+      animation-duration: 120ms;
+    }
+  }
+  .spiro-core-hit,
+  .spiro-core-hit:hover {
+    width: 44px;
+    height: 44px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    color: var(--ink);
+    background: var(--bg-elev);
+    border: 0;
+    box-shadow: 0 4px 14px rgba(15, 18, 28, 0.12), 0 1px 2px rgba(15, 18, 28, 0.08);
+    transform: translate(-50%, -50%);
+    transition: transform var(--dur-micro, 120ms) var(--ease-micro, ease-out), box-shadow var(--dur-comp, 240ms) ease;
+  }
+  [data-theme="dark"] .spiro-core-hit {
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  }
+  .spiro-core-hit:active {
+    transform: translate(-50%, -50%) scale(0.95);
+  }
+  .spiro-core-hit > * {
+    grid-area: 1 / 1;
+  }
+  .kw-ball-ring {
+    display: block;
+    position: absolute;
+    inset: 0;
+    width: 44px;
+    height: 44px;
+    transform: rotate(-90deg);
+    fill: none;
+    pointer-events: none;
+    transition: opacity 140ms ease;
+  }
+  .kw-ball-track {
+    stroke: var(--line-2);
+    stroke-width: 1.5;
+  }
+  .kw-ball-arc {
+    stroke: var(--accent);
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-dasharray: 100;
+    stroke-dashoffset: 100;
+    opacity: 0;
+    transition: stroke-dashoffset var(--dur-story, 480ms) var(--ease-out, ease-out), opacity var(--dur-comp, 240ms) ease;
+  }
+  .spiro-float-root.has-progress .kw-ball-arc {
+    opacity: 1;
+  }
+  .kw-ball-ico,
+  .kw-ball-x {
+    display: inline-grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    transition: opacity 140ms ease, transform var(--dur-comp, 240ms) var(--ease-out, ease-out);
+  }
+  .kw-ball-ico svg,
+  .kw-ball-x svg {
+    width: 20px;
+    height: 20px;
+    display: block;
+  }
+  .kw-ball-x {
+    opacity: 0;
+    transform: rotate(-45deg) scale(0.7);
+  }
+  .spiro-float-root[data-spiro-state="expanded"] .kw-ball-ico,
+  .spiro-float-root[data-spiro-state="unfolding"] .kw-ball-ico {
+    opacity: 0;
+    transform: scale(0.7);
+  }
+  .spiro-float-root[data-spiro-state="expanded"] .kw-ball-x,
+  .spiro-float-root[data-spiro-state="unfolding"] .kw-ball-x {
+    opacity: 1;
+    transform: none;
+  }
+  .spiro-float-root[data-spiro-state="expanded"] .kw-ball-ring,
+  .spiro-float-root[data-spiro-state="unfolding"] .kw-ball-ring {
+    opacity: 0;
+  }
+  /* 手机端取消收起态突出的 ×；仅在展开态于球下方、两个按钮的缝隙里提供轻量「收起」 */
+  .spiro-corner-close {
+    left: 0;
+    top: 31px;
+    transform: translateX(-50%);
+    width: auto;
+    min-width: 36px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-2);
+    background: var(--bg-elev);
+    opacity: 1;
+    box-shadow: none;
+  }
+  .spiro-corner-close .spiro-close-sym {
+    display: none;
+  }
+  .spiro-corner-close:not(.hidden) {
+    animation: kwBallVeilIn 160ms ease-out 180ms backwards;
+  }
+  .spiro-corner-close .spiro-close-lbl {
+    display: inline;
+  }
+  .spiro-corner-reset {
+    left: 0;
+    top: -38px;
+    transform: translateX(-50%);
+    width: 24px;
+    height: 24px;
+    opacity: 0.78;
+  }
+  /* 手机端展开态：52px 圆形按钮，线性图标 + 两三字标签 */
+  .spiro-dial-item {
+    width: 52px;
+    height: 52px;
+    min-width: 52px;
+    padding: 0;
+    gap: 3px;
+    border-radius: 50%;
+    border-width: 1px;
+  }
+  [data-theme="dark"] .spiro-dial-item {
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
+  }
+  .spiro-dial-item .dial-ico {
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    margin-top: 1px;
+  }
+  .spiro-dial-item .dial-ico svg {
+    width: 18px;
+    height: 18px;
+    display: block;
+  }
+  .spiro-dial-item .dial-lbl-full,
+  .spiro-dial-item .dial-sub {
+    display: none;
+  }
+  .spiro-dial-item .dial-lbl-short {
+    display: block;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0;
+  }
+  /* 手机端关闭/收起后的重开小圆点：严格底部居中，对话页自动置于贴底输入框上方 */
+  .spiro-switch-dock {
+    left: 50% !important;
+    right: auto !important;
+    bottom: calc(14px + var(--kw-safe-bottom, env(safe-area-inset-bottom, 0px))) !important;
+    transform: translate(-50%, 6px);
+  }
+  .spiro-switch-dock.is-on-chat {
+    bottom: calc(116px + var(--kw-safe-bottom, env(safe-area-inset-bottom, 0px))) !important;
+  }
+  .spiro-switch-dock.is-minimized {
+    pointer-events: auto;
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+  .spiro-reopen-dot {
+    width: 40px;
+    height: 40px;
+  }
+  body:has(.composer-box textarea:focus) .spiro-switch-dock,
+  body:has(input:focus) .spiro-switch-dock,
+  body:has(#view-chat.active #homeChatLayer.active .inspector.open.is-mobile-sheet:not(.is-collapsed-bar)) .spiro-float-root,
+  body:has(#view-chat.active #homeChatLayer.active .inspector.open.is-mobile-sheet:not(.is-collapsed-bar)) .spiro-switch-dock {
+    opacity: 0;
+    pointer-events: none !important;
+  }
+}
+
+@keyframes kwBallVeilIn {
+  from {
+    opacity: 0;
+  }
+}

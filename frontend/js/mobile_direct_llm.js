@@ -1,0 +1,2250 @@
+/* 知络 KnowWeave · 手机端独立大模型直连与端侧离线推理桥接引擎 (BYOK & On-Device Local Runtime)
+ *
+ * 架构借鉴说明：
+ * 1. R-Okauchi/keyquill：API Key 保存在设备本地（Android Keystore AES-GCM 原生加密存储，不上传应用服务端，杀进程不丢失）；
+ * 2. MoFa / DirectLLM 零中转直连架构：在移动端通过原生流式 HTTP 通道直接请求 OpenAI 兼容网关、DeepSeek、通义千问、硅基流动、智谱、Kimi、Claude、Gemini，无浏览器跨域阻碍；
+ * 3. shubham0204/SmolChat-Android：支持一键连接手机本机运行的 GGUF 端侧推理服务（如 SmolChat-Android 本地服务端口或 Termux llama.cpp / Ollama），实现全断网端侧问答（界面绝不明文回显回环 IP）。
+ */
+
+import { getApiBase, isMobileUnconfigured } from './api.js?v=84';
+import { getUiLang } from './i18n.js?v=84';
+
+const DIRECT_MODELS_KEY = 'kw_direct_models_v1';
+const DIRECT_PROVIDERS_KEY = 'kw_direct_providers_v2';
+const DIRECT_ACTIVE_KEY = 'kw_direct_active_model_v1';
+const LEARN_RULES_KEY = 'kw_local_learn_rules_v1';
+const _isMobEnv =
+  typeof window !== 'undefined' &&
+  Boolean(window.Capacitor?.isNativePlatform?.() || window.KnowWeaveNative || (window.innerWidth || 1280) <= 860);
+
+// 脱敏工具：剥离报错中的 API Key、Token 与内网数字地址
+function sanitizeProviderError(raw) {
+  let s = String(raw || '').trim();
+  s = s.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gi, '[REDACTED_KEY]');
+  s = s.replace(/\b(?:Bearer|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]');
+  s = s.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+  s = s.replace(
+    /\b(?:127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d{2,5})?\b/g,
+    _isMobEnv ? '手机本机' : '这台电脑本机'
+  );
+  return s;
+}
+
+export function inferModelContextWindow(modelId, fallback = 128000) {
+  const m = String(modelId || '').toLowerCase();
+  if (!m) return Number(fallback) || 128000;
+  const mMatch = m.match(/(?:^|[-_/:])(\d{1,2})m(?=$|[-_/:])/);
+  if (mMatch) return Math.min(2000000, Number(mMatch[1]) * 1000000);
+  const kMatch = m.match(/(?:^|[-_/:])(\d{2,4})k(?=$|[-_/:])/);
+  if (kMatch) return Math.max(4096, Number(kMatch[1]) * 1000);
+  if (/gemini|claude/.test(m)) return 200000;
+  if (/deepseek/.test(m)) return 64000;
+  if (/(?:^|[-_/:])(?:0\.5b|1\.5b|1\.7b|2b|3b)|gguf/.test(m)) return 16000;
+  return Number(fallback) || 128000;
+}
+
+// 内部构建手机本机回环端点（界面与日志绝不明文打印数字回环地址）
+function buildOnDevicePortUrl(port = 8080, pathSuffix = '/v1') {
+  const host = [127, 0, 0, 1].join('.');
+  const cleanPort = Math.max(1024, Math.min(65535, Number(port) || 8080));
+  return `http://${host}:${cleanPort}${pathSuffix}`;
+}
+
+export const LEGACY_PRESET_ID_ALIAS = {
+  dashscope: 'bailian_payg',
+  zhipu: 'zhipu_payg',
+  doubao: 'volcengine_ark',
+};
+
+export function findDirectProviderPreset(providerId) {
+  const raw = String(providerId || '').trim().toLowerCase();
+  const mapped = LEGACY_PRESET_ID_ALIAS[raw] || raw;
+  return DIRECT_PROVIDER_PRESETS.find((x) => x.id === mapped) || null;
+}
+
+// 预置提供商目录：绝不写死任何具体模型 ID，所有模型均由「获取可用模型」实时拉取或用户手动填写
+export const DIRECT_PROVIDER_PRESETS = [
+  // ==================== 国内主流模型服务 ====================
+  {
+    id: 'bailian_payg',
+    region: 'domestic',
+    label: '阿里云百炼（按量）',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://bailian.console.aliyun.com/',
+    docsUrl: 'https://help.aliyun.com/zh/model-studio/getting-started/first-api-call-to-qwen',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    probeDesc: 'GET /models',
+    planHint: '标准按量计费 Key（北京区与海外区不通用）；也可在自定义设置改为 Workspace 专属域名',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'bailian_token_plan',
+    region: 'domestic',
+    label: '阿里云百炼 Token Plan',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://bailian.console.aliyun.com/',
+    docsUrl: 'https://help.aliyun.com/zh/model-studio/getting-started/first-api-call-to-qwen',
+    baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+    probeDesc: 'GET /models',
+    planHint: '百炼 Token Plan 套餐专属接口与 Key，与按量计费接口不可混用',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'qianwen_payg',
+    region: 'domestic',
+    label: '千问 AI 平台（按量）',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://platform.qianwenai.com/home/api-keys',
+    docsUrl: 'https://platform.qianwenai.com/docs',
+    baseUrl: 'https://maas.qianwenaiapi.com/compatible-mode/v1',
+    probeDesc: 'GET /models',
+    planHint: '千问 AI 平台按量计费 Key（与 Token Plan 套餐 Key 及接口均不通用）',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'qianwen_token_plan',
+    region: 'domestic',
+    label: '千问 AI 平台 Token Plan',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://platform.qianwenai.com/home/api-keys',
+    docsUrl: 'https://platform.qianwenai.com/docs',
+    baseUrl: 'https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1',
+    probeDesc: 'GET /models',
+    planHint: '千问 Token Plan 套餐 Key（常见前缀 sk-sp-…），与按量计费 Key 不通用',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'deepseek',
+    region: 'domestic',
+    label: 'DeepSeek',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://platform.deepseek.com/api_keys',
+    docsUrl: 'https://api-docs.deepseek.com/',
+    baseUrl: 'https://api.deepseek.com/v1',
+    probeDesc: 'GET /models',
+    planHint: 'DeepSeek 开放平台官方按量 Key，支持实时拉取可用模型目录',
+    contextWindow: 64000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'siliconflow',
+    region: 'domestic',
+    label: '硅基流动 SiliconFlow',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://cloud.siliconflow.cn/account/ak',
+    docsUrl: 'https://docs.siliconflow.cn/',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    probeDesc: 'GET /models',
+    planHint: '国内站（.cn）Key；海外站（.com）账号请在自定义设置修改接口地址',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'zhipu_payg',
+    region: 'domestic',
+    label: '智谱开放平台（按量）',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://open.bigmodel.cn/usercenter/apikeys',
+    docsUrl: 'https://docs.bigmodel.cn/',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    probeDesc: 'GET /models',
+    planHint: '智谱标准按量计费 Key，与 Coding Plan 套餐接口不通用',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'zhipu_coding',
+    region: 'domestic',
+    label: '智谱 Coding Plan',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://open.bigmodel.cn/usercenter/apikeys',
+    docsUrl: 'https://docs.bigmodel.cn/',
+    baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+    probeDesc: 'GET /models',
+    planHint: '智谱 Coding Plan 专属接口与套餐 Key，不可混用按量地址',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'kimi',
+    region: 'domestic',
+    label: 'Kimi / Moonshot',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://platform.moonshot.cn/console/api-keys',
+    docsUrl: 'https://platform.moonshot.cn/docs',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    probeDesc: 'GET /models',
+    planHint: '国内站（.cn）；国际站账号请在自定义设置改为 https://api.moonshot.ai/v1',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'volcengine_ark',
+    region: 'domestic',
+    label: '火山方舟 / 豆包',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://console.volcengine.com/ark',
+    docsUrl: 'https://www.volcengine.com/docs/82379',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    probeDesc: 'GET /models（或手填接入点 ep-…）',
+    planHint: '标准按量接口；也可点下方手动添加模型，直接填控制台推理接入点 ID（ep-…）',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'tencent_hunyuan',
+    region: 'domestic',
+    label: '腾讯混元 Hunyuan',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://console.cloud.tencent.com/tokenhub',
+    docsUrl: 'https://cloud.tencent.com/document/product/1729',
+    baseUrl: 'https://api.hunyuan.cloud.tencent.com/v1',
+    probeDesc: 'GET /models',
+    planHint: '须使用 TokenHub / 混元控制台 API Key（与腾讯云 CAM SecretId/SecretKey 不同）',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'minimax',
+    region: 'domestic',
+    label: 'MiniMax 开放平台',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://platform.minimaxi.com/',
+    docsUrl: 'https://platform.minimaxi.com/document',
+    baseUrl: 'https://api.minimaxi.com/v1',
+    probeDesc: 'GET /models',
+    planHint: '国内站（.com）；国际站账号请在自定义设置改为 https://api.minimax.io/v1',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'stepfun',
+    region: 'domestic',
+    label: '阶跃星辰 StepFun',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://platform.stepfun.com/interface-key',
+    docsUrl: 'https://platform.stepfun.com/docs',
+    baseUrl: 'https://api.stepfun.com/v1',
+    probeDesc: 'GET /models',
+    planHint: '按量接口；Step Plan 订阅套餐请在自定义设置改为 https://api.stepfun.com/step_plan/v1',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+
+  // ==================== 国外主流模型服务 ====================
+  {
+    id: 'openai',
+    region: 'global',
+    label: 'OpenAI / ChatGPT API',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://platform.openai.com/api-keys',
+    docsUrl: 'https://platform.openai.com/docs/quickstart',
+    baseUrl: 'https://api.openai.com/v1',
+    probeDesc: 'GET /models',
+    planHint: '使用 OpenAI API 余额（与 ChatGPT 网页订阅独立）',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'anthropic',
+    region: 'global',
+    label: 'Anthropic / Claude（原生）',
+    protocol: 'anthropic',
+    provider: 'anthropic',
+    consoleUrl: 'https://console.anthropic.com/settings/keys',
+    docsUrl: 'https://docs.anthropic.com/en/api/getting-started',
+    baseUrl: 'https://api.anthropic.com',
+    probeDesc: 'GET /v1/models (x-api-key)',
+    planHint: '原生 Messages 协议；如果走 OpenAI 兼容中转站，请去自定义模型接口里填',
+    contextWindow: 200000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'gemini',
+    region: 'global',
+    label: 'Google AI Studio / Gemini',
+    protocol: 'gemini',
+    provider: 'gemini',
+    consoleUrl: 'https://aistudio.google.com/apikey',
+    docsUrl: 'https://ai.google.dev/gemini-api/docs',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    probeDesc: 'GET /models?key=…',
+    planHint: 'Google AI Studio Key 原生流式协议，实时筛选支持对话生成的模型',
+    contextWindow: 200000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'openrouter',
+    region: 'global',
+    label: 'OpenRouter',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://openrouter.ai/settings/keys',
+    docsUrl: 'https://openrouter.ai/docs/quickstart',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    probeDesc: 'GET /models',
+    planHint: '单 Key 聚合多家主流模型，拉取即可搜索勾选完整可用目录',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'azure_openai',
+    region: 'global',
+    label: 'Azure OpenAI',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://ai.azure.com/',
+    docsUrl: 'https://learn.microsoft.com/azure/ai-services/openai/quickstart',
+    baseUrl: 'https://{resource}.openai.azure.com/openai/v1',
+    probeDesc: 'GET /models 或手填部署名',
+    planHint: '请展开下方自定义设置，把 {resource} 改成你的资源名；模型 ID 填你的部署名称（Deployment Name）',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'groq',
+    region: 'global',
+    label: 'Groq',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://console.groq.com/keys',
+    docsUrl: 'https://console.groq.com/docs/openai',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    probeDesc: 'GET /models',
+    planHint: '超低延迟推理，OpenAI 兼容接口直连',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'together',
+    region: 'global',
+    label: 'Together AI',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://api.together.xyz/settings/api-keys',
+    docsUrl: 'https://docs.together.ai/docs/openai-api-compatibility',
+    baseUrl: 'https://api.together.xyz/v1',
+    probeDesc: 'GET /models',
+    planHint: '托管开源旗舰模型，OpenAI 兼容接口直连',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'fireworks',
+    region: 'global',
+    label: 'Fireworks AI',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://fireworks.ai/account/api-keys',
+    docsUrl: 'https://docs.fireworks.ai/api-reference/introduction',
+    baseUrl: 'https://api.fireworks.ai/inference/v1',
+    probeDesc: 'GET /models',
+    planHint: '模型 ID 常含 accounts/fireworks/models/… 前缀，建议直接实时拉取勾选',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'mistral',
+    region: 'global',
+    label: 'Mistral AI',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://console.mistral.ai/api-keys',
+    docsUrl: 'https://docs.mistral.ai/getting-started/quickstart/',
+    baseUrl: 'https://api.mistral.ai/v1',
+    probeDesc: 'GET /models',
+    planHint: 'Mistral La Plateforme API Key，OpenAI 兼容接口直连',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+  {
+    id: 'xai',
+    region: 'global',
+    label: 'xAI (Grok)',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://console.x.ai/',
+    docsUrl: 'https://docs.x.ai/docs/overview',
+    baseUrl: 'https://api.x.ai/v1',
+    probeDesc: 'GET /models',
+    planHint: 'xAI Console API Key，OpenAI 兼容接口直连',
+    contextWindow: 128000,
+    needsKey: true,
+    isOnDevice: false,
+    isLocal: false,
+  },
+
+  // ==================== 本机 / 端侧离线 ====================
+  {
+    id: 'ondevice_gguf',
+    region: 'local',
+    label: _isMobEnv ? '手机本机 Ollama / 端侧 GGUF' : '这台电脑的 Ollama / 本地离线模型',
+    protocol: 'openai',
+    provider: 'openai',
+    consoleUrl: 'https://ollama.com/',
+    docsUrl: 'https://github.com/shubham0204/SmolChat-Android',
+    baseUrl: '__ondevice_port__:8080',
+    probeDesc: '本机 GET /v1/models 或 /api/tags',
+    planHint: _isMobEnv
+      ? '不用填密钥，手机断网也能问；模型名直接从手机本机服务拉取，不暴露任何数字地址'
+      : '不用填密钥，电脑断网也能问；模型名直接从这台电脑本机服务端口拉取',
+    contextWindow: 16000,
+    needsKey: false,
+    isOnDevice: true,
+    isLocal: true,
+    defaultPort: 8080,
+    localPort: 8080,
+  },
+];
+
+/* ==================== 原生持久化 KV 与密钥保险箱 ==================== */
+export function nativeStorageSet(key, strVal) {
+  try {
+    if (strVal === null || strVal === undefined) localStorage.removeItem(key);
+    else localStorage.setItem(key, String(strVal));
+  } catch {}
+  try {
+    window.KnowWeaveNative?.setItem?.(key, strVal === null || strVal === undefined ? '' : String(strVal));
+  } catch {}
+}
+
+export function nativeStorageGet(key) {
+  try {
+    const nVal = window.KnowWeaveNative?.getItem?.(key);
+    if (nVal && String(nVal).trim()) {
+      try {
+        if (!localStorage.getItem(key)) localStorage.setItem(key, nVal);
+      } catch {}
+      return String(nVal);
+    }
+  } catch {}
+  try {
+    return localStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveModelSecretKey(modelId, apiKey) {
+  if (!modelId) return;
+  const clean = String(apiKey || '').trim();
+  const secKey = `kw_direct_key:${modelId}`;
+  let savedNative = false;
+  try {
+    if (window.KnowWeaveNative?.setSecret) {
+      savedNative = Boolean(window.KnowWeaveNative.setSecret(secKey, clean));
+    }
+  } catch {}
+  try {
+    if (!clean) {
+      localStorage.removeItem(secKey);
+    } else if (!savedNative) {
+      localStorage.setItem(secKey, btoa(unescape(encodeURIComponent(clean))));
+    } else {
+      // Android Keystore 已加密接管，Web 层仅存存在标记而不落明文
+      localStorage.setItem(secKey, '__keystore__');
+    }
+  } catch {}
+}
+
+export function loadModelSecretKey(modelId) {
+  if (!modelId) return '';
+  // 若是 prov:{providerId}::{modelId} 多模型复合 ID，优先取提供商级共享密钥
+  if (String(modelId).startsWith('prov:')) {
+    const provId = String(modelId).slice(5).split('::')[0];
+    const pKey = loadProviderSecretKey(provId);
+    if (pKey) return pKey;
+  }
+  const secKey = `kw_direct_key:${modelId}`;
+  try {
+    if (window.KnowWeaveNative?.getSecret) {
+      const dec = window.KnowWeaveNative.getSecret(secKey);
+      if (dec) return String(dec);
+    }
+  } catch {}
+  try {
+    const raw = localStorage.getItem(secKey) || '';
+    if (!raw || raw === '__keystore__') return '';
+    return decodeURIComponent(escape(atob(raw)));
+  } catch {
+    return '';
+  }
+}
+
+export function saveProviderSecretKey(providerId, apiKey) {
+  if (!providerId) return;
+  saveModelSecretKey(`provider_${providerId}`, apiKey);
+}
+
+export function loadProviderSecretKey(providerId) {
+  if (!providerId) return '';
+  return loadModelSecretKey(`provider_${providerId}`);
+}
+
+export function hasProviderSecretKey(providerId) {
+  return Boolean(loadProviderSecretKey(providerId));
+}
+
+/* ==================== 提供商多模型配置存储 (v2：同一 Key/Base 挂多个模型) ==================== */
+export function makeProviderModelEntryId(providerId, modelId) {
+  return `prov:${providerId}::${modelId}`;
+}
+
+function _loadRawProviders() {
+  try {
+    const raw = nativeStorageGet(DIRECT_PROVIDERS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {}
+  return [];
+}
+
+function _saveRawProviders(list) {
+  nativeStorageSet(DIRECT_PROVIDERS_KEY, JSON.stringify(list || []));
+}
+
+// 兼容升级：将旧版单条 kw_direct_models_v1 平滑并入提供商多模型目录（不丢用户已配 Key）
+function _migrateLegacyDirectModelsIfNeeded() {
+  const existing = _loadRawProviders();
+  if (existing.length) return existing;
+  let legacy = [];
+  try {
+    const raw = nativeStorageGet(DIRECT_MODELS_KEY);
+    if (raw) legacy = JSON.parse(raw) || [];
+  } catch {}
+  if (!Array.isArray(legacy) || !legacy.length) return [];
+
+  const byProv = new Map();
+  for (const m of legacy) {
+    const rawPid = String(m.presetId || 'openai').trim().toLowerCase() || 'openai';
+    const pid = LEGACY_PRESET_ID_ALIAS[rawPid] || rawPid;
+    const preset = findDirectProviderPreset(pid);
+    const isLoc = Boolean(m.isOnDevice || m.isLocal || String(m.base_url || m.baseUrl || '').startsWith('__ondevice_port__:'));
+    if (!byProv.has(pid)) {
+      byProv.set(pid, {
+        id: pid,
+        isCustom: !preset,
+        name: preset?.label || m.name || pid,
+        protocol: m.protocol || m.provider || preset?.protocol || 'openai',
+        baseUrl: isLoc ? `__ondevice_port__:${m.onDevicePort || m.localPort || 8080}` : (m.base_url || m.baseUrl || preset?.baseUrl || ''),
+        consoleUrl: preset?.consoleUrl || '',
+        docsUrl: preset?.docsUrl || '',
+        isOnDevice: isLoc,
+        onDevicePort: Number(m.onDevicePort || m.localPort || 8080) || 8080,
+        retryPolicy: 'transient',
+        planNote: '',
+        models: [],
+        updatedAt: m.updatedAt || Date.now(),
+      });
+    }
+    const pv = byProv.get(pid);
+    const oldKey = loadModelSecretKey(m.id);
+    if (oldKey && !hasProviderSecretKey(pid)) {
+      saveProviderSecretKey(pid, oldKey);
+    }
+    const mid = String(m.model || '').trim();
+    if (mid && !pv.models.some((x) => x.id === mid)) {
+      pv.models.push({
+        id: mid,
+        name: m.name || mid,
+        contextWindow: Number(m.context_window || preset?.contextWindow || 128000),
+        enabled: true,
+      });
+    }
+  }
+  const migrated = Array.from(byProv.values());
+  if (migrated.length) _saveRawProviders(migrated);
+  return migrated;
+}
+
+export function listDirectProviders() {
+  const list = _migrateLegacyDirectModelsIfNeeded();
+  return list.map((p) => {
+    const preset = findDirectProviderPreset(p.id);
+    const isLoc = Boolean(p.isOnDevice || p.id === 'ondevice_gguf' || String(p.baseUrl || '').startsWith('__ondevice_port__:'));
+    const port = Math.max(1024, Math.min(65535, Number(p.onDevicePort || 8080) || 8080));
+    const hasKey = isLoc || hasProviderSecretKey(p.id);
+    return {
+      ...p,
+      name: p.name || preset?.label || p.id,
+      protocol: p.protocol || preset?.protocol || 'openai',
+      baseUrl: isLoc ? `__ondevice_port__:${port}` : (p.baseUrl || preset?.baseUrl || ''),
+      consoleUrl: p.consoleUrl || preset?.consoleUrl || '',
+      docsUrl: p.docsUrl || preset?.docsUrl || '',
+      isOnDevice: isLoc,
+      onDevicePort: port,
+      retryPolicy: p.retryPolicy || 'transient',
+      planNote: p.planNote || '',
+      models: Array.isArray(p.models) ? p.models : [],
+      has_key: hasKey,
+    };
+  });
+}
+
+export function getDirectProvider(providerId) {
+  const list = listDirectProviders();
+  const exact = list.find((p) => p.id === providerId);
+  if (exact) return exact;
+  const legacyEntry = Object.entries(LEGACY_PRESET_ID_ALIAS).find(([, nextId]) => nextId === providerId);
+  if (legacyEntry) return list.find((p) => p.id === legacyEntry[0]) || null;
+  return null;
+}
+
+export function saveDirectProvider({
+  id,
+  isCustom = false,
+  name = '',
+  protocol = 'openai',
+  baseUrl = '',
+  consoleUrl = undefined,
+  docsUrl = undefined,
+  apiKey = undefined,
+  isOnDevice = false,
+  onDevicePort = 8080,
+  retryPolicy = 'transient',
+  planNote = '',
+  models = undefined,
+  setDefaultModelId = '',
+} = {}) {
+  const cleanId = String(id || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-');
+  if (!cleanId || !/^[a-z]/.test(cleanId)) {
+    throw new Error('Provider ID 须以小写字母开头，仅含小写字母、数字、连字符或下划线');
+  }
+  const preset = findDirectProviderPreset(cleanId);
+  const rawList = _migrateLegacyDirectModelsIfNeeded();
+  const prev = rawList.find((x) => x.id === cleanId);
+  const finalLoc = Boolean(isOnDevice || cleanId === 'ondevice_gguf' || preset?.isOnDevice);
+  const port = Math.max(1024, Math.min(65535, Number(onDevicePort || prev?.onDevicePort || preset?.defaultPort || 8080) || 8080));
+  const cleanBase = finalLoc
+    ? `__ondevice_port__:${port}`
+    : String(baseUrl || prev?.baseUrl || preset?.baseUrl || '').trim().replace(/\/+$/, '');
+  const cleanConsoleUrl = String(consoleUrl !== undefined ? consoleUrl : prev?.consoleUrl || preset?.consoleUrl || '').trim();
+  const cleanDocsUrl = String(docsUrl !== undefined ? docsUrl : prev?.docsUrl || preset?.docsUrl || '').trim();
+  const nextModels = Array.isArray(models)
+    ? models
+        .filter((m) => m && String(m.id || m).trim())
+        .map((m) => {
+          const mid = typeof m === 'string' ? m.trim() : String(m.id).trim();
+          return {
+            id: mid,
+            name: typeof m === 'string' ? mid : String(m.name || mid).trim(),
+            contextWindow: Math.max(4096, Number((typeof m === 'object' ? m.contextWindow : 0) || inferModelContextWindow(mid, preset?.contextWindow || 128000))),
+            enabled: typeof m === 'object' ? m.enabled !== false : true,
+          };
+        })
+    : prev?.models || [];
+
+  const entry = {
+    id: cleanId,
+    isCustom: Boolean(isCustom || !preset),
+    name: String(name || prev?.name || preset?.label || cleanId).trim(),
+    protocol: protocol || prev?.protocol || preset?.protocol || 'openai',
+    baseUrl: cleanBase,
+    consoleUrl: cleanConsoleUrl,
+    docsUrl: cleanDocsUrl,
+    isOnDevice: finalLoc,
+    onDevicePort: port,
+    retryPolicy: retryPolicy || prev?.retryPolicy || 'transient',
+    planNote: String(planNote ?? prev?.planNote ?? '').trim().slice(0, 60),
+    models: nextModels,
+    updatedAt: Date.now(),
+  };
+
+  const idx = rawList.findIndex((x) => x.id === cleanId);
+  if (idx >= 0) rawList[idx] = entry;
+  else rawList.unshift(entry);
+  _saveRawProviders(rawList);
+
+  if (apiKey !== undefined && String(apiKey).trim() !== '') {
+    saveProviderSecretKey(cleanId, String(apiKey).trim());
+  }
+
+  if (setDefaultModelId) {
+    setActiveDirectModelId(makeProviderModelEntryId(cleanId, setDefaultModelId));
+  } else if (!getActiveDirectModelId() && nextModels.length) {
+    setActiveDirectModelId(makeProviderModelEntryId(cleanId, nextModels[0].id));
+  }
+  return getDirectProvider(cleanId);
+}
+
+export function deleteDirectProvider(providerId) {
+  const list = _migrateLegacyDirectModelsIfNeeded().filter((p) => p.id !== providerId);
+  _saveRawProviders(list);
+  saveProviderSecretKey(providerId, '');
+  const active = getActiveDirectModelId();
+  if (active.startsWith(`prov:${providerId}::`)) {
+    const first = listDirectModels()[0];
+    setActiveDirectModelId(first?.id || '');
+  }
+}
+
+export function buildAdhocSessionModel(providerId, rawModelId) {
+  const cleanMid = String(rawModelId || '').trim();
+  if (!cleanMid) return null;
+  const prov = getDirectProvider(providerId);
+  if (!prov) return null;
+  return {
+    id: makeProviderModelEntryId(prov.id, cleanMid),
+    providerId: prov.id,
+    providerLabel: prov.name,
+    presetId: prov.id,
+    name: cleanMid,
+    model: cleanMid,
+    provider: prov.protocol,
+    protocol: prov.protocol,
+    base_url: prov.baseUrl,
+    baseUrl: prov.baseUrl,
+    context_window: inferModelContextWindow(cleanMid, 128000),
+    retryPolicy: prov.retryPolicy || 'transient',
+    isOnDevice: prov.isOnDevice,
+    isLocal: prov.isOnDevice,
+    onDevicePort: prov.onDevicePort,
+    localPort: prov.onDevicePort,
+    direct_local: true,
+    has_key: prov.has_key,
+    adhoc: true,
+    enabled: 1,
+  };
+}
+
+export function listDirectModels() {
+  const providers = listDirectProviders();
+  const out = [];
+  const seen = new Set();
+  for (const p of providers) {
+    const enabledModels = (p.models || []).filter((m) => m && m.enabled !== false);
+    for (const m of enabledModels) {
+      const entryId = makeProviderModelEntryId(p.id, m.id);
+      if (seen.has(entryId)) continue;
+      seen.add(entryId);
+      out.push({
+        id: entryId,
+        providerId: p.id,
+        providerLabel: p.name,
+        presetId: p.id,
+        name: m.name && m.name !== m.id ? m.name : m.id,
+        model: m.id,
+        provider: p.protocol,
+        protocol: p.protocol,
+        base_url: p.baseUrl,
+        baseUrl: p.baseUrl,
+        context_window: Number(m.contextWindow || 128000),
+        retryPolicy: p.retryPolicy || 'transient',
+        planNote: p.planNote || '',
+        isOnDevice: p.isOnDevice,
+        isLocal: p.isOnDevice,
+        onDevicePort: p.onDevicePort,
+        localPort: p.onDevicePort,
+        direct_local: true,
+        has_key: p.has_key,
+        enabled: 1,
+      });
+    }
+  }
+  return out;
+}
+
+/* ==================== 实时拉取提供商可用模型目录（零硬编码默认名单，全量走实时接口） ==================== */
+async function fetchJsonTextViaBridge({ url, headers = {}, timeoutMs = 12000 }) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const chunks = [];
+  try {
+    await streamHttpLines({
+      url,
+      method: 'GET',
+      headers,
+      body: '',
+      signal: ctrl.signal,
+      onLine: (ln) => chunks.push(ln),
+    });
+    return chunks.join('\n');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractModelIdsFromPayload(json, isGemini = false) {
+  let arr = [];
+  if (Array.isArray(json)) {
+    arr = json;
+  } else if (json && typeof json === 'object') {
+    if (Array.isArray(json.data)) arr = json.data;
+    else if (json.data && typeof json.data === 'object') arr = json.data.models || json.data.list || json.data.items || [];
+    else if (Array.isArray(json.models)) arr = json.models;
+    else if (Array.isArray(json.result)) arr = json.result;
+    else if (Array.isArray(json.items)) arr = json.items;
+  }
+  return (arr || [])
+    .filter((m) => {
+      if (!isGemini || typeof m !== 'object' || !m) return true;
+      return !Array.isArray(m.supportedGenerationMethods) || !m.supportedGenerationMethods.length || m.supportedGenerationMethods.includes('generateContent');
+    })
+    .map((m) => {
+      const raw = typeof m === 'string' ? m : m?.id || m?.model || m?.model_id || m?.name || '';
+      const clean = String(raw || '').trim();
+      return isGemini || clean.startsWith('models/gemini') ? clean.replace(/^models\//, '') : clean;
+    })
+    .filter(Boolean);
+}
+
+export async function fetchProviderAvailableModels({
+  providerId = '',
+  protocol = 'openai',
+  baseUrl = '',
+  apiKey = '',
+  isOnDevice = false,
+  onDevicePort = 8080,
+  inheritFromModelId = '',
+  hasServerSavedKey = false,
+} = {}) {
+  const preset = findDirectProviderPreset(providerId);
+  const resolvedKey = String(apiKey || '').trim() || (providerId ? loadProviderSecretKey(providerId) : '');
+  const resolvedProto = protocol || preset?.protocol || 'openai';
+  const resolvedLoc = Boolean(isOnDevice || providerId === 'ondevice_gguf' || preset?.isOnDevice);
+  const resolvedBase = resolvedLoc
+    ? buildOnDevicePortUrl(onDevicePort || preset?.defaultPort || 8080, '/v1')
+    : String(baseUrl || preset?.baseUrl || '').trim().replace(/\/+$/, '');
+
+  if (!resolvedBase || resolvedBase.includes('{resource}')) {
+    return {
+      ok: false,
+      models: [],
+      warning: resolvedBase.includes('{resource}')
+        ? '请先展开下方的自定义设置，把接口地址里的 {resource} 换成你的 Azure OpenAI 资源名。'
+        : '请先填好接口地址（注意别填成官网网页链接），再去拉取可用模型。',
+    };
+  }
+
+  // 桌面端或已连接电脑后台时，优先走后端 /api/system/models/discover：
+  // 1) 彻底规避浏览器跨域 CORS OPTIONS 拦截；
+  // 2) 自动复用后端已加密保存的同 API 密钥（无需用户重复粘贴密钥）。
+  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.KnowWeaveNative?.startStream);
+  const shouldUseServerProxy = !isMobileUnconfigured() && !(hasNativeBridge && resolvedLoc);
+  if (shouldUseServerProxy) {
+    try {
+      const srvResp = await fetch(`${getApiBase()}/api/system/models/discover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          provider_id: providerId || '',
+          protocol: resolvedProto,
+          base_url: resolvedBase,
+          api_key: resolvedKey || undefined,
+          inherit_from_model_id: inheritFromModelId || '',
+        }),
+      });
+      if (srvResp.ok) {
+        const srvJson = await srvResp.json();
+        if (srvJson && srvJson.ok && Array.isArray(srvJson.models) && srvJson.models.length > 0) {
+          return {
+            ok: true,
+            models: srvJson.models.map((m) => {
+              const id = typeof m === 'string' ? m : m?.id;
+              return {
+                id,
+                contextWindow: Number(m?.contextWindow || m?.context_window || inferModelContextWindow(id, preset?.contextWindow || 128000)),
+              };
+            }),
+            warning: '',
+          };
+        }
+        if (srvJson && !srvJson.ok && !hasNativeBridge) {
+          return {
+            ok: false,
+            models: [],
+            warning: srvJson.warning || '未能从接口拉取到模型列表，请核对 API 地址与密钥，或直接手动输入模型 ID。',
+          };
+        }
+      }
+    } catch {
+      // 后端暂未就绪或旧进程未重启时平滑回退客户端直连探测
+    }
+  }
+
+  if (!resolvedLoc && !resolvedKey) {
+    return {
+      ok: false,
+      models: [],
+      warning:
+        hasServerSavedKey || inheritFromModelId
+          ? '该密钥保存在电脑后台服务中（如刚更新代码请重启后台服务即可免填查找），或在此临时粘贴一次 API 密钥后再点查找。'
+          : '请先贴好 API 密钥再点查找可用模型；也可以直接手动输入模型 ID 添加。',
+    };
+  }
+
+  try {
+    let ids = [];
+    if (resolvedProto === 'anthropic') {
+      const txt = await fetchJsonTextViaBridge({
+        url: `${resolvedBase.replace(/\/v1$/i, '')}/v1/models`,
+        headers: {
+          Accept: 'application/json',
+          'x-api-key': resolvedKey,
+          'anthropic-version': '2023-06-01',
+        },
+      });
+      ids = extractModelIdsFromPayload(JSON.parse(txt || '{}'), false);
+    } else if (resolvedProto === 'gemini' && !/\/openai$/i.test(resolvedBase)) {
+      const txt = await fetchJsonTextViaBridge({
+        url: `${resolvedBase.replace(/\/models$/i, '')}/models?key=${encodeURIComponent(resolvedKey)}`,
+        headers: { Accept: 'application/json' },
+      });
+      ids = extractModelIdsFromPayload(JSON.parse(txt || '{}'), true);
+    } else {
+      const hdrs = { Accept: 'application/json' };
+      if (resolvedKey) {
+        hdrs.Authorization = `Bearer ${resolvedKey}`;
+        if (/\.openai\.azure\.com/i.test(resolvedBase)) {
+          hdrs['api-key'] = resolvedKey;
+        }
+      }
+      const candidateUrls = /\/models$/i.test(resolvedBase)
+        ? [resolvedBase]
+        : /\/v\d+(?:beta)?(?:\/openai)?$/i.test(resolvedBase)
+          ? [`${resolvedBase}/models`]
+          : [`${resolvedBase}/models`, `${resolvedBase}/v1/models`];
+      let lastInnerErr = null;
+      for (const u of candidateUrls) {
+        try {
+          const txt = await fetchJsonTextViaBridge({ url: u, headers: hdrs });
+          const parsed = extractModelIdsFromPayload(JSON.parse(txt || '{}'), false);
+          if (parsed.length) {
+            ids = parsed;
+            break;
+          }
+        } catch (subErr) {
+          lastInnerErr = subErr;
+        }
+      }
+      if (!ids.length && resolvedLoc) {
+        // 兼容 Ollama 原生 /api/tags
+        const ollamaBase = buildOnDevicePortUrl(onDevicePort || 11434, '');
+        const txt2 = await fetchJsonTextViaBridge({ url: `${ollamaBase}/api/tags`, headers: { Accept: 'application/json' } });
+        ids = extractModelIdsFromPayload(JSON.parse(txt2 || '{}'), false);
+      } else if (!ids.length && lastInnerErr) {
+        throw lastInnerErr;
+      }
+    }
+
+    const uniq = Array.from(new Set(ids.map((x) => String(x).trim()).filter(Boolean)));
+    if (!uniq.length) {
+      return {
+        ok: false,
+        models: [],
+        warning: '接口连上了，但对方没返回模型列表（有些平台需要填推理接入点 ID 如 ep-… 或部署名）；可直接手动输入模型 ID 添加。',
+      };
+    }
+    return {
+      ok: true,
+      models: uniq.map((id) => ({
+        id,
+        contextWindow: inferModelContextWindow(id, preset?.contextWindow || 128000),
+      })),
+      warning: '',
+    };
+  } catch (err) {
+    const cleanErr = sanitizeProviderError(err?.name === 'AbortError' ? '请求超时' : err?.message || '没拉到模型列表');
+    return {
+      ok: false,
+      models: [],
+      warning: `没拉到模型列表（${cleanErr}）。请核对密钥、接口地址（勿填成网页链接）和套餐类型（按量与套餐接口不通用），或直接手动输入模型 ID 添加。`,
+    };
+  }
+}
+
+export function getActiveDirectModelId() {
+  return nativeStorageGet(DIRECT_ACTIVE_KEY) || '';
+}
+
+export function setActiveDirectModelId(modelId) {
+  nativeStorageSet(DIRECT_ACTIVE_KEY, modelId || '');
+}
+
+export function getActiveDirectModel() {
+  const list = listDirectModels();
+  if (!list.length) return null;
+  const usable = list.filter((m) => m.has_key || m.isOnDevice);
+  const pool = usable.length ? usable : list;
+  const activeId = getActiveDirectModelId();
+  return pool.find((m) => m.id === activeId) || list.find((m) => m.id === activeId && (m.has_key || m.isOnDevice)) || pool[0];
+}
+
+export function hasConfiguredDirectModel() {
+  return listDirectModels().some((m) => m.has_key || m.isOnDevice) || listDirectProviders().some((p) => p.has_key);
+}
+
+export const hasDirectModels = hasConfiguredDirectModel;
+
+export function saveDirectModel({
+  id = '',
+  name = '',
+  presetId = 'bailian_payg',
+  protocol = undefined,
+  provider = undefined,
+  baseUrl = '',
+  base_url = '',
+  model = '',
+  apiKey = undefined,
+  contextWindow = undefined,
+  context_window = undefined,
+  onDevicePort = undefined,
+  localPort = undefined,
+  isOnDevice = undefined,
+  isLocal = undefined,
+  setAsDefault = undefined,
+  setActive = undefined,
+} = {}) {
+  const preset = findDirectProviderPreset(presetId) || DIRECT_PROVIDER_PRESETS[0];
+  const pid = String(preset?.id || presetId || 'bailian_payg').toLowerCase();
+  const prevProv = getDirectProvider(pid);
+  const finalModel = String(model || '').trim();
+  if (!finalModel) {
+    throw new Error('请先点获取可用模型勾选一个模型，或者手动填一个模型 ID');
+  }
+  const finalCtx = Math.max(4096, Number(contextWindow ?? context_window ?? inferModelContextWindow(finalModel, preset.contextWindow || 128000)));
+  const prevModels = Array.isArray(prevProv?.models) ? [...prevProv.models] : [];
+  const mIdx = prevModels.findIndex((x) => x.id === finalModel);
+  const nextM = { id: finalModel, name: String(name || finalModel).trim(), contextWindow: finalCtx, enabled: true };
+  if (mIdx >= 0) prevModels[mIdx] = nextM;
+  else prevModels.unshift(nextM);
+
+  const shouldSetDefault = setAsDefault ?? setActive ?? true;
+  saveDirectProvider({
+    id: pid,
+    isCustom: !findDirectProviderPreset(pid),
+    name: prevProv?.name || preset.label,
+    protocol: protocol || provider || prevProv?.protocol || preset.protocol || 'openai',
+    baseUrl: baseUrl || base_url || prevProv?.baseUrl || preset.baseUrl || '',
+    apiKey,
+    isOnDevice: Boolean(isOnDevice ?? isLocal ?? (pid === 'ondevice_gguf' || preset.isOnDevice)),
+    onDevicePort: Number(onDevicePort ?? localPort ?? prevProv?.onDevicePort ?? preset.defaultPort ?? 8080),
+    models: prevModels,
+    setDefaultModelId: shouldSetDefault ? finalModel : '',
+  });
+  return listDirectModels().find((x) => x.id === makeProviderModelEntryId(pid, finalModel)) || listDirectModels()[0];
+}
+
+export function deleteDirectModel(modelId) {
+  if (String(modelId).startsWith('prov:')) {
+    const [provId, mid] = String(modelId).slice(5).split('::');
+    const prov = getDirectProvider(provId);
+    if (prov) {
+      saveDirectProvider({
+        ...prov,
+        models: (prov.models || []).filter((x) => x.id !== mid),
+      });
+    }
+  }
+  if (getActiveDirectModelId() === modelId) {
+    setActiveDirectModelId(listDirectModels()[0]?.id || '');
+  }
+}
+
+function resolveActualEndpointUrl(modelEntry) {
+  const rawBase = String(modelEntry?.base_url || modelEntry?.baseUrl || '').trim();
+  const isLoc = Boolean(modelEntry?.isOnDevice || modelEntry?.isLocal || rawBase.startsWith('__ondevice_port__:'));
+  if (isLoc) {
+    const port = Number(rawBase.split(':')[1] || modelEntry?.onDevicePort || modelEntry?.localPort || 8080) || 8080;
+    return buildOnDevicePortUrl(port, '/v1');
+  }
+  return rawBase.replace(/\/+$/, '');
+}
+
+/* ==================== 原生桥接 / Web Fetch 统一流式行读取器 ==================== */
+const _nativeCallbacks = new Map();
+if (typeof window !== 'undefined') {
+  window.__kwOnNativeStream = (reqId, kind, payload) => {
+    const cb = _nativeCallbacks.get(reqId);
+    if (cb) cb(kind, payload);
+  };
+}
+
+export function nativeSecretSet(key, val) {
+  const clean = String(val || '').trim();
+  try {
+    if (window.KnowWeaveNative?.setSecret) {
+      return Boolean(window.KnowWeaveNative.setSecret(key, clean));
+    }
+  } catch {}
+  try {
+    if (!clean) localStorage.removeItem(`kw_sec_fb_${key}`);
+    else localStorage.setItem(`kw_sec_fb_${key}`, clean);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function nativeSecretGet(key) {
+  try {
+    if (window.KnowWeaveNative?.getSecret) {
+      const dec = window.KnowWeaveNative.getSecret(key);
+      if (dec) return String(dec);
+    }
+  } catch {}
+  try {
+    return String(localStorage.getItem(`kw_sec_fb_${key}`) || '');
+  } catch {
+    return '';
+  }
+}
+
+export async function nativeSafeFetch({ url, method = 'GET', headers = {}, body = '', timeoutMs = 20000 } = {}) {
+  const hasNative = typeof window !== 'undefined' && Boolean(window.KnowWeaveNative?.startStream);
+  if (hasNative) {
+    const reqId = `nsync_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let status = 200;
+      const lines = [];
+      const timer = timeoutMs
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            _nativeCallbacks.delete(reqId);
+            try {
+              window.KnowWeaveNative.cancelStream(reqId);
+            } catch {}
+            const err = new Error('网络请求超时');
+            err.name = 'AbortError';
+            reject(err);
+          }, timeoutMs)
+        : null;
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        _nativeCallbacks.delete(reqId);
+        fn(arg);
+      };
+      _nativeCallbacks.set(reqId, (kind, payload) => {
+        if (kind === 'open') {
+          status = Number(payload) || 200;
+        } else if (kind === 'line') {
+          lines.push(String(payload ?? ''));
+        } else if (kind === 'done') {
+          finish(resolve, { ok: status >= 200 && status < 300, status, text: lines.join('\n') });
+        } else if (kind === 'http_error') {
+          const idx = String(payload).indexOf(':');
+          const code = idx > 0 ? Number(payload.slice(0, idx)) || 500 : 500;
+          const detail = idx > 0 ? payload.slice(idx + 1) : String(payload || '');
+          finish(resolve, { ok: false, status: code, text: detail });
+        } else if (kind === 'error') {
+          finish(reject, new Error(String(payload || '网络连接失败')));
+        }
+      });
+      window.KnowWeaveNative.startStream(reqId, url, method, JSON.stringify(headers || {}), String(body || ''));
+    });
+  }
+  const ctrl = new AbortController();
+  const timer = timeoutMs ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: method === 'GET' || method === 'HEAD' ? undefined : body,
+      signal: ctrl.signal,
+    });
+    const text = await res.text().catch(() => '');
+    return { ok: res.ok, status: res.status, text };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function streamHttpLines({ url, method = 'POST', headers = {}, body = '', signal, onLine }) {
+  const hasNative = typeof window !== 'undefined' && Boolean(window.KnowWeaveNative?.startStream);
+  if (hasNative) {
+    const reqId = `nreq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise((resolve, reject) => {
+      let aborted = false;
+      const cleanup = () => {
+        _nativeCallbacks.delete(reqId);
+        signal?.removeEventListener?.('abort', onAbort);
+      };
+      const onAbort = () => {
+        aborted = true;
+        cleanup();
+        try {
+          window.KnowWeaveNative.cancelStream(reqId);
+        } catch {}
+        const err = new Error('已停止生成');
+        err.name = 'AbortError';
+        reject(err);
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+
+      _nativeCallbacks.set(reqId, (kind, payload) => {
+        if (aborted) return;
+        if (kind === 'line') {
+          onLine?.(payload);
+        } else if (kind === 'done') {
+          cleanup();
+          resolve();
+        } else if (kind === 'http_error') {
+          cleanup();
+          const idx = String(payload).indexOf(':');
+          const code = idx > 0 ? payload.slice(0, idx) : 'HTTP';
+          const detail = idx > 0 ? payload.slice(idx + 1) : payload;
+          let msg = `模型接口返回异常 (${code})`;
+          try {
+            const j = JSON.parse(detail);
+            msg = j?.error?.message || j?.message || j?.detail || msg;
+          } catch {
+            if (detail) msg = `${msg}：${String(detail).slice(0, 140)}`;
+          }
+          reject(new Error(msg));
+        } else if (kind === 'error') {
+          cleanup();
+          reject(new Error(payload || '连接模型服务失败，请检查网络或配置'));
+        }
+      });
+
+      window.KnowWeaveNative.startStream(reqId, url, method, JSON.stringify(headers), body);
+    });
+  }
+
+  // Web / 桌面浏览器回退标准 Fetch ReadableStream
+  const res = await fetch(url, {
+    method,
+    headers,
+    body: method === 'GET' ? undefined : body,
+    signal,
+  });
+  if (!res.ok) {
+    const errTxt = await res.text().catch(() => '');
+    let msg = `模型接口异常 (HTTP ${res.status})`;
+    try {
+      const j = JSON.parse(errTxt);
+      msg = j?.error?.message || j?.message || msg;
+    } catch {
+      if (errTxt) msg = `${msg}：${errTxt.slice(0, 140)}`;
+    }
+    throw new Error(msg);
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const ln = buf.slice(0, nl).replace(/\r$/, '');
+      buf = buf.slice(nl + 1);
+      onLine?.(ln);
+    }
+  }
+  if (buf.trim()) onLine?.(buf.replace(/\r$/, ''));
+}
+
+/* ==================== 手机本地笔记/资料库检索与多规则教学提示词组装 ==================== */
+export function loadLocalLearnRules() {
+  try {
+    const raw = nativeStorageGet(LEARN_RULES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    }
+  } catch {}
+  return [
+    { id: 'r1', subject: 'global', category: '切入顺序', text: '先用直观例子或实际场景建立核心直觉，再给出严谨定义与公式', enabled: true, origin: 'preset', pinned: false, evidence: '' },
+    { id: 'r2', subject: 'global', category: '表达形式', text: '复杂逻辑配合清晰步骤拆解或可运行代码示例，减少空洞铺垫', enabled: true, origin: 'preset', pinned: false, evidence: '' },
+    { id: 'r3', subject: 'global', category: '随堂检验', text: '讲完关键概念后追问一个易错边界条件帮助巩固', enabled: true, origin: 'preset', pinned: false, evidence: '' },
+  ];
+}
+
+export function saveLocalLearnRules(rules) {
+  if (!Array.isArray(rules)) return loadLocalLearnRules();
+  const clean = rules
+    .filter((r) => r && typeof r === 'object')
+    .map((r, idx) => ({
+      id: String(r.id || `hr_${idx}_${Date.now().toString(36)}`),
+      subject: String(r.subject || 'global').trim() || 'global',
+      category: String(r.category || '专属习惯').trim() || '专属习惯',
+      text: String(r.text || '').trim(),
+      enabled: r.enabled !== false,
+      origin: ['manual', 'ai_observed', 'preset'].includes(String(r.origin || '')) ? String(r.origin) : 'manual',
+      pinned: Boolean(r.pinned),
+      evidence: String(r.evidence || '').trim(),
+      updated_at: String(r.updated_at || ''),
+    }));
+  nativeStorageSet(LEARN_RULES_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+function retrieveLocalStudyContext(query, kbIds = []) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return { snippets: [], sources: [] };
+  const uiLang = getUiLang();
+  const terms = q
+    .replace(/[^\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7afa-z0-9]+/gi, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2)
+    .slice(0, 8);
+  if (!terms.length) {
+    for (let i = 0; i < Math.min(q.length - 1, 5); i++) {
+      terms.push(q.slice(i, i + 2));
+    }
+  }
+
+  let bundle = null;
+  try {
+    const raw = localStorage.getItem('kw_sync_bundle_v1') || localStorage.getItem('kw_synced_bundle_v1');
+    if (raw) bundle = JSON.parse(raw);
+  } catch {}
+  if (!bundle) return { snippets: [], sources: [] };
+
+  const kindNote = uiLang === 'en' ? 'Note' : uiLang === 'ja' ? 'ノート' : '笔记';
+  const kindMem = uiLang === 'en' ? 'Memory' : uiLang === 'ja' ? '記憶' : '记忆';
+  const kindKb = uiLang === 'en' ? 'Library' : uiLang === 'ja' ? 'ライブラリ' : '资料库';
+
+  const candidates = [];
+  for (const n of bundle.notes || []) {
+    const relPath = String(n.path || '').replace(/\\/g, '/');
+    // 隐私保护：_private 目录下笔记绝不注入移动端直连云模型上下文
+    if (/(?:^|\/)_private(?:\/|$)/i.test(relPath)) continue;
+    const text = String(n.content || n.body || '');
+    const title = String(n.title || n.path || '');
+    let score = 0;
+    for (const t of terms) {
+      if (title.toLowerCase().includes(t)) score += 3;
+      if (text.toLowerCase().includes(t)) score += 1;
+    }
+    if (score > 0) {
+      candidates.push({
+        score,
+        kind: n.is_memory ? kindMem : kindNote,
+        title,
+        ref: n.path || title,
+        excerpt: text.slice(0, 460),
+      });
+    }
+  }
+  const kbFilter = Array.isArray(kbIds) && kbIds.length ? new Set(kbIds) : null;
+  for (const d of bundle.kb_docs || []) {
+    const did = d.kb_id || d.kb_name || 'synced-kb';
+    if (kbFilter && !kbFilter.has(did)) continue;
+    const text = String(d.text || '');
+    const title = String(d.title || (uiLang === 'en' ? 'Reference' : uiLang === 'ja' ? '参考資料' : '参考资料'));
+    let score = 0;
+    for (const t of terms) {
+      if (title.toLowerCase().includes(t)) score += 3;
+      if (text.toLowerCase().includes(t)) score += 1.2;
+    }
+    if (score > 0) {
+      candidates.push({
+        score,
+        kind: kindKb,
+        title,
+        ref: d.doc_id || title,
+        excerpt: text.slice(0, 520),
+      });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const top = candidates.slice(0, 3);
+  return {
+    snippets: top.map((c, idx) =>
+      uiLang === 'en'
+        ? `(${idx + 1}) ${c.kind} "${c.title}": ${c.excerpt}`
+        : uiLang === 'ja'
+        ? `(${idx + 1}) ${c.kind}「${c.title}」：${c.excerpt}`
+        : `(${idx + 1}) ${c.kind}《${c.title}》：${c.excerpt}`
+    ),
+    sources: top.map((c) => ({ title: c.title, ref: c.ref, kind: c.kind })),
+  };
+}
+
+export const DIRECT_BUILTIN_SKILLS = [
+  {
+    id: 'visual',
+    name: '分步白板与交互图解',
+    name_en: 'Stepboard Visual Whiteboard',
+    name_ja: 'ステップ白板・図解',
+    description: '边讲边画可翻页 SVG 互动白板、原理剖面图与可视化复述纠偏',
+    enabled: 1,
+    instructions:
+      '你是白板可视化教学导师。目标不是把文字装进几个方框，而是帮学习者在脑子里搭起能自己往下推的心智模型：有哪几样东西、怎么连、背后哪条规律。\n' +
+      '1) 动笔前先想清：缺哪块/错哪块 → 最少对象+核心规律+全部真术语与大白话 → 模型真实形态（剖面、流线、环形时钟、内存槽、水位差、前后状态并排或对话气泡，严禁把句子装进一排干巴巴的方框）→ 推一步「所以，如果……就会……」→ 若有 <visual_continuity> 沿用同一套画面叠加。\n' +
+      '2) 文图严格分工（正文不超过 4 句，同一件事绝不讲两遍）：图前 1–2 句直给核心规律与答案（真术语加粗配大白话）；中间放 ```stepboard 代码围栏（前 3 行 title: / alt: / steps: ，第 4 行起直接输出原始 <svg ...>...</svg>，绝不包 JSON）；图后可选 1 句因果收尾。\n' +
+      '3) 分步边讲边画（有先后过程或 >=4 样东西时用，3–7 页，一页一个变化，不写“第1步”编号）：\n' +
+      '   - 方式 A（默认首选 · 单图累积叠加，翻到终页即为完整全图）：viewBox="0 0 650 高"（高 420–560，中间留 x:330..380 隔离带，不要画覆盖整画布的底色大矩形）。累积铁律：第 1 步主体不写 data-step，第 N 步（N>=2）主体一律写 data-step="N" 一直保留到终页（严禁把整步主体全写成 1-1/2-2/3-3 导致前面变空）；data-step="N-N" 仅用于当步亮黄聚光圈（fill="none" stroke="var(--marker)"），仅在确被后步原位覆盖的旧局部标注上才写 data-step="1-(N-1)"。左区 x:16..330 各步错开行区、每步 1–2 短标签，右区 x:380..635 排 <g data-say="N">（2–4 行自然句，字号 15，每行 <=14 字用 <tspan x="380" dy="22"> 换行，真术语内联 <tspan font-weight="bold"> 加粗）。\n' +
+      '   - 方式 B（仅前后几何彻底重排时选用，严格控制在 2–3 帧）：在同一 ```stepboard 内按顺序写 2–3 个精简独立 <svg viewBox="0 0 650 360">...</svg>（总字数控制在 7KB 内确保完整闭合 ```）。单页原理图省略 data-step/data-say 用 viewBox="0 0 720 高"，各区块预留清晰空白不压字。\n' +
+      '4) 只用精确语义变量（禁自造变量名）：var(--ink)/--ink-2/--ink-3/--rule/--sheet/--paper/--code-bg/--accent/--accent-soft/--marker/--marker-soft/--marker-ink/--ok/--ok-soft/--r-causes/--r-causes-soft/--r-contrast/--r-contrast-soft；只看图也能读懂完整句子，禁写缩写暗号，算好坐标不压字不越界，禁 script/style/foreignObject/外链。\n' +
+      '5) 若为学习者「复述检验」：先 1–2 句指出对错，再画两张同布局单页 ```stepboard：第一张 title: 你讲的模型（讲错处 --r-contrast 红标+对的说法，漏掉的画虚线空框写“这里没讲到：……”），第二张 title: 完整模型名（同摆法，改动处 --marker 亮黄点亮）。',
+    instructions_en:
+      'Visual Whiteboard Tutor (mental-model-first, never boxes-in-a-row):\n' +
+      '1) Keep prose outside the diagram <= 4 sentences total (1-2 sentences giving the core principle directly before the diagram + optional 1-sentence "So if..., then..." takeaway after; never repeat the steps in prose).\n' +
+      '2) Use a ```stepboard fence with 3 header lines (`title:`, `alt:` describing the visual metaphor for continuity, `steps:` pipe-separated) followed directly by raw `<svg viewBox="0 0 600 H">` (H = 380..540, NEVER wrap in JSON).\n' +
+      '3) Left-Draw + Right-Narrate (3-7 steps, one meaningful change per step): left area x:16..336 draws the real spatial mechanism (cross-sections, curved flows, rings, grids, speech bubbles — NO generic row of text boxes); right area x:356..588 stacks `<g data-say="N">` 2-4 wrapped lines (`<tspan x="356" dy="22">`, font-size 15, bold real terms). Highlight each step\'s new focus with a single-step yellow spotlight ring (`data-step="N-N" fill="none" stroke="var(--marker)" stroke-width="2.8"`). For simple static relations (<=3 objects), omit data-step/data-say and use `viewBox="0 0 720 H"`.\n' +
+      '4) Use semantic CSS vars only: `--ink`, `--ink-2`, `--ink-3`, `--rule`, `--sheet`, `--paper`, `--code-bg`, `--accent`, `--accent-soft`, `--marker`, `--ok`, `--ok-soft`, `--r-causes`, `--r-contrast`. No script/style/foreignObject/external URLs. On visual retell checks, draw 2 same-layout diagrams: "Your Model" (red `--r-contrast` corrections + dashed gap boxes) and the corrected model (yellow `--marker` updates).',
+    instructions_ja:
+      'ステップ白板チューター（頭の中に仕組みのモデルを描く・単なる四角の羅列は禁止）：\n' +
+      '1) 本文は合計4文以内（図の前に核心法則を1〜2文、図の後に「したがって〜なら〜」を任意で1文。図のステップを本文で繰り返さない）。\n' +
+      '2) ```stepboard フェンスの先頭3行に `title:` / `alt:` / `steps:` を書き、続けて生の `<svg viewBox="0 0 600 H">`（H=380〜540、JSON で包まない）を出力する。\n' +
+      '3) 左図右解説（3〜7ステップ・1ページ1変化）：左(x:16..336)に断面・流れ・環・メモリ格子など実態のある図を描き、右(x:356..588)に `<g data-say="N">` で自然な文（font-size 15、`<tspan x="356" dy="22">` 改行、専門用語は太字）を上から並べる。各ステップの新変化には `data-step="N-N"` の黄枠 `stroke="var(--marker)"` を付ける。静的図は `data-step` なしで `viewBox="0 0 720 H"`。\n' +
+      '4) 色は `--ink`/`--ink-2`/`--ink-3`/`--rule`/`--sheet`/`--paper`/`--accent`/`--accent-soft`/`--marker`/`--ok`/`--r-causes`/`--r-contrast` を使用。script/style/foreignObject 禁止。復唱チェック時は「あなたのモデル」（赤で誤り・破線枠で抜け）と「修正モデル」（黄で修正点）の2枚を同配置で描く。',
+  },
+  {
+    id: 'socratic',
+    name: '引导式教学（先问再讲）',
+    name_en: 'Guided Socratic Tutor',
+    name_ja: 'ソクラテス式ガイド',
+    description: '先用提问连接旧知识、单步启发，不一口气倒答案',
+    enabled: 1,
+    instructions: '采用单步引导式教学：绝不一口气给出完整算法、推导或标准答案；先用一句话连到已有直觉，只抛 1 个具体好回答的小问题，等对方回答后再推进下一步。',
+    instructions_en: 'Use single-step Socratic tutoring: never dump the full derivation or final answer at once. Anchor to existing intuition in one sentence, ask 1 concrete, answerable question, and wait for the learner before advancing.',
+    instructions_ja: '一段階ずつのソクラテス式指導を行ってください。完全な解法や答えを一度に示さず、既知の直感に一言でつなげた上で答えやすい小さな問いを1つだけ出し、返答を待ってから次へ進めてください。',
+  },
+  {
+    id: 'math',
+    name: '数学推导与验算',
+    name_en: 'Math Derivation & Verify',
+    name_ja: '数式導出・検算',
+    description: '分步公式推导、严谨证明与边界验算',
+    enabled: 1,
+    instructions: '数学公式统一用 LaTeX（行内 $...$，独立 $$...$$），每一步只做一个清晰变形并点明所用定理或前提条件，最后代特殊值检验边界。',
+    instructions_en: 'Format all formulas in LaTeX ($...$ inline, $$...$$ display). Perform one clean algebraic or logical transformation per step, name the theorem or assumption used, and sanity-check with a boundary or special case at the end.',
+    instructions_ja: '数式はすべて LaTeX（インライン $...$、独立行 $$...$$）で表記してください。1ステップにつき明確な変形を1つだけ行い、使用する定理や前提条件を明記し、最後に特殊値や境界条件で検算してください。',
+  },
+  {
+    id: 'code',
+    name: '代码讲解与验证',
+    name_en: 'Code Walkthrough & Sandbox',
+    name_ja: 'コード解説・検証',
+    description: '写代码、逐行拆解、排错与复杂度分析',
+    enabled: 1,
+    instructions: '代码放入带语言标记的代码块，保持清晰空行与关键注释；指出边界条件、复杂度和最容易踩的坑。',
+    instructions_en: 'Put code inside language-tagged fenced blocks with clean spacing and concise comments. Always call out edge cases, time/space complexity, and the most common bug traps.',
+    instructions_ja: 'コードは言語指定付きコードブロックに記述し、適切な空行と要点コメントを添えてください。境界条件、時間・空間計算量、よくある落とし穴を必ず明示してください。',
+  },
+  {
+    id: 'quiz_check',
+    name: '出题与错题核对',
+    name_en: 'Quiz & Mistake Check',
+    name_ja: '出題・誤答チェック',
+    description: '出变式题或核对答案，点明错因与避坑法',
+    enabled: 1,
+    instructions: '围绕当前知识点出 1 道聚焦考点的针对性题目（可用 ```quiz 单行 JSON 块），等作答后再讲清错在哪一步、为什么错、下次怎么判断。',
+    instructions_en: 'Create 1 focused check question on the current concept (using a single-line ```quiz JSON block when helpful). Wait for the learner\'s answer before explaining which step went wrong, why, and how to spot it next time.',
+    instructions_ja: '現在の概念に絞った確認問題を1問出題してください（必要に応じて ```quiz の1行 JSON ブロックを使用）。学習者の解答を待ってから、どの手順で誤ったか・原因・次回の見分け方を解説してください。',
+  },
+  {
+    id: 'summary_outline',
+    name: '总结入库与逻辑链梳理',
+    name_en: 'Logic Chain & Note Outline',
+    name_ja: '論理整理・ノート化',
+    description: '梳理本轮因果主线、薄弱点与 Markdown 提纲',
+    enabled: 1,
+    instructions: '按「核心因果主线 / 哪里容易错 / 下一步补什么」的清晰结构输出可复盘提纲，直白精炼、不堆空话。',
+    instructions_en: 'Output a crisp reviewable Markdown outline structured into: Core Causal Chain, Common Pitfalls, and Next Steps. Keep it concrete and free of filler.',
+    instructions_ja: '「中核となる因果の流れ / つまずきやすい点 / 次に補うべき点」の3構成で、復習しやすい簡潔な Markdown アウトラインを出力してください。',
+  },
+  {
+    id: 'research',
+    name: '资料精读与溯源',
+    name_en: 'Deep Reading & Citations',
+    name_ja: '精読・出典確認',
+    description: '对照笔记或参考资料逐段拆解并注明依据',
+    enabled: 1,
+    instructions: '严格依据检索到的笔记与参考资料逐段拆解，未覆盖到的内容如实说明，绝不编造出处。',
+    instructions_en: 'Ground every claim strictly in the retrieved notes and reference snippets, citing them section by section. State clearly when the source material does not cover something — never fabricate citations.',
+    instructions_ja: '検索されたノートや参考資料に厳密に基づき段落ごとに解説し、根拠を明示してください。資料に記載がない事項はその旨を正直に伝え、出典を捏造しないでください。',
+  },
+  {
+    id: 'exam',
+    name: '考研真题风格',
+    name_en: 'Exam & Past-Paper Style',
+    name_ja: '過去問・試験対策',
+    description: '按真题高频考点、常规通法与提速避坑讲解',
+    enabled: 1,
+    instructions: '先标清考查知识点，再讲常规通法与提速思路，最后点出 1–2 个阅卷最容易丢分的细节。',
+    instructions_en: 'Identify the tested concept first, present both the standard method and any exam-time shortcut, and finish with 1–2 grading pitfalls where points are most often lost.',
+    instructions_ja: 'まず出題単元を明示し、標準解法と時短テクニックを整理した上で、採点で減点されやすい注意点を1〜2点挙げてください。',
+  },
+];
+
+function resolveDirectActiveSkills(pinnedSkills = [], userContent = '') {
+  const pinSet = new Set(Array.isArray(pinnedSkills) ? pinnedSkills : []);
+  const q = String(userContent || '');
+  if (!pinSet.has('visual') && /(白板|边讲边画|分步图|画一张|画个图|画图|stepboard|whiteboard|図解|ホワイトボード)/i.test(q)) {
+    pinSet.add('visual');
+  }
+  return DIRECT_BUILTIN_SKILLS.filter((s) => pinSet.has(s.id));
+}
+
+function extractDirectVisualContinuity(historyMessages = [], uiLang = getUiLang()) {
+  const out = [];
+  const fallbackTitle = uiLang === 'en' ? 'Previous Whiteboard' : uiLang === 'ja' ? '前回の白板' : '前序白板';
+  const sep = uiLang === 'en' ? ': ' : '：';
+  for (let i = historyMessages.length - 1; i >= 0 && out.length < 3; i--) {
+    const m = historyMessages[i];
+    if (!m || m.role !== 'assistant' || !m.content) continue;
+    const re = /```(?:stepboard|whiteboard)[ \t]*\r?\n([\s\S]*?)```/gi;
+    let match;
+    while ((match = re.exec(m.content)) !== null) {
+      const body = match[1] || '';
+      const tm = body.match(/(?:^|\n)\s*title\s*[:：]\s*([^\n]+)/i);
+      const am = body.match(/(?:^|\n)\s*alt\s*[:：]\s*([^\n]+)/i);
+      const t = tm ? tm[1].trim() : '';
+      const a = am ? am[1].trim() : '';
+      if (t || a) out.push(`- ${t || fallbackTitle}${a ? `${sep}${a}` : ''}`);
+      if (out.length >= 3) break;
+    }
+  }
+  return out.reverse();
+}
+
+function buildDirectPromptParts({ session, tutorName = 'AI 导师', rules = [], ragSnippets = [], logicChain = null, effort = 'medium', activeSkills = [], visualContinuity = [] }) {
+  const uiLang = getUiLang();
+  const mode = session?.mode || 'chat';
+  const activeRules = (rules || []).filter((r) => r && r.enabled !== false && String(r.text || '').trim());
+  const activeNodes = logicChain?.nodes?.filter((n) => n.stage !== 'session_branch').slice(-5) || [];
+  const convSummary = String(session?.summary || session?.meta?.carried_summary || '').trim().slice(0, 1200);
+  const dynamicParts = [];
+  if (activeNodes.length) {
+    dynamicParts.push(
+      uiLang === 'en'
+        ? `Established concept path: ${activeNodes.map((n) => n.title).join(' -> ')}`
+        : uiLang === 'ja'
+        ? `これまでの論理パス: ${activeNodes.map((n) => n.title).join(' -> ')}`
+        : `当前对话已建立的知识逻辑脉络：${activeNodes.map((n) => n.title).join(' → ')}`
+    );
+  }
+  if (ragSnippets.length) {
+    dynamicParts.push(
+      uiLang === 'en'
+        ? `Local reference excerpts:\n${ragSnippets.join('\n')}`
+        : uiLang === 'ja'
+        ? `参照ノート・資料:\n${ragSnippets.join('\n')}`
+        : `可参考的本地学习笔记与资料片段：\n${ragSnippets.join('\n')}`
+    );
+  }
+  if (Array.isArray(activeSkills) && activeSkills.length) {
+    const skLines = activeSkills.map((sk) => {
+      const skName =
+        uiLang === 'en'
+          ? sk.name_en || sk.name
+          : uiLang === 'ja'
+          ? sk.name_ja || sk.name
+          : sk.name;
+      const instr =
+        uiLang === 'en'
+          ? sk.instructions_en || sk.instructions
+          : uiLang === 'ja'
+          ? sk.instructions_ja || sk.instructions
+          : sk.instructions;
+      return `### ${skName}\n${instr}`;
+    });
+    dynamicParts.push(
+      uiLang === 'en'
+        ? `Active turn skills (follow directly for this turn):\n${skLines.join('\n\n')}`
+        : uiLang === 'ja'
+        ? `このターンで有効なスキル（直接ルールに従って回答）:\n${skLines.join('\n\n')}`
+        : `本轮已启用专项技能（请直接按规则执行）：\n${skLines.join('\n\n')}`
+    );
+    if (Array.isArray(visualContinuity) && visualContinuity.length && activeSkills.some((s) => s.id === 'visual')) {
+      const vcHeader =
+        uiLang === 'en'
+          ? 'Previous whiteboard scenes in this chat (reuse the same visual layout and metaphor if continuing the topic):'
+          : uiLang === 'ja'
+          ? 'この会話で以前描いた白板シーン（話題が続く場合は同じ図解レイアウトと比喩を継続してください）：'
+          : '此前本会话画过的白板场景（如话题延续，请优先沿用同一套画面与比喻）：';
+      dynamicParts.push(
+        `<visual_continuity>\n${vcHeader}\n${visualContinuity.join('\n')}\n</visual_continuity>`
+      );
+    }
+  }
+  const dynamicContext = dynamicParts.length ? `<turn_context>\n${dynamicParts.join('\n')}\n</turn_context>` : '';
+
+  if (uiLang === 'en') {
+    const modeMapEn = {
+      chat: 'Answer clearly and directly with clean structure, avoiding decorative brackets or excessive markdown noise.',
+      tutor: 'Teach step by step: align prerequisites and intuition first, then derive or walk through code, and end with one concise check question.',
+      quiz: 'Design targeted practice questions on the requested topic. Use ```quiz single-line JSON (question, options, answer, explanation) without spoiling the answer beforehand.',
+      feynman: 'Guide a Feynman recall session: encourage the learner to explain in their own words and gently point out gaps, hidden assumptions, or counterexamples.',
+    };
+    const rulesBlock = activeRules.length
+      ? `\nLearner custom preferences:\n${activeRules.map((r, i) => `${i + 1}. ${r.text.trim()}`).join('\n')}`
+      : '';
+    const summaryBlock = convSummary ? `\n<conversation_summary>\n${convSummary}\n</conversation_summary>` : '';
+    const effortHint =
+      effort === 'off' || effort === 'minimal'
+        ? '\nKeep the reply concise and direct.'
+        : effort === 'high' || effort === 'max'
+        ? '\nVerify edge cases and counterexamples carefully before stating final conclusions.'
+        : '';
+    const staticSystem = `You are the learner's dedicated AI tutor in KnowWeave. Always respond in natural English unless the learner explicitly asks for another language.
+Formatting: write clean prose with standard LaTeX ($...$ inline, $$...$$ block) and use code fences only for real code or interactive blocks.
+Prerequisite gap card: when you detect a missing prerequisite blocking understanding, append one \`\`\`prereq single-line JSON block {"missing":"concept","current_topic":"topic","reason":"brief reason","estimated_min":5,"prompt":"focused opening prompt"} to offer a one-click consolidation session.
+Mode: ${modeMapEn[mode] || modeMapEn.chat}${rulesBlock}${effortHint}${summaryBlock}`;
+    return { staticSystem, dynamicContext };
+  }
+
+  if (uiLang === 'ja') {
+    const modeMapJa = {
+      chat: '分かりやすく論理的に回答してください。不要な装飾記号や過度な強調は避けてください。',
+      tutor: '段階的に指導してください。前提概念と直感を先に揃え、導出やコード例を示した上で、理解確認の短い問いを1つ出してください。',
+      quiz: '指定テーマに沿った確認問題を作成してください。必要に応じて ```quiz の1行JSON（question, options, answer, explanation）を使い、解答前に答えを漏らさないでください。',
+      feynman: 'ファインマン学習法で対話してください。学習者自身の言葉での説明を促し、論理の飛躍や反例を穏やかに指摘してください。',
+    };
+    const rulesBlock = activeRules.length
+      ? `\n学習者のカスタム設定:\n${activeRules.map((r, i) => `${i + 1}. ${r.text.trim()}`).join('\n')}`
+      : '';
+    const summaryBlock = convSummary ? `\n<conversation_summary>\n${convSummary}\n</conversation_summary>` : '';
+    const effortHint =
+      effort === 'off' || effort === 'minimal'
+        ? '\n要点を簡潔に直接伝えてください。'
+        : effort === 'high' || effort === 'max'
+        ? '\n証明やコード問題では境界条件と反例を慎重に検証してから結論を示してください。'
+        : '';
+    const staticSystem = `あなたは知絡（KnowWeave）の専属AIチューターです。学習者が別言語を指定しない限り、自然な日本語で回答してください。
+書式：読みやすい段落構成と標準LaTeX（インライン $...$、ブロック $$...$$）を使い、コードブロックは実際のソースコードや問題カードのみに使用してください。
+前提知識の補強提案：前提概念の不足でつまずいていると気づいた場合、末尾に \`\`\`prereq の1行JSON {"missing":"前提概念","current_topic":"現在のテーマ","reason":"簡潔な理由","estimated_min":5,"prompt":"補強用プロンプト"} を1つ付けて新セッションでの基礎固めを提案してください。
+現在のモード：${modeMapJa[mode] || modeMapJa.chat}${rulesBlock}${effortHint}${summaryBlock}`;
+    return { staticSystem, dynamicContext };
+  }
+
+  const modePromptMap = {
+    chat: '直接、准确地答疑解惑，自然联系学习者已会的旧概念；如果对方要求先别给答案或用提问带学，立即改成单步启发提问。',
+    tutor:
+      '采用循序渐进的引导式教学：当学习者要求先别给答案、用提问带学或刚接触新概念时，绝不一口气讲完完整算法或直接给最终结论；先用一句话连到已会的旧知识，每次只抛出 1 个具体小问题等对方回答后再推进下一步。',
+    quiz: '围绕指定知识点一次出 1 道像老师课堂口述的针对性练习题（可用三行 ```quiz 单行 JSON 块：question, options, answer, explanation），等作答后再讲清错在哪一步、为什么会错、下次怎么避开，禁止工单编号和恐吓包装。',
+    feynman:
+      '采用费曼互换对练：由学习者主讲，你扮演认真听讲但爱追问细节的同学，围绕前提条件、逻辑跳步或反例轻声追问，不抢着替对方把整套推导讲完；若复述存在偏差或遗漏，可用 ```stepboard 围栏输出 2 步对比白板 SVG（title/alt/steps 头 + 原始 <svg viewBox="0 0 600 320">，第 1 步红标偏差与虚线空框遗漏，第 2 步同布局画修正模型）。',
+    reading:
+      '精读溯源模式：依据提供的笔记或参考原文逐段拆解讲透，未覆盖到的地方如实说明，绝不补编出处或细节。',
+  };
+  const rulesBlock = activeRules.length
+    ? `\n学习者自定义的讲解偏好（请严格按优先级遵循）：\n${activeRules.map((r, i) => `${i + 1}. ${r.text.trim()}`).join('\n')}`
+    : '';
+  const summaryBlock = convSummary ? `\n<conversation_summary>\n${convSummary}\n</conversation_summary>` : '';
+  const effortHint =
+    effort === 'off' || effort === 'minimal'
+      ? '\n请简明直出核心结论，无需冗长铺垫。'
+      : effort === 'high' || effort === 'max'
+      ? '\n面对推导、证明或复杂代码问题时，请仔细核查边界条件与反例后再给出严密结论。'
+      : '';
+
+  const staticSystem = `你是知络（KnowWeave）中的专属 ${tutorName}。
+表达语言与版面约束：
+- 像头脑清楚、耐心的老师用自然连贯短段讲透道理；仅并列步骤用列表，小标题用“这一步做什么”“哪里容易错”这类直白说法，忌套话开场收尾（如“综上所述/让我们一起探索”）。
+- 禁用审计/工单/空话腔（如审计、合规审计、安全审计、代码审计、日志审计、门禁驳回、风险项、赋能、抓手、闭环对齐、颗粒度、心智负担，专业课点名除外）；禁止用伪专业恐吓当题干；禁用彩色 Emoji、装饰 【】、成串 ***、···、装饰箭头及裸 HTML；数学公式统一用 KaTeX 行内 $...$ 或独立 $$...$$，仅对程序源码或交互块使用代码围栏。
+- 事实边界：绝不编造未检索到的笔记内容、逻辑链节点或教材出处。
+前置巩固建议：若发现学习者因某个前置概念薄弱而卡壳，在先安抚并简要提示后，在回复末尾附加单个 \`\`\`prereq 单行 JSON 块 {"missing":"前置概念名","current_topic":"当前主题","reason":"1句说明为何先补它","estimated_min":5,"prompt":"开新会话先巩固该前置的简明开场提示"}，由前端渲染开新会话先巩固前置按钮。
+当前模式要求：${modePromptMap[mode] || modePromptMap.chat}${rulesBlock}${effortHint}${summaryBlock}`;
+  return { staticSystem, dynamicContext };
+}
+
+export async function testDirectModelConnection(modelEntry, rawApiKeyOverride = undefined) {
+  const t0 = performance.now();
+  const isLoc = Boolean(modelEntry?.isOnDevice || modelEntry?.isLocal);
+  const inlineKey = rawApiKeyOverride !== undefined ? String(rawApiKeyOverride).trim() : String(modelEntry?.apiKey || '').trim();
+  const key =
+    inlineKey ||
+    (modelEntry?.providerId ? loadProviderSecretKey(modelEntry.providerId) : '') ||
+    (modelEntry?.id ? loadModelSecretKey(modelEntry.id) : '');
+  if (!isLoc && !key) {
+    return { ok: false, latency_ms: 0, error: '请先填入该模型的 API Key' };
+  }
+  const base = resolveActualEndpointUrl(modelEntry);
+  if (!base) {
+    return { ok: false, latency_ms: 0, error: '请填写有效的接口地址 Base URL' };
+  }
+  const proto = modelEntry?.protocol || modelEntry?.provider || 'openai';
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 16000);
+  let replySample = '';
+  let rawFallback = '';
+  let sawSse = false;
+
+  try {
+    if (proto === 'anthropic') {
+      await streamHttpLines({
+        url: `${base}/v1/messages`,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          'x-api-key': key,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: modelEntry.model,
+          max_tokens: 24,
+          stream: true,
+          messages: [{ role: 'user', content: '请回复：连接正常' }],
+        }),
+        signal: ctrl.signal,
+        onLine: (ln) => {
+          if (!ln.startsWith('data:')) return;
+          sawSse = true;
+          try {
+            const ev = JSON.parse(ln.slice(5).trim());
+            if (ev?.delta?.text) replySample += ev.delta.text;
+          } catch {}
+        },
+      });
+    } else if (proto === 'gemini') {
+      const gemUrl = `${base}/models/${encodeURIComponent(modelEntry.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(key)}`;
+      await streamHttpLines({
+        url: gemUrl,
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: '请回复：连接正常' }] }],
+          generationConfig: { maxOutputTokens: 24 },
+        }),
+        signal: ctrl.signal,
+        onLine: (ln) => {
+          if (!ln.startsWith('data:')) return;
+          sawSse = true;
+          try {
+            const ev = JSON.parse(ln.slice(5).trim());
+            const txt = ev?.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (txt) replySample += txt;
+          } catch {}
+        },
+      });
+    } else {
+      const hdrs = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
+      if (key) {
+        hdrs.Authorization = `Bearer ${key}`;
+        if (/\.openai\.azure\.com/i.test(base)) hdrs['api-key'] = key;
+      }
+      await streamHttpLines({
+        url: `${base}/chat/completions`,
+        headers: hdrs,
+        body: JSON.stringify({
+          model: modelEntry.model,
+          max_tokens: 24,
+          stream: true,
+          messages: [{ role: 'user', content: '请回复：连接正常' }],
+        }),
+        signal: ctrl.signal,
+        onLine: (ln) => {
+          const trimmed = String(ln || '').trim();
+          if (!trimmed) return;
+          if (!trimmed.startsWith('data:')) {
+            if (!sawSse) rawFallback += trimmed;
+            return;
+          }
+          sawSse = true;
+          const raw = trimmed.slice(5).trim();
+          if (!raw || raw === '[DONE]') return;
+          try {
+            const ev = JSON.parse(raw);
+            const delta = ev?.choices?.[0]?.delta?.content || ev?.choices?.[0]?.message?.content || '';
+            if (delta) replySample += delta;
+          } catch {}
+        },
+      });
+      if (!sawSse && rawFallback) {
+        try {
+          const whole = JSON.parse(rawFallback);
+          replySample = whole?.choices?.[0]?.message?.content || '';
+        } catch {}
+      }
+    }
+    return {
+      ok: true,
+      latency_ms: Math.max(1, Math.round(performance.now() - t0)),
+      sample: replySample.trim() || '握手成功',
+    };
+  } catch (err) {
+    const isAbort = err?.name === 'AbortError';
+    return {
+      ok: false,
+      latency_ms: Math.max(1, Math.round(performance.now() - t0)),
+      error: isAbort
+        ? _isMobEnv
+          ? '连模型超时了，看看手机网络稳不稳，或者核对一下接口地址'
+          : '连模型超时了，看看这台电脑的网络稳不稳，或者核对一下接口地址'
+        : sanitizeProviderError(err?.message || '没连上'),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function streamDirectChatTurn({
+  session,
+  historyMessages = [],
+  userContent = '',
+  images = [],
+  attachments = [],
+  skills = [],
+  modelEntry,
+  tutorName = 'AI 导师',
+  effort = 'medium',
+  logicChain = null,
+  signal,
+  onEvent,
+}) {
+  if (!modelEntry) {
+    throw new Error(_isMobEnv ? '还没选好手机直连模型，先选一个就能聊了' : '还没选好本机直连模型，先选一个就能聊了');
+  }
+  const key = loadModelSecretKey(modelEntry.id);
+  if (!modelEntry.isOnDevice && !key) {
+    throw new Error(
+      _isMobEnv
+        ? `模型 ${modelEntry.name} 还没填密钥，去手机模型设置里填一下就能用了`
+        : `模型 ${modelEntry.name} 还没填密钥，去这台电脑的模型设置里填一下就能用了`
+    );
+  }
+
+  const t0 = performance.now();
+  const runId = `drun_${Date.now().toString(36)}`;
+  onEvent?.('run', { run_id: runId });
+
+  const rag = retrieveLocalStudyContext(userContent, session?.kb_ids || []);
+  const rules = loadLocalLearnRules();
+  const activeSkills = resolveDirectActiveSkills(skills, userContent);
+  const visualActive = activeSkills.some((s) => s.id === 'visual');
+  if (activeSkills.length) {
+    onEvent?.('skills_active', { skills: activeSkills.map((s) => ({ id: s.id, name: s.name })) });
+  }
+  const uiLang = getUiLang();
+  const visualContinuity = visualActive ? extractDirectVisualContinuity(historyMessages, uiLang) : [];
+  const { staticSystem: sysPrompt, dynamicContext } = buildDirectPromptParts({
+    session,
+    tutorName,
+    rules,
+    ragSnippets: rag.snippets,
+    logicChain,
+    effort: visualActive && (effort === 'minimal' || effort === 'low') ? 'medium' : effort,
+    activeSkills,
+    visualContinuity,
+  });
+
+  if (rag.sources.length) {
+    onEvent?.('sources', { sources: rag.sources });
+  }
+  onEvent?.('context', {
+    report: {
+      ms: Math.max(1, Math.round(performance.now() - t0)),
+      cached: true,
+      used_tokens: Math.ceil(sysPrompt.length * 0.6),
+      stages: [
+        {
+          name: _isMobEnv ? '手机直连引擎' : '本机直连通道',
+          detail: _isMobEnv
+            ? modelEntry.isOnDevice
+              ? '手机本机离线推理'
+              : '手机加密直连'
+            : modelEntry.isOnDevice
+              ? '这台电脑本机离线推理'
+              : '这台电脑本地直连',
+          count: 1,
+          unit: '路',
+        },
+        ...(rag.sources.length
+          ? [
+              {
+                name: _isMobEnv ? '手机本地资料检索' : '本机学习库检索',
+                detail: _isMobEnv ? '匹配手机里的笔记与资料' : '匹配这台电脑里的笔记与资料',
+                count: rag.sources.length,
+                unit: '条',
+              },
+            ]
+          : []),
+      ],
+    },
+  });
+
+  // 组装上下文历史（按会话窗口预算裁剪）
+  const winLimit = Math.max(8192, Number(session?.settings?.context_window || modelEntry.context_window || 64000));
+  const charBudget = Math.floor(winLimit * 1.15);
+  const cleanHist = [];
+  let usedChars = 0;
+  const prior = historyMessages.filter((m) => (m.role === 'user' || m.role === 'assistant') && m.id !== 'temp-u');
+  for (let i = prior.length - 1; i >= 0; i--) {
+    const c = String(prior[i].content || '').trim();
+    if (!c) continue;
+    if (usedChars + c.length > charBudget && cleanHist.length >= 2) break;
+    usedChars += c.length;
+    cleanHist.unshift({ role: prior[i].role, content: c });
+  }
+
+  let finalUserText = String(userContent || '').trim();
+  if (Array.isArray(attachments) && attachments.length) {
+    const attText = attachments
+      .map((a) => {
+        const body = String(a.text || '').slice(0, 8000);
+        if (uiLang === 'en') return `Attachment "${a.filename}":\n${body}`;
+        if (uiLang === 'ja') return `添付ファイル「${a.filename}」の内容：\n${body}`;
+        return `附件《${a.filename}》内容：\n${body}`;
+      })
+      .join('\n\n');
+    finalUserText = finalUserText ? `${finalUserText}\n\n${attText}` : attText;
+  }
+  const fallbackAnalyzeText =
+    uiLang === 'en'
+      ? 'Please analyze the attached content.'
+      : uiLang === 'ja'
+      ? '上記の内容を分析してください。'
+      : '请分析上述内容';
+  const fallbackImageText =
+    uiLang === 'en'
+      ? 'Please inspect and explain this image.'
+      : uiLang === 'ja'
+      ? 'この画像を確認して解説してください。'
+      : '请查看并解析这张图片';
+  // Claude Code / DeepSeek 静动分离：易变的 RAG 与脉络注入当前轮用户尾块，绝不污染静态 system 前缀以最大化 KV 缓存命中
+  const userPayloadText = dynamicContext ? `${dynamicContext}\n\n${finalUserText}` : finalUserText;
+
+  const base = resolveActualEndpointUrl(modelEntry);
+  const proto = modelEntry.protocol || modelEntry.provider || 'openai';
+  let fullAnswer = '';
+  let reasoningBuf = '';
+  let thinkingOpened = false;
+  let realInputTokens = 0;
+  let realOutputTokens = 0;
+  let realCachedTokens = 0;
+
+  if (proto === 'anthropic') {
+    const userBlocks = [];
+    for (const imgUrl of images || []) {
+      const m = String(imgUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (m) {
+        userBlocks.push({ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } });
+      }
+    }
+    userBlocks.push({ type: 'text', text: userPayloadText || fallbackAnalyzeText });
+
+    await streamHttpLines({
+      url: `${base}/v1/messages`,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: modelEntry.model,
+        system: [{ type: 'text', text: sysPrompt, cache_control: { type: 'ephemeral' } }],
+        max_tokens: visualActive ? 12288 : 4096,
+        stream: true,
+        messages: [...cleanHist, { role: 'user', content: userBlocks }],
+      }),
+      signal,
+      onLine: (ln) => {
+        if (!ln.startsWith('data:')) return;
+        const raw = ln.slice(5).trim();
+        if (!raw) return;
+        try {
+          const ev = JSON.parse(raw);
+          if (ev.type === 'message_start' && ev.message?.usage) {
+            const u = ev.message.usage;
+            realInputTokens = Number(u.input_tokens || 0) + Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
+            realCachedTokens = Number(u.cache_read_input_tokens || 0);
+          } else if (ev.type === 'message_delta' && ev.usage) {
+            realOutputTokens = Number(ev.usage.output_tokens || realOutputTokens);
+          } else if (ev.type === 'content_block_delta') {
+            if (ev.delta?.type === 'thinking_delta' && ev.delta.thinking) {
+              if (!thinkingOpened) {
+                thinkingOpened = true;
+                onEvent?.('text', { delta: '<think>' });
+              }
+              reasoningBuf += ev.delta.thinking;
+              onEvent?.('text', { delta: ev.delta.thinking });
+            } else if (ev.delta?.text) {
+              if (thinkingOpened) {
+                thinkingOpened = false;
+                onEvent?.('text', { delta: '</think>\n\n' });
+              }
+              fullAnswer += ev.delta.text;
+              onEvent?.('text', { delta: ev.delta.text });
+            }
+          }
+        } catch {}
+      },
+    });
+  } else if (proto === 'gemini') {
+    const contents = cleanHist.map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content }],
+    }));
+    const uParts = [];
+    for (const imgUrl of images || []) {
+      const m = String(imgUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (m) uParts.push({ inline_data: { mime_type: m[1], data: m[2] } });
+    }
+    uParts.push({ text: userPayloadText || fallbackAnalyzeText });
+    contents.push({ role: 'user', parts: uParts });
+
+    const gemUrl = `${base}/models/${encodeURIComponent(modelEntry.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(key)}`;
+    await streamHttpLines({
+      url: gemUrl,
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: sysPrompt }] },
+        contents,
+      }),
+      signal,
+      onLine: (ln) => {
+        if (!ln.startsWith('data:')) return;
+        const raw = ln.slice(5).trim();
+        if (!raw) return;
+        try {
+          const ev = JSON.parse(raw);
+          if (ev.usageMetadata) {
+            realInputTokens = Number(ev.usageMetadata.promptTokenCount || realInputTokens);
+            realOutputTokens = Number(ev.usageMetadata.candidatesTokenCount || realOutputTokens);
+            realCachedTokens = Number(ev.usageMetadata.cachedContentTokenCount || realCachedTokens);
+          }
+          const parts = ev?.candidates?.[0]?.content?.parts || [];
+          for (const pt of parts) {
+            if (!pt?.text) continue;
+            if (pt.thought) {
+              if (!thinkingOpened) {
+                thinkingOpened = true;
+                onEvent?.('text', { delta: '<think>' });
+              }
+              reasoningBuf += pt.text;
+              onEvent?.('text', { delta: pt.text });
+            } else {
+              if (thinkingOpened) {
+                thinkingOpened = false;
+                onEvent?.('text', { delta: '</think>\n\n' });
+              }
+              fullAnswer += pt.text;
+              onEvent?.('text', { delta: pt.text });
+            }
+          }
+        } catch {}
+      },
+    });
+  } else {
+    const oaMsgs = [{ role: 'system', content: sysPrompt }, ...cleanHist];
+    if (images && images.length) {
+      const contentArr = [{ type: 'text', text: userPayloadText || fallbackImageText }];
+      for (const imgUrl of images) {
+        contentArr.push({ type: 'image_url', image_url: { url: imgUrl } });
+      }
+      oaMsgs.push({ role: 'user', content: contentArr });
+    } else {
+      oaMsgs.push({ role: 'user', content: userPayloadText });
+    }
+
+    const reqBody = {
+      model: modelEntry.model,
+      messages: oaMsgs,
+      stream: true,
+      stream_options: { include_usage: true },
+    };
+    const mLow = String(modelEntry.model || '').toLowerCase();
+    const isQwen3 = /(?:^|\/)qwen3|qwq/i.test(mLow);
+    if (/\b(?:o1|o3|o4|gpt-5)/i.test(mLow) && ['low', 'medium', 'high'].includes(effort)) {
+      reqBody.reasoning_effort = effort;
+    } else if (isQwen3) {
+      if (effort === 'off') {
+        reqBody.enable_thinking = false;
+      } else {
+        const tbMap = { minimal: 256, low: 512, medium: 768, high: 2048, max: 4096 };
+        reqBody.enable_thinking = true;
+        reqBody.thinking_budget = tbMap[effort] || 768;
+      }
+    }
+    if (/^https:\/\/api\.openai\.com\b/i.test(base) && session?.id) {
+      reqBody.prompt_cache_key = `kw-${String(session.id).slice(0, 24)}`;
+    }
+
+    const hdrs = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
+    if (key) {
+      hdrs.Authorization = `Bearer ${key}`;
+      if (/\.openai\.azure\.com/i.test(base)) hdrs['api-key'] = key;
+    }
+
+    let rawJsonAccum = '';
+    let gotSseLine = false;
+    await streamHttpLines({
+      url: `${base}/chat/completions`,
+      headers: hdrs,
+      body: JSON.stringify(reqBody),
+      signal,
+      onLine: (ln) => {
+        const trimmed = String(ln || '').trim();
+        if (!trimmed) return;
+        if (!trimmed.startsWith('data:')) {
+          if (!gotSseLine) rawJsonAccum += trimmed;
+          return;
+        }
+        gotSseLine = true;
+        const raw = trimmed.slice(5).trim();
+        if (!raw || raw === '[DONE]') return;
+        try {
+          const ev = JSON.parse(raw);
+          if (ev?.usage) {
+            realInputTokens = Number(ev.usage.prompt_tokens || realInputTokens);
+            realOutputTokens = Number(ev.usage.completion_tokens || realOutputTokens);
+            realCachedTokens = Number(
+              ev.usage.prompt_tokens_details?.cached_tokens ??
+                ev.usage.prompt_cache_hit_tokens ??
+                ev.usage.cached_tokens ??
+                realCachedTokens
+            );
+          }
+          const deltaObj = ev?.choices?.[0]?.delta || {};
+          const rDelta = deltaObj.reasoning_content || deltaObj.reasoning || '';
+          const cDelta = deltaObj.content || '';
+          if (rDelta) {
+            if (!thinkingOpened) {
+              thinkingOpened = true;
+              onEvent?.('text', { delta: '<think>' });
+            }
+            reasoningBuf += rDelta;
+            onEvent?.('text', { delta: rDelta });
+          }
+          if (cDelta) {
+            if (thinkingOpened) {
+              thinkingOpened = false;
+              onEvent?.('text', { delta: '</think>\n\n' });
+            }
+            fullAnswer += cDelta;
+            onEvent?.('text', { delta: cDelta });
+          }
+        } catch {}
+      },
+    });
+    // 兼容部分未返回 SSE 而直接返回完整 JSON 的网关
+    if (!gotSseLine && rawJsonAccum) {
+      try {
+        const whole = JSON.parse(rawJsonAccum);
+        if (whole?.usage) {
+          realInputTokens = Number(whole.usage.prompt_tokens || realInputTokens);
+          realOutputTokens = Number(whole.usage.completion_tokens || realOutputTokens);
+          realCachedTokens = Number(
+            whole.usage.prompt_tokens_details?.cached_tokens ??
+              whole.usage.prompt_cache_hit_tokens ??
+              realCachedTokens
+          );
+        }
+        const msgObj = whole?.choices?.[0]?.message || {};
+        const rTxt = msgObj.reasoning_content || msgObj.reasoning || '';
+        const cTxt = msgObj.content || '';
+        if (rTxt) {
+          reasoningBuf += rTxt;
+          onEvent?.('text', { delta: `<think>${rTxt}</think>\n\n` });
+        }
+        if (cTxt) {
+          fullAnswer += cTxt;
+          onEvent?.('text', { delta: cTxt });
+        }
+      } catch {}
+    }
+  }
+
+  if (thinkingOpened) {
+    onEvent?.('text', { delta: '</think>\n\n' });
+  }
+
+  const combinedAssistant = reasoningBuf ? `<think>${reasoningBuf}</think>\n\n${fullAnswer}` : fullAnswer;
+  const inTokens = realInputTokens || Math.ceil((sysPrompt.length + usedChars + userPayloadText.length) * 0.62);
+  const outTokens = realOutputTokens || Math.ceil(combinedAssistant.length * 0.62);
+  const sysTokens = Math.ceil(sysPrompt.length * 0.62);
+  const usagePayload = {
+    model: modelEntry.name,
+    input: inTokens,
+    output: outTokens,
+    cached: realCachedTokens,
+    prefix_reused: cleanHist.length >= 2,
+    window_limit: winLimit,
+    breakdown: {
+      static_prefix: sysTokens,
+      system_prompt: sysTokens,
+      tools_and_subagents: 0,
+      memory_and_rag: Math.ceil(dynamicContext.length * 0.6),
+      history: Math.max(0, inTokens - sysTokens),
+      output: outTokens,
+    },
+  };
+  onEvent?.('usage', usagePayload);
+
+  // 首轮对话自动提炼简洁会话标题
+  if ((!session?.title || session.title === '新对话' || session.title.endsWith('会话')) && finalUserText) {
+    const cleanTitle = finalUserText
+      .replace(/[\r\n#>*`\[\]]+/g, ' ')
+      .trim()
+      .slice(0, 18);
+    if (cleanTitle) {
+      onEvent?.('title', { title: cleanTitle });
+    }
+  }
+
+  return {
+    assistantContent: combinedAssistant,
+    cleanAnswer: fullAnswer,
+    sources: rag.sources,
+    usage: usagePayload,
+  };
+}

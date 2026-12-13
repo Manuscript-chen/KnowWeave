@@ -1,0 +1,2070 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+[assembly: AssemblyTitle("知络 KnowWeave")]
+[assembly: AssemblyDescription("知络 KnowWeave AI 嵌入式学习与知识库工作台")]
+[assembly: AssemblyConfiguration("")]
+[assembly: AssemblyCompany("KnowWeave")]
+[assembly: AssemblyProduct("知络 KnowWeave")]
+[assembly: AssemblyCopyright("Copyright © 2026 KnowWeave")]
+[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyFileVersion("0.4.0.0")]
+[assembly: AssemblyInformationalVersion("0.4.0")]
+
+namespace KnowWeaveLauncher
+{
+    internal sealed class ShellOptions
+    {
+        public int Port = 8765;
+        public string ExplicitUrl = null;
+        public bool DevTools = false;
+        public bool SingleInstance = true;
+        public bool ManageBackend = true;
+        public string ProfileSuffix = "";
+    }
+
+    internal sealed class WindowStateStore
+    {
+        public int X = -1;
+        public int Y = -1;
+        public int Width = 1380;
+        public int Height = 880;
+        public bool Maximized = false;
+        public string Theme = "light";
+        public string BgHex = "#F6F2E9";
+        public string InkHex = "#5F5447";
+        public string LineHex = "#E2DACB";
+
+        public static WindowStateStore Load(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var js = new JavaScriptSerializer();
+                    var data = js.Deserialize<WindowStateStore>(File.ReadAllText(path));
+                    if (data != null)
+                    {
+                        if (data.Width < 760 || data.Width > 4000) data.Width = 1380;
+                        if (data.Height < 520 || data.Height > 2600) data.Height = 880;
+                        return data;
+                    }
+                }
+            }
+            catch { }
+            return new WindowStateStore();
+        }
+
+        public void Save(string path)
+        {
+            try
+            {
+                var dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var js = new JavaScriptSerializer();
+                File.WriteAllText(path, js.Serialize(this));
+            }
+            catch { }
+        }
+    }
+
+    internal static class NativeWin32
+    {
+        public const int WM_NCCALCSIZE = 0x0083;
+        public const int WM_NCHITTEST = 0x0084;
+        public const int WM_NCLBUTTONDOWN = 0x00A1;
+        public const int WM_ACTIVATE = 0x0006;
+        public const int WM_GETMINMAXINFO = 0x0024;
+
+        public const int HTCAPTION = 2;
+        public const int HTLEFT = 10;
+        public const int HTRIGHT = 11;
+        public const int HTTOP = 12;
+        public const int HTTOPLEFT = 13;
+        public const int HTTOPRIGHT = 14;
+        public const int HTBOTTOM = 15;
+        public const int HTBOTTOMLEFT = 16;
+        public const int HTBOTTOMRIGHT = 17;
+
+        public const int SM_CXSIZEFRAME = 32;
+        public const int SM_CYSIZEFRAME = 33;
+        public const int SM_CXPADDEDBORDER = 92;
+
+        public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        public const int DWMWA_BORDER_COLOR = 34;
+        public const int DWMWCP_ROUND = 2;
+
+        public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+        public const int SW_RESTORE = 9;
+        public static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct NCCALCSIZE_PARAMS
+        {
+            public RECT rgrc0;
+            public RECT rgrc1;
+            public RECT rgrc2;
+            public IntPtr lppos;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MARGINS
+        {
+            public int cxLeftWidth;
+            public int cxRightWidth;
+            public int cyTopHeight;
+            public int cyBottomHeight;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+            public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetDllDirectory(string lpPathName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr LoadLibrary(string lpFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+        [DllImport("kernel32.dll")]
+        public static extern bool SetInformationJobObject(IntPtr hJob, int infoType, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("user32.dll")]
+        public static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint RegisterWindowMessage(string lpString);
+
+        [DllImport("user32.dll")]
+        public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern int GetSystemMetrics(int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForSystem();
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr info, int length, out int returned);
+
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        /// <summary>当前进程完整性级别 RID：0x1000=Low，0x2000=Medium，0x3000=High；失败返回 -1。</summary>
+        public static int GetProcessIntegrityRid()
+        {
+            IntPtr token = IntPtr.Zero, buf = IntPtr.Zero;
+            try
+            {
+                if (!OpenProcessToken(GetCurrentProcess(), 0x0008 /* TOKEN_QUERY */, out token)) return -1;
+                int len;
+                GetTokenInformation(token, 25 /* TokenIntegrityLevel */, IntPtr.Zero, 0, out len);
+                if (len <= 0) return -1;
+                buf = Marshal.AllocHGlobal(len);
+                if (!GetTokenInformation(token, 25, buf, len, out len)) return -1;
+                IntPtr sid = Marshal.ReadIntPtr(buf);
+                int count = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+                return Marshal.ReadInt32(GetSidSubAuthority(sid, (uint)(count - 1)));
+            }
+            catch { return -1; }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+                if (token != IntPtr.Zero) CloseHandle(token);
+            }
+        }
+
+        public static float GetSystemDpiScale()
+        {
+            try
+            {
+                uint dpi = GetDpiForSystem();
+                if (dpi >= 96 && dpi <= 480) return dpi / 96f;
+            }
+            catch { }
+            try
+            {
+                using (var g = Graphics.FromHwnd(IntPtr.Zero))
+                {
+                    if (g.DpiX >= 96f) return g.DpiX / 96f;
+                }
+            }
+            catch { }
+            return 1f;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public static void EnablePerMonitorDpi()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                SetProcessDpiAwarenessContext(new IntPtr(-4));
+            }
+            catch
+            {
+                try { SetProcessDPIAware(); } catch { }
+            }
+        }
+
+        public static IntPtr CreateKillOnCloseJob()
+        {
+            IntPtr job = CreateJobObject(IntPtr.Zero, null);
+            if (job == IntPtr.Zero) return IntPtr.Zero;
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)));
+            return job;
+        }
+    }
+
+    internal static class BackendManager
+    {
+        public static bool IsHealthy(string baseUrl)
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(baseUrl.TrimEnd('/') + "/api/health");
+                req.Timeout = 500;
+                req.ReadWriteTimeout = 500;
+                req.Proxy = null;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    if (resp.StatusCode != HttpStatusCode.OK) return false;
+                    using (var st = resp.GetResponseStream())
+                    {
+                        if (st == null) return false;
+                        using (var sr = new StreamReader(st, System.Text.Encoding.UTF8))
+                        {
+                            string body = sr.ReadToEnd() ?? "";
+                            return body.Contains("\"ok\":true") || body.Contains("\"ok\": true");
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string FindPythonExecutable(string rootDir)
+        {
+            string[] localCandidates = new[]
+            {
+                Path.Combine(rootDir, @"backend\.venv\Scripts\python.exe"),
+                Path.Combine(rootDir, @"runtime\python\python.exe"),
+            };
+            foreach (string c in localCandidates)
+            {
+                if (File.Exists(c)) return c;
+            }
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string dir in pathEnv.Split(';'))
+            {
+                string d = (dir ?? "").Trim();
+                if (string.IsNullOrEmpty(d)) continue;
+                try
+                {
+                    string cand = Path.Combine(d, "python.exe");
+                    if (File.Exists(cand) && !cand.ToLowerInvariant().Contains("windowsapps")) return cand;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        public static bool EnsureRunning(
+            string rootDir,
+            string baseUrl,
+            int port,
+            bool allowStart,
+            out Process ownedProc,
+            out IntPtr jobHandle,
+            out string errorMessage)
+        {
+            ownedProc = null;
+            jobHandle = IntPtr.Zero;
+            errorMessage = null;
+
+            if (IsHealthy(baseUrl))
+            {
+                return true;
+            }
+
+            if (!allowStart)
+            {
+                errorMessage = "未检测到已运行的后端服务：" + baseUrl;
+                return false;
+            }
+
+            string backendDir = Path.Combine(rootDir, "backend");
+            string pyExe = FindPythonExecutable(rootDir);
+            if (string.IsNullOrEmpty(pyExe) || !Directory.Exists(backendDir))
+            {
+                errorMessage = "未找到可用的 Python 运行环境：\n" + Path.Combine(rootDir, @"backend\.venv\Scripts\python.exe") +
+                               "\n\n请运行安装目录内的环境初始化，或确认本机已安装 Python 3.10+ 并安装 backend\\requirements.txt 依赖。";
+                return false;
+            }
+
+            jobHandle = NativeWin32.CreateKillOnCloseJob();
+            var psi = new ProcessStartInfo
+            {
+                FileName = pyExe,
+                Arguments = "-m uvicorn app.main:app --app-dir \"" + backendDir + "\" --host 0.0.0.0 --port " + port +
+                            " --no-access-log --log-level warning",
+                WorkingDirectory = rootDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8,
+            };
+            psi.EnvironmentVariables["PYTHONUTF8"] = "1";
+            psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+            // 当应用安装于 Program Files 等受限只读目录时，自动将可写数据与笔记库定向到 %LOCALAPPDATA%\KnowWeave
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KW_DATA")) && !IsDirWritable(Path.Combine(backendDir, "data")))
+            {
+                string userRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KnowWeave");
+                string userData = Path.Combine(userRoot, "data");
+                string userVault = Path.Combine(userRoot, "vault");
+                try { Directory.CreateDirectory(userData); Directory.CreateDirectory(userVault); } catch { }
+                psi.EnvironmentVariables["KW_DATA"] = userData;
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KW_VAULT")))
+                {
+                    psi.EnvironmentVariables["KW_VAULT"] = userVault;
+                }
+            }
+
+            try
+            {
+                OpenBackendLog();
+                ownedProc = Process.Start(psi);
+                if (jobHandle != IntPtr.Zero && ownedProc != null)
+                {
+                    NativeWin32.AssignProcessToJobObject(jobHandle, ownedProc.Handle);
+                }
+                if (ownedProc != null)
+                {
+                    ownedProc.OutputDataReceived += (s, e) => AppendBackendLog(e.Data);
+                    ownedProc.ErrorDataReceived += (s, e) => AppendBackendLog(e.Data);
+                    ownedProc.BeginOutputReadLine();
+                    ownedProc.BeginErrorReadLine();
+                }
+                ShellLog.Write("已启动后端 PID=" + (ownedProc != null ? ownedProc.Id : 0));
+            }
+            catch (Exception ex)
+            {
+                if (jobHandle != IntPtr.Zero)
+                {
+                    NativeWin32.CloseHandle(jobHandle);
+                    jobHandle = IntPtr.Zero;
+                }
+                errorMessage = "启动知络本地服务失败：\n" + ex.Message;
+                return false;
+            }
+
+            // 冷启动（首次导入 numpy/sympy、初始化数据库）在机械硬盘或杀毒扫描下可能超过 16 秒，放宽到 45 秒
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 45000)
+            {
+                if (IsHealthy(baseUrl))
+                {
+                    ShellLog.Write("后端就绪，用时 " + sw.ElapsedMilliseconds + " ms");
+                    return true;
+                }
+                if (ownedProc != null && ownedProc.HasExited)
+                {
+                    StopOwned(ref ownedProc, ref jobHandle);
+                    errorMessage = "知络本地后端服务意外退出（端口 " + port + "），请检查端口占用或后端依赖。" + LastBackendLines();
+                    return false;
+                }
+                Thread.Sleep(150);
+            }
+
+            StopOwned(ref ownedProc, ref jobHandle);
+            errorMessage = "知络本地服务启动超时（端口 " + port + "），请检查是否被占用。";
+            return false;
+        }
+
+        private static bool IsDirWritable(string dirPath)
+        {
+            try
+            {
+                Directory.CreateDirectory(dirPath);
+                string probe = Path.Combine(dirPath, ".kw_write_probe_" + Guid.NewGuid().ToString("N"));
+                File.WriteAllText(probe, "ok");
+                File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static readonly object _logLock = new object();
+        private static StreamWriter _backendLog;
+        private static readonly Queue<string> _tail = new Queue<string>();
+
+        private static void OpenBackendLog()
+        {
+            lock (_logLock)
+            {
+                try
+                {
+                    Directory.CreateDirectory(ShellLog.Dir);
+                    _backendLog = new StreamWriter(ShellLog.BackendLogPath, false, new System.Text.UTF8Encoding(false));
+                    _backendLog.AutoFlush = true;
+                }
+                catch { _backendLog = null; }
+            }
+        }
+
+        private static void AppendBackendLog(string line)
+        {
+            if (line == null) return;
+            lock (_logLock)
+            {
+                _tail.Enqueue(line);
+                while (_tail.Count > 12) _tail.Dequeue();
+                try { if (_backendLog != null) _backendLog.WriteLine(line); } catch { }
+            }
+        }
+
+        private static string LastBackendLines()
+        {
+            lock (_logLock)
+            {
+                if (_tail.Count == 0) return "";
+                return "\n\n最后输出：\n" + string.Join("\n", _tail.ToArray());
+            }
+        }
+
+        public static void StopOwned(ref Process ownedProc, ref IntPtr jobHandle)
+        {
+            try
+            {
+                if (ownedProc != null && !ownedProc.HasExited)
+                {
+                    ownedProc.Kill();
+                    ownedProc.WaitForExit(1500);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (ownedProc != null)
+                {
+                    try { ownedProc.Dispose(); } catch { }
+                    ownedProc = null;
+                }
+            }
+
+            if (jobHandle != IntPtr.Zero)
+            {
+                try { NativeWin32.CloseHandle(jobHandle); } catch { }
+                jobHandle = IntPtr.Zero;
+            }
+        }
+    }
+
+    internal static class WebView2Probe
+    {
+        public static string GetInstalledVersion()
+        {
+            try
+            {
+                return QueryApi();
+            }
+            catch (Exception ex)
+            {
+                ShellLog.Write("GetAvailableBrowserVersionString 异常: " + ex);
+                return null;
+            }
+        }
+
+        // 单独方法：程序集加载异常发生在 JIT 该方法时，可被上层 try/catch 捕获
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static string QueryApi()
+        {
+            string ver = CoreWebView2Environment.GetAvailableBrowserVersionString();
+            return string.IsNullOrWhiteSpace(ver) ? null : ver.Trim();
+        }
+
+        /// <summary>通过注册表检测 Evergreen WebView2 Runtime（系统级或用户级安装）。</summary>
+        public static string GetRegistryVersion()
+        {
+            const string guid = @"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+            string[] keys =
+            {
+                @"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\" + guid,
+                @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\EdgeUpdate\Clients\" + guid,
+                @"HKEY_CURRENT_USER\Software\Microsoft\EdgeUpdate\Clients\" + guid,
+            };
+            foreach (var k in keys)
+            {
+                try
+                {
+                    var v = Microsoft.Win32.Registry.GetValue(k, "pv", null) as string;
+                    if (!string.IsNullOrWhiteSpace(v) && v != "0.0.0.0") return v.Trim();
+                }
+                catch { }
+            }
+            return null;
+        }
+    }
+
+    internal sealed class MissingRuntimeDialog : Form
+    {
+        public string UserChoice { get; private set; }
+
+        public MissingRuntimeDialog(string detailReason)
+        {
+            UserChoice = "cancel";
+            Text = "知络 KnowWeave · 缺少桌面窗口运行时";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterScreen;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = true;
+            ClientSize = new Size(490, 235);
+            BackColor = Color.FromArgb(249, 249, 246);
+            Font = new Font("Microsoft YaHei UI", 9.5f);
+
+            var title = new Label
+            {
+                Text = "需要 Microsoft Edge WebView2 运行时",
+                Font = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(21, 21, 25),
+                Location = new Point(22, 20),
+                AutoSize = true,
+            };
+
+            var body = new Label
+            {
+                Text = "知络桌面版使用系统级 WebView2 内嵌窗口呈现，当前电脑未检测到该组件。\n" +
+                       "Windows 11 通常自带；Windows 10 点击下方按钮下载安装（约 2 MB 引导包，微软官方免费），安装后重新双击「知络 KnowWeave.exe」即可。\n\n" +
+                       "你也可以先临时用系统浏览器打开使用。" +
+                       (string.IsNullOrEmpty(detailReason) ? "" : "\n（详情：" + detailReason + "）"),
+                ForeColor = Color.FromArgb(88, 92, 104),
+                Location = new Point(22, 54),
+                Size = new Size(446, 118),
+            };
+
+            var btnDownload = new Button
+            {
+                Text = "下载安装 WebView2 运行时",
+                Location = new Point(22, 184),
+                Size = new Size(192, 34),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(61, 74, 224),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand,
+            };
+            btnDownload.FlatAppearance.BorderSize = 0;
+            btnDownload.Click += (s, e) => { UserChoice = "download"; Close(); };
+
+            var btnBrowser = new Button
+            {
+                Text = "先用系统浏览器打开",
+                Location = new Point(224, 184),
+                Size = new Size(150, 34),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(21, 21, 25),
+                Cursor = Cursors.Hand,
+            };
+            btnBrowser.FlatAppearance.BorderColor = Color.FromArgb(207, 207, 199);
+            btnBrowser.Click += (s, e) => { UserChoice = "browser"; Close(); };
+
+            var btnExit = new Button
+            {
+                Text = "取消",
+                Location = new Point(384, 184),
+                Size = new Size(84, 34),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(92, 92, 102),
+                Cursor = Cursors.Hand,
+            };
+            btnExit.FlatAppearance.BorderColor = Color.FromArgb(207, 207, 199);
+            btnExit.Click += (s, e) => { UserChoice = "cancel"; Close(); };
+
+            Controls.AddRange(new Control[] { title, body, btnDownload, btnBrowser, btnExit });
+        }
+    }
+
+    internal sealed class KnowWeaveTitleBar : Control
+    {
+        private readonly Form _host;
+        private int _hoverBtn = 0; // 0=none, 1=min, 2=max, 3=close
+        private Color _bgColor = Color.FromArgb(237, 241, 250);
+        private Color _inkColor = Color.FromArgb(60, 66, 87);
+        private Color _lineColor = Color.FromArgb(220, 226, 240);
+        private bool _isDark = false;
+        private string _titleText = "知络 KnowWeave";
+
+        public KnowWeaveTitleBar(Form host)
+        {
+            _host = host;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw,
+                true);
+            Dock = DockStyle.Top;
+            Height = Scale(30);
+            Cursor = Cursors.Default;
+        }
+
+        private int Scale(int px)
+        {
+            float dpi = DeviceDpi > 0 ? DeviceDpi : 96f;
+            return (int)Math.Round(px * (dpi / 96f));
+        }
+
+        private int BtnWidth { get { return Scale(44); } }
+
+        public void ApplyPalette(Color bg, Color ink, Color line, bool isDark, string titleText = null)
+        {
+            _bgColor = bg;
+            _inkColor = ink;
+            _lineColor = line;
+            _isDark = isDark;
+            if (!string.IsNullOrWhiteSpace(titleText)) _titleText = titleText;
+            BackColor = bg;
+            Invalidate();
+        }
+
+        private Rectangle GetButtonRect(int which)
+        {
+            int w = BtnWidth;
+            int h = Height;
+            if (which == 3) return new Rectangle(Width - w, 0, w, h);
+            if (which == 2) return new Rectangle(Width - w * 2, 0, w, h);
+            if (which == 1) return new Rectangle(Width - w * 3, 0, w, h);
+            return Rectangle.Empty;
+        }
+
+        private int HitButton(Point pt)
+        {
+            if (GetButtonRect(3).Contains(pt)) return 3;
+            if (GetButtonRect(2).Contains(pt)) return 2;
+            if (GetButtonRect(1).Contains(pt)) return 1;
+            return 0;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int topBorder = Scale(5);
+            if (_host.WindowState == FormWindowState.Normal && e.Y <= topBorder)
+            {
+                int side = Scale(8);
+                if (e.X <= side) Cursor = Cursors.SizeNWSE;
+                else if (e.X >= Width - side) Cursor = Cursors.SizeNESW;
+                else Cursor = Cursors.SizeNS;
+            }
+            else
+            {
+                Cursor = Cursors.Default;
+            }
+
+            int h = HitButton(e.Location);
+            if (h != _hoverBtn)
+            {
+                _hoverBtn = h;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverBtn != 0)
+            {
+                _hoverBtn = 0;
+                Invalidate();
+            }
+            Cursor = Cursors.Default;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+
+            int topBorder = Scale(5);
+            if (_host.WindowState == FormWindowState.Normal && e.Y <= topBorder)
+            {
+                int side = Scale(8);
+                int ht = NativeWin32.HTTOP;
+                if (e.X <= side) ht = NativeWin32.HTTOPLEFT;
+                else if (e.X >= Width - side) ht = NativeWin32.HTTOPRIGHT;
+                NativeWin32.ReleaseCapture();
+                NativeWin32.SendMessage(_host.Handle, NativeWin32.WM_NCLBUTTONDOWN, new IntPtr(ht), IntPtr.Zero);
+                return;
+            }
+
+            int btn = HitButton(e.Location);
+            if (btn != 0) return;
+
+            if (e.Clicks == 2)
+            {
+                ToggleMaximize();
+                return;
+            }
+
+            NativeWin32.ReleaseCapture();
+            NativeWin32.SendMessage(_host.Handle, NativeWin32.WM_NCLBUTTONDOWN, new IntPtr(NativeWin32.HTCAPTION), IntPtr.Zero);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left) return;
+            int btn = HitButton(e.Location);
+            if (btn == 1) _host.WindowState = FormWindowState.Minimized;
+            else if (btn == 2) ToggleMaximize();
+            else if (btn == 3) _host.Close();
+        }
+
+        private void ToggleMaximize()
+        {
+            _host.WindowState = _host.WindowState == FormWindowState.Maximized
+                ? FormWindowState.Normal
+                : FormWindowState.Maximized;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            using (var bgBrush = new SolidBrush(_bgColor))
+            {
+                g.FillRectangle(bgBrush, ClientRectangle);
+            }
+
+            // 左侧知络三环极简几何图标 + 轻字标题
+            int padL = Scale(14);
+            float cy = Height / 2f;
+            float icoR = Scale(7);
+            float cx = padL + icoR;
+
+            using (var pen = new Pen(Color.FromArgb(200, _inkColor), Math.Max(1.1f, Scale(12) / 10f)))
+            {
+                for (int k = 0; k < 3; k++)
+                {
+                    var st = g.Save();
+                    g.TranslateTransform(cx, cy);
+                    g.RotateTransform(k * 60f);
+                    g.DrawEllipse(pen, -icoR, -icoR * 0.43f, icoR * 2f, icoR * 0.86f);
+                    g.Restore(st);
+                }
+            }
+            using (var dotBrush = new SolidBrush(_inkColor))
+            {
+                float dr = Scale(16) / 10f;
+                g.FillEllipse(dotBrush, cx - dr, cy - dr, dr * 2f, dr * 2f);
+            }
+
+            using (var font = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular))
+            using (var txtBrush = new SolidBrush(Color.FromArgb(215, _inkColor)))
+            {
+                var sz = g.MeasureString(_titleText, font);
+                float tx = cx + icoR + Scale(8);
+                float ty = (Height - sz.Height) / 2f + 0.5f;
+                g.DrawString(_titleText, font, txtBrush, tx, ty);
+            }
+
+            // 右侧 Windows 11 风格最小化 / 最大化 / 关闭按钮
+            Color hoverNeutral = _isDark ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(18, 20, 24, 38);
+            Color closeHoverBg = Color.FromArgb(232, 17, 35);
+
+            for (int i = 1; i <= 3; i++)
+            {
+                var r = GetButtonRect(i);
+                bool hovered = _hoverBtn == i;
+                if (hovered)
+                {
+                    using (var hb = new SolidBrush(i == 3 ? closeHoverBg : hoverNeutral))
+                    {
+                        g.FillRectangle(hb, r);
+                    }
+                }
+
+                Color stroke = (i == 3 && hovered) ? Color.White : _inkColor;
+                float strokeW = Math.Max(1.05f, Scale(11) / 10f);
+                float mx = r.X + r.Width / 2f;
+                float my = r.Y + r.Height / 2f;
+                float s = Scale(5);
+
+                using (var p = new Pen(stroke, strokeW))
+                {
+                    p.StartCap = LineCap.Round;
+                    p.EndCap = LineCap.Round;
+                    if (i == 1)
+                    {
+                        g.SmoothingMode = SmoothingMode.None;
+                        g.DrawLine(p, mx - s, my + 0.5f, mx + s, my + 0.5f);
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                    }
+                    else if (i == 2)
+                    {
+                        g.SmoothingMode = SmoothingMode.None;
+                        if (_host.WindowState == FormWindowState.Maximized)
+                        {
+                            float d = Scale(2);
+                            g.DrawRectangle(p, mx - s, my - s + d, s * 2 - d, s * 2 - d);
+                            g.DrawLine(p, mx - s + d, my - s, mx + s, my - s);
+                            g.DrawLine(p, mx + s, my - s, mx + s, my + s - d);
+                        }
+                        else
+                        {
+                            g.DrawRectangle(p, mx - s, my - s, s * 2, s * 2);
+                        }
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                    }
+                    else if (i == 3)
+                    {
+                        float cs = Scale(45) / 10f;
+                        g.DrawLine(p, mx - cs, my - cs, mx + cs, my + cs);
+                        g.DrawLine(p, mx + cs, my - cs, mx - cs, my + cs);
+                    }
+                }
+            }
+
+            // 极淡底部分隔线，与页面自然衔接
+            using (var lp = new Pen(Color.FromArgb(_isDark ? 45 : 70, _lineColor), 1f))
+            {
+                g.SmoothingMode = SmoothingMode.None;
+                g.DrawLine(lp, 0, Height - 1, Width, Height - 1);
+            }
+        }
+    }
+
+    internal sealed class KnowWeaveWindow : Form
+    {
+        private readonly string _rootDir;
+        private readonly ShellOptions _opts;
+        private readonly string _baseUrl;
+        private readonly string _stateFile;
+        private readonly string _userDataDir;
+        private readonly uint _activateMsg;
+
+        private WindowStateStore _state;
+        private KnowWeaveTitleBar _titleBar;
+        private Panel _loadingPanel;
+        private Label _loadingLabel;
+        private WebView2 _webView;
+        private Process _ownedBackend;
+        private IntPtr _jobHandle = IntPtr.Zero;
+        private Color _currentBg;
+        private bool _isDark;
+        private bool _closingStarted = false;
+
+        // 浏览器回退时把后端所有权移交给托盘模式（替代旧版 Hide() 后永久隐藏的窗体）
+        public bool HandoffToTray { get; private set; }
+        public Process HandoffBackend { get; private set; }
+        public IntPtr HandoffJob { get; private set; }
+        public string BaseUrl { get { return _baseUrl; } }
+
+        public KnowWeaveWindow(string rootDir, ShellOptions opts, uint activateMsg)
+        {
+            _rootDir = rootDir;
+            _opts = opts;
+            _activateMsg = activateMsg;
+            _baseUrl = string.IsNullOrEmpty(opts.ExplicitUrl)
+                ? ("http://127.0.0.1:" + opts.Port)
+                : opts.ExplicitUrl.TrimEnd('/');
+
+            string localBase = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "KnowWeaveDesktopShell" + (string.IsNullOrEmpty(opts.ProfileSuffix) ? "" : ("_" + opts.ProfileSuffix)));
+            Directory.CreateDirectory(localBase);
+            _stateFile = Path.Combine(localBase, "window_state.json");
+            _userDataDir = Path.Combine(localBase, "WebView2Data");
+
+            _state = WindowStateStore.Load(_stateFile);
+            _isDark = string.Equals(_state.Theme, "dark", StringComparison.OrdinalIgnoreCase);
+            _currentBg = ParseColor(_state.BgHex, _isDark ? Color.FromArgb(18, 20, 27) : Color.FromArgb(237, 241, 250));
+            Color initInk = ParseColor(_state.InkHex, _isDark ? Color.FromArgb(186, 194, 212) : Color.FromArgb(60, 66, 87));
+            Color initLine = ParseColor(_state.LineHex, _isDark ? Color.FromArgb(38, 44, 58) : Color.FromArgb(220, 226, 240));
+
+            Text = "知络 KnowWeave";
+            FormBorderStyle = FormBorderStyle.Sizable;
+            ControlBox = true;
+            MinimizeBox = true;
+            MaximizeBox = true;
+            BackColor = _currentBg;
+            DoubleBuffered = true;
+
+            LoadAppIcon();
+            RestoreBoundsFromState();
+
+            _titleBar = new KnowWeaveTitleBar(this);
+            _titleBar.ApplyPalette(_currentBg, initInk, initLine, _isDark);
+
+            _loadingPanel = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = _currentBg,
+            };
+            _loadingLabel = new Label
+            {
+                Text = "知络 KnowWeave\n正在连接本机知识引擎…",
+                ForeColor = initInk,
+                Font = new Font("Microsoft YaHei UI", 10.5f),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Dock = DockStyle.Fill,
+            };
+            _loadingPanel.Controls.Add(_loadingLabel);
+
+            _webView = new WebView2
+            {
+                Dock = DockStyle.Fill,
+                Visible = false,
+                DefaultBackgroundColor = _currentBg,
+            };
+
+            // WinForms Dock 顺序：后加入的先占据 Fill，Top 控件放最后保证置顶不遮挡 Fill
+            Controls.Add(_webView);
+            Controls.Add(_loadingPanel);
+            Controls.Add(_titleBar);
+
+            Load += OnWindowLoad;
+            Resize += (s, e) => { if (_titleBar != null) _titleBar.Invalidate(); };
+            FormClosing += OnWindowClosing;
+        }
+
+        private void LoadAppIcon()
+        {
+            var ico = DesktopShellRunner.LoadIcon(_rootDir);
+            if (ico != null) Icon = ico;
+        }
+
+        private void RestoreBoundsFromState()
+        {
+            float scale = NativeWin32.GetSystemDpiScale();
+            var work = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1920, 1080);
+
+            int minW = Math.Min(work.Width, (int)Math.Round(760 * scale));
+            int minH = Math.Min(work.Height, (int)Math.Round(520 * scale));
+            MinimumSize = new Size(minW, minH);
+
+            bool hasSavedPos = _state.X >= 0 && _state.Y >= 0;
+            int targetW = hasSavedPos ? _state.Width : (int)Math.Round(_state.Width * scale);
+            int targetH = hasSavedPos ? _state.Height : (int)Math.Round(_state.Height * scale);
+            targetW = Math.Min((int)Math.Round(work.Width * 0.94), Math.Max(minW, targetW));
+            targetH = Math.Min((int)Math.Round(work.Height * 0.92), Math.Max(minH, targetH));
+
+            Width = targetW;
+            Height = targetH;
+            if (hasSavedPos)
+            {
+                var target = new Rectangle(_state.X, _state.Y, targetW, targetH);
+                bool onAnyScreen = false;
+                foreach (var scr in Screen.AllScreens)
+                {
+                    var inter = Rectangle.Intersect(scr.WorkingArea, target);
+                    if (inter.Width >= 240 && inter.Height >= 180)
+                    {
+                        onAnyScreen = true;
+                        break;
+                    }
+                }
+                if (onAnyScreen)
+                {
+                    StartPosition = FormStartPosition.Manual;
+                    Location = new Point(_state.X, _state.Y);
+                }
+                else
+                {
+                    StartPosition = FormStartPosition.CenterScreen;
+                }
+            }
+            else
+            {
+                StartPosition = FormStartPosition.CenterScreen;
+            }
+
+            if (_state.Maximized)
+            {
+                WindowState = FormWindowState.Maximized;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyDwmAttributes();
+        }
+
+        private void ApplyDwmAttributes()
+        {
+            try
+            {
+                var margins = new NativeWin32.MARGINS { cxLeftWidth = 0, cxRightWidth = 0, cyTopHeight = 1, cyBottomHeight = 0 };
+                NativeWin32.DwmExtendFrameIntoClientArea(Handle, ref margins);
+
+                int corner = NativeWin32.DWMWCP_ROUND;
+                NativeWin32.DwmSetWindowAttribute(Handle, NativeWin32.DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+
+                int darkFlag = _isDark ? 1 : 0;
+                NativeWin32.DwmSetWindowAttribute(Handle, NativeWin32.DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkFlag, sizeof(int));
+            }
+            catch { }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (_activateMsg != 0 && m.Msg == (int)_activateMsg)
+            {
+                SingleInstanceGuard.Ack();
+                if (WindowState == FormWindowState.Minimized)
+                {
+                    NativeWin32.ShowWindow(Handle, NativeWin32.SW_RESTORE);
+                }
+                Activate();
+                NativeWin32.SetForegroundWindow(Handle);
+                return;
+            }
+
+            if (m.Msg == NativeWin32.WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
+            {
+                if (WindowState == FormWindowState.Maximized)
+                {
+                    var ncp = (NativeWin32.NCCALCSIZE_PARAMS)Marshal.PtrToStructure(m.LParam, typeof(NativeWin32.NCCALCSIZE_PARAMS));
+                    int pad = NativeWin32.GetSystemMetrics(NativeWin32.SM_CXPADDEDBORDER);
+                    int fx = NativeWin32.GetSystemMetrics(NativeWin32.SM_CXSIZEFRAME) + pad;
+                    int fy = NativeWin32.GetSystemMetrics(NativeWin32.SM_CYSIZEFRAME) + pad;
+                    ncp.rgrc0.Left += fx;
+                    ncp.rgrc0.Top += fy;
+                    ncp.rgrc0.Right -= fx;
+                    ncp.rgrc0.Bottom -= fy;
+                    Marshal.StructureToPtr(ncp, m.LParam, false);
+                }
+                m.Result = IntPtr.Zero;
+                return;
+            }
+
+            if (m.Msg == NativeWin32.WM_NCHITTEST)
+            {
+                base.WndProc(ref m);
+                if (WindowState == FormWindowState.Normal)
+                {
+                    int x = (short)(m.LParam.ToInt64() & 0xFFFF);
+                    int y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
+                    var pt = PointToClient(new Point(x, y));
+                    int b = Math.Max(6, (int)Math.Round(6 * (DeviceDpi / 96f)));
+
+                    bool left = pt.X <= b;
+                    bool right = pt.X >= ClientSize.Width - b;
+                    bool top = pt.Y <= b;
+                    bool bottom = pt.Y >= ClientSize.Height - b;
+
+                    if (top && left) { m.Result = (IntPtr)NativeWin32.HTTOPLEFT; return; }
+                    if (top && right) { m.Result = (IntPtr)NativeWin32.HTTOPRIGHT; return; }
+                    if (bottom && left) { m.Result = (IntPtr)NativeWin32.HTBOTTOMLEFT; return; }
+                    if (bottom && right) { m.Result = (IntPtr)NativeWin32.HTBOTTOMRIGHT; return; }
+                    if (top) { m.Result = (IntPtr)NativeWin32.HTTOP; return; }
+                    if (bottom) { m.Result = (IntPtr)NativeWin32.HTBOTTOM; return; }
+                    if (left) { m.Result = (IntPtr)NativeWin32.HTLEFT; return; }
+                    if (right) { m.Result = (IntPtr)NativeWin32.HTRIGHT; return; }
+                }
+                return;
+            }
+
+            if (m.Msg == NativeWin32.WM_ACTIVATE)
+            {
+                ApplyDwmAttributes();
+            }
+
+            base.WndProc(ref m);
+        }
+
+        private async void OnWindowLoad(object sender, EventArgs e)
+        {
+            try
+            {
+                Process startedProc = null;
+                IntPtr startedJob = IntPtr.Zero;
+                string err = null;
+
+                bool ok = await Task.Run(() =>
+                {
+                    return BackendManager.EnsureRunning(
+                        _rootDir, _baseUrl, _opts.Port, _opts.ManageBackend,
+                        out startedProc, out startedJob, out err);
+                });
+
+                _ownedBackend = startedProc;
+                _jobHandle = startedJob;
+
+                if (_closingStarted)
+                {
+                    BackendManager.StopOwned(ref _ownedBackend, ref _jobHandle);
+                    return;
+                }
+
+                if (!ok)
+                {
+                    _loadingLabel.Text = "启动失败\n" + (err ?? "无法连接本机后端服务");
+                    ShellLog.Write("后端启动失败: " + err);
+                    MessageBox.Show((err ?? "无法启动知络本地后端服务。") + "\n\n后端日志：" + ShellLog.BackendLogPath,
+                        "知络 KnowWeave", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    Close();
+                    return;
+                }
+
+                _loadingLabel.Text = "知络 KnowWeave\n正在准备独立桌面窗口…";
+
+                // 兼容 WebView2 常见 0x800700AA (ERROR_BUSY / 用户数据目录短暂被占或参数冲突)：
+                // 依次尝试：1) 标准目录+回环直连参数；2) 稍等后默认参数；3) 独立临时目录兜底，避免弹窗报错退出。
+                Func<WebView2> resetWebViewControl = () =>
+                {
+                    try
+                    {
+                        if (_webView != null)
+                        {
+                            Controls.Remove(_webView);
+                            _webView.Dispose();
+                        }
+                    }
+                    catch { }
+                    _webView = new WebView2
+                    {
+                        Dock = DockStyle.Fill,
+                        Visible = false,
+                        DefaultBackgroundColor = _currentBg,
+                    };
+                    Controls.Add(_webView);
+                    // 保证 Dock.Top 顶栏在 Controls 末尾，不遮挡 WebView2
+                    Controls.SetChildIndex(_webView, 0);
+                    return _webView;
+                };
+
+                Exception lastWv2Ex = null;
+                string[] attemptModes = new[] { "primary_opts", "primary_default", "fallback_dir" };
+                for (int attempt = 0; attempt < attemptModes.Length; attempt++)
+                {
+                    if (_closingStarted) return;
+                    try
+                    {
+                        if (attempt > 0)
+                        {
+                            await Task.Delay(300);
+                            resetWebViewControl();
+                        }
+                        string targetDir = _userDataDir;
+                        CoreWebView2EnvironmentOptions envOpts = null;
+                        if (attemptModes[attempt] == "primary_opts")
+                        {
+                            envOpts = new CoreWebView2EnvironmentOptions("--proxy-bypass-list=<-loopback>");
+                        }
+                        else if (attemptModes[attempt] == "fallback_dir")
+                        {
+                            string baseParent = Path.GetDirectoryName(_userDataDir) ?? Path.GetTempPath();
+                            targetDir = Path.Combine(baseParent, "WebView2Data_s" + Process.GetCurrentProcess().Id);
+                            Directory.CreateDirectory(targetDir);
+                            envOpts = new CoreWebView2EnvironmentOptions("--proxy-bypass-list=<-loopback>");
+                        }
+                        var env = await CoreWebView2Environment.CreateAsync(null, targetDir, envOpts);
+                        await _webView.EnsureCoreWebView2Async(env);
+                        lastWv2Ex = null;
+                        break;
+                    }
+                    catch (Exception wvEx)
+                    {
+                        lastWv2Ex = wvEx;
+                        ShellLog.Write("WebView2 初始化尝试 " + attemptModes[attempt] + " 失败: " + wvEx.Message);
+                    }
+                }
+                if (lastWv2Ex != null) throw lastWv2Ex;
+
+                if (_closingStarted) return;
+
+                var core = _webView.CoreWebView2;
+                core.Settings.AreDevToolsEnabled = _opts.DevTools;
+                core.Settings.IsStatusBarEnabled = false;
+                core.Settings.AreDefaultContextMenusEnabled = true;
+                core.Settings.AreBrowserAcceleratorKeysEnabled = true;
+                core.Settings.IsZoomControlEnabled = true;
+                core.Settings.AreHostObjectsAllowed = false;
+
+                core.NavigationStarting += OnNavigationStarting;
+                core.NewWindowRequested += OnNewWindowRequested;
+                core.WebMessageReceived += OnWebMessageReceived;
+                core.NavigationCompleted += OnNavigationCompleted;
+                core.ProcessFailed += OnWebViewProcessFailed;
+
+                // 注入轻量标识：告知前端正在知络独立桌面壳内运行
+                await core.AddScriptToExecuteOnDocumentCreatedAsync(
+                    "window.__KW_DESKTOP_SHELL__ = true;");
+
+                core.Navigate(_baseUrl + "/");
+            }
+            catch (Exception ex)
+            {
+                ShellLog.Write("窗口初始化失败: " + ex);
+                if (!_closingStarted)
+                {
+                    var ans = MessageBox.Show(
+                        "初始化知络 WebView2 桌面窗口失败：\n" + ex.Message +
+                        "\n\n本机后端已启动。是否改为直接用系统浏览器打开 " + _baseUrl + "/ ？",
+                        "知络 KnowWeave",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning);
+                    if (ans == DialogResult.Yes)
+                    {
+                        OpenInDefaultBrowser(_baseUrl + "/");
+                        HandoffBackend = _ownedBackend;
+                        HandoffJob = _jobHandle;
+                        _ownedBackend = null;
+                        _jobHandle = IntPtr.Zero;
+                        HandoffToTray = HandoffBackend != null;
+                        Close();
+                        return;
+                    }
+                    Close();
+                }
+            }
+        }
+
+        private bool IsLocalAppUri(string uriStr)
+        {
+            if (string.IsNullOrWhiteSpace(uriStr)) return true;
+            if (uriStr.StartsWith("about:", StringComparison.OrdinalIgnoreCase) ||
+                uriStr.StartsWith("blob:", StringComparison.OrdinalIgnoreCase) ||
+                uriStr.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            Uri u;
+            if (!Uri.TryCreate(uriStr, UriKind.Absolute, out u)) return false;
+            if (!string.Equals(u.Scheme, "http", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(u.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            return string.Equals(u.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(u.Host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(u.Host, "::1", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void OpenInDefaultBrowser(string uriStr)
+        {
+            if (string.IsNullOrWhiteSpace(uriStr)) return;
+            try
+            {
+                Uri u;
+                if (Uri.TryCreate(uriStr, UriKind.Absolute, out u) &&
+                    (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps))
+                {
+                    Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true });
+                }
+            }
+            catch { }
+        }
+
+        private void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
+        {
+            if (!IsLocalAppUri(e.Uri))
+            {
+                e.Cancel = true;
+                OpenInDefaultBrowser(e.Uri);
+            }
+        }
+
+        private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            // 外部站点（资料广场外链、开源许可、官网教程等）和辅助演示页统一交由系统默认浏览器打开，保持独立壳纯粹
+            e.Handled = true;
+            OpenInDefaultBrowser(e.Uri);
+        }
+
+        private void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (!_webView.Visible)
+            {
+                _webView.Visible = true;
+                _loadingPanel.Visible = false;
+            }
+        }
+
+        private void OnWebViewProcessFailed(object sender, CoreWebView2ProcessFailedEventArgs e)
+        {
+            if (_closingStarted) return;
+            if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+            {
+                MessageBox.Show("知络桌面渲染进程已退出，请重新打开应用。", "知络 KnowWeave", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Close();
+            }
+            else
+            {
+                try
+                {
+                    if (_webView != null && _webView.CoreWebView2 != null)
+                    {
+                        _webView.CoreWebView2.Reload();
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            try
+            {
+                string raw = e.WebMessageAsJson;
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                var js = new JavaScriptSerializer();
+                var dict = js.Deserialize<Dictionary<string, object>>(raw);
+                if (dict == null || !dict.ContainsKey("type")) return;
+                string typ = Convert.ToString(dict["type"]);
+
+                if (string.Equals(typ, "kw_theme", StringComparison.OrdinalIgnoreCase))
+                {
+                    string theme = dict.ContainsKey("theme") ? Convert.ToString(dict["theme"]) : "light";
+                    string bgHex = dict.ContainsKey("bg") ? Convert.ToString(dict["bg"]) : "";
+                    string inkHex = dict.ContainsKey("ink") ? Convert.ToString(dict["ink"]) : "";
+                    string lineHex = dict.ContainsKey("line") ? Convert.ToString(dict["line"]) : "";
+                    string titleTxt = dict.ContainsKey("title") ? Convert.ToString(dict["title"]) : null;
+
+                    bool dark = string.Equals(theme, "dark", StringComparison.OrdinalIgnoreCase);
+                    Color bg = ParseColor(bgHex, dark ? Color.FromArgb(18, 20, 27) : Color.FromArgb(237, 241, 250));
+                    Color ink = ParseColor(inkHex, dark ? Color.FromArgb(186, 194, 212) : Color.FromArgb(60, 66, 87));
+                    Color line = ParseColor(lineHex, dark ? Color.FromArgb(38, 44, 58) : Color.FromArgb(220, 226, 240));
+
+                    _isDark = dark;
+                    _currentBg = bg;
+                    BackColor = bg;
+                    _loadingPanel.BackColor = bg;
+                    _loadingLabel.ForeColor = ink;
+                    if (_webView != null) _webView.DefaultBackgroundColor = bg;
+                    _titleBar.ApplyPalette(bg, ink, line, dark, titleTxt);
+
+                    _state.Theme = dark ? "dark" : "light";
+                    _state.BgHex = ColorToHex(bg);
+                    _state.InkHex = ColorToHex(ink);
+                    _state.LineHex = ColorToHex(line);
+                    ApplyDwmAttributes();
+                }
+                else if (string.Equals(typ, "kw_window", StringComparison.OrdinalIgnoreCase))
+                {
+                    string action = dict.ContainsKey("action") ? Convert.ToString(dict["action"]) : "";
+                    if (action == "minimize") WindowState = FormWindowState.Minimized;
+                    else if (action == "maximize") WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+                    else if (action == "close") Close();
+                }
+            }
+            catch { }
+        }
+
+        private void OnWindowClosing(object sender, FormClosingEventArgs e)
+        {
+            _closingStarted = true;
+            try
+            {
+                var r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                if (r.Width >= 600 && r.Height >= 400)
+                {
+                    _state.X = r.X;
+                    _state.Y = r.Y;
+                    _state.Width = r.Width;
+                    _state.Height = r.Height;
+                }
+                _state.Maximized = (WindowState == FormWindowState.Maximized);
+                _state.Save(_stateFile);
+            }
+            catch { }
+
+            try
+            {
+                if (_webView != null)
+                {
+                    _webView.Dispose();
+                    _webView = null;
+                }
+            }
+            catch { }
+
+            BackendManager.StopOwned(ref _ownedBackend, ref _jobHandle);
+        }
+
+        private static Color ParseColor(string s, Color fallback)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return fallback;
+            s = s.Trim();
+            try
+            {
+                if (s.StartsWith("#"))
+                {
+                    string h = s.Substring(1);
+                    if (h.Length == 3)
+                    {
+                        int r = Convert.ToInt32(new string(h[0], 2), 16);
+                        int g = Convert.ToInt32(new string(h[1], 2), 16);
+                        int b = Convert.ToInt32(new string(h[2], 2), 16);
+                        return Color.FromArgb(255, r, g, b);
+                    }
+                    if (h.Length == 6)
+                    {
+                        int r = Convert.ToInt32(h.Substring(0, 2), 16);
+                        int g = Convert.ToInt32(h.Substring(2, 2), 16);
+                        int b = Convert.ToInt32(h.Substring(4, 2), 16);
+                        return Color.FromArgb(255, r, g, b);
+                    }
+                }
+                else if (s.StartsWith("rgb", StringComparison.OrdinalIgnoreCase))
+                {
+                    int lp = s.IndexOf('(');
+                    int rp = s.IndexOf(')');
+                    if (lp > 0 && rp > lp)
+                    {
+                        var parts = s.Substring(lp + 1, rp - lp - 1).Split(',');
+                        if (parts.Length >= 3)
+                        {
+                            int r = Math.Max(0, Math.Min(255, (int)Math.Round(double.Parse(parts[0].Trim(), System.Globalization.CultureInfo.InvariantCulture))));
+                            int g = Math.Max(0, Math.Min(255, (int)Math.Round(double.Parse(parts[1].Trim(), System.Globalization.CultureInfo.InvariantCulture))));
+                            int b = Math.Max(0, Math.Min(255, (int)Math.Round(double.Parse(parts[2].Trim(), System.Globalization.CultureInfo.InvariantCulture))));
+                            return Color.FromArgb(255, r, g, b);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return fallback;
+        }
+
+        private static string ColorToHex(Color c)
+        {
+            return string.Format("#{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B);
+        }
+    }
+
+    /// <summary>启动诊断日志：%LOCALAPPDATA%\KnowWeaveDesktopShell\launcher.log（超过 512 KB 自动轮转）。</summary>
+    internal static class ShellLog
+    {
+        private static readonly object _lock = new object();
+        public static readonly string Dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KnowWeaveDesktopShell");
+        public static readonly string FilePath = Path.Combine(Dir, "launcher.log");
+        public static readonly string BackendLogPath = Path.Combine(Dir, "backend.log");
+
+        public static void Write(string msg)
+        {
+            try
+            {
+                lock (_lock)
+                {
+                    Directory.CreateDirectory(Dir);
+                    var fi = new FileInfo(FilePath);
+                    if (fi.Exists && fi.Length > 512 * 1024)
+                    {
+                        string old = FilePath + ".1";
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(FilePath, old);
+                    }
+                    File.AppendAllText(FilePath,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [" + Process.GetCurrentProcess().Id + "] " + msg + Environment.NewLine);
+                }
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// 单实例守卫：已有实例时发送激活消息并等待其通过命名事件应答；
+    /// 若旧实例在超时内没有应答（无窗口的僵尸进程，例如旧版浏览器回退模式卡在后台），则结束旧实例并接管，
+    /// 避免出现「双击 exe 没有任何反应」。
+    /// </summary>
+    internal static class SingleInstanceGuard
+    {
+        private static Mutex _mutex;
+        private static EventWaitHandle _ack;
+
+        public static bool Acquire(int port, uint activateMsg)
+        {
+            _ack = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\KnowWeaveDesktopShell_Ack_v3_" + port);
+            _mutex = new Mutex(false, @"Local\KnowWeaveDesktopShell_v2_" + port);
+            if (TryOwn(0)) return true;
+
+            // 已有实例：反复广播激活消息（对方可能刚启动、窗口尚未创建），最多等待约 4 秒应答
+            _ack.Reset();
+            for (int i = 0; i < 16; i++)
+            {
+                NativeWin32.PostMessage(NativeWin32.HWND_BROADCAST, activateMsg, IntPtr.Zero, IntPtr.Zero);
+                if (_ack.WaitOne(250))
+                {
+                    ShellLog.Write("另一个实例已应答激活请求，本进程退出。");
+                    return false;
+                }
+                if (TryOwn(0)) return true; // 对方恰好退出
+            }
+
+            ShellLog.Write("检测到无响应的旧实例，正在结束并接管。");
+            KillOtherInstances();
+            if (TryOwn(5000)) return true;
+
+            MessageBox.Show(
+                "已有一个「知络 KnowWeave」进程在后台运行且无法自动结束。\n请在任务管理器中结束「知络 KnowWeave.exe」后重新打开。",
+                "知络 KnowWeave", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+
+        private static bool TryOwn(int timeoutMs)
+        {
+            try { return _mutex.WaitOne(timeoutMs); }
+            catch (AbandonedMutexException) { return true; }
+        }
+
+        private static void KillOtherInstances()
+        {
+            var self = Process.GetCurrentProcess();
+            foreach (var p in Process.GetProcessesByName(self.ProcessName))
+            {
+                try
+                {
+                    if (p.Id == self.Id) continue;
+                    // 只清理没有可见主窗口的残留进程，避免误杀用 --port 在其他端口正常运行的实例
+                    if (p.MainWindowHandle != IntPtr.Zero) continue;
+                    p.Kill();
+                    p.WaitForExit(3000);
+                    ShellLog.Write("已结束旧实例 PID=" + p.Id);
+                }
+                catch (Exception ex) { ShellLog.Write("结束旧实例失败: " + ex.Message); }
+                finally { p.Dispose(); }
+            }
+        }
+
+        /// <summary>主实例收到激活消息时调用，告知新启动的进程「我还活着」。</summary>
+        public static void Ack()
+        {
+            try { if (_ack != null) _ack.Set(); } catch { }
+        }
+
+        public static void Release()
+        {
+            try { if (_mutex != null) _mutex.ReleaseMutex(); } catch { }
+            try { if (_mutex != null) _mutex.Dispose(); } catch { }
+            try { if (_ack != null) _ack.Dispose(); } catch { }
+            _mutex = null;
+            _ack = null;
+        }
+    }
+
+    /// <summary>
+    /// 浏览器回退模式：WebView2 不可用时用系统浏览器打开，并以托盘图标托管本地后端，
+    /// 用户可从托盘重新打开或退出（替代旧版无界面无限等待的僵尸进程）。
+    /// </summary>
+    internal sealed class TrayModeContext : ApplicationContext
+    {
+        private sealed class MessageWindow : NativeWindow
+        {
+            private readonly uint _activateMsg;
+            private readonly Action _onActivate;
+
+            public MessageWindow(uint activateMsg, Action onActivate)
+            {
+                _activateMsg = activateMsg;
+                _onActivate = onActivate;
+                CreateHandle(new CreateParams { Caption = "KnowWeaveTrayHost" });
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (_activateMsg != 0 && m.Msg == (int)_activateMsg)
+                {
+                    _onActivate();
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        private readonly string _url;
+        private readonly NotifyIcon _icon;
+        private readonly MessageWindow _msgWindow;
+        private readonly System.Windows.Forms.Timer _watchdog;
+        private Process _proc;
+        private IntPtr _job;
+
+        public TrayModeContext(string url, Process proc, IntPtr job, uint activateMsg, Icon icon)
+        {
+            _url = url;
+            _proc = proc;
+            _job = job;
+
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("在浏览器中打开知络", null, (s, e) => OpenBrowser());
+            menu.Items.Add("退出知络（停止本地服务）", null, (s, e) => ExitThread());
+
+            _icon = new NotifyIcon
+            {
+                Icon = icon ?? SystemIcons.Application,
+                Text = "知络 KnowWeave · 本地服务运行中",
+                ContextMenuStrip = menu,
+                Visible = true,
+            };
+            _icon.DoubleClick += (s, e) => OpenBrowser();
+            _msgWindow = new MessageWindow(activateMsg, () => { SingleInstanceGuard.Ack(); OpenBrowser(); });
+
+            _watchdog = new System.Windows.Forms.Timer { Interval = 2000 };
+            _watchdog.Tick += (s, e) =>
+            {
+                if (_proc != null && _proc.HasExited)
+                {
+                    ShellLog.Write("托盘模式：后端进程已退出，结束托盘。");
+                    ExitThread();
+                }
+            };
+            _watchdog.Start();
+
+            try
+            {
+                _icon.ShowBalloonTip(4000, "知络 KnowWeave", "已在浏览器中打开。本地服务在托盘后台运行，右键托盘图标可退出。", ToolTipIcon.Info);
+            }
+            catch { }
+        }
+
+        private void OpenBrowser()
+        {
+            try { Process.Start(new ProcessStartInfo(_url + "/") { UseShellExecute = true }); } catch { }
+        }
+
+        protected override void ExitThreadCore()
+        {
+            try { _watchdog.Stop(); _watchdog.Dispose(); } catch { }
+            try { _icon.Visible = false; _icon.Dispose(); } catch { }
+            try { _msgWindow.DestroyHandle(); } catch { }
+            BackendManager.StopOwned(ref _proc, ref _job);
+            base.ExitThreadCore();
+        }
+    }
+
+    internal static class DesktopShellRunner
+    {
+        public static Icon LoadIcon(string rootDir)
+        {
+            try
+            {
+                string icoPath = Path.Combine(rootDir, @"backend\native\knowweave.ico");
+                if (File.Exists(icoPath)) return new Icon(icoPath);
+            }
+            catch { }
+            try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            return null;
+        }
+
+        public static void Run(string rootDir, ShellOptions opts, uint activateMsg)
+        {
+            string ver = WebView2Probe.GetInstalledVersion();
+            if (string.IsNullOrEmpty(ver))
+            {
+                // API 探测失败不一定代表未安装（例如程序集加载受限），再查注册表确认，避免误报「缺少运行时」
+                string regVer = WebView2Probe.GetRegistryVersion();
+                ShellLog.Write("WebView2 API 探测失败，注册表版本=" + (regVer ?? "(无)"));
+                if (string.IsNullOrEmpty(regVer))
+                {
+                    HandleMissingRuntime(rootDir, opts, "未检测到 Evergreen WebView2 Runtime", activateMsg);
+                    return;
+                }
+            }
+            else
+            {
+                ShellLog.Write("WebView2 Runtime " + ver);
+            }
+
+            var win = new KnowWeaveWindow(rootDir, opts, activateMsg);
+            Application.Run(win);
+            if (win.HandoffToTray)
+            {
+                Application.Run(new TrayModeContext(win.BaseUrl, win.HandoffBackend, win.HandoffJob, activateMsg, LoadIcon(rootDir)));
+            }
+        }
+
+        public static void HandleMissingRuntime(string rootDir, ShellOptions opts, string reason, uint activateMsg)
+        {
+            ShellLog.Write("进入缺少运行时引导：" + reason);
+            using (var dlg = new MissingRuntimeDialog(reason))
+            {
+                dlg.ShowDialog();
+                if (dlg.UserChoice == "download")
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo("https://go.microsoft.com/fwlink/p/?LinkId=2124703") { UseShellExecute = true });
+                    }
+                    catch { }
+                }
+                else if (dlg.UserChoice == "browser")
+                {
+                    string baseUrl = string.IsNullOrEmpty(opts.ExplicitUrl)
+                        ? ("http://127.0.0.1:" + opts.Port)
+                        : opts.ExplicitUrl.TrimEnd('/');
+                    Process ownedProc;
+                    IntPtr jobHandle;
+                    string err;
+                    if (!BackendManager.EnsureRunning(rootDir, baseUrl, opts.Port, opts.ManageBackend, out ownedProc, out jobHandle, out err))
+                    {
+                        MessageBox.Show(err ?? "无法启动本地后端服务。", "知络 KnowWeave", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(baseUrl + "/") { UseShellExecute = true });
+                    }
+                    catch { }
+                    if (ownedProc != null)
+                    {
+                        // 旧版在此无限 WaitForExit 且无任何界面，导致之后双击 exe 毫无反应；改为托盘托管
+                        Application.Run(new TrayModeContext(baseUrl, ownedProc, jobHandle, activateMsg, LoadIcon(rootDir)));
+                    }
+                }
+            }
+        }
+    }
+
+    internal static class Program
+    {
+        private static string _webview2Dir;
+
+        private static ShellOptions ParseArgs(string[] args)
+        {
+            var opts = new ShellOptions();
+            string envDev = Environment.GetEnvironmentVariable("KW_DEVTOOLS");
+            if (envDev == "1" || string.Equals(envDev, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                opts.DevTools = true;
+            }
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i] ?? "";
+                if (a == "--devtools" || a == "--debug")
+                {
+                    opts.DevTools = true;
+                }
+                else if (a == "--no-single-instance" || a == "--new-window")
+                {
+                    opts.SingleInstance = false;
+                }
+                else if (a == "--no-backend")
+                {
+                    opts.ManageBackend = false;
+                }
+                else if (a == "--port" && i + 1 < args.Length)
+                {
+                    int p;
+                    if (int.TryParse(args[++i], out p) && p > 0 && p < 65536) opts.Port = p;
+                }
+                else if (a == "--url" && i + 1 < args.Length)
+                {
+                    opts.ExplicitUrl = args[++i];
+                }
+                else if (a == "--profile" && i + 1 < args.Length)
+                {
+                    opts.ProfileSuffix = args[++i];
+                }
+            }
+            return opts;
+        }
+
+        private static readonly Dictionary<string, Assembly> _resolved = new Dictionary<string, Assembly>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 从字节加载程序集。项目目录若带有「Low Mandatory Level」完整性标签（例如被某些沙箱工具处理过），
+        /// .NET Framework 会把其中的 DLL 视为「网络位置」并拒绝 LoadFrom（0x80131515），
+        /// 这正是「双击 exe 打不开」的根因；按字节加载不受该限制。
+        /// </summary>
+        private static Assembly TryLoadAssemblyFile(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+            try
+            {
+                return Assembly.Load(File.ReadAllBytes(path));
+            }
+            catch (Exception ex)
+            {
+                ShellLog.Write("按字节加载程序集失败 " + path + ": " + ex.Message);
+                try { return Assembly.LoadFrom(path); }
+                catch { return null; }
+            }
+        }
+
+        private static Assembly TryLoadEmbedded(string fileName)
+        {
+            try
+            {
+                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("kw." + fileName))
+                {
+                    if (s == null) return null;
+                    var buf = new byte[s.Length];
+                    int read = 0;
+                    while (read < buf.Length)
+                    {
+                        int n = s.Read(buf, read, buf.Length - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                    return Assembly.Load(buf);
+                }
+            }
+            catch (Exception ex)
+            {
+                ShellLog.Write("加载内嵌程序集失败 " + fileName + ": " + ex.Message);
+                return null;
+            }
+        }
+
+        internal static bool HasEmbedded(string fileName)
+        {
+            try
+            {
+                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("kw." + fileName))
+                {
+                    return s != null;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static Assembly OnAssemblyResolve(object sender, ResolveEventArgs args)
+        {
+            try
+            {
+                string simpleName = new AssemblyName(args.Name).Name + ".dll";
+                lock (_resolved)
+                {
+                    Assembly cached;
+                    if (_resolved.TryGetValue(simpleName, out cached)) return cached;
+
+                    Assembly loaded = TryLoadEmbedded(simpleName);
+                    if (loaded == null && !string.IsNullOrEmpty(_webview2Dir))
+                        loaded = TryLoadAssemblyFile(Path.Combine(_webview2Dir, simpleName));
+                    if (loaded == null)
+                        loaded = TryLoadAssemblyFile(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, simpleName));
+                    if (loaded != null) _resolved[simpleName] = loaded;
+                    return loaded;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>准备原生 WebView2Loader.dll：优先用 backend\native\webview2 下的，缺失则从 exe 内嵌资源释放到 LocalAppData。</summary>
+        private static void PrepareNativeLoader()
+        {
+            string dir = _webview2Dir;
+            string loader = Path.Combine(dir, "WebView2Loader.dll");
+            if (!File.Exists(loader) && HasEmbedded("WebView2Loader.dll"))
+            {
+                try
+                {
+                    dir = Path.Combine(ShellLog.Dir, "runtime");
+                    Directory.CreateDirectory(dir);
+                    loader = Path.Combine(dir, "WebView2Loader.dll");
+                    using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("kw.WebView2Loader.dll"))
+                    {
+                        if (!File.Exists(loader) || new FileInfo(loader).Length != s.Length)
+                        {
+                            using (var fs = File.Create(loader)) s.CopyTo(fs);
+                        }
+                    }
+                }
+                catch (Exception ex) { ShellLog.Write("释放 WebView2Loader.dll 失败: " + ex.Message); }
+            }
+            if (File.Exists(loader))
+            {
+                NativeWin32.SetDllDirectory(dir);
+                if (NativeWin32.LoadLibrary(loader) == IntPtr.Zero)
+                    ShellLog.Write("LoadLibrary(WebView2Loader.dll) 失败，Win32 错误 " + Marshal.GetLastWin32Error());
+            }
+            else
+            {
+                ShellLog.Write("未找到 WebView2Loader.dll");
+            }
+        }
+
+        private static void ReportFatal(string where, Exception ex)
+        {
+            ShellLog.Write(where + ": " + ex);
+            try
+            {
+                MessageBox.Show(
+                    "知络桌面窗口运行异常：\n" + ex.Message + "\n\n详细日志：" + ShellLog.FilePath,
+                    "知络 KnowWeave", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            catch { }
+        }
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            Application.ThreadException += (s, e) => ReportFatal("UI 线程异常", e.Exception);
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+            {
+                var ex = e.ExceptionObject as Exception;
+                ShellLog.Write("未处理异常: " + (ex != null ? ex.ToString() : Convert.ToString(e.ExceptionObject)));
+            };
+
+            NativeWin32.EnablePerMonitorDpi();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            string rootDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+            var opts = ParseArgs(args);
+
+            // exe 文件若带「Low Mandatory Level」标签，Windows 会以低完整性级别启动本进程：
+            // 无法写入 %LOCALAPPDATA%（WebView2 用户数据、日志），窗口必然初始化失败。直接说明原因，而不是在后台静默失败。
+            int il = NativeWin32.GetProcessIntegrityRid();
+            if (il >= 0 && il < 0x2000)
+            {
+                MessageBox.Show(
+                    "「知络 KnowWeave」正以「低完整性级别」运行，无法创建桌面窗口。\n\n" +
+                    "原因：项目文件夹被某些沙箱工具打上了 Low 完整性标签。\n" +
+                    "解决：在 PowerShell 中运行以下命令后重新打开：\n\n" +
+                    "icacls \"" + rootDir + "\" /setintegritylevel (OI)(CI)M",
+                    "知络 KnowWeave", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            ShellLog.Write("===== 启动 " + Application.ExecutablePath + " args=" + string.Join(" ", args));
+
+            _webview2Dir = Path.Combine(rootDir, @"backend\native\webview2");
+            AppDomain.CurrentDomain.AssemblyResolve += OnAssemblyResolve;
+            PrepareNativeLoader();
+
+            uint activateMsg = NativeWin32.RegisterWindowMessage("KnowWeave_ActivateDesktopWindow_" + opts.Port);
+
+            if (opts.SingleInstance && !SingleInstanceGuard.Acquire(opts.Port, activateMsg))
+            {
+                return;
+            }
+
+            try
+            {
+                // 检查 WebView2 托管程序集：内嵌在 exe 中或随目录分发均可
+                bool hasCore = HasEmbedded("Microsoft.Web.WebView2.Core.dll") ||
+                               File.Exists(Path.Combine(_webview2Dir, "Microsoft.Web.WebView2.Core.dll")) ||
+                               File.Exists(Path.Combine(rootDir, "Microsoft.Web.WebView2.Core.dll"));
+                bool hasWinForms = HasEmbedded("Microsoft.Web.WebView2.WinForms.dll") ||
+                                   File.Exists(Path.Combine(_webview2Dir, "Microsoft.Web.WebView2.WinForms.dll")) ||
+                                   File.Exists(Path.Combine(rootDir, "Microsoft.Web.WebView2.WinForms.dll"));
+                if (!hasCore || !hasWinForms)
+                {
+                    DesktopShellRunner.HandleMissingRuntime(
+                        rootDir,
+                        opts,
+                        "缺少 WebView2 组件，请运行 backend\\native\\build_desktop.bat 重新生成。",
+                        activateMsg);
+                    return;
+                }
+
+                DesktopShellRunner.Run(rootDir, opts, activateMsg);
+            }
+            catch (Exception ex)
+            {
+                ReportFatal("启动失败", ex);
+            }
+            finally
+            {
+                SingleInstanceGuard.Release();
+                ShellLog.Write("===== 退出");
+            }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "appId": "ai.knowweave.app",
+  "appName": "知络 KnowWeave",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": false,
+    "webContentsDebuggingEnabled": true
+  }
+}

@@ -1,0 +1,792 @@
+"""上下文引擎：摘要 → 算法粗筛 → AI 精筛 → 压缩 → 保底 → 预算分配。
+
+产出：
+- dynamic：注入系统提示易变部分的文本（学习者 / 记忆 / 知识网 / 错题 / 证据）
+- sources：带编号的证据列表（模型用 [n] 引用）
+- report：给前端“知识包”面板展示的流水线报告
+- history_budget：留给对话历史的 token 预算
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .. import db
+from ..providers.mock import register_mock
+from ..providers.registry import embed_texts, llm_for
+from ..util import count_tokens, cosine, excerpt_around_query, from_blob, parse_json, top_k_cosine, truncate_tokens
+
+_CACHE: dict[str, dict] = {}   # session_id -> {qvec, result, ts}
+_DELIVERED: dict[str, dict] = {}  # session_id -> 上一轮实际投喂的动态块签名（用于同主题增量瘦身）
+_VERBATIM_SRC_RE = re.compile(
+    r"原文|出处|引用|第\s*\d+\s*条|资料里|教材里|逐字|原话|quote|citation|verbatim|exact\s+source",
+    re.I,
+)
+
+
+@dataclass
+class ContextResult:
+    dynamic: str
+    sources: list[dict]
+    report: dict
+    history_budget: int
+    memory_tools: list = field(default_factory=list)
+    zpd: list[str] = field(default_factory=list)
+    seeds: list[str] = field(default_factory=list)
+    learner_static: str = ""
+    frozen_memory_static: str = ""
+    frozen_prefix: dict | None = None
+    delta_dynamic: str | None = None
+    delta_saved_tokens: int = 0
+
+
+# ------------------------------------------------------------------ 模拟输出
+def _bigrams(s: str) -> set[str]:
+    s = re.sub(r"\s+", "", s.lower())
+    return {s[i:i + 2] for i in range(len(s) - 1)} | set(re.findall(r"[a-z0-9]+", s))
+
+
+def _mock_filter(req) -> str:
+    text = req.messages[-1].content
+    q = re.search(r"问题：(.+)", text)
+    qb = _bigrams(q.group(1) if q else "")
+    items = []
+    for m in re.finditer(r"ID:\s*(\S+)\s*\|\s*([^|\n]*)\|\s*(.*)", text):
+        ov = len(qb & _bigrams(m.group(2) + m.group(3)))
+        score = 3 if ov >= 4 else 2 if ov >= 2 else 1 if ov >= 1 else 0
+        items.append({"id": m.group(1), "score": score, "use": "证据" if score >= 2 else "背景"})
+    return '{"items": ' + __import__("json").dumps(items, ensure_ascii=False) + "}"
+
+
+def _mock_compress(req) -> str:
+    import json
+    content = req.messages[-1].content
+    qm = re.search(r"围绕问题「(.+?)」", content)
+    q_str = qm.group(1) if qm else ""
+    out = {}
+    for m in re.finditer(r"### (\S+)\n([\s\S]*?)(?=\n### |\Z)", content):
+        body = m.group(2).strip()
+        if q_str:
+            out[m.group(1)] = excerpt_around_query(body, q_str, 150)
+        else:
+            sents = re.split(r"(?<=[。！？.!?])", body)
+            out[m.group(1)] = "".join(sents[:2]).strip()[:200]
+    return json.dumps(out, ensure_ascii=False)
+
+
+register_mock("ctx_filter", _mock_filter)
+register_mock("ctx_compress", _mock_compress)
+
+FILTER_PROMPT = """你是上下文筛选器。下面是为回答学生问题而初步检索到的候选资料。请判断每条资料对回答该问题的价值：
+3=必需（直接相关的证据或前置知识），2=有用（类比、对比、应用），1=弱相关（只保留标题备查），0=无关（丢弃）。
+问题：{query}
+当前模式：{mode}
+候选：
+{items}
+只输出 JSON：{{"items": [{{"id": "候选ID", "score": 0-3, "use": "前置|类比|对比|应用|证据|背景"}}]}}"""
+
+COMPRESS_PROMPT = """请围绕问题「{query}」压缩下面每段资料：只保留与问题相关的信息，公式与定义原样保留，每段不超过 120 字。
+{blocks}
+只输出 JSON：{{"资料ID": "压缩后的文本"}}"""
+
+
+# ------------------------------------------------------------------ 主流程
+def _slots(total: int, hs: dict) -> dict[str, int]:
+    hist = int(total * float(hs.get("history_budget_ratio", 0.35)))
+    rest = total - hist
+    return {"memory": int(rest * 0.14), "learner": int(rest * 0.05), "graph": int(rest * 0.12),
+            "summaries": int(rest * 0.1), "evidence": int(rest * 0.45), "wrong": int(rest * 0.06),
+            "history": hist, "reserve": int(rest * 0.08)}
+
+
+_LOGICDAG_FENCE_RE = re.compile(r"```logicdag\s*([\s\S]*?)(?:```|$)", re.I)
+_MERMAID_FENCE_RE = re.compile(r"```mermaid\s*[\s\S]*?(?:```|$)", re.I)
+_HTML_TAG_RE = re.compile(r"</?(?:u|b|i|span|div|p|br|font|mark|sup|sub|a)(?:\s[^>]*)?>", re.I)
+_YAML_META_LINE_RE = re.compile(r"(?:^|\n|(?<=[：:]))\s*(?:author|authors|license|source_url|date|updated|tags)\s*:\s*[^\n]*", re.I)
+_PACK_CONTAINER_RE = re.compile(r"(?:本地内置讲义合集|知识库$|会话文件$)")
+
+
+def _clean_context_snippet(text: str, title: str = "") -> str:
+    """清理注入模型的笔记/摘要片段：去掉原始 logicdag/mermaid JSON、HTML 标签与重复标题前缀。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+
+    def _summarize_dag(m: re.Match) -> str:
+        raw = m.group(1).strip()
+        obj = parse_json(raw, {})
+        if isinstance(obj, dict) and isinstance(obj.get("nodes"), list):
+            parts = []
+            for nd in obj["nodes"][:5]:
+                if isinstance(nd, dict):
+                    t_nd = str(nd.get("title") or "").strip()
+                    sm_nd = str(nd.get("summary") or "").strip()
+                    if t_nd and sm_nd:
+                        parts.append(f"{t_nd}：{sm_nd[:70]}")
+                    elif t_nd:
+                        parts.append(t_nd)
+            if parts:
+                return "；".join(parts)
+        return ""
+
+    s = _LOGICDAG_FENCE_RE.sub(_summarize_dag, s)
+    s = _MERMAID_FENCE_RE.sub("", s)
+    s = _YAML_META_LINE_RE.sub(" ", s)
+    s = _HTML_TAG_RE.sub("", s)
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    t_clean = str(title or "").strip()
+    if t_clean:
+        for sep in ("：", ":"):
+            prefix = t_clean + sep
+            while s.startswith(prefix):
+                s = s[len(prefix):].lstrip()
+    return s
+
+
+def _clean_graph_subject_name(raw: str | None) -> str | None:
+    s = str(raw or "").strip()
+    if not s or _PACK_CONTAINER_RE.search(s):
+        return None
+    return s
+
+
+async def _seed_concepts(query: str, qvec: np.ndarray, limit: int = 4) -> list[dict]:
+    try:
+        from ..graph import graph
+    except ImportError:
+        return []
+    concepts = graph.list_concepts()
+    q_low = (query or "").lower()
+    hits: list[dict] = []
+    seen_names: set[str] = set()
+
+    def _add_hit(c: dict | None) -> None:
+        if not c:
+            return
+        nm = str(c.get("name") or "").strip()
+        if not nm or _PACK_CONTAINER_RE.search(nm):
+            return
+        k = nm.casefold()
+        if k in seen_names:
+            return
+        seen_names.add(k)
+        hits.append(c)
+
+    for c in concepts:
+        nm = str(c.get("name") or "").strip()
+        if nm and len(nm) >= 2 and nm.lower() in q_low:
+            _add_hit(c)
+    rows = db.q("SELECT id, embedding FROM concepts WHERE embedding IS NOT NULL AND kind='concept'")
+    if rows and qvec is not None and len(hits) < limit:
+        mat = np.stack([from_blob(r["embedding"]) for r in rows])
+        if mat.shape[1] == len(qvec):
+            for i, s in top_k_cosine(qvec, mat, limit * 2):
+                if s > 0.48:
+                    _add_hit(graph.get_concept(rows[i]["id"]))
+                    if len(hits) >= limit:
+                        break
+    return hits[:limit]
+
+
+def _compute_learner_delta(frozen_txt: str, live_txt: str) -> str:
+    """比较会话内实时画像与首轮冻结快照，仅在节奏/目标/习惯发生实质变化时返回极短增量行。"""
+    if not live_txt or live_txt.strip() == (frozen_txt or "").strip():
+        return ""
+    frozen_lines = {ln.strip() for ln in (frozen_txt or "").splitlines() if ln.strip()}
+    changed: list[str] = []
+    for ln in live_txt.splitlines():
+        s = ln.strip()
+        if not s or s in frozen_lines:
+            continue
+        if s.startswith(("#当前", "#目标", "#自定义讲解习惯", "#用户自定义讲解要求", "#方法", "#学生")):
+            changed.append(s)
+    return "\n".join(changed[:3])
+
+
+def _format_dynamic_block(parts: list[str], lang_code: str) -> str:
+    if not parts:
+        return ""
+    if lang_code == "en":
+        return (
+            "## Learner Context & Retrieved Material\n"
+            + "\n".join(parts)
+            + "\n\n[Language Reminder: Reply strictly in clear, natural English regardless of the language used in notes or profile snippets above.]"
+        )
+    if lang_code == "ja":
+        return (
+            "## 学習者コンテキストと参照資料\n"
+            + "\n".join(parts)
+            + "\n\n[言語指示：上記の参照資料に中国語が含まれていても、回答は必ず自然な日本語で書いてください。]"
+        )
+    return "## 学习者上下文与资料\n" + "\n".join(parts)
+
+
+async def build(session: dict, query: str, *, mode: str, hs: dict, model_window: int,
+                use_cache: bool = True, chat_model: dict | None = None) -> ContextResult:
+    sid = session["id"]
+    t_all = time.perf_counter()
+    sess_cfg = session.get("settings") or {}
+    eff_win = int(sess_cfg.get("context_window") or model_window or 128000)
+    raw_budget = int(sess_cfg.get("context_budget") or hs.get("context_budget", 16000))
+    total = max(2048, int(min(raw_budget, eff_win * 0.72)))
+    slots = _slots(total, hs)
+    qvec = (await embed_texts([query]))[0]
+
+    from ..providers import registry as _reg
+    target_chat_model = chat_model if chat_model is not None else _reg.llm_by_id(session.get("model_id"), "chat").model
+    is_cloud_chat = _reg.is_cloud_model(target_chat_model)
+    kb_ids = [k for k in (session.get("kb_ids") or []) if k]
+    use_all_kb = bool(sess_cfg.get("use_all_kb"))
+    mem_sid = (session.get("memory_strategy") or hs.get("default_memory", "v6")).lower()
+    from .prompts import resolve_reply_language
+    lang_code, _ = resolve_reply_language(session_settings=sess_cfg, hs=hs)
+    cache_scope = (
+        mode,
+        tuple(sorted(kb_ids)),
+        use_all_kb,
+        mem_sid,
+        lang_code,
+        bool(is_cloud_chat),
+        bool(hs.get("ai_filter", True)),
+        bool(hs.get("ai_compress", True)),
+        total,
+    )
+
+    cached = _CACHE.get(sid) if use_cache else None
+    cur_compacted = str((session.get("meta") or {}).get("compacted_upto") or "")
+    strict_mode = ((session.get("settings") or {}).get("strictness") or hs.get("strictness")) == "strict"
+    wants_verbatim = bool(_VERBATIM_SRC_RE.search(query or ""))
+    if (
+        cached
+        and not cached.get("stale")
+        and cached.get("scope") == cache_scope
+        and cosine(cached["qvec"], qvec) >= 0.8
+        and time.time() - cached["ts"] < 1800
+    ):
+        base_res: ContextResult = cached["result"]
+        use_slim = (
+            bool(hs.get("delta_context", True))
+            and base_res.delta_dynamic is not None
+            and not strict_mode
+            and not wants_verbatim
+            and cached.get("compacted_upto") == cur_compacted
+        )
+        eff_dyn = base_res.delta_dynamic if use_slim else base_res.dynamic
+        eff_saved = base_res.delta_saved_tokens if use_slim else 0
+        rep = {**base_res.report, "cached": True, "delta_mode": use_slim, "delta_saved_tokens": eff_saved}
+        return ContextResult(
+            eff_dyn,
+            base_res.sources,
+            rep,
+            base_res.history_budget,
+            list(base_res.memory_tools),
+            list(base_res.zpd),
+            list(base_res.seeds),
+            learner_static=base_res.learner_static,
+            frozen_memory_static=base_res.frozen_memory_static,
+            frozen_prefix=None,
+            delta_dynamic=base_res.delta_dynamic,
+            delta_saved_tokens=base_res.delta_saved_tokens,
+        )
+
+    stages = []
+
+    # ---------- ① 全量规模（用于展示）
+    def cnt(sql):
+        r = db.q1(sql)
+        return int(list(r.values())[0] or 0) if r else 0
+    universe = cnt("SELECT COUNT(*) FROM concepts") + cnt("SELECT COUNT(*) FROM summaries") + \
+        cnt("SELECT COUNT(*) FROM notes") + cnt("SELECT COUNT(*) FROM chunks")
+    stages.append({"name": "全部摘要与资料", "count": universe, "detail": "概念卡 / 主题摘要 / 笔记 / 知识库切块"})
+
+    # ---------- ② 算法粗筛（不调用 LLM）
+    t0 = time.perf_counter()
+    cands: list[dict] = []
+    seeds = await _seed_concepts(query, qvec)
+    try:
+        from ..graph import pyramid
+        for s in await pyramid.summaries_for(query, slots["summaries"] * 2):
+            cands.append({"id": f"sum:{s['level']}:{s['key']}", "type": "summary", "title": s.get("title") or s["key"],
+                          "text": s["text"], "ref": s["key"]})
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from ..vault import store
+        for h in await store.hybrid_search(query, k=6):
+            if h["path"].startswith(("_memories/", "_inbox/")):
+                continue
+            note = store.read_note(h["path"])
+            body = (note or {}).get("body") or h.get("snippet", "")
+            cands.append({"id": f"note:{h['path']}", "type": "note", "title": h["title"], "text": body, "ref": h["path"]})
+    except Exception:  # noqa: BLE001
+        pass
+    if kb_ids or use_all_kb:
+        try:
+            from ..rag import kb
+            all_kbs = kb.list_kbs()
+            allow_map = {k["id"]: bool(k.get("allow_cloud", True)) for k in all_kbs}
+            eff_kb_ids: list[str] | None = kb_ids or None
+            if is_cloud_chat:
+                if eff_kb_ids:
+                    eff_kb_ids = [kid for kid in eff_kb_ids if allow_map.get(kid, True)]
+                else:
+                    eff_kb_ids = [k["id"] for k in all_kbs if k.get("allow_cloud", True)]
+            if eff_kb_ids is None or len(eff_kb_ids) > 0:
+                for h in await kb.search(query, eff_kb_ids, k=8):
+                    kid_hit = h.get("kb_id")
+                    if is_cloud_chat and kid_hit and not allow_map.get(kid_hit, True):
+                        continue
+                    title = h.get("title") or h.get("kb_name") or "资料"
+                    if h.get("page"):
+                        title += f" · 第 {h['page']} 页"
+                    cands.append({
+                        "id": f"kb:{h['id']}",
+                        "type": "kb",
+                        "title": title,
+                        "text": h["text"],
+                        "ref": h["id"],
+                        "allow_cloud": allow_map.get(kid_hit, True) if kid_hit else True,
+                    })
+        except Exception:  # noqa: BLE001
+            pass
+    stages.append({"name": "算法粗筛", "count": len(cands), "detail": "向量 + 全文 + 图谱邻居",
+                   "ms": int((time.perf_counter() - t0) * 1000)})
+
+    # ---------- ③ AI 精筛
+    t0 = time.perf_counter()
+    scored: dict[str, dict] = {}
+    filter_llm = llm_for("filter")
+    filter_is_cloud = _reg.is_cloud_model(filter_llm.model)
+    cloud_safe_cands = [c for c in cands if (not filter_is_cloud) or c.get("allow_cloud", True)]
+    used_ai_filter = False
+    if cloud_safe_cands and hs.get("ai_filter", True) and len(cloud_safe_cands) > int(hs.get("filter_threshold", 6)):
+        listing = "\n".join(
+            f"ID: {c['id']} | {c['title']} | {excerpt_around_query(c['text'], query, 90).replace(chr(10), ' ')}"
+            for c in cloud_safe_cands
+        )
+        try:
+            data = await filter_llm.json(FILTER_PROMPT.format(query=query, mode=mode, items=listing),
+                                         purpose="ctx_filter", default={"items": []}, session_id=sid)
+        except Exception:  # noqa: BLE001
+            data = {"items": []}
+        for it in (data or {}).get("items", []) if isinstance(data, dict) else []:
+            if isinstance(it, dict) and it.get("id"):
+                scored[str(it["id"])] = {"score": int(it.get("score", 0) or 0), "use": it.get("use", "")}
+        if scored:
+            used_ai_filter = True
+            how = "AI 精筛"
+    # 若未触发 AI 精筛、模型失败返回空，或存在仅本地切块需本地打分，则回退到本地向量相似度打分（不丢失检索证据）
+    unscored = [c for c in cands if c["id"] not in scored]
+    if unscored:
+        vecs = await embed_texts([c["title"] + " " + c["text"][:300] for c in unscored])
+        for c, v in zip(unscored, vecs):
+            s = cosine(qvec, v)
+            scored[c["id"]] = {"score": 3 if s > 0.6 else 2 if s > 0.4 else 1 if s > 0.25 else 0, "use": "证据"}
+        if not used_ai_filter:
+            how = "相似度打分（候选较少或精筛降级，未调用 AI）"
+    elif not used_ai_filter:
+        how = "相似度打分（候选较少，未调用 AI）"
+    for c in cands:
+        sc = scored.get(c["id"], {"score": 1, "use": ""})
+        c["score"], c["use"] = sc["score"], sc["use"]
+    kept = sorted([c for c in cands if c["score"] >= 2], key=lambda c: -c["score"])
+    title_only = [c for c in cands if c["score"] == 1]
+    dropped = [c for c in cands if c["score"] <= 0]
+    stages.append({"name": how, "count": len(kept), "detail": f"保留 {len(kept)} · 仅标题 {len(title_only)} · 丢弃 {len(dropped)}",
+                   "ms": int((time.perf_counter() - t0) * 1000)})
+
+    # ---------- ④ 压缩
+    t0 = time.perf_counter()
+    before = sum(count_tokens(c["text"]) for c in kept)
+    long_items = [c for c in kept if count_tokens(c["text"]) > 160 and ((not filter_is_cloud) or c.get("allow_cloud", True))]
+    if long_items and hs.get("ai_compress", True):
+        blocks = "\n".join(f"### {c['id']}\n{excerpt_around_query(c['text'], query, 500)}" for c in long_items)
+        try:
+            comp = await filter_llm.json(COMPRESS_PROMPT.format(query=query, blocks=blocks), purpose="ctx_compress",
+                                         default={}, session_id=sid)
+        except Exception:  # noqa: BLE001
+            comp = {}
+        if isinstance(comp, dict):
+            for c in long_items:
+                if isinstance(comp.get(c["id"]), str) and comp[c["id"]].strip():
+                    c["text"] = comp[c["id"]].strip()
+    for c in kept:
+        c["text"] = excerpt_around_query(c["text"], query, 220)
+    after = sum(count_tokens(c["text"]) for c in kept)
+    stages.append({"name": "面向问题压缩", "count": after, "unit": "tokens", "detail": f"{before} → {after}",
+                   "ms": int((time.perf_counter() - t0) * 1000)})
+
+    # ---------- ⑤ 保底项（L1→L2 冲突裁决 + 分学科精准路由）
+    protected: list[dict] = []
+    learner_txt = ""
+    resolved_subject: str | None = None
+    try:
+        from ..learn import learner
+        resolved_subject = _clean_graph_subject_name(seeds[0].get("subject")) if seeds else None
+        if not resolved_subject:
+            cand_topic = re.sub(r"^(?:学习|补短板|巩固|复习|跨科)\s*[·：:]\s*", "", str(session.get("topic") or session.get("title") or "")).strip()
+            if cand_topic and not re.match(r"^(?:新对话|学习会话|导师会话|费曼会话|出题会话|精读会话|AI\s*对话|对话)$", cand_topic, re.I):
+                resolved_subject = _clean_graph_subject_name(cand_topic) or cand_topic[:24]
+        learner_txt = learner.teaching_instruction(resolved_subject, task_kind="teach", mode=mode)
+        protected.append({"title": f"学习者画像（{resolved_subject or '通用'} · {mode}）", "kind": "learner"})
+    except Exception:  # noqa: BLE001
+        pass
+    graph_txt, zpd_names = "", []
+    seed_ids = [s["id"] for s in seeds]
+    if seed_ids:
+        try:
+            from ..graph import graph
+            sub_g = graph.subgraph(seed_ids, k=8)
+            # 过滤合集容器伪节点与同名重复节点，避免无关大包名挤爆上下文
+            dedup_nodes, seen_gn = [], set()
+            for nd in sub_g.get("nodes") or []:
+                nm = str(nd.get("name") or "").strip()
+                if not nm or _PACK_CONTAINER_RE.search(nm) or nm.casefold() in seen_gn:
+                    continue
+                seen_gn.add(nm.casefold())
+                dedup_nodes.append(nd)
+            keep_gids = {nd["id"] for nd in dedup_nodes}
+            dedup_links, seen_gl = [], set()
+            for lk in sub_g.get("links") or []:
+                if lk.get("src") not in keep_gids or lk.get("dst") not in keep_gids:
+                    continue
+                lkey = (lk["src"], lk["dst"], lk.get("type"))
+                if lkey in seen_gl:
+                    continue
+                seen_gl.add(lkey)
+                dedup_links.append(lk)
+            graph_txt = graph.serialize_compact({"nodes": dedup_nodes, "links": dedup_links})
+            if mode == "tutor":
+                zpd_ids = graph.zpd(seed_ids, hops=int(hs["extension"].get("hops", 1)))
+                raw_zpd = [(graph.get_concept(i) or {}).get("name", "") for i in zpd_ids]
+                zpd_names = list(dict.fromkeys(
+                    nm.strip() for nm in raw_zpd
+                    if nm and nm.strip() and not _PACK_CONTAINER_RE.search(nm)
+                ))
+            protected.append({"title": f"知识网子图（{len(seed_ids)} 个种子概念）", "kind": "graph"})
+        except Exception:  # noqa: BLE001
+            pass
+    wrong_txt = ""
+    raw_wrong = int(hs.get("interleave_wrong", 2))
+    # 冲突裁决：feynman / reading 模式严禁错题穿插打断思路
+    n_wrong = raw_wrong if mode == "tutor" else min(1, raw_wrong) if mode in ("chat", "quiz") else 0
+    if n_wrong and seed_ids:
+        try:
+            from ..learn import exercises
+            picks = exercises.pick_interleave(seed_ids, k=n_wrong)
+            if picks:
+                wrong_txt = "\n".join(f"- {p['question'].get('stem', '')}（{p.get('reason', '')}）" for p in picks)
+                for p in picks:
+                    protected.append({"title": f"错题：{truncate_tokens(p['question'].get('stem', ''), 30)}", "kind": "wrong"})
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---------- 记忆 + 会话级冻结前缀快照（Hermes Frozen Snapshot + Delta 增量）
+    mem_txt, mem_tools, mem_items = "", [], []
+    mem_fallback = None
+    mem_sid = (session.get("memory_strategy") or hs.get("default_memory", "v6")).lower()
+    existing_fp = (session.get("meta") or {}).get("frozen_prefix")
+    fp_reused = (
+        isinstance(existing_fp, dict)
+        and existing_fp.get("version") == 1
+        and str(existing_fp.get("strategy") or "").lower() == mem_sid
+        and not existing_fp.get("stale")
+    )
+    new_fp: dict | None = None
+    frozen_learner_txt = ""
+    frozen_mem_txt = ""
+    frozen_ids: set[str] = set()
+    learner_delta = ""
+    try:
+        from ..memory import strategies
+        strat = strategies.get_strategy(mem_sid)
+        if fp_reused:
+            frozen_learner_txt = str(existing_fp.get("learner") or "")
+            frozen_mem_txt = str(existing_fp.get("core_memory") or "")
+            frozen_ids = {str(x) for x in (existing_fp.get("frozen_ids") or []) if x}
+            learner_delta = _compute_learner_delta(frozen_learner_txt, learner_txt)
+        else:
+            frozen_learner_txt = truncate_tokens(learner_txt, slots["learner"]) if learner_txt else ""
+            max_fp_chars = int(hs.get("frozen_memory_chars", 1800) or 1800)
+            try:
+                frozen_mem_txt, frozen_id_list = strat.frozen_snapshot(max_chars=max_fp_chars)
+            except Exception:  # noqa: BLE001
+                frozen_mem_txt, frozen_id_list = "", []
+            frozen_ids = {str(x) for x in frozen_id_list if x}
+            init_subj = resolved_subject or (_clean_graph_subject_name(seeds[0].get("subject")) if seeds else "")
+            new_fp = {
+                "version": 1,
+                "strategy": mem_sid,
+                "subject": init_subj or "",
+                "learner": frozen_learner_txt,
+                "core_memory": frozen_mem_txt,
+                "frozen_ids": list(frozen_id_list),
+                "created": db.now(),
+            }
+
+        # V6 已在 context.py 单独拥有 <learner>/<knowledge_graph>/<wrong_questions> 槽位，避免在 <memory> 内重复拼接；
+        # 同时通过 exclude_ids 跳过已冻结在静态前缀中的核心记忆条目，避免重复全价计费。
+        if mem_sid == "v6" and hasattr(strat, "retrieve_memory_only"):
+            pack = await strat.retrieve_memory_only(query, budget=slots["memory"], session_id=sid, exclude_ids=frozen_ids)
+        else:
+            pack = await strat.retrieve(query, budget=slots["memory"], session_id=sid)
+            if frozen_ids and pack.items and all(str(it.get("id") or "") in frozen_ids for it in pack.items):
+                # 检索命中的所有条目已完整存在于静态冻结前缀中，免去尾部动态重复注入
+                pack.text = ""
+                pack.tokens = 0
+        mem_txt, mem_tools, mem_items = pack.text, list(pack.tools or []), pack.items
+    except Exception as e:  # noqa: BLE001
+        if not frozen_learner_txt and learner_txt:
+            frozen_learner_txt = truncate_tokens(learner_txt, slots["learner"])
+        fb_sid = "v0" if mem_sid == "v6" else "v6"
+        try:
+            from ..memory import strategies
+            pack = await strategies.get_strategy(fb_sid).retrieve(query, budget=slots["memory"], session_id=sid)
+            mem_txt, mem_tools, mem_items = pack.text, list(pack.tools or []), pack.items
+        except Exception:  # noqa: BLE001
+            fb_sid = "v0"
+        mem_fallback = {
+            "from": mem_sid,
+            "to": fb_sid,
+            "reason": f"记忆策略 {mem_sid.upper()} 检索连接异常（{type(e).__name__}），已自动降级为 {fb_sid.upper()}。",
+        }
+
+    # ---------- ⑥ 预算分配与组装
+    sources: list[dict] = []
+    ev_lines, sum_lines, used_ev, used_sum = [], [], 0, 0
+    seen_sum_titles: set[str] = set()
+    for c in kept:
+        clean_txt = _clean_context_snippet(c["text"], c["title"])
+        if not clean_txt:
+            continue
+        t = count_tokens(clean_txt)
+        if c["type"] == "summary":
+            tk = str(c["title"] or "").strip().casefold()
+            if tk in seen_sum_titles or used_sum + t > slots["summaries"]:
+                continue
+            seen_sum_titles.add(tk)
+            sum_lines.append(f"- {c['title']}：{clean_txt}")
+            used_sum += t
+        else:
+            if used_ev + t > slots["evidence"]:
+                c["score"] = 1
+                title_only.append(c)
+                continue
+            n = len(sources) + 1
+            sources.append({"n": n, "title": c["title"], "text": clean_txt, "type": c["type"], "ref": c["ref"]})
+            ev_lines.append(f"[{n}] {c['title']}：{clean_txt}")
+            used_ev += t
+    # 分层前缀 + Hermes 会话级冻结快照：
+    # 1) 冻结的学习者画像（<learner>）与核心记忆块（<frozen_memory>）归入静态系统前缀，整会话字节 100% 不变、吃满 KV 缓存；
+    # 2) 会话内画像变化（<learner_delta>）与本轮新增/话题相关动态上下文留作尾部增量块，同主题追问时自动做增量瘦身。
+    learner_static = f"<learner>\n{truncate_tokens(frozen_learner_txt, slots['learner'])}\n</learner>" if frozen_learner_txt else ""
+    frozen_memory_static = f"<frozen_memory>\n{frozen_mem_txt}\n</frozen_memory>" if frozen_mem_txt else ""
+
+    # 结构化短状态注入（仅含状态与缺失条件，绝不塞全文）
+    concept_state_lines: list[str] = []
+    try:
+        from ..graph import graph as _g
+        for sc in seeds[:6]:
+            req = _g.compute_mastery_requirements(sc["id"], sc)
+            u_flag = "理解✓" if req["dialogue_understood"] else "未确认理解"
+            n_flag = "笔记✓" if req["note_written"] else "未写笔记"
+            d_flag = "·有错题欠债" if req["has_debt"] else ""
+            concept_state_lines.append(f"- {sc.get('name', '')}: {req['behavior_stage']} ({u_flag}, {n_flag}{d_flag})")
+    except Exception:  # noqa: BLE001
+        pass
+
+    full_parts: list[str] = []
+    if learner_delta:
+        full_parts.append(f"<learner_delta>\n{truncate_tokens(learner_delta, 120)}\n</learner_delta>")
+    if mem_txt:
+        full_parts.append(f"<memory>\n{truncate_tokens(mem_txt, slots['memory'])}\n</memory>")
+    if concept_state_lines:
+        full_parts.append("<concept_state>\n" + "\n".join(concept_state_lines) + "\n</concept_state>")
+    g_block = ""
+    if graph_txt or zpd_names:
+        g = truncate_tokens(graph_txt, slots["graph"])
+        if zpd_names:
+            g += "\n可拓展白名单：" + "、".join(zpd_names[:20])
+        g_block = f"<knowledge_graph>\n{g}\n</knowledge_graph>"
+        full_parts.append(g_block)
+    sum_block = ("<summaries>\n" + "\n".join(sum_lines) + "\n</summaries>") if sum_lines else ""
+    if sum_block:
+        full_parts.append(sum_block)
+    wrong_block = f"<wrong_questions>\n{truncate_tokens(wrong_txt, slots['wrong'])}\n</wrong_questions>" if wrong_txt else ""
+    if wrong_block:
+        full_parts.append(wrong_block)
+    more_block = ""
+    if title_only:
+        dedup_more = list(dict.fromkeys(
+            str(c["title"]).strip() for c in title_only
+            if c.get("title") and not str(c.get("title")).startswith("临时归档演练")
+        ))[:10]
+        if dedup_more:
+            more_block = "<more_titles>（可用 search_notes / search_kb / read_note 取回）" + "；".join(dedup_more) + "</more_titles>"
+            full_parts.append(more_block)
+    src_block = ("<sources>\n" + "\n".join(ev_lines) + "\n</sources>") if ev_lines else ""
+    if src_block:
+        full_parts.append(src_block)
+
+    # 构造同主题追问时的增量瘦身版本（省略前轮已投喂且未变化的图谱/摘要/错题，将重复长证据压缩为 1 行索引）
+    compact_src_block = ""
+    if sources:
+        compact_lines = [f"[{s['n']}] {s['title']}（前轮已提供，如需原文细节请调 read_note/search_kb）" for s in sources]
+        compact_src_block = "<sources>\n" + "\n".join(compact_lines) + "\n</sources>"
+
+    prev_deliv = _DELIVERED.get(sid)
+    graph_sig = hashlib.sha1(g_block.encode("utf-8", "ignore")).hexdigest()[:12] if g_block else ""
+    sum_sig = hashlib.sha1(sum_block.encode("utf-8", "ignore")).hexdigest()[:12] if sum_block else ""
+    wrong_sig = hashlib.sha1(wrong_block.encode("utf-8", "ignore")).hexdigest()[:12] if wrong_block else ""
+    src_refs = [str(s["ref"]) for s in sources]
+
+    can_delta = (
+        bool(hs.get("delta_context", True))
+        and prev_deliv is not None
+        and prev_deliv.get("compacted_upto") == cur_compacted
+        and not strict_mode
+        and not wants_verbatim
+    )
+    delta_parts: list[str] = []
+    if learner_delta:
+        delta_parts.append(f"<learner_delta>\n{truncate_tokens(learner_delta, 120)}\n</learner_delta>")
+    if mem_txt:
+        delta_parts.append(f"<memory>\n{truncate_tokens(mem_txt, slots['memory'])}\n</memory>")
+    if concept_state_lines:
+        delta_parts.append("<concept_state>\n" + "\n".join(concept_state_lines) + "\n</concept_state>")
+
+    slim_parts_for_cache: list[str] = list(delta_parts)
+    if compact_src_block and count_tokens(compact_src_block) < count_tokens(src_block):
+        slim_parts_for_cache.append(compact_src_block)
+    elif src_block:
+        slim_parts_for_cache.append(src_block)
+
+    delta_applied = False
+    if can_delta:
+        if g_block and graph_sig != prev_deliv.get("graph_sig"):
+            delta_parts.append(g_block)
+        elif g_block:
+            delta_applied = True
+        if sum_block and sum_sig != prev_deliv.get("sum_sig"):
+            delta_parts.append(sum_block)
+        elif sum_block:
+            delta_applied = True
+        if wrong_block and wrong_sig != prev_deliv.get("wrong_sig"):
+            delta_parts.append(wrong_block)
+        elif wrong_block:
+            delta_applied = True
+        if src_block:
+            if src_refs and src_refs == prev_deliv.get("source_refs") and compact_src_block and count_tokens(compact_src_block) < count_tokens(src_block):
+                delta_parts.append(compact_src_block)
+                delta_applied = True
+            else:
+                delta_parts.append(src_block)
+        if more_block and not delta_applied:
+            delta_parts.append(more_block)
+
+    from .prompts import resolve_reply_language
+    lang_code, _ = resolve_reply_language(session_settings=session.get("settings") or {}, hs=hs)
+    full_dynamic = _format_dynamic_block(full_parts, lang_code)
+    slim_dynamic_cache = _format_dynamic_block(slim_parts_for_cache, lang_code)
+    if delta_applied and delta_parts:
+        dynamic = _format_dynamic_block(delta_parts, lang_code)
+    elif delta_applied and not delta_parts:
+        dynamic = ""
+    else:
+        dynamic = full_dynamic
+        delta_applied = False
+
+    full_dyn_tokens = count_tokens(full_dynamic)
+    eff_dyn_tokens = count_tokens(dynamic)
+    delta_saved_tokens = max(0, full_dyn_tokens - eff_dyn_tokens) if delta_applied else 0
+    cache_slim_saved = max(0, full_dyn_tokens - count_tokens(slim_dynamic_cache))
+
+    _DELIVERED[sid] = {
+        "qvec": qvec,
+        "graph_sig": graph_sig,
+        "sum_sig": sum_sig,
+        "wrong_sig": wrong_sig,
+        "source_refs": src_refs,
+        "compacted_upto": cur_compacted,
+        "ts": time.time(),
+    }
+    if len(_DELIVERED) > 64:
+        oldest_d = sorted(_DELIVERED.items(), key=lambda kv: float(kv[1].get("ts") or 0))[: len(_DELIVERED) - 64]
+        for k_old, _ in oldest_d:
+            _DELIVERED.pop(k_old, None)
+
+    tok = {"learner": count_tokens(frozen_learner_txt), "frozen_memory": count_tokens(frozen_mem_txt),
+           "memory": count_tokens(mem_txt), "graph": count_tokens(graph_txt),
+           "summaries": used_sum, "evidence": used_ev, "wrong": count_tokens(wrong_txt)}
+    stages.append({"name": "预算分配与组装", "count": eff_dyn_tokens, "unit": "tokens",
+                   "detail": f"总预算 {total} · 历史 {slots['history']}" + (f" · 增量省 {delta_saved_tokens}t" if delta_saved_tokens else "")})
+    report = {
+        "query": query, "cached": False, "delta_mode": delta_applied, "delta_saved_tokens": delta_saved_tokens,
+        "stages": stages,
+        "kept": [{"id": c["id"], "title": c["title"], "type": c["type"], "score": c["score"], "use": c.get("use", "")} for c in kept],
+        "title_only": [{"id": c["id"], "title": c["title"], "type": c["type"]} for c in title_only],
+        "dropped": [{"id": c["id"], "title": c["title"], "type": c["type"]} for c in dropped],
+        "protected": protected,
+        "memory": {"strategy": session.get("memory_strategy") or hs.get("default_memory"), "items": mem_items[:12]},
+        "frozen_prefix": {
+            "active": bool(frozen_learner_txt or frozen_mem_txt),
+            "reused": fp_reused,
+            "frozen_memory_items": len(frozen_ids),
+            "frozen_memory_tokens": count_tokens(frozen_mem_txt),
+            "learner_delta": bool(learner_delta),
+        },
+        "memory_fallback": mem_fallback,
+        "tokens": tok, "slots": slots, "seeds": [s["name"] for s in seeds], "zpd": zpd_names,
+        "used_learning_bg": bool(frozen_learner_txt or frozen_mem_txt or mem_txt or concept_state_lines or wrong_txt),
+        "ms": int((time.perf_counter() - t_all) * 1000),
+    }
+    res = ContextResult(
+        dynamic,
+        sources,
+        report,
+        slots["history"],
+        mem_tools,
+        zpd_names,
+        seed_ids,
+        learner_static=learner_static,
+        frozen_memory_static=frozen_memory_static,
+        frozen_prefix=new_fp,
+        delta_dynamic=slim_dynamic_cache if cache_slim_saved > 0 else None,
+        delta_saved_tokens=cache_slim_saved,
+    )
+    _CACHE[sid] = {"qvec": qvec, "result": res, "ts": time.time(), "scope": cache_scope, "compacted_upto": cur_compacted}
+    # 限制本地上下文缓存条目上限（LRU 清理），防止长运行内存无限增长
+    if len(_CACHE) > 64:
+        oldest = sorted(_CACHE.items(), key=lambda kv: float(kv[1].get("ts") or 0))[: len(_CACHE) - 64]
+        for k_old, _ in oldest:
+            _CACHE.pop(k_old, None)
+    return res
+
+
+def invalidate(session_id: str) -> None:
+    """标记该会话缓存失效（下次 build 重算，但保留最近一轮流水线报告供知识包面板查看）。"""
+    c = _CACHE.get(session_id)
+    if c is not None:
+        c["stale"] = True
+
+
+def invalidate_all() -> None:
+    for c in _CACHE.values():
+        c["stale"] = True
+    _DELIVERED.clear()
+
+
+invalidate_cache = invalidate_all
+
+
+def last_report(session_id: str) -> dict | None:
+    c = _CACHE.get(session_id)
+    return c["result"].report if c else None
+
+
+def parse_items(text: str):  # 便于测试
+    return parse_json(text, {})

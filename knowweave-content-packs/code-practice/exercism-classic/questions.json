@@ -1,0 +1,684 @@
+{
+ "questions": [
+  {
+   "id": "exercism-binary",
+   "stem": "【Exercism 经典编程练习：Binary】（主题：进制转换（二进制→十进制））\n\n#### Instructions\n\nConvert a binary number, represented as a string (e.g. '101010'), to its decimal equivalent using first principles.\n\nImplement binary to decimal conversion.\nGiven a binary input string, your program should produce a decimal output.\nThe program should handle invalid inputs.\n\n#### Note\n\n- Implement the conversion yourself.\n  Do not use something else to perform the conversion for you.\n\n#### About Binary (Base-2)\n\nDecimal is a base-10 system.\n\nA number 23 in base 10 notation can be understood as a linear combination of powers of 10:\n\n- The rightmost digit gets multiplied by 10^0 = 1\n- The next number gets multiplied by 10^1 = 10\n- ...\n- The nth number gets multiplied by 10^_(n-1)_.\n- All these values are summed.\n\nSo: `23 => 2*10^1 + 3*10^0 => 2*10 + 3*1 = 23 base 10`\n\nBinary is similar, but uses powers of 2 rather than powers of 10.\n\nSo: `101 => 1*2^2 + 0*2^1 + 1*2^0 => 1*4 + 0*2 + 1*1 => 4 + 1 => 5 base 10`.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 15 个，见 code-practice/exercism-classic/binary/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "进制转换（二进制→十进制）"
+   ],
+   "difficulty": 0.25,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/binary",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 15
+  },
+  {
+   "id": "exercism-octal",
+   "stem": "【Exercism 经典编程练习：Octal】（主题：进制转换（八进制→十进制））\n\n#### Instructions\n\nConvert an octal number, represented as a string (e.g. '1735263'), to its decimal equivalent using first principles (i.e. no, you may not use built-in or external libraries to accomplish the conversion).\n\nImplement octal to decimal conversion.\nGiven an octal input string, your program should produce a decimal output.\n\n#### Note\n\n- Implement the conversion yourself.\n  Do not use something else to perform the conversion for you.\n- Treat invalid input as octal 0.\n\n#### About Octal (Base-8)\n\nDecimal is a base-10 system.\n\nA number 233 in base 10 notation can be understood\nas a linear combination of powers of 10:\n\n- The rightmost digit gets multiplied by 10^0 = 1\n- The next number gets multiplied by 10^1 = 10\n- ...\n- The nth number gets multiplied by 10^_(n-1)_.\n- All these values are summed.\n\nSo:\n\n```text\n   233 # decimal\n = 2*10^2 + 3*10^1 + 3*10^0\n = 2*100  + 3*10   + 3*1\n```\n\nOctal is similar, but uses powers of 8 rather than powers of 10.\n\nSo:\n\n```text\n   233 # octal\n = 2*8^2 + 3*8^1 + 3*8^0\n = 2*64  + 3*8   + 3*1\n = 128   + 24    + 3\n = 155\n```",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "进制转换（八进制→十进制）"
+   ],
+   "difficulty": 0.25,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/octal",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 0
+  },
+  {
+   "id": "exercism-trinary",
+   "stem": "【Exercism 经典编程练习：Trinary】（主题：进制转换（三进制→十进制））\n\n#### Instructions\n\nConvert a trinary number, represented as a string (e.g. '102012'), to its decimal equivalent using first principles.\n\nThe program should consider strings specifying an invalid trinary as the value 0.\n\nTrinary numbers contain three symbols: 0, 1, and 2.\n\nThe last place in a trinary number is the 1's place.\nThe second to last is the 3's place, the third to last is the 9's place, etc.\n\n```shell\n#### \"102012\"\n    1       0       2       0       1       2    # the number\n1*3^5 + 0*3^4 + 2*3^3 + 0*3^2 + 1*3^1 + 2*3^0    # the value\n  243 +     0 +    54 +     0 +     3 +     2 =  302\n```\n\nIf your language provides a method in the standard library to perform the conversion, pretend it doesn't exist and implement it yourself.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 11 个，见 code-practice/exercism-classic/trinary/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "进制转换（三进制→十进制）"
+   ],
+   "difficulty": 0.25,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/trinary",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 11
+  },
+  {
+   "id": "exercism-hexadecimal",
+   "stem": "【Exercism 经典编程练习：Hexadecimal】（主题：进制转换（十六进制→十进制））\n\n#### Instructions\n\nConvert a hexadecimal number, represented as a string (e.g. \"10af8c\"), to its decimal equivalent using first principles (i.e. no, you may not use built-in or external libraries to accomplish the conversion).\n\nOn the web we use hexadecimal to represent colors, e.g. green: 008000, teal: 008080, navy: 000080).\n\nThe program should handle invalid hexadecimal strings.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "进制转换（十六进制→十进制）"
+   ],
+   "difficulty": 0.25,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/hexadecimal",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 0
+  },
+  {
+   "id": "exercism-all-your-base",
+   "stem": "【Exercism 经典编程练习：All Your Base】（主题：任意进制转换）\n\n#### Introduction\n\nYou've just been hired as professor of mathematics.\nYour first week went well, but something is off in your second week.\nThe problem is that every answer given by your students is wrong!\nLuckily, your math skills have allowed you to identify the problem: the student answers _are_ correct, but they're all in base 2 (binary)!\nAmazingly, it turns out that each week, the students use a different base.\nTo help you quickly verify the student answers, you'll be building a tool to translate between bases.\n\n#### Instructions\n\nConvert a sequence of digits in one base, representing a number, into a sequence of digits in another base, representing the same number.\n\n> **Note:** Try to implement the conversion yourself.\nDo not use something else to perform the conversion for you.\n\n\n#### About [Positional Notation][positional-notation]\n\nIn positional notation, a number in base **b** can be understood as a linear combination of powers of **b**.\n\nThe number 42, _in base 10_, means:\n\n`(4 × 10¹) + (2 × 10⁰)`\n\nThe number 101010, _in base 2_, means:\n\n`(1 × 2⁵) + (0 × 2⁴) + (1 × 2³) + (0 × 2²) + (1 × 2¹) + (0 × 2⁰)`\n\nThe number 1120, _in base 3_, means:\n\n`(1 × 3³) + (1 × 3²) + (2 × 3¹) + (0 × 3⁰)`\n\n_Yes. Those three numbers above are exactly the same. Congratulations!_\n\n[positional-notation]: https://en.wikipedia.org/wiki/Positional_notation",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 21 个，见 code-practice/exercism-classic/all-your-base/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "任意进制转换"
+   ],
+   "difficulty": 0.45,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/all-your-base",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 21
+  },
+  {
+   "id": "exercism-roman-numerals",
+   "stem": "【Exercism 经典编程练习：Roman Numerals】（主题：罗马数字）\n\n#### Introduction\n\nToday, most people in the world use Arabic numerals (0–9).\nBut if you travelled back two thousand years, you'd find that most Europeans were using Roman numerals instead.\n\nTo write a Roman numeral we use the following Latin letters, each of which has a value:\n\n| M    | D   | C   | L   | X   | V   | I   |\n| ---- | --- | --- | --- | --- | --- | --- |\n| 1000 | 500 | 100 | 50  | 10  | 5   | 1   |\n\nA Roman numeral is a sequence of these letters, and its value is the sum of the letters' values.\nFor example, `XVIII` has the value 18 (`10 + 5 + 1 + 1 + 1 = 18`).\n\nThere's one rule that makes things trickier though, and that's that **the same letter cannot be used more than three times in succession**.\nThat means that we can't express numbers such as 4 with the seemingly natural `IIII`.\nInstead, for those numbers, we use a subtraction method between two letters.\nSo we think of `4` not as `1 + 1 + 1 + 1` but instead as `5 - 1`.\nAnd slightly confusingly to our modern thinking, we write the smaller number first.\nThis applies only in the following cases: 4 (`IV`), 9 (`IX`), 40 (`XL`), 90 (`XC`), 400 (`CD`) and 900 (`CM`).\n\nOrder matters in Roman numerals!\nLetters (and the special compounds above) must be ordered by decreasing value from left to right.\n\nHere are some examples:\n\n```text\n 105 => CV\n---- => --\n 100 => C\n+  5 =>  V\n```\n\n```text\n 106 => CVI\n---- => --\n 100 => C\n+  5 =>  V\n+  1 =>   I\n```\n\n```text\n 104 => CIV\n---- => ---\n 100 => C\n+  4 =>  IV\n```\n\nAnd a final more complex example:\n\n```text\n 1996 => MCMXCVI\n----- => -------\n 1000 => M\n+ 900 =>  CM\n+  90 =>    XC\n+   5 =>      V\n+   1 =>       I\n```\n\n#### Instructions\n\nYour task is to convert a number from Arabic numerals to Roman numerals.\n\nFor this exercise, we are only concerned about traditional Roman numerals, in which the largest number is MMMCMXCIX (or 3,999).\n\n> **Note:** There are lots of different ways to convert between Arabic and Roman numerals.\nWe recommend taking a naive approach first to familiarise yourself with the concept of Roman numerals and then search for more efficient methods.\n\nMake sure to check out our Deep Dive video at the end to explore the different approaches you can take!",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 27 个，见 code-practice/exercism-classic/roman-numerals/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "罗马数字"
+   ],
+   "difficulty": 0.35,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/roman-numerals",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 27
+  },
+  {
+   "id": "exercism-leap",
+   "stem": "【Exercism 经典编程练习：Leap】（主题：条件判断（闰年））\n\n#### Introduction\n\nA leap year (in the Gregorian calendar) occurs:\n\n- In every year that is evenly divisible by 4.\n- Unless the year is evenly divisible by 100, in which case it's only a leap year if the year is also evenly divisible by 400.\n\nSome examples:\n\n- 1997 was not a leap year as it's not divisible by 4.\n- 1900 was not a leap year as it's not divisible by 400.\n- 2000 was a leap year!\n\n> **Note:** For a delightful, four-minute explanation of the whole phenomenon of leap years, check out [this YouTube video](https://www.youtube.com/watch?v=xX96xng7sAE).\n\n#### Instructions\n\nYour task is to determine whether a given year is a leap year.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 9 个，见 code-practice/exercism-classic/leap/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "条件判断（闰年）"
+   ],
+   "difficulty": 0.2,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/leap",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 9
+  },
+  {
+   "id": "exercism-collatz-conjecture",
+   "stem": "【Exercism 经典编程练习：Collatz Conjecture】（主题：循环与递推）\n\n#### Introduction\n\nOne evening, you stumbled upon an old notebook filled with cryptic scribbles, as though someone had been obsessively chasing an idea.\nOn one page, a single question stood out: **Can every number find its way to 1?**\nIt was tied to something called the **Collatz Conjecture**, a puzzle that has baffled thinkers for decades.\n\nThe rules were deceptively simple.\nPick any positive integer.\n\n- If it's even, divide it by 2.\n- If it's odd, multiply it by 3 and add 1.\n\nThen, repeat these steps with the result, continuing indefinitely.\n\nCurious, you picked number 12 to test and began the journey:\n\n12 ➜ 6 ➜ 3 ➜ 10 ➜ 5 ➜ 16 ➜ 8 ➜ 4 ➜ 2 ➜ 1\n\nCounting from the second number (6), it took 9 steps to reach 1, and each time the rules repeated, the number kept changing.\nAt first, the sequence seemed unpredictable — jumping up, down, and all over.\nYet, the conjecture claims that no matter the starting number, we'll always end at 1.\n\nIt was fascinating, but also puzzling.\nWhy does this always seem to work?\nCould there be a number where the process breaks down, looping forever or escaping into infinity?\nThe notebook suggested solving this could reveal something profound — and with it, fame, [fortune][collatz-prize], and a place in history await whoever could unlock its secrets.\n\n[collatz-prize]: https://mathprize.net/posts/collatz-conjecture/\n\n#### Instructions\n\nGiven a positive integer, return the number of steps it takes to reach 1 according to the rules of the Collatz Conjecture.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 8 个，见 code-practice/exercism-classic/collatz-conjecture/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "循环与递推"
+   ],
+   "difficulty": 0.25,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/collatz-conjecture",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 8
+  },
+  {
+   "id": "exercism-grains",
+   "stem": "【Exercism 经典编程练习：Grains】（主题：递推 / 等比数列（棋盘麦粒））\n\n#### Introduction\n\nThere once was a wise servant who saved the life of a prince.\nThe king promised to pay whatever the servant could dream up.\nKnowing that the king loved chess, the servant told the king he would like to have grains of wheat.\nOne grain on the first square of a chessboard, with the number of grains doubling on each successive square.\n\n#### Instructions\n\nCalculate the number of grains of wheat on a chessboard.\n\nA chessboard has 64 squares.\nSquare 1 has one grain, square 2 has two grains, square 3 has four grains, and so on, doubling each time.\n\nWrite code that calculates:\n\n- the number of grains on a given square\n- the total number of grains on the chessboard",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 11 个，见 code-practice/exercism-classic/grains/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "递推 / 等比数列（棋盘麦粒）"
+   ],
+   "difficulty": 0.25,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/grains",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 11
+  },
+  {
+   "id": "exercism-hamming",
+   "stem": "【Exercism 经典编程练习：Hamming】（主题：字符串比较（汉明距离））\n\n#### Introduction\n\nYour body is made up of cells that contain DNA.\nThose cells regularly wear out and need replacing, which they achieve by dividing into daughter cells.\nIn fact, the average human body experiences about 10 quadrillion cell divisions in a lifetime!\n\nWhen cells divide, their DNA replicates too.\nSometimes during this process mistakes happen and single pieces of DNA get encoded with the incorrect information.\nIf we compare two strands of DNA and count the differences between them, we can see how many mistakes occurred.\nThis is known as the \"Hamming distance\".\n\nThe Hamming distance is useful in many areas of science, not just biology, so it's a nice phrase to be familiar with :)\n\n#### Instructions\n\nCalculate the Hamming distance between two DNA strands.\n\nWe read DNA using the letters C, A, G and T.\nTwo strands might look like this:\n\n    GAGCCTACTAACGGGAT\n    CATCGTAATGACGGCCT\n    ^ ^ ^  ^ ^    ^^\n\nThey have 7 differences, and therefore the Hamming distance is 7.\n\n#### Implementation notes\n\nThe Hamming distance is only defined for sequences of equal length, so an attempt to calculate it between sequences of different lengths should not work.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 15 个，见 code-practice/exercism-classic/hamming/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "字符串比较（汉明距离）"
+   ],
+   "difficulty": 0.25,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/hamming",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 15
+  },
+  {
+   "id": "exercism-difference-of-squares",
+   "stem": "【Exercism 经典编程练习：Difference of Squares】（主题：循环求和）\n\n#### Instructions\n\nFind the difference between the square of the sum and the sum of the squares of the first N natural numbers.\n\nThe square of the sum of the first ten natural numbers is\n(1 + 2 + ... + 10)² = 55² = 3025.\n\nThe sum of the squares of the first ten natural numbers is\n1² + 2² + ... + 10² = 385.\n\nHence the difference between the square of the sum of the first ten natural numbers and the sum of the squares of the first ten natural numbers is 3025 - 385 = 2640.\n\nYou are not expected to discover an efficient solution to this yourself from first principles; research is allowed, indeed, encouraged.\nFinding the best algorithm for the problem is a key skill in software engineering.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 9 个，见 code-practice/exercism-classic/difference-of-squares/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "循环求和"
+   ],
+   "difficulty": 0.25,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/difference-of-squares",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 9
+  },
+  {
+   "id": "exercism-sieve",
+   "stem": "【Exercism 经典编程练习：Sieve】（主题：素数筛（埃氏筛））\n\n#### Introduction\n\nYou bought a big box of random computer parts at a garage sale.\nYou've started putting the parts together to build custom computers.\n\nYou want to test the performance of different combinations of parts, and decide to create your own benchmarking program to see how your computers compare.\nYou choose the famous \"Sieve of Eratosthenes\" algorithm, an ancient algorithm, but one that should push your computers to the limits.\n\n#### Instructions\n\nYour task is to create a program that implements the Sieve of Eratosthenes algorithm to find all prime numbers less than or equal to a given number.\n\nA prime number is a number larger than 1 that is only divisible by 1 and itself.\nFor example, 2, 3, 5, 7, 11, and 13 are prime numbers.\nBy contrast, 6 is _not_ a prime number as it is not only divisible by 1 and itself, but also by 2 and 3.\n\nTo use the Sieve of Eratosthenes, first, write out all the numbers from 2 up to and including your given number.\nThen, follow these steps:\n\n1. Find the next unmarked number (skipping over marked numbers).\n   This is a prime number.\n2. Mark all the multiples of that prime number as **not** prime.\n\nRepeat the steps until you've gone through every number.\nAt the end, all the unmarked numbers are prime.\n\n> **Note:** The Sieve of Eratosthenes marks off multiples of each prime using addition (repeatedly adding the prime) or multiplication (directly computing its multiples), rather than checking each number for divisibility.\n\nThe tests don't check that you've implemented the algorithm, only that you've come up with the correct primes.\n\n\n#### Example\n\nLet's say you're finding the primes less than or equal to 10.\n\n- Write out 2, 3, 4, 5, 6, 7, 8, 9, 10, leaving them all unmarked.\n\n  ```text\n  2 3 4 5 6 7 8 9 10\n  ```\n\n- 2 is unmarked and is therefore a prime.\n  Mark 4, 6, 8 and 10 as \"not prime\".\n\n  ```text\n  2 3 [4] 5 [6] 7 [8] 9 [10]\n  ↑\n  ```\n\n- 3 is unmarked and is therefore a prime.\n  Mark 6 and 9 as not prime _(marking 6 is optional - as it's already been marked)_.\n\n  ```text\n  2 3 [4] 5 [6] 7 [8] [9] [10]\n    ↑\n  ```\n\n- 4 is marked as \"not prime\", so we skip over it.\n\n  ```text\n  2 3 [4] 5 [6] 7 [8] [9] [10]\n       ↑\n  ```\n\n- 5 is unmarked and is therefore a prime.\n  Mark 10 as not prime _(optional - as it's already been marked)_.\n\n  ```text\n  2 3 [4] 5 [6] 7 [8] [9] [10]\n          ↑\n  ```\n\n- 6 is marked as \"not prime\", so we skip over it.\n\n  ```text\n  2 3 [4] 5 [6] 7 [8] [9] [10]\n             ↑\n  ```\n\n- 7 is unmarked and is therefore a prime.\n\n  ```text\n  2 3 [4] 5 [6] 7 [8] [9] [10]\n                ↑\n  ```\n\n- 8 is marked as \"not prime\", so we skip over it.\n\n  ```text\n  2 3 [4] 5 [6] 7 [8] [9] [10]\n                   ↑\n  ```\n\n- 9 is marked as \"not prime\", so we skip over it.\n\n  ```text\n  2 3 [4] 5 [6] 7 [8] [9] [10]\n                       ↑\n  ```\n\n- 10 is marked as \"not prime\", so we stop as there are no more numbers to check.\n\n  ```text\n  2 3 [4] 5 [6] 7 [8] [9] [10]\n                           ↑\n  ```\n\nYou've examined all the numbers and found that 2, 3, 5, and 7 are still unmarked, meaning they're the primes less than or equal to 10.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 5 个，见 code-practice/exercism-classic/sieve/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "素数筛（埃氏筛）"
+   ],
+   "difficulty": 0.35,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/sieve",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 5
+  },
+  {
+   "id": "exercism-prime-factors",
+   "stem": "【Exercism 经典编程练习：Prime Factors】（主题：素因子分解）\n\n#### Instructions\n\nCompute the prime factors of a given natural number.\n\nA prime number is only evenly divisible by itself and 1.\n\nNote that 1 is not a prime number.\n\n#### Example\n\nWhat are the prime factors of 60?\n\n- Our first divisor is 2.\n  2 goes into 60, leaving 30.\n- 2 goes into 30, leaving 15.\n  - 2 doesn't go cleanly into 15.\n    So let's move on to our next divisor, 3.\n- 3 goes cleanly into 15, leaving 5.\n  - 3 does not go cleanly into 5.\n    The next possible factor is 4.\n  - 4 does not go cleanly into 5.\n    The next possible factor is 5.\n- 5 does go cleanly into 5.\n- We're left only with 1, so now, we're done.\n\nOur successful divisors in that computation represent the list of prime factors of 60: 2, 2, 3, and 5.\n\nYou can check this yourself:\n\n```text\n2 * 2 * 3 * 5\n= 4 * 15\n= 60\n```\n\nSuccess!",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 12 个，见 code-practice/exercism-classic/prime-factors/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "素因子分解"
+   ],
+   "difficulty": 0.35,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/prime-factors",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 12
+  },
+  {
+   "id": "exercism-nth-prime",
+   "stem": "【Exercism 经典编程练习：Nth Prime】（主题：素数）\n\n#### Instructions\n\nGiven a number n, determine what the nth prime is.\n\nBy listing the first six prime numbers: 2, 3, 5, 7, 11, and 13, we can see that the 6th prime is 13.\n\nIf your language provides methods in the standard library to deal with prime numbers, pretend they don't exist and implement them yourself.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 5 个，见 code-practice/exercism-classic/nth-prime/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "素数"
+   ],
+   "difficulty": 0.35,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/nth-prime",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 5
+  },
+  {
+   "id": "exercism-largest-series-product",
+   "stem": "【Exercism 经典编程练习：Largest Series Product】（主题：滑动窗口 / 连续子串）\n\n#### Introduction\n\nYou work for a government agency that has intercepted a series of encrypted communication signals from a group of bank robbers.\nThe signals contain a long sequence of digits.\nYour team needs to use various digital signal processing techniques to analyze the signals and identify any patterns that may indicate the planning of a heist.\n\n#### Instructions\n\nYour task is to look for patterns in the long sequence of digits in the encrypted signal.\n\nThe technique you're going to use here is called the largest series product.\n\nLet's define a few terms, first.\n\n- **input**: the sequence of digits that you need to analyze\n- **series**: a sequence of adjacent digits (those that are next to each other) that is contained within the input\n- **span**: how many digits long each series is\n- **product**: what you get when you multiply numbers together\n\nLet's work through an example, with the input `\"63915\"`.\n\n- To form a series, take adjacent digits in the original input.\n- If you are working with a span of `3`, there will be three possible series:\n  - `\"639\"`\n  - `\"391\"`\n  - `\"915\"`\n- Then we need to calculate the product of each series:\n  - The product of the series `\"639\"` is 162 (`6 × 3 × 9 = 162`)\n  - The product of the series `\"391\"` is 27 (`3 × 9 × 1 = 27`)\n  - The product of the series `\"915\"` is 45 (`9 × 1 × 5 = 45`)\n- 162 is bigger than both 27 and 45, so the largest series product of `\"63915\"` is from the series `\"639\"`.\n  So the answer is **162**.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 18 个，见 code-practice/exercism-classic/largest-series-product/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "滑动窗口 / 连续子串"
+   ],
+   "difficulty": 0.45,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/largest-series-product",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 18
+  },
+  {
+   "id": "exercism-matching-brackets",
+   "stem": "【Exercism 经典编程练习：Matching Brackets】（主题：栈（括号匹配））\n\n#### Introduction\n\nYou're given the opportunity to write software for the Bracketeer™, an ancient but powerful mainframe.\nThe software that runs on it is written in a proprietary language.\nMuch of its syntax is familiar, but you notice _lots_ of brackets, braces and parentheses.\nDespite the Bracketeer™ being powerful, it lacks flexibility.\nIf the source code has any unbalanced brackets, braces or parentheses, the Bracketeer™ crashes and must be rebooted.\nTo avoid such a scenario, you start writing code that can verify that brackets, braces, and parentheses are balanced before attempting to run it on the Bracketeer™.\n\n#### Instructions\n\nGiven a string containing brackets `[]`, braces `{}`, parentheses `()`, or any combination thereof, verify that any and all pairs are matched and nested correctly.\nAny other characters should be ignored.\nFor example, `\"{what is (42)}?\"` is balanced and `\"[text}\"` is not.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 20 个，见 code-practice/exercism-classic/matching-brackets/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "栈（括号匹配）"
+   ],
+   "difficulty": 0.4,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/matching-brackets",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 20
+  },
+  {
+   "id": "exercism-list-ops",
+   "stem": "【Exercism 经典编程练习：List Ops】（主题：列表基本操作（不用内置函数））\n\n#### Instructions\n\nImplement basic list operations.\n\nIn functional languages list operations like `length`, `map`, and `reduce` are very common.\nImplement a series of basic list operations, without using existing functions.\n\nThe precise number and names of the operations to be implemented will be track dependent to avoid conflicts with existing names, but the general operations you will implement include:\n\n- `append` (_given two lists, add all items in the second list to the end of the first list_);\n- `concatenate` (_given a series of lists, combine all items in all lists into one flattened list_);\n- `filter` (_given a predicate and a list, return the list of all items for which `predicate(item)` is True_);\n- `length` (_given a list, return the total number of items within it_);\n- `map` (_given a function and a list, return the list of the results of applying `function(item)` on all items_);\n- `foldl` (_given a function, a list, and an initial accumulator, fold (reduce) each item into the accumulator from the left_);\n- `foldr` (_given a function, a list, and an initial accumulator, fold (reduce) each item into the accumulator from the right_);\n- `reverse` (_given a list, return a list with all the original items, but in reversed order_).\n\nNote, the ordering in which arguments are passed to the fold functions (`foldl`, `foldr`) is significant.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 29 个，见 code-practice/exercism-classic/list-ops/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "列表基本操作（不用内置函数）"
+   ],
+   "difficulty": 0.4,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/list-ops",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 29
+  },
+  {
+   "id": "exercism-linked-list",
+   "stem": "【Exercism 经典编程练习：Linked List】（主题：双向链表）\n\n#### Introduction\n\nYou are working on a project to develop a train scheduling system for a busy railway network.\n\nYou've been asked to develop a prototype for the train routes in the scheduling system.\nEach route consists of a sequence of train stations that a given train stops at.\n\n#### Instructions\n\nYour team has decided to use a doubly linked list to represent each train route in the schedule.\nEach station along the train's route will be represented by a node in the linked list.\n\nYou don't need to worry about arrival and departure times at the stations.\nEach station will simply be represented by a number.\n\nRoutes can be extended, adding stations to the beginning or end of a route.\nThey can also be shortened by removing stations from the beginning or the end of a route.\n\nSometimes a station gets closed down, and in that case the station needs to be removed from the route, even if it is not at the beginning or end of the route.\n\nThe size of a route is measured not by how far the train travels, but by how many stations it stops at.\n\n> **Note:** The linked list is a fundamental data structure in computer science, often used in the implementation of other data structures.\nAs the name suggests, it is a list of nodes that are linked together.\nIt is a list of \"nodes\", where each node links to its neighbor or neighbors.\nIn a **singly linked list** each node links only to the node that follows it.\nIn a **doubly linked list** each node links to both the node that comes before, as well as the node that comes after.\n\nIf you want to dig deeper into linked lists, check out [this article][intro-linked-list] that explains it using nice drawings.\n\n[intro-linked-list]: https://medium.com/basecs/whats-a-linked-list-anyway-part-1-d8b7e6508b9d",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 19 个，见 code-practice/exercism-classic/linked-list/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "双向链表"
+   ],
+   "difficulty": 0.5,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/linked-list",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 19
+  },
+  {
+   "id": "exercism-simple-linked-list",
+   "stem": "【Exercism 经典编程练习：Simple Linked List】（主题：单向链表 / 栈）\n\n#### Introduction\n\nYou work for a music streaming company.\n\nYou've been tasked with creating a playlist feature for your music player application.\n\n#### Instructions\n\nWrite a prototype of the music player application.\n\nFor the prototype, each song will simply be represented by a number.\nGiven a range of numbers (the song IDs), create a singly linked list.\n\nGiven a singly linked list, you should be able to reverse the list to play the songs in the opposite order.\n\n> **Note:** The linked list is a fundamental data structure in computer science, often used in the implementation of other data structures.\n\nThe simplest kind of linked list is a **singly** linked list.\nThat means that each element (or \"node\") contains data, along with something that points to the next node in the list.\n\nIf you want to dig deeper into linked lists, check out [this article][intro-linked-list] that explains it using nice drawings.\n\n[intro-linked-list]: https://medium.com/basecs/whats-a-linked-list-anyway-part-1-d8b7e6508b9d",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 29 个，见 code-practice/exercism-classic/simple-linked-list/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "单向链表 / 栈"
+   ],
+   "difficulty": 0.45,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/simple-linked-list",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 29
+  },
+  {
+   "id": "exercism-flatten-array",
+   "stem": "【Exercism 经典编程练习：Flatten Array】（主题：递归（嵌套列表展平））\n\n#### Introduction\n\nA shipment of emergency supplies has arrived, but there's a problem.\nTo protect from damage, the items — flashlights, first-aid kits, blankets — are packed inside boxes, and some of those boxes are nested several layers deep inside other boxes!\n\nTo be prepared for an emergency, everything must be easily accessible in one box.\nCan you unpack all the supplies and place them into a single box, so they're ready when needed most?\n\n#### Instructions\n\nTake a nested array of any depth and return a fully flattened array.\n\nNote that some language tracks may include null-like values in the input array, and the way these values are represented varies by track.\nSuch values should be excluded from the flattened array.\n\nAdditionally, the input may be of a different data type and contain different types, depending on the track.\n\nCheck the test suite for details.\n\n#### Example\n\ninput: `[1, [2, 6, null], [[null, [4]], 5]]`\n\noutput: `[1, 2, 6, 4, 5]`",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 15 个，见 code-practice/exercism-classic/flatten-array/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "递归（嵌套列表展平）"
+   ],
+   "difficulty": 0.35,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/flatten-array",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 15
+  },
+  {
+   "id": "exercism-binary-search",
+   "stem": "【Exercism 经典编程练习：Binary Search】（主题：二分查找）\n\n#### Introduction\n\nYou have stumbled upon a group of mathematicians who are also singer-songwriters.\nThey have written a song for each of their favorite numbers, and, as you can imagine, they have a lot of favorite numbers (like [0][zero] or [73][seventy-three] or [6174][kaprekars-constant]).\n\nYou are curious to hear the song for your favorite number, but with so many songs to wade through, finding the right song could take a while.\nFortunately, they have organized their songs in a playlist sorted by the title — which is simply the number that the song is about.\n\nYou realize that you can use a binary search algorithm to quickly find a song given the title.\n\n[zero]: https://en.wikipedia.org/wiki/0\n[seventy-three]: https://en.wikipedia.org/wiki/73_(number)\n[kaprekars-constant]: https://en.wikipedia.org/wiki/6174_(number)\n\n#### Instructions\n\nYour task is to implement a binary search algorithm.\n\nA binary search algorithm finds an item in a list by repeatedly splitting it in half, only keeping the half which contains the item we're looking for.\nIt allows us to quickly narrow down the possible locations of our item until we find it, or until we've eliminated all possible locations.\n\n> **Caution:** Binary search only works when a list has been sorted.\n\n\nThe algorithm looks like this:\n\n- Find the middle element of a _sorted_ list and compare it with the item we're looking for.\n- If the middle element is our item, then we're done!\n- If the middle element is greater than our item, we can eliminate that element and all the elements **after** it.\n- If the middle element is less than our item, we can eliminate that element and all the elements **before** it.\n- If every element of the list has been eliminated then the item is not in the list.\n- Otherwise, repeat the process on the part of the list that has not been eliminated.\n\nHere's an example:\n\nLet's say we're looking for the number 23 in the following sorted list: `[4, 8, 12, 16, 23, 28, 32]`.\n\n- We start by comparing 23 with the middle element, 16.\n- Since 23 is greater than 16, we can eliminate the left half of the list, leaving us with `[23, 28, 32]`.\n- We then compare 23 with the new middle element, 28.\n- Since 23 is less than 28, we can eliminate the right half of the list: `[23]`.\n- We've found our item.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 11 个，见 code-practice/exercism-classic/binary-search/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "二分查找"
+   ],
+   "difficulty": 0.4,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/binary-search",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 11
+  },
+  {
+   "id": "exercism-binary-search-tree",
+   "stem": "【Exercism 经典编程练习：Binary Search Tree】（主题：二叉搜索树）\n\n#### Instructions\n\nInsert and search for numbers in a binary tree.\n\nWhen we need to represent sorted data, an array does not make a good data structure.\n\nSay we have the array `[1, 3, 4, 5]`, and we add 2 to it so it becomes `[1, 3, 4, 5, 2]`.\nNow we must sort the entire array again!\nWe can improve on this by realizing that we only need to make space for the new item `[1, nil, 3, 4, 5]`, and then adding the item in the space we added.\nBut this still requires us to shift many elements down by one.\n\nBinary Search Trees, however, can operate on sorted data much more efficiently.\n\nA binary search tree consists of a series of connected nodes.\nEach node contains a piece of data (e.g. the number 3), a variable named `left`, and a variable named `right`.\nThe `left` and `right` variables point at `nil`, or other nodes.\nSince these other nodes in turn have other nodes beneath them, we say that the left and right variables are pointing at subtrees.\nAll data in the left subtree is less than or equal to the current node's data, and all data in the right subtree is greater than the current node's data.\n\nFor example, if we had a node containing the data 4, and we added the data 2, our tree would look like this:\n\n![A graph with root node 4 and a single child node 2.](https://assets.exercism.org/images/exercises/binary-search-tree/tree-4-2.svg)\n\n```text\n      4\n     /\n    2\n```\n\nIf we then added 6, it would look like this:\n\n![A graph with root node 4 and two child nodes 2 and 6.](https://assets.exercism.org/images/exercises/binary-search-tree/tree-4-2-6.svg)\n\n```text\n      4\n     / \\\n    2   6\n```\n\nIf we then added 3, it would look like this\n\n![A graph with root node 4, two child nodes 2 and 6, and a grandchild node 3.](https://assets.exercism.org/images/exercises/binary-search-tree/tree-4-2-6-3.svg)\n\n```text\n       4\n     /   \\\n    2     6\n     \\\n      3\n```\n\nAnd if we then added 1, 5, and 7, it would look like this\n\n![A graph with root node 4, two child nodes 2 and 6, and four grandchild nodes 1, 3, 5 and 7.](https://assets.exercism.org/images/exercises/binary-search-tree/tree-4-2-6-1-3-5-7.svg)\n\n```text\n          4\n        /   \\\n       /     \\\n      2       6\n     / \\     / \\\n    1   3   5   7\n```\n\n#### Credit\n\nThe images were created by [habere-et-dispertire][habere-et-dispertire] using [PGF/TikZ][pgf-tikz] by Till Tantau.\n\n[habere-et-dispertire]: https://exercism.org/profiles/habere-et-dispertire\n[pgf-tikz]: https://en.wikipedia.org/wiki/PGF/TikZ",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 10 个，见 code-practice/exercism-classic/binary-search-tree/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "二叉搜索树"
+   ],
+   "difficulty": 0.55,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/binary-search-tree",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 10
+  },
+  {
+   "id": "exercism-satellite",
+   "stem": "【Exercism 经典编程练习：Satellite】（主题：二叉树遍历（前序+中序还原树））\n\n#### Instructions\n\nImagine you need to transmit a binary tree to a satellite approaching Alpha Centauri and you have limited bandwidth.\nSince the tree has no repeating items it can be uniquely represented by its [pre-order and in-order traversals][wiki].\n\nWrite the software for the satellite to rebuild the tree from the traversals.\n\nA pre-order traversal reads the value of the current node before (hence \"pre\") reading the left subtree in pre-order.\nAfterwards the right subtree is read in pre-order.\n\nAn in-order traversal reads the left subtree in-order then the current node and finally the right subtree in-order.\nSo in order from left to right.\n\nFor example the pre-order traversal of this tree is [a, i, x, f, r].\nThe in-order traversal of this tree is [i, a, f, x, r].\n\n```text\n  a\n / \\\ni   x\n   / \\\n  f   r\n```\n\nNote: the first item in the pre-order traversal is always the root.\n\n[wiki]: https://en.wikipedia.org/wiki/Tree_traversal",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 9 个，见 code-practice/exercism-classic/satellite/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "二叉树遍历（前序+中序还原树）"
+   ],
+   "difficulty": 0.65,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/satellite",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 9
+  },
+  {
+   "id": "exercism-zipper",
+   "stem": "【Exercism 经典编程练习：Zipper】（主题：树的函数式游标（Zipper））\n\n#### Instructions\n\nCreating a zipper for a binary tree.\n\n[Zippers][zipper] are a purely functional way of navigating within a data structure and manipulating it.\nThey essentially contain a data structure and a pointer into that data structure (called the focus).\n\nFor example given a rose tree (where each node contains a value and a list of child nodes) a zipper might support these operations:\n\n- `from_tree` (get a zipper out of a rose tree, the focus is on the root node)\n- `to_tree` (get the rose tree out of the zipper)\n- `value` (get the value of the focus node)\n- `prev` (move the focus to the previous child of the same parent,\n  returns a new zipper)\n- `next` (move the focus to the next child of the same parent, returns a\n  new zipper)\n- `up` (move the focus to the parent, returns a new zipper)\n- `set_value` (set the value of the focus node, returns a new zipper)\n- `insert_before` (insert a new subtree before the focus node, it\n  becomes the `prev` of the focus node, returns a new zipper)\n- `insert_after` (insert a new subtree after the focus node, it becomes\n  the `next` of the focus node, returns a new zipper)\n- `delete` (removes the focus node and all subtrees, focus moves to the\n  `next` node if possible otherwise to the `prev` node if possible,\n  otherwise to the parent node, returns a new zipper)\n\n[zipper]: https://en.wikipedia.org/wiki/Zipper_%28data_structure%29",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 14 个，见 code-practice/exercism-classic/zipper/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "树的函数式游标（Zipper）"
+   ],
+   "difficulty": 0.75,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/zipper",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 14
+  },
+  {
+   "id": "exercism-circular-buffer",
+   "stem": "【Exercism 经典编程练习：Circular Buffer】（主题：循环队列 / 环形缓冲区）\n\n#### Instructions\n\nA circular buffer, cyclic buffer or ring buffer is a data structure that uses a single, fixed-size buffer as if it were connected end-to-end.\n\nA circular buffer first starts empty and of some predefined length.\nFor example, this is a 7-element buffer:\n\n```text\n[ ][ ][ ][ ][ ][ ][ ]\n```\n\nAssume that a 1 is written into the middle of the buffer (exact starting location does not matter in a circular buffer):\n\n```text\n[ ][ ][ ][1][ ][ ][ ]\n```\n\nThen assume that two more elements are added — 2 & 3 — which get appended after the 1:\n\n```text\n[ ][ ][ ][1][2][3][ ]\n```\n\nIf two elements are then removed from the buffer, the oldest values inside the buffer are removed.\nThe two elements removed, in this case, are 1 & 2, leaving the buffer with just a 3:\n\n```text\n[ ][ ][ ][ ][ ][3][ ]\n```\n\nIf the buffer has 7 elements then it is completely full:\n\n```text\n[5][6][7][8][9][3][4]\n```\n\nWhen the buffer is full an error will be raised, alerting the client that further writes are blocked until a slot becomes free.\n\nWhen the buffer is full, the client can opt to overwrite the oldest data with a forced write.\nIn this case, two more elements — A & B — are added and they overwrite the 3 & 4:\n\n```text\n[5][6][7][8][9][A][B]\n```\n\n3 & 4 have been replaced by A & B making 5 now the oldest data in the buffer.\nFinally, if two elements are removed then what would be returned is 5 & 6 yielding the buffer:\n\n```text\n[ ][ ][7][8][9][A][B]\n```\n\nBecause there is space available, if the client again uses overwrite to store C & D then the space where 5 & 6 were stored previously will be used not the location of 7 & 8.\n7 is still the oldest element and the buffer is once again full.\n\n```text\n[C][D][7][8][9][A][B]\n```",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 14 个，见 code-practice/exercism-classic/circular-buffer/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "循环队列 / 环形缓冲区"
+   ],
+   "difficulty": 0.55,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/circular-buffer",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 14
+  },
+  {
+   "id": "exercism-matrix",
+   "stem": "【Exercism 经典编程练习：Matrix】（主题：二维数组（矩阵行列读取））\n\n#### Instructions\n\nGiven a string representing a matrix of numbers, return the rows and columns of that matrix.\n\nSo given a string with embedded newlines like:\n\n```text\n9 8 7\n5 3 2\n6 6 7\n```\n\nrepresenting this matrix:\n\n```text\n    1  2  3\n  |---------\n1 | 9  8  7\n2 | 5  3  2\n3 | 6  6  7\n```\n\nyour code should be able to spit out:\n\n- A list of the rows, reading each row left-to-right while moving top-to-bottom across the rows,\n- A list of the columns, reading each column top-to-bottom while moving from left-to-right.\n\nThe rows for our example matrix:\n\n- 9, 8, 7\n- 5, 3, 2\n- 6, 6, 7\n\nAnd its columns:\n\n- 9, 5, 6\n- 8, 3, 6\n- 7, 2, 7",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 8 个，见 code-practice/exercism-classic/matrix/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "二维数组（矩阵行列读取）"
+   ],
+   "difficulty": 0.3,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/matrix",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 8
+  },
+  {
+   "id": "exercism-spiral-matrix",
+   "stem": "【Exercism 经典编程练习：Spiral Matrix】（主题：二维数组（螺旋填充））\n\n#### Introduction\n\nIn a small village near an ancient forest, there was a legend of a hidden treasure buried deep within the woods.\nDespite numerous attempts, no one had ever succeeded in finding it.\nThis was about to change, however, thanks to a young explorer named Elara.\nShe had discovered an old document containing instructions on how to locate the treasure.\nUsing these instructions, Elara was able to draw a map that revealed the path to the treasure.\n\nTo her surprise, the path followed a peculiar clockwise spiral.\nIt was no wonder no one had been able to find the treasure before!\nWith the map in hand, Elara embarks on her journey to uncover the hidden treasure.\n\n#### Instructions\n\nYour task is to return a square matrix of a given size.\n\nThe matrix should be filled with natural numbers, starting from 1 in the top-left corner, increasing in an inward, clockwise spiral order, like these examples:\n\n#### Examples\n\n#### Spiral matrix of size 3\n\n```text\n1 2 3\n8 9 4\n7 6 5\n```\n\n#### Spiral matrix of size 4\n\n```text\n 1  2  3 4\n12 13 14 5\n11 16 15 6\n10  9  8 7\n```",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 6 个，见 code-practice/exercism-classic/spiral-matrix/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "二维数组（螺旋填充）"
+   ],
+   "difficulty": 0.5,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/spiral-matrix",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 6
+  },
+  {
+   "id": "exercism-sublist",
+   "stem": "【Exercism 经典编程练习：Sublist】（主题：列表比较（子列表判定））\n\n#### Instructions\n\nGiven any two lists `A` and `B`, determine if:\n\n- List `A` is equal to list `B`; or\n- List `A` contains list `B` (`A` is a superlist of `B`); or\n- List `A` is contained by list `B` (`A` is a sublist of `B`); or\n- None of the above is true, thus lists `A` and `B` are unequal\n\nSpecifically, list `A` is equal to list `B` if both lists have the same values in the same order.\nList `A` is a superlist of `B` if `A` contains a contiguous sub-sequence of values equal to `B`.\nList `A` is a sublist of `B` if `B` contains a contiguous sub-sequence of values equal to `A`.\n\nExamples:\n\n- If `A = []` and `B = []` (both lists are empty), then `A` and `B` are equal\n- If `A = [1, 2, 3]` and `B = []`, then `A` is a superlist of `B`\n- If `A = []` and `B = [1, 2, 3]`, then `A` is a sublist of `B`\n- If `A = [1, 2, 3]` and `B = [1, 2, 3, 4, 5]`, then `A` is a sublist of `B`\n- If `A = [3, 4, 5]` and `B = [1, 2, 3, 4, 5]`, then `A` is a sublist of `B`\n- If `A = [3, 4]` and `B = [1, 2, 3, 4, 5]`, then `A` is a sublist of `B`\n- If `A = [1, 2, 3]` and `B = [1, 2, 3]`, then `A` and `B` are equal\n- If `A = [1, 2, 3, 4, 5]` and `B = [2, 3, 4]`, then `A` is a superlist of `B`\n- If `A = [1, 2, 4]` and `B = [1, 2, 3, 4, 5]`, then `A` and `B` are unequal\n- If `A = [1, 2, 3]` and `B = [1, 3, 2]`, then `A` and `B` are unequal",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 18 个，见 code-practice/exercism-classic/sublist/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "列表比较（子列表判定）"
+   ],
+   "difficulty": 0.4,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/sublist",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 18
+  },
+  {
+   "id": "exercism-pascals-triangle",
+   "stem": "【Exercism 经典编程练习：Pascal's Triangle】（主题：杨辉三角 / 递推）\n\n#### Introduction\n\nWith the weather being great, you're not looking forward to spending an hour in a classroom.\nAnnoyed, you enter the classroom, where you notice a strangely satisfying triangle shape on the blackboard.\nWhilst waiting for your math teacher to arrive, you can't help but notice some patterns in the triangle: the outer values are all ones, each subsequent row has one more value than its previous row and the triangle is symmetrical.\nWeird!\n\nNot long after you sit down, your teacher enters the room and explains that this triangle is the famous [Pascal's triangle][wikipedia].\n\nOver the next hour, your teacher reveals some amazing things hidden in this triangle:\n\n- It can be used to compute how many ways you can pick K elements from N values.\n- It contains the Fibonacci sequence.\n- If you color odd and even numbers differently, you get a beautiful pattern called the [Sierpiński triangle][wikipedia-sierpinski-triangle].\n\nThe teacher implores you and your classmates to look up other uses, and assures you that there are lots more!\nAt that moment, the school bell rings.\nYou realize that for the past hour, you were completely absorbed in learning about Pascal's triangle.\nYou quickly grab your laptop from your bag and go outside, ready to enjoy both the sunshine _and_ the wonders of Pascal's triangle.\n\n[wikipedia]: https://en.wikipedia.org/wiki/Pascal%27s_triangle\n[wikipedia-sierpinski-triangle]: https://en.wikipedia.org/wiki/Sierpi%C5%84ski_triangle\n\n#### Instructions\n\nYour task is to output the first N rows of Pascal's triangle.\n\n[Pascal's triangle][wikipedia] is a triangular array of positive integers.\n\nIn Pascal's triangle, the number of values in a row is equal to its row number (which starts at one).\nTherefore, the first row has one value, the second row has two values, and so on.\n\nThe first (topmost) row has a single value: `1`.\nSubsequent rows' values are computed by adding the numbers directly to the right and left of the current position in the previous row.\n\nIf the previous row does _not_ have a value to the left or right of the current position (which only happens for the leftmost and rightmost positions), treat that position's value as zero (effectively \"ignoring\" it in the summation).\n\n#### Example\n\nLet's look at the first 5 rows of Pascal's Triangle:\n\n```text\n    1\n   1 1\n  1 2 1\n 1 3 3 1\n1 4 6 4 1\n```\n\nThe topmost row has one value, which is `1`.\n\nThe leftmost and rightmost values have only one preceding position to consider, which is the position to its right respectively to its left.\nWith the topmost value being `1`, it follows from this that all the leftmost and rightmost values are also `1`.\n\nThe other values all have two positions to consider.\nFor example, the fifth row's (`1 4 6 4 1`) middle value is `6`, as the values to its left and right in the preceding row are `3` and `3`.\n\n[wikipedia]: https://en.wikipedia.org/wiki/Pascal%27s_triangle",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 8 个，见 code-practice/exercism-classic/pascals-triangle/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "杨辉三角 / 递推"
+   ],
+   "difficulty": 0.35,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/pascals-triangle",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 8
+  },
+  {
+   "id": "exercism-knapsack",
+   "stem": "【Exercism 经典编程练习：Knapsack】（主题：动态规划（0/1 背包））\n\n#### Introduction\n\nLhakpa is a [Sherpa][sherpa] mountain guide and porter.\nAfter months of careful planning, the expedition Lhakpa works for is about to leave.\nShe will be paid the value she carried to the base camp.\n\nIn front of her are many items, each with a value and weight.\nLhakpa would gladly take all of the items, but her knapsack can only hold so much weight.\n\n[sherpa]: https://en.wikipedia.org/wiki/Sherpa_people#Mountaineering\n\n#### Instructions\n\nYour task is to determine which items to take so that the total value of her selection is maximized, taking into account the knapsack's carrying capacity.\n\nItems will be represented as a list of items.\nEach item will have a weight and value.\nAll values given will be strictly positive.\nLhakpa can take only one of each item.\n\nFor example:\n\n```text\nItems: [\n  { \"weight\": 5, \"value\": 10 },\n  { \"weight\": 4, \"value\": 40 },\n  { \"weight\": 6, \"value\": 30 },\n  { \"weight\": 4, \"value\": 50 }\n]\n\nKnapsack Maximum Weight: 10\n```\n\nFor the above, the first item has weight 5 and value 10, the second item has weight 4 and value 40, and so on.\nIn this example, Lhakpa should take the second and fourth item to maximize her value, which, in this case, is 90.\nShe cannot get more than 90 as her knapsack has a weight limit of 10.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 8 个，见 code-practice/exercism-classic/knapsack/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "动态规划（0/1 背包）"
+   ],
+   "difficulty": 0.7,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/knapsack",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 8
+  },
+  {
+   "id": "exercism-change",
+   "stem": "【Exercism 经典编程练习：Change】（主题：动态规划（找零））\n\n#### Introduction\n\nIn the mystical village of Coinholt, you stand behind the counter of your bakery, arranging a fresh batch of pastries.\nThe door creaks open, and in walks Denara, a skilled merchant with a keen eye for quality goods.\nAfter a quick meal, she slides a shimmering coin across the counter, representing a value of 100 units.\n\nYou smile, taking the coin, and glance at the total cost of the meal: 88 units.\nThat means you need to return 12 units in change.\n\nDenara holds out her hand expectantly.\n\"Just give me the fewest coins,\" she says with a smile.\n\"My pouch is already full, and I don't want to risk losing them on the road.\"\n\nYou know you have a few options.\n\"We have Lumis (worth 10 units), Viras (worth 5 units), and Zenth (worth 2 units) available for change.\"\n\nYou quickly calculate the possibilities in your head:\n\n- one Lumis (1 × 10 units) + one Zenth (1 × 2 units) = 2 coins total\n- two Viras (2 × 5 units) + one Zenth (1 × 2 units) = 3 coins total\n- six Zenth (6 × 2 units) = 6 coins total\n\n\"The best choice is two coins: one Lumis and one Zenth,\" you say, handing her the change.\n\nDenara smiles, clearly impressed.\n\"As always, you've got it right.\"\n\n#### Instructions\n\nDetermine the fewest number of coins to give a customer so that the sum of their values equals the correct amount of change.\n\n#### Examples\n\n- An amount of 15 with available coin values [1, 5, 10, 25, 100] should return one coin of value 5 and one coin of value 10, or [5, 10].\n- An amount of 40 with available coin values [1, 5, 10, 25, 100] should return one coin of value 5, one coin of value 10, and one coin of value 25, or [5, 10, 25].",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 13 个，见 code-practice/exercism-classic/change/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "动态规划（找零）"
+   ],
+   "difficulty": 0.65,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/change",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 13
+  },
+  {
+   "id": "exercism-word-count",
+   "stem": "【Exercism 经典编程练习：Word Count】（主题：字符串 / 哈希计数）\n\n#### Introduction\n\nYou teach English as a foreign language to high school students.\n\nYou've decided to base your entire curriculum on TV shows.\nYou need to analyze which words are used, and how often they're repeated.\n\nThis will let you choose the simplest shows to start with, and to gradually increase the difficulty as time passes.\n\n#### Instructions\n\nYour task is to count how many times each word occurs in a subtitle of a drama.\n\nThe subtitles from these dramas use only ASCII characters.\n\nThe characters often speak in casual English, using contractions like _they're_ or _it's_.\nThough these contractions come from two words (e.g. _we are_), the contraction (_we're_) is considered a single word.\n\nWords can be separated by any form of punctuation (e.g. \":\", \"!\", or \"?\") or whitespace (e.g. \"\\t\", \"\\n\", or \" \").\nThe only punctuation that does not separate words is the apostrophe in contractions.\n\nNumbers are considered words.\nIf the subtitles say _It costs 100 dollars._ then _100_ will be its own word.\n\nWords are case insensitive.\nFor example, the word _you_ occurs three times in the following sentence:\n\n> You come back, you hear me? DO YOU HEAR ME?\n\nThe ordering of the word counts in the results doesn't matter.\n\nHere's an example that incorporates several of the elements discussed above:\n\n- simple words\n- contractions\n- numbers\n- case insensitive words\n- punctuation (including apostrophes) to separate words\n- different forms of whitespace to separate words\n\n`\"That's the password: 'PASSWORD 123'!\", cried the Special Agent.\\nSo I fled.`\n\nThe mapping for this subtitle would be:\n\n```text\n123: 1\nagent: 1\ncried: 1\nfled: 1\ni: 1\npassword: 2\nso: 1\nspecial: 1\nthat's: 1\nthe: 2\n```",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 15 个，见 code-practice/exercism-classic/word-count/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "字符串 / 哈希计数"
+   ],
+   "difficulty": 0.35,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/word-count",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 15
+  },
+  {
+   "id": "exercism-run-length-encoding",
+   "stem": "【Exercism 经典编程练习：Run-Length Encoding】（主题：字符串压缩（游程编码））\n\n#### Instructions\n\nImplement run-length encoding and decoding.\n\nRun-length encoding (RLE) is a simple form of data compression, where runs (consecutive data elements) are replaced by just one data value and count.\n\nFor example we can represent the original 53 characters with only 13.\n\n```text\n\"WWWWWWWWWWWWBWWWWWWWWWWWWBBBWWWWWWWWWWWWWWWWWWWWWWWWB\"  ->  \"12WB12W3B24WB\"\n```\n\nRLE allows the original data to be perfectly reconstructed from the compressed data, which makes it a lossless data compression.\n\n```text\n\"AABCCCDEEEE\"  ->  \"2AB3CD4E\"  ->  \"AABCCCDEEEE\"\n```\n\nFor simplicity, you can assume that the unencoded string will only contain the letters A through Z (either lower or upper case) and whitespace.\nThis way data to be encoded will never contain any numbers and numbers inside data to be decoded always represent the count for the following character.",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 13 个，见 code-practice/exercism-classic/run-length-encoding/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "字符串压缩（游程编码）"
+   ],
+   "difficulty": 0.4,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/run-length-encoding",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 13
+  },
+  {
+   "id": "exercism-luhn",
+   "stem": "【Exercism 经典编程练习：Luhn】（主题：校验算法（Luhn））\n\n#### Introduction\n\nAt the Global Verification Authority, you've just been entrusted with a critical assignment.\nAcross the city, from online purchases to secure logins, countless operations rely on the accuracy of numerical identifiers like credit card numbers, bank account numbers, transaction codes, and tracking IDs.\nThe Luhn algorithm is a simple checksum formula used to help identify mistyped numbers.\n\nA batch of identifiers has just arrived on your desk.\nAll of them must pass the Luhn test to ensure they're legitimate.\nIf any fail, they'll be flagged as invalid, preventing mistakes such as incorrect transactions or failed account verifications.\n\nCan you ensure this is done right? The integrity of many services depends on you.\n\n#### Instructions\n\nDetermine whether a number is valid according to the [Luhn formula][luhn].\n\nThe number will be provided as a string.\n\n#### Validating a number\n\nStrings of length 1 or less are not valid.\nSpaces are allowed in the input, but they should be stripped before checking.\nAll other non-digit characters are disallowed.\n\n#### Examples\n\n#### Valid credit card number\n\nThe number to be checked is `4539 3195 0343 6467`.\n\nThe first step of the Luhn algorithm is to start at the end of the number and double every second digit, beginning with the second digit from the right and moving left.\n\n```text\n4539 3195 0343 6467\n↑ ↑  ↑ ↑  ↑ ↑  ↑ ↑  (double these)\n```\n\nIf the result of doubling a digit is greater than 9, we subtract 9 from that result.\nWe end up with:\n\n```text\n8569 6195 0383 3437\n```\n\nFinally, we sum all digits.\nIf the sum is evenly divisible by 10, the original number is valid.\n\n```text\n8 + 5 + 6 + 9 + 6 + 1 + 9 + 5 + 0 + 3 + 8 + 3 + 3 + 4 + 3 + 7 = 80\n```\n\n80 is evenly divisible by 10, so number `4539 3195 0343 6467` is valid!\n\n#### Invalid Canadian SIN\n\nThe number to be checked is `066 123 478`.\n\nWe start at the end of the number and double every second digit, beginning with the second digit from the right and moving left.\n\n```text\n066 123 478\n ↑  ↑ ↑  ↑  (double these)\n```\n\nIf the result of doubling a digit is greater than 9, we subtract 9 from that result.\nWe end up with:\n\n```text\n036 226 458\n```\n\nWe sum the digits:\n\n```text\n0 + 3 + 6 + 2 + 2 + 6 + 4 + 5 + 8 = 36\n```\n\n36 is not evenly divisible by 10, so number `066 123 478` is not valid!\n\n[luhn]: https://en.wikipedia.org/wiki/Luhn_algorithm",
+   "qtype": "short",
+   "options": [],
+   "answer": "（编程题：编写程序实现上述要求；参考测试用例 22 个，见 code-practice/exercism-classic/luhn/canonical-data.json）",
+   "explanation": "",
+   "concepts": [
+    "数据结构与算法",
+    "编程练习",
+    "校验算法（Luhn）"
+   ],
+   "difficulty": 0.35,
+   "source": "Exercism problem-specifications（MIT License）",
+   "source_url": "https://github.com/exercism/problem-specifications/tree/main/exercises/luhn",
+   "license": "MIT",
+   "language": "en",
+   "origin": "imported",
+   "test_cases": 22
+  }
+ ]
+}

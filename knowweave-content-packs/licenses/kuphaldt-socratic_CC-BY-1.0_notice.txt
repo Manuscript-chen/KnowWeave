@@ -1,0 +1,7 @@
+Kuphaldt Socratic Electronics — digital question files (source archive selec). Copyright notices as found in the .tex source files:
+
+% Copyright 2003, Tony R. Kuphaldt, released under the Creative Commons Attribution License (v 1.0)
+% Copyright 2005, Tony R. Kuphaldt, released under the Creative Commons Attribution License (v 1.0)
+
+License text: Creative Commons Attribution 1.0 Generic — https://creativecommons.org/licenses/by/1.0/
+Project page: https://www.ibiblio.org/kuphaldt/socratic/socratic.html

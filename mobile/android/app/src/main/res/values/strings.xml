@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">知络 KnowWeave</string>
+    <string name="title_activity_main">知络 KnowWeave</string>
+    <string name="package_name">ai.knowweave.app</string>
+    <string name="custom_url_scheme">ai.knowweave.app</string>
+</resources>

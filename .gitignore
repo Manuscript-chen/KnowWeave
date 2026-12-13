@@ -30,6 +30,10 @@ mobile/android/app/build/
 mobile/android/.idea/
 mobile/android/local.properties
 
+# === 构建派生资产（由 mobile/scripts/sync_web.mjs 自动生成校验，不重复入库） ===
+mobile/www/
+mobile/android/app/src/main/assets/public/
+
 # === 大体积安装包与本地运行产物 ===
 dist/
 *.exe

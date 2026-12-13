@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-motion="2" data-skin="atelier" data-palette="amber">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#F6F2E9">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>知络 KnowWeave · 学习工作台</title>
+  <link rel="icon" href="/assets/favicon.ico?v=15" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='8' fill='%23121626' stroke='%232D3552' stroke-width='1.6'/%3E%3Cg transform='translate(16 16)' fill='none' stroke='%23F4F6FB' stroke-width='2.25' stroke-linecap='round'%3E%3Cellipse rx='9.8' ry='4.3'/%3E%3Cellipse rx='9.8' ry='4.3' transform='rotate(60)'/%3E%3Cellipse rx='9.8' ry='4.3' transform='rotate(120)'/%3E%3Ccircle r='3.0' fill='%235B6CF2' stroke='none'/%3E%3Ccircle r='1.4' fill='%23F8FAFF' stroke='none'/%3E%3C/g%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/vendor/fonts/fonts.css?v=84">
+  <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/assets/vendor/hljs/github.css" id="hljsLight">
+  <link rel="stylesheet" href="/assets/vendor/hljs/github-dark.css" id="hljsDark" disabled>
+  <link rel="stylesheet" href="/assets/css/app.css?v=89">
+  <link rel="stylesheet" href="/assets/css/spiro.css?v=84">
+  <link rel="stylesheet" href="/assets/css/skins.css?v=85">
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        var skinBgMap = {
+          classic: { light: '#F9F9F6', dark: '#12141B' },
+          pure: { light: '#FAFAFA', dark: '#0B0C0F' },
+          atelier: { light: '#F6F2E9', dark: '#15120F' }
+        };
+        var raw = (window.KnowWeaveNative && window.KnowWeaveNative.getItem && window.KnowWeaveNative.getItem('kw_local_prefs_v1')) || localStorage.getItem('kw_local_prefs_v1');
+        var p = raw ? JSON.parse(raw) : null;
+        var ap = (p && p.appearance) || {};
+        if (ap.theme === 'light' || ap.theme === 'dark') {
+          root.dataset.theme = ap.theme;
+          var hl = document.getElementById('hljsLight');
+          var hd = document.getElementById('hljsDark');
+          if (hl && hd) { hl.disabled = ap.theme === 'dark'; hd.disabled = ap.theme !== 'dark'; }
+        }
+        root.dataset.palette = ap.palette || 'amber';
+        var effSkin = (ap.ui_skin && skinBgMap[ap.ui_skin]) ? ap.ui_skin : 'atelier';
+        root.dataset.skin = effSkin;
+        if (ap.guide_style) root.dataset.guideStyle = ap.guide_style;
+        if (ap.button_style) root.dataset.btnStyle = ap.button_style;
+        if (ap.font_body) root.dataset.font = ap.font_body;
+        var urlLang = '';
+        try { urlLang = new URLSearchParams(window.location.search).get('lang') || ''; } catch (e2) {}
+        var savedLang = '';
+        try { savedLang = localStorage.getItem('kw_ui_lang_v1') || ''; } catch (e3) {}
+        var rawLang = urlLang || savedLang || ap.language || '';
+        if (rawLang) {
+          var l = String(rawLang).toLowerCase();
+          var nl = l.indexOf('en') === 0 ? 'en' : (l.indexOf('ja') === 0 || l === 'jp') ? 'ja' : 'zh-CN';
+          root.lang = nl;
+          root.dataset.lang = nl;
+        }
+        var effTheme = root.dataset.theme === 'dark' ? 'dark' : 'light';
+        var effBg = (skinBgMap[effSkin] && skinBgMap[effSkin][effTheme]) || (effTheme === 'dark' ? '#15120F' : '#F6F2E9');
+        var mt2 = document.querySelector('meta[name="theme-color"]');
+        if (mt2) mt2.content = effBg;
+        if (window.KnowWeaveNative && typeof window.KnowWeaveNative.setSystemBars === 'function') {
+          window.KnowWeaveNative.setSystemBars(effBg, effTheme === 'dark');
+        }
+        if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+          window.chrome.webview.postMessage({
+            type: 'kw_theme',
+            theme: effTheme,
+            bg: effBg,
+            ink: effTheme === 'dark' ? '#C2B6A6' : '#5F5447',
+            line: effTheme === 'dark' ? '#2B251F' : '#E2DACB'
+          });
+        }
+        if (ap.palette === 'custom' && ap.custom_accent && /^#[0-9a-fA-F]{3,8}$/.test(ap.custom_accent.trim())) {
+          var hex = ap.custom_accent.trim();
+          root.style.setProperty('--accent', hex);
+          root.style.setProperty('--accent-soft', 'color-mix(in srgb, ' + hex + ' 16%, transparent)');
+          var h = hex.replace('#', '');
+          var cr = h.length <= 4 ? parseInt(h[0] + h[0], 16) : parseInt(h.slice(0, 2), 16);
+          var cg = h.length <= 4 ? parseInt(h[1] + h[1], 16) : parseInt(h.slice(2, 4), 16);
+          var cb = h.length <= 4 ? parseInt(h[2] + h[2], 16) : parseInt(h.slice(4, 6), 16);
+          var lin = function (c) { var s = (c || 0) / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+          var lum = 0.2126 * lin(cr) + 0.7152 * lin(cg) + 0.0722 * lin(cb);
+          root.style.setProperty('--accent-ink', lum > 0.179 ? '#0B0E17' : '#FFFFFF');
+        }
+        if (ap.motion !== undefined) root.dataset.motion = String(ap.motion);
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    /* 输入法合成保护：中文/日文输入法选词时按回车只确认候选词，不触发任何「回车发送 / 回车提交」逻辑。
+       在 window 捕获阶段拦截，覆盖全站所有输入框（对话、笔记、题库、工坊等）。 */
+    (function () {
+      var lastCompositionEnd = 0;
+      window.addEventListener('compositionend', function () { lastCompositionEnd = Date.now(); }, true);
+      window.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter') return;
+        if (e.isComposing || e.keyCode === 229 || Date.now() - lastCompositionEnd < 40) {
+          e.stopImmediatePropagation();
+        }
+      }, true);
+    })();
+  </script>
+  <script defer src="/assets/vendor/katex/katex.min.js"></script>
+</head>
+<body>
+  <canvas id="shaderBg" aria-hidden="true"></canvas>
+
+  <div class="shell" id="shell" data-active-view="chat">
+    <div class="sb-backdrop" id="sbBackdrop"></div>
+    <!-- ==================== 1. 桌面统一分组侧栏（248px 展开 / 56px 收起，状态持久化）& 手机会话抽屉 ==================== -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sb-top">
+        <button type="button" class="brand kw-sb-brand-btn" id="btnRailBrand" title="知络 KnowWeave" data-tip="知络 · 今日">
+          <svg class="kw-brand-ico" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="25" height="25" rx="7" fill="#121626" stroke="#2D3552" stroke-width="1.4"/>
+            <g transform="translate(14,14)" stroke="#F4F6FB" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse rx="8.4" ry="3.7" stroke-width="1.9"/>
+              <ellipse rx="8.4" ry="3.7" transform="rotate(60)" stroke-width="1.9" stroke-opacity="0.9"/>
+              <ellipse rx="8.4" ry="3.7" transform="rotate(120)" stroke-width="1.9" stroke-opacity="0.9"/>
+              <circle r="2.6" fill="#5B6CF2" stroke="none"/>
+              <circle r="1.25" fill="#F8FAFF" stroke="none"/>
+            </g>
+          </svg>
+          <span class="brand-text" data-i18n="app.brand">知络</span>
+        </button>
+        <button type="button" class="icon-btn" id="btnCollapseSb" title="收起或展开侧栏 (Ctrl+B)" data-i18n-title="nav.collapse_tip" data-tip="展开 / 收起侧栏" aria-label="收起或展开侧栏">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="14" height="12" rx="2"/><line x1="7" y1="3" x2="7" y2="15"/></svg>
+        </button>
+      </div>
+
+      <!-- 桌面与手机抽屉共用一级目的地（今日推荐与对话独立清晰，图标 + 常驻文字） -->
+      <nav class="kw-sb-nav" id="mainNav" aria-label="主导航">
+        <button type="button" class="nav-btn active" data-view="daily" title="今日推荐与学习总览" data-i18n-title="nav.today" data-tip="今日推荐">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle class="nav-shape" cx="10" cy="10" r="3.4"/><path d="M10 2.2v2.2M10 15.6v2.2M2.2 10h2.2M15.6 10h2.2M4.5 4.5l1.6 1.6M13.9 13.9l1.6 1.6M15.5 4.5l-1.6 1.6M6.1 13.9l-1.6 1.6"/></svg>
+          <span data-i18n="nav.today">今日</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="chat" title="对话" data-i18n-title="nav.chat" data-tip="对话工作台">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path class="nav-shape" d="M4.2 4.2h11.6a1.8 1.8 0 0 1 1.8 1.8v6.2a1.8 1.8 0 0 1-1.8 1.8H8.2L4.2 16.8V14a1.8 1.8 0 0 1-1.8-1.8V6a1.8 1.8 0 0 1 1.8-1.8Z"/></svg>
+          <span data-i18n="nav.chat">对话</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="notes" title="笔记" data-i18n-title="nav.notes" data-tip="笔记">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect class="nav-shape" x="3.6" y="2.8" width="12.8" height="14.4" rx="2.2"/><line x1="7" y1="7" x2="13" y2="7"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="7" y1="13" x2="10.8" y2="13"/></svg>
+          <span data-i18n="nav.notes">笔记</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="graph" title="知识网" data-i18n-title="nav.graph" data-tip="知识网">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle class="nav-shape" cx="10" cy="5" r="2.1"/><circle class="nav-shape" cx="4.4" cy="14.8" r="2.1"/><circle class="nav-shape" cx="15.6" cy="14.8" r="2.1"/><path d="M8.8 6.8L5.6 13M11.2 6.8L14.4 13M6.6 14.8h6.8"/></svg>
+          <span data-i18n="nav.graph">知识网</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="learn" title="练习" data-i18n-title="nav.learn" data-tip="练习">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path class="nav-shape" d="M10 2.9L16.8 6.7 10 10.5 3.2 6.7 10 2.9Z"/><path d="M3.2 10.1L10 13.9l6.8-3.8" stroke-opacity="0.82"/><path d="M3.2 13.3L10 17.1l6.8-3.8" stroke-opacity="0.62"/></svg>
+          <span data-i18n="nav.learn">练习</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="studio" id="btnRailStudio" title="设置" data-i18n-title="nav.studio" data-tip="设置">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="3.5" y1="5.8" x2="16.5" y2="5.8"/><circle class="nav-shape" cx="7.5" cy="5.8" r="1.9"/><line x1="3.5" y1="10" x2="16.5" y2="10"/><circle class="nav-shape" cx="13" cy="10" r="1.9"/><line x1="3.5" y1="14.2" x2="16.5" y2="14.2"/><circle class="nav-shape" cx="8.8" cy="14.2" r="1.9"/></svg>
+          <span data-i18n="nav.studio">设置</span>
+        </button>
+      </nav>
+
+      <div class="kw-sb-divider hide-on-mobile"></div>
+
+      <div class="sb-new">
+        <div class="new-chat-group">
+          <button class="new-chat-main" id="btnNewChat" title="新开一段对话" data-i18n-title="nav.new_chat" data-tip="新开对话">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v10M3 8h10"/></svg>
+            <span data-i18n="nav.new_chat">新开对话</span>
+          </button>
+          <button class="new-chat-mode" id="btnNewModeMenu" title="选择开始对话的方式（导师 / 费曼 / 出题 / 精读）" data-i18n-title="nav.mode_tip" aria-label="选择对话方式">
+            <span class="new-chat-mode-lbl" data-i18n="nav.mode">方式</span>
+            <svg class="kw-fold-chev" width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sb-search">
+        <div class="search-box">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.8"/><path d="M10.8 10.8L14 14"/></svg>
+          <input id="sessionSearch" placeholder="搜历史对话，或按 Ctrl+K" data-i18n-placeholder="nav.search_ph" autocomplete="off">
+        </div>
+      </div>
+
+      <div class="sb-sessions" id="sessionList"></div>
+
+      <!-- 统一底栏：个人档案 + 浅/深切换 + 皮肤快切 -->
+      <div class="sb-foot kw-unified-sb-foot">
+        <button type="button" class="user-pill" id="btnUserPrefs" title="个人资料与外观" data-i18n-title="nav.profile_tip" data-tip="个人资料与外观" style="flex:1;min-width:0">
+          <div class="user-avatar" id="userAvatarSym"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="6.2" r="2.8"/><path d="M4.2 14.4c.9-2.2 2.7-3.3 4.8-3.3s3.9 1.1 4.8 3.3"/></svg></div>
+          <span id="userDisplayName" data-i18n="nav.learner" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">学习者</span>
+        </button>
+        <button type="button" class="icon-btn" id="btnSkinQuick" title="切换皮肤（纸墨 / 素白 / 书卷）" data-i18n-title="nav.skin_tip" data-tip="切换皮肤" aria-label="切换皮肤">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.8"/><circle cx="9" cy="9" r="2"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="btnThemeInvert" title="浅色 / 深色" data-i18n-title="nav.theme_tip" data-tip="切换浅色 / 深色" aria-label="切换浅色或深色">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="9" cy="9" r="6.4"/><path d="M9 2.6a6.4 6.4 0 0 1 0 12.8z" fill="currentColor"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- ==================== 主舞台 ==================== -->
+    <main class="stage" id="mainStage">
+      <!-- 1. 主界面（每日推荐 ⇄ 对话工作台一体化可互相转化） -->
+      <section class="view active" id="view-chat"></section>
+
+      <!-- 2. Obsidian 兼容笔记库 -->
+      <section class="view" id="view-notes"></section>
+
+      <!-- 3. WASM 知识网地图 -->
+      <section class="view" id="view-graph"></section>
+
+      <!-- 4. 学习计划 / FSRS 闪卡 / 题库与错题集 -->
+      <section class="view" id="view-learn"></section>
+
+      <!-- 4.2 资料广场（开放题库与学习资料下载中心） -->
+      <section class="view" id="view-store"></section>
+
+      <!-- 4.5 音视频网课学习工作台 (P2) -->
+      <section class="view" id="view-media"></section>
+
+      <!-- 5. Harness 工坊与用户设置（插件 / 工具 / 技能 / 人格 / 钩子 / 记忆实验室 / RAG / 模型 / 外观） -->
+      <section class="view" id="view-studio"></section>
+    </main>
+
+    <!-- ==================== 手机端底部导航（与桌面端 1:1 对齐：今日 / 对话 / 笔记 / 知识网 / 练习 / 设置） ==================== -->
+    <nav class="mobile-tabbar" id="mobileTabbar" aria-label="手机底部导航">
+      <button type="button" class="nav-btn active" data-view="daily">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle class="nav-shape" cx="10" cy="10" r="3.4"/><path d="M10 2.2v2.2M10 15.6v2.2M2.2 10h2.2M15.6 10h2.2M4.5 4.5l1.6 1.6M13.9 13.9l1.6 1.6M15.5 4.5l-1.6 1.6M6.1 13.9l-1.6 1.6"/></svg>
+        <span data-i18n="nav.today">今日</span>
+      </button>
+      <button type="button" class="nav-btn" data-view="chat">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path class="nav-shape" d="M3.6 5.2a2.2 2.2 0 0 1 2.2-2.2h8.4a2.2 2.2 0 0 1 2.2 2.2v6.6a2.2 2.2 0 0 1-2.2 2.2H8.4L4.4 17v-3h-.8a0 0 0 0 1 0 0V5.2Z"/></svg>
+        <span data-i18n="nav.chat">对话</span>
+      </button>
+      <button type="button" class="nav-btn" data-view="notes">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect class="nav-shape" x="3.6" y="2.8" width="12.8" height="14.4" rx="2.2"/><line x1="7" y1="7" x2="13" y2="7"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="7" y1="13" x2="10.8" y2="13"/></svg>
+        <span data-i18n="nav.notes">笔记</span>
+      </button>
+      <button type="button" class="nav-btn" data-view="graph">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle class="nav-shape" cx="10" cy="5" r="2.1"/><circle class="nav-shape" cx="4.4" cy="14.8" r="2.1"/><circle class="nav-shape" cx="15.6" cy="14.8" r="2.1"/><path d="M8.8 6.8L5.6 13M11.2 6.8L14.4 13M6.6 14.8h6.8"/></svg>
+        <span data-i18n="nav.graph">知识网</span>
+      </button>
+      <button type="button" class="nav-btn" data-view="learn">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path class="nav-shape" d="M10 2.9L16.8 6.7 10 10.5 3.2 6.7 10 2.9Z"/><path d="M3.2 10.1L10 13.9l6.8-3.8" stroke-opacity="0.82"/><path d="M3.2 13.3L10 17.1l6.8-3.8" stroke-opacity="0.62"/></svg>
+        <span data-i18n="nav.learn">练习</span>
+      </button>
+      <button type="button" class="nav-btn" data-view="studio">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><line x1="3.5" y1="5.8" x2="16.5" y2="5.8"/><circle class="nav-shape" cx="7.5" cy="5.8" r="1.9"/><line x1="3.5" y1="10" x2="16.5" y2="10"/><circle class="nav-shape" cx="13" cy="10" r="1.9"/><line x1="3.5" y1="14.2" x2="16.5" y2="14.2"/><circle class="nav-shape" cx="8.8" cy="14.2" r="1.9"/></svg>
+        <span data-i18n="nav.studio">设置</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- 通用弹窗（总结确认 / 新建插件 / 工具编辑器 / 命令面板） -->
+  <div class="modal-backdrop hidden" id="modalRoot"></div>
+  <div id="toastRoot"></div>
+
+  <script type="module" src="/assets/js/main.js?v=84"></script>
+</body>
+</html>
