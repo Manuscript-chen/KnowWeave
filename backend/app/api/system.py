@@ -1,11 +1,13 @@
 """系统 API：模型管理、任务路由、全局设置、用量统计。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from typing import Any
+
+from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import BaseModel, Field, ValidationError
 
 from .. import config, db
-from ..errors import AppError
+from ..errors import AppError, reraise_app_error
 from ..providers import registry
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -188,16 +190,16 @@ def get_budget():
 
 
 @router.put("/budget")
-def put_budget(changes: dict):
+def put_budget(changes: Any = Body(...)):
     if not isinstance(changes, dict):
-        raise HTTPException(422, "budget payload must be a JSON object")
+        raise AppError("ERR_INVALID_REQUEST", status_code=422)
     try:
         cfg_saved = registry.save_budget_config(changes)
     except ValidationError as exc:
         safe_errs = [{"loc": list(e.get("loc") or ()), "msg": str(e.get("msg") or ""), "type": str(e.get("type") or "")} for e in exc.errors()]
         raise HTTPException(422, safe_errs) from None
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from None
+        reraise_app_error(exc, status_code=422)
     return {
         "ok": True,
         "config": cfg_saved,
@@ -319,16 +321,16 @@ def get_preferences():
 
 
 @router.put("/preferences")
-def put_preferences(changes: dict):
+def put_preferences(changes: Any = Body(...)):
     import time
     if not isinstance(changes, dict):
-        raise HTTPException(422, "preferences payload must be a JSON object")
+        raise AppError("ERR_INVALID_REQUEST", status_code=422)
     cur = get_preferences()
     candidate: dict = {}
     for section, defaults in DEFAULT_USER_PREFS.items():
         inc = changes.get(section)
         if inc is not None and not isinstance(inc, dict):
-            raise HTTPException(422, f"{section} must be an object")
+            raise AppError("ERR_INVALID_PARAM", status_code=422, params={"field": section})
         candidate[section] = {**(cur.get(section) or defaults), **(inc or {})}
     if "rollover_hour" in changes:
         candidate["sprint_config"] = {**candidate["sprint_config"], "rollover_hour": changes["rollover_hour"]}
@@ -489,7 +491,7 @@ def save_mcp_server(body: dict):
         saved = mcp_client.save_server(body or {})
         return {"ok": True, "server": saved}
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        reraise_app_error(e, status_code=400)
 
 
 @router.delete("/mcp-servers/{server_id}")

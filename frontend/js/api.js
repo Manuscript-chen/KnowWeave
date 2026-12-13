@@ -559,8 +559,9 @@ export async function loadLanHints() {
 
 export async function probeLanKnowWeave(baseUrl, timeoutMs = 650) {
   const clean = normalizeBaseUrl(baseUrl);
+  const lang = getUiLang();
   if (!clean || (isNativeMobileShell() && isLoopbackUrl(clean))) {
-    return { ok: false, url: clean, error: '地址不太对' };
+    return { ok: false, url: clean, error: formatApiError({ error_code: 'ERR_LAN_ADDRESS_INVALID' }, lang) };
   }
   const t0 = performance.now();
   const ctrl = new AbortController();
@@ -576,7 +577,7 @@ export async function probeLanKnowWeave(baseUrl, timeoutMs = 650) {
       if (hd?.ok) {
         return { ok: true, url: clean, latencyMs: ms, serverName: 'KnowWeave-PC', counts: null };
       }
-      return { ok: false, url: clean, latencyMs: ms, error: '这台不是知络电脑' };
+      return { ok: false, url: clean, latencyMs: ms, error: formatApiError({ error_code: 'ERR_LAN_NOT_KNOWWEAVE' }, lang) };
     }
     const data = await res.json();
     if (data?.ok && (data?.app === 'knowweave' || data?.server_name)) {
@@ -590,9 +591,16 @@ export async function probeLanKnowWeave(baseUrl, timeoutMs = 650) {
         latencyMs: ms,
       };
     }
-    return { ok: false, url: clean, latencyMs: ms, error: '这台不是知络电脑' };
+    return { ok: false, url: clean, latencyMs: ms, error: formatApiError({ error_code: 'ERR_LAN_NOT_KNOWWEAVE' }, lang) };
   } catch (e) {
-    return { ok: false, url: clean, error: e?.name === 'AbortError' ? '找电脑超时了' : e?.message || '没连上' };
+    return {
+      ok: false,
+      url: clean,
+      error:
+        e?.name === 'AbortError'
+          ? formatApiError({ error_code: 'ERR_LAN_TIMEOUT' }, lang)
+          : e?.message || formatApiError({ error_code: 'ERR_LAN_UNREACHABLE' }, lang),
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -839,11 +847,19 @@ export async function discoverLanBackend({ onProgress, port = 8765 } = {}) {
 
 export async function testBackendHealth(baseUrl = getApiBase()) {
   const clean = normalizeBaseUrl(baseUrl);
+  const lang = getUiLang();
   if (isNativeMobileShell() && !clean) {
-    return { ok: false, unconfigured: true, error: '还没连电脑，点自动找电脑或粘贴电脑配对码就行' };
+    return {
+      ok: false,
+      unconfigured: true,
+      error: formatApiError({ error_code: 'ERR_LAN_UNPAIRED_HINT' }, lang),
+    };
   }
   if (isNativeMobileShell() && isLoopbackUrl(clean)) {
-    return { ok: false, error: '点一下自动找电脑，或者把电脑上的配对码贴过来就行' };
+    return {
+      ok: false,
+      error: formatApiError({ error_code: 'ERR_LAN_LOOPBACK_HINT' }, lang),
+    };
   }
   const url = (clean || '') + '/api/health';
   const t0 = performance.now();
@@ -856,15 +872,13 @@ export async function testBackendHealth(baseUrl = getApiBase()) {
     const data = await res.json();
     return { ok: Boolean(data?.ok), version: data?.version || '-', latencyMs: ms, url: clean || location.origin };
   } catch (e) {
+    const timeoutCode = isNativeMobileShell() ? 'ERR_LAN_TIMEOUT' : 'ERR_LOCAL_BACKEND_TIMEOUT';
     return {
       ok: false,
-      error: isNativeMobileShell()
-        ? e?.name === 'AbortError'
-          ? '连电脑超时了，看看是不是同一个 Wi-Fi、有没有开拦局域网的代理'
-          : e?.message || '暂时连不上这台电脑'
-        : e?.name === 'AbortError'
-          ? '连接本机后台服务超时了，请看看后台服务有没有正常启动'
-          : e?.message || '暂时连不上这台电脑的后台服务',
+      error:
+        e?.name === 'AbortError'
+          ? formatApiError({ error_code: timeoutCode }, lang)
+          : e?.message || formatApiError({ error_code: 'ERR_LAN_UNREACHABLE' }, lang),
     };
   } finally {
     clearTimeout(timer);
@@ -953,11 +967,9 @@ async function request(method, path, body, isForm = false) {
       if (offline !== undefined) return offline;
     }
     if (e?.name === 'AbortError') {
-      const timeoutErr = new Error(
-        isNativeMobileShell()
-          ? '连电脑超时了，看看手机和电脑是不是连着同一个 Wi-Fi，顺便关掉会拦局域网的代理'
-          : '请求本机后台服务超时了，请看看后台服务有没有正常响应'
-      );
+      const code = isNativeMobileShell() ? 'ERR_LAN_TIMEOUT' : 'ERR_LOCAL_BACKEND_TIMEOUT';
+      const timeoutErr = new Error(formatApiError({ error_code: code }, getUiLang()));
+      timeoutErr.errorCode = code;
       timeoutErr.isOffline = true;
       throw timeoutErr;
     }

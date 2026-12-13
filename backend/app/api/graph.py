@@ -6,6 +6,7 @@ import time
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from ..errors import error_payload, reraise_app_error
 from ..graph import auto_link, pyramid
 from ..graph import graph as g
 
@@ -42,14 +43,14 @@ def _mark_auto_sync_done() -> None:
 def _require_concept(cid: str) -> dict:
     c = g.get_concept(cid)
     if c is None:
-        raise HTTPException(404, f"概念不存在: {cid}")
+        raise HTTPException(404, detail=error_payload("ERR_GRAPH_CONCEPT_NOT_FOUND", {"id": cid}))
     return c
 
 
 def _require_link(lid: str) -> dict:
     l = g.get_link(lid)
     if l is None:
-        raise HTTPException(404, f"关系不存在: {lid}")
+        raise HTTPException(404, detail=error_payload("ERR_GRAPH_LINK_NOT_FOUND", {"id": lid}))
     return l
 
 
@@ -414,7 +415,7 @@ def update_concept(cid: str, body: ConceptPatch):
                 {"mastery": m_val, "status": st_val, "source": "api_concept_patch"},
             )
         except ValueError as e:
-            raise HTTPException(400, str(e)) from e
+            reraise_app_error(e, status_code=400)
     return g.update_concept(cid, patch)
 
 
@@ -464,7 +465,7 @@ def mastery(cid: str, body: MasteryIn):
             {"mastery": body.mastery, "status": body.status, "source": src, "reason": body.reason or ""},
         )
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/concepts/{cid}/events")
@@ -483,7 +484,7 @@ def add_concept_event(cid: str, body: ConceptEventIn):
     try:
         return g.record_concept_event(cid, body.event_type, payload)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.post("/concepts/event-by-name")
@@ -491,7 +492,7 @@ def add_concept_event_by_name(body: dict):
     name = str(body.get("name") or "").strip()
     etype = str(body.get("event_type") or "").strip()
     if not name or not etype:
-        raise HTTPException(400, "name 与 event_type 不能为空")
+        raise HTTPException(400, detail=error_payload("ERR_GRAPH_EVENT_PARAMS_REQUIRED"))
     res = g.record_event_by_name(name, etype, body.get("payload") or {})
     return {"ok": True, "matched": res is not None, "concept": res}
 

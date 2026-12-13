@@ -152,7 +152,8 @@ def get_effective_policy(
 
 def set_policy(name: str, policy: str) -> None:
     if policy not in ("auto", "ask", "deny"):
-        raise ValueError("policy 必须是 auto / ask / deny")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_TOOL_POLICY_INVALID", params={"policy": str(policy)})
     db.insert("tool_policies", {"tool": name, "policy": policy}, replace=True)
 
 
@@ -168,15 +169,16 @@ def _custom_rows(enabled_only: bool = False) -> list[dict]:
 
 def save_custom_tool(data: dict, name: str | None = None) -> dict:
     from .. import config
+    from ..errors import DomainValueError
     import re as _re
     tname = (name or data.get("name") or "").strip()
     if not _re.match(r"^[a-zA-Z][a-zA-Z0-9_]{1,40}$", tname):
-        raise ValueError("工具名称需为英文字母开头的 2–41 位字母数字下划线标识")
+        raise DomainValueError("ERR_TOOL_NAME_INVALID", params={"name": tname})
     if tname in _TOOLS:
-        raise ValueError(f"不能覆盖内置工具: {tname}")
+        raise DomainValueError("ERR_TOOL_BUILTIN_PROTECTED", params={"name": tname})
     kind = data.get("kind") or "sympy"
     if kind not in ("sympy", "http", "template"):
-        raise ValueError("自定义工具类型必须是 sympy / http / template")
+        raise DomainValueError("ERR_TOOL_KIND_INVALID", params={"kind": str(kind)})
     params = data.get("parameters") or {"type": "object", "properties": {"x": {"type": "string"}}, "required": []}
     defn = data.get("definition") or {}
     row = {
@@ -197,7 +199,8 @@ def save_custom_tool(data: dict, name: str | None = None) -> dict:
 
 def delete_custom_tool(name: str) -> None:
     if name in _TOOLS:
-        raise ValueError("内置工具不可删除，可将其策略设为 deny")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_TOOL_BUILTIN_DELETE_FORBIDDEN", params={"name": name})
     db.exec("DELETE FROM custom_tools WHERE name=?", (name,))
     db.exec("DELETE FROM tool_policies WHERE tool=?", (name,))
 
@@ -334,15 +337,16 @@ def _finalize_tool_output(name: str, raw_out: object, ctx: ToolContext) -> str:
 def read_tool_spill_chunk(spill_id: str, offset: int = 0, limit: int = 3200) -> dict:
     """按 spill_id 分段无损读取溢写存盘的工具输出（严格校验 spill_id 防目录穿越）。"""
     from . import diagnostics
+    from ..errors import DomainFileNotFoundError, DomainValueError
 
     sid = str(spill_id or "").strip()
     if not _VALID_SPILL_ID_RE.match(sid):
-        raise ValueError(f"无效的 spill_id：{sid!r}（仅允许 4–64 位字母、数字、下划线或短横线）")
+        raise DomainValueError("ERR_TOOL_SPILL_ID_INVALID", params={"spill_id": sid})
     start = max(0, int(offset or 0))
     span = min(6000, max(1, int(limit or 3200)))
     res = diagnostics.read_spill_output(sid, offset=start, limit=max(200, span))
     if res is None:
-        raise FileNotFoundError(f"未找到溢写记录：spill_id={sid}")
+        raise DomainFileNotFoundError("ERR_TOOL_SPILL_NOT_FOUND", params={"spill_id": sid})
     if len(res["chunk"]) > span:
         res["chunk"] = res["chunk"][:span]
         res["end"] = start + len(res["chunk"])

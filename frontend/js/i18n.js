@@ -4,6 +4,7 @@
  */
 
 import { EXACT_PHRASES, PATTERN_RULES } from './i18n_phrases.js?v=84';
+import { EXTRA_EXACT_PHRASES, EXTRA_PATTERN_RULES } from './i18n_ui_en.js?v=84';
 import {
   ERROR_MESSAGES,
   formatErrorCode as _formatErrorCode,
@@ -304,7 +305,7 @@ const DICTS = {
     'store.sort_cnt': 'Most Items',
     'store.sort_inst': 'Installed First',
     'store.empty': 'No matching packs under current filters. Click Reset Filters to view all.',
-    'chat.ctx_title': 'Context & Reasoning Depth',
+    'chat.ctx_title': 'Context & Reasoning',
     'chat.cache_hit': 'Cache Hit',
     'chat.cache_local': 'Local Hit',
     'chat.cache_prefix': 'Prefix Reused',
@@ -561,8 +562,10 @@ export function t(key, fallback = '') {
 }
 
 const CJK_RE = /[\u4e00-\u9fff]/;
-const NO_I18N_SELECTOR =
- '[data-no-i18n], code, pre, script, style, textarea, .prose, .vault-source, .qa-stem, .quiz-opt, .msg-body, .sess-title, .tree-file-name, .vsc-deck-stem, .cm-editor, .katex, .kw-mermaid-card, .kw-gtree-name';
+const NO_I18N_ATTR_SELECTOR =
+ '[data-no-i18n], code, pre, script, style, .prose, .vault-source, .qa-stem, .quiz-opt, .msg-body, .sess-title, .tree-file-name, .vsc-deck-stem, .cm-editor, .katex, .kw-mermaid-card, .kw-gtree-name';
+const NO_I18N_TEXT_SELECTOR = `textarea, ${NO_I18N_ATTR_SELECTOR}`;
+const ALL_PATTERN_RULE_GROUPS = [EXTRA_PATTERN_RULES, PATTERN_RULES];
 
 const _origTextMap = new WeakMap();
 const _lastTextMap = new WeakMap();
@@ -585,22 +588,36 @@ export function translateUiString(raw, lang = getUiLang()) {
  const trimmed = str.trim();
  if (!trimmed) return str;
 
- // 1. 精确短语匹配
- const exact = EXACT_PHRASES[trimmed];
- if (exact) return lead + exact[langIdx] + trail;
-
- // 2. 参数化正则模板匹配（捕获到的中文子词再递归翻译一次，如「圆反演网格（静止）」）
- for (let i = 0; i < PATTERN_RULES.length; i++) {
-  const [re, enFn, jaFn] = PATTERN_RULES[i];
-  const m = trimmed.match(re);
-  if (m) {
-   const translatedArgs = m.map((g, idx) => (idx === 0 || !g ? g : translateUiString(g, lang)));
-   const out = (langIdx === 1 ? jaFn : enFn)(...translatedArgs);
-   return lead + out + trail;
+ // 1. Modular EN UI extension exact phrases (keeps i18n_phrases.js frozen per ADR-0008)
+ const extraExact = EXTRA_EXACT_PHRASES[trimmed];
+ if (extraExact !== undefined) {
+  if (Array.isArray(extraExact)) {
+   const picked = extraExact[langIdx] || extraExact[0];
+   if (picked) return lead + picked + trail;
+  } else if (lang === 'en') {
+   return lead + extraExact + trail;
   }
  }
 
- // 3. 复合分隔标签（如「未开始 · 0%」或「编程与数据结构 / 数字电路与嵌入式」逐段匹配）
+ // 2. Frozen legacy exact phrase table
+ const exact = EXACT_PHRASES[trimmed];
+ if (exact) return lead + exact[langIdx] + trail;
+
+ // 3. Parameterized regex templates (modular extension rules first, then frozen legacy rules)
+ for (let g = 0; g < ALL_PATTERN_RULE_GROUPS.length; g++) {
+  const rules = ALL_PATTERN_RULE_GROUPS[g];
+  for (let i = 0; i < rules.length; i++) {
+   const [re, enFn, jaFn] = rules[i];
+   const m = trimmed.match(re);
+   if (m) {
+    const translatedArgs = m.map((grp, idx) => (idx === 0 || !grp ? grp : translateUiString(grp, lang)));
+    const fn = langIdx === 1 && jaFn ? jaFn : enFn;
+    return lead + fn(...translatedArgs) + trail;
+   }
+  }
+ }
+
+ // 5. Composite separator splitting (e.g. '未开始 · 0%', 'A / B')
  for (const sep of [' · ', ' / ']) {
   if (trimmed.includes(sep)) {
    const parts = trimmed.split(sep);
@@ -617,10 +634,10 @@ export function translateUiString(raw, lang = getUiLang()) {
  return str;
 }
 
-function _isProtectedNode(el) {
+function _isProtectedNode(el, selector) {
  if (!el || el.nodeType !== 1) return false;
  try {
-  return Boolean(el.closest(NO_I18N_SELECTOR));
+  return Boolean(el.closest(selector));
  } catch {
   return false;
  }
@@ -633,9 +650,9 @@ export function translateUiSubtree(root = typeof document !== 'undefined' ? docu
  const targetEl = root === document ? document.body : root;
  if (!targetEl) return;
 
- // 1. 翻译/还原元素属性（placeholder / title / aria-label）
+ // 1. Translate/restore attributes (placeholder / title / aria-label / data-tip; includes <textarea> attrs!)
  const processElementAttrs = (el) => {
-  if (!el || el.nodeType !== 1 || _isProtectedNode(el)) return;
+  if (!el || el.nodeType !== 1 || _isProtectedNode(el, NO_I18N_ATTR_SELECTOR)) return;
   let origMap = _origAttrMap.get(el);
   let lastMap = _lastAttrMap.get(el);
   for (let i = 0; i < I18N_ATTRS.length; i++) {
@@ -678,7 +695,7 @@ export function translateUiSubtree(root = typeof document !== 'undefined' ? docu
  let node;
  while ((node = walker.nextNode())) {
   const parent = node.parentElement;
-  if (!parent || _isProtectedNode(parent)) continue;
+  if (!parent || _isProtectedNode(parent, NO_I18N_TEXT_SELECTOR)) continue;
   const cur = node.nodeValue || '';
   if (!cur.trim()) continue;
   const lastApplied = _lastTextMap.get(node);

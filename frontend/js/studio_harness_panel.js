@@ -1,6 +1,6 @@
 /* 工坊子模块：Harness 扩展与知识库面板（插件 / 工具试运行 / 技能 / 人格 / 模板 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG） */
 import { api, isMobileUnconfigured } from './api.js?v=84';
-import { t, getUiLang } from './i18n.js?v=84';
+import { formatApiError, getUiLang, t } from './i18n.js?v=84';
 import { esc, toast, openModal, enhanceSelects } from './ui.js?v=84';
 import { renderMarkdown } from './markdown.js?v=84';
 import { MEM_PLAIN_LABELS } from './chat_view.js?v=84';
@@ -848,7 +848,20 @@ class _StudioHarnessPanel {
        close();
        if (sid) {
         const pr = await api.post(`/api/system/mcp-servers/${sid}/probe`, {});
-        toast(pr?.ok ? `MCP 已接通，发现 ${pr.tools_count} 个工具` : `已保存，但探测失败：${pr?.error || '请检查地址'}`, pr?.ok ? '✓' : '△', 3200);
+        const lang = getUiLang();
+        const isEn = lang === 'en';
+        const prErr = formatApiError(pr, lang) || pr?.error || '';
+        toast(
+         pr?.ok
+          ? isEn
+            ? `MCP connected — discovered ${pr.tools_count} tool(s)`
+            : `MCP 已接通，发现 ${pr.tools_count} 个工具`
+          : isEn
+            ? `Saved, but probe failed: ${prErr || 'Check endpoint'}`
+            : `已保存，但探测失败：${prErr || '请检查地址'}`,
+         pr?.ok ? '✓' : '△',
+         3200
+        );
        }
        await this.renderTools(box);
       } catch (err) {
@@ -864,7 +877,20 @@ class _StudioHarnessPanel {
     btn.disabled = true;
     try {
      const pr = await api.post(`/api/system/mcp-servers/${btn.dataset.probeMcp}/probe`, {});
-     toast(pr?.ok ? `探测成功，发现 ${pr.tools_count} 个工具（${pr.latency_ms}ms）` : `探测失败：${pr?.error || '无法连接'}`, pr?.ok ? '✓' : '△', 3000);
+     const lang = getUiLang();
+     const isEn = lang === 'en';
+     const prErr = formatApiError(pr, lang) || pr?.error || '';
+     toast(
+      pr?.ok
+       ? isEn
+         ? `Probe succeeded — ${pr.tools_count} tool(s) (${pr.latency_ms}ms)`
+         : `探测成功，发现 ${pr.tools_count} 个工具（${pr.latency_ms}ms）`
+       : isEn
+         ? `Probe failed: ${prErr || 'Unable to connect'}`
+         : `探测失败：${prErr || '无法连接'}`,
+      pr?.ok ? '✓' : '△',
+      3000
+     );
      await this.renderTools(box);
     } finally {
      btn.disabled = false;
@@ -1337,7 +1363,7 @@ class _StudioHarnessPanel {
    <div class="row-between" style="margin-bottom:16px;flex-wrap:wrap;gap:10px">
     <div>
      <h2 style="margin:0">笔记模板与斜杠快捷命令</h2>
-     <div class="tiny" style="margin-top:4px">所有笔记整理风格和聊天 <code class="mono">/命令</code> 均可在输入框中直接修改或新建，保存后立即在对话框生效。</div>
+     <div class="tiny" style="margin-top:4px">所有笔记整理风格和聊天 <code class="mono">${getUiLang() === 'en' ? '/command' : '/命令'}</code> 均可在输入框中直接修改或新建，保存后立即在对话框生效。</div>
     </div>
    </div>
 
@@ -1777,7 +1803,8 @@ class _StudioHarnessPanel {
     resBox.innerHTML = ['a', 'b']
      .map((side) => {
       const r = res[side];
-      const fbNote = r.fallback_reason ? `<div class="callout-box warning" style="margin:6px 0;font-size:12px">${esc(r.fallback_reason)}</div>` : '';
+      const fbText = (r.notice_code || r.error_code) ? formatApiError(r, getUiLang()) : (r.fallback_reason || '');
+      const fbNote = fbText ? `<div class="callout-box warning" style="margin:6px 0;font-size:12px">${esc(fbText)}</div>` : '';
       return `<div class="card" style="background:var(--bg-elev)">
        <div class="row-between"><b style="font-size:13px">${esc(r.strategy_name)}</b><span class="mono tiny">${r.context_tokens} ctx tok · ${r.latency_ms} ms</span></div>
        ${fbNote}
@@ -1832,8 +1859,9 @@ class _StudioHarnessPanel {
     if (!val) return;
     try {
      const r = await api.post('/api/memory/v6/ingest', { content: val });
-     if (r.fallback_reason) {
-      toast(r.fallback_reason, '△', 4600);
+     if (r.fallback_reason || r.notice_code) {
+      const fbMsg = (r.notice_code || r.error_code) ? formatApiError(r, getUiLang()) : r.fallback_reason;
+      toast(fbMsg, '△', 4600);
      }
      await this.renderMemLab(box);
     } catch (err) {

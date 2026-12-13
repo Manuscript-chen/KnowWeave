@@ -36,6 +36,8 @@ def _subtitle_result(
     *,
     companion_mode: str,
     notice: str,
+    notice_code: str = "",
+    params: dict[str, Any] | None = None,
     title: str = "",
     segments: list[dict[str, Any]] | None = None,
     protected_detected: bool = False,
@@ -48,6 +50,8 @@ def _subtitle_result(
         "protected_detected": protected_detected,
         "subtitle_url": subtitle_url,
         "notice": notice,
+        "notice_code": notice_code or (notice if notice.startswith("ERR_") else ""),
+        "params": dict(params) if params is not None else {},
     }
 
 
@@ -155,19 +159,16 @@ async def fetch_public_course_subtitles(
             return _subtitle_result(
                 companion_mode="split_companion",
                 protected_detected=True,
-                notice=(
-                    "检测到该课程页面需要登录或受权限保护；知络严格遵守合规原则，不破解视频源或绕过登录，"
-                    "已自动切换为「内置分屏浏览 + 本地实时听写/速记时间戳」伴学模式。"
-                ),
+                notice="ERR_MEDIA_PROTECTED_PAGE_FALLBACK",
+                notice_code="ERR_MEDIA_PROTECTED_PAGE_FALLBACK",
             )
 
         if resp.status_code >= 400:
             return _subtitle_result(
                 companion_mode="split_companion",
-                notice=(
-                    f"目标课程页面返回状态 {resp.status_code}，未能提取公开字幕；"
-                    "已建立分屏伴学工作台，可在观看原网页的同时使用本地实时听写或手动追加时间戳讲稿。"
-                ),
+                notice="ERR_MEDIA_HTTP_FALLBACK",
+                notice_code="ERR_MEDIA_HTTP_FALLBACK",
+                params={"status": resp.status_code},
             )
 
         body = _safe_body_text(resp)
@@ -181,7 +182,9 @@ async def fetch_public_course_subtitles(
                     companion_mode="public_subtitle",
                     segments=segs,
                     subtitle_url=final_url,
-                    notice=f"已合规提取公开字幕共 {len(segs)} 条时间轴片段。",
+                    notice="ERR_MEDIA_SUBTITLE_EXTRACTED",
+                    notice_code="ERR_MEDIA_SUBTITLE_EXTRACTED",
+                    params={"count": len(segs)},
                 )
 
         # 2) 公开 HTML 页面解析：先检查公开 <track> 与页面内显式时间戳讲稿，再判定是否为登录墙
@@ -216,7 +219,9 @@ async def fetch_public_course_subtitles(
                         title=page_title,
                         segments=segs,
                         subtitle_url=track_url,
-                        notice=f"已从公开字幕轨合规提取 {len(segs)} 条时间轴片段。",
+                        notice="ERR_MEDIA_SUBTITLE_TRACK_EXTRACTED",
+                        notice_code="ERR_MEDIA_SUBTITLE_TRACK_EXTRACTED",
+                        params={"count": len(segs)},
                     )
 
         # 2b) 公开页面正文中的显式 [mm:ss] 讲稿（优先于页眉登录弹窗判定）
@@ -229,7 +234,9 @@ async def fetch_public_course_subtitles(
                     title=page_title,
                     segments=segs,
                     subtitle_url=final_url,
-                    notice=f"已从公开讲稿文本合规提取 {len(segs)} 条时间轴片段。",
+                    notice="ERR_MEDIA_INLINE_TRANSCRIPT_EXTRACTED",
+                    notice_code="ERR_MEDIA_INLINE_TRANSCRIPT_EXTRACTED",
+                    params={"count": len(segs)},
                 )
 
         if parser.has_password_input:
@@ -237,20 +244,16 @@ async def fetch_public_course_subtitles(
                 companion_mode="split_companion",
                 title=page_title,
                 protected_detected=True,
-                notice=(
-                    "检测到该课程页面为登录保护/商业付费页面；知络不盗取或破解视频源，"
-                    "已为你打开分屏伴学工作台，可配合浏览器实时听写或手动时间戳速记持续积累讲稿。"
-                ),
+                notice="ERR_MEDIA_LOGIN_WALL_FALLBACK",
+                notice_code="ERR_MEDIA_LOGIN_WALL_FALLBACK",
             )
 
         # 3) 未发现公开字幕轨：合规降级为分屏伴学模式
         return _subtitle_result(
             companion_mode="split_companion",
             title=page_title,
-            notice=(
-                "该网页未提供免登录公开字幕轨；知络已为你切换至分屏伴学模式，"
-                "可在左侧打开原网页、右侧配合本地实时听写或手动时间戳速记积累带时间戳讲稿。"
-            ),
+            notice="ERR_MEDIA_NO_PUBLIC_TRACK_FALLBACK",
+            notice_code="ERR_MEDIA_NO_PUBLIC_TRACK_FALLBACK",
         )
 
 

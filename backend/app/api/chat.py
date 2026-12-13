@@ -5,10 +5,11 @@ import base64
 import json
 import re
 
-from fastapi import APIRouter, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Request, UploadFile
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
+from ..errors import AppError, DomainValueError, reraise_app_error
 from ..harness import agent, context as ctxeng, session_end, sessions
 from ..rag import ingest
 
@@ -58,14 +59,14 @@ def create_session(s: SessionIn):
 def get_session(sid: str):
     s = sessions.get_session(sid)
     if not s:
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     return s
 
 
 @router.put("/sessions/{sid}")
 def update_session(sid: str, s: SessionIn):
     if not sessions.get_session(sid):
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     ctxeng.invalidate(sid)
     d = s.model_dump(exclude_none=True)
     d.pop("reuse_existing", None)
@@ -365,7 +366,7 @@ def _build_session_logic_dag(sid: str) -> dict:
 
     s = sessions.get_session(sid)
     if not s:
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
 
     pl_info = pl_mod.get_plugin("knowledge-logic-dag") or {}
     plugin_enabled = bool(pl_info.get("enabled", 1))
@@ -1337,7 +1338,7 @@ async def carry_summary_to_session(sid: str, body: CarrySummaryIn):
 
     s = sessions.get_session(sid)
     if not s:
-        raise HTTPException(404, "目标会话不存在")
+        raise AppError("ERR_CHAT_TARGET_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
 
     topic_lbl = (body.focus_topic or s.get("title") or "本知识点").strip()
     summary_md = (body.summary_markdown or "").strip()
@@ -1485,7 +1486,7 @@ def branch_logic_to_new_session(sid: str, body: LogicBranchSessionIn):
 
     parent = sessions.get_session(sid)
     if not parent:
-        raise HTTPException(404, "源会话不存在")
+        raise AppError("ERR_CHAT_SOURCE_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
 
     dag = _build_session_logic_dag(sid)
     nodes = dag.get("nodes") or []
@@ -1570,9 +1571,9 @@ def link_existing_session(sid: str, body: LogicLinkSessionIn):
     s = sessions.get_session(sid)
     target = sessions.get_session(body.target_session_id)
     if not s or not target:
-        raise HTTPException(404, "待关联的会话不存在")
+        raise AppError("ERR_CHAT_LINK_SESSION_NOT_FOUND", status_code=404)
     if sid == body.target_session_id:
-        raise HTTPException(400, "不能将当前会话关联到自身")
+        raise AppError("ERR_CHAT_LINK_SELF", status_code=400)
 
     dag = _build_session_logic_dag(sid)
     nodes = [n for n in (dag.get("nodes") or []) if n["stage"] != "session_branch"]
@@ -1652,7 +1653,7 @@ def patch_session_logic_chain(sid: str, body: LogicDagPatchIn):
 
     s = sessions.get_session(sid)
     if not s:
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     s_meta = dict(s.get("meta") or {})
     st = dict(s_meta.get("logic_dag_state") or {})
     positions = dict(st.get("positions") or {})
@@ -1756,14 +1757,15 @@ async def upload_attachment(request: Request) -> dict:
     """解析聊天框拍照/图片上传或文档/代码文件上传（返回图片 DataURL 或抽取后的文本）。"""
     ctype = request.headers.get("content-type", "")
     if not ctype.startswith("multipart/form-data"):
-        raise HTTPException(400, "请通过 multipart/form-data 上传文件或图片")
+        raise AppError("ERR_CHAT_UPLOAD_MULTIPART_REQUIRED", status_code=400)
     form = await request.form()
     uploads = [v for key in ("file", "files") for v in form.getlist(key) if hasattr(v, "read") and hasattr(v, "filename")]
     if not uploads:
-        raise HTTPException(400, "未收到上传文件")
+        raise AppError("ERR_CHAT_UPLOAD_MISSING", status_code=400)
 
     items: list[dict] = []
     errors: list[dict] = []
+    first_exc: Exception | None = None
     for up in uploads:
         fname = ingest.safe_basename(up.filename) or "upload.bin"
         ext = ingest.file_ext(fname)
@@ -1771,9 +1773,9 @@ async def upload_attachment(request: Request) -> dict:
         try:
             data = await up.read(_MAX_UPLOAD_BYTES + 1)
             if len(data) > _MAX_UPLOAD_BYTES:
-                raise ValueError("单个附件上限为 16 MB")
+                raise DomainValueError("ERR_FILE_TOO_LARGE", status_code=400, params={"max_mb": 16})
             if not data:
-                raise ValueError("文件内容为空")
+                raise DomainValueError("ERR_CHAT_UPLOAD_EMPTY", status_code=400)
 
             if raw_mime.startswith("image/") or ext in _IMAGE_EXTS:
                 mime = raw_mime if raw_mime.startswith("image/") else _IMAGE_EXTS.get(ext, "image/png")
@@ -1810,14 +1812,33 @@ async def upload_attachment(request: Request) -> dict:
                     "text": full_txt[:32000],
                 })
             else:
-                raise ValueError(f"暂不支持的文件类型 {ext or raw_mime}（支持图片、PDF、DOCX、MD、TXT、CSV、JSON 及各类源码文件）")
+                raise DomainValueError(
+                    "ERR_CHAT_UPLOAD_TYPE_UNSUPPORTED",
+                    status_code=400,
+                    params={"format": ext or raw_mime},
+                )
         except ValueError as e:
-            errors.append({"filename": fname, "error": str(e)})
+            if first_exc is None:
+                first_exc = e
+            err_code = e.error_code if isinstance(e, AppError) else "ERR_INVALID_REQUEST"
+            err_params = dict(e.params) if isinstance(e, AppError) else {"reason": str(e)}
+            errors.append({
+                "filename": fname,
+                "error": err_code if isinstance(e, AppError) else str(e),
+                "error_code": err_code,
+                "params": err_params,
+            })
         finally:
             await up.close()
 
     if not items and errors:
-        raise HTTPException(400, errors[0]["error"])
+        if first_exc is not None:
+            reraise_app_error(first_exc, status_code=400)
+        raise AppError(
+            str(errors[0].get("error_code") or "ERR_INVALID_REQUEST"),
+            status_code=400,
+            params=errors[0].get("params") if isinstance(errors[0].get("params"), dict) else None,
+        )
     return {"items": items, "errors": errors}
 
 
@@ -1893,7 +1914,7 @@ def steer(run_id: str, body: SteerIn):
 def session_checkpoints(sid: str):
     from ..harness import checkpoints
     if not sessions.get_session(sid):
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     return {"session_id": sid, "by_run": checkpoints.list_session_checkpoints(sid)}
 
 
@@ -1950,7 +1971,7 @@ def drafts(status: str | None = "pending", session_id: str | None = None):
 def draft(did: str):
     d = session_end.get_draft(did)
     if not d:
-        raise HTTPException(404, "草稿不存在")
+        raise AppError("ERR_CHAT_DRAFT_NOT_FOUND", status_code=404, params={"draft_id": did})
     return d
 
 
@@ -1968,7 +1989,7 @@ def update_draft(did: str, body: AcceptIn):
     try:
         return session_end.update_draft(did, body.model_dump(exclude_none=True))
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.post("/drafts/{did}/restyle")
@@ -1976,7 +1997,7 @@ async def restyle_draft(did: str, body: EndIn):
     try:
         return await session_end.restyle_note_draft(did, body.style or "deep_logic")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.post("/drafts/{did}/accept")
@@ -1984,7 +2005,7 @@ async def accept(did: str, body: AcceptIn):
     try:
         return await session_end.accept_draft(did, body.model_dump(exclude_none=True))
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.post("/drafts/{did}/reject")
@@ -2016,7 +2037,7 @@ def update_message_highlights(mid: str, body: MessageHighlightsIn):
 
     m = sessions.get_message(mid)
     if not m:
-        raise HTTPException(404, "消息不存在")
+        raise AppError("ERR_CHAT_MESSAGE_NOT_FOUND", status_code=404, params={"message_id": mid})
     cleaned: list[dict] = []
     seen_txt: set[str] = set()
     for item in (body.highlights or [])[:30]:
@@ -2054,7 +2075,7 @@ def get_session_plan(sid: str):
     from ..harness import plan_state
 
     if not sessions.get_session(sid):
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     return {"session_id": sid, **plan_state.get_plan(sid)}
 
 
@@ -2064,7 +2085,7 @@ def put_session_plan(sid: str, body: PlanStateIn):
     from ..harness import plan_state
 
     if not sessions.get_session(sid):
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     try:
         plan = plan_state.set_plan(
             sid,
@@ -2073,7 +2094,7 @@ def put_session_plan(sid: str, body: PlanStateIn):
             collapsed=body.collapsed,
         )
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
     return {"session_id": sid, **plan}
 
 
@@ -2083,7 +2104,7 @@ def patch_session_plan_step(sid: str, step_id: str, body: PlanStepPatchIn):
     from ..harness import plan_state
 
     if not sessions.get_session(sid):
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     try:
         plan = plan_state.update_step(
             sid,
@@ -2094,7 +2115,7 @@ def patch_session_plan_step(sid: str, step_id: str, body: PlanStepPatchIn):
             auto_advance=body.auto_advance,
         )
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
     return {"session_id": sid, **plan}
 
 
@@ -2104,7 +2125,7 @@ def delete_session_plan(sid: str):
     from ..harness import plan_state
 
     if not sessions.get_session(sid):
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     return {"session_id": sid, **plan_state.clear_plan(sid)}
 
 
@@ -2114,11 +2135,11 @@ def restore_session_plan(sid: str, body: dict):
     from ..harness import plan_state
 
     if not sessions.get_session(sid):
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     try:
         plan = plan_state.restore_plan_from_payload(sid, body or {})
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
     return {"session_id": sid, **plan}
 
 
@@ -2129,7 +2150,7 @@ async def compact_session_history(sid: str):
 
     s = sessions.get_session(sid)
     if not s:
-        raise HTTPException(404, "会话不存在")
+        raise AppError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     rows = sessions.list_messages(sid)
     meta = dict(s.get("meta") or {})
     upto = meta.get("compacted_upto")

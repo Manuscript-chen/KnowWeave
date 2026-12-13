@@ -6,10 +6,11 @@ import json
 from datetime import date, timedelta
 from typing import Any, Callable
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..errors import AppError, reraise_app_error
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
 from ..util import truncate_tokens
@@ -23,9 +24,9 @@ def _call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     try:
         return fn(*args, **kwargs)
     except store.NoteNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        reraise_app_error(e, status_code=404, default_code="ERR_VAULT_NOTE_NOT_FOUND")
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        reraise_app_error(e, status_code=400, default_code="ERR_INVALID_REQUEST")
 
 
 class WriteIn(BaseModel):
@@ -159,7 +160,7 @@ def _emit_note_viewed_event(path: str, title: str = "") -> None:
 def read(path: str) -> dict:
     note = _call(store.read_note, path)
     if note is None:
-        raise HTTPException(status_code=404, detail=f"笔记不存在：{path}")
+        raise AppError("ERR_VAULT_NOTE_NOT_FOUND", status_code=404, params={"path": path})
     _emit_note_viewed_event(note.get("path") or path, note.get("title") or "")
     return note
 
@@ -450,19 +451,19 @@ class UnderstandSynthIn(BaseModel):
 @router.post("/understand/questions")
 async def understand_questions(body: UnderstandQsIn) -> dict:
     if body.path and store.is_private_path(body.path):
-        raise HTTPException(403, "该笔记位于私密文件夹中，按隐私保护策略禁止发送给 AI 理解分析")
+        raise AppError("ERR_PRIVATE_VAULT_ISOLATED", status_code=403, params={"path": body.path})
     title = (body.title or "").strip()
     content = (body.content or "").strip()
     if body.path and not content:
         note = _call(store.read_note, body.path)
         if not note:
-            raise HTTPException(404, f"笔记不存在：{body.path}")
+            raise AppError("ERR_VAULT_NOTE_NOT_FOUND", status_code=404, params={"path": body.path})
         if store.is_private_path(note.get("path")):
-            raise HTTPException(403, "该笔记位于私密文件夹中，按隐私保护策略禁止发送给 AI 理解分析")
+            raise AppError("ERR_PRIVATE_VAULT_ISOLATED", status_code=403, params={"path": str(note.get("path") or body.path)})
         title = title or note.get("title") or body.path
         content = note.get("body") or note.get("content") or ""
     if not content:
-        raise ValueError("笔记内容为空，无法出总结理解题")
+        raise AppError("ERR_NOTE_CONTENT_EMPTY", status_code=400)
     title = title or "当前笔记"
     from ..harness import assembler, expression
 
@@ -505,15 +506,15 @@ async def understand_questions(body: UnderstandQsIn) -> dict:
 @router.post("/understand/synthesize")
 async def understand_synthesize(body: UnderstandSynthIn) -> dict:
     if body.path and store.is_private_path(body.path):
-        raise HTTPException(403, "该笔记位于私密文件夹中，按隐私保护策略禁止发送给 AI 理解分析")
+        raise AppError("ERR_PRIVATE_VAULT_ISOLATED", status_code=403, params={"path": body.path})
     title = (body.title or "").strip()
     content = (body.content or "").strip()
     if body.path and not content:
         note = _call(store.read_note, body.path)
         if not note:
-            raise HTTPException(404, f"笔记不存在：{body.path}")
+            raise AppError("ERR_VAULT_NOTE_NOT_FOUND", status_code=404, params={"path": body.path})
         if store.is_private_path(note.get("path")):
-            raise HTTPException(403, "该笔记位于私密文件夹中，按隐私保护策略禁止发送给 AI 理解分析")
+            raise AppError("ERR_PRIVATE_VAULT_ISOLATED", status_code=403, params={"path": str(note.get("path") or body.path)})
         title = title or note.get("title") or body.path
         content = note.get("body") or note.get("content") or ""
     title = title or "学习梳理"

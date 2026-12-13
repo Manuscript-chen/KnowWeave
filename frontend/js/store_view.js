@@ -5,7 +5,7 @@
  * - 跨包按需挑题（select）与用户自有题库/资料导入，并预留远程目录索引地址扩展
  */
 import { api, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
-import { t } from './i18n.js?v=84';
+import { t, translateUiString } from './i18n.js?v=84';
 import { esc, toast, openModal, enhanceSelects } from './ui.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { renderMarkdown, renderInlineMath } from './markdown.js?v=84';
@@ -533,7 +533,7 @@ export class StoreController {
   const bannersHost = this.root.querySelector('#storeBannersHost');
   if (bannersHost) bannersHost.innerHTML = this._buildBannersHTML(d);
   const instTabBtn = this.root.querySelector('#storeTabSeg [data-st="installed"]');
-  if (instTabBtn) instTabBtn.textContent = `已下载 (${d.installed_count || 0})`;
+  if (instTabBtn) instTabBtn.textContent = `${t('store.tab_installed')} (${d.installed_count || 0})`;
   this.root.querySelectorAll('#storeTabSeg [data-st]').forEach((b) => {
    b.classList.toggle('on', b.dataset.st === this.tab);
   });
@@ -788,7 +788,7 @@ export class StoreController {
 
    <div class="kw-sc-meta">
     <span class="mono">${esc(countTxt)}${sizeTxt ? ` · ${esc(sizeTxt)}` : ''} · ${esc(LANG_LABELS[it.language] || it.language || '中文')}</span>
-    <span class="kw-sc-lic" title="${esc(`${it.license || ''}${it.attribution ? ` · ${it.attribution}` : ''}`)}">${esc(licShort)}${it.attribution ? ` · ${esc(String(it.attribution).slice(0, 26))}` : ''}</span>
+    <span class="kw-sc-lic" title="${esc(`${translateUiString(it.license || '')}${it.attribution ? ` · ${translateUiString(it.attribution)}` : ''}`)}">${esc(translateUiString(licShort))}${it.attribution ? ` · ${esc(translateUiString(String(it.attribution)).slice(0, 32))}` : ''}</span>
    </div>
 
    <div class="kw-sc-acts">
@@ -1087,7 +1087,7 @@ export class StoreController {
        : ''
      }
      <div class="kw-ms-submeta">
-      ${sizeTxt ? `<span class="kw-num">${esc(sizeTxt)}</span> · ` : ''}${esc(LANG_LABELS[it.language] || it.language || '中文')}${licShort ? ` · 许可 ${esc(licShort)}` : ''}
+      ${sizeTxt ? `<span class="kw-num">${esc(sizeTxt)}</span> · ` : ''}${esc(LANG_LABELS[it.language] || it.language || '中文')}${licShort ? ` · 许可 ${esc(translateUiString(licShort))}` : ''}
      </div>
      <div class="kw-ms-acts">
       ${

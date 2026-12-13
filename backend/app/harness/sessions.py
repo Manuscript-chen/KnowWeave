@@ -425,7 +425,8 @@ def fork_session(
     """
     src = get_session(sid)
     if not src:
-        raise ValueError("源会话不存在")
+        from ..errors import DomainNotFoundError
+        raise DomainNotFoundError("ERR_CHAT_SOURCE_SESSION_NOT_FOUND", params={"session_id": sid})
     fork_mode = mode or src["mode"]
     fork_settings = dict(src.get("settings") or {})
     # 绝不将源会话的本场免重复确认权限泄漏给分叉子会话

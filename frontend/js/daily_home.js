@@ -4,7 +4,7 @@
   - 数据全部复用 /api/learn/* 与 /api/graph/*，并支持离线缓存兜底
 */
 import { api, cacheGet, cacheSet, getApiBase, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
-import { getUiLang, t } from './i18n.js?v=84';
+import { getUiLang, t, translateUiString } from './i18n.js?v=84';
 import { hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
 import {
  autoDiscoverAndSyncLan,
@@ -707,7 +707,7 @@ export class DailyHomeController {
   const insightRecs = (recs || []).filter((r) => r.kind === 'insight');
   const parkingRecs = (recs || []).filter((r) => r.kind === 'parking');
   const topInsight = insights?.[0] || null;
-  const tutorTitle = this.app.tutorName || tx('AI 导师', 'AI Tutor', 'AI チューター');
+  const tutorTitle = translateUiString(this.app.tutorName || 'AI 导师');
   const trackCnt = (this.app.userTracks || []).length;
   const tracksExtra = trackCnt ? tx(` · ${trackCnt} 专题`, ` · ${trackCnt} tracks`, ` · ${trackCnt} テーマ`) : '';
   const showServerBtn = this.offline || isNativeMobileShell() || Boolean(localStorage.getItem('kw_api_base'));
@@ -1007,11 +1007,11 @@ export class DailyHomeController {
            `
            : `
             <div class="daily-hero-eyebrow-row">
-             <span class="daily-hero-kicker"><span>全新知识空间 · ${esc(tutorTitle)} 已连接</span></span>
+             <span class="daily-hero-kicker"><span>${esc(tx(`全新知识空间 · ${tutorTitle} 已连接`, `Fresh Workspace · ${tutorTitle} Ready`, `新しい学習空間 · ${tutorTitle} 接続済み`))}</span></span>
             </div>
             <h2 class="daily-hero-title">开启你的第一个学习主题</h2>
             <p class="muted daily-hero-desc">
-             先设定学习目标，让 ${esc(tutorTitle)} 自动拆解知识路径与每日计划。
+             ${esc(tx(`先设定学习目标，让 ${tutorTitle} 自动拆解知识路径与每日计划。`, `Set a study goal so ${tutorTitle} can map your learning path and daily plan.`, `学習目標を設定すると、${tutorTitle} が学習パスと今日の計画を自動で作成します。`))}
             </p>
             <div class="daily-hero-actions">
              <button type="button" class="btn sm primary daily-hero-cta-main" id="btnHeroInitGuide">

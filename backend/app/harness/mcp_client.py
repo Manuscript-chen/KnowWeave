@@ -64,11 +64,12 @@ def save_server(data: dict[str, Any]) -> dict[str, Any]:
     if not raw_id:
         slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name.lower()).strip("_")[:24]
         raw_id = slug if len(slug) >= 2 else f"mcp_{db.new_id()[:6]}"
+    from ..errors import DomainValueError
     if not _SERVER_ID_RE.match(raw_id):
-        raise ValueError("MCP 服务器 ID 需为 2–40 位字母、数字、下划线或连字符")
+        raise DomainValueError("ERR_MCP_SERVER_ID_INVALID")
     transport = str(data.get("transport") or "http").strip().lower()
     if transport not in ("http", "stdio"):
-        raise ValueError("传输方式仅支持 http 或 stdio")
+        raise DomainValueError("ERR_MCP_TRANSPORT_INVALID", params={"transport": transport})
 
     url = str(data.get("url") or "").strip()
     command = str(data.get("command") or "").strip()
@@ -83,10 +84,10 @@ def save_server(data: dict[str, Any]) -> dict[str, Any]:
     if transport == "http":
         p = urlparse(url)
         if p.scheme not in ("http", "https") or not p.netloc:
-            raise ValueError("HTTP 模式需要有效的 http:// 或 https:// 地址")
+            raise DomainValueError("ERR_MCP_HTTP_URL_INVALID")
     else:
         if not command:
-            raise ValueError("Stdio 模式需要填写可执行命令（如 npx 或 python）")
+            raise DomainValueError("ERR_MCP_STDIO_CMD_REQUIRED")
 
     rows = _load_raw_servers()
     existing = next((r for r in rows if r.get("id") == raw_id), None)
@@ -183,10 +184,12 @@ def _parse_jsonrpc_http_body(content_type: str, text: str) -> dict[str, Any]:
                     continue
         if last_obj:
             return last_obj
-        raise RuntimeError("MCP SSE 响应中未找到有效 JSON-RPC 结果")
+        from ..errors import DomainRuntimeError
+        raise DomainRuntimeError("ERR_MCP_SSE_INVALID")
     obj = json.loads(text)
     if not isinstance(obj, dict):
-        raise RuntimeError("MCP HTTP 响应格式无效")
+        from ..errors import DomainRuntimeError
+        raise DomainRuntimeError("ERR_MCP_HTTP_INVALID")
     return obj
 
 
@@ -199,7 +202,8 @@ async def _rpc_http(
 ) -> dict[str, Any]:
     url = str(srv.get("url") or "").strip()
     if not url:
-        raise RuntimeError("未配置 MCP HTTP 地址")
+        from ..errors import DomainRuntimeError
+        raise DomainRuntimeError("ERR_MCP_HTTP_URL_MISSING")
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -247,7 +251,7 @@ async def _read_stdio_response(proc: asyncio.subprocess.Process, target_id: int,
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
-            raise asyncio.TimeoutError("MCP Stdio 响应超时")
+            raise asyncio.TimeoutError("ERR_MCP_STDIO_TIMEOUT")
         raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
         if not raw_line:
             stderr_txt = ""
@@ -256,7 +260,8 @@ async def _read_stdio_response(proc: asyncio.subprocess.Process, target_id: int,
                     stderr_txt = (await asyncio.wait_for(proc.stderr.read(600), timeout=0.5)).decode("utf-8", errors="ignore").strip()
                 except Exception:  # noqa: BLE001
                     pass
-            raise RuntimeError(f"MCP 子进程已退出{('：' + stderr_txt) if stderr_txt else ''}")
+            from ..errors import DomainRuntimeError
+            raise DomainRuntimeError("ERR_MCP_STDIO_EXITED", params={"reason": stderr_txt or "eof"})
         line = raw_line.decode("utf-8", errors="ignore").strip()
         if not line.startswith("{"):
             continue
@@ -292,7 +297,8 @@ async def _rpc_stdio(
     cmd = str(srv.get("command") or "").strip()
     args = [str(x) for x in (srv.get("args") or [])]
     if not cmd:
-        raise RuntimeError("未配置 MCP Stdio 启动命令")
+        from ..errors import DomainRuntimeError
+        raise DomainRuntimeError("ERR_MCP_STDIO_CMD_MISSING")
     env = _sanitized_stdio_env()
     proc = await asyncio.create_subprocess_exec(
         cmd,
@@ -352,7 +358,13 @@ async def probe_server(server_id: str) -> dict[str, Any]:
     """连接指定 MCP 服务器，发现并缓存工具清单。"""
     srv = get_server(server_id)
     if not srv:
-        return {"ok": False, "error": f"未找到 MCP 服务器：{server_id}", "tools": []}
+        return {
+            "ok": False,
+            "error": "ERR_MCP_SERVER_NOT_FOUND",
+            "error_code": "ERR_MCP_SERVER_NOT_FOUND",
+            "params": {"server_id": server_id},
+            "tools": [],
+        }
     t0 = time.perf_counter()
     try:
         res = await _rpc(srv, "tools/list", {}, timeout=12.0)
@@ -421,13 +433,14 @@ def _format_mcp_content(result: dict[str, Any]) -> str:
 
 async def call_mcp_tool(full_name: str, arguments: dict[str, Any] | None = None) -> str:
     """调用 `mcp:<server_id>:<tool_name>` 对应的外部 MCP 工具。"""
+    from ..errors import DomainRuntimeError, DomainValueError
     parts = str(full_name or "").split(":", 2)
     if len(parts) != 3 or parts[0] != "mcp":
-        raise ValueError(f"非法的 MCP 工具名称：{full_name}")
+        raise DomainValueError("ERR_MCP_TOOL_NAME_INVALID", params={"name": full_name})
     _, server_id, tool_name = parts
     srv = get_server(server_id)
     if not srv or not srv.get("enabled", True):
-        raise RuntimeError(f"MCP 服务器未启用或不存在：{server_id}")
+        raise DomainRuntimeError("ERR_MCP_SERVER_UNAVAILABLE", params={"server_id": server_id})
     res = await _rpc(
         srv,
         "tools/call",

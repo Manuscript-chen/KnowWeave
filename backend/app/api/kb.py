@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import UploadFile
 
+from ..errors import AppError, DomainValueError, error_payload
 from ..rag import catalog, ingest, kb, verify
 
 router = APIRouter(prefix="/api/kb", tags=["kb"])
@@ -62,7 +63,7 @@ class BackfillIn(BaseModel):
 def _require_kb(kb_id: str) -> dict:
     item = kb.get_kb(kb_id)
     if not item:
-        raise HTTPException(404, "知识库不存在")
+        raise HTTPException(404, detail=error_payload("ERR_KB_NOT_FOUND", {"kb_id": kb_id}))
     return item
 
 
@@ -105,14 +106,14 @@ def create_kb(body: KBIn) -> dict:
 def get_chunk(chunk_id: str) -> dict:
     item = kb.get_chunk(chunk_id)
     if not item:
-        raise HTTPException(404, "切块不存在")
+        raise HTTPException(404, detail=error_payload("ERR_KB_CHUNK_NOT_FOUND", {"chunk_id": chunk_id}))
     return item
 
 
 @router.delete("/documents/{doc_id}")
 def delete_document(doc_id: str) -> dict:
     if not kb.delete_document(doc_id):
-        raise HTTPException(404, "文档不存在")
+        raise HTTPException(404, detail=error_payload("ERR_KB_DOCUMENT_NOT_FOUND", {"doc_id": doc_id}))
     try:
         from ..harness import context as _ctx
         _ctx.invalidate_all()
@@ -208,7 +209,7 @@ async def create_kb_from_notes() -> dict:
         if not store.is_isolated_path(n["path"])
     ]
     if not notes:
-        raise HTTPException(400, "笔记库当前为空，请先新建或导入笔记")
+        raise HTTPException(400, detail=error_payload("ERR_KB_VAULT_EMPTY"))
     existing = next((x for x in kb.list_kbs() if x["name"] == "我的笔记知识库"), None)
     target_kb = existing or kb.create_kb("我的笔记知识库", "由本地 Markdown 笔记库一键导入建立", allow_cloud=True, contextual=False)
     existing_titles = {d["title"] for d in kb.list_documents(target_kb["id"])}
@@ -340,7 +341,7 @@ async def add_document(kb_id: str, request: Request) -> dict:
         form = await request.form()
         uploads = [v for key in ("file", "files") for v in form.getlist(key) if isinstance(v, UploadFile)]
         if not uploads:
-            raise HTTPException(400, "未找到上传文件（字段名 file 或 files）")
+            raise HTTPException(400, detail=error_payload("ERR_KB_UPLOAD_MISSING"))
         title = form.get("title")
         source = form.get("source")
         title = title if isinstance(title, str) else ""
@@ -352,21 +353,39 @@ async def add_document(kb_id: str, request: Request) -> dict:
             try:
                 if kb._is_isolated_vault_source(fname) or kb._is_isolated_vault_source(source):
                     if len(uploads) == 1:
-                        raise HTTPException(403, "私密目录、内部目录或冲突副本内容禁止入库")
-                    errors.append({"filename": fname, "error": "私密目录、内部目录或冲突副本内容禁止入库"})
+                        raise HTTPException(403, detail=error_payload("ERR_PRIVATE_VAULT_ISOLATED", {"path": source or fname}))
+                    errors.append({
+                        "filename": fname,
+                        "error": "ERR_PRIVATE_VAULT_ISOLATED",
+                        "error_code": "ERR_PRIVATE_VAULT_ISOLATED",
+                        "params": {"path": source or fname},
+                    })
                     continue
                 data = await up.read(ingest.MAX_BYTES + 1)
                 if len(data) > ingest.MAX_BYTES:
-                    raise ValueError(f"文件过大（上限 {ingest.MAX_BYTES // (1024 * 1024)} MB）")
+                    raise DomainValueError(
+                        "ERR_FILE_TOO_LARGE",
+                        status_code=400,
+                        params={"max_mb": ingest.MAX_BYTES // (1024 * 1024)},
+                    )
                 docs.append(await kb.add_document(kb_id, title if len(uploads) == 1 else "", filename=fname,
                                                   data=data, source=source or fname))
             except ValueError as e:
-                errors.append({"filename": fname, "error": str(e)})
+                err_code = e.error_code if isinstance(e, AppError) else "ERR_INVALID_REQUEST"
+                err_params = dict(e.params) if isinstance(e, AppError) else {"reason": str(e)}
+                errors.append({
+                    "filename": fname,
+                    "error": err_code if isinstance(e, AppError) else str(e),
+                    "error_code": err_code,
+                    "params": err_params,
+                })
             finally:
                 await up.close()
         if len(uploads) == 1:
             if errors:
-                raise HTTPException(400, errors[0]["error"])
+                err_code = str(errors[0].get("error_code") or "ERR_INVALID_REQUEST")
+                err_params = errors[0].get("params") if isinstance(errors[0].get("params"), dict) else {}
+                raise HTTPException(400, detail=error_payload(err_code, err_params))
             try:
                 from ..graph.auto_link import sync_kb_to_graph
                 await sync_kb_to_graph(kb_id)
@@ -383,13 +402,13 @@ async def add_document(kb_id: str, request: Request) -> dict:
     try:
         payload = await request.json()
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(400, "请求体需为 multipart 文件上传或 JSON {title, text}") from e
+        raise HTTPException(400, detail=error_payload("ERR_KB_BODY_INVALID")) from e
     try:
         body = DocIn.model_validate(payload)
     except ValidationError as e:
         raise HTTPException(422, e.errors(include_url=False, include_context=False)) from e
     if kb._is_isolated_vault_source(body.source):
-        raise HTTPException(403, "私密目录、内部目录或冲突副本内容禁止入库")
+        raise HTTPException(403, detail=error_payload("ERR_PRIVATE_VAULT_ISOLATED", {"path": body.source}))
     doc_res = await kb.add_document(kb_id, body.title, text=body.text, source=body.source)
     try:
         from ..graph.auto_link import sync_kb_to_graph

@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from . import db
+from .errors import DomainValueError
 from .providers import registry
 
 log = logging.getLogger("kw.sync_crypto")
@@ -60,11 +61,20 @@ _PRIVATE_IPV4_RE = re.compile(
 )
 
 
-class EnvelopeVerificationError(ValueError):
+class EnvelopeVerificationError(DomainValueError):
     """AEAD 加密信封验签、防重放或协议头校验失败异常。"""
 
-    def __init__(self, message: str, *, reason_code: str = "aead_invalid") -> None:
-        super().__init__(message)
+    def __init__(
+        self,
+        error_code: str,
+        *,
+        reason_code: str = "aead_invalid",
+        status_code: int = 403,
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+    ) -> None:
+        code = error_code if str(error_code).startswith("ERR_") else "ERR_SYNC_ENVELOPE_INVALID"
+        super().__init__(code, status_code=status_code, params=params, detail=detail or error_code)
         self.reason_code = reason_code
 
 
@@ -365,7 +375,7 @@ def derive_passphrase_key(passphrase: str, namespace: str) -> bytes:
     """为外部云库/WebDAV 端到端加密信封派生 32 字节 AES-256-GCM 密钥（PBKDF2-HMAC-SHA256）。"""
     clean_pass = (passphrase or "").strip()
     if len(clean_pass) < 6:
-        raise ValueError("端到端加密口令至少需要 6 位字符")
+        raise DomainValueError("ERR_SYNC_PASSPHRASE_TOO_SHORT")
     salt = hashlib.sha256(f"knowweave:cloud_aead:v1:{namespace}".encode("utf-8")).digest()
     return hashlib.pbkdf2_hmac("sha256", clean_pass.encode("utf-8"), salt, 200_000, dklen=32)
 
@@ -435,72 +445,73 @@ def open_envelope(
 ) -> dict[str, Any]:
     """校验并解封 relay_protocol_v1 AES-256-GCM AEAD 加密信封（先核协议头/序号/时效，再做 AEAD 验签解密）。"""
     if not isinstance(envelope, dict):
-        raise EnvelopeVerificationError("无效的加密信封结构", reason_code="invalid_format")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_INVALID", reason_code="invalid_format")
     header = envelope.get("header")
     if not isinstance(header, dict):
-        raise EnvelopeVerificationError("缺少加密信封路由头", reason_code="invalid_format")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_HEADER_MISSING", reason_code="invalid_format")
 
     if header.get("protocol_version") != RELAY_PROTOCOL_VERSION:
-        raise EnvelopeVerificationError("不支持的中继信封协议版本", reason_code="protocol_mismatch")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_PROTOCOL_MISMATCH", reason_code="protocol_mismatch")
     if header.get("cipher") != AEAD_CIPHER:
-        raise EnvelopeVerificationError("不支持的加密算法套件", reason_code="cipher_mismatch")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_CIPHER_MISMATCH", reason_code="cipher_mismatch")
 
     sender_id = str(header.get("sender_device_id") or "")
     target_id = str(header.get("target_device_id") or "")
     if not sender_id or not target_id or not str(header.get("envelope_id") or ""):
-        raise EnvelopeVerificationError("加密信封路由头字段不完整", reason_code="invalid_format")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_HEADER_INCOMPLETE", reason_code="invalid_format")
     if expected_sender_device_id and not hmac.compare_digest(sender_id, expected_sender_device_id):
-        raise EnvelopeVerificationError("信封发送方设备标识不匹配", reason_code="sender_mismatch")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_SENDER_MISMATCH", reason_code="sender_mismatch")
     if expected_target_device_id and not hmac.compare_digest(target_id, expected_target_device_id):
-        raise EnvelopeVerificationError("信封目标设备标识不匹配", reason_code="target_mismatch")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_TARGET_MISMATCH", reason_code="target_mismatch")
 
     expected_key_id = compute_key_id(bytes(session_key))
     incoming_key_id = str(header.get("key_id") or "")
     if not hmac.compare_digest(incoming_key_id, expected_key_id):
-        raise EnvelopeVerificationError("会话密钥标识不匹配，请重新扫码配对", reason_code="key_id_mismatch")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_KEY_MISMATCH", reason_code="key_id_mismatch")
 
     seq = header.get("seq")
     if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
-        raise EnvelopeVerificationError("信封序号无效", reason_code="invalid_format")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_SEQ_INVALID", reason_code="invalid_format")
     if seq < min_seq:
         raise EnvelopeVerificationError(
-            f"检测到重放攻击：信封序号 {seq} 不满足严格单调递增要求（需 >= {min_seq}）",
+            "ERR_SYNC_ENVELOPE_REPLAY_SEQ",
             reason_code="replay_seq",
+            params={"seq": seq, "min_seq": min_seq},
         )
 
     ts = header.get("timestamp")
     ttl = header.get("ttl")
     if isinstance(ts, bool) or not isinstance(ts, int) or isinstance(ttl, bool) or not isinstance(ttl, int):
-        raise EnvelopeVerificationError("信封时间戳或 TTL 无效", reason_code="invalid_format")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_TIMESTAMP_INVALID", reason_code="invalid_format")
     if not (MIN_ENVELOPE_TTL_SEC <= ttl <= MAX_ENVELOPE_TTL_SEC):
-        raise EnvelopeVerificationError("信封 TTL 超出允许范围", reason_code="expired_ttl")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_TTL_OUT_OF_RANGE", reason_code="expired_ttl")
     if enforce_ttl:
         now_ts = int(time.time()) if now is None else int(now)
         if abs(now_ts - ts) > ttl:
-            raise EnvelopeVerificationError("加密信封已过期或时钟偏差过大", reason_code="expired_ttl")
+            raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_EXPIRED", reason_code="expired_ttl")
 
     try:
         nonce = b64u_decode(str(envelope.get("nonce") or ""))
         ciphertext = b64u_decode(str(envelope.get("ciphertext") or ""))
         mac = b64u_decode(str(envelope.get("mac") or ""))
     except ValueError as exc:
-        raise EnvelopeVerificationError("加密信封编码格式受损", reason_code="invalid_format") from exc
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_ENCODING_CORRUPT", reason_code="invalid_format") from exc
 
     if len(nonce) != GCM_NONCE_BYTES or len(mac) != GCM_TAG_BYTES:
-        raise EnvelopeVerificationError("加密信封 Nonce 或认证标签长度无效", reason_code="aead_tag_invalid")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_TAG_LENGTH_INVALID", reason_code="aead_tag_invalid")
 
     aad = canonical_header_aad(header)
     try:
         plaintext = AESGCM(bytes(session_key)).decrypt(nonce, ciphertext + mac, aad)
     except InvalidTag as exc:
-        raise EnvelopeVerificationError("加密信封验签失败：密文、标签或路由头已被篡改", reason_code="aead_tag_invalid") from exc
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_TAG_INVALID", reason_code="aead_tag_invalid") from exc
 
     try:
         decoded = json.loads(plaintext.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
-        raise EnvelopeVerificationError("加密信封明文载荷 JSON 解析失败", reason_code="invalid_format") from exc
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_JSON_INVALID", reason_code="invalid_format") from exc
     if not isinstance(decoded, dict):
-        raise EnvelopeVerificationError("加密信封载荷必须为 JSON 对象", reason_code="invalid_format")
+        raise EnvelopeVerificationError("ERR_SYNC_ENVELOPE_PAYLOAD_NOT_OBJECT", reason_code="invalid_format")
     return decoded
 
 
@@ -574,8 +585,9 @@ def verify_and_open_peer_envelope(
         session = get_peer_session(device_id)
         if not session:
             raise EnvelopeVerificationError(
-                "该设备尚未完成扫码密钥协商或会话已撤销，请重新扫码配对",
+                "ERR_SYNC_DEVICE_SESSION_MISSING",
                 reason_code="session_missing",
+                status_code=401,
             )
         min_seq = int(session.get("last_rx_seq") or 0) + 1
         opened = open_envelope(
@@ -589,7 +601,7 @@ def verify_and_open_peer_envelope(
         accepted_seq = int(envelope["header"]["seq"])
         sessions = db.get_setting(_AEAD_SESSIONS_SETTING_KEY, {})
         if not isinstance(sessions, dict) or device_id not in sessions:
-            raise EnvelopeVerificationError("设备会话已被撤销", reason_code="session_missing")
+            raise EnvelopeVerificationError("ERR_SYNC_DEVICE_SESSION_REVOKED", reason_code="session_missing", status_code=401)
         meta = dict(sessions[device_id])
         meta["last_rx_seq"] = max(int(meta.get("last_rx_seq") or 0), accepted_seq)
         meta["updated_at"] = db.now()

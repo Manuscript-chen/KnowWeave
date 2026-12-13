@@ -139,48 +139,67 @@ def is_project_edit_tool(tool_name: str | None) -> bool:
     return tn.endswith("_project_file") and tn.startswith(("edit_", "write_", "patch_", "delete_"))
 
 
-def check_sensitive_path(raw_path: str | Any) -> str | None:
-    """不可绕过的敏感路径硬墙检查：覆盖 .env / .env.* / secrets.json / secrets.dpapi / 私钥证书 / .git/** / .ssh/**。
-
-    同时校验原始路径段与 normpath 归一化段（大小写不敏感，防混合斜杠、Windows 尾随点/空格、NTFS 备用数据流 `:` 与中间 .git/.. 绕过）。
-    """
+def check_sensitive_path_detail(raw_path: str | Any) -> tuple[str, dict[str, Any]] | None:
+    """Return structured `(error_code, params)` when a path touches sensitive files/dirs."""
     import posixpath
 
     s = str(raw_path or "").strip()
     if not s:
         return None
     if "\x00" in s:
-        return "安全护栏拦截：路径包含非法空字节。"
+        return "ERR_PROJECT_PATH_NULL_BYTE", {}
     slashed = s.replace("\\", "/")
     candidates = [slashed, posixpath.normpath(slashed)]
     for cand in candidates:
         parts = [seg for seg in cand.split("/") if seg and seg != "."]
         for idx, seg in enumerate(parts):
-            # Windows NTFS 会静默剥离末尾点号与空格（如 `.env.`），并把 `:` 解释为 Alternate Data Stream（如 `.env::$DATA`）
             seg_low = seg.strip().lower()
             is_drive_prefix = idx == 0 and bool(re.match(r"^[a-z]:$", seg_low))
             if ":" in seg_low and not is_drive_prefix:
                 seg_ads_base = seg_low.split(":", 1)[0].rstrip(". ")
                 if seg_ads_base == ".git":
-                    return "安全护栏拦截：禁止访问版本库核心目录 `.git/**`。"
+                    return "ERR_PROJECT_SENSITIVE_GIT", {}
                 if seg_ads_base == ".ssh":
-                    return "安全护栏拦截：禁止访问 SSH 密钥目录 `.ssh/**`。"
+                    return "ERR_PROJECT_SENSITIVE_SSH", {}
                 if seg_ads_base == ".env" or seg_ads_base.startswith(".env."):
-                    return f"安全护栏拦截：禁止访问敏感环境配置文件 `{seg}`。"
-                return f"安全护栏拦截：禁止访问包含 NTFS 备用数据流（`:`）的路径 `{seg}`。"
+                    return "ERR_PROJECT_SENSITIVE_ENV", {"path": seg}
+                return "ERR_PROJECT_SENSITIVE_ADS", {"path": seg}
             seg_clean = seg_low.rstrip(". ")
             if not seg_clean:
                 continue
             if seg_clean == ".git" or seg_low == ".git":
-                return "安全护栏拦截：禁止访问版本库核心目录 `.git/**`。"
+                return "ERR_PROJECT_SENSITIVE_GIT", {}
             if seg_clean == ".ssh" or seg_low == ".ssh":
-                return "安全护栏拦截：禁止访问 SSH 密钥目录 `.ssh/**`。"
+                return "ERR_PROJECT_SENSITIVE_SSH", {}
             if seg_clean == ".env" or seg_clean.startswith(".env."):
-                return f"安全护栏拦截：禁止访问敏感环境配置文件 `{seg}`。"
+                return "ERR_PROJECT_SENSITIVE_ENV", {"path": seg}
             for pat in _SENSITIVE_PATH_PATTERNS:
                 if fnmatch.fnmatchcase(seg_clean, pat) or fnmatch.fnmatchcase(seg_low, pat):
-                    return f"安全护栏拦截：禁止通过工具访问敏感凭证或密钥文件 `{seg}`。"
+                    return "ERR_PROJECT_SENSITIVE_SECRET", {"path": seg}
     return None
+
+
+def check_sensitive_path(raw_path: str | Any) -> str | None:
+    """不可绕过的敏感路径硬墙检查：覆盖 .env / .env.* / secrets.json / secrets.dpapi / 私钥证书 / .git/** / .ssh/**。
+
+    Delegates path normalization & rule checks to `check_sensitive_path_detail()` so the hard security wall has a single source of truth.
+    """
+    hit = check_sensitive_path_detail(raw_path)
+    if not hit:
+        return None
+    code, params = hit
+    seg = str(params.get("path") or "")
+    if code == "ERR_PROJECT_PATH_NULL_BYTE":
+        return "安全护栏拦截：路径包含非法空字节。"
+    if code == "ERR_PROJECT_SENSITIVE_GIT":
+        return "安全护栏拦截：禁止访问版本库核心目录 `.git/**`。"
+    if code == "ERR_PROJECT_SENSITIVE_SSH":
+        return "安全护栏拦截：禁止访问 SSH 密钥目录 `.ssh/**`。"
+    if code == "ERR_PROJECT_SENSITIVE_ENV":
+        return f"安全护栏拦截：禁止访问敏感环境配置文件 `{seg}`。"
+    if code == "ERR_PROJECT_SENSITIVE_ADS":
+        return f"安全护栏拦截：禁止访问包含 NTFS 备用数据流（`:`）的路径 `{seg}`。"
+    return f"安全护栏拦截：禁止通过工具访问敏感凭证或密钥文件 `{seg}`。"
 
 
 def is_write_disk_tool(tool_name: str | None, args: dict[str, Any] | None = None) -> bool:
@@ -316,7 +335,8 @@ def save_rules(rules: list[dict[str, Any]]) -> list[dict[str, str]]:
         pat = str(r.get("pattern") or "").strip()[:120]
         act = str(r.get("action") or "").strip().lower()
         if not pat or act not in VALID_ACTIONS:
-            raise ValueError(f"无效权限规则：{r}（action 须为 allow / ask / deny）")
+            from ..errors import DomainValueError
+            raise DomainValueError("ERR_PERM_RULE_INVALID", params={"pattern": pat or str(r)})
         key = pat.lower()
         if key in seen:
             continue
@@ -330,7 +350,8 @@ def add_rule(pattern: str, action: str, note: str = "") -> list[dict[str, str]]:
     pat = str(pattern or "").strip()[:120]
     act = str(action or "").strip().lower()
     if not pat or act not in VALID_ACTIONS:
-        raise ValueError("pattern 不能为空且 action 须为 allow / ask / deny")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_PERM_RULE_PARAMS_INVALID")
     cur = [r for r in list_rules() if r["pattern"].lower() != pat.lower()]
     cur.append({"pattern": pat, "action": act, "note": str(note or "").strip()[:120]})
     return save_rules(cur)

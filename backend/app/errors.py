@@ -1,7 +1,7 @@
 """Structured English error codes and application exception base for KnowWeave."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NoReturn
 
 
 def coerce_error_code(
@@ -30,6 +30,52 @@ def error_payload(
         "error_code": code,
         "params": clean_params,
     }
+
+
+def notice_payload(
+    notice_code: str,
+    params: dict[str, Any] | None = None,
+    *,
+    message: str | None = None,
+    event_type: str = "notice",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a canonical structured SSE notice/status event payload with zero hardcoded prose."""
+    code = str(notice_code or "ERR_UNKNOWN").strip() or "ERR_UNKNOWN"
+    clean_params = dict(params) if params is not None else {}
+    out: dict[str, Any] = {
+        "type": event_type,
+        "notice_code": code,
+        "params": clean_params,
+        "message": message if message is not None else code,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def reraise_app_error(
+    exc: Exception,
+    *,
+    status_code: int | None = None,
+    default_code: str = "ERR_INVALID_REQUEST",
+    default_status: int = 400,
+) -> NoReturn:
+    """Re-raise an AppError preserving error_code/params, or wrap a plain exception into AppError."""
+    if isinstance(exc, AppError):
+        if status_code is not None and exc.status_code != status_code:
+            raise AppError(
+                exc.error_code,
+                status_code=status_code,
+                params=exc.params,
+                detail=exc.detail,
+                headers=exc.headers,
+            ) from None
+        raise exc
+    raw = str(exc).strip()
+    code, det = coerce_error_code(raw, default_code, detail=raw or default_code)
+    params = {"reason": raw} if (raw and code == default_code and not raw.startswith("ERR_")) else {}
+    raise AppError(code, status_code=status_code if status_code is not None else default_status, params=params, detail=det) from None
 
 
 class AppError(Exception):
@@ -110,17 +156,41 @@ class DomainRuntimeError(AppError, RuntimeError):
 class DomainOSError(AppError, OSError):
     """Structured OS-level domain error compatible with `except OSError`."""
 
-    def __new__(cls, error_code: str = "ERR_INTERNAL", *args, **kwargs):
-        msg = kwargs.get("detail") or error_code or "ERR_INTERNAL"
+    _default_code: str = "ERR_INTERNAL"
+    _default_status: int = 500
+
+    def __new__(cls, error_code: str | None = None, *args, **kwargs):
+        msg = kwargs.get("detail") or error_code or cls._default_code
         return OSError.__new__(cls, str(msg))
 
     def __init__(
         self,
-        error_code: str = "ERR_INTERNAL",
-        status_code: int = 500,
+        error_code: str | None = None,
+        status_code: int | None = None,
         params: dict[str, Any] | None = None,
         detail: str | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
-        code, det = coerce_error_code(error_code, "ERR_INTERNAL", detail=detail)
-        AppError.__init__(self, code, status_code=status_code, params=params, detail=det, headers=headers)
+        code, det = coerce_error_code(error_code or self._default_code, self._default_code, detail=detail)
+        AppError.__init__(
+            self,
+            code,
+            status_code=self._default_status if status_code is None else status_code,
+            params=params,
+            detail=det,
+            headers=headers,
+        )
+
+
+class DomainPermissionError(DomainOSError, PermissionError):
+    """Structured domain permission error compatible with `except PermissionError`."""
+
+    _default_code: str = "ERR_PERMISSION_DENIED"
+    _default_status: int = 403
+
+
+class DomainFileNotFoundError(DomainOSError, FileNotFoundError):
+    """Structured domain file-not-found error compatible with `except FileNotFoundError`."""
+
+    _default_code: str = "ERR_FILE_NOT_FOUND"
+    _default_status: int = 404

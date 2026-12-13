@@ -262,7 +262,8 @@ async def _build_summary_payload(session_id: str, style_id: str | None = None) -
     from .seed import settings
     s = sessions.get_session(session_id)
     if not s:
-        raise ValueError("会话不存在")
+        from ..errors import DomainNotFoundError
+        raise DomainNotFoundError("ERR_CHAT_SESSION_NOT_FOUND", params={"session_id": session_id})
     style = prompts.note_style(style_id or (s.get("settings") or {}).get("note_style") or settings().get("default_note_style"))
     msgs = [
         m for m in sessions.list_messages(session_id)
@@ -270,7 +271,8 @@ async def _build_summary_payload(session_id: str, style_id: str | None = None) -
         and (m.get("content") or ((m.get("meta") or {}).get("attachments")))
     ]
     if not msgs:
-        raise ValueError("会话还没有内容")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_CHAT_SESSION_EMPTY", params={"session_id": session_id})
     dialog = _build_dialog_with_attachments(msgs)
     sess_subj = str(s.get("topic") or s.get("title") or "").strip()
     assembled = assembler.build_scenario_prompt(
@@ -483,7 +485,8 @@ async def distill_session_handoff(
     """将源会话精炼为 ~300-420 字承接摘要，避免分叉或开启逻辑梳理新会话时浪费数千 token 上下文。"""
     s = sessions.get_session(session_id)
     if not s:
-        raise ValueError("源会话不存在")
+        from ..errors import DomainNotFoundError
+        raise DomainNotFoundError("ERR_CHAT_SOURCE_SESSION_NOT_FOUND", params={"session_id": session_id})
     raw_msgs = sessions.list_messages(session_id)
     msgs: list[dict] = []
     for m in raw_msgs:
@@ -625,13 +628,15 @@ async def create_message_draft(
 
     s = sessions.get_session(session_id)
     if not s:
-        raise ValueError("会话不存在")
+        from ..errors import DomainNotFoundError
+        raise DomainNotFoundError("ERR_CHAT_SESSION_NOT_FOUND", params={"session_id": session_id})
     clean_body = str(body or "").strip()
     if not clean_body and message_id:
         m = sessions.get_message(message_id)
         clean_body = str((m or {}).get("content") or "").strip()
     if not clean_body:
-        raise ValueError("解答内容为空，无法存入草稿箱")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_CHAT_DRAFT_BODY_EMPTY")
     clean_title = str(title or s.get("title") or "对话摘录").strip()
     if _BAD_CONCEPT_RE.search(clean_title) and len(clean_title) > 14:
         h1_m = re.search(r"(?m)^#{1,3}\s+(.+)$", clean_body)
@@ -714,11 +719,11 @@ async def restyle_note_draft(did: str, style_id: str | None = None) -> dict:
 
     d = get_draft(did)
     if not d or d["status"] != "pending":
-        raise ValueError("草稿不存在或已处理")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_CHAT_DRAFT_NOT_PENDING", params={"draft_id": did})
     if d.get("kind") != "note":
-        raise ValueError("该草稿不是笔记类型，请使用学习草稿箱入库接口")
-    if d.get("kind") != "note":
-        raise ValueError("仅笔记草稿支持切换写作体裁")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_CHAT_DRAFT_NOT_NOTE", params={"draft_id": did})
 
     target_style = prompts.note_style(style_id or "deep_logic")
     style_short = str(target_style["id"]).removeprefix("style:")
@@ -799,9 +804,11 @@ def update_draft(did: str, edits: dict | None = None) -> dict:
     """更新待确认草稿的标题、目录、正文与用户手动修改后的知识脉络关联（用于「先放草稿箱」持久化编辑）。"""
     d = get_draft(did)
     if not d or d["status"] != "pending":
-        raise ValueError("草稿不存在或已处理")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_CHAT_DRAFT_NOT_PENDING", params={"draft_id": did})
     if d.get("kind") != "note":
-        raise ValueError("该草稿不是笔记类型，请使用学习草稿箱入库接口")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_CHAT_DRAFT_NOT_NOTE", params={"draft_id": did})
     ed = edits or {}
     p = {**d["payload"]}
     for k in ("title", "body", "folder", "subject"):
@@ -859,9 +866,11 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
     """确认草稿：写笔记 → 更新知识网（支持用户自定义/修改关联、自动补建概念与掌握度）→ 复习卡片 → 停车场 → 记忆。"""
     d = get_draft(did)
     if not d or d["status"] != "pending":
-        raise ValueError("草稿不存在或已处理")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_CHAT_DRAFT_NOT_PENDING", params={"draft_id": did})
     if d.get("kind") != "note":
-        raise ValueError("该草稿不是笔记类型，请使用学习草稿箱入库接口")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_CHAT_DRAFT_NOT_NOTE", params={"draft_id": did})
     ed = edits or {}
     p = {**d["payload"], **{k: v for k, v in ed.items() if k in ("title", "body", "folder", "subject")}}
     # 优先采纳用户在弹窗中手动编辑/新增/删改后的 links 列表；否则兼容旧版 accepted_links 下标过滤

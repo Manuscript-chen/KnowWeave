@@ -61,10 +61,11 @@ def list_hooks() -> list[dict]:
 
 
 def save_hook(data: dict, hook_id: str | None = None) -> dict:
+    from ..errors import DomainValueError
     if data.get("event") and data["event"] not in EVENTS:
-        raise ValueError(f"未知事件 {data['event']}")
+        raise DomainValueError("ERR_HOOK_EVENT_UNKNOWN", params={"event": str(data["event"])})
     if data.get("action") and data["action"] not in ACTIONS:
-        raise ValueError(f"未知动作 {data['action']}")
+        raise DomainValueError("ERR_HOOK_ACTION_UNKNOWN", params={"action": str(data["action"])})
     fields = {k: data[k] for k in ("event", "action", "enabled", "ord") if k in data}
     if "config" in data:
         fields["config"] = cfg.dumps(data["config"])
@@ -89,7 +90,13 @@ async def run(event: str, ctx: HookContext) -> list[dict]:
         try:
             out += await entry[1](ctx, cfg.loads(h.get("config"), {}) or {}) or []
         except Exception as e:  # noqa: BLE001
-            out.append({"type": "hook_error", "hook": h["action"], "message": str(e)[:200]})
+            out.append({
+                "type": "hook_error",
+                "hook": h["action"],
+                "error_code": "ERR_HOOK_EXECUTION_FAILED",
+                "params": {"hook": h["action"], "reason": str(e)[:200]},
+                "message": "ERR_HOOK_EXECUTION_FAILED",
+            })
         if ctx.veto:
             break
     return out
@@ -151,7 +158,9 @@ async def _memory_ingest(ctx: HookContext, conf: dict):
             "from": sid,
             "to": fallback_sid,
             "error_type": err_name,
-            "reason": f"记忆策略 {sid.upper()} 连接模型服务失败（{err_name}），已自动降级为 {fallback_sid.upper()} 继续记录，稍后可重试。",
+            "notice_code": "ERR_MEM_FALLBACK_INGEST",
+            "params": {"from": sid.upper(), "to": fallback_sid.upper(), "error_type": err_name},
+            "reason": "ERR_MEM_FALLBACK_INGEST",
             "retryable": True,
         }]
 

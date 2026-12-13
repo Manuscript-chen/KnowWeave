@@ -194,7 +194,7 @@ def test_memory_v1_connect_error_auto_fallback(monkeypatch):
     assert events[0]["from"] == "v1"
     assert events[0]["to"] in ("v6", "v0")
     assert events[0]["retryable"] is True
-    assert "连接" in events[0]["reason"]
+    assert events[0].get("notice_code") == "ERR_MEM_FALLBACK_INGEST" or "ERR_MEM_FALLBACK_INGEST" in events[0]["reason"]
 
 
 def test_foundation_question_banks_and_grading(client):

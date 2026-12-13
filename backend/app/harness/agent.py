@@ -1504,7 +1504,12 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                    logic_parent_id: str | None = None):
     session = sessions.get_session(session_id)
     if not session:
-        yield {"type": "error", "message": "会话不存在"}
+        yield {
+            "type": "error",
+            "error_code": "ERR_CHAT_SESSION_NOT_FOUND",
+            "params": {"session_id": session_id},
+            "message": "ERR_CHAT_SESSION_NOT_FOUND",
+        }
         return
     hs = harness_settings()
     run_id = db.new_id()
@@ -1516,7 +1521,12 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         if edit_message_id:
             m = sessions.get_message(edit_message_id)
             if not m or m["role"] != "user":
-                yield {"type": "error", "message": "只能编辑用户消息"}
+                yield {
+                    "type": "error",
+                    "error_code": "ERR_CHAT_EDIT_USER_ONLY",
+                    "params": {},
+                    "message": "ERR_CHAT_EDIT_USER_ONLY",
+                }
                 return
             expanded, cmd = prompts.expand_slash(user_text or m["content"])
             sessions.update_message(edit_message_id, {"content": user_text or m["content"],
@@ -1527,13 +1537,23 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             rows = sessions.list_messages(session_id)
             last_user = next((r for r in reversed(rows) if r["role"] == "user"), None)
             if not last_user:
-                yield {"type": "error", "message": "没有可重新生成的消息"}
+                yield {
+                    "type": "error",
+                    "error_code": "ERR_CHAT_REGEN_EMPTY",
+                    "params": {},
+                    "message": "ERR_CHAT_REGEN_EMPTY",
+                }
                 return
             sessions.delete_after(session_id, last_user["id"])
             user_msg = last_user
         else:
             if not (user_text or "").strip() and not images and not attachments:
-                yield {"type": "error", "message": "消息为空"}
+                yield {
+                    "type": "error",
+                    "error_code": "ERR_CHAT_MESSAGE_EMPTY",
+                    "params": {},
+                    "message": "ERR_CHAT_MESSAGE_EMPTY",
+                }
                 return
             clean_text = (user_text or "").strip()
             if not clean_text and images:
@@ -2259,7 +2279,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 history.append(Message("user", steer_prompt))
                 yield {"type": "steered", "text": steered_txt}
         else:
-            yield {"type": "notice", "message": f"已达到单轮最大工具步数 {max_steps}"}
+            from ..errors import notice_payload
+            yield notice_payload("ERR_CHAT_MAX_TOOL_STEPS", {"max_steps": max_steps})
 
         answer = "".join(answer_parts)
         yield {"type": "sources", "sources": tctx.sources}
@@ -2283,7 +2304,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 v = await verify_answer(answer, tctx.sources)
                 yield {"type": "verify", **v}
             except Exception as e:  # noqa: BLE001
-                yield {"type": "notice", "message": f"核查失败：{e}"}
+                from ..errors import notice_payload
+                yield notice_payload("ERR_CHAT_VERIFY_FAILED", {"reason": str(e)})
         est_input = usage_total.input or (static_tokens + dynamic_tokens + history_tokens + count_tokens(query))
         est_output = usage_total.output or count_tokens(answer)
         is_mock_model = str(llm.model.get("provider") or "").lower() == "mock"
@@ -2356,23 +2378,51 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             yield {"type": "habit_updated", **tctx.extra["habit_updated"]}
         yield {"type": "done", "message_id": last_msg_id, "is_mock": is_mock_model}
     except Exception as e:  # noqa: BLE001
+        from ..errors import AppError
         from ..providers.base import BudgetExceededError
         ename = type(e).__name__
         detail = str(e).strip()
         if isinstance(e, BudgetExceededError):
+            err_code = e.error_code if isinstance(e, AppError) else "ERR_QUOTA_EXCEEDED"
+            err_params = dict(e.params) if isinstance(e, AppError) else {"used": "", "limit": ""}
             yield {
                 "type": "error",
-                "message": detail or "已触达今日预算双轨闸门上限，当前模型已熔断。",
+                "error_code": err_code,
+                "params": err_params,
+                "message": detail or err_code,
                 "retryable": False,
                 "error_type": "BudgetExceededError",
                 "budget_track": e.track,
                 "budget_reason": e.reason,
             }
             return
+        if isinstance(e, AppError):
+            yield {
+                "type": "error",
+                "error_code": e.error_code,
+                "params": dict(e.params),
+                "message": e.detail or e.error_code,
+                "retryable": True,
+                "error_type": ename,
+            }
+            return
         if any(k in ename for k in ("ConnectError", "Timeout", "Network", "Connection")) or "ConnectError" in detail:
-            msg = f"无法连接模型或记忆接口（{ename}）。请检查网络/代理或前往「设置 → 模型服务」切换可用模型后重试。"
-        else:
-            msg = f"{ename}: {detail}" if detail else f"请求执行异常（{ename}），请稍后重试。"
-        yield {"type": "error", "message": msg, "retryable": True, "error_type": ename}
+            yield {
+                "type": "error",
+                "error_code": "ERR_CHAT_MODEL_CONNECT_FAILED",
+                "params": {"error_type": ename},
+                "message": "ERR_CHAT_MODEL_CONNECT_FAILED",
+                "retryable": True,
+                "error_type": ename,
+            }
+            return
+        yield {
+            "type": "error",
+            "error_code": "ERR_CHAT_EXECUTION_FAILED",
+            "params": {"error_type": ename, "reason": detail or ename},
+            "message": "ERR_CHAT_EXECUTION_FAILED",
+            "retryable": True,
+            "error_type": ename,
+        }
     finally:
         RUNS.pop(run_id, None)

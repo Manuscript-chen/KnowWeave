@@ -1,5 +1,6 @@
 /* 工坊子模块：模型服务与按任务路由面板（第三方供应商 / 自定义接口 / 移动端直连 / 模型发现 / 路由分工） */
 import { api, isMobileUnconfigured, isLoopbackUrl } from './api.js?v=84';
+import { formatApiError, getUiLang } from './i18n.js?v=84';
 import { esc, toast, openModal, openPopover, enhanceSelects, pushOverlayLayer } from './ui.js?v=84';
 import { DIRECT_PROVIDER_PRESETS, findDirectProviderPreset, listDirectModels, listDirectProviders, getDirectProvider, saveDirectProvider, deleteDirectProvider, makeProviderModelEntryId, inferModelContextWindow, fetchProviderAvailableModels, getActiveDirectModel, setActiveDirectModelId, testDirectModelConnection } from './mobile_direct_llm.js?v=84';
 import { syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
@@ -451,7 +452,7 @@ class _StudioModelsPanel {
                    <div style="min-width:0;flex:1">
                     <span class="chip" style="border-color:var(--err);color:var(--err);margin-right:6px">${esc(im.health?.http_status ? `HTTP ${im.health.http_status}` : '未填密钥')}</span>
                     <b style="font-size:12.5px">${esc(im.name)}</b>
-                    <span class="tiny" style="margin-left:6px;color:var(--err)">${esc(im.health?.error || '密钥无效或权限不足')}</span>
+                    <span class="tiny" style="margin-left:6px;color:var(--err)">${esc((im.health?.error_code ? formatApiError(im.health, getUiLang()) : '') || im.health?.error || '密钥无效或权限不足')}</span>
                    </div>
                    <button type="button" class="btn sm" data-fix-invalid-m="${esc(im.id)}">更换密钥</button>
                   </div>`
@@ -755,7 +756,7 @@ class _StudioModelsPanel {
                        <code class="mono tiny kw-break-anywhere">${esc(m.model)}</code>
                        <span class="tiny mono">· ${ctxK}</span>
                       </div>
-                      ${isAuthBad && m.health?.error ? `<div class="tiny" style="margin-top:4px;color:var(--err)">${esc(m.health.error)}</div>` : ''}
+                      ${isAuthBad && (m.health?.error_code || m.health?.error) ? `<div class="tiny" style="margin-top:4px;color:var(--err)">${esc((m.health?.error_code ? formatApiError(m.health, getUiLang()) : '') || m.health?.error || '')}</div>` : ''}
                       <div class="tiny" id="mtest-res-${esc(m.id)}" style="margin-top:5px;display:none;padding:5px 9px;border-radius:8px;background:var(--bg-subtle)"></div>
                      </div>
                      <div class="model-row-acts">
@@ -1189,13 +1190,23 @@ class _StudioModelsPanel {
     }
     try {
      const r = await api.post(`/api/system/models/${mid}/test`, {});
+     const lang = getUiLang();
+     const isEn = lang === 'en';
+     const errTxt = (r?.error_code ? formatApiError(r, lang) : '') || r?.error || (isEn ? 'Check Base URL, model ID, or API key' : '请检查 Base URL、模型标识或 API Key');
      if (resEl) {
       resEl.style.color = r.ok ? 'var(--ok)' : 'var(--err)';
       resEl.textContent = r.ok
-       ? `连接正常 · 延迟 ${r.latency_ms} ms${r.sample ? ` · 响应: ${String(r.sample).slice(0, 24)}` : ''}`
-       : `连接失败：${r.error || '请检查 Base URL、模型标识或 API Key'}`;
+       ? isEn
+         ? `Connected · ${r.latency_ms} ms${r.sample ? ` · Reply: ${String(r.sample).slice(0, 24)}` : ''}`
+         : `连接正常 · 延迟 ${r.latency_ms} ms${r.sample ? ` · 响应: ${String(r.sample).slice(0, 24)}` : ''}`
+       : isEn
+         ? `Connection failed: ${errTxt}`
+         : `连接失败：${errTxt}`;
      }
-     toast(r.ok ? `连接正常 (${r.latency_ms} ms)` : `连接失败: ${r.error}`, r.ok ? '✓' : '✕');
+     toast(
+      r.ok ? (isEn ? `Connected (${r.latency_ms} ms)` : `连接正常 (${r.latency_ms} ms)`) : isEn ? `Connection failed: ${errTxt}` : `连接失败: ${errTxt}`,
+      r.ok ? '✓' : '✕'
+     );
     } catch (err) {
      if (resEl) {
       resEl.style.color = 'var(--err)';
@@ -1414,7 +1425,7 @@ class _StudioModelsPanel {
        openSelectModelsDialog({
         draft: { existing: { models: [] } },
         fetchedList: res.models || [],
-        warning: res.warning || '',
+        warning: (res?.error_code ? formatApiError(res, getUiLang()) : '') || res.warning || '',
         singlePick: true,
         onSinglePick: (picked) => {
          const mInp = mRoot.querySelector('#mModel');
@@ -2354,7 +2365,7 @@ class _StudioModelsPanel {
         openSelectModelsDialog({
          draft,
          fetchedList: res.models || [],
-         warning: res.warning || '',
+         warning: (res?.error_code ? formatApiError(res, getUiLang()) : '') || res.warning || '',
          onUpdated: (saved) => {
           if (draft.isCustom && saved?.id) {
            selCustomId = saved.id;
@@ -2392,9 +2403,14 @@ class _StudioModelsPanel {
         });
         if (outEl) {
          outEl.style.color = fetchRes.ok ? 'var(--ok)' : 'var(--err)';
+         const lang = getUiLang();
+         const isEn = lang === 'en';
+         const wTxt = (fetchRes?.error_code ? formatApiError(fetchRes, lang) : '') || fetchRes.warning || (isEn ? 'Could not discover models — check API key or endpoint' : '未能探测到可用模型，请核对密钥或接口地址');
          outEl.textContent = fetchRes.ok
-          ? `✓ 密钥与接口连通正常，实时查找到 ${fetchRes.models.length} 个可用模型`
-          : fetchRes.warning || '未能探测到可用模型，请核对密钥或接口地址';
+          ? isEn
+            ? `✓ Connected — discovered ${fetchRes.models.length} model(s)`
+            : `✓ 密钥与接口连通正常，实时查找到 ${fetchRes.models.length} 个可用模型`
+          : wTxt;
         }
         return;
        }
@@ -2411,9 +2427,16 @@ class _StudioModelsPanel {
          const sr = await api.post(`/api/system/models/${encodeURIComponent(matchedSrvModel.id)}/test`, {});
          if (outEl) {
           outEl.style.color = sr.ok ? 'var(--ok)' : 'var(--err)';
+          const lang = getUiLang();
+          const isEn = lang === 'en';
+          const srErr = (sr?.error_code ? formatApiError(sr, lang) : '') || sr.error || (isEn ? 'Check key, URL, or model ID' : '请检查密钥、地址或模型 ID');
           outEl.textContent = sr.ok
-           ? `✓ ${probeMid} 连通正常 · 延迟 ${sr.latency_ms} ms`
-           : `连接未通过：${sr.error || '请检查密钥、地址或模型 ID'}`;
+           ? isEn
+             ? `✓ ${probeMid} connected · ${sr.latency_ms} ms`
+             : `✓ ${probeMid} 连通正常 · 延迟 ${sr.latency_ms} ms`
+           : isEn
+             ? `Probe failed: ${srErr}`
+             : `连接未通过：${srErr}`;
          }
          return;
         } catch {}

@@ -113,16 +113,16 @@ async def _guard_sensitive_local_origins(request, call_next):
     is_paired_or_local = any(path.startswith(pfx) for pfx in _PAIRED_OR_LOCAL_PREFIXES)
     if origin and (is_sensitive_local or is_paired_or_local):
         if not _ALLOWED_ORIGIN_RE.match(origin):
-            return JSONResponse(status_code=403, content={"detail": "拒绝来自非受信任站点的本地执行请求"})
+            return JSONResponse(status_code=403, content=error_payload("ERR_UNTRUSTED_ORIGIN"))
     if is_sensitive_local:
         if not _is_loopback_client(request):
-            return JSONResponse(status_code=403, content={"detail": "此操作仅限本机客户端执行"})
+            return JSONResponse(status_code=403, content=error_payload("ERR_LOCAL_CLIENT_ONLY"))
     elif is_paired_or_local and not _is_loopback_client(request):
         from .api import sync as _sync_api
         dev_tok = (request.headers.get("x-device-token") or "").strip()
         auth_hdr = (request.headers.get("authorization") or "").strip()
         if not _sync_api._paired_device_from_headers(dev_tok, auth_hdr):
-            return JSONResponse(status_code=403, content={"detail": "仅允许本机或已配对授权设备注册学习账号"})
+            return JSONResponse(status_code=403, content=error_payload("ERR_ACCOUNT_REGISTER_UNAUTHORIZED"))
     return await call_next(request)
 
 
@@ -211,7 +211,7 @@ def get_vault_asset(path: str):
     from .vault import store as _vstore
     fpath = _vstore.resolve_vault_asset(path)
     if not fpath:
-        raise HTTPException(status_code=404, detail="笔记资源文件不存在")
+        raise AppError("ERR_VAULT_ASSET_NOT_FOUND", status_code=404, params={"path": path})
     return FileResponse(fpath)
 
 

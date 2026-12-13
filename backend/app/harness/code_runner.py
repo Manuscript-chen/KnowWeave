@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..errors import DomainPermissionError
+
 from .. import config
 
 CODE_EXT_LANG: dict[str, str] = {
@@ -656,16 +658,17 @@ def workspace_root() -> Path:
 
 
 def _norm_ws_rel(path: str) -> str:
+    from ..errors import DomainValueError
     raw = (path or "").strip().replace("\\", "/").lstrip("/")
     if not raw:
-        raise ValueError("文件路径不能为空")
+        raise DomainValueError("ERR_CODE_PATH_EMPTY")
     norm = posixpath.normpath(raw)
     if norm in ("", ".") or norm.startswith("..") or "/../" in f"/{norm}/":
-        raise ValueError(f"非法文件路径：{path}")
+        raise DomainValueError("ERR_CODE_PATH_INVALID", params={"path": path})
     root = workspace_root().resolve()
     full = (root / norm).resolve()
     if full != root and not full.is_relative_to(root):
-        raise ValueError(f"路径越界：{path}")
+        raise DomainValueError("ERR_CODE_PATH_OUTSIDE", params={"path": path})
     return norm
 
 
@@ -779,9 +782,10 @@ def list_user_files(session_id: str | None = None) -> dict[str, Any]:
 
 def read_user_file(path: str, session_id: str | None = None, with_line_numbers: bool = True) -> dict[str, Any]:
     """按 会话上传附件 -> 练习工作区 -> 笔记库 顺序安全读取用户文件。"""
+    from ..errors import DomainFileNotFoundError, DomainPermissionError, DomainValueError
     raw = (path or "").strip().replace("\\", "/")
     if not raw:
-        raise ValueError("文件路径不能为空")
+        raise DomainValueError("ERR_CODE_PATH_EMPTY")
 
     if session_id:
         try:
@@ -810,18 +814,18 @@ def read_user_file(path: str, session_id: str | None = None, with_line_numbers: 
         from ..vault import store
         clean_note = re.sub(r"^notes?/", "", raw, flags=re.I)
         if store.is_private_path(clean_note):
-            raise PermissionError("该笔记位于私密文件夹中，按隐私保护策略禁止读取")
+            raise DomainPermissionError("ERR_PRIVATE_VAULT_ISOLATED", params={"path": clean_note})
         note = store.read_note(clean_note)
         if note:
             if store.is_private_path(note.get("path")):
-                raise PermissionError("该笔记位于私密文件夹中，按隐私保护策略禁止读取")
+                raise DomainPermissionError("ERR_PRIVATE_VAULT_ISOLATED", params={"path": str(note.get("path") or clean_note)})
             return _format_read_result(note["path"], note.get("content") or note.get("body") or "", "note", with_line_numbers)
     except PermissionError:
         raise
     except Exception:  # noqa: BLE001
         pass
 
-    raise FileNotFoundError(f"未找到文件：{path}")
+    raise DomainFileNotFoundError("ERR_FILE_NOT_FOUND", params={"path": path})
 
 
 def _format_read_result(path: str, content: str, source: str, with_line_numbers: bool) -> dict[str, Any]:
@@ -1341,24 +1345,36 @@ _NODE_PERMISSION_DENIED_MARKERS = (
 )
 
 
-class RemoteSandboxViolationError(PermissionError):
+class RemoteSandboxViolationError(DomainPermissionError):
     """配对远程代码沙箱越权/逃逸尝试异常（API 层严格映射为 HTTP 403）。"""
 
-    def __init__(self, message: str, *, reason_code: str = "sandbox_escape_blocked") -> None:
-        super().__init__(message)
+    def __new__(cls, error_code: str = "ERR_REMOTE_SANDBOX_VIOLATION", *args, **kwargs):
+        return DomainPermissionError.__new__(cls, error_code, *args, **kwargs)
+
+    def __init__(
+        self,
+        error_code: str,
+        *,
+        reason_code: str = "sandbox_escape_blocked",
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+    ) -> None:
+        code = error_code if str(error_code).startswith("ERR_") else "ERR_REMOTE_SANDBOX_VIOLATION"
+        super().__init__(code, status_code=403, params=params, detail=detail or error_code)
         self.reason_code = reason_code
 
 
 def _validate_remote_source(lang: str, src: str, setup_sql: str = "") -> None:
     if lang not in REMOTE_ALLOWED_LANGUAGES:
         raise RemoteSandboxViolationError(
-            f"配对远程防爆沙箱仅支持具备强运行时隔离的教学语言（Python / JS / TS / SQL），已拒绝：{lang}",
+            "ERR_REMOTE_SANDBOX_LANG_DISALLOWED",
             reason_code="disallowed_language",
+            params={"lang": lang},
         )
     combined = f"{src}\n{setup_sql}" if setup_sql else src
     if _REMOTE_FORBIDDEN_COMMON_RE.search(combined):
         raise RemoteSandboxViolationError(
-            "检测到访问沙箱外宿主机路径、环境变量或密钥文件的越权尝试，已以 403 拦截",
+            "ERR_REMOTE_SANDBOX_HOST_BLOCKED",
             reason_code="host_path_or_secret_blocked",
         )
     # 动态检查是否直接拼入了真实宿主机数据/笔记库目录路径
@@ -1367,7 +1383,7 @@ def _validate_remote_source(lang: str, src: str, setup_sql: str = "") -> None:
         posix_p = raw_p.replace("\\", "/")
         if raw_p and (raw_p.lower() in combined.lower() or posix_p.lower() in combined.lower()):
             raise RemoteSandboxViolationError(
-                "禁止在远程沙箱中引用宿主机数据目录或笔记库路径",
+                "ERR_REMOTE_SANDBOX_HOST_ROOT_BLOCKED",
                 reason_code="host_root_blocked",
             )
 
@@ -1382,40 +1398,47 @@ def _validate_remote_source(lang: str, src: str, setup_sql: str = "") -> None:
                     top = (alias.name or "").split(".", 1)[0]
                     if top in _REMOTE_PY_FORBIDDEN_MODULES:
                         raise RemoteSandboxViolationError(
-                            f"远程教学沙箱禁止导入宿主机/系统模块：{top}",
+                            "ERR_REMOTE_SANDBOX_IMPORT_FORBIDDEN",
                             reason_code="forbidden_import",
+                            params={"module": top},
                         )
             elif isinstance(node, ast.ImportFrom):
                 if node.level and node.level > 0:
-                    raise RemoteSandboxViolationError("远程教学沙箱禁止相对模块导入", reason_code="forbidden_import")
+                    raise RemoteSandboxViolationError(
+                        "ERR_REMOTE_SANDBOX_REL_IMPORT_FORBIDDEN",
+                        reason_code="forbidden_import",
+                    )
                 top = (node.module or "").split(".", 1)[0]
                 if top in _REMOTE_PY_FORBIDDEN_MODULES:
                     raise RemoteSandboxViolationError(
-                        f"远程教学沙箱禁止导入宿主机/系统模块：{top}",
+                        "ERR_REMOTE_SANDBOX_IMPORT_FORBIDDEN",
                         reason_code="forbidden_import",
+                        params={"module": top},
                     )
             elif isinstance(node, ast.Attribute):
                 if node.attr in _REMOTE_PY_FORBIDDEN_ATTRS:
                     raise RemoteSandboxViolationError(
-                        f"远程教学沙箱禁止访问反射或解释器内部属性：{node.attr}",
+                        "ERR_REMOTE_SANDBOX_ATTR_FORBIDDEN",
                         reason_code="forbidden_attr",
+                        params={"attr": node.attr},
                     )
             elif isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name) and node.func.id in _REMOTE_PY_FORBIDDEN_CALLS:
                     raise RemoteSandboxViolationError(
-                        f"远程教学沙箱禁止调用高危内建函数：{node.func.id}",
+                        "ERR_REMOTE_SANDBOX_BUILTIN_FORBIDDEN",
                         reason_code="forbidden_builtin",
+                        params={"builtin": node.func.id},
                     )
     elif lang in ("javascript", "typescript"):
         if _REMOTE_JS_FORBIDDEN_RE.search(src):
             raise RemoteSandboxViolationError(
-                "远程 JS/TS 教学沙箱仅允许纯算法逻辑与 fs.readFileSync(0) 标准输入，禁止访问宿主机文件、进程或网络",
+                "ERR_REMOTE_SANDBOX_JS_API_FORBIDDEN",
                 reason_code="forbidden_js_api",
             )
     elif lang == "sql":
         if _REMOTE_SQL_FORBIDDEN_RE.search(combined):
             raise RemoteSandboxViolationError(
-                "远程 SQL 教学沙箱仅允许纯内存表查询，禁止 ATTACH/DETACH/PRAGMA/load_extension",
+                "ERR_REMOTE_SANDBOX_SQL_FORBIDDEN",
                 reason_code="forbidden_sql_op",
             )
 
@@ -1681,7 +1704,7 @@ def _run_remote_subproc(
             or any(mk in clean_err for mk in _NODE_PERMISSION_DENIED_MARKERS)
         ):
             raise RemoteSandboxViolationError(
-                "远程沙箱运行时检测到越权访问沙箱外文件、动态代码逃逸或系统资源，已强制终止并返回 403",
+                "ERR_REMOTE_SANDBOX_VIOLATION",
                 reason_code="runtime_sandbox_violation",
             )
         return proc.returncode, out_txt, clean_err, False
@@ -1738,8 +1761,9 @@ def _run_remote_sql_sandbox(sql_code: str, setup_sql: str = "", t0: float = 0.0)
         msg = str(e)
         if "not authorized" in msg.lower():
             raise RemoteSandboxViolationError(
-                f"远程 SQL 沙箱拦截越权操作：{msg}",
+                "ERR_REMOTE_SANDBOX_SQL_DENIED",
                 reason_code="sql_authorizer_denied",
+                params={"reason": msg},
             ) from None
         return {
             "ok": False,
@@ -1842,8 +1866,9 @@ def run_remote_code_sandbox(
             node_major = _parse_node_major(runtime_ver)
             if node_major < 22:
                 raise RemoteSandboxViolationError(
-                    f"宿主机 Node.js 版本（{runtime_ver or '未知'}）低于 22，无法启用 --permission 防爆沙箱，已默认拒绝",
+                    "ERR_REMOTE_SANDBOX_NODE_UNSAFE",
                     reason_code="unsafe_node_version",
+                    params={"version": runtime_ver or "unknown"},
                 )
             ext = ".ts" if lang == "typescript" else ".js"
             guard_path, src_path = _write_remote_node_sandbox_files(launcher_dir, src, ext)

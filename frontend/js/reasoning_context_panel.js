@@ -381,7 +381,7 @@ export function openReasoningAndContextPopover({
 
     pop.innerHTML = `
       <div class="kwce-head">
-        <div style="display:flex;align-items:center;gap:6px;min-width:0">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;flex-wrap:wrap">
           <span class="kwce-title">${esc(t('chat.ctx_title'))}</span>
           <span class="kwce-cache-tag ${bd.hasCacheHit ? 'is-hit' : 'is-ready'}">${esc(cacheTopLabel)}</span>
         </div>

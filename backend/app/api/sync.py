@@ -26,6 +26,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from .. import config, db, mdns_discovery, net_guard, sync_crypto
+from ..errors import AppError, DomainValueError, error_payload, reraise_app_error
 from ..graph import graph as graph_mod
 from ..learn import exercises, fsrs, learner, planner
 from ..providers import registry
@@ -277,29 +278,29 @@ def _verify_pin_with_backoff(
     incoming_pin: str,
     *,
     device_id: str | None = None,
-    detail: str = "同步认证未通过，请重新扫码配对、登录账号或核对 6 位验证码",
+    error_code: str = "ERR_SYNC_AUTH_FAILED",
 ) -> None:
     host = _client_host_str(req)
     retry_after = sync_crypto.check_pin_lockout(host, device_id)
     if retry_after > 0:
         raise HTTPException(
-            429,
-            f"配对码连续输错次数过多，已触发退避限流锁定，请在 {retry_after} 秒后重试",
+            status_code=429,
+            detail=error_payload("ERR_SYNC_PIN_LOCKED", {"seconds": retry_after}),
             headers={"Retry-After": str(retry_after)},
         )
     pin_clean = (incoming_pin or "").strip()
     if not pin_clean:
-        raise HTTPException(401, detail)
+        raise HTTPException(status_code=401, detail=error_payload(error_code))
     expected = _get_or_create_pin()
     if not hmac.compare_digest(pin_clean, expected):
         lock_sec = sync_crypto.record_pin_failure(host, device_id)
         if lock_sec > 0:
             raise HTTPException(
-                429,
-                f"配对码连续输错次数过多，已触发退避限流锁定，请在 {lock_sec} 秒后重试",
+                status_code=429,
+                detail=error_payload("ERR_SYNC_PIN_LOCKED", {"seconds": lock_sec}),
                 headers={"Retry-After": str(lock_sec)},
             )
-        raise HTTPException(401, detail)
+        raise HTTPException(status_code=401, detail=error_payload(error_code))
     sync_crypto.clear_pin_failures(host, device_id)
 
 
@@ -315,18 +316,18 @@ def _check_auth(
     if dtok:
         dev = _device_from_token(dtok)
         if not dev:
-            raise HTTPException(401, "设备同步凭证已被撤销或失效，请重新扫码配对")
+            raise AppError("ERR_SYNC_DEVICE_TOKEN_INVALID", status_code=401)
         return {"device": dev}
     tok = _extract_bearer(authorization)
     if tok:
         if tok.startswith("kwdev_"):
             dev = _device_from_token(tok)
             if not dev:
-                raise HTTPException(401, "设备同步凭证已被撤销或失效，请重新扫码配对")
+                raise AppError("ERR_SYNC_DEVICE_TOKEN_INVALID", status_code=401)
             return {"device": dev}
         acc = _account_from_token(tok)
         if not acc:
-            raise HTTPException(401, "账号登录凭证已失效，请重新登录学习账号")
+            raise AppError("ERR_SYNC_ACCOUNT_TOKEN_EXPIRED", status_code=401)
         return acc
     if _is_loopback(req) and not pin:
         return None
@@ -2126,7 +2127,7 @@ def _record_peer_device(
 @router.get("/devices")
 def list_sync_devices(request: Request) -> dict[str, Any]:
     if not _is_loopback(request):
-        raise HTTPException(403, "仅允许本机管理已配对设备")
+        raise AppError("ERR_SYNC_LOCAL_MANAGE_ONLY", status_code=403)
     return {"devices": _list_recent_devices()}
 
 
@@ -2134,10 +2135,10 @@ def list_sync_devices(request: Request) -> dict[str, Any]:
 def revoke_sync_device(device_id: str, request: Request) -> dict[str, Any]:
     """撤销指定手机/平板的持久化同步令牌与 AEAD 会话密钥，不影响其他已配对设备。"""
     if not _is_loopback(request):
-        raise HTTPException(403, "仅允许本机撤销设备授权")
+        raise AppError("ERR_SYNC_LOCAL_REVOKE_ONLY", status_code=403)
     did = (device_id or "").strip()
     if not did:
-        raise HTTPException(400, "缺少设备标识")
+        raise AppError("ERR_SYNC_DEVICE_ID_REQUIRED", status_code=400)
     db.exec("UPDATE sync_devices SET revoked=1 WHERE device_id=?", (did,))
     sync_crypto.revoke_peer_session(did)
     raw = db.get_setting("sync_recent_devices", [])
@@ -2259,15 +2260,15 @@ def register_account(
 ) -> dict[str, Any]:
     if not _is_loopback(request):
         if not _paired_device_from_headers(x_device_token, authorization):
-            raise HTTPException(403, "仅允许本机或已配对授权设备注册学习账号")
+            raise AppError("ERR_ACCOUNT_REGISTER_UNAUTHORIZED", status_code=403)
     uname = body.username.strip()
     pwd = body.password
     if len(uname) < 2 or len(uname) > 48:
-        raise HTTPException(400, "账号名称长度需在 2 ~ 48 个字符之间")
+        raise AppError("ERR_SYNC_ACCOUNT_NAME_LEN", status_code=400)
     if len(pwd) < 6:
-        raise HTTPException(400, "登录密码至少需要 6 位字符")
+        raise AppError("ERR_SYNC_PASSWORD_TOO_SHORT", status_code=400)
     if db.q1("SELECT id FROM sync_accounts WHERE lower(username)=lower(?)", (uname,)):
-        raise HTTPException(400, "该学习账号已存在，请直接登录")
+        raise AppError("ERR_SYNC_ACCOUNT_EXISTS", status_code=400)
 
     aid = db.new_id()
     salt_hex = secrets.token_bytes(16).hex()
@@ -2313,10 +2314,10 @@ def login_account(body: AccountAuthIn) -> dict[str, Any]:
     uname = body.username.strip()
     row = db.q1("SELECT * FROM sync_accounts WHERE lower(username)=lower(?)", (uname,))
     if not row:
-        raise HTTPException(401, "学习账号不存在或密码错误")
+        raise AppError("ERR_SYNC_ACCOUNT_INVALID_CREDENTIALS", status_code=401)
     calc_hash = _hash_password(body.password, row["pwd_salt"])
     if not hmac.compare_digest(calc_hash, row["pwd_hash"]):
-        raise HTTPException(401, "学习账号不存在或密码错误")
+        raise AppError("ERR_SYNC_ACCOUNT_INVALID_CREDENTIALS", status_code=401)
 
     now = db.now()
     raw_token = secrets.token_urlsafe(32)
@@ -2374,7 +2375,7 @@ async def account_sync(body: AccountSyncIn, authorization: str | None = Header(d
     """基于学习账号的数据库双向合并同步（推送本端修改 + 合并账号快照 + 拉取最新全量包）。"""
     acc = _account_from_token(_extract_bearer(authorization))
     if not acc:
-        raise HTTPException(401, "请先登录学习账号后再执行同步")
+        raise AppError("ERR_SYNC_ACCOUNT_LOGIN_REQUIRED", status_code=401)
 
     applied: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
@@ -2464,7 +2465,7 @@ _SAFE_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 def _safe_sync_table_name(raw: str | None) -> str:
     tbl = (raw or "knowweave_sync").strip() or "knowweave_sync"
     if not _SAFE_SQL_IDENT_RE.match(tbl):
-        raise ValueError("远程同步表名仅允许字母、数字与下划线，且不能以数字开头")
+        raise DomainValueError("ERR_SYNC_TABLE_NAME_INVALID", params={"table": tbl})
     return tbl
 
 
@@ -2477,23 +2478,23 @@ def _validate_remote_sync_url(raw_url: str, provider: str) -> str:
     norm_u = u.replace("libsql://", "https://", 1) if (provider == "turso" and u.lower().startswith("libsql://")) else u
     sp = urlsplit(norm_u)
     if sp.scheme not in ("http", "https") or not sp.hostname:
-        raise HTTPException(400, "外部数据库地址必须为有效的 http(s):// 或 libsql:// 地址")
+        raise AppError("ERR_SYNC_DB_URL_INVALID", status_code=400)
     flags = net_guard.get_privacy_flags()
     allow_lan = flags["allow_lan_webdav"]
-    ok, err = net_guard.validate_outbound_url(norm_u, allow_lan=allow_lan, resolve_dns=True)
+    ok, err_code, err_params = net_guard.validate_outbound_url_detail(norm_u, allow_lan=allow_lan, resolve_dns=True)
     if not ok:
-        raise HTTPException(400, err)
+        raise AppError(err_code or "ERR_SSRF_BLOCKED", status_code=400, params=err_params)
     return u
 
 
 @router.put("/db-config")
 def save_db_sync_config(body: DbSyncConfigIn) -> dict[str, Any]:
     if body.provider not in ("supabase", "turso", "webdav", "rest_kv"):
-        raise HTTPException(400, "不支持的数据库类型")
+        raise AppError("ERR_SYNC_DB_PROVIDER_UNSUPPORTED", status_code=400, params={"provider": body.provider})
     try:
         tbl = _safe_sync_table_name(body.table_name)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
     clean_url = _validate_remote_sync_url(body.endpoint_url, body.provider)
     cfg = {
         "provider": body.provider,
@@ -2505,7 +2506,7 @@ def save_db_sync_config(body: DbSyncConfigIn) -> dict[str, Any]:
     }
     if body.e2e_passphrase is not None and body.e2e_passphrase.strip():
         if len(body.e2e_passphrase.strip()) < 6:
-            raise HTTPException(400, "端到端加密口令至少需要 6 位字符")
+            raise AppError("ERR_SYNC_PASSPHRASE_TOO_SHORT", status_code=400)
         registry.set_api_key("setting:sync_db_e2e_passphrase", body.e2e_passphrase.strip())
     db.set_setting("sync_db_config", cfg)
     if body.secret is not None and body.secret.strip():
@@ -2523,7 +2524,7 @@ def _wrap_cloud_payload_if_encrypted(cfg: dict[str, Any], bundle: dict[str, Any]
     ns = str(cfg.get("namespace") or "default")
     passphrase = registry.get_api_key("setting:sync_db_e2e_passphrase") or ""
     if not passphrase:
-        raise HTTPException(400, "已启用云端 AEAD 端到端加密信封，请先设置至少 6 位的端到端加密口令")
+        raise AppError("ERR_SYNC_CLOUD_PASSPHRASE_REQUIRED", status_code=400)
     key = sync_crypto.derive_passphrase_key(passphrase, ns)
     host_ident = sync_crypto.get_or_create_host_identity()
     next_seq = int(db.get_setting("sync_db_envelope_seq", 0) or 0) + 1
@@ -2540,18 +2541,18 @@ def _wrap_cloud_payload_if_encrypted(cfg: dict[str, Any], bundle: dict[str, Any]
 def _unwrap_cloud_payload_if_encrypted(cfg: dict[str, Any], obj: Any) -> dict[str, Any] | None:
     if obj is None or not isinstance(obj, dict):
         if cfg.get("encrypt_envelope"):
-            raise HTTPException(403, "已启用云端 AEAD 端到端加密信封，远端返回了无效的未加密载荷")
+            raise AppError("ERR_SYNC_CLOUD_PAYLOAD_UNENCRYPTED", status_code=403)
         return None
     hdr = obj.get("header")
     is_env = isinstance(hdr, dict) and hdr.get("protocol_version") == sync_crypto.RELAY_PROTOCOL_VERSION
     if not is_env:
         if cfg.get("encrypt_envelope"):
-            raise HTTPException(403, "已启用云端 AEAD 端到端加密信封，已拒绝未加密或协议头被篡改的远端载荷")
+            raise AppError("ERR_SYNC_CLOUD_PAYLOAD_UNENCRYPTED", status_code=403)
         return obj
     ns = str(cfg.get("namespace") or "default")
     passphrase = registry.get_api_key("setting:sync_db_e2e_passphrase") or ""
     if not passphrase:
-        raise HTTPException(403, "远端云同步包已启用端到端 AEAD 加密，请先填写端到端加密口令")
+        raise AppError("ERR_SYNC_CLOUD_PASSPHRASE_MISSING", status_code=403)
     key = sync_crypto.derive_passphrase_key(passphrase, ns)
     seq_map = db.get_setting("sync_db_last_rx_seq_by_ns", {})
     if not isinstance(seq_map, dict):
@@ -2567,7 +2568,7 @@ def _unwrap_cloud_payload_if_encrypted(cfg: dict[str, Any], obj: Any) -> dict[st
             enforce_ttl=False,
         )
     except sync_crypto.EnvelopeVerificationError as exc:
-        raise HTTPException(403, f"云端加密信封验签失败：{exc}") from None
+        reraise_app_error(exc, status_code=403, default_code="ERR_SYNC_ENVELOPE_TAG_INVALID")
     accepted_seq = int(hdr["seq"])
     if accepted_seq > last_seen_seq:
         seq_map[ns] = accepted_seq
@@ -2579,7 +2580,7 @@ def _unwrap_cloud_payload_if_encrypted(cfg: dict[str, Any], obj: Any) -> dict[st
 async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | None:
     flags = net_guard.get_privacy_flags()
     if flags["airgapped"]:
-        raise HTTPException(503, "已开启纯断网模式，已拦截外部云端同步请求")
+        raise AppError("ERR_SYNC_AIRGAPPED_BLOCKED", status_code=503)
     allow_lan = flags["allow_lan_webdav"]
     prov = cfg.get("provider") or "supabase"
     url = _validate_remote_sync_url(cfg.get("endpoint_url") or "", prov)
@@ -2597,7 +2598,7 @@ async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | 
                     headers=headers,
                 )
                 if r.status_code >= 400:
-                    raise HTTPException(502, f"Supabase 数据库读取失败 (HTTP {r.status_code})")
+                    raise AppError("ERR_SYNC_REMOTE_READ_FAILED", status_code=502, params={"provider": "Supabase", "status": r.status_code})
                 rows = r.json()
                 if rows and isinstance(rows, list) and rows[0].get("bundle_json"):
                     raw = rows[0]["bundle_json"]
@@ -2617,7 +2618,7 @@ async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | 
                 }
                 r = await net_guard.safe_request(cli, "POST", f"{http_url}/v2/pipeline", allow_lan=allow_lan, headers=headers, json=payload)
                 if r.status_code >= 400:
-                    raise HTTPException(502, f"Turso LibSQL 数据库读取失败 (HTTP {r.status_code})")
+                    raise AppError("ERR_SYNC_REMOTE_READ_FAILED", status_code=502, params={"provider": "Turso LibSQL", "status": r.status_code})
                 res = r.json()
                 rows = (((res.get("results") or [{}])[1].get("response") or {}).get("result") or {}).get("rows") or []
                 if rows and rows[0] and rows[0][0].get("value"):
@@ -2630,7 +2631,7 @@ async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | 
                 if r.status_code == 404:
                     return None
                 if r.status_code >= 400:
-                    raise HTTPException(502, f"WebDAV 读取失败 (HTTP {r.status_code})")
+                    raise AppError("ERR_SYNC_REMOTE_READ_FAILED", status_code=502, params={"provider": "WebDAV", "status": r.status_code})
                 return _unwrap_cloud_payload_if_encrypted(cfg, r.json())
 
             # rest_kv
@@ -2639,22 +2640,22 @@ async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | 
             if r.status_code == 404:
                 return None
             if r.status_code >= 400:
-                raise HTTPException(502, f"远程 REST 数据库读取失败 (HTTP {r.status_code})")
+                raise AppError("ERR_SYNC_REMOTE_READ_FAILED", status_code=502, params={"provider": "REST", "status": r.status_code})
             data = r.json()
             if isinstance(data, dict) and isinstance(data.get("result"), str):
                 return _unwrap_cloud_payload_if_encrypted(cfg, json.loads(data["result"]))
             raw_obj = data.get("bundle") if isinstance(data, dict) and "bundle" in data else data
             return _unwrap_cloud_payload_if_encrypted(cfg, raw_obj)
     except net_guard.AirgappedBlockedError as e:
-        raise HTTPException(503, str(e)) from None
+        reraise_app_error(e, status_code=503, default_code="ERR_AIRGAPPED_OFFLINE")
     except net_guard.UnsafeOutboundUrlError as e:
-        raise HTTPException(400, f"重定向或目标地址被安全策略拦截：{e}") from None
+        reraise_app_error(e, status_code=400, default_code="ERR_SSRF_BLOCKED")
 
 
 async def _remote_db_push(cfg: dict[str, Any], secret: str, bundle: dict[str, Any]) -> None:
     flags = net_guard.get_privacy_flags()
     if flags["airgapped"]:
-        raise HTTPException(503, "已开启纯断网模式，已拦截外部云端同步请求")
+        raise AppError("ERR_SYNC_AIRGAPPED_BLOCKED", status_code=503)
     allow_lan = flags["allow_lan_webdav"]
     prov = cfg.get("provider") or "supabase"
     url = _validate_remote_sync_url(cfg.get("endpoint_url") or "", prov)
@@ -2681,7 +2682,7 @@ async def _remote_db_push(cfg: dict[str, Any], secret: str, bundle: dict[str, An
                     json={"id": ns, "bundle_json": wire_obj, "updated_at": now},
                 )
                 if r.status_code >= 400:
-                    raise HTTPException(502, f"Supabase 数据库写入失败 (HTTP {r.status_code})")
+                    raise AppError("ERR_SYNC_REMOTE_WRITE_FAILED", status_code=502, params={"provider": "Supabase", "status": r.status_code})
                 return
 
             if prov == "turso":
@@ -2706,7 +2707,7 @@ async def _remote_db_push(cfg: dict[str, Any], secret: str, bundle: dict[str, An
                 }
                 r = await net_guard.safe_request(cli, "POST", f"{http_url}/v2/pipeline", allow_lan=allow_lan, headers=headers, json=payload)
                 if r.status_code >= 400:
-                    raise HTTPException(502, f"Turso LibSQL 数据库写入失败 (HTTP {r.status_code})")
+                    raise AppError("ERR_SYNC_REMOTE_WRITE_FAILED", status_code=502, params={"provider": "Turso LibSQL", "status": r.status_code})
                 return
 
             if prov == "webdav":
@@ -2721,7 +2722,7 @@ async def _remote_db_push(cfg: dict[str, Any], secret: str, bundle: dict[str, An
                     auth=auth,
                 )
                 if r.status_code >= 400:
-                    raise HTTPException(502, f"WebDAV 写入失败 (HTTP {r.status_code})")
+                    raise AppError("ERR_SYNC_REMOTE_WRITE_FAILED", status_code=502, params={"provider": "WebDAV", "status": r.status_code})
                 return
 
             headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {secret}"} if secret else {})}
@@ -2734,20 +2735,20 @@ async def _remote_db_push(cfg: dict[str, Any], secret: str, bundle: dict[str, An
                 content=bundle_str.encode("utf-8"),
             )
             if r.status_code >= 400:
-                raise HTTPException(502, f"远程 REST 数据库写入失败 (HTTP {r.status_code})")
+                raise AppError("ERR_SYNC_REMOTE_WRITE_FAILED", status_code=502, params={"provider": "REST", "status": r.status_code})
     except net_guard.AirgappedBlockedError as e:
-        raise HTTPException(503, str(e)) from None
+        reraise_app_error(e, status_code=503, default_code="ERR_AIRGAPPED_OFFLINE")
     except net_guard.UnsafeOutboundUrlError as e:
-        raise HTTPException(400, f"重定向或目标地址被安全策略拦截：{e}") from None
+        reraise_app_error(e, status_code=400, default_code="ERR_SSRF_BLOCKED")
 
 
 @router.post("/db-sync")
 async def run_db_sync(body: DbSyncRunIn) -> dict[str, Any]:
     if net_guard.get_privacy_flags()["airgapped"]:
-        raise HTTPException(503, "已开启纯断网模式，已拦截外部云端同步请求")
+        raise AppError("ERR_SYNC_AIRGAPPED_BLOCKED", status_code=503)
     cfg = db.get_setting("sync_db_config", {}) or {}
     if not cfg.get("endpoint_url"):
-        raise HTTPException(400, "尚未配置外部云数据库地址，请先填写并保存连接参数")
+        raise AppError("ERR_SYNC_DB_URL_MISSING", status_code=400)
     secret = registry.get_api_key("setting:sync_db_secret") or ""
 
     applied: list[dict[str, Any]] = []
@@ -2792,7 +2793,7 @@ def export_db_snapshot() -> dict[str, Any]:
 async def import_db_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     bundle = payload.get("bundle") if isinstance(payload.get("bundle"), dict) else payload
     if not isinstance(bundle, dict):
-        raise HTTPException(400, "无效的数据库快照包格式")
+        raise AppError("ERR_SYNC_SNAPSHOT_FORMAT_INVALID", status_code=400)
     # 恢复/导入前强制自动保存 _pre_restore 安全快照，支持一键回滚
     pre_snap = _save_pre_restore_snapshot("_pre_restore")
     applied, conflicts = await _merge_full_bundle_into_db(bundle, for_local_backup=True)
@@ -2829,7 +2830,7 @@ def list_pre_restore_snapshots() -> list[dict[str, Any]]:
 async def restore_pre_snapshot(snap_id: str) -> dict[str, Any]:
     row = db.q1("SELECT * FROM sync_pre_restore_snapshots WHERE id=?", (snap_id,))
     if not row:
-        raise HTTPException(404, "未找到该恢复前安全快照")
+        raise AppError("ERR_SYNC_SNAPSHOT_NOT_FOUND", status_code=404, params={"snap_id": snap_id})
     bundle = json.loads(row["bundle_json"])
     # 回滚自身前也留一份回滚前备份，防误操作
     _save_pre_restore_snapshot("_pre_rollback")
@@ -2886,7 +2887,7 @@ def _list_vault_conflict_backups() -> list[dict[str, Any]]:
 def list_sync_conflicts(request: Request) -> dict[str, Any]:
     """仅限本机回环列出磁盘上现存的 .conflict-*.md 冲突备份副本。"""
     if not _is_loopback(request):
-        raise HTTPException(403, "仅允许本机查看与处理冲突备份副本")
+        raise AppError("ERR_SYNC_CONFLICTS_LOCAL_ONLY", status_code=403)
     items = _list_vault_conflict_backups()
     return {"conflicts": items, "count": len(items)}
 
@@ -2905,19 +2906,19 @@ class ResolveConflictIn(BaseModel):
 @router.post("/resolve-conflict")
 def resolve_sync_conflict(body: ResolveConflictIn, request: Request) -> dict[str, Any]:
     if not _is_loopback(request):
-        raise HTTPException(403, "仅允许本机处理冲突备份副本")
+        raise AppError("ERR_SYNC_CONFLICTS_LOCAL_ONLY", status_code=403)
     path = (body.path or "").strip()
     if not path:
-        raise HTTPException(400, "缺少冲突文件路径")
+        raise AppError("ERR_SYNC_CONFLICT_PATH_REQUIRED", status_code=400)
     if _is_sync_private_note_path(path):
-        raise HTTPException(403, "私密目录笔记禁止通过同步冲突接口修改")
+        raise AppError("ERR_SYNC_CONFLICT_PRIVATE_FORBIDDEN", status_code=403, params={"path": path})
     st = (body.strategy or "keep_both").strip()
     if st not in ("keep_local", "use_remote", "keep_both", "manual_merge"):
-        raise HTTPException(400, "不支持的冲突解决策略")
+        raise AppError("ERR_SYNC_CONFLICT_STRATEGY_INVALID", status_code=400, params={"strategy": st})
 
     conflict_copy = (body.conflict_copy or "").strip()
     if conflict_copy and (not store.is_conflict_path(conflict_copy) or store.is_private_path(conflict_copy)):
-        raise HTTPException(403, "非法的冲突备份副本路径")
+        raise AppError("ERR_SYNC_CONFLICT_COPY_INVALID", status_code=403, params={"path": conflict_copy})
 
     saved_copy_path = ""
     if st == "keep_local":
@@ -2932,7 +2933,7 @@ def resolve_sync_conflict(body: ResolveConflictIn, request: Request) -> dict[str
             store.write_note(path, target_txt, origin="conflict_resolve")
     elif st == "manual_merge":
         if not body.merged_content.strip():
-            raise HTTPException(400, "手动合并内容不能为空")
+            raise AppError("ERR_SYNC_CONFLICT_MERGE_EMPTY", status_code=400)
         store.write_note(path, body.merged_content, origin="conflict_resolve")
     elif st == "keep_both":
         if body.keep_as_note:
@@ -2995,7 +2996,7 @@ class PairIn(BaseModel):
 def pair_device(body: PairIn, request: Request) -> dict[str, Any]:
     incoming = body.pin.strip()
     if not _is_loopback(request) or incoming:
-        _verify_pin_with_backoff(request, incoming, detail="配对凭证无效")
+        _verify_pin_with_backoff(request, incoming, error_code="ERR_SYNC_PAIR_CREDENTIAL_INVALID")
     now = db.now()
     safe_peer_name = sync_crypto.sanitize_friendly_device_name(body.device_name or "知络手机端")
     _record_peer_device(safe_peer_name, role="手机端", state="connected")
@@ -3115,7 +3116,7 @@ async def lan_direct_sync(
         # 显式携带设备令牌（X-Device-Token 或 body.device_token）：无效或已撤销立即拒绝，绝不在任何 PIN 策略下复活重签
         authed_dev = _device_from_token(incoming_dev_tok)
         if not authed_dev:
-            raise HTTPException(401, "设备同步凭证已被撤销或失效，请重新扫码配对")
+            raise AppError("ERR_SYNC_DEVICE_TOKEN_INVALID", status_code=401)
     elif bearer_tok:
         auth_res = _check_auth(request, "", authorization, device_token=None)
         if isinstance(auth_res, dict) and auth_res.get("device"):
@@ -3124,7 +3125,7 @@ async def lan_direct_sync(
         if _is_revoked_device_id(body.device_id):
             # 已被电脑端撤销的设备在任何 PIN 策略下均不得免验复活；仅允许凭有效当前 6 位 PIN 显式重新配对
             if not incoming_pin:
-                raise HTTPException(403, "该设备授权已被电脑端撤销，请重新扫码配对")
+                raise AppError("ERR_SYNC_DEVICE_REVOKED", status_code=403)
             _check_auth(request, incoming_pin, None, device_token=None, device_id=body.device_id)
         elif (not is_loopback and (pin_required or not _is_private_lan_client(request))) or incoming_pin:
             _check_auth(request, incoming_pin, None, device_token=None, device_id=body.device_id)
@@ -3182,15 +3183,19 @@ def pair_key_exchange(
 ) -> dict[str, Any]:
     """扫码配对 X25519 + HKDF-SHA256 密钥协商：双方各自本地派生 AES-256-GCM 会话密钥，签发持久化 kwdev_ 令牌。"""
     if body.protocol_version != sync_crypto.RELAY_PROTOCOL_VERSION:
-        raise HTTPException(400, f"不支持的配对协议版本（仅支持 {sync_crypto.RELAY_PROTOCOL_VERSION}）")
+        raise AppError(
+            "ERR_SYNC_PAIR_PROTOCOL_UNSUPPORTED",
+            status_code=400,
+            params={"supported": sync_crypto.RELAY_PROTOCOL_VERSION},
+        )
     incoming_pin = (x_sync_pin or body.pin or "").strip()
     pin_required = bool(db.get_setting("sync_require_pin", True))
     if not _is_loopback(request) or pin_required or incoming_pin or _is_revoked_device_id(body.device_id):
-        _verify_pin_with_backoff(request, incoming_pin, device_id=body.device_id, detail="配对凭证无效")
+        _verify_pin_with_backoff(request, incoming_pin, device_id=body.device_id, error_code="ERR_SYNC_PAIR_CREDENTIAL_INVALID")
 
     client_nonce = (body.client_nonce or "").strip()
     if len(client_nonce) < 12 or len(client_nonce) > 128:
-        raise HTTPException(400, "无效的客户端随机挑战数（client_nonce）")
+        raise AppError("ERR_SYNC_PAIR_NONCE_INVALID", status_code=400)
 
     host_ident = sync_crypto.get_or_create_host_identity()
     server_nonce = sync_crypto.b64u_encode(secrets.token_bytes(16))
@@ -3208,7 +3213,7 @@ def pair_key_exchange(
             peer_device_id=clean_did,
         )
     except ValueError as exc:
-        raise HTTPException(400, f"密钥协商参数无效：{exc}") from None
+        raise AppError("ERR_SYNC_KEY_EXCHANGE_INVALID", status_code=400, params={"reason": str(exc)}) from None
 
     eff_device_id, raw_token = _issue_device_token(clean_did, eff_device_name, role=body.role or "手机端")
     meta = sync_crypto.save_peer_session(
@@ -3375,7 +3380,7 @@ def _is_privileged_pref_key(key: str) -> bool:
 
 def _apply_remote_whitelisted_prefs_patch(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
-        raise HTTPException(400, "远控偏好补丁必须为 JSON 对象")
+        raise AppError("ERR_SYNC_REMOTE_PREFS_NOT_OBJECT", status_code=400)
 
     normalized_in: dict[str, dict[str, Any]] = {}
     rejected_keys: list[str] = []
@@ -3395,7 +3400,7 @@ def _apply_remote_whitelisted_prefs_patch(payload: dict[str, Any]) -> dict[str, 
             rejected_keys.append(str(top_k))
             continue
         if not isinstance(top_v, dict):
-            raise HTTPException(422, f"偏好分组 {top_k} 必须为对象")
+            raise AppError("ERR_INVALID_PARAM", status_code=422, params={"field": str(top_k)})
         allowed = _REMOTE_SAFE_PREF_KEYS[top_k]
         for sub_k, sub_v in top_v.items():
             full_k = f"{top_k}.{sub_k}"
@@ -3412,7 +3417,7 @@ def _apply_remote_whitelisted_prefs_patch(payload: dict[str, Any]) -> dict[str, 
 
     if privileged_keys or (rejected_keys and whitelisted_count == 0):
         bad_list = sorted(set(privileged_keys or rejected_keys))
-        raise HTTPException(403, f"远控偏好包含越权敏感字段，已拒绝：{', '.join(bad_list)}")
+        raise AppError("ERR_SYNC_REMOTE_PREFS_FORBIDDEN", status_code=403, params={"fields": ", ".join(bad_list)})
 
     defaults = config.default_user_preferences()
     raw_cur = db.get_setting("user_preferences", {})
@@ -3515,11 +3520,11 @@ async def sync_aead_envelope(
     """应用层 AES-256-GCM AEAD 加密信封统一入口（relay_protocol_v1，带防重放单调序号校验）。"""
     header = envelope.get("header") if isinstance(envelope, dict) else None
     if not isinstance(header, dict):
-        raise HTTPException(400, "缺少有效的 relay_protocol_v1 信封路由头")
+        raise AppError("ERR_SYNC_ENVELOPE_HEADER_INVALID", status_code=400)
 
     sender_device_id = str(header.get("sender_device_id") or "").strip()
     if not sender_device_id:
-        raise HTTPException(400, "信封缺少发送方设备标识")
+        raise AppError("ERR_SYNC_ENVELOPE_SENDER_MISSING", status_code=400)
 
     # 1) 验证设备令牌（如携带）与本地非撤销授权状态
     tok_raw = (x_device_token or "").strip()
@@ -3528,14 +3533,14 @@ async def sync_aead_envelope(
     if supplied_tok:
         dev = _device_from_token(supplied_tok)
         if not dev or dev["device_id"] != sender_device_id:
-            raise HTTPException(401, "设备同步凭证已被撤销或与信封发送方不匹配")
+            raise AppError("ERR_SYNC_DEVICE_TOKEN_MISMATCH", status_code=401)
     else:
         row = db.q1(
             "SELECT device_id, device_name, role FROM sync_devices WHERE device_id=? AND revoked=0",
             (sender_device_id,),
         )
         if not row:
-            raise HTTPException(401, "设备未配对或已被电脑端撤销授权")
+            raise AppError("ERR_SYNC_DEVICE_UNPAIRED", status_code=401)
         dev = dict(row)
 
     # 2) 在互斥锁内原子执行 AEAD 验签 + 防重放单调序号校验并立即提交 last_rx_seq（先于任何 await，杜绝并发重放 TOCTOU）
@@ -3548,8 +3553,8 @@ async def sync_aead_envelope(
         )
     except sync_crypto.EnvelopeVerificationError as exc:
         if exc.reason_code == "session_missing":
-            raise HTTPException(401, str(exc)) from None
-        raise HTTPException(403, str(exc)) from None
+            reraise_app_error(exc, status_code=401, default_code="ERR_SYNC_DEVICE_SESSION_MISSING")
+        reraise_app_error(exc, status_code=403, default_code="ERR_SYNC_ENVELOPE_INVALID")
 
     action = str(inner.get("action") or "").strip()
     payload = inner.get("payload") if isinstance(inner.get("payload"), dict) else {}
@@ -3594,14 +3599,14 @@ async def sync_aead_envelope(
                 setup_sql,
             )
         except code_runner.RemoteSandboxViolationError as exc:
-            raise HTTPException(403, str(exc)) from None
+            reraise_app_error(exc, status_code=403, default_code="ERR_REMOTE_SANDBOX_VIOLATION")
     else:
-        raise HTTPException(403, f"远控动作不在安全白名单内：{action or 'unknown'}")
+        raise AppError("ERR_SYNC_REMOTE_ACTION_FORBIDDEN", status_code=403, params={"action": action or "unknown"})
 
     try:
         next_tx_seq = sync_crypto.allocate_peer_tx_seq(sender_device_id)
     except ValueError:
-        raise HTTPException(401, "设备会话在执行期间已被撤销") from None
+        raise AppError("ERR_SYNC_DEVICE_SESSION_REVOKED", status_code=401) from None
     db.exec("UPDATE sync_devices SET last_seen=? WHERE device_id=?", (db.now(), sender_device_id))
     return sync_crypto.seal_envelope(
         {"ok": True, "action": action, "result": result},

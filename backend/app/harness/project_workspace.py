@@ -57,21 +57,21 @@ _BLOCKED_WINDOWS_DIRS = {
 _BLOCKED_POSIX_DIRS = {"/", "/etc", "/usr", "/bin", "/sbin", "/var", "/proc", "/sys", "/dev", "/boot", "/root", "/System", "/Library"}
 
 
-def _is_forbidden_root(p: Path) -> str | None:
+def _is_forbidden_root(p: Path) -> tuple[str, dict[str, Any]] | None:
     resolved = p.resolve()
     raw = str(resolved)
     if resolved == resolved.parent:
-        return "出于安全保护，禁止直接绑定整个磁盘根目录，请选择具体的项目子文件夹。"
+        return "ERR_PROJECT_ROOT_FORBIDDEN", {"path": raw}
     if os.name == "nt":
         parts = [x.lower() for x in resolved.parts]
         if len(parts) == 2 and parts[1] in _BLOCKED_WINDOWS_DIRS:
-            return f"出于安全保护，禁止绑定系统目录：{raw}"
+            return "ERR_PROJECT_SYSTEM_DIR_FORBIDDEN", {"path": raw}
         if len(parts) >= 2 and parts[1] == "windows":
-            return f"出于安全保护，禁止绑定 Windows 系统目录：{raw}"
+            return "ERR_PROJECT_SYSTEM_DIR_FORBIDDEN", {"path": raw}
     else:
         for bad in _BLOCKED_POSIX_DIRS:
             if raw == bad or (bad != "/" and raw.startswith(bad + "/")):
-                return f"出于安全保护，禁止绑定系统目录：{raw}"
+                return "ERR_PROJECT_SYSTEM_DIR_FORBIDDEN", {"path": raw}
     return None
 
 
@@ -118,31 +118,36 @@ def get_session_project_guard(session_id: str | None, *, mode: str | None = None
         return {
             "allowed": False,
             "source": "project_mode_isolation",
-            "reason": "工程项目工具仅允许在已绑定本地目录的「工程项目模式」单次会话中调用（禁止全局或无会话访问）。",
+            "error_code": "ERR_PROJECT_SESSION_REQUIRED",
+            "params": {},
+            "reason": "ERR_PROJECT_SESSION_REQUIRED",
         }
     sess = sessions.get_session(sid)
     if not sess:
         return {
             "allowed": False,
             "source": "project_mode_isolation",
-            "reason": f"会话 `{sid}` 不存在，已拒绝访问工程项目工具。",
+            "error_code": "ERR_CHAT_SESSION_NOT_FOUND",
+            "params": {"session_id": sid},
+            "reason": "ERR_CHAT_SESSION_NOT_FOUND",
         }
     eff_mode = str(mode or sess.get("mode") or "chat").strip().lower()
     if not is_project_mode_session(sess, mode_override=eff_mode):
         return {
             "allowed": False,
             "source": "project_mode_isolation",
-            "reason": (
-                f"当前会话处于普通模式（{eff_mode}），未开启「工程项目模式」；"
-                "按单会话物理隔离规则，已拒绝访问本地工程项目目录。"
-            ),
+            "error_code": "ERR_PROJECT_MODE_REQUIRED",
+            "params": {"mode": eff_mode},
+            "reason": "ERR_PROJECT_MODE_REQUIRED",
         }
     proj = get_active_project(sid)
     if not proj:
         return {
             "allowed": False,
             "source": "project_unbound",
-            "reason": "当前工程项目模式会话尚未绑定有效的本地项目目录，请先在当前会话的项目面板中选择本地目录。",
+            "error_code": "ERR_PROJECT_UNBOUND",
+            "params": {},
+            "reason": "ERR_PROJECT_UNBOUND",
         }
     return {
         "allowed": True,
@@ -230,33 +235,32 @@ def bind_project(
     mounted_files: list[str] | None = None,
 ) -> dict[str, Any]:
     """将本地项目目录严格绑定至指定单次工程项目模式会话（禁止全局绑定）。"""
+    from ..errors import DomainPermissionError, DomainValueError
     sid = str(session_id or "").strip()
     if not sid:
-        raise ValueError("项目目录绑定必须指定单次工程项目模式会话 session_id，禁止全局共享绑定。")
+        raise DomainValueError("ERR_PROJECT_SESSION_REQUIRED")
     sess = sessions.get_session(sid)
     if not sess:
-        raise ValueError(f"会话不存在：{sid}")
+        raise DomainValueError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
 
     cur_mode = str(sess.get("mode") or "chat").strip().lower()
     if cur_mode in NON_PROJECT_STUDY_MODES:
-        raise PermissionError(
-            f"当前会话处于学习模式（{cur_mode}），按单会话隔离规范禁止挂载本地项目目录；请新开一场「工程项目模式」对话。"
-        )
+        raise DomainPermissionError("ERR_PROJECT_MODE_REQUIRED", params={"mode": cur_mode})
     if not is_project_mode_session(sess):
         if not enable_project_mode:
-            raise PermissionError("当前会话未开启「工程项目模式」，请先新建或切换至工程项目模式后再绑定本地目录。")
+            raise DomainPermissionError("ERR_PROJECT_MODE_REQUIRED", params={"mode": cur_mode})
 
     raw = str(root_path or "").strip().strip('"').strip("'")
     if not raw:
-        raise ValueError("项目目录路径不能为空")
+        raise DomainValueError("ERR_PROJECT_ROOT_EMPTY")
     p = Path(raw).expanduser()
     if not p.exists():
-        raise ValueError(f"目录不存在：{raw}")
+        raise DomainValueError("ERR_PROJECT_DIR_NOT_FOUND", params={"path": raw})
     if not p.is_dir():
-        raise ValueError(f"路径不是文件夹：{raw}")
+        raise DomainValueError("ERR_PROJECT_PATH_NOT_DIR", params={"path": raw})
     err = _is_forbidden_root(p)
     if err:
-        raise ValueError(err)
+        raise DomainValueError(err[0], params=err[1])
 
     resolved = p.resolve()
     tmode = _normalize_teach_mode(teach_mode)
@@ -305,15 +309,16 @@ def update_session_project(
     approval_tier: str | None = None,
 ) -> dict[str, Any]:
     """更新指定工程项目会话的协作教学方式、挂载文件子集或本会话审批档位。"""
+    from ..errors import DomainPermissionError, DomainValueError
     sid = str(session_id or "").strip()
     if not sid:
-        raise ValueError("更新项目设置必须指定 session_id。")
+        raise DomainValueError("ERR_PROJECT_SESSION_REQUIRED")
     sess = sessions.get_session(sid)
     if not sess or not is_project_mode_session(sess):
-        raise PermissionError("当前会话未开启工程项目模式，无法修改工程设置。")
+        raise DomainPermissionError("ERR_PROJECT_MODE_REQUIRED", params={"mode": str((sess or {}).get("mode") or "chat")})
     cur = get_active_project(sid)
     if not cur:
-        raise ValueError("当前工程项目会话尚未绑定项目文件夹")
+        raise DomainValueError("ERR_PROJECT_UNBOUND")
     next_settings = dict(sess.get("settings") or {})
     pw = dict(next_settings.get("project_workspace") or {})
     pw["root_path"] = cur["root_path"]
@@ -362,12 +367,13 @@ def set_session_approval_tier(session_id: str | None, tier: str) -> str:
 
 
 def unbind_project(*, session_id: str | None = None) -> dict[str, Any]:
+    from ..errors import DomainValueError
     sid = str(session_id or "").strip()
     if not sid:
-        raise ValueError("断开项目绑定必须指定 session_id。")
+        raise DomainValueError("ERR_PROJECT_SESSION_REQUIRED")
     sess = sessions.get_session(sid)
     if not sess:
-        raise ValueError(f"会话不存在：{sid}")
+        raise DomainValueError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     next_settings = dict(sess.get("settings") or {})
     next_settings.pop("project_workspace", None)
     next_settings.pop("project_root", None)
@@ -379,13 +385,17 @@ def unbind_project(*, session_id: str | None = None) -> dict[str, Any]:
 
 
 def _require_project_root(session_id: str | None) -> tuple[Path, dict[str, Any]]:
+    from ..errors import DomainPermissionError, DomainValueError
     guard = get_session_project_guard(session_id)
     if not guard.get("allowed"):
-        raise PermissionError(str(guard.get("reason") or "当前会话无权访问本地项目工作区。"))
+        raise DomainPermissionError(
+            str(guard.get("error_code") or "ERR_PROJECT_ACCESS_DENIED"),
+            params=guard.get("params") if isinstance(guard.get("params"), dict) else None,
+        )
     cur = guard["project"]
     root = Path(cur["root_path"]).resolve()
     if not root.exists() or not root.is_dir():
-        raise ValueError(f"已关联的项目目录已不存在：{cur['root_path']}")
+        raise DomainValueError("ERR_PROJECT_DIR_MISSING", params={"path": str(cur["root_path"])})
     return root, cur
 
 
@@ -418,33 +428,34 @@ def _is_safe_link_target(root: Path, p: Path) -> bool:
 
 def _resolve_project_rel(root: Path, rel_path: str) -> tuple[str, Path]:
     """解析并强校验项目内相对路径：阻断路径穿越、符号链接逃逸及所有敏感路径。"""
+    from ..errors import DomainPermissionError, DomainValueError
     raw_orig = str(rel_path or "").strip()
     if not raw_orig:
-        raise ValueError("文件路径不能为空")
+        raise DomainValueError("ERR_PROJECT_PATH_EMPTY")
     if "\x00" in raw_orig:
-        raise PermissionError("安全护栏拦截：路径包含非法空字节。")
+        raise DomainPermissionError("ERR_PROJECT_PATH_NULL_BYTE")
 
     # Step 1: 磁盘接触前先按词法拦截敏感路径（含混合斜杠、大小写与 .git/.. 绕过）
-    sens_err = permissions.check_sensitive_path(raw_orig)
-    if sens_err:
-        raise PermissionError(sens_err)
+    sens_det = permissions.check_sensitive_path_detail(raw_orig)
+    if sens_det:
+        raise DomainPermissionError(sens_det[0], params=sens_det[1])
 
     # 拦截绝对路径 / Windows 盘符路径 / NTFS 备用数据流（如 C:\..., //server/..., .env:$DATA）
     if ":" in raw_orig or raw_orig.startswith(("/", "\\")):
-        raise PermissionError(f"安全护栏拦截：禁止使用绝对路径、盘符或备用数据流 `{rel_path}`。")
+        raise DomainPermissionError("ERR_PROJECT_PATH_ABSOLUTE", params={"path": rel_path})
 
     slashed = raw_orig.replace("\\", "/")
     raw_parts = [p for p in slashed.split("/") if p]
     if ".." in raw_parts:
-        raise ValueError(f"非法相对路径（禁止 `..` 穿越）：{rel_path}")
+        raise DomainValueError("ERR_PROJECT_PATH_TRAVERSAL", params={"path": rel_path})
 
     norm = posixpath.normpath(slashed)
     if norm in ("", ".") or norm.startswith("..") or "/../" in f"/{norm}/":
-        raise ValueError(f"非法相对路径：{rel_path}")
+        raise DomainValueError("ERR_PROJECT_PATH_INVALID", params={"path": rel_path})
 
-    sens_norm = permissions.check_sensitive_path(norm)
+    sens_norm = permissions.check_sensitive_path_detail(norm)
     if sens_norm:
-        raise PermissionError(sens_norm)
+        raise DomainPermissionError(sens_norm[0], params=sens_norm[1])
 
     # Step 2: 逐段与最终真实路径解析（防 symlink 指向 .env / .git / 外部目录）
     root_resolved = root.resolve()
@@ -455,20 +466,20 @@ def _resolve_project_rel(root: Path, rel_path: str) -> tuple[str, Path]:
         if _is_reparse_or_link(cur_walk):
             target_resolved = cur_walk.resolve()
             if target_resolved != root_resolved and not target_resolved.is_relative_to(root_resolved):
-                raise PermissionError(f"安全护栏拦截：禁止通过符号链接访问项目目录之外的路径 `{rel_path}`。")
+                raise DomainPermissionError("ERR_PROJECT_SYMLINK_ESCAPE", params={"path": rel_path})
             rel_t = target_resolved.relative_to(root_resolved).as_posix()
-            sens_sym = permissions.check_sensitive_path(rel_t) or permissions.check_sensitive_path(str(target_resolved))
+            sens_sym = permissions.check_sensitive_path_detail(rel_t) or permissions.check_sensitive_path_detail(str(target_resolved))
             if sens_sym:
-                raise PermissionError(sens_sym)
+                raise DomainPermissionError(sens_sym[0], params=sens_sym[1])
 
     full = candidate.resolve()
     if full != root_resolved and not full.is_relative_to(root_resolved):
-        raise ValueError(f"文件路径超出项目边界：{rel_path}")
+        raise DomainValueError("ERR_PROJECT_PATH_OUTSIDE", params={"path": rel_path})
     resolved_rel = full.relative_to(root_resolved).as_posix() if full != root_resolved else ""
     if resolved_rel:
-        sens_real = permissions.check_sensitive_path(resolved_rel) or permissions.check_sensitive_path(full.name)
+        sens_real = permissions.check_sensitive_path_detail(resolved_rel) or permissions.check_sensitive_path_detail(full.name)
         if sens_real:
-            raise PermissionError(sens_real)
+            raise DomainPermissionError(sens_real[0], params=sens_real[1])
     return norm, full
 
 
@@ -522,13 +533,15 @@ def list_project_files(
     if (subdir or "").strip():
         norm_sub, base = _resolve_project_rel(root, subdir)
         if not base.is_dir():
-            raise ValueError(f"子目录不存在：{subdir}")
+            from ..errors import DomainValueError
+            raise DomainValueError("ERR_PROJECT_SUBDIR_NOT_FOUND", params={"subdir": subdir})
 
     q_raw = (query or "").strip()
     if q_raw:
-        sens_q = permissions.check_sensitive_path(q_raw)
+        sens_q = permissions.check_sensitive_path_detail(q_raw)
         if sens_q:
-            raise PermissionError(sens_q)
+            from ..errors import DomainPermissionError
+            raise DomainPermissionError(sens_q[0], params=sens_q[1])
     q_low = q_raw.lower()
     cap = max(1, min(int(max_files or 300), MAX_TREE_FILES))
     files: list[dict[str, Any]] = []
@@ -592,7 +605,8 @@ def list_project_files(
 def _read_text_safe(fp: Path) -> str:
     raw = fp.read_bytes()
     if b"\x00" in raw[:4096]:
-        raise ValueError(f"文件 {fp.name} 似乎是二进制文件，不支持作为源码文本读取。")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_PROJECT_BINARY_FILE", params={"filename": fp.name})
     if len(raw) > MAX_READ_FILE_BYTES:
         raw = raw[:MAX_READ_FILE_BYTES]
     for enc in ("utf-8-sig", "utf-8", "gbk"):
@@ -614,7 +628,8 @@ def read_project_file(
     root, proj = _require_project_root(session_id)
     norm, fp = _resolve_project_rel(root, rel_path)
     if not fp.is_file():
-        raise FileNotFoundError(f"项目中未找到文件：{norm}")
+        from ..errors import DomainFileNotFoundError
+        raise DomainFileNotFoundError("ERR_PROJECT_FILE_NOT_FOUND", params={"path": norm})
     text = _read_text_safe(fp).replace("\r\n", "\n")
     all_lines = text.split("\n")
     total = len(all_lines)
@@ -653,7 +668,8 @@ def search_project(
     root, proj = _require_project_root(session_id)
     q = str(query or "").strip()
     if not q:
-        raise ValueError("搜索关键词不能为空")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_PROJECT_SEARCH_EMPTY")
     pattern = re.compile(q if is_regex else re.escape(q), re.I)
 
     listing = list_project_files(subdir=subdir, max_files=MAX_TREE_FILES, session_id=session_id)
@@ -703,8 +719,9 @@ def _compute_edit_plan(
     reason: str = "",
 ) -> dict[str, Any]:
     """纯只读计算文件改动计划与结构化红绿 Diff（零磁盘写入）。"""
+    from ..errors import DomainFileNotFoundError, DomainPermissionError, DomainValueError
     if proj["teach_mode"] == "explain_only":
-        raise PermissionError("当前项目处于「只看只教」只读模式，不直接修改本地项目文件；如需边做边教直接改代码，请在项目面板切换为「边做边教」模式。")
+        raise DomainPermissionError("ERR_PROJECT_READONLY_EDIT")
     norm, fp = _resolve_project_rel(root, rel_path)
     existed = fp.is_file()
     raw_before = fp.read_bytes() if existed else b""
@@ -714,19 +731,19 @@ def _compute_edit_plan(
 
     if target is not None and target != "":
         if not existed:
-            raise FileNotFoundError(f"无法局部替换，文件不存在：{norm}")
+            raise DomainFileNotFoundError("ERR_PROJECT_FILE_NOT_FOUND", params={"path": norm})
         norm_target = target.replace("\r\n", "\n")
         norm_repl = (replacement or "").replace("\r\n", "\n")
         hits = old_text.count(norm_target)
         if hits == 0:
-            raise ValueError(f"在 {norm} 中未找到完全匹配的目标片段，请先用 read_project_file 核对准确代码与缩进。")
+            raise DomainValueError("ERR_PROJECT_PATCH_TARGET_MISSING", params={"path": norm})
         if hits > 1:
-            raise ValueError(f"目标片段在 {norm} 中出现了 {hits} 次，请补充前后上下文行以确保唯一替换。")
+            raise DomainValueError("ERR_PROJECT_PATCH_TARGET_AMBIGUOUS", params={"path": norm, "hits": hits})
         new_text = old_text.replace(norm_target, norm_repl, 1)
     elif content is not None:
         new_text = content.replace("\r\n", "\n")
     else:
-        raise ValueError("必须提供 target + replacement（局部精准修改）或 content（完整写入/新建文件）。")
+        raise DomainValueError("ERR_PROJECT_EDIT_INPUT_REQUIRED")
 
     out_text = new_text.replace("\n", "\r\n") if (existed and has_crlf) else new_text
     after_bytes = out_text.encode("utf-8")
@@ -860,9 +877,11 @@ def edit_project_file(
         reason=reason,
     )
     if expected_created is not None and bool(plan["created"]) != bool(expected_created):
-        raise ValueError(f"目标文件 `{plan['path']}` 在等待红绿差异审批期间已被外部变更，已中止写入以防覆盖。")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_PROJECT_FILE_CONFLICT", status_code=409, params={"path": plan["path"]})
     if expected_before_sha256 is not None and plan["before_sha256"] != expected_before_sha256:
-        raise ValueError(f"目标文件 `{plan['path']}` 在等待红绿差异审批期间已被外部修改，已中止写入以防覆盖；请重新读取后再发起审批。")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_PROJECT_FILE_CONFLICT", status_code=409, params={"path": plan["path"]})
     fp: Path = plan["fp"]
     norm: str = plan["path"]
 
@@ -903,17 +922,18 @@ def run_project_check(
     session_id: str | None = None,
 ) -> dict[str, Any]:
     """在已绑定单会话项目根目录运行受控验证命令。"""
+    from ..errors import DomainPermissionError, DomainValueError
     root, proj = _require_project_root(session_id)
     if proj["teach_mode"] == "explain_only":
-        raise PermissionError("当前项目处于「只看只教」只读模式，已禁用项目命令执行。")
+        raise DomainPermissionError("ERR_PROJECT_READONLY_CMD")
     cmd_str = str(command or "").strip()
     if not cmd_str:
-        raise ValueError("验证命令不能为空")
+        raise DomainValueError("ERR_PROJECT_CMD_EMPTY")
     if _FORBIDDEN_CMD_RE.search(cmd_str):
-        raise ValueError("检测到高危破坏性命令，已拦截执行。")
+        raise DomainValueError("ERR_PROJECT_CMD_FORBIDDEN")
     imm_err = permissions.check_immutable_safety("run_project_check", {"command": cmd_str})
     if imm_err:
-        raise PermissionError(imm_err)
+        raise DomainPermissionError("ERR_PROJECT_CMD_FORBIDDEN")
     t_limit = max(2.0, min(float(timeout_s or 20.0), 45.0))
     t0 = time.perf_counter()
     env = os.environ.copy()
@@ -968,15 +988,16 @@ def import_uploaded_project_files(
     enable_project_mode: bool = False,
 ) -> dict[str, Any]:
     """将浏览器/手机端上传的项目文件夹写入隔离目录 data_dir/project_uploads/<sid>/<name>/（独立于练习代码区）并绑定为该会话项目。"""
+    from ..errors import DomainPermissionError, DomainValueError
     sid = str(session_id or "").strip()
     if not sid:
-        raise ValueError("导入项目文件夹必须指定单次工程项目模式会话 session_id。")
+        raise DomainValueError("ERR_PROJECT_SESSION_REQUIRED")
     sess = sessions.get_session(sid)
     if not sess:
-        raise ValueError(f"会话不存在：{sid}")
+        raise DomainValueError("ERR_CHAT_SESSION_NOT_FOUND", status_code=404, params={"session_id": sid})
     cur_mode = str(sess.get("mode") or "chat").strip().lower()
     if cur_mode in NON_PROJECT_STUDY_MODES or (not is_project_mode_session(sess) and not enable_project_mode):
-        raise PermissionError("当前会话未开启工程项目模式，禁止导入项目目录。")
+        raise DomainPermissionError("ERR_PROJECT_MODE_REQUIRED", params={"mode": cur_mode})
 
     clean_name = re.sub(r'[\\/:*?"<>|]+', "_", (project_name or "").strip()).strip("._") or f"project_{int(time.time())}"
     safe_sid = re.sub(r"[^a-zA-Z0-9_-]+", "_", sid)[:32]
@@ -1009,7 +1030,8 @@ def import_uploaded_project_files(
         fp.write_text(text, encoding="utf-8")
         written += 1
     if written == 0:
-        raise ValueError("未导入任何有效源码或文本文件（已自动跳过敏感凭证、二进制与依赖目录）")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_PROJECT_IMPORT_EMPTY")
     status = bind_project(
         str(proj_dir),
         teach_mode=teach_mode,
@@ -1047,7 +1069,8 @@ def pick_local_folder_dialog() -> str:
             timeout=120,
         )
         return (proc.stdout or "").strip()
-    raise RuntimeError("当前环境不支持图形文件夹弹窗，请直接粘贴项目目录路径。")
+    from ..errors import DomainRuntimeError
+    raise DomainRuntimeError("ERR_PROJECT_PICKER_UNAVAILABLE", status_code=400)
 
 
 def get_project_status(session_id: str | None = None) -> dict[str, Any]:

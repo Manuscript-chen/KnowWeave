@@ -669,7 +669,10 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         mem_fallback = {
             "from": mem_sid,
             "to": fb_sid,
-            "reason": f"记忆策略 {mem_sid.upper()} 检索连接异常（{type(e).__name__}），已自动降级为 {fb_sid.upper()}。",
+            "error_type": type(e).__name__,
+            "notice_code": "ERR_MEM_FALLBACK_RETRIEVE",
+            "params": {"from": mem_sid.upper(), "to": fb_sid.upper(), "error_type": type(e).__name__},
+            "reason": "ERR_MEM_FALLBACK_RETRIEVE",
         }
 
     # ---------- ⑥ 预算分配与组装

@@ -1157,14 +1157,13 @@ async def discover_available_models(
     clean_base = raw_base.rstrip("/")
 
     if not clean_base or "{resource}" in clean_base:
+        err_c = "ERR_PROVIDER_AZURE_PLACEHOLDER" if "{resource}" in clean_base else "ERR_PROVIDER_URL_INVALID"
         return {
             "ok": False,
             "models": [],
-            "error_code": "ERR_PROVIDER_URL_INVALID",
+            "error_code": err_c,
             "params": {},
-            "warning": "请先在自定义设置中将 {resource} 替换为你的 Azure OpenAI 资源名。"
-            if "{resource}" in clean_base
-            else "请先填写有效的 API 接口地址（勿填成官网网页链接）。",
+            "warning": err_c,
         }
 
     is_loc = _is_local({"base_url": clean_base})
@@ -1174,7 +1173,7 @@ async def discover_available_models(
             "models": [],
             "error_code": "ERR_AIRGAPPED_OFFLINE",
             "params": {},
-            "warning": "已开启纯断网模式（Airgapped Offline），已阻止外部模型发现请求。",
+            "warning": "ERR_AIRGAPPED_OFFLINE",
         }
 
     allow_lan = is_allow_lan_services()
@@ -1183,7 +1182,7 @@ async def discover_available_models(
         return {
             "ok": False,
             "models": [],
-            "warning": _DISCOVER_WARNING_TEXT.get(url_code, url_code),
+            "warning": url_code,
             "error_code": url_code,
             "params": url_params,
         }
@@ -1206,7 +1205,7 @@ async def discover_available_models(
             "models": [],
             "error_code": "ERR_PROVIDER_API_KEY_MISSING",
             "params": {},
-            "warning": "请先粘贴 API 密钥后再查找可用模型；若该平台不支持列出模型，也可直接手动输入模型 ID。",
+            "warning": "ERR_PROVIDER_API_KEY_MISSING",
         }
 
     proto = str(protocol or "openai").strip().lower()
@@ -1353,7 +1352,7 @@ async def discover_available_models(
             "ok": False,
             "models": [],
             "used_stored_key": bool(stored_key),
-            "warning": f"未能从该接口拉取到模型列表（{clean_err}）。请核对 API 地址、密钥与套餐类型（按量与套餐接口不通用），或直接手动输入模型 ID 添加。",
+            "warning": err_code,
             "error_code": err_code,
             "params": err_params,
         }
@@ -1373,7 +1372,7 @@ async def discover_available_models(
             "used_stored_key": bool(stored_key),
             "error_code": "ERR_PROVIDER_DISCOVER_EMPTY",
             "params": {},
-            "warning": "接口连通了，但未返回公开模型列表（部分平台需手动填写推理接入点 ID 如 ep-… 或部署名称），请直接手动输入模型 ID 添加。",
+            "warning": "ERR_PROVIDER_DISCOVER_EMPTY",
         }
 
     return {
@@ -2009,10 +2008,13 @@ class LLM:
                     emitted_any = False
                     try:
                         if is_fb and attempt == 0:
-                            yield {
-                                "type": "notice",
-                                "message": f"主模型暂时繁忙，已自动切换至备选模型 {cand_model.get('name') or cand_model.get('model')} 继续响应",
-                            }
+                            from ..errors import notice_payload
+                            fb_label = str(cand_model.get("name") or cand_model.get("model") or "")
+                            yield notice_payload(
+                                "ERR_MODEL_FALLBACK_SWITCHED",
+                                {"model": fb_label},
+                                message=f"ERR_MODEL_FALLBACK_SWITCHED: {fb_label}",
+                            )
                         active_model = cand_model
                         active_provider = cand_prov
                         async for ev in cand_prov.stream(cand_req):
@@ -2545,7 +2547,9 @@ async def test_model(model_id: str) -> dict:
             "status": "blocked_airgapped",
             "http_status": None,
             "auth_invalid": False,
-            "error": "已开启纯断网模式（Airgapped Offline），已阻止测试云端模型",
+            "error_code": "ERR_AIRGAPPED_OFFLINE",
+            "params": {},
+            "error": "ERR_AIRGAPPED_OFFLINE",
         }
         _save_health_entry(model_id, res)
         return res
@@ -2617,7 +2621,9 @@ async def probe_model_health(model_id: str, *, include_local: bool = False) -> d
             "status": "not_found",
             "http_status": 404,
             "auth_invalid": False,
-            "error": "模型不存在",
+            "error_code": "ERR_PROVIDER_MODEL_NOT_FOUND",
+            "params": {"model_id": model_id},
+            "error": "ERR_PROVIDER_MODEL_NOT_FOUND",
         }
     base_meta = {
         "model_id": row["id"],
@@ -2647,7 +2653,9 @@ async def probe_model_health(model_id: str, *, include_local: bool = False) -> d
             "http_status": None,
             "auth_invalid": False,
             "latency_ms": None,
-            "error": "已按本地模型禁用锁跳过主动探测（仅在显式勾选或单独测速时探测本地端口）",
+            "error_code": "ERR_PROVIDER_LOCAL_PROBE_SKIPPED",
+            "params": {},
+            "error": "ERR_PROVIDER_LOCAL_PROBE_SKIPPED",
             "checked_at": db.now(),
         }
     if is_airgapped_offline() and is_cloud_model(row):
@@ -2658,7 +2666,9 @@ async def probe_model_health(model_id: str, *, include_local: bool = False) -> d
             "http_status": None,
             "auth_invalid": False,
             "latency_ms": 0,
-            "error": "已开启纯断网模式（Airgapped Offline），已阻止云端验活请求",
+            "error_code": "ERR_AIRGAPPED_OFFLINE",
+            "params": {},
+            "error": "ERR_AIRGAPPED_OFFLINE",
             "checked_at": db.now(),
         }
         _save_health_entry(row["id"], res)
@@ -2673,8 +2683,8 @@ async def probe_model_health(model_id: str, *, include_local: bool = False) -> d
         clean_base = "https://api.anthropic.com" if row.get("provider") == "anthropic" else "https://api.openai.com/v1"
 
     allow_lan = is_allow_lan_services()
-    url_err = _validate_discover_url(clean_base, allow_lan=allow_lan)
-    if url_err:
+    url_code, url_params = _validate_discover_url_code(clean_base, allow_lan=allow_lan)
+    if url_code:
         res = {
             **base_meta,
             "ok": False,
@@ -2682,7 +2692,9 @@ async def probe_model_health(model_id: str, *, include_local: bool = False) -> d
             "http_status": None,
             "auth_invalid": False,
             "latency_ms": 0,
-            "error": url_err,
+            "error_code": url_code,
+            "params": url_params,
+            "error": url_code,
             "checked_at": db.now(),
         }
         _save_health_entry(row["id"], res)
@@ -2697,7 +2709,9 @@ async def probe_model_health(model_id: str, *, include_local: bool = False) -> d
             "http_status": None,
             "auth_invalid": True,
             "latency_ms": 0,
-            "error": "未配置 API 密钥，请先填入有效密钥",
+            "error_code": "ERR_PROVIDER_API_KEY_MISSING",
+            "params": {},
+            "error": "ERR_PROVIDER_API_KEY_MISSING",
             "checked_at": db.now(),
         }
         _save_health_entry(row["id"], res)
@@ -2761,7 +2775,9 @@ async def probe_model_health(model_id: str, *, include_local: bool = False) -> d
                 "http_status": code,
                 "auth_invalid": True,
                 "latency_ms": lat_ms,
-                "error": f"HTTP {code} 密钥无效或无访问权限" + (f"：{snippet}" if snippet else ""),
+                "error_code": "ERR_PROVIDER_AUTH_HTTP_ERROR",
+                "params": {"status": code, "reason": snippet},
+                "error": f"HTTP {code}: {snippet}" if snippet else f"HTTP {code}",
                 "checked_at": db.now(),
             }
             _save_health_entry(row["id"], res)

@@ -306,7 +306,8 @@ def save_plugin(data: dict[str, Any], pid: str | None = None) -> dict[str, Any]:
 def toggle_plugin(pid: str, enabled: bool) -> dict[str, Any]:
     p = get_plugin(pid)
     if not p:
-        raise ValueError(f"插件不存在: {pid}")
+        from ..errors import DomainNotFoundError
+        raise DomainNotFoundError("ERR_HARNESS_PLUGIN_NOT_FOUND", params={"pid": pid})
     db.update("plugins", "id", pid, {"enabled": 1 if enabled else 0})
     return get_plugin(pid)
 
@@ -314,9 +315,11 @@ def toggle_plugin(pid: str, enabled: bool) -> dict[str, Any]:
 def delete_plugin(pid: str) -> None:
     p = get_plugin(pid)
     if not p:
-        raise ValueError(f"插件不存在: {pid}")
+        from ..errors import DomainNotFoundError
+        raise DomainNotFoundError("ERR_HARNESS_PLUGIN_NOT_FOUND", params={"pid": pid})
     if p.get("builtin"):
-        raise ValueError("内置插件不可卸载，可将其禁用")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_HARNESS_BUILTIN_PLUGIN_PROTECTED", params={"pid": pid})
     db.exec("DELETE FROM plugins WHERE id=?", (pid,))
 
 

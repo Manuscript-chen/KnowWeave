@@ -755,7 +755,7 @@ def test_slice6_uploaded_project_isolation_mode_switch_toctou_and_presets_compat
 
     evs_toctou = asyncio.run(_run_toctou())
     tr_toctou = next((e["result"] for e in evs_toctou if e["type"] == "tool_result"), "")
-    assert "已被外部修改" in tr_toctou or "变更" in tr_toctou
+    assert "ERR_PROJECT_FILE_CONFLICT" in tr_toctou or "已被外部修改" in tr_toctou or "变更" in tr_toctou
     assert main_fp.read_bytes() == external_content
 
     # 4. Rollback safety guard: refuses to write to sensitive path (.env)

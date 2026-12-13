@@ -9,13 +9,14 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
 from .. import config, db
+from ..errors import AppError, reraise_app_error
 from ..learn import NotFound, drafts as draft_store, exercises, fsrs, learner, planner
 
 router = APIRouter(prefix="/api/learn", tags=["learn"])
 
 
-def _nf(e: NotFound) -> HTTPException:
-    return HTTPException(status_code=404, detail=str(e))
+def _nf(e: NotFound):
+    reraise_app_error(e, status_code=404, default_code="ERR_NOT_FOUND")
 
 
 # ---------------------------------------------------------------- 画像 / 指令 / 老虎机 / 信号
@@ -107,7 +108,7 @@ def post_habit_adapt(body: HabitAdaptIn):
             respect_auto_toggle=(body.origin == "ai_observed"),
         )
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.post("/habits/dedupe")
@@ -262,7 +263,7 @@ def sets_create(body: SetIn):
 def sets_get(set_id: str):
     s = exercises.get_set(set_id)
     if not s:
-        raise HTTPException(404, "题集不存在")
+        raise AppError("ERR_LEARN_SET_NOT_FOUND", status_code=404, params={"set_id": set_id})
     return {**s, "questions": exercises.list_questions(set_id=set_id)}
 
 
@@ -323,7 +324,7 @@ def questions_create(body: QuestionIn):
 def questions_get(question_id: str):
     q = exercises.get_question(question_id)
     if not q:
-        raise HTTPException(404, "题目不存在")
+        raise AppError("ERR_LEARN_QUESTION_NOT_FOUND", status_code=404, params={"question_id": question_id})
     return q
 
 
@@ -743,7 +744,7 @@ def plan_complete(body: CompleteIn):
     try:
         return _apply_manual_uncheck_guard(planner.complete_block(body.date, body.index, body.done))
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 class PlanPinIn(BaseModel):
@@ -762,7 +763,7 @@ def plan_pin(body: PlanPinIn):
             "plan": updated,
         }
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 class PlanAdjustIn(BaseModel):
@@ -789,7 +790,7 @@ def plan_adjust(body: PlanAdjustIn):
             _apply_manual_uncheck_guard(res["plan"])
         return res
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 class InsertPrereqIn(BaseModel):
@@ -806,7 +807,7 @@ def plan_insert_prereq(body: InsertPrereqIn):
         )
         return {"ok": True, "plan": plan_obj}
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/prereq-diagnostics")
@@ -829,7 +830,7 @@ def get_calendar_month(month: str | None = None):
     try:
         return planner.calendar_month(month)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/day/{date_str}")
@@ -837,7 +838,7 @@ def get_day_ledger(date_str: str):
     try:
         return planner.day_ledger(date_str)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/recommendations")
@@ -880,7 +881,7 @@ async def goals_preview_plan(body: AIGoalPlanIn):
 
     title = (body.title or "").strip()
     if not title:
-        raise HTTPException(400, "请输入学习目标名称")
+        raise AppError("ERR_LEARN_GOAL_TITLE_EMPTY", status_code=400)
     prof = learner.get_profile()
     stage = (body.stage or prof.get("stage") or "").strip()
     grade = (body.grade or prof.get("grade") or "").strip()
@@ -947,7 +948,7 @@ async def goals_ai_plan(body: AIGoalPlanIn):
 
     title = (body.title or "").strip()
     if not title:
-        raise HTTPException(400, "请输入学习目标名称")
+        raise AppError("ERR_LEARN_GOAL_TITLE_EMPTY", status_code=400)
     daily_min = max(1, min(1440, int(body.daily_minutes or 60)))
 
     prof = learner.get_profile()
@@ -1428,7 +1429,7 @@ def list_profile_snapshots():
 def rollback_profile_snapshot(snap_id: str):
     row = db.q1("SELECT * FROM profile_snapshots WHERE id=?", (snap_id,))
     if not row:
-        raise HTTPException(404, "未找到该画像快照")
+        raise AppError("ERR_LEARN_PROFILE_SNAPSHOT_NOT_FOUND", status_code=404, params={"snap_id": snap_id})
     prev = json.loads(row["profile_json"])
     restored = learner.update_profile(prev)
     return {"ok": True, "profile": restored, "restored_from": snap_id}
@@ -1468,7 +1469,7 @@ def create_study_drafts(body: DraftBatchIn):
 def get_study_draft(draft_id: str):
     d = draft_store.get_draft(draft_id)
     if not d:
-        raise HTTPException(404, "草稿不存在")
+        raise AppError("ERR_LEARN_DRAFT_NOT_FOUND", status_code=404, params={"id": draft_id})
     return d
 
 
@@ -1476,9 +1477,9 @@ def get_study_draft(draft_id: str):
 def update_study_draft(draft_id: str, fields: dict[str, Any]):
     existing = draft_store.get_draft(draft_id)
     if not existing:
-        raise HTTPException(404, "草稿不存在")
+        raise AppError("ERR_LEARN_DRAFT_NOT_FOUND", status_code=404, params={"id": draft_id})
     if existing["status"] != "pending":
-        raise HTTPException(400, "草稿已处理，无法继续修改")
+        raise AppError("ERR_LEARN_DRAFT_ALREADY_PROCESSED", status_code=400, params={"id": draft_id})
     pl = dict(existing.get("payload") or {})
     prev_body = pl.get("body")
     if isinstance(fields.get("payload"), dict):
@@ -1517,7 +1518,7 @@ async def restyle_study_draft(draft_id: str, body: DraftRestyleIn):
     try:
         return await session_end.restyle_note_draft(draft_id, body.style)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 class DraftBatchActionIn(BaseModel):
@@ -1581,7 +1582,7 @@ async def _commit_one_draft(draft: dict[str, Any]) -> dict[str, Any]:
 async def commit_study_draft(draft_id: str, body: dict[str, Any] | None = None):
     draft = draft_store.get_draft(draft_id)
     if not draft or draft["status"] != "pending":
-        raise HTTPException(404, "待确认草稿不存在或已入库")
+        raise AppError("ERR_LEARN_DRAFT_PENDING_NOT_FOUND", status_code=404, params={"id": draft_id})
     if body:
         update_study_draft(draft_id, body)
         draft = draft_store.get_draft(draft_id)

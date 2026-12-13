@@ -1,6 +1,6 @@
 /* 主界面一体化工作台：每日推荐形态 ⇄ AI 对话工作台形态（同屏图形伸缩变形转化）+ 多会话标签 + 双栏并排 + 透视栏 */
 import { api, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
-import { t } from './i18n.js?v=84';
+import { formatApiError, getUiLang, t } from './i18n.js?v=84';
 import { autoDiscoverAndSyncLan, getPendingSyncConflicts } from './sync_manager.js?v=84';
 import { listDirectModels, listDirectProviders, buildAdhocSessionModel, getActiveDirectModel, hasConfiguredDirectModel, streamDirectChatTurn, DIRECT_BUILTIN_SKILLS, loadLocalLearnRules, saveLocalLearnRules, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
 import { MATH_META, CHEV_SVG, esc, toast, playSoundCue, openPopover, closePopover, openModal, mountEpicycleSpinner, renderStatusMark } from './ui.js?v=84';
@@ -1128,7 +1128,18 @@ export class ChatController {
    closePopover();
    document.getElementById('sidebar')?.classList.remove('mobile-open');
 
-   const fallbackTitle = title || (mode === 'project' ? '工程项目对话' : mode === 'chat' ? '新对话' : `${MODE_MAP[mode]?.label || '学习'}会话`);
+   const isEn = getUiLang() === 'en';
+   const fallbackTitle =
+    title ||
+    (mode === 'project'
+     ? isEn
+       ? 'Project Mode Chat'
+       : '工程项目对话'
+     : mode === 'chat'
+       ? isEn
+         ? 'New Chat'
+         : '新对话'
+       : `${MODE_MAP[mode]?.label || '学习'}会话`);
    const unpinnedOrders = (this.sessions || [])
     .filter((x) => !x?.pinned)
     .map((x) => Number(x?.meta?.sort_order ?? 0) || 0);
@@ -3814,18 +3825,21 @@ export class ChatController {
     body: fd,
    });
    const data = await res.json().catch(() => ({}));
-   if (!res.ok) throw new Error(data.detail || `上传失败 (${res.status})`);
+   const lang = getUiLang();
+   const isEn = lang === 'en';
+   if (!res.ok) throw new Error(formatApiError(data, lang) || (isEn ? `Upload failed (${res.status})` : `上传失败 (${res.status})`));
    for (const it of data.items || []) {
     st.pendingUploads.push(it);
    }
    if (data.errors?.length) {
-    toast(`部分文件未成功：${data.errors[0].error}`, '△', 3600);
+    const firstErr = formatApiError(data.errors[0], lang) || data.errors[0]?.error || '';
+    toast(isEn ? `Some files failed: ${firstErr}` : `部分文件未成功：${firstErr}`, '△', 3600);
    } else {
-    toast(`已添加 ${data.items?.length || 0} 个附件`, '✓');
+    toast(isEn ? `Added ${data.items?.length || 0} attachment(s)` : `已添加 ${data.items?.length || 0} 个附件`, '✓');
    }
    this.renderPendingUploads(sid, slotIdx);
   } catch (e) {
-   toast(e?.message || '上传解析失败', '✕');
+   toast(e?.message || (getUiLang() === 'en' ? 'Upload parsing failed' : '上传解析失败'), '✕');
   }
  }
 
@@ -4683,7 +4697,8 @@ export class ChatController {
        if (stg && pct < 80) stg.textContent = `事后资料核查完成：${pct}% 论断有直接出处支撑`;
       }
      } else if (type === 'notice') {
-      if (ev.message) toast(String(ev.message), '◎', 3800);
+      const nMsg = (ev.notice_code || ev.error_code) ? formatApiError(ev, getUiLang()) : (ev.message || '');
+      if (nMsg) toast(String(nMsg), '◎', 3800);
      } else if (type === 'cancelled') {
       streamHadCancelOrErr = true;
       const stg = document.getElementById(`stream-stage-${slotIdx}`);
@@ -4694,14 +4709,15 @@ export class ChatController {
      } else if (type === 'compacted') {
       toast(`已自动压缩早期 ${ev.messages} 条消息以保持上下文轻盈`, '⧖');
      } else if (type === 'memory_fallback') {
-      const msg = ev.reason || `记忆策略 ${String(ev.from || '').toUpperCase()} 连接失败，已自动降级为 ${String(ev.to || 'v6').toUpperCase()}`;
+      const msg = (ev.notice_code || ev.error_code)
+       ? formatApiError(ev, getUiLang())
+       : ev.reason || formatApiError({ notice_code: 'ERR_MEM_FALLBACK_INGEST', params: { from: String(ev.from || '').toUpperCase(), to: String(ev.to || 'v0').toUpperCase(), error_type: ev.error_type || '' } }, getUiLang());
       st.memoryNotice = { kind: 'warn', text: msg, retryable: Boolean(ev.retryable) };
       toast(msg, '△', 4800);
      } else if (type === 'hook_error') {
-      const rawMsg = String(ev.message || '');
-      const readable = rawMsg.includes('ConnectError')
-       ? `后台钩子（${ev.hook || 'memory'}）连接模型服务超时，已跳过继续对话`
-       : `后台钩子提示（${ev.hook || ''}）：${rawMsg}`;
+      const readable = (ev.error_code || ev.notice_code)
+       ? formatApiError(ev, getUiLang())
+       : formatApiError({ error_code: 'ERR_HOOK_EXECUTION_FAILED', params: { hook: ev.hook || 'memory', reason: String(ev.message || '') } }, getUiLang());
       st.memoryNotice = { kind: 'warn', text: readable, retryable: true };
       toast(readable, '△', 4200);
      } else if (type === 'title') {
@@ -4713,9 +4729,10 @@ export class ChatController {
       this.renderSidebarSessions();
      } else if (type === 'error') {
       streamHadCancelOrErr = true;
-      const raw = String(ev.message || '生成出错');
-      const readable = raw.includes('ConnectError')
-       ? '无法连接到当前模型服务，请检查网络与模型密钥设置后重试。'
+      const formatted = (ev.error_code || ev.notice_code) ? formatApiError(ev, getUiLang()) : '';
+      const raw = String(formatted || ev.message || formatApiError({ error_code: 'ERR_UNKNOWN' }, getUiLang()));
+      const readable = (!formatted && raw.includes('ConnectError'))
+       ? formatApiError({ error_code: 'ERR_CHAT_MODEL_CONNECT_FAILED', params: { error_type: 'ConnectError' } }, getUiLang())
        : raw;
       toast(readable, '✕', 4500);
      }
@@ -5595,7 +5612,7 @@ export class ChatController {
     const curSid = sessObj.id;
     openProjectWorkspaceModal({
      sessionId: curSid,
-     sessionTitle: sessObj.title || '工程项目对话',
+     sessionTitle: sessObj.title || (getUiLang() === 'en' ? 'Project Mode Chat' : '工程项目对话'),
      onChanged: (nextStatus) => {
       const targetSt = this.slotState(curSid);
       targetSt.projectStatus = nextStatus || { session_id: curSid, project_mode: true, bound: false, project: null, approval_tier: 'ask' };
@@ -5701,7 +5718,7 @@ export class ChatController {
        } else if (act === 'project') {
         openProjectModal();
        } else if (act === 'new_project_session') {
-        const createdProjSess = await this.createNewSession('project', '', '工程项目对话');
+        const createdProjSess = await this.createNewSession('project', '', getUiLang() === 'en' ? 'Project Mode Chat' : '工程项目对话');
         if (createdProjSess) {
          await openProjectModal(createdProjSess);
         }
@@ -5751,15 +5768,16 @@ export class ChatController {
      revertBtn.disabled = true;
      try {
       const res = await api.post(`/api/chat/runs/${rId}/revert`, {});
+      const revMsg = (res?.notice_code || res?.error_code) ? formatApiError(res, getUiLang()) : res?.message;
       if (res?.ok) {
        const stR = this.slotState(s?.id || sid);
        if (stR.runCheckpoints?.[rId]) {
         stR.runCheckpoints[rId] = stR.runCheckpoints[rId].map((x) => ({ ...x, reverted: true }));
        }
-       toast(res.message || '已撤回本轮修改', '✓', 2600);
+       toast(revMsg || '已撤回本轮修改', '✓', 2600);
        this.render();
       } else {
-       toast(res?.message || '无可撤回项', '◎', 2400);
+       toast(revMsg || '无可撤回项', '◎', 2400);
       }
      } catch (e) {
       toast(`撤回失败：${e?.message || '请稍后重试'}`, '✕', 2800);

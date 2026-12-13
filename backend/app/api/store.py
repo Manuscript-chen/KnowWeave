@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from ..errors import AppError, reraise_app_error
 from ..providers.base import BudgetExceededError
 from ..store import catalog_store, pack_splitter, public_extractor
 
@@ -109,7 +110,7 @@ async def get_store_pack_detail(pack_id: str) -> dict[str, Any]:
     try:
         return await catalog_store.get_pack_detail(pack_id)
     except KeyError as e:
-        raise HTTPException(404, str(e)) from None
+        reraise_app_error(e, status_code=404, default_code="ERR_STORE_PACK_NOT_FOUND")
 
 
 @router.post("/packs/{pack_id}/install")
@@ -118,13 +119,13 @@ async def install_store_pack(pack_id: str, body: InstallPackIn | None = None) ->
     try:
         return await catalog_store.install_pack(pack_id, target_set_id=b.target_set_id, target_kb_id=b.target_kb_id)
     except KeyError as e:
-        raise HTTPException(404, str(e)) from None
+        reraise_app_error(e, status_code=404, default_code="ERR_STORE_PACK_NOT_FOUND")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
     except catalog_store.RemoteFetchError as e:
-        raise HTTPException(e.status_code, str(e)) from None
+        reraise_app_error(e, status_code=e.status_code)
     except RuntimeError as e:
-        raise HTTPException(503, str(e)) from None
+        reraise_app_error(e, status_code=503, default_code="ERR_INTERNAL")
 
 
 @router.delete("/packs/{pack_id}/install")
@@ -132,7 +133,7 @@ def remove_store_pack(pack_id: str) -> dict[str, Any]:
     try:
         return catalog_store.remove_pack(pack_id)
     except KeyError as e:
-        raise HTTPException(404, str(e)) from None
+        reraise_app_error(e, status_code=404, default_code="ERR_STORE_PACK_NOT_FOUND")
 
 
 @router.post("/packs/{pack_id}/translate/estimate")
@@ -147,9 +148,9 @@ def estimate_translate_store_pack(pack_id: str, body: TranslatePackIn | None = N
             force=b.force,
         )
     except KeyError as e:
-        raise HTTPException(404, str(e)) from None
+        reraise_app_error(e, status_code=404, default_code="ERR_STORE_PACK_NOT_FOUND")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.post("/packs/{pack_id}/translate")
@@ -165,11 +166,11 @@ async def translate_store_pack(pack_id: str, body: TranslatePackIn | None = None
             confirm_batch=b.confirm_batch,
         )
     except KeyError as e:
-        raise HTTPException(404, str(e)) from None
+        reraise_app_error(e, status_code=404, default_code="ERR_STORE_PACK_NOT_FOUND")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
     except BudgetExceededError as e:
-        raise HTTPException(429, str(e)) from None
+        reraise_app_error(e, status_code=429, default_code="ERR_QUOTA_EXCEEDED")
 
 
 @router.post("/select")
@@ -188,7 +189,7 @@ def select_store_questions(body: SelectQuestionsIn) -> dict[str, Any]:
             set_name=body.set_name,
         )
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.post("/import/questions")
@@ -201,7 +202,7 @@ def import_custom_questions(body: ImportQuestionsIn) -> dict[str, Any]:
             text=body.text,
         )
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.post("/import/documents")
@@ -220,14 +221,14 @@ async def import_custom_documents(
                 break
             buf.extend(chunk)
             if len(buf) > max_file_bytes:
-                raise HTTPException(413, f"文件 {f.filename or ''} 超过 32MB 上限")
+                raise AppError("ERR_FILE_TOO_LARGE", status_code=413, params={"max_mb": 32, "filename": f.filename or ""})
         payload.append((f.filename or "document.txt", bytes(buf)))
     if not payload:
-        raise HTTPException(400, "请至少选择一个资料文件")
+        raise AppError("ERR_STORE_FILES_REQUIRED", status_code=400)
     try:
         return await catalog_store.import_user_documents(kb_name=kb_name, kb_id=kb_id, files=payload)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/remote-indexes")
@@ -241,14 +242,14 @@ def update_remote_indexes(body: RemoteIndexesIn) -> dict[str, Any]:
         saved = catalog_store.save_remote_indexes(body.indexes)
         return {"ok": True, "indexes": saved}
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/assets/{pack_id}/{rel_path:path}")
 def get_pack_asset(pack_id: str, rel_path: str):
     fpath = catalog_store.resolve_pack_asset(pack_id, rel_path)
     if not fpath:
-        raise HTTPException(404, "资源文件不存在")
+        raise AppError("ERR_STORE_ASSET_NOT_FOUND", status_code=404, params={"pack_id": pack_id, "path": rel_path})
     return FileResponse(fpath)
 
 
@@ -269,9 +270,9 @@ async def extract_public_web(body: PublicWebExtractIn) -> dict[str, Any]:
             extract_cards=body.extract_cards,
         )
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
     except public_extractor.PublicExtractError as e:
-        raise HTTPException(e.status_code, str(e)) from None
+        reraise_app_error(e, status_code=e.status_code)
 
 
 @router.post("/extract/public-pdf")
@@ -290,9 +291,9 @@ async def extract_public_pdf(
             break
         buf.extend(chunk)
         if len(buf) > public_extractor.MAX_PDF_BYTES:
-            raise HTTPException(413, "公开 PDF 文件超过 32MB 上限")
+            raise AppError("ERR_EXTRACT_PDF_TOO_LARGE", status_code=413, params={"max_mb": 32})
     if not buf:
-        raise HTTPException(400, "请选择非空的公开 PDF 文件")
+        raise AppError("ERR_EXTRACT_PDF_EMPTY", status_code=400)
     try:
         return public_extractor.extract_from_public_pdf(
             file.filename or "public_worksheet.pdf",
@@ -304,6 +305,6 @@ async def extract_public_pdf(
             extract_cards=bool(extract_cards),
         )
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
     except public_extractor.PublicExtractError as e:
-        raise HTTPException(e.status_code, str(e)) from None
+        reraise_app_error(e, status_code=e.status_code)

@@ -244,7 +244,15 @@ def revert_run(run_id: str) -> dict[str, Any]:
         (run_id,),
     )
     if not rows:
-        return {"ok": False, "run_id": run_id, "restored": [], "deleted": [], "message": "本轮没有可撤回的文件或笔记修改。"}
+        return {
+            "ok": False,
+            "run_id": run_id,
+            "restored": [],
+            "deleted": [],
+            "notice_code": "ERR_CHECKPOINT_EMPTY",
+            "params": {},
+            "message": "ERR_CHECKPOINT_EMPTY",
+        }
 
     from ..vault import store
     from . import code_runner
@@ -283,15 +291,17 @@ def revert_run(run_id: str) -> dict[str, Any]:
                 raw_fp = Path(abs_str)
                 fp = raw_fp.resolve()
                 label = disp_rel or fp.name
-                sens_err = (
-                    permissions.check_sensitive_path(disp_rel)
-                    or permissions.check_sensitive_path(str(raw_fp))
-                    or permissions.check_sensitive_path(str(fp))
+                sens_det = (
+                    permissions.check_sensitive_path_detail(disp_rel)
+                    or permissions.check_sensitive_path_detail(str(raw_fp))
+                    or permissions.check_sensitive_path_detail(str(fp))
                 )
-                if sens_err:
-                    raise PermissionError(sens_err)
+                if sens_det:
+                    from ..errors import DomainPermissionError
+                    raise DomainPermissionError(sens_det[0], params=sens_det[1])
                 if project_workspace._is_reparse_or_link(raw_fp):
-                    raise PermissionError(f"安全护栏拦截：撤回目标 `{label}` 为符号链接，已拒绝覆盖。")
+                    from ..errors import DomainPermissionError
+                    raise DomainPermissionError("ERR_CHECKPOINT_SYMLINK_BLOCKED", params={"path": label})
                 if existed:
                     fp.parent.mkdir(parents=True, exist_ok=True)
                     if isinstance(before, str) and before.startswith(_RAW_BYTES_PREFIX):
@@ -315,9 +325,11 @@ def revert_run(run_id: str) -> dict[str, Any]:
         "deleted": deleted,
         "count": len(restored) + len(deleted),
         "errors": errors,
-        "message": (
-            f"已撤回本轮修改（恢复 {len(restored)} 项，移除新建 {len(deleted)} 项）"
+        "notice_code": "ERR_CHECKPOINT_REVERTED" if not errors else "ERR_CHECKPOINT_REVERT_PARTIAL",
+        "params": (
+            {"restored": len(restored), "deleted": len(deleted)}
             if not errors
-            else f"部分撤回失败：{'；'.join(errors)}"
+            else {"reason": "; ".join(errors)}
         ),
+        "message": "ERR_CHECKPOINT_REVERTED" if not errors else "ERR_CHECKPOINT_REVERT_PARTIAL",
     }

@@ -38,7 +38,7 @@ import { MediaController } from './media_view.js?v=84';
 import { StudioController } from './studio_view.js?v=84';
 import { runMorphTransition, getOriginFromEvent } from './transitions.js?v=84';
 import { FloatingSpiroWidget } from './spiro_floating.js?v=84';
-import { openOnboardingModal, openGoalPlannerModal } from './onboarding_goals.js?v=84';
+import { openOnboardingModal, openGoalPlannerModal, syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
 
 class KnowWeaveApp {
  constructor() {
@@ -637,6 +637,7 @@ class KnowWeaveApp {
    try {
     this.spiroWidget?.refreshLanguage?.();
     this.chat?.renderSidebarSessions?.();
+    syncGlobalDemoModeIndicator(this).catch?.(() => {});
     const isMobNow = (window.innerWidth || 1280) <= 860;
     const rerenderView = (v) => {
      if (v === 'studio') {

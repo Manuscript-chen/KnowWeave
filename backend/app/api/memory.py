@@ -1,9 +1,10 @@
 """记忆系统与 Memory Lab API（SPEC §5）。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from pydantic import BaseModel
 
+from ..errors import AppError, reraise_app_error
 from ..memory import lab, strategies
 from ..memory.base import LearningEvent
 
@@ -56,8 +57,14 @@ class EvalIn(BaseModel):
 async def lab_compare(body: CompareIn):
     try:
         return await lab.compare(body.question, body.a, body.b, body.session_id)
+    except AppError:
+        raise
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(502, f"记忆对比连接模型失败（{type(e).__name__}）：请检查模型配置或稍后重试") from e
+        raise AppError(
+            "ERR_MEM_LAB_COMPARE_FAILED",
+            status_code=502,
+            params={"error_type": type(e).__name__},
+        ) from e
 
 
 @router.post("/lab/vote")
@@ -105,7 +112,9 @@ async def ingest_item(sid: str, body: IngestIn):
             "ok": True,
             "fallback_from": sid,
             "fallback_to": fb_id,
-            "fallback_reason": f"策略 {sid.upper()} 连接模型失败（{type(e).__name__}），已自动降级为 {fb_id.upper()} 记录（与日常 V6 完全隔离）。",
+            "notice_code": "ERR_MEM_FALLBACK_INGEST",
+            "params": {"from": sid.upper(), "to": fb_id.upper(), "error_type": type(e).__name__},
+            "fallback_reason": "ERR_MEM_FALLBACK_INGEST",
             "retryable": True,
             "items": fb_strat.inspect(),
         }
@@ -116,7 +125,7 @@ def edit_item(sid: str, item_id: str, body: EditIn):
     try:
         strategies.get_strategy(sid).edit(item_id, body.content)
     except ValueError as e:
-        raise HTTPException(404, str(e)) from None
+        reraise_app_error(e, status_code=404, default_code="ERR_MEM_ITEM_NOT_FOUND")
     return {"ok": True}
 
 
@@ -133,7 +142,9 @@ def delete_item_auto(item_id: str):
             return {"ok": True, "strategy": sid}
         except ValueError as e:
             last_err = e
-    raise HTTPException(404, str(last_err or f"记忆条目不存在: {item_id}")) from None
+    if last_err is not None:
+        reraise_app_error(last_err, status_code=404, default_code="ERR_MEM_ITEM_NOT_FOUND")
+    raise AppError("ERR_MEM_ITEM_NOT_FOUND", status_code=404, params={"item_id": item_id})
 
 
 @router.delete("/{sid}/items/{item_id:path}")
@@ -141,7 +152,7 @@ def delete_item(sid: str, item_id: str):
     try:
         strategies.get_strategy(sid).edit(item_id, None)
     except ValueError as e:
-        raise HTTPException(404, str(e)) from None
+        reraise_app_error(e, status_code=404, default_code="ERR_MEM_ITEM_NOT_FOUND")
     return {"ok": True}
 
 

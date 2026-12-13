@@ -8,7 +8,7 @@
  * - 费曼口语复述对照原课程/笔记给出三栏反馈：已讲清 / 遗漏要点（一键建复习卡草稿）/ 讲错处（仅启发式追问，不直出答案）。
  */
 import { api, getApiBase, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
-import { getUiLang } from './i18n.js?v=84';
+import { formatApiError, getUiLang } from './i18n.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { esc, toast, openModal } from './ui.js?v=84';
 import { renderMarkdown, hydrateInteractiveBlocks } from './markdown.js?v=84';
@@ -159,7 +159,8 @@ export function toggleLiveVoiceDictation({ buttonEl, targetInputEl, hotwords = '
               onTranscript?.(next);
               toast('本地语音转写完成', '✓');
             } else {
-              toast(data.detail || '未识别到有效语音内容', '△', 4000);
+              const asrErr = formatApiError(data, getUiLang());
+              toast(asrErr || '未识别到有效语音内容', '△', 4000);
             }
           } catch (err) {
             toast(`本地 ASR 请求失败：${err.message}`, '△');
@@ -513,7 +514,21 @@ export class MediaController {
       `<span class="media-cap-chip ${c.whisper ? 'is-ready' : ''}">Whisper CLI：${c.whisper ? '已检测到' : '未安装'}</span>`,
       `<span class="media-cap-chip">合规声明：零盗源/零破解爬虫</span>`,
     ];
-    return `<div class="media-cap-strip" id="mediaCapStrip" title="${esc(c.note || '')}">${chips.join('')}</div>`;
+    const capTip =
+      getUiLang() === 'en'
+        ? [
+            'Local HTTP Range streaming, subtitle timeline jump, split-screen live dictation, and timestamped AI tutoring are ready.',
+            c.airgapped_offline
+              ? 'Air-gapped offline mode is active; public course URL caption extraction is paused.'
+              : 'Public login-free course links support compliant timeline subtitle extraction.',
+            c.whisper
+              ? 'Local whisper CLI detected.'
+              : 'Whisper CLI not detected (use browser live dictation or manual timestamp notes).',
+            c.ffmpeg ? 'Local ffmpeg detected.' : 'ffmpeg not detected.',
+            'Compliant by design: zero login bypass, paywall bypass, or anti-hotlink video scraping.',
+          ].join(' ')
+        : c.note || '';
+    return `<div class="media-cap-strip" id="mediaCapStrip" title="${esc(capTip)}">${chips.join('')}</div>`;
   }
 
   _buildRightPanelHTML(L, desktopUnavailable) {
@@ -960,9 +975,10 @@ export class MediaController {
             const base = getApiBase() || '';
             const res = await fetch(`${base}/api/media/upload`, { method: 'POST', body: fd });
             const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.detail || `导入失败 (${res.status})`);
+            if (!res.ok) throw new Error(formatApiError(data, getUiLang()) || `导入失败 (${res.status})`);
             close();
-            if (data.notice) toast(data.notice, '◎', 4600);
+            const upNotice = data.notice_code ? formatApiError(data, getUiLang()) : data.notice;
+            if (upNotice) toast(upNotice, '◎', 4600);
             else toast(`已导入课程《${data.lesson?.title}》`, '✓');
             this.qaHistory = [];
             this.splitCompanionOpen = false;
@@ -990,7 +1006,8 @@ export class MediaController {
               mode: mRoot.querySelector('#miCourseUrlMode')?.value || 'auto',
             });
             close();
-            toast(data.notice || `已导入课程《${data.lesson?.title}》`, '✓', 4800);
+            const urlNotice = data.notice_code ? formatApiError(data, getUiLang()) : data.notice;
+            toast(urlNotice || `已导入课程《${data.lesson?.title}》`, '✓', 4800);
             this.qaHistory = [];
             this.splitCompanionOpen = data.companion_mode === 'split_companion';
             await this.show(data.lesson?.id);

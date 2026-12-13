@@ -1,10 +1,11 @@
 """Harness 配置 API：人格、模板（笔记风格 / 提示词）、技能、钩子、工具权限、追踪、Harness 设置。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
 from .. import config, db
+from ..errors import AppError, reraise_app_error
 from ..harness import code_runner, hooks, plugins, project_workspace, prompts, seed, tools
 
 router = APIRouter(prefix="/api/harness", tags=["harness"])
@@ -72,7 +73,7 @@ def update_persona(pid: str, p: PersonaIn):
 def delete_persona(pid: str):
     r = db.q1("SELECT builtin FROM personas WHERE id=?", (pid,))
     if r and r["builtin"]:
-        raise HTTPException(400, "内置人格不可删除（可以修改）")
+        raise AppError("ERR_HARNESS_BUILTIN_PERSONA_PROTECTED", status_code=400)
     db.exec("DELETE FROM personas WHERE id=?", (pid,))
     return {"ok": True}
 
@@ -95,7 +96,7 @@ def templates(kind: str | None = None):
 @router.post("/templates")
 def create_template(t: TemplateIn):
     if t.kind not in ("note_style", "prompt"):
-        raise HTTPException(400, "kind 必须是 note_style 或 prompt")
+        raise AppError("ERR_HARNESS_TEMPLATE_KIND_INVALID", status_code=400, params={"kind": str(t.kind or "")})
     prefix = "style" if t.kind == "note_style" else "prompt"
     tid = f"{prefix}:{db.new_id()}"
     db.insert("templates", {"id": tid, "kind": t.kind, "name": t.name or "新模板", "body": config.dumps(t.body or {}),
@@ -118,7 +119,7 @@ def update_template(tid: str, t: TemplateIn):
 def delete_template(tid: str):
     r = db.q1("SELECT builtin FROM templates WHERE id=?", (tid,))
     if r and r["builtin"]:
-        raise HTTPException(400, "内置模板不可删除（可以修改）")
+        raise AppError("ERR_HARNESS_BUILTIN_TEMPLATE_PROTECTED", status_code=400)
     db.exec("DELETE FROM templates WHERE id=?", (tid,))
     return {"ok": True}
 
@@ -180,7 +181,7 @@ def update_skill(sid: str, s: SkillIn):
 def delete_skill(sid: str):
     r = db.q1("SELECT builtin FROM skills WHERE id=?", (sid,))
     if r and r["builtin"]:
-        raise HTTPException(400, "内置技能不可删除（可将其禁用）")
+        raise AppError("ERR_HARNESS_BUILTIN_SKILL_PROTECTED", status_code=400)
     db.exec("DELETE FROM skills WHERE id=? AND builtin=0", (sid,))
     return {"ok": True}
 
@@ -286,9 +287,9 @@ def read_tool_spill_endpoint(spill_id: str, offset: int = 0, limit: int = 3200):
     try:
         return tools.read_tool_spill_chunk(spill_id, offset=offset, limit=limit)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from None
+        reraise_app_error(e, status_code=400)
     except FileNotFoundError as e:
-        raise HTTPException(404, str(e)) from None
+        reraise_app_error(e, status_code=404, default_code="ERR_FILE_NOT_FOUND")
 
 
 # ---------------------------------------------------------------- 插件系统
@@ -331,7 +332,7 @@ def uninstall_plugin(pid: str):
 def export_plugin(pid: str):
     p = plugins.get_plugin(pid)
     if not p:
-        raise HTTPException(404, "插件不存在")
+        raise AppError("ERR_HARNESS_PLUGIN_NOT_FOUND", status_code=404, params={"pid": pid})
     return p
 
 
@@ -378,9 +379,9 @@ def get_workspace_file(path: str, session_id: str | None = None):
     try:
         return code_runner.read_user_file(path, session_id=session_id, with_line_numbers=True)
     except FileNotFoundError as e:
-        raise HTTPException(404, str(e)) from e
+        reraise_app_error(e, status_code=404, default_code="ERR_FILE_NOT_FOUND")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.put("/workspace/file")
@@ -388,7 +389,7 @@ def put_workspace_file(body: WorkspaceFileIn):
     try:
         return code_runner.write_workspace_file(body.path, body.content)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.delete("/workspace/file")
@@ -396,7 +397,7 @@ def del_workspace_file(path: str):
     try:
         return code_runner.delete_workspace_file(path)
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/code/runtimes")
@@ -445,7 +446,7 @@ def get_active_project_status(session_id: str | None = None):
 @router.put("/project")
 def bind_or_update_project(body: ProjectBindIn):
     if not (body.session_id or "").strip():
-        raise HTTPException(400, "项目目录绑定必须指定单次工程项目模式会话 session_id，禁止全局共享绑定。")
+        raise AppError("ERR_PROJECT_SESSION_REQUIRED", status_code=400)
     try:
         if body.root_path and body.root_path.strip():
             status = project_workspace.bind_project(
@@ -466,33 +467,33 @@ def bind_or_update_project(body: ProjectBindIn):
             approval_tier=body.approval_tier,
         )
     except PermissionError as e:
-        raise HTTPException(403, str(e)) from e
+        reraise_app_error(e, status_code=403, default_code="ERR_PERMISSION_DENIED")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.delete("/project")
 def unbind_active_project(session_id: str | None = None):
     if not (session_id or "").strip():
-        raise HTTPException(400, "断开项目绑定必须指定 session_id。")
+        raise AppError("ERR_PROJECT_SESSION_REQUIRED", status_code=400)
     try:
         return project_workspace.unbind_project(session_id=session_id)
     except PermissionError as e:
-        raise HTTPException(403, str(e)) from e
+        reraise_app_error(e, status_code=403, default_code="ERR_PERMISSION_DENIED")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.post("/project/pick")
 async def pick_local_project_folder(request: Request):
     host = (request.client.host if request.client else "") or ""
     if host not in ("127.0.0.1", "::1", "localhost", "testclient"):
-        raise HTTPException(403, "原生文件夹选择器仅支持本机桌面端打开，移动端请使用文件夹导入功能。")
+        raise AppError("ERR_PROJECT_PICKER_DESKTOP_ONLY", status_code=403)
     import asyncio
     try:
         chosen = await asyncio.to_thread(project_workspace.pick_local_folder_dialog)
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400, default_code="ERR_PROJECT_PICKER_UNAVAILABLE")
     if not chosen:
         return {"cancelled": True, "path": ""}
     return {"cancelled": False, "path": chosen}
@@ -501,7 +502,7 @@ async def pick_local_project_folder(request: Request):
 @router.post("/project/import")
 def import_project_folder(body: ProjectImportIn):
     if not (body.session_id or "").strip():
-        raise HTTPException(400, "导入项目文件夹必须指定单次工程项目模式会话 session_id。")
+        raise AppError("ERR_PROJECT_SESSION_REQUIRED", status_code=400)
     try:
         return project_workspace.import_uploaded_project_files(
             body.project_name,
@@ -511,27 +512,27 @@ def import_project_folder(body: ProjectImportIn):
             enable_project_mode=bool(body.enable_project_mode),
         )
     except PermissionError as e:
-        raise HTTPException(403, str(e)) from e
+        reraise_app_error(e, status_code=403, default_code="ERR_PERMISSION_DENIED")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/project/tree")
 def get_project_tree(session_id: str | None = None, subdir: str = "", q: str = "", max_files: int = 300):
     if not (session_id or "").strip():
-        raise HTTPException(400, "查看项目目录必须指定工程项目模式会话 session_id。")
+        raise AppError("ERR_PROJECT_SESSION_REQUIRED", status_code=400)
     try:
         return project_workspace.list_project_files(subdir=subdir, query=q, max_files=max_files, session_id=session_id)
     except PermissionError as e:
-        raise HTTPException(403, str(e)) from e
+        reraise_app_error(e, status_code=403, default_code="ERR_PERMISSION_DENIED")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/project/file")
 def get_project_file(path: str, session_id: str | None = None, start_line: int = 1, end_line: int | None = None):
     if not (session_id or "").strip():
-        raise HTTPException(400, "读取项目文件必须指定工程项目模式会话 session_id。")
+        raise AppError("ERR_PROJECT_SESSION_REQUIRED", status_code=400)
     try:
         return project_workspace.read_project_file(
             path,
@@ -541,20 +542,20 @@ def get_project_file(path: str, session_id: str | None = None, start_line: int =
             session_id=session_id,
         )
     except PermissionError as e:
-        raise HTTPException(403, str(e)) from e
+        reraise_app_error(e, status_code=403, default_code="ERR_PERMISSION_DENIED")
     except FileNotFoundError as e:
-        raise HTTPException(404, str(e)) from e
+        reraise_app_error(e, status_code=404, default_code="ERR_FILE_NOT_FOUND")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)
 
 
 @router.get("/project/search")
 def search_project_code(q: str, session_id: str | None = None, subdir: str = "", regex: bool = False):
     if not (session_id or "").strip():
-        raise HTTPException(400, "检索项目代码必须指定工程项目模式会话 session_id。")
+        raise AppError("ERR_PROJECT_SESSION_REQUIRED", status_code=400)
     try:
         return project_workspace.search_project(query=q, subdir=subdir, is_regex=regex, session_id=session_id)
     except PermissionError as e:
-        raise HTTPException(403, str(e)) from e
+        reraise_app_error(e, status_code=403, default_code="ERR_PERMISSION_DENIED")
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        reraise_app_error(e, status_code=400)

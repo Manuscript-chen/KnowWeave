@@ -122,21 +122,25 @@ def format_plan_tail_anchor(plan: dict[str, Any] | None) -> str:
 
 
 def _normalize_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from ..errors import DomainValueError
     if not isinstance(steps, list):
-        raise ValueError("steps 必须是数组")
+        raise DomainValueError("ERR_PLAN_STEPS_NOT_LIST")
     if len(steps) > MAX_PLAN_STEPS:
-        raise ValueError(f"任务清单最多支持 {MAX_PLAN_STEPS} 步，请合并细碎步骤")
+        raise DomainValueError("ERR_PLAN_STEPS_TOO_MANY", params={"max": MAX_PLAN_STEPS})
     parsed: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for idx, item in enumerate(steps):
         if not isinstance(item, dict):
-            raise ValueError(f"第 {idx + 1} 步必须是对象 {{title, status}}")
+            raise DomainValueError("ERR_PLAN_STEP_NOT_OBJECT", params={"index": idx + 1})
         title = " ".join(str(item.get("title") or "").split())[:80]
         if not title:
-            raise ValueError(f"第 {idx + 1} 步标题不能为空")
+            raise DomainValueError("ERR_PLAN_STEP_TITLE_EMPTY", params={"index": idx + 1})
         status = str(item.get("status") or "pending").strip().lower()
         if status not in VALID_STATUSES:
-            raise ValueError(f"第 {idx + 1} 步状态无效: {status}（可选 {', '.join(VALID_STATUSES)}）")
+            raise DomainValueError(
+                "ERR_PLAN_STEP_STATUS_INVALID",
+                params={"index": idx + 1, "status": status, "allowed": ", ".join(VALID_STATUSES)},
+            )
         raw_id = str(item.get("id") or f"step_{idx + 1}").strip()[:24] or f"step_{idx + 1}"
         if raw_id in seen_ids:
             raw_id = f"step_{idx + 1}"
@@ -288,7 +292,8 @@ def get_plan(session_id: str | None) -> dict[str, Any]:
 def clear_plan(session_id: str) -> dict[str, Any]:
     s = sessions.get_session(session_id)
     if not s:
-        raise ValueError(f"会话不存在: {session_id}")
+        from ..errors import DomainNotFoundError
+        raise DomainNotFoundError("ERR_CHAT_SESSION_NOT_FOUND", params={"session_id": session_id})
     cleaned_sum = strip_plan_marker(s.get("summary"))
     upd: dict[str, Any] = {"meta": {"plan_state": None}}
     if (s.get("summary") or "") != cleaned_sum:
@@ -309,7 +314,8 @@ def set_plan(
     """校验并持久化会话任务清单与实时焦点（严格执行 <3 步隐身规则）。"""
     s = sessions.get_session(session_id)
     if not s:
-        raise ValueError(f"会话不存在: {session_id}")
+        from ..errors import DomainNotFoundError
+        raise DomainNotFoundError("ERR_CHAT_SESSION_NOT_FOUND", params={"session_id": session_id})
     cur = get_plan(session_id)
 
     if steps is not None:
@@ -347,7 +353,8 @@ def set_plan(
 def restore_plan_from_payload(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """从跨端同步会话载荷（meta.plan_state / plan_state / steps / summary 便携标记）精确还原计划状态。"""
     if not isinstance(payload, dict):
-        raise ValueError("payload 必须是对象")
+        from ..errors import DomainValueError
+        raise DomainValueError("ERR_PLAN_PAYLOAD_NOT_OBJECT")
     raw_plan = None
     if isinstance(payload.get("plan_state"), dict):
         raw_plan = payload["plan_state"]
@@ -378,19 +385,20 @@ def update_step(
     run_id: str | None = None,
 ) -> dict[str, Any]:
     """更新活跃计划中的单个步骤状态/备注，并在完成当前步时自动推进焦点到下一个待办步。"""
+    from ..errors import DomainValueError
     cur = get_plan(session_id)
     if not cur.get("active"):
-        raise ValueError("当前会话未激活多步骤计划")
+        raise DomainValueError("ERR_PLAN_NOT_ACTIVE")
     target_id = str(step_id or "").strip()
     steps = [dict(st) for st in cur["steps"]]
     idx = next((i for i, st in enumerate(steps) if st.get("id") == target_id), -1)
     if idx < 0:
-        raise ValueError(f"未找到计划步骤: {target_id}")
+        raise DomainValueError("ERR_PLAN_STEP_NOT_FOUND", params={"step_id": target_id})
 
     if title is not None:
         t_clean = " ".join(str(title or "").split())[:80]
         if not t_clean:
-            raise ValueError("步骤标题不能为空")
+            raise DomainValueError("ERR_PLAN_STEP_TITLE_REQUIRED")
         steps[idx]["title"] = t_clean
     if note is not None:
         steps[idx]["note"] = str(note or "").strip()[:140]
@@ -399,7 +407,10 @@ def update_step(
     if status is not None:
         st_norm = str(status or "").strip().lower()
         if st_norm not in VALID_STATUSES:
-            raise ValueError(f"无效步骤状态: {status}")
+            raise DomainValueError(
+                "ERR_PLAN_STATUS_INVALID",
+                params={"status": status, "allowed": ", ".join(VALID_STATUSES)},
+            )
         steps[idx]["status"] = st_norm
         if st_norm == "in_progress":
             next_focus = steps[idx]["title"]

@@ -402,7 +402,7 @@ def test_slice4_oversized_tool_output_auto_spills_with_lossless_chunk_read_and_t
         # Path traversal & invalid spill_id strictly rejected
         for bad_id in ("../secrets", "..\\config", "sub/dir", "a", "bad id!@#"):
             res_bad = asyncio.run(tools.execute("read_tool_spill", {"spill_id": bad_id, "offset": 0, "limit": 200}, tctx))
-            assert "无效" in res_bad or "未找到" in res_bad or "非法" in res_bad
+            assert "ERR_TOOL_SPILL_ID_INVALID" in res_bad or "ERR_TOOL_SPILL_NOT_FOUND" in res_bad
             r_http_bad = client.get(f"/api/harness/tool-spills/{bad_id}")
             assert r_http_bad.status_code in (400, 404)
     finally:

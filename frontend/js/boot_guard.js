@@ -838,17 +838,22 @@ export async function requestPersistentStorageAndWarn(app) {
 
 function mountStorageWarnBanner(app) {
   if (document.getElementById('kwStorageWarnBanner')) return;
+  const en = _isEn();
   const bar = document.createElement('div');
   bar.id = 'kwStorageWarnBanner';
   bar.className = 'kw-guard-banner is-warn';
   bar.innerHTML = `
     <div class="kw-gb-main">
-      <b>手机离线缓存提醒</b>
-      <span>手机空间快满时，系统可能会清掉离线缓存，记得常连电脑同步或导出一份备份包。</span>
+      <b>${en ? 'Offline Storage Notice' : '手机离线缓存提醒'}</b>
+      <span>${
+        en
+          ? 'When device storage runs low, the OS may clear browser cache. Sync with PC or export a backup regularly.'
+          : '手机空间快满时，系统可能会清掉离线缓存，记得常连电脑同步或导出一份备份包。'
+      }</span>
     </div>
     <div class="kw-gb-acts">
-      <button type="button" class="btn sm primary" id="btnSwGoSync">去同步备份</button>
-      <button type="button" class="icon-btn" id="btnSwDismiss" aria-label="关闭提醒" style="width:24px;height:24px">×</button>
+      <button type="button" class="btn sm primary" id="btnSwGoSync">${en ? 'Sync & Backup' : '去同步备份'}</button>
+      <button type="button" class="icon-btn" id="btnSwDismiss" aria-label="${en ? 'Dismiss notice' : '关闭提醒'}" style="width:24px;height:24px">×</button>
     </div>
   `;
   document.body.prepend(bar);

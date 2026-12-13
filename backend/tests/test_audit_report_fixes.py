@@ -106,7 +106,7 @@ def test_models_discover_blocks_cross_host_key_theft_and_metadata_ssrf(client, m
         },
     ).json()
     assert r_meta["ok"] is False
-    assert "元数据" in r_meta["warning"] or "拒绝" in r_meta["warning"]
+    assert r_meta.get("error_code") == "ERR_PROVIDER_SSRF_METADATA" or "元数据" in r_meta["warning"] or "拒绝" in r_meta["warning"]
 
 
 def test_sync_db_config_blocks_ssrf_urls(client):

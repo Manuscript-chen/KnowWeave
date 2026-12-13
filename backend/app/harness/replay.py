@@ -164,7 +164,8 @@ async def replay_recorded_session(
                 )
             elif kind == "mode_switch":
                 if sess is None:
-                    raise ValueError("mode_switch 记录前缺少 session 初始化记录")
+                    from ..errors import DomainValueError
+                    raise DomainValueError("ERR_REPLAY_SESSION_MISSING")
                 sess = sessions.update_session(sess["id"], {"mode": rec["mode"]})
             elif kind == "turn":
                 if sess is None:

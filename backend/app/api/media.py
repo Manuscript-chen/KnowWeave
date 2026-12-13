@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import config, db, net_guard
+from ..errors import AppError, reraise_app_error
 from ..learn import drafts as draft_store
 from ..media import companion as media_companion
 from ..providers.registry import llm_for
@@ -268,7 +269,7 @@ def list_lessons() -> list[dict[str, Any]]:
 def get_lesson(lesson_id: str) -> dict[str, Any]:
     row = db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,))
     if not row:
-        raise HTTPException(404, "未找到该音视频课程")
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
     return _hydrate_lesson(row)
 
 
@@ -301,11 +302,17 @@ async def upload_media_lesson(
     mime_type = ""
     source_type = "transcript_only"
     notice = ""
+    notice_code = ""
+    notice_params: dict[str, Any] = {}
 
     if media_file and media_file.filename:
         ext = Path(media_file.filename).suffix.lower()
         if ext not in ALLOWED_MEDIA_EXTS:
-            raise HTTPException(400, f"不支持的音视频格式 {ext}，支持 {', '.join(sorted(ALLOWED_MEDIA_EXTS))}")
+            raise AppError(
+                "ERR_MEDIA_FORMAT_UNSUPPORTED",
+                status_code=400,
+                params={"ext": ext, "supported": ", ".join(sorted(ALLOWED_MEDIA_EXTS))},
+            )
         saved_filename = f"{lid}{ext}"
         dst = _media_dir() / saved_filename
         max_media_bytes = 512 * 1024 * 1024  # 512MB 流式写入上限，防止大文件 OOM
@@ -318,9 +325,9 @@ async def upload_media_lesson(
                         break
                     written += len(chunk)
                     if written > max_media_bytes:
-                        raise HTTPException(413, "音视频文件超过 512MB 上限")
+                        raise AppError("ERR_MEDIA_FILE_TOO_LARGE", status_code=413, params={"max_mb": 512})
                     fp.write(chunk)
-        except HTTPException:
+        except (HTTPException, AppError):
             dst.unlink(missing_ok=True)
             raise
         mime_type = MIME_MAP.get(ext, "application/octet-stream")
@@ -332,7 +339,7 @@ async def upload_media_lesson(
     if subtitle_file and subtitle_file.filename:
         raw_bytes = await subtitle_file.read(5 * 1024 * 1024 + 1)
         if len(raw_bytes) > 5 * 1024 * 1024:
-            raise HTTPException(413, "字幕文件超过 5MB 上限")
+            raise AppError("ERR_MEDIA_SUBTITLE_TOO_LARGE", status_code=413, params={"max_mb": 5})
         try:
             sub_raw = raw_bytes.decode("utf-8-sig")
         except Exception:  # noqa: BLE001
@@ -342,10 +349,11 @@ async def upload_media_lesson(
 
     if not saved_filename and source_url.strip():
         source_type = "url"
-        notice = "当前版本暂不支持自动抓取网页视频流，已为你建立该链接的讲稿/字幕与时间轴笔记学习空间（可导入本地视频或 .srt/.vtt 字幕）。"
+        notice_code = "ERR_MEDIA_URL_WORKSPACE_NOTICE"
+        notice = notice_code
 
     segments = parse_subtitle_text(sub_raw)
-    final_title = (title or source_url or "未命名网课").strip()[:100]
+    final_title = (title or source_url or "Untitled Lesson").strip()[:100]
     lesson = _insert_media_lesson(
         lid=lid,
         title=final_title,
@@ -356,7 +364,7 @@ async def upload_media_lesson(
         source_url=source_url,
         now=now,
     )
-    return {"ok": True, "lesson": lesson, "notice": notice}
+    return {"ok": True, "lesson": lesson, "notice": notice, "notice_code": notice_code, "params": notice_params}
 
 
 class ImportCourseUrlIn(BaseModel):
@@ -371,27 +379,29 @@ async def import_course_url(body: ImportCourseUrlIn) -> dict[str, Any]:
     clean_url = (body.url or "").strip()
     req_mode = (body.mode or "auto").strip().lower()
     if req_mode not in ("auto", "public_subtitle", "split_companion"):
-        raise HTTPException(400, "不支持的导入模式")
+        raise AppError("ERR_MEDIA_IMPORT_MODE_UNSUPPORTED", status_code=400, params={"mode": req_mode})
 
     if req_mode == "split_companion":
-        ok, err = net_guard.validate_outbound_url(clean_url, allow_lan=False, resolve_dns=False)
+        ok, err_code, err_params = net_guard.validate_outbound_url_detail(clean_url, allow_lan=False, resolve_dns=False)
         if not ok:
-            raise HTTPException(400, err)
+            raise AppError(err_code or "ERR_URL_HOST_INVALID", status_code=400, params=err_params)
         extracted = {
             "title": "",
             "segments": [],
             "companion_mode": "split_companion",
             "protected_detected": False,
             "subtitle_url": "",
-            "notice": "已建立分屏伴学空间：可在左侧打开原网页，右侧使用浏览器实时听写或手动时间戳速记积累讲稿。",
+            "notice_code": "ERR_MEDIA_SPLIT_COMPANION_READY",
+            "params": {},
+            "notice": "ERR_MEDIA_SPLIT_COMPANION_READY",
         }
     else:
         try:
             extracted = await media_companion.fetch_public_course_subtitles(clean_url, parse_subtitle_text)
         except net_guard.AirgappedBlockedError as exc:
-            raise HTTPException(403, str(exc)) from exc
+            reraise_app_error(exc, status_code=403, default_code="ERR_AIRGAPPED_OFFLINE")
         except net_guard.UnsafeOutboundUrlError as exc:
-            raise HTTPException(400, str(exc)) from exc
+            reraise_app_error(exc, status_code=400, default_code="ERR_SSRF_BLOCKED")
         except Exception as exc:  # noqa: BLE001
             extracted = {
                 "title": "",
@@ -399,13 +409,15 @@ async def import_course_url(body: ImportCourseUrlIn) -> dict[str, Any]:
                 "companion_mode": "split_companion",
                 "protected_detected": False,
                 "subtitle_url": "",
-                "notice": f"暂未能从网页拉取公开字幕（{type(exc).__name__}），已为你建立分屏伴学 + 本地听写工作台。",
+                "notice_code": "ERR_MEDIA_PUBLIC_SUBTITLE_FALLBACK",
+                "params": {"error_type": type(exc).__name__},
+                "notice": "ERR_MEDIA_PUBLIC_SUBTITLE_FALLBACK",
             }
 
     segments = extracted.get("segments") or []
     companion_mode = extracted.get("companion_mode") or ("public_subtitle" if segments else "split_companion")
     source_type = "public_url" if companion_mode == "public_subtitle" else "split_companion"
-    final_title = (body.title or extracted.get("title") or clean_url or "网络课程").strip()[:100]
+    final_title = (body.title or extracted.get("title") or clean_url or "Online Course").strip()[:100]
     lid = f"ml_{db.new_id()[:10]}"
     lesson = _insert_media_lesson(
         lid=lid,
@@ -422,6 +434,8 @@ async def import_course_url(body: ImportCourseUrlIn) -> dict[str, Any]:
         "extracted_cues": len(segments),
         "subtitle_url": extracted.get("subtitle_url") or "",
         "notice": extracted.get("notice") or "",
+        "notice_code": extracted.get("notice_code") or "",
+        "params": extracted.get("params") if isinstance(extracted.get("params"), dict) else {},
     }
 
 
@@ -429,15 +443,15 @@ async def import_course_url(body: ImportCourseUrlIn) -> dict[str, Any]:
 def stream_media_file(lesson_id: str, range: str | None = Header(default=None)):
     """支持 HTTP 206 Range 断点拖动播放本地视频/音频（含 416 越界响应与目录穿越防护）。"""
     if not lesson_id or "/" in lesson_id or "\\" in lesson_id or ".." in lesson_id:
-        raise HTTPException(400, "非法的课程编号")
+        raise AppError("ERR_MEDIA_LESSON_ID_INVALID", status_code=400, params={"lesson_id": lesson_id})
     row = db.q1("SELECT media_filename, mime_type FROM media_lessons WHERE id=?", (lesson_id,))
     if not row or not row.get("media_filename"):
-        raise HTTPException(404, "该课程没有本地音视频文件")
+        raise AppError("ERR_MEDIA_LOCAL_FILE_MISSING", status_code=404, params={"lesson_id": lesson_id})
     fp = _resolve_safe_media_path(row["media_filename"])
     if fp is None:
-        raise HTTPException(403, "非法媒体文件路径，已拦截")
+        raise AppError("ERR_MEDIA_PATH_BLOCKED", status_code=403)
     if not fp.exists() or not fp.is_file():
-        raise HTTPException(404, "本地音视频文件已被移除")
+        raise AppError("ERR_MEDIA_LOCAL_FILE_REMOVED", status_code=404, params={"lesson_id": lesson_id})
     file_size = fp.stat().st_size
     media_type = row.get("mime_type") or "application/octet-stream"
 
@@ -492,7 +506,7 @@ async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | 
     row = db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,))
     lesson = _hydrate_lesson(row)
     if not lesson:
-        raise HTTPException(404, "课程不存在")
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
 
     segs = lesson.get("transcript") or []
     transcript_excerpt = "\n".join(f"[{s.get('ts', _fmt_ts(s.get('start', 0)))}] {s.get('text', '')}" for s in segs[:120])
@@ -661,7 +675,7 @@ async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, An
     """基于播放进度 [mm:ss] 前后讲稿窗的课内问答 / 卡点提问（受控上下文模板 T1 · media_qa）。"""
     lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,)))
     if not lesson:
-        raise HTTPException(404, "课程不存在")
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
 
     anchor_sec = max(0.0, float(body.current_sec or 0.0))
     anchor_ts = _fmt_ts(anchor_sec)
@@ -670,7 +684,7 @@ async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, An
         if body.stuck_point:
             q = f"我在播放到 [{anchor_ts}] 时卡住了，请结合前后的讲稿把这一段的核心逻辑和前置条件彻底讲透。"
         else:
-            raise HTTPException(400, "请输入要询问的问题")
+            raise AppError("ERR_MEDIA_QUESTION_EMPTY", status_code=400)
 
     segs = lesson.get("transcript") or []
     ctx_window = media_companion.extract_timestamp_window(
@@ -805,7 +819,7 @@ class LessonNoteIn(BaseModel):
 def append_lesson_timestamp_note(lesson_id: str, body: LessonNoteIn) -> dict[str, Any]:
     row = db.q1("SELECT notes_markdown FROM media_lessons WHERE id=?", (lesson_id,))
     if not row:
-        raise HTTPException(404, "课程不存在")
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
     ts = _fmt_ts(body.timestamp_sec)
     line = f"- [{ts}] {body.text.strip()}"
     cur = (row.get("notes_markdown") or "").rstrip()
@@ -825,10 +839,10 @@ def append_lesson_transcript_cue(lesson_id: str, body: TranscriptCueIn) -> dict[
     """实时听写（Web Speech API）或手动速记追加带时间戳讲稿片段，按时间轴排序并持久化。"""
     row = db.q1("SELECT transcript_json, duration_sec FROM media_lessons WHERE id=?", (lesson_id,))
     if not row:
-        raise HTTPException(404, "课程不存在")
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
     clean_text = (body.text or "").strip()
     if not clean_text:
-        raise HTTPException(400, "讲稿内容不能为空")
+        raise AppError("ERR_MEDIA_TRANSCRIPT_EMPTY", status_code=400)
     src = (body.source or "dictation").strip().lower()
     if src not in ("dictation", "manual"):
         src = "manual"
@@ -874,7 +888,7 @@ def capture_lesson_slide(lesson_id: str, body: SlideCaptureIn) -> dict[str, Any]
     """保存播放器当前帧截图作为课件摘录（附时间戳），供复盘点击回跳。"""
     row = db.q1("SELECT slides_json FROM media_lessons WHERE id=?", (lesson_id,))
     if not row:
-        raise HTTPException(404, "课程不存在")
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
     slides = json.loads(row.get("slides_json") or "[]")
     ts = _fmt_ts(body.timestamp_sec)
     slide_item = {
@@ -901,7 +915,7 @@ async def transcribe_audio(
     """本地 ASR 桥接（检测本机 whisper CLI）；支持显式传入语种或 auto 自动检测，绝不上传第三方未知服务器。"""
     raw = await audio.read()
     if not raw:
-        raise HTTPException(400, "未收到音频数据")
+        raise AppError("ERR_MEDIA_AUDIO_EMPTY", status_code=400)
     whisper_bin = shutil.which("whisper")
     if whisper_bin:
         with tempfile.TemporaryDirectory() as td:
@@ -933,13 +947,17 @@ async def transcribe_audio(
                     "ok": False,
                     "engine": "local_whisper",
                     "text": "",
-                    "detail": f"本机 Whisper 转写失败，请改用浏览器实时语音听写或手动输入（{type(e).__name__}）",
+                    "error_code": "ERR_MEDIA_WHISPER_FAILED",
+                    "params": {"error_type": type(e).__name__},
+                    "detail": "ERR_MEDIA_WHISPER_FAILED",
                 }
     return {
         "ok": False,
         "engine": "none",
         "text": "",
-        "detail": "本机未检测到 Whisper 命令行引擎。建议优先使用输入框旁的实时语音听写（Web Speech API），或在电脑端安装 whisper 后启用离线语音转写。",
+        "error_code": "ERR_MEDIA_WHISPER_MISSING",
+        "params": {},
+        "detail": "ERR_MEDIA_WHISPER_MISSING",
     }
 
 
@@ -956,7 +974,7 @@ async def evaluate_feynman_oral_recall(body: FeynmanEvaluateIn) -> dict[str, Any
     speech = (body.user_speech or "").strip()
     ref = (body.reference_text or "").strip()
     if not speech:
-        raise HTTPException(400, "请先口述或输入你的复述内容")
+        raise AppError("ERR_MEDIA_SPEECH_EMPTY", status_code=400)
 
     from ..harness import assembler, expression
 
