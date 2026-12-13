@@ -253,7 +253,7 @@ class OpenAICompatProvider(Provider):
         try:
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                 async with client.stream("POST", f"{self._base()}/chat/completions", headers=self._headers(), json=body) as r:
-                    if r.status_code >= 400:
+                    if not (200 <= r.status_code < 300):
                         txt = (await r.aread()).decode("utf-8", "ignore")
                         low_txt = txt.lower()
                         has_img = any(m.images for m in req.messages)
@@ -423,7 +423,7 @@ class OpenAICompatProvider(Provider):
                 batch = texts[i:i + 64]
                 r = await client.post(f"{self._base()}/embeddings", headers=self._headers(),
                                       json={"model": self.model["model"], "input": batch})
-                if r.status_code >= 400:
+                if not (200 <= r.status_code < 300):
                     raise ProviderError(
                         "ERR_PROVIDER_HTTP_ERROR",
                         params={"status": r.status_code, "reason": r.text[:300]},

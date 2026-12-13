@@ -228,20 +228,94 @@ _MAX_SYMPY_AST_NODES = 200
 _MAX_SYMPY_AST_DEPTH = 30
 
 
+def sympy_expand_cost_safe(expr: Any, *, max_terms: int = 256, max_poly_exp: int = 20) -> bool:
+    """Bottom-up estimate of whether expanding/simplifying a SymPy expression stays within safe polynomial bounds."""
+    import sympy as sp
+
+    if expr is None or not hasattr(expr, "free_symbols"):
+        return True
+
+    def _est_terms(node: Any, depth: int = 0) -> int:
+        if depth > 40:
+            return max_terms + 1
+        if isinstance(node, sp.Add):
+            total = 0
+            for arg in node.args:
+                total += _est_terms(arg, depth + 1)
+                if total > max_terms:
+                    return max_terms + 1
+            return total
+        if isinstance(node, sp.Mul):
+            prod = 1
+            for arg in node.args:
+                t = _est_terms(arg, depth + 1)
+                prod *= max(1, t)
+                if prod > max_terms:
+                    return max_terms + 1
+            return prod
+        if isinstance(node, sp.Pow):
+            base_t = _est_terms(node.base, depth + 1)
+            if base_t > max_terms:
+                return max_terms + 1
+            exp = node.exp
+            if base_t > 1 and getattr(exp, "is_Number", False) and getattr(exp, "is_real", False):
+                k_f = float(exp)
+                if not math.isfinite(k_f):
+                    return max_terms + 1
+                k = abs(int(math.ceil(abs(k_f))))
+                if k > max_poly_exp:
+                    return max_terms + 1
+                est = math.comb(k + base_t - 1, base_t - 1)
+                return est if est <= max_terms else max_terms + 1
+            return base_t
+        args = getattr(node, "args", ())
+        if args:
+            mx = 1
+            for arg in args:
+                v = _est_terms(arg, depth + 1)
+                if v > max_terms:
+                    return max_terms + 1
+                if v > mx:
+                    mx = v
+            return mx
+        return 1
+
+    try:
+        return _est_terms(expr) <= max_terms
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_sympy_expand_cost_safe = sympy_expand_cost_safe
+
+
 def _build_safe_sympy_env() -> tuple[dict[str, Any], dict[str, Any]]:
     import sympy as sp
 
     def _safe_det(m: Any) -> Any:
         if not isinstance(m, sp.MatrixBase):
             raise ValueError("det() requires a Matrix argument")
+        if m.rows != m.cols:
+            raise ValueError("det() requires a square Matrix")
+        if m.rows > 32:
+            raise ValueError("matrix determinant dimension exceeds safe limit (32)")
+        if m.rows > 8 and bool(m.free_symbols):
+            raise ValueError("symbolic matrix determinant dimension exceeds safe limit (8)")
         return m.det()
 
     def _safe_factorial(n: Any) -> Any:
         if getattr(n, "is_Number", False) and getattr(n, "is_real", False):
             val = float(n)
-            if val < 0 or val > 200:
+            if not math.isfinite(val) or val < 0 or val > 200:
                 raise ValueError("factorial argument out of safe range [0, 200]")
         return sp.factorial(n)
+
+    def _safe_gamma(n: Any) -> Any:
+        if getattr(n, "is_Number", False) and getattr(n, "is_real", False):
+            val = float(n)
+            if not math.isfinite(val) or val < 0 or val > 170:
+                raise ValueError("gamma argument out of safe range [0, 170]")
+        return sp.gamma(n)
 
     def _safe_binomial(n: Any, k: Any) -> Any:
         for arg in (n, k):
@@ -257,14 +331,14 @@ def _build_safe_sympy_env() -> tuple[dict[str, Any], dict[str, Any]]:
     def _safe_pow(left: Any, right: Any) -> Any:
         if getattr(right, "is_Number", False) and getattr(right, "is_real", False):
             exp_f = abs(float(right))
-            if exp_f > 1000:
+            if not math.isfinite(exp_f) or exp_f > 1000:
                 raise ValueError("exponent exceeds safe limit")
-            if isinstance(left, sp.Integer) and isinstance(right, sp.Integer):
-                l_int = abs(int(left))
-                r_int = abs(int(right))
-                if l_int > 1:
-                    if r_int > 200 or (l_int.bit_length() * r_int) > 4096:
-                        raise ValueError("integer power result exceeds safe bit-length limit")
+            if isinstance(left, sp.Rational) and isinstance(right, sp.Rational):
+                max_part = max(abs(int(left.p)), abs(int(left.q)))
+                r_int = max(1, int(math.ceil(exp_f)))
+                if max_part > 1:
+                    if r_int > 200 or (max_part.bit_length() * r_int) > 4096:
+                        raise ValueError("rational power result exceeds safe bit-length limit")
         return sp.Pow(left, right)
 
     def _safe_matrix_dim(n: Any) -> int:
@@ -274,6 +348,131 @@ def _build_safe_sympy_env() -> tuple[dict[str, Any], dict[str, Any]]:
         if val < 1 or val > 32:
             raise ValueError("matrix dimension out of safe range [1, 32]")
         return val
+
+    def _safe_matrix(*args: Any) -> Any:
+        if not args:
+            raise ValueError("Matrix() requires arguments")
+        if len(args) >= 2 and isinstance(args[0], sp.Integer) and isinstance(args[1], sp.Integer):
+            r = _safe_matrix_dim(args[0])
+            c = _safe_matrix_dim(args[1])
+            if len(args) >= 3:
+                if callable(args[2]):
+                    raise ValueError("callable Matrix generators are forbidden")
+                if isinstance(args[2], (list, tuple)) and len(args[2]) > r * c:
+                    raise ValueError("Matrix data exceeds safe element limit")
+            mat = sp.Matrix(r, c, *args[2:])
+        elif len(args) == 1 and isinstance(args[0], (list, tuple)):
+            if len(args[0]) > 32:
+                raise ValueError("Matrix row count exceeds safe limit (32)")
+            for row in args[0]:
+                if isinstance(row, (list, tuple)) and len(row) > 32:
+                    raise ValueError("Matrix column count exceeds safe limit (32)")
+            mat = sp.Matrix(args[0])
+        else:
+            mat = sp.Matrix(*args)
+        if mat.rows > 32 or mat.cols > 32:
+            raise ValueError("Matrix dimension exceeds safe limit [1, 32]")
+        return mat
+
+    def _safe_diag(*args: Any) -> Any:
+        if not args:
+            raise ValueError("diag() requires at least one argument")
+        total_r = 0
+        total_c = 0
+        for arg in args:
+            if isinstance(arg, sp.MatrixBase):
+                total_r += arg.rows
+                total_c += arg.cols
+            else:
+                total_r += 1
+                total_c += 1
+            if total_r > 32 or total_c > 32:
+                raise ValueError("diag() matrix dimension exceeds safe limit (32)")
+        return sp.diag(*args)
+
+    def _safe_series(expr: Any, *args: Any) -> Any:
+        if len(args) > 3:
+            raise ValueError("series() accepts at most 4 positional arguments")
+        if len(args) == 3:
+            order = args[2]
+            if not isinstance(order, (sp.Integer, int)) or int(order) < 1 or int(order) > 24:
+                raise ValueError("series order out of safe range [1, 24]")
+            return sp.series(expr, args[0], args[1], int(order))
+        return sp.series(expr, *args)
+
+    def _safe_diff(expr: Any, *args: Any) -> Any:
+        total_order = 0
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if isinstance(a, tuple) and len(a) == 2:
+                cnt = a[1]
+                if not isinstance(cnt, (sp.Integer, int)) or int(cnt) < 0 or int(cnt) > 12:
+                    raise ValueError("diff order out of safe range [0, 12]")
+                total_order += int(cnt)
+                i += 1
+            elif i + 1 < len(args) and isinstance(args[i + 1], (sp.Integer, int)):
+                cnt = int(args[i + 1])
+                if cnt < 0 or cnt > 12:
+                    raise ValueError("diff order out of safe range [0, 12]")
+                total_order += cnt
+                i += 2
+            elif isinstance(a, (sp.Integer, int)):
+                cnt = int(a)
+                if cnt < 0 or cnt > 12:
+                    raise ValueError("diff order out of safe range [0, 12]")
+                total_order += cnt
+                i += 1
+            else:
+                total_order += 1
+                i += 1
+            if total_order > 12:
+                raise ValueError("diff order exceeds safe limit (12)")
+        return sp.diff(expr, *args)
+
+    def _check_finite_limits(limits: tuple[Any, ...]) -> None:
+        total_iters = 1
+        for lim in limits:
+            if isinstance(lim, (tuple, list)) and len(lim) == 3:
+                lo, hi = lim[1], lim[2]
+                if (
+                    getattr(lo, "is_Number", False)
+                    and getattr(hi, "is_Number", False)
+                    and getattr(lo, "is_finite", False)
+                    and getattr(hi, "is_finite", False)
+                ):
+                    span = abs(float(hi) - float(lo))
+                    if not math.isfinite(span) or span > 1000:
+                        raise ValueError("summation/product finite span exceeds safe limit (1000)")
+                    total_iters *= max(1, int(span) + 1)
+                    if total_iters > 1000:
+                        raise ValueError("summation/product combined finite iterations exceed safe limit (1000)")
+
+    def _safe_summation(expr: Any, *limits: Any) -> Any:
+        _check_finite_limits(limits)
+        return sp.summation(expr, *limits)
+
+    def _safe_sum(expr: Any, *limits: Any) -> Any:
+        _check_finite_limits(limits)
+        return sp.Sum(expr, *limits)
+
+    def _safe_product(expr: Any, *limits: Any) -> Any:
+        _check_finite_limits(limits)
+        return sp.product(expr, *limits)
+
+    def _safe_prod(expr: Any, *limits: Any) -> Any:
+        _check_finite_limits(limits)
+        return sp.Product(expr, *limits)
+
+    def _safe_expand(expr: Any) -> Any:
+        if not sympy_expand_cost_safe(expr):
+            raise ValueError("expression expansion complexity exceeds safe limit")
+        return sp.expand(expr)
+
+    def _safe_simplify(expr: Any) -> Any:
+        if not sympy_expand_cost_safe(expr):
+            raise ValueError("expression simplification complexity exceeds safe limit")
+        return sp.simplify(expr)
 
     def _safe_eye(n: Any) -> Any:
         return sp.eye(_safe_matrix_dim(n))
@@ -320,21 +519,21 @@ def _build_safe_sympy_env() -> tuple[dict[str, Any], dict[str, Any]]:
         "Abs": sp.Abs, "abs": sp.Abs, "sign": sp.sign, "floor": sp.floor, "ceiling": sp.ceiling,
         "Mod": sp.Mod, "Pow": _safe_pow, "Max": sp.Max, "Min": sp.Min,
         "re": sp.re, "im": sp.im, "conjugate": sp.conjugate, "arg": sp.arg,
-        "diff": sp.diff, "Derivative": sp.Derivative,
+        "diff": _safe_diff, "Derivative": sp.Derivative,
         "integrate": sp.integrate, "Integral": sp.Integral,
         "limit": sp.limit, "Limit": sp.Limit,
-        "series": sp.series, "summation": sp.summation, "Sum": sp.Sum,
-        "product": sp.product, "Product": sp.Product,
-        "simplify": sp.simplify, "expand": sp.expand, "factor": sp.factor,
+        "series": _safe_series, "summation": _safe_summation, "Sum": _safe_sum,
+        "product": _safe_product, "Product": _safe_prod,
+        "simplify": _safe_simplify, "expand": _safe_expand, "factor": sp.factor,
         "collect": sp.collect, "cancel": sp.cancel, "apart": sp.apart,
         "together": sp.together, "trigsimp": sp.trigsimp, "radsimp": sp.radsimp,
         "nsimplify": sp.nsimplify, "solve": sp.solve,
         "Eq": sp.Eq, "Ne": sp.Ne, "Lt": sp.Lt, "Le": sp.Le, "Gt": sp.Gt, "Ge": sp.Ge,
         "Rational": sp.Rational, "Integer": sp.Integer, "Float": _safe_float, "N": _safe_n,
         "factorial": _safe_factorial, "binomial": _safe_binomial,
-        "gamma": sp.gamma, "beta": sp.beta, "gcd": sp.gcd, "lcm": sp.lcm,
+        "gamma": _safe_gamma, "beta": sp.beta, "gcd": sp.gcd, "lcm": sp.lcm,
         "fibonacci": _safe_fibonacci,
-        "Matrix": sp.Matrix, "eye": _safe_eye, "zeros": _safe_zeros, "ones": _safe_ones, "diag": sp.diag,
+        "Matrix": _safe_matrix, "eye": _safe_eye, "zeros": _safe_zeros, "ones": _safe_ones, "diag": _safe_diag,
         "det": _safe_det,
     }
     return constants, funcs
@@ -446,10 +645,17 @@ def safe_sympy_expr(expr_str: str, local_dict: dict[str, Any] | None = None) -> 
             left = _eval(node.left, depth + 1)
             right = _eval(node.right, depth + 1)
             if isinstance(node.op, ast.Add):
+                if isinstance(left, (list, tuple)) or isinstance(right, (list, tuple)):
+                    if type(left) is not type(right) or (len(left) + len(right)) > 32:
+                        raise ValueError("sequence concatenation exceeds safe limit (32)")
                 return left + right
             if isinstance(node.op, ast.Sub):
+                if isinstance(left, (list, tuple)) or isinstance(right, (list, tuple)):
+                    raise ValueError("sequence subtraction is forbidden in math expressions")
                 return left - right
             if isinstance(node.op, ast.Mult):
+                if isinstance(left, (list, tuple)) or isinstance(right, (list, tuple)):
+                    raise ValueError("sequence repetition is forbidden in math expressions")
                 return left * right
             if isinstance(node.op, ast.Div):
                 if isinstance(left, sp.Integer) and isinstance(right, sp.Integer):

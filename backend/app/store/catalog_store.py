@@ -433,6 +433,28 @@ def _delete_installed_record(pack_id: str) -> None:
         db.set_setting(INSTALLED_SETTING_KEY, cur)
 
 
+def _resolve_under_seed_root(rel_path: Any, *, expect_dir: bool = False) -> Path | None:
+    """Strictly contain relative seed-pack paths under _seed_packs_root() (blocks .., absolute paths, and symlink escape)."""
+    raw = str(rel_path or "").strip()
+    if not raw or "\x00" in raw:
+        return None
+    norm = raw.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return None
+    if ".." in [seg for seg in norm.split("/") if seg]:
+        return None
+    seed_root = _seed_packs_root().resolve()
+    try:
+        cand = (seed_root / norm).resolve()
+    except OSError:
+        return None
+    if cand == seed_root or not cand.is_relative_to(seed_root):
+        return None
+    if expect_dir:
+        return cand if cand.is_dir() else None
+    return cand if cand.is_file() else None
+
+
 def _seed_entries(idx_cfg: dict[str, Any]) -> list[dict[str, Any]]:
     root = _seed_packs_root()
     mf = root / "MANIFEST.json"
@@ -453,15 +475,17 @@ def _seed_entries(idx_cfg: dict[str, Any]) -> list[dict[str, Any]]:
             tags.append("竞赛")
         if pid in ("digital-classic-kuphaldt", "exercism-classic", "digital-logic-zh") and "经典" not in tags:
             tags.append("经典")
-        # 统计非图片可导入文档数
+        # 统计非图片可导入文档数（严格限制在种子根目录内）
         doc_count = 0
         if kind in ("notes", "worksheet") and p.get("local_path"):
-            pdir = root / p["local_path"]
-            if pdir.exists():
+            pdir = _resolve_under_seed_root(p["local_path"], expect_dir=True)
+            if pdir is not None:
                 doc_count = sum(
                     1
                     for f in pdir.rglob("*")
-                    if f.is_file() and f.suffix.lower() in (".md", ".markdown", ".txt", ".wiki", ".pdf", ".html", ".htm")
+                    if f.is_file()
+                    and f.resolve().is_relative_to(pdir)
+                    and f.suffix.lower() in (".md", ".markdown", ".txt", ".wiki", ".pdf", ".html", ".htm")
                     and f.name.upper() != "LICENSE"
                 )
         out.append({
@@ -691,7 +715,17 @@ async def _fetch_custom_remote_index_entries() -> tuple[list[dict[str, Any]], li
                 for raw in packs:
                     if not isinstance(raw, dict) or not raw.get("id") or not raw.get("title"):
                         continue
-                    item = _normalize_remote_or_link_item(raw, "remote-fetch" if raw.get("remote_files") or raw.get("download_url") else "link-only")
+                    default_del = "remote-fetch" if raw.get("remote_files") or raw.get("download_url") else "link-only"
+                    item = _normalize_remote_or_link_item(raw, default_del)
+                    # Untrusted remote indexes MUST NEVER escalate to builtin-seed/builtin-app or reference local files
+                    if item.get("delivery") not in ("remote-fetch", "link-only"):
+                        item["delivery"] = default_del
+                    item["license_file"] = ""
+                    item.pop("local_path", None)
+                    item.pop("questions_file", None)
+                    item.pop("builtin_docs", None)
+                    item.pop("builtin_kb_id", None)
+                    item.pop("builtin_bank_id", None)
                     item["remote_index_url"] = url
                     entries.append(item)
             except Exception as e:  # noqa: BLE001
@@ -984,16 +1018,15 @@ def _load_seed_questions(item: dict[str, Any]) -> list[dict[str, Any]]:
     qf = item.get("questions_file")
     if not qf:
         return []
-    root = _seed_packs_root()
-    full_path = root / qf
-    if not full_path.exists():
+    full_path = _resolve_under_seed_root(qf, expect_dir=False)
+    if full_path is None:
         return []
     raw = json.loads(full_path.read_text(encoding="utf-8"))
     qs = raw.get("questions") if isinstance(raw, dict) else raw
     if not isinstance(qs, list):
         return []
     pid = item["id"]
-    pack_dir = root / (item.get("local_path") or "")
+    pack_dir = _resolve_under_seed_root(item.get("local_path"), expect_dir=True)
     is_prog = pid in ("competition-joi-preliminary", "exercism-classic") or "programming" in (item.get("question_types") or [])
     out: list[dict[str, Any]] = []
     for q in qs:
@@ -1004,7 +1037,7 @@ def _load_seed_questions(item: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         stem, fig_urls = _append_question_figures(stem, q, pid)
         exp = _rewrite_relative_images(str(q.get("explanation") or "").strip(), pid)
-        if pid == "exercism-classic":
+        if pid == "exercism-classic" and pack_dir is not None:
             exp = _enrich_exercism_test_cases(pack_dir, {**q, "explanation": exp})
         qtype = "programming" if is_prog else str(q.get("qtype") or "short")
         if qtype not in exercises.QTYPES:
@@ -1046,8 +1079,8 @@ async def get_pack_detail(pack_id: str) -> dict[str, Any]:
 
     license_text = ""
     if item.get("license_file"):
-        lf = _seed_packs_root() / item["license_file"]
-        if lf.exists():
+        lf = _resolve_under_seed_root(item["license_file"], expect_dir=False)
+        if lf is not None:
             license_text = lf.read_text(encoding="utf-8", errors="replace")[:4000]
     if not license_text:
         canon_lic = _canonical_license(item.get("license") or "")
@@ -1492,12 +1525,13 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
     # ================================================================ 2. 资料 / 讲义 / PDF 练习册包 → 知识库
     docs_to_add: list[dict[str, Any]] = []
     if item["delivery"] == "builtin-seed":
-        pdir = _seed_packs_root() / (item.get("local_path") or "")
-        if not pdir.exists():
+        pdir = _resolve_under_seed_root(item.get("local_path"), expect_dir=True)
+        if pdir is None:
             raise DomainValueError("ERR_STORE_SEED_DIR_MISSING", params={"pack_id": pack_id})
         files = sorted(
             f for f in pdir.rglob("*")
             if f.is_file()
+            and f.resolve().is_relative_to(pdir)
             and f.suffix.lower() in (".md", ".markdown", ".txt", ".wiki", ".pdf", ".html", ".htm")
             and f.name.upper() != "LICENSE"
         )

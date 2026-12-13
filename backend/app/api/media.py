@@ -991,13 +991,7 @@ async def transcribe_audio(
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                try:
-                    await asyncio.wait_for(proc.communicate(), timeout=60.0)
-                except asyncio.TimeoutError:
-                    if proc.returncode is None:
-                        proc.kill()
-                        await proc.wait()
-                    raise
+                await asyncio.wait_for(proc.communicate(), timeout=60.0)
                 if proc.returncode != 0:
                     raise RuntimeError(f"whisper exited with code {proc.returncode}")
                 txt_file = in_path.with_suffix(".txt")
@@ -1012,6 +1006,16 @@ async def transcribe_audio(
                     "params": {"error_type": type(e).__name__},
                     "detail": "ERR_MEDIA_WHISPER_FAILED",
                 }
+            finally:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        log.debug("Whisper subprocess already exited before kill")
+                    try:
+                        await proc.wait()
+                    except Exception:  # noqa: BLE001
+                        log.debug("Failed waiting for terminated whisper subprocess", exc_info=True)
     return {
         "ok": False,
         "engine": "none",

@@ -99,8 +99,8 @@ def _safe_add_link(src_id: str, dst_id: str, rel_type: str, reason: str, origin:
 
 
 async def sync_note_to_graph(note_path: str) -> dict[str, Any]:
-    """将单篇 Markdown 笔记自动映射为知识脉络节点与连边（自动排除私密文件夹）。"""
-    if not note_path or note_path.startswith(("_memories/", "_inbox/")) or ".conflict-" in note_path or store.is_private_path(note_path):
+    """将单篇 Markdown 笔记自动映射为知识脉络节点与连边（自动排除私密与隔离目录）。"""
+    if not note_path or store.is_isolated_path(note_path):
         return {"concepts": 0, "links": 0}
     try:
         note = store.read_note(note_path)
@@ -189,12 +189,14 @@ async def sync_kb_to_graph(kb_id: str) -> dict[str, Any]:
     if not docs:
         return {"concepts": 0, "links": 0}
 
+    allow_cloud = bool(kb_item.get("allow_cloud", True))
     c_count = 0
     l_count = 0
     hub_c = await g.upsert_concept(
         kb_name,
         subject=subject,
         summary=str(kb_item.get("description") or f"知识库《{kb_name}》主脉络"),
+        allow_cloud=allow_cloud,
     )
     if hub_c.get("dedup") is None:
         c_count += 1
@@ -212,11 +214,23 @@ async def sync_kb_to_graph(kb_id: str) -> dict[str, Any]:
         joined_text = "\n\n".join(str(r.get("text") or "") for r in chunk_rows)
         d_sum = _extract_first_summary(joined_text) or f"收录于知识库《{kb_name}》"
         src_str = str(doc.get("source") or "")
-        vault_path = src_str[6:] if src_str.startswith("vault:") else None
+        raw_vault_path = src_str[6:] if src_str.startswith("vault:") else None
+        vault_path = raw_vault_path if (raw_vault_path and not store.is_isolated_path(raw_vault_path)) else None
         try:
-            doc_c = await g.upsert_concept(d_title, subject=subject, summary=d_sum, note_path=vault_path)
+            doc_c = await g.upsert_concept(
+                d_title,
+                subject=subject,
+                summary=d_sum,
+                note_path=vault_path,
+                allow_cloud=allow_cloud,
+            )
         except ValueError:
-            doc_c = await g.upsert_concept(d_title, subject=subject, summary=d_sum)
+            doc_c = await g.upsert_concept(
+                d_title,
+                subject=subject,
+                summary=d_sum,
+                allow_cloud=allow_cloud,
+            )
         if doc_c.get("dedup") is None:
             c_count += 1
         if _safe_add_link(doc_c["id"], hub_c["id"], "part", f"属于知识库《{kb_name}》", origin="kb_auto", confidence=0.92):
@@ -235,6 +249,7 @@ async def sync_kb_to_graph(kb_id: str) -> dict[str, Any]:
                 subject=subject,
                 summary=sec_sum or f"源自《{d_title}》",
                 note_path=vault_path if vault_path else None,
+                allow_cloud=allow_cloud,
             )
             if sub_c.get("dedup") is None:
                 c_count += 1
@@ -248,9 +263,7 @@ async def sync_vault_and_kb_to_graph() -> dict[str, Any]:
     """全量扫描笔记库与所有知识库，将尚未进入知识脉络的知识点自动生成节点与结构连边。"""
     notes = [
         n for n in store.list_notes()
-        if not n["path"].startswith(("_memories/", "_inbox/"))
-        and ".conflict-" not in n["path"]
-        and not store.is_private_path(n["path"])
+        if not store.is_isolated_path(n["path"])
     ]
     kbs = kb_mod.list_kbs()
     new_concepts = 0
@@ -329,8 +342,8 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
     if not c:
         return {"kind": "missing"}
 
-    # 1. 已绑定 note_path 的 Markdown 笔记（严禁溯源私密目录）
-    if c.get("note_path") and not store.is_private_path(c["note_path"]):
+    # 1. 已绑定 note_path 的 Markdown 笔记（严禁溯源私密与隔离目录）
+    if c.get("note_path") and not store.is_isolated_path(c["note_path"]):
         try:
             note = store.read_note(c["note_path"])
             if note:
@@ -344,10 +357,10 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             log.debug("Failed to read concept linked note %s", c["note_path"], exc_info=True)
 
-    # 2. 按名称匹配笔记库已有同名笔记（跳过私密目录）
+    # 2. 按名称匹配笔记库已有同名笔记（跳过私密与隔离目录）
     cname_low = c["name"].strip().casefold()
     for n in store.list_notes():
-        if n["path"].startswith(("_memories/", "_inbox/")) or store.is_private_path(n["path"]):
+        if store.is_isolated_path(n["path"]):
             continue
         t_low = str(n.get("title") or "").strip().casefold()
         stem_low = n["path"].split("/")[-1].replace(".md", "").strip().casefold()

@@ -59,6 +59,9 @@ class VaultWatcher:
         # Prototype-verified invariant #2:
         # Deduplicate outbound external_note_changed notifications by (rel_path, disk_sha256).
         self._last_emitted: dict[str, str] = {}
+        self._snapshot: dict[str, Any] = {}
+        self._watched_root: Path | None = None
+        self._root_poll_interval: float = 0.25
         self._subscribers: set[tuple[asyncio.AbstractEventLoop | None, asyncio.Queue]] = set()
         self._lock = threading.Lock()
         self._stop_event: asyncio.Event | None = None
@@ -291,44 +294,73 @@ class VaultWatcher:
             log.warning("watchfiles 未安装，跳过笔记库磁盘热监听")
             return
 
-        root = store.vault_root()
-        root.mkdir(parents=True, exist_ok=True)
         stop_event = self._stop_event
         assert stop_event is not None
 
-        def _watch_filter(_change: Any, path_str: str) -> bool:
-            try:
-                p = Path(path_str)
-                if not p.name.lower().endswith(store.NOTE_EXT):
-                    return False
-                if p.name.startswith("."):
-                    return False
-                rel_parts = p.resolve().relative_to(root).parts
-                return not any(seg.startswith(".") for seg in rel_parts)
-            except Exception:  # noqa: BLE001
-                return False
-
         try:
-            async for changes in awatch(
-                root,
-                watch_filter=_watch_filter,
-                debounce=120,
-                step=40,
-                stop_event=stop_event,
-                recursive=True,
-            ):
-                if stop_event.is_set():
-                    break
-                seen_paths: set[str] = set()
-                for _change, path_str in changes:
-                    norm = path_str.lower() if _CASE_INSENSITIVE_FS else path_str
-                    if norm in seen_paths:
-                        continue
-                    seen_paths.add(norm)
+            while not stop_event.is_set():
+                root = store.vault_root()
+                if self._watched_root is not None and root != self._watched_root:
+                    with self._lock:
+                        self._snapshot.clear()
+                        self._last_emitted.clear()
+                        self.self_writes.clear()
+                self._watched_root = root
+                root.mkdir(parents=True, exist_ok=True)
+
+                def _watch_filter(_change: Any, path_str: str, _root: Path = root) -> bool:
                     try:
-                        await asyncio.to_thread(self.process_fs_path, path_str)
-                    except Exception as exc:  # noqa: BLE001
-                        log.debug("处理磁盘事件异常 %s: %s", path_str, exc)
+                        p = Path(path_str)
+                        if not p.name.lower().endswith(store.NOTE_EXT):
+                            return False
+                        if p.name.startswith("."):
+                            return False
+                        rel_parts = p.resolve().relative_to(_root).parts
+                        return not any(seg.startswith(".") for seg in rel_parts)
+                    except Exception:  # noqa: BLE001
+                        return False
+
+                cycle_stop = asyncio.Event()
+
+                async def _monitor_root_or_stop(_root: Path = root, _cstop: asyncio.Event = cycle_stop) -> None:
+                    while not stop_event.is_set():
+                        if store.vault_root() != _root:
+                            _cstop.set()
+                            return
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=self._root_poll_interval)
+                        except asyncio.TimeoutError:
+                            continue
+                    _cstop.set()
+
+                monitor_task = asyncio.create_task(_monitor_root_or_stop(), name="kw-vault-root-monitor")
+                try:
+                    async for changes in awatch(
+                        root,
+                        watch_filter=_watch_filter,
+                        debounce=120,
+                        step=40,
+                        stop_event=cycle_stop,
+                        recursive=True,
+                    ):
+                        if stop_event.is_set() or store.vault_root() != root:
+                            break
+                        seen_paths: set[str] = set()
+                        for _change, path_str in changes:
+                            norm = path_str.lower() if _CASE_INSENSITIVE_FS else path_str
+                            if norm in seen_paths:
+                                continue
+                            seen_paths.add(norm)
+                            try:
+                                await asyncio.to_thread(self.process_fs_path, path_str)
+                            except Exception as exc:  # noqa: BLE001
+                                log.debug("处理磁盘事件异常 %s: %s", path_str, exc)
+                finally:
+                    monitor_task.cancel()
+                    try:
+                        await monitor_task
+                    except asyncio.CancelledError:
+                        pass
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001

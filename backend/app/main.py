@@ -70,11 +70,12 @@ _LOOPBACK_ORIGIN_RE = re.compile(
     r"^(?:https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?|(?:capacitor|ionic|tauri)://localhost(?::\d{1,5})?|app://[a-z0-9._-]+(?::\d{1,5})?)$",
     re.IGNORECASE,
 )
-_LAN_ORIGIN_RE = re.compile(
-    r"^https?://(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|[a-z0-9][a-z0-9.-]{0,60}\.local)(?::\d{1,5})?$",
-    re.IGNORECASE,
-)
 _ALLOWED_ORIGIN_RE = _LOOPBACK_ORIGIN_RE
+_RFC1918_ORIGIN_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
 _MDNS_LOCAL_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,60}\.local$", re.IGNORECASE)
 _LAN_SYNC_EXACT_PATHS = frozenset({
     "/api/health",
@@ -138,8 +139,30 @@ def _is_loopback_origin(origin: str) -> bool:
     return bool(origin and _LOOPBACK_ORIGIN_RE.match(origin.strip()))
 
 
-def _is_lan_origin(origin: str) -> bool:
-    return bool(origin and _LAN_ORIGIN_RE.match(origin.strip()))
+def _is_same_peer_lan_origin(origin: str, request) -> bool:
+    """Allow an RFC1918 LAN origin ONLY when its host matches the exact requesting LAN peer IP."""
+    from urllib.parse import urlsplit
+
+    raw = (origin or "").strip()
+    if not raw:
+        return False
+    peer_host = str(getattr(getattr(request, "client", None), "host", "") or "").strip().lower()
+    if not peer_host:
+        return False
+    try:
+        sp = urlsplit(raw)
+        if sp.scheme not in ("http", "https") or sp.path not in ("", "/") or sp.query or sp.fragment:
+            return False
+        if sp.username or sp.password:
+            return False
+        origin_host = (sp.hostname or "").strip().lower()
+        if not origin_host or origin_host != peer_host:
+            return False
+        _ = sp.port
+        ip = ipaddress.ip_address(origin_host)
+        return isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _RFC1918_ORIGIN_NETS)
+    except ValueError:
+        return False
 
 
 def _is_lan_sync_path(path: str) -> bool:
@@ -211,7 +234,7 @@ async def _guard_sensitive_local_origins(request, call_next):
     if origin:
         if _is_loopback_origin(origin):
             pass
-        elif is_lan_sync and not is_loopback_client and _is_lan_origin(origin):
+        elif is_lan_sync and not is_loopback_client and _is_same_peer_lan_origin(origin, request):
             lan_origin_on_sync = True
         else:
             if path.startswith("/api/system/diagnostics"):
@@ -220,6 +243,26 @@ async def _guard_sensitive_local_origins(request, call_next):
 
     is_sensitive_local = any(path.startswith(pfx) for pfx in _SENSITIVE_LOCAL_PREFIXES)
     is_paired_or_local = any(path.startswith(pfx) for pfx in _PAIRED_OR_LOCAL_PREFIXES)
+
+    # Handle CORS OPTIONS preflight AFTER Host & Origin validation, BEFORE credential checks
+    # on _PAIRED_OR_LOCAL_PREFIXES (browsers never attach X-Device-Token / Authorization to preflight).
+    if method == "OPTIONS" and origin:
+        if not is_loopback_client:
+            if is_sensitive_local:
+                return JSONResponse(status_code=403, content=error_payload("ERR_LOCAL_CLIENT_ONLY"))
+            if not is_lan_sync:
+                return JSONResponse(status_code=403, content=error_payload("ERR_FORBIDDEN", {"target": path}))
+        return JSONResponse(
+            status_code=200,
+            content={},
+            headers={
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+                "Access-Control-Allow-Headers": headers.get("access-control-request-headers") or "*",
+                "Vary": "Origin",
+            },
+        )
+
     if not is_loopback_client:
         if is_paired_or_local:
             from .api import sync as _sync_api
@@ -231,18 +274,6 @@ async def _guard_sensitive_local_origins(request, call_next):
             return JSONResponse(status_code=403, content=error_payload("ERR_LOCAL_CLIENT_ONLY"))
         elif not is_lan_sync:
             return JSONResponse(status_code=403, content=error_payload("ERR_FORBIDDEN", {"target": path}))
-
-    if lan_origin_on_sync and method == "OPTIONS":
-        return JSONResponse(
-            status_code=200,
-            content={},
-            headers={
-                "Access-Control-Allow-Origin": origin,
-                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-                "Access-Control-Allow-Headers": headers.get("access-control-request-headers") or "*",
-                "Vary": "Origin",
-            },
-        )
 
     resp = await call_next(request)
     if lan_origin_on_sync:

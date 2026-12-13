@@ -458,11 +458,14 @@ async def run_plugin_tool(tool_def: dict[str, Any], args: dict[str, Any], ctx) -
         return "\n".join(lines)
 
     if bh == "symbolic_series":
+        import math
         import sympy as sp
         from .tools import safe_sympy_expr
         x = sp.Symbol("x")
         expr = safe_sympy_expr(args["expression"], local_dict={"x": x, "pi": sp.pi, "e": sp.E, "E": sp.E})
         pt = float(args.get("point", 0) or 0)
+        if not math.isfinite(pt):
+            raise ValueError("series expansion point must be finite")
         order = max(1, min(int(args.get("order") or cfg.get("default_order") or 6), 24))
         ser = sp.series(expr, x, pt if pt != int(pt) else int(pt), order).removeO()
         return f"$$ {sp.latex(expr)} \\approx {sp.latex(ser)} + O\\left((x - {pt:g})^{{{order}}}\\right) $$"

@@ -149,8 +149,9 @@ def new_card(kind: str, ref_id: str, front: str = "", back: str = "") -> dict:
 
 
 def delete_card(card_id: str) -> None:
-    db.exec("DELETE FROM review_cards WHERE id=?", (card_id,))
-    db.exec("DELETE FROM review_logs WHERE card_id=?", (card_id,))
+    with db.tx():
+        db.exec("DELETE FROM review_cards WHERE id=?", (card_id,))
+        db.exec("DELETE FROM review_logs WHERE card_id=?", (card_id,))
 
 
 def _schedule(card: dict, now: datetime) -> dict[int, dict[str, Any]]:

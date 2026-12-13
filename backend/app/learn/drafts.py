@@ -201,30 +201,31 @@ def update_draft_row(
     next_payload = dict(payload) if payload is not None else dict(existing["payload"])
     next_status = normalize_status(status) if status is not None else existing["status"]
     now = db.now()
-    if existing.get("_legacy"):
-        # 将被编辑或状态流转的旧草稿无缝迁移至 study_drafts 并同步旧表状态
-        db.insert(
-            "study_drafts",
-            {
-                "id": draft_id,
-                "kind": existing["kind"],
-                "title": next_title,
-                "payload_json": json.dumps(next_payload, ensure_ascii=False),
-                "source_type": existing.get("source_type") or "chat_summary",
-                "source_ref": existing.get("source_ref") or "",
-                "status": next_status or "pending",
-                "created": existing.get("created") or now,
-                "updated": now,
-            },
-            replace=True,
-        )
-        legacy_st = "accepted" if next_status == "committed" else ("rejected" if next_status == "discarded" else "pending")
-        db.update("drafts", "id", draft_id, {"status": legacy_st, "payload": config.dumps(next_payload)})
-    else:
-        db.exec(
-            "UPDATE study_drafts SET title=?, payload_json=?, status=?, updated=? WHERE id=?",
-            (next_title, json.dumps(next_payload, ensure_ascii=False), next_status or "pending", now, draft_id),
-        )
+    with db.tx():
+        if existing.get("_legacy"):
+            # 将被编辑或状态流转的旧草稿无缝迁移至 study_drafts 并同步旧表状态
+            db.insert(
+                "study_drafts",
+                {
+                    "id": draft_id,
+                    "kind": existing["kind"],
+                    "title": next_title,
+                    "payload_json": json.dumps(next_payload, ensure_ascii=False),
+                    "source_type": existing.get("source_type") or "chat_summary",
+                    "source_ref": existing.get("source_ref") or "",
+                    "status": next_status or "pending",
+                    "created": existing.get("created") or now,
+                    "updated": now,
+                },
+                replace=True,
+            )
+            legacy_st = "accepted" if next_status == "committed" else ("rejected" if next_status == "discarded" else "pending")
+            db.update("drafts", "id", draft_id, {"status": legacy_st, "payload": config.dumps(next_payload)})
+        else:
+            db.exec(
+                "UPDATE study_drafts SET title=?, payload_json=?, status=?, updated=? WHERE id=?",
+                (next_title, json.dumps(next_payload, ensure_ascii=False), next_status or "pending", now, draft_id),
+            )
     return get_draft(draft_id)  # type: ignore[return-value]
 
 

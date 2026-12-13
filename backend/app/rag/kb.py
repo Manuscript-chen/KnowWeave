@@ -114,13 +114,8 @@ register_mock("rerank", _mock_rerank)
 
 # ------------------------------------------------------------------ 内部工具
 def _is_cloud(model: dict | None) -> bool:
-    """模型是否为云端（非 mock 且非 localhost）。"""
-    if not model:
-        return False
-    if model.get("provider") == "mock":
-        return False
-    url = model.get("base_url") or ""
-    return not ("localhost" in url or "127.0.0.1" in url or "[::1]" in url)
+    """模型是否为云端（统一委托给 providers.registry.is_cloud_model 单一真值）。"""
+    return is_cloud_model(model)
 
 
 def _placeholders(n: int) -> str:

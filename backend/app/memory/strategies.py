@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -552,7 +553,7 @@ def _safe_mem_path(rel: str | None) -> str:
         p = p[len("_memories/"):]
     if not p:
         return ""
-    if ".." in p.split("/") or ":" in p.split("/")[0]:
+    if "\x00" in p or ":" in p or ".." in p.split("/"):
         raise DomainValueError("ERR_MEM_PATH_INVALID")
     if not p.endswith(".md"):
         p += ".md"
@@ -592,17 +593,27 @@ class _IsolatedMemoryFileStore:
     def write_file(self, rel: str, body: str) -> str:
         clean, target = self._abs(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_text(body, encoding="utf-8")
-        os.replace(tmp, target)
-        existing = db.q1(
-            "SELECT id FROM memory_items WHERE strategy=? AND kind='file' AND (key=? OR key=?)",
-            (self.strategy_id, clean, f"_memories/{clean}"),
-        )
-        if existing:
-            db.update("memory_items", "id", existing["id"], {"key": clean, "content": body, "updated": db.now()})
-        else:
-            _insert_item(self.strategy_id, "file", body, key=clean)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                log.debug("Failed removing temp memory file %s", tmp_path, exc_info=True)
+            raise
+        with db.tx():
+            existing = db.q1(
+                "SELECT id FROM memory_items WHERE strategy=? AND kind='file' AND (key=? OR key=?)",
+                (self.strategy_id, clean, f"_memories/{clean}"),
+            )
+            if existing:
+                db.update("memory_items", "id", existing["id"], {"key": clean, "content": body, "updated": db.now()})
+            else:
+                _insert_item(self.strategy_id, "file", body, key=clean)
         return clean
 
     def delete_file(self, rel: str) -> None:
@@ -1679,37 +1690,44 @@ class V6Hybrid(MemoryStrategy):
 
     async def consolidate(self) -> dict[str, Any]:
         """自动/手动整理 V6 记忆：清除噪声条目、浓缩超限情节、去重并裁剪过期与冗余三元组，防止记忆无限膨胀。"""
-        consolidated = 0
+        delete_ids: list[str] = []
+        delete_seen: set[str] = set()
+
+        def _mark_delete(item_id: str) -> None:
+            if item_id and item_id not in delete_seen:
+                delete_seen.add(item_id)
+                delete_ids.append(item_id)
+
         # 0) 清理历史残留的寒暄/提示词泄漏等噪声条目
         for row in _list_items("v6", limit=1500):
             if _is_noisy_memory_text(row.get("content")):
-                db.exec("DELETE FROM memory_items WHERE id=?", (row["id"],))
-                consolidated += 1
+                _mark_delete(row["id"])
 
-        # 1) 情节记忆：去重并保留最新 12 条，将超出部分蒸馏为 1 条阶段汇总后清理
-        eps_raw = _list_items("v6", kind="episode", limit=1000)
+        # 1) 情节记忆：去重并保留最新 12 条，将超出部分蒸馏为 1 条阶段汇总后清理（异步蒸馏在 db.tx() 外部完成）
+        eps_raw = [r for r in _list_items("v6", kind="episode", limit=1000) if r["id"] not in delete_seen]
         eps: list[dict[str, Any]] = []
         seen_ep: set[str] = set()
         for r in eps_raw:
             ck = str(r.get("content") or "").strip().casefold()
             if ck in seen_ep:
-                db.exec("DELETE FROM memory_items WHERE id=?", (r["id"],))
-                consolidated += 1
+                _mark_delete(r["id"])
                 continue
             seen_ep.add(ck)
             eps.append(r)
+
+        distilled_summary: str | None = None
+        distilled_vec: Any = None
         if len(eps) > 12:
             older = eps[12:]
-            summary = await _distill_older_entries([r["content"] for r in older[:12]], prefix="阶段学习回顾")
-            if summary:
-                s_vecs = await _maybe_real_embed([summary])
-                _insert_item("v6", "episode", summary, vec=s_vecs[0] if s_vecs else None, importance=0.75)
+            distilled_summary = await _distill_older_entries([r["content"] for r in older[:12]], prefix="阶段学习回顾")
+            if distilled_summary:
+                s_vecs = await _maybe_real_embed([distilled_summary])
+                distilled_vec = s_vecs[0] if s_vecs else None
             for r in older:
-                db.exec("DELETE FROM memory_items WHERE id=?", (r["id"],))
-            consolidated += len(older)
+                _mark_delete(r["id"])
 
         # 2) 三元组去重与上下限控制（活跃 <= 150，历史过期 <= 50）
-        triples = _list_items("v6", kind="triple", limit=1000)
+        triples = [tr for tr in _list_items("v6", kind="triple", limit=1000) if tr["id"] not in delete_seen]
         seen_active_keys: set[str] = set()
         active_kept: list[dict[str, Any]] = []
         expired_kept: list[dict[str, Any]] = []
@@ -1717,8 +1735,7 @@ class V6Hybrid(MemoryStrategy):
             k = str(tr.get("key") or tr.get("content") or "").strip().lower()
             if tr.get("valid_to") is None:
                 if k in seen_active_keys:
-                    db.exec("DELETE FROM memory_items WHERE id=?", (tr["id"],))
-                    consolidated += 1
+                    _mark_delete(tr["id"])
                 else:
                     seen_active_keys.add(k)
                     active_kept.append(tr)
@@ -1726,14 +1743,20 @@ class V6Hybrid(MemoryStrategy):
                 expired_kept.append(tr)
         if len(active_kept) > 150:
             for r in active_kept[150:]:
-                db.exec("DELETE FROM memory_items WHERE id=?", (r["id"],))
-                consolidated += 1
+                _mark_delete(r["id"])
         if len(expired_kept) > 50:
             for r in expired_kept[50:]:
-                db.exec("DELETE FROM memory_items WHERE id=?", (r["id"],))
-                consolidated += 1
+                _mark_delete(r["id"])
 
-        return {"strategy": self.id, "consolidated": consolidated}
+        # 3) 所有 DB 写入/删除集中在单一原子事务中提交（严禁跨 await 持有事务锁）
+        if distilled_summary or delete_ids:
+            with db.tx():
+                if distilled_summary:
+                    _insert_item("v6", "episode", distilled_summary, vec=distilled_vec, importance=0.75)
+                for did in delete_ids:
+                    db.exec("DELETE FROM memory_items WHERE id=?", (did,))
+
+        return {"strategy": self.id, "consolidated": len(delete_ids)}
 
     def inspect(self) -> list[dict[str, Any]]:
         disk_files = {f["key"]: f for f in self._files.list_files()}

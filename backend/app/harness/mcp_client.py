@@ -92,8 +92,19 @@ def save_server(data: dict[str, Any]) -> dict[str, Any]:
     rows = _load_raw_servers()
     existing = next((r for r in rows if r.get("id") == raw_id), None)
 
-    # 保留之前已存的脱敏敏感头，避免前端回传 "***" 覆盖掉原密钥
-    prev_hdrs = dict((existing or {}).get("headers") or {})
+    # 保留之前已存的脱敏敏感头，避免前端回传 "***" 覆盖掉原密钥；
+    # 安全约束：一旦服务器传输方式或 (scheme, host, port) 源发生变更，立即清空旧继承凭据以防跨源窃密
+    from .. import net_guard as _ng
+
+    origin_changed = False
+    if existing:
+        old_transport = str(existing.get("transport") or "http").strip().lower()
+        if old_transport != transport:
+            origin_changed = True
+        elif transport == "http":
+            if _ng.url_origin(str(existing.get("url") or "")) != _ng.url_origin(url):
+                origin_changed = True
+    prev_hdrs = {} if origin_changed else dict((existing or {}).get("headers") or {})
     inc_hdrs = data.get("headers") if isinstance(data.get("headers"), dict) else {}
     merged_hdrs: dict[str, str] = {}
     for k, v in inc_hdrs.items():
@@ -103,7 +114,7 @@ def save_server(data: dict[str, Any]) -> dict[str, Any]:
         vs = str(v or "").strip()
         if vs == "***" and ks in prev_hdrs:
             merged_hdrs[ks] = prev_hdrs[ks]
-        elif vs:
+        elif vs and vs != "***":
             merged_hdrs[ks] = vs
     if not inc_hdrs and prev_hdrs and "headers" not in data:
         merged_hdrs = prev_hdrs

@@ -153,12 +153,12 @@ def _embed_text(name: str, summary: str | None) -> str:
     return f"{name}\n{summary}" if summary else name
 
 
-async def _embed(texts: list[str]) -> list[np.ndarray | None]:
-    """嵌入入口（仅在配置真实嵌入模型时计算，零 mock_embed 伪向量持久化；未配置时返回等长 None 列表）。"""
+async def _embed(texts: list[str], *, allow_cloud: bool = True) -> list[np.ndarray | None]:
+    """嵌入入口（仅在配置真实嵌入模型且满足 allow_cloud 策略时计算，零 mock_embed 伪向量持久化；未配置时返回等长 None 列表）。"""
     if not texts:
         return []
     from ..rag import kb as _kb
-    if not _kb.has_real_embed_model(allow_cloud=True):
+    if not _kb.has_real_embed_model(allow_cloud=allow_cloud):
         return [None] * len(texts)
     from ..providers.registry import llm_for
     try:
@@ -273,7 +273,8 @@ async def ensure_embeddings(limit: int = 500) -> int:
 
 async def upsert_concept(name: str, subject: str | None = None, summary: str | None = None, *,
                          kind: str = "concept", aliases: list[str] | None = None,
-                         note_path: str | None = None, status: str | None = None) -> dict:
+                         note_path: str | None = None, status: str | None = None,
+                         allow_cloud: bool = True) -> dict:
     """新建或合并概念（去重）。
 
     去重顺序：① 名称或任一别名命中已有概念（同学科；或已有概念无学科）；
@@ -302,10 +303,10 @@ async def upsert_concept(name: str, subject: str | None = None, summary: str | N
             break
     if existing is not None:
         how = "name" if _norm(existing["name"]) == _norm(name) else "alias"
-        return await _merge_into(existing, how, name, subj, summary, als, note_path, status)
+        return await _merge_into(existing, how, name, subj, summary, als, note_path, status, allow_cloud=allow_cloud)
 
     # ② 嵌入相似（同学科；仅在配置了真实嵌入模型时执行向量去重与持久化）
-    vecs = await _embed([_embed_text(name, summary)])
+    vecs = await _embed([_embed_text(name, summary)], allow_cloud=allow_cloud)
     vec = vecs[0] if vecs else None
     if vec is not None:
         if subj:
@@ -321,7 +322,9 @@ async def upsert_concept(name: str, subject: str | None = None, summary: str | N
             if sim > best_sim:
                 best, best_sim = r, sim
         if best is not None and best_sim >= DEDUP_SIM_THRESHOLD:
-            return await _merge_into(_concept_row(best), "embedding", name, subj, summary, als, note_path, status)
+            return await _merge_into(
+                _concept_row(best), "embedding", name, subj, summary, als, note_path, status, allow_cloud=allow_cloud
+            )
 
     # ③ 新建
     cid = db.new_id()
@@ -341,7 +344,8 @@ async def upsert_concept(name: str, subject: str | None = None, summary: str | N
 
 
 async def _merge_into(existing: dict, how: str, name: str, subj: str | None, summary: str | None,
-                      aliases: list[str], note_path: str | None, status: str | None) -> dict:
+                      aliases: list[str], note_path: str | None, status: str | None,
+                      *, allow_cloud: bool = True) -> dict:
     """把一次 upsert 的信息合并进已有概念。"""
     fields: dict[str, Any] = {}
     cur_aliases = list(existing.get("aliases") or [])
@@ -358,7 +362,7 @@ async def _merge_into(existing: dict, how: str, name: str, subj: str | None, sum
     if status and status != existing.get("status"):
         fields["status"] = status
     if "summary" in fields:
-        vecs = await _embed([_embed_text(existing["name"], fields["summary"])])
+        vecs = await _embed([_embed_text(existing["name"], fields["summary"])], allow_cloud=allow_cloud)
         vec = vecs[0] if vecs else None
         fields["embedding"] = to_blob(vec) if vec is not None else None
     if fields:
@@ -702,156 +706,158 @@ def compute_mastery_requirements(concept_id: str, cur: dict | None = None) -> di
 
 def record_concept_event(concept_id: str, event_type: str, payload: dict | None = None) -> dict:
     """记录知识点行为事件并依据双轨规则确定性演进状态（唯一掌握度写入口）。"""
-    cur = get_concept(concept_id)
-    if cur is None:
-        raise DomainValueError("ERR_GRAPH_CONCEPT_NOT_FOUND", status_code=404, params={"id": concept_id})
     et = str(event_type or "").strip().lower()
     if et not in BEHAVIOR_EVENT_TYPES:
         raise DomainValueError("ERR_GRAPH_EVENT_TYPE_INVALID", params={"event_type": et})
     pl = dict(payload) if isinstance(payload, dict) else {}
 
-    # 若携带关联笔记路径，校验并同步绑定 note_path
-    np_val = str(pl.get("note_path") or "").strip()
-    if et == "note_written" and np_val and not cur.get("note_path"):
-        db.update("concepts", "id", concept_id, {"note_path": _safe_note_path(np_val), "updated": db.now()})
-        cur = get_concept(concept_id) or cur
+    with db.tx():
+        cur = get_concept(concept_id)
+        if cur is None:
+            raise DomainValueError("ERR_GRAPH_CONCEPT_NOT_FOUND", status_code=404, params={"id": concept_id})
 
-    cur_m = float(cur.get("mastery") or 0.0)
-    cur_st = cur.get("status") or "new"
-    before_req = compute_mastery_requirements(concept_id, cur) if et == "wrong_debt" else None
-    manual_m: float | None = None
-    manual_st: str | None = None
-    if et == "user_manual_mastery":
-        raw_st = pl.get("status")
-        if raw_st is not None and str(raw_st).strip():
-            manual_st = _check_status(str(raw_st).strip())
-        if pl.get("mastery") is not None:
-            manual_m = round(_clamp01(pl["mastery"], "mastery"), 3)
-        elif manual_st is not None:
-            manual_m = STATUS_DEFAULT_MASTERY[manual_st]
-        else:
-            manual_m = STATUS_DEFAULT_MASTERY["mastered"]
-        if manual_st is None:
-            if manual_m >= MASTERED_AT:
-                manual_st = "mastered"
-            elif manual_m > 0:
-                manual_st = "learning"
+        # 若携带关联笔记路径，校验并同步绑定 note_path
+        np_val = str(pl.get("note_path") or "").strip()
+        if et == "note_written" and np_val and not cur.get("note_path"):
+            db.update("concepts", "id", concept_id, {"note_path": _safe_note_path(np_val), "updated": db.now()})
+            cur = get_concept(concept_id) or cur
+
+        cur_m = float(cur.get("mastery") or 0.0)
+        cur_st = cur.get("status") or "new"
+        before_req = compute_mastery_requirements(concept_id, cur) if et == "wrong_debt" else None
+        manual_m: float | None = None
+        manual_st: str | None = None
+        if et == "user_manual_mastery":
+            raw_st = pl.get("status")
+            if raw_st is not None and str(raw_st).strip():
+                manual_st = _check_status(str(raw_st).strip())
+            if pl.get("mastery") is not None:
+                manual_m = round(_clamp01(pl["mastery"], "mastery"), 3)
+            elif manual_st is not None:
+                manual_m = STATUS_DEFAULT_MASTERY[manual_st]
             else:
-                manual_st = "idea" if cur_st == "idea" else "new"
-        pl["mastery"] = manual_m
-        pl["status"] = manual_st
-        pl["source"] = str(pl.get("source") or "ui_manual").strip() or "ui_manual"
-        if not str(pl.get("reason") or "").strip():
-            pl["reason"] = "用户显式标为学会" if manual_st == "mastered" else "用户手动调整掌握度"
-    elif et == "wrong_debt":
-        cause_txt = str(pl.get("cause") or "真题答错").strip()
-        grad_streak = int(pl.get("graduate_streak") or 3)
-        was_man = bool((before_req or {}).get("manual_override_active")) or bool(pl.get("was_manual"))
-        pl.setdefault("previous_mastery", round(cur_m, 3))
-        pl.setdefault("previous_status", cur_st)
-        pl["was_manual"] = was_man
-        pl.setdefault("source", "exercise_wrong")
-        if not str(pl.get("reason") or "").strip():
-            if was_man or cur_st == "mastered":
-                pl["reason"] = (
-                    f"练习答错关联真题（错因：{cause_txt}），已温和回调掌握度至待巩固；"
-                    f"连续答对 {grad_streak} 次毕业后自动解除错题债务，亦可再次手动覆盖"
-                )
-            else:
-                pl["reason"] = (
-                    f"练习答错关联真题（错因：{cause_txt}），已记入错题债务并回调至待巩固；"
-                    f"连续答对 {grad_streak} 次毕业后自动解除"
-                )
+                manual_m = STATUS_DEFAULT_MASTERY["mastered"]
+            if manual_st is None:
+                if manual_m >= MASTERED_AT:
+                    manual_st = "mastered"
+                elif manual_m > 0:
+                    manual_st = "learning"
+                else:
+                    manual_st = "idea" if cur_st == "idea" else "new"
+            pl["mastery"] = manual_m
+            pl["status"] = manual_st
+            pl["source"] = str(pl.get("source") or "ui_manual").strip() or "ui_manual"
+            if not str(pl.get("reason") or "").strip():
+                pl["reason"] = "用户显式标为学会" if manual_st == "mastered" else "用户手动调整掌握度"
+        elif et == "wrong_debt":
+            cause_txt = str(pl.get("cause") or "真题答错").strip()
+            grad_streak = int(pl.get("graduate_streak") or 3)
+            was_man = bool((before_req or {}).get("manual_override_active")) or bool(pl.get("was_manual"))
+            pl.setdefault("previous_mastery", round(cur_m, 3))
+            pl.setdefault("previous_status", cur_st)
+            pl["was_manual"] = was_man
+            pl.setdefault("source", "exercise_wrong")
+            if not str(pl.get("reason") or "").strip():
+                if was_man or cur_st == "mastered":
+                    pl["reason"] = (
+                        f"练习答错关联真题（错因：{cause_txt}），已温和回调掌握度至待巩固；"
+                        f"连续答对 {grad_streak} 次毕业后自动解除错题债务，亦可再次手动覆盖"
+                    )
+                else:
+                    pl["reason"] = (
+                        f"练习答错关联真题（错因：{cause_txt}），已记入错题债务并回调至待巩固；"
+                        f"连续答对 {grad_streak} 次毕业后自动解除"
+                    )
 
-    ev_row = {
-        "id": db.new_id(),
-        "concept_id": concept_id,
-        "event_type": et,
-        "payload": config.dumps(pl),
-        "created": db.now(),
-    }
-    db.insert("concept_behavior_events", ev_row)
+        ev_row = {
+            "id": db.new_id(),
+            "concept_id": concept_id,
+            "event_type": et,
+            "payload": config.dumps(pl),
+            "created": db.now(),
+        }
+        db.insert("concept_behavior_events", ev_row)
 
-    req = compute_mastery_requirements(concept_id, cur)
-    next_m = cur_m
-    next_st = cur_st
-
-    if et == "user_manual_mastery" and manual_m is not None and manual_st is not None:
-        # 显式手动标定立即生效，不受 0.72 自动上限拦截
-        next_m = manual_m
-        next_st = manual_st
-    elif et == "wrong_debt":
-        # 错题债务温和回调（对自动掌握与手标掌握均生效，不直接清零，亦不把 0 掌握度虚抬）
-        if cur_m > WRONG_DEBT_CAP:
-            next_m = WRONG_DEBT_CAP
-        elif cur_m > 0:
-            next_m = max(0.10, round(cur_m - 0.05, 3))
-        else:
-            next_m = 0.0
-        next_st = "review"
-    elif et == "debt_cleared":
-        # 连续答对毕业清债：若此前存在有效手标或双证据齐全则恢复，否则保持在双证据封顶内
-        man = req.get("manual_override")
-        if req.get("manual_override_active") and isinstance(man, dict):
-            man_m = float(man.get("mastery") or 0.0)
-            man_st = str(man.get("status") or "learning")
-            next_m = max(cur_m, man_m)
-            next_st = "mastered" if (man_st == "mastered" or next_m >= MASTERED_AT) else man_st
-        elif req["can_master_auto"]:
-            next_m = max(cur_m, 0.85)
-            next_st = "mastered"
-        else:
-            next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.55))
-            next_st = "learning"
-    elif et == "touched":
-        # 仅浏览/点击卡片记入行为日志，绝不凭空把未开始节点标成「学习中」或覆盖用户手标掌握度
+        req = compute_mastery_requirements(concept_id, cur)
         next_m = cur_m
         next_st = cur_st
-    elif et == "note_viewed":
-        # 被动打开/浏览概念关联笔记：严守双证据上限（<= 0.72），且绝不压低或覆写有效手标掌握度
-        if req["has_debt"] or req["manual_override_active"] or cur_st == "mastered" or req["can_master"]:
-            next_m = cur_m
-            next_st = cur_st
-        else:
-            next_m = min(AUTO_PASSIVE_CAP, round(cur_m + 0.08, 3)) if cur_m < AUTO_PASSIVE_CAP else AUTO_PASSIVE_CAP
-            next_st = "review" if cur_st == "review" else "learning"
-    elif et == "deferred":
-        next_st = "review" if cur_m > 0 else "learning"
-        next_m = cur_m if req["manual_override_active"] else min(cur_m, AUTO_PASSIVE_CAP)
-    elif et == "dialogue_learning":
-        if req["manual_override_active"]:
-            next_m = cur_m
-            next_st = cur_st
-        else:
-            next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.15))
-            if next_st == "new":
-                next_st = "learning"
-    elif req["has_debt"]:
-        # 存在未解除错题债务时，答对单次但尚未毕业保持待巩固态，不提前标为已掌握
-        if et == "quiz_passed":
-            next_m = min(0.65, max(cur_m, round(cur_m + 0.06, 3)))
-        else:
-            next_m = min(cur_m, WRONG_DEBT_CAP)
-        next_st = "review"
-    elif et in ("dialogue_understood", "note_written", "quiz_passed", "usable_verified"):
-        if req["manual_override_active"]:
-            # 手标仍生效时（如用户手标为学会或手标调低后编辑笔记）保留手标状态，不擅自回弹
-            next_m = cur_m
-            next_st = cur_st
-        elif req["can_master_auto"]:
-            next_m = max(cur_m, 0.9 if et == "usable_verified" else 0.85)
-            next_st = "mastered"
-        elif cur_st == "mastered":
-            next_m = max(cur_m, MASTERED_AT)
-            next_st = "mastered"
-        else:
-            # 单边完成封顶 0.72，必须同时具备主动验证与关联笔记才能自动进入 mastered
-            base = 0.62 if et in ("dialogue_understood", "note_written", "usable_verified") else min(AUTO_PASSIVE_CAP, round(cur_m + 0.12, 3))
-            next_m = min(AUTO_PASSIVE_CAP, max(cur_m, base))
-            next_st = "learning"
 
-    db.update("concepts", "id", concept_id, {"mastery": round(next_m, 3), "status": next_st, "updated": db.now()})
-    updated = get_concept(concept_id) or cur
+        if et == "user_manual_mastery" and manual_m is not None and manual_st is not None:
+            # 显式手动标定立即生效，不受 0.72 自动上限拦截
+            next_m = manual_m
+            next_st = manual_st
+        elif et == "wrong_debt":
+            # 错题债务温和回调（对自动掌握与手标掌握均生效，不直接清零，亦不把 0 掌握度虚抬）
+            if cur_m > WRONG_DEBT_CAP:
+                next_m = WRONG_DEBT_CAP
+            elif cur_m > 0:
+                next_m = max(0.10, round(cur_m - 0.05, 3))
+            else:
+                next_m = 0.0
+            next_st = "review"
+        elif et == "debt_cleared":
+            # 连续答对毕业清债：若此前存在有效手标或双证据齐全则恢复，否则保持在双证据封顶内
+            man = req.get("manual_override")
+            if req.get("manual_override_active") and isinstance(man, dict):
+                man_m = float(man.get("mastery") or 0.0)
+                man_st = str(man.get("status") or "learning")
+                next_m = max(cur_m, man_m)
+                next_st = "mastered" if (man_st == "mastered" or next_m >= MASTERED_AT) else man_st
+            elif req["can_master_auto"]:
+                next_m = max(cur_m, 0.85)
+                next_st = "mastered"
+            else:
+                next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.55))
+                next_st = "learning"
+        elif et == "touched":
+            # 仅浏览/点击卡片记入行为日志，绝不凭空把未开始节点标成「学习中」或覆盖用户手标掌握度
+            next_m = cur_m
+            next_st = cur_st
+        elif et == "note_viewed":
+            # 被动打开/浏览概念关联笔记：严守双证据上限（<= 0.72），且绝不压低或覆写有效手标掌握度
+            if req["has_debt"] or req["manual_override_active"] or cur_st == "mastered" or req["can_master"]:
+                next_m = cur_m
+                next_st = cur_st
+            else:
+                next_m = min(AUTO_PASSIVE_CAP, round(cur_m + 0.08, 3)) if cur_m < AUTO_PASSIVE_CAP else AUTO_PASSIVE_CAP
+                next_st = "review" if cur_st == "review" else "learning"
+        elif et == "deferred":
+            next_st = "review" if cur_m > 0 else "learning"
+            next_m = cur_m if req["manual_override_active"] else min(cur_m, AUTO_PASSIVE_CAP)
+        elif et == "dialogue_learning":
+            if req["manual_override_active"]:
+                next_m = cur_m
+                next_st = cur_st
+            else:
+                next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.15))
+                if next_st == "new":
+                    next_st = "learning"
+        elif req["has_debt"]:
+            # 存在未解除错题债务时，答对单次但尚未毕业保持待巩固态，不提前标为已掌握
+            if et == "quiz_passed":
+                next_m = min(0.65, max(cur_m, round(cur_m + 0.06, 3)))
+            else:
+                next_m = min(cur_m, WRONG_DEBT_CAP)
+            next_st = "review"
+        elif et in ("dialogue_understood", "note_written", "quiz_passed", "usable_verified"):
+            if req["manual_override_active"]:
+                # 手标仍生效时（如用户手标为学会或手标调低后编辑笔记）保留手标状态，不擅自回弹
+                next_m = cur_m
+                next_st = cur_st
+            elif req["can_master_auto"]:
+                next_m = max(cur_m, 0.9 if et == "usable_verified" else 0.85)
+                next_st = "mastered"
+            elif cur_st == "mastered":
+                next_m = max(cur_m, MASTERED_AT)
+                next_st = "mastered"
+            else:
+                # 单边完成封顶 0.72，必须同时具备主动验证与关联笔记才能自动进入 mastered
+                base = 0.62 if et in ("dialogue_understood", "note_written", "usable_verified") else min(AUTO_PASSIVE_CAP, round(cur_m + 0.12, 3))
+                next_m = min(AUTO_PASSIVE_CAP, max(cur_m, base))
+                next_st = "learning"
+
+        db.update("concepts", "id", concept_id, {"mastery": round(next_m, 3), "status": next_st, "updated": db.now()})
+        updated = get_concept(concept_id) or cur
     return {**updated, "event": ev_row, "mastery_requirements": req}
 
 

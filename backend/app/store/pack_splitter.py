@@ -395,47 +395,60 @@ async def _upgrade_legacy_monolithic_packs_locked(
                 continue
 
             created_ids_for_doc: list[str] = []
+            created_meta_updates: list[tuple[str, dict[str, Any]]] = []
             orig_title = str(doc.get("title") or "讲义").strip()
             orig_source = str(doc.get("source") or f"store:{pid}")
 
-            for sec in sections:
-                sec_title = f"{orig_title} · {sec['title']}"[:160]
-                sec_body = append_spdx_footer(sec["body"], spdx_info)
-                sec_source = f"{orig_source}#sec-{sec['index']}"[:400]
-                added = await kb.add_document(
-                    kb_id,
-                    title=sec_title,
-                    text=sec_body,
-                    filename=f"{orig_title[:40]}_sec{sec['index']}.md",
-                    source=sec_source,
-                )
-                sec_meta = {
-                    **(added.get("meta") if isinstance(added.get("meta"), dict) else {}),
-                    **spdx_info,
-                    "pack_id": pid,
-                    "pack_version": CURRENT_PACK_VERSION,
-                    "split_from_doc_id": doc_id,
-                    "split_from_title": orig_title,
-                    "split_from_source": orig_source,
-                    "section_index": sec["index"],
-                    "section_title": sec["title"],
-                }
-                db.update("documents", "id", added["id"], {"meta": config.dumps(sec_meta)})
-                created_ids_for_doc.append(added["id"])
+            try:
+                for sec in sections:
+                    sec_title = f"{orig_title} · {sec['title']}"[:160]
+                    sec_body = append_spdx_footer(sec["body"], spdx_info)
+                    sec_source = f"{orig_source}#sec-{sec['index']}"[:400]
+                    added = await kb.add_document(
+                        kb_id,
+                        title=sec_title,
+                        text=sec_body,
+                        filename=f"{orig_title[:40]}_sec{sec['index']}.md",
+                        source=sec_source,
+                    )
+                    sec_meta = {
+                        **(added.get("meta") if isinstance(added.get("meta"), dict) else {}),
+                        **spdx_info,
+                        "pack_id": pid,
+                        "pack_version": CURRENT_PACK_VERSION,
+                        "split_from_doc_id": doc_id,
+                        "split_from_title": orig_title,
+                        "split_from_source": orig_source,
+                        "section_index": sec["index"],
+                        "section_title": sec["title"],
+                    }
+                    created_ids_for_doc.append(added["id"])
+                    created_meta_updates.append((added["id"], sec_meta))
 
-            if created_ids_for_doc:
-                legacy_map[doc_id] = created_ids_for_doc
-                # 无损保活既有 review_cards 关联（FSRS 记忆曲线、稳定性与复习次数 100% 保留）
-                db.exec(
-                    "UPDATE review_cards SET ref_id=? WHERE ref_id=?",
-                    (created_ids_for_doc[0], doc_id),
-                )
-                kb.delete_document(doc_id)
-                new_item_ids.extend(created_ids_for_doc)
-                pack_cards_created += len(created_ids_for_doc)
-            else:
-                new_item_ids.append(doc_id)
-                pack_intact += 1
+                if created_ids_for_doc:
+                    with db.tx():
+                        for cid_u, cmeta in created_meta_updates:
+                            db.update("documents", "id", cid_u, {"meta": config.dumps(cmeta)})
+                        # 无损保活既有 review_cards 关联（FSRS 记忆曲线、稳定性与复习次数 100% 保留）
+                        db.exec(
+                            "UPDATE review_cards SET ref_id=? WHERE ref_id=?",
+                            (created_ids_for_doc[0], doc_id),
+                        )
+                        kb.delete_document(doc_id)
+                    legacy_map[doc_id] = created_ids_for_doc
+                    new_item_ids.extend(created_ids_for_doc)
+                    pack_cards_created += len(created_ids_for_doc)
+                else:
+                    new_item_ids.append(doc_id)
+                    pack_intact += 1
+            except Exception:
+                # 拆卡任一环节失败时回滚已写入的新切卡文档，保持原合集文档与关联完整无孤儿
+                for cid_cleanup in created_ids_for_doc:
+                    try:
+                        kb.delete_document(cid_cleanup)
+                    except Exception:  # noqa: BLE001
+                        log.warning("Failed to rollback split section doc %s", cid_cleanup, exc_info=True)
+                raise
 
         total_docs_split += pack_docs_split
         total_cards_created += pack_cards_created
@@ -454,7 +467,6 @@ async def _upgrade_legacy_monolithic_packs_locked(
         if not dry_run:
             kb_meta["legacy_doc_id_map"] = legacy_map
             kb_meta["pack_version"] = CURRENT_PACK_VERSION
-            kb.update_kb(kb_id, {"meta": kb_meta})
             dedup_ids = list(dict.fromkeys(new_item_ids))
             installed[pid] = {
                 **rec,
@@ -464,7 +476,9 @@ async def _upgrade_legacy_monolithic_packs_locked(
                 "upgraded_at": db.now(),
                 "split_summary": summary,
             }
-            db.set_setting(INSTALLED_SETTING_KEY, installed)
+            with db.tx():
+                kb.update_kb(kb_id, {"meta": kb_meta})
+                db.set_setting(INSTALLED_SETTING_KEY, installed)
 
     return {
         "ok": True,
