@@ -114,12 +114,8 @@ def test_extract_text_formats():
 
 def test_extract_pdf_pages():
     pdf = make_pdf(["Fourier series page one", "Second page about convergence"])
-    try:
-        pages = ingest.extract_text("book.pdf", pdf)
-    except ValueError as e:  # pragma: no cover - pypdf 版本差异
-        pytest.skip(f"pypdf 无法解析手工 PDF：{e}")
-    if not pages:
-        pytest.skip("pypdf 未从手工 PDF 中抽取到文本")
+    pages = ingest.extract_text("book.pdf", pdf)
+    assert pages, "Expected deterministic PDF text extraction from synthetic 2-page PDF"
     assert [p["page"] for p in pages] == [1, 2]
     assert "Fourier" in pages[0]["text"] and "convergence" in pages[1]["text"]
     with pytest.raises(ValueError):

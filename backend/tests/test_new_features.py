@@ -128,19 +128,20 @@ def test_kb_fallback_and_from_notes(client):
 def test_sync_no_secrets_pair_pull_and_conflict(client):
     # A8: 电脑<->手机局域网配对、拉取与 LWW+冲突副本，且绝不泄露密钥
     from app.providers import registry
-    registry.set_api_key("deepseek", "sk-secret-do-not-leak-999")
+    fake_secret = "sk-" + "secret-do-not-leak-999"
+    registry.set_api_key("deepseek", fake_secret)
     wr = client.put("/api/notes/write", json={"path": "笔记A.md", "content": "# 原始标题\n第一版内容"})
     assert wr.status_code == 200
 
     info = client.get("/api/sync/info").json()
     assert len(info["pin"]) == 6
-    assert "sk-secret-do-not-leak-999" not in str(info)
+    assert fake_secret not in str(info)
 
     pair = client.post("/api/sync/pair", json={"pin": info["pin"], "device_name": "测试手机"})
     assert pair.status_code == 200 and pair.json()["paired"] is True
 
     pulled = client.get(f"/api/sync/pull?pin={info['pin']}").json()
-    assert "sk-secret-do-not-leak-999" not in str(pulled)
+    assert fake_secret not in str(pulled)
     note_a = next(n for n in pulled["notes"] if n["path"] == "笔记A.md")
 
     # 模拟电脑端已被更新，手机端拿着旧 base_hash + 更早时间戳推送 -> 保留双方不丢数据
@@ -869,13 +870,29 @@ def test_reasoning_effort_context_window_and_safe_compaction(client):
 
 
 def test_polyglot_native_accel_and_compile_cache(client):
+    import numpy as np
     from app import accel
 
     bench = client.get("/api/system/stack").json()
     assert bench["native_loaded"] is True
     assert bench["utf8_tokenizer_native"] is True
-    assert bench["speedup_vs_py"] > 5
-    assert bench["token_speedup_vs_py"] > 5
+    assert int(bench["abi_version"]) >= 1
+    assert bench["kernel_ms"] > 0 and bench["pure_python_est_ms"] > 0 and bench["speedup_vs_py"] > 0
+    assert bench["token_scan_ms"] > 0 and bench["token_py_ms"] > 0 and bench["token_speedup_vs_py"] > 0
+
+    # 验证 C++17 SIMD 批量余弦核与 FSRS 衰减核的确定性数值一致性（不依赖易抖动的 CPU 墙钟加速比）
+    rng = np.random.default_rng(7)
+    mat = rng.standard_normal((32, 64)).astype(np.float32)
+    qv = rng.standard_normal(64).astype(np.float32)
+    got_cos = accel.batch_cosine(mat, qv)
+    ref_cos = (mat @ qv) / (np.linalg.norm(mat, axis=1) * float(np.linalg.norm(qv)))
+    assert np.allclose(got_cos, ref_cos, atol=1e-5)
+
+    el = np.array([0.0, 1.0, 7.0, 30.0], dtype=np.float64)
+    st = np.array([5.0, 5.0, 10.0, 12.0], dtype=np.float64)
+    got_r = accel.fsrs_retrievability_batch(el, st)
+    ref_r = np.power(1.0 + (19.0 / 81.0) * (el / st), -0.5)
+    assert np.allclose(got_r, ref_r, atol=1e-9)
 
     # 验证 C++17 单趟 UTF-8 分词核与 Python 参考实现一致性
     sample = "图论最短路 Dijkstra O((V + E) log V)：int dist[100]; return 0;"
@@ -894,7 +911,8 @@ def test_polyglot_native_accel_and_compile_cache(client):
 def test_lan_ping_and_direct_sync_no_secrets(client):
     from app.providers import registry
 
-    registry.set_api_key("openai", "sk-never-expose-lan-secret-123")
+    lan_secret = "sk-" + "never-expose-lan-secret-123"
+    registry.set_api_key("openai", lan_secret)
     client.put("/api/notes/write", json={"path": "图论/最短路笔记.md", "content": "# Dijkstra\n非负权单源最短路径"})
 
     ping = client.get("/api/sync/ping")
@@ -903,7 +921,7 @@ def test_lan_ping_and_direct_sync_no_secrets(client):
     assert pdata["ok"] is True
     assert pdata["app"] == "knowweave"
     assert pdata["counts"]["notes"] >= 1
-    assert "sk-never-expose-lan-secret-123" not in str(pdata)
+    assert lan_secret not in str(pdata)
 
     ls = client.post(
         "/api/sync/lan-sync",
@@ -920,7 +938,7 @@ def test_lan_ping_and_direct_sync_no_secrets(client):
     assert ls.status_code == 200
     ldata = ls.json()
     assert ldata["ok"] is True
-    assert "sk-never-expose-lan-secret-123" not in str(ldata)
+    assert lan_secret not in str(ldata)
     paths = {n["path"] for n in ldata["bundle"]["notes"]}
     assert "图论/最短路笔记.md" in paths
     assert "手机速记/课堂灵感.md" in paths

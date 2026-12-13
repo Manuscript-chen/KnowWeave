@@ -769,11 +769,11 @@ def test_review_regressions_dialogue_v6_v3_calibrate_and_fail_closed_guardrails(
     def _broken_guard(*a, **kw):
         raise RuntimeError("simulated guardrail internal failure")
 
-    monkeypatch.setattr(learner, "check_memory_tool_write_guardrail", _broken_guard)
-    r_fc = _run(v6.call_tool("memory", {"command": "create", "path": "normal_note.md", "file_text": "应被默认安全拒绝"}))
-    assert "拒绝写入" in r_fc or "护栏" in r_fc
-    assert v6._files.read_file("normal_note.md") is None
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(learner, "check_memory_tool_write_guardrail", _broken_guard)
+        r_fc = _run(v6.call_tool("memory", {"command": "create", "path": "normal_note.md", "file_text": "应被默认安全拒绝"}))
+        assert "拒绝写入" in r_fc or "护栏" in r_fc
+        assert v6._files.read_file("normal_note.md") is None
 
     # 5) calibrate_learning_habits 拦截恶意自述，且绝不丢弃 pinned 规则；跨多学科启用总字数严格 <= MAX_HABIT_TOTAL_CHARS
     learner.update_profile({

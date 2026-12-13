@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import date, timedelta
+from datetime import timedelta
 
-from app import db
+from app import config, db
 from app.graph import graph
 from app.harness import agent, assembler, prompts, seed, sessions
 from app.learn import exercises, fsrs, planner
@@ -40,7 +40,7 @@ def test_mock_tutor_matches_topic_not_fourier(client):
 
 def test_countdown_and_weekly_report_consistency(client):
     """#11 & #15：目标倒计时各处同口径；周报日期区间、每日复习数汇总、非零时长、小样本点评克制。"""
-    target = (date.today() + timedelta(days=58)).isoformat()
+    target = (config.logical_today() + timedelta(days=58)).isoformat()
     g = client.post("/api/learn/goals", json={"title": "数据结构与嵌入式冲刺", "target_date": target, "daily_minutes": 90}).json()
     q = client.get("/api/learn/today-queue").json()
     assert g["days_remaining"] == 58
@@ -68,7 +68,7 @@ def test_countdown_and_weekly_report_consistency(client):
 
 def test_goal_dedupe_plan_minutes_cap_and_no_generic_report_advice(client):
     """L4/L5/L6：重复活跃目标自动去重；多目标不叠加出 450 分钟/402 分钟练习块；高正确率周报不用泛泛模板。"""
-    target = (date.today() + timedelta(days=58)).isoformat()
+    target = (config.logical_today() + timedelta(days=58)).isoformat()
     g1 = planner.create_goal("计算机核心课程与数据结构冲刺", target_date=target, daily_minutes=90, concepts=["数据结构基础"])
     g2 = planner.create_goal("计算机核心课程与数据结构冲刺", target_date=target, daily_minutes=90, concepts=["操作系统原理"])
     g3 = planner.create_goal("计算机核心课程与数据结构冲刺", target_date=target, daily_minutes=90)

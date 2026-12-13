@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import AsyncIterator
 
+from app import config
 from app.harness import agent, prompts, replay, seed, sessions, tools
 from app.learn import planner
 from app.providers import registry
@@ -412,7 +413,7 @@ def test_duplicate_tool_loop_detection_and_persistent_goal_in_fork_checkpoint(cl
         agent.llm_by_id = orig_llm_by_id
 
     # P2-12: 创建活跃持久学习目标，验证 compact fork 与检查点消息均自动带上该目标
-    target_day = (date.today() + timedelta(days=45)).isoformat()
+    target_day = (config.logical_today() + timedelta(days=45)).isoformat()
     planner.create_goal("嵌入式实时系统与 STM32 实战目标", target_date=target_day, daily_minutes=60)
     src = sessions.create_session(title="外设中断源会话", mode="tutor", topic="NVIC 中断优先级")
     for i in range(3):

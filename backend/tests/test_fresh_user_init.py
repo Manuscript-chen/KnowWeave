@@ -1,8 +1,6 @@
 """验证全新空用户初始化不会自动生成默认「起步导学/起步热身」学习主线或示例数据。"""
 from __future__ import annotations
 
-from datetime import date as _date
-
 from app import config, db
 
 
@@ -32,7 +30,7 @@ def test_fresh_empty_user_has_no_default_mainline_or_starter_data(client):
 
 def test_stale_placeholder_plan_cache_is_purged_on_empty_db(client):
     # 模拟老版本在空库中缓存下来的占位计划（plans 表）
-    today = _date.today().isoformat()
+    today = config.logical_today().isoformat()
     legacy_placeholder = {
         "date": today,
         "total_minutes": 60,

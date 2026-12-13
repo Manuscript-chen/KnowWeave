@@ -509,8 +509,13 @@ def test_slice4_preflight_layer3_static_contracts_and_negative_probes(tmp_path):
 
 def test_slice5_preflight_layer4_dual_viewport_seven_destinations_and_cli():
     """Seam G3: scripts/preflight.py Layer 4 drives headless Chromium across all 7 primary destinations on Desktop (1280x800) & Mobile (360x780) on an ephemeral port, cleanly shuts down, and CLI --fast exits 0."""
+    import os
     import subprocess
     import sys
+    import pytest
+
+    if os.environ.get("KW_INSIDE_PREFLIGHT") == "1":
+        pytest.skip("Skipped redundant Layer 4 + --fast self-subprocess inside preflight.py")
 
     pf = _load_preflight_module()
 

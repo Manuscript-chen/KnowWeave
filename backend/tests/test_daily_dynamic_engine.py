@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from app import config, db
 from app.graph import graph
@@ -116,7 +116,7 @@ def test_prereq_diagnostics_1_2_hop_fsrs_decay_and_red_threshold_auto_insert(cli
 
 def test_elastic_plan_rollover_drawer_and_adjust_actions(client):
     """验证昨日未完成顺延 + 停车场抽屉合并，以及 prioritize / defer / set_budget / promote_drawer / dismiss_rollover。"""
-    yday = (date.today() - timedelta(days=1)).isoformat()
+    yday = (config.logical_today() - timedelta(days=1)).isoformat()
     y_plan = {
         "date": yday,
         "total_minutes": 60,
@@ -283,7 +283,7 @@ def test_cross_insights_horizontal_vs_vertical_extensions_separation(client):
 
 def test_calendar_month_and_day_ledger_endpoints(client):
     """验证月热力日历聚合接口与点击某天展开的当日学习账单（会话/复习/做题/笔记）。"""
-    today = date.today()
+    today = config.logical_today()
     today_str = today.isoformat()
     month_str = today.strftime("%Y-%m")
 

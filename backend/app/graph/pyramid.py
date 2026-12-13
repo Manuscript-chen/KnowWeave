@@ -304,7 +304,7 @@ async def summaries_for(query: str, budget_tokens: int) -> list[dict]:
         v = concept_vecs.get(r["key"]) if r["level"] == 1 else None
         if v is None:
             v = extra.get((r["level"], r["key"]))
-        sim = cosine(qv, v) if v is not None else 0.0
+        sim = cosine(qv, v) if qv is not None and v is not None else 0.0
         title = (r["title"] or "").casefold()
         if title and title in ql:
             sim += 0.3
