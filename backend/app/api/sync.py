@@ -18,12 +18,13 @@ import secrets
 import socket
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .. import db, net_guard
+from .. import db, mdns_discovery, net_guard, sync_crypto
 from ..learn import exercises, fsrs, learner, planner
 from ..providers import registry
 from ..rag import kb as kb_mod
@@ -230,9 +231,8 @@ def _lan_ips() -> list[str]:
     return candidates
 
 
-def _is_loopback(req: Request) -> bool:
-    host = (req.client.host if req.client else "") or ""
-    return host in ("127.0.0.1", "::1", "localhost", "testclient")
+def _is_loopback(req: Request | None) -> bool:
+    return sync_crypto.is_loopback_request(req)
 
 
 def _is_private_lan_client(req: Request) -> bool:
@@ -255,18 +255,65 @@ def _is_private_lan_client(req: Request) -> bool:
     return False
 
 
+def _is_revoked_device_id(device_id: str | None) -> bool:
+    clean_id = re.sub(r"[^A-Za-z0-9_.:-]", "", (device_id or "").strip())[:48]
+    if not clean_id:
+        return False
+    row = db.q1("SELECT revoked FROM sync_devices WHERE device_id=?", (clean_id,))
+    return bool(row and int(row.get("revoked") or 0) == 1)
+
+
+def _client_host_str(req: Request | None) -> str:
+    if req is None or getattr(req, "client", None) is None:
+        return ""
+    return (getattr(req.client, "host", None) or "").strip()
+
+
+def _verify_pin_with_backoff(
+    req: Request | None,
+    incoming_pin: str,
+    *,
+    device_id: str | None = None,
+    detail: str = "同步认证未通过，请重新扫码配对、登录账号或核对 6 位验证码",
+) -> None:
+    host = _client_host_str(req)
+    retry_after = sync_crypto.check_pin_lockout(host, device_id)
+    if retry_after > 0:
+        raise HTTPException(
+            429,
+            f"配对码连续输错次数过多，已触发退避限流锁定，请在 {retry_after} 秒后重试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    pin_clean = (incoming_pin or "").strip()
+    if not pin_clean:
+        raise HTTPException(401, detail)
+    expected = _get_or_create_pin()
+    if not hmac.compare_digest(pin_clean, expected):
+        lock_sec = sync_crypto.record_pin_failure(host, device_id)
+        if lock_sec > 0:
+            raise HTTPException(
+                429,
+                f"配对码连续输错次数过多，已触发退避限流锁定，请在 {lock_sec} 秒后重试",
+                headers={"Retry-After": str(lock_sec)},
+            )
+        raise HTTPException(401, detail)
+    sync_crypto.clear_pin_failures(host, device_id)
+
+
 def _check_auth(
     req: Request,
     pin: str | None,
     authorization: str | None = None,
     device_token: str | None = None,
+    device_id: str | None = None,
 ) -> dict | None:
     """支持持久化设备令牌（X-Device-Token / Bearer kwdev_...）、学习账号 Bearer Token、本机回环或 6 位 PIN 鉴权。"""
     dtok = (device_token or "").strip()
     if dtok:
         dev = _device_from_token(dtok)
-        if dev:
-            return {"device": dev}
+        if not dev:
+            raise HTTPException(401, "设备同步凭证已被撤销或失效，请重新扫码配对")
+        return {"device": dev}
     tok = _extract_bearer(authorization)
     if tok:
         if tok.startswith("kwdev_"):
@@ -278,11 +325,9 @@ def _check_auth(
         if not acc:
             raise HTTPException(401, "账号登录凭证已失效，请重新登录学习账号")
         return acc
-    expected = _get_or_create_pin()
     if _is_loopback(req) and not pin:
         return None
-    if not hmac.compare_digest((pin or "").strip(), expected):
-        raise HTTPException(401, "同步认证未通过，请重新扫码配对、登录账号或核对 6 位验证码")
+    _verify_pin_with_backoff(req, pin or "", device_id=device_id)
     return None
 
 
@@ -567,7 +612,7 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
     return {
         "format": "knowweave-sync-v4",
         "server_time": now,
-        "server_name": socket.gethostname() or "KnowWeave-DB",
+        "server_name": sync_crypto.sanitize_friendly_device_name(),
         "since": since,
         "user_preferences": uprefs_out,
         "notes": notes_out,
@@ -1184,22 +1229,40 @@ async def _merge_full_bundle_into_db(
 @router.get("/ping")
 @router.get("/lan-info")
 def sync_lan_ping(request: Request) -> dict[str, Any]:
-    """轻量局域网自动发现探针（严格不含任何密钥、Token 或敏感配置）。"""
+    """轻量局域网/mDNS 自动发现探针（严格不含任何密钥、Token、敏感配置或明文内网 IP）。"""
     port = request.url.port or 8765
-    ips = _lan_ips()
-    lan_urls = [f"http://{ip}:{port}" for ip in ips]
-    primary_url = lan_urls[0] if lan_urls else f"http://127.0.0.1:{port}"
+    friendly_name = sync_crypto.sanitize_friendly_device_name()
+    mdns_host = sync_crypto.make_mdns_hostname(friendly_name)
+    mdns_url = f"http://{mdns_host}:{port}"
+    host_ident = sync_crypto.get_or_create_host_identity()
     return {
         "ok": True,
         "app": "knowweave",
-        "version": "2.8",
-        "server_name": socket.gethostname() or "KnowWeave",
+        "version": "2.9",
+        "server_name": friendly_name,
+        "host_device_id": host_ident["host_device_id"],
+        "pairing_ready": True,
+        "pairing_public_key": host_ident["public_key"],
+        "pairing_key_fingerprint": host_ident["key_fingerprint"],
+        "relay_protocol_version": sync_crypto.RELAY_PROTOCOL_VERSION,
+        "aead_cipher": sync_crypto.AEAD_CIPHER,
+        "mdns_service": mdns_discovery.MDNS_SERVICE_TYPE,
+        "mdns_host": mdns_host,
+        "mdns_url": mdns_url,
+        "recommended_url": mdns_url,
         "port": port,
-        "lan_ips": ips,
-        "lan_urls": lan_urls,
-        "recommended_url": primary_url,
         "counts": _collect_counts(),
         "server_time": db.now(),
+    }
+
+
+@router.get("/mdns/peers")
+def list_mdns_peers(request: Request) -> dict[str, Any]:
+    """返回同 Wi-Fi mDNS 自动发现到的知络设备列表（仅展示友好设备名与 .local 主机名，零明文内网 IP）。"""
+    port = request.url.port or 8765
+    return {
+        "mdns": mdns_discovery.get_mdns_status(port=port),
+        "peers": mdns_discovery.list_discovered_peers(),
     }
 
 
@@ -1277,13 +1340,14 @@ def list_sync_devices(request: Request) -> dict[str, Any]:
 
 @router.post("/devices/{device_id}/revoke")
 def revoke_sync_device(device_id: str, request: Request) -> dict[str, Any]:
-    """撤销指定手机/平板的持久化同步令牌，不影响其他已配对设备。"""
+    """撤销指定手机/平板的持久化同步令牌与 AEAD 会话密钥，不影响其他已配对设备。"""
     if not _is_loopback(request):
         raise HTTPException(403, "仅允许本机撤销设备授权")
     did = (device_id or "").strip()
     if not did:
         raise HTTPException(400, "缺少设备标识")
     db.exec("UPDATE sync_devices SET revoked=1 WHERE device_id=?", (did,))
+    sync_crypto.revoke_peer_session(did)
     raw = db.get_setting("sync_recent_devices", [])
     if isinstance(raw, list):
         kept = [d for d in raw if isinstance(d, dict) and str(d.get("device_id") or d.get("id") or "") != did]
@@ -1291,32 +1355,64 @@ def revoke_sync_device(device_id: str, request: Request) -> dict[str, Any]:
     return {"ok": True, "device_id": did, "devices": _list_recent_devices()}
 
 
+def _build_pair_uri(mdns_host: str, port: int, pin: str, host_pub: str, host_did: str, friendly_name: str) -> str:
+    short_name = friendly_name[:12]
+    base = (
+        f"knowweave://pair?u={mdns_host}:{port}&pin={pin}"
+        f"&pk={host_pub}&did={host_did}&v=1"
+    )
+    encoded_name = quote(short_name, safe="-_.")
+    candidate = f"{base}&n={encoded_name}" if encoded_name else base
+    if len(candidate.encode("utf-8")) > 250:
+        return base
+    return candidate
+
+
 @router.get("/info")
 def sync_info(request: Request, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     port = request.url.port or 8765
-    ips = _lan_ips()
     is_local = _is_loopback(request)
     pin = _get_or_create_pin() if is_local else ""
-    lan_urls = [f"http://{ip}:{port}" for ip in ips]
-    primary_url = lan_urls[0] if lan_urls else f"http://127.0.0.1:{port}"
+    friendly_name = sync_crypto.sanitize_friendly_device_name()
+    mdns_host = sync_crypto.make_mdns_hostname(friendly_name)
+    mdns_url = f"http://{mdns_host}:{port}"
+    host_ident = sync_crypto.get_or_create_host_identity()
     acc = _account_from_token(_extract_bearer(authorization))
     db_cfg = db.get_setting("sync_db_config", {}) or {}
     acc_cnt = db.q1("SELECT COUNT(*) AS n FROM sync_accounts")
-    recent_devices = _list_recent_devices()
+    aead_ids = sync_crypto.list_active_aead_device_ids()
+    recent_devices = [
+        {**d, "aead_paired": bool(d.get("device_id") in aead_ids)}
+        for d in _list_recent_devices()
+    ]
+    pair_uri = (
+        _build_pair_uri(mdns_host, port, pin, host_ident["public_key"], host_ident["host_device_id"], friendly_name)
+        if is_local
+        else ""
+    )
 
     return {
-        "server_name": socket.gethostname() or "KnowWeave",
+        "server_name": friendly_name,
+        "host_device_id": host_ident["host_device_id"],
+        "pairing_ready": True,
+        "pairing_public_key": host_ident["public_key"],
+        "pairing_key_fingerprint": host_ident["key_fingerprint"],
+        "relay_protocol_version": sync_crypto.RELAY_PROTOCOL_VERSION,
+        "aead_cipher": sync_crypto.AEAD_CIPHER,
         "port": port,
-        "lan_ips": ips,
-        "lan_urls": lan_urls,
-        "primary_url": primary_url,
-        "recommended_url": primary_url,
+        "mdns": mdns_discovery.get_mdns_status(port=port),
+        "mdns_host": mdns_host,
+        "mdns_url": mdns_url,
+        "lan_ips": [],
+        "lan_urls": [mdns_url],
+        "primary_url": mdns_url,
+        "recommended_url": mdns_url,
         "pin": pin,
         "pin_redacted": not is_local,
         "pin_expires_at": _get_pin_exp_iso() if is_local else "",
         "pin_ttl_sec": PAIR_PIN_TTL_SEC,
         "pin_required": bool(db.get_setting("sync_require_pin", True)),
-        "pair_uri": f"knowweave://pair?url={primary_url}&pin={pin}" if is_local else "",
+        "pair_uri": pair_uri,
         "counts": _collect_counts(),
         "recent_devices": recent_devices,
         "account": {"username": acc["username"], "account_id": acc["id"]} if acc else None,
@@ -1325,6 +1421,7 @@ def sync_info(request: Request, authorization: str | None = Header(default=None)
             "configured": bool(db_cfg.get("endpoint_url")),
             "provider": db_cfg.get("provider") or "supabase",
             "namespace": db_cfg.get("namespace") or "default",
+            "encrypt_envelope": bool(db_cfg.get("encrypt_envelope", False)),
             "last_db_sync_at": db.get_setting("last_db_sync_at") or None,
         },
         "last_sync_at": db.get_setting("last_mobile_sync_at") or None,
@@ -1338,8 +1435,27 @@ class AccountAuthIn(BaseModel):
     device_name: str = "KnowWeave 客户端"
 
 
+def _paired_device_from_headers(device_token: str | None, authorization: str | None = None) -> dict[str, Any] | None:
+    """仅接受未撤销的有效持久配对设备令牌（X-Device-Token 或 Bearer kwdev_...）。"""
+    dtok = (device_token or "").strip()
+    if dtok:
+        return _device_from_token(dtok)
+    bearer = _extract_bearer(authorization)
+    if bearer and bearer.startswith("kwdev_"):
+        return _device_from_token(bearer)
+    return None
+
+
 @router.post("/account/register")
-def register_account(body: AccountAuthIn) -> dict[str, Any]:
+def register_account(
+    body: AccountAuthIn,
+    request: Request,
+    x_device_token: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    if not _is_loopback(request):
+        if not _paired_device_from_headers(x_device_token, authorization):
+            raise HTTPException(403, "仅允许本机或已配对授权设备注册学习账号")
     uname = body.username.strip()
     pwd = body.password
     if len(uname) < 2 or len(uname) > 48:
@@ -1511,6 +1627,8 @@ class DbSyncConfigIn(BaseModel):
     table_name: str = "knowweave_sync"
     username: str = ""
     secret: str | None = None
+    encrypt_envelope: bool = False
+    e2e_passphrase: str | None = None
 
 
 @router.get("/db-config")
@@ -1523,6 +1641,8 @@ def get_db_sync_config() -> dict[str, Any]:
         "table_name": saved.get("table_name") or "knowweave_sync",
         "username": saved.get("username") or "",
         "has_secret": bool(registry.get_api_key("setting:sync_db_secret")),
+        "encrypt_envelope": bool(saved.get("encrypt_envelope", False)),
+        "has_e2e_passphrase": bool(registry.get_api_key("setting:sync_db_e2e_passphrase")),
         "last_db_sync_at": db.get_setting("last_db_sync_at") or None,
     }
 
@@ -1570,7 +1690,12 @@ def save_db_sync_config(body: DbSyncConfigIn) -> dict[str, Any]:
         "namespace": (body.namespace.strip() or "default")[:64],
         "table_name": tbl,
         "username": body.username.strip()[:120],
+        "encrypt_envelope": bool(body.encrypt_envelope),
     }
+    if body.e2e_passphrase is not None and body.e2e_passphrase.strip():
+        if len(body.e2e_passphrase.strip()) < 6:
+            raise HTTPException(400, "端到端加密口令至少需要 6 位字符")
+        registry.set_api_key("setting:sync_db_e2e_passphrase", body.e2e_passphrase.strip())
     db.set_setting("sync_db_config", cfg)
     if body.secret is not None and body.secret.strip():
         registry.set_api_key("setting:sync_db_secret", body.secret.strip())
@@ -1579,6 +1704,65 @@ def save_db_sync_config(body: DbSyncConfigIn) -> dict[str, Any]:
 
 class DbSyncRunIn(BaseModel):
     direction: str = "both"  # both | push | pull
+
+
+def _wrap_cloud_payload_if_encrypted(cfg: dict[str, Any], bundle: dict[str, Any]) -> dict[str, Any]:
+    if not cfg.get("encrypt_envelope"):
+        return bundle
+    ns = str(cfg.get("namespace") or "default")
+    passphrase = registry.get_api_key("setting:sync_db_e2e_passphrase") or ""
+    if not passphrase:
+        raise HTTPException(400, "已启用云端 AEAD 端到端加密信封，请先设置至少 6 位的端到端加密口令")
+    key = sync_crypto.derive_passphrase_key(passphrase, ns)
+    host_ident = sync_crypto.get_or_create_host_identity()
+    next_seq = int(db.get_setting("sync_db_envelope_seq", 0) or 0) + 1
+    db.set_setting("sync_db_envelope_seq", next_seq)
+    return sync_crypto.seal_envelope(
+        {"bundle": bundle},
+        session_key=key,
+        sender_device_id=host_ident["host_device_id"],
+        target_device_id=f"cloud:{ns}",
+        seq=next_seq,
+    )
+
+
+def _unwrap_cloud_payload_if_encrypted(cfg: dict[str, Any], obj: Any) -> dict[str, Any] | None:
+    if obj is None or not isinstance(obj, dict):
+        if cfg.get("encrypt_envelope"):
+            raise HTTPException(403, "已启用云端 AEAD 端到端加密信封，远端返回了无效的未加密载荷")
+        return None
+    hdr = obj.get("header")
+    is_env = isinstance(hdr, dict) and hdr.get("protocol_version") == sync_crypto.RELAY_PROTOCOL_VERSION
+    if not is_env:
+        if cfg.get("encrypt_envelope"):
+            raise HTTPException(403, "已启用云端 AEAD 端到端加密信封，已拒绝未加密或协议头被篡改的远端载荷")
+        return obj
+    ns = str(cfg.get("namespace") or "default")
+    passphrase = registry.get_api_key("setting:sync_db_e2e_passphrase") or ""
+    if not passphrase:
+        raise HTTPException(403, "远端云同步包已启用端到端 AEAD 加密，请先填写端到端加密口令")
+    key = sync_crypto.derive_passphrase_key(passphrase, ns)
+    seq_map = db.get_setting("sync_db_last_rx_seq_by_ns", {})
+    if not isinstance(seq_map, dict):
+        seq_map = {}
+    last_seen_seq = int(seq_map.get(ns) or 0)
+    min_allowed_seq = max(1, last_seen_seq)
+    try:
+        opened = sync_crypto.open_envelope(
+            obj,
+            session_key=key,
+            expected_target_device_id=f"cloud:{ns}",
+            min_seq=min_allowed_seq,
+            enforce_ttl=False,
+        )
+    except sync_crypto.EnvelopeVerificationError as exc:
+        raise HTTPException(403, f"云端加密信封验签失败：{exc}") from None
+    accepted_seq = int(hdr["seq"])
+    if accepted_seq > last_seen_seq:
+        seq_map[ns] = accepted_seq
+        db.set_setting("sync_db_last_rx_seq_by_ns", seq_map)
+    inner_bundle = opened.get("bundle")
+    return inner_bundle if isinstance(inner_bundle, dict) else opened
 
 
 async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | None:
@@ -1606,7 +1790,8 @@ async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | 
                 rows = r.json()
                 if rows and isinstance(rows, list) and rows[0].get("bundle_json"):
                     raw = rows[0]["bundle_json"]
-                    return json.loads(raw) if isinstance(raw, str) else raw
+                    parsed = json.loads(raw) if isinstance(raw, str) else raw
+                    return _unwrap_cloud_payload_if_encrypted(cfg, parsed)
                 return None
 
             if prov == "turso":
@@ -1625,7 +1810,7 @@ async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | 
                 res = r.json()
                 rows = (((res.get("results") or [{}])[1].get("response") or {}).get("result") or {}).get("rows") or []
                 if rows and rows[0] and rows[0][0].get("value"):
-                    return json.loads(rows[0][0]["value"])
+                    return _unwrap_cloud_payload_if_encrypted(cfg, json.loads(rows[0][0]["value"]))
                 return None
 
             if prov == "webdav":
@@ -1635,7 +1820,7 @@ async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | 
                     return None
                 if r.status_code >= 400:
                     raise HTTPException(502, f"WebDAV 读取失败 (HTTP {r.status_code})")
-                return r.json()
+                return _unwrap_cloud_payload_if_encrypted(cfg, r.json())
 
             # rest_kv
             headers = {"Authorization": f"Bearer {secret}"} if secret else {}
@@ -1646,8 +1831,9 @@ async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | 
                 raise HTTPException(502, f"远程 REST 数据库读取失败 (HTTP {r.status_code})")
             data = r.json()
             if isinstance(data, dict) and isinstance(data.get("result"), str):
-                return json.loads(data["result"])
-            return data.get("bundle") if isinstance(data, dict) and "bundle" in data else data
+                return _unwrap_cloud_payload_if_encrypted(cfg, json.loads(data["result"]))
+            raw_obj = data.get("bundle") if isinstance(data, dict) and "bundle" in data else data
+            return _unwrap_cloud_payload_if_encrypted(cfg, raw_obj)
     except net_guard.AirgappedBlockedError as e:
         raise HTTPException(503, str(e)) from None
     except net_guard.UnsafeOutboundUrlError as e:
@@ -1664,7 +1850,8 @@ async def _remote_db_push(cfg: dict[str, Any], secret: str, bundle: dict[str, An
     ns = cfg.get("namespace") or "default"
     tbl = _safe_sync_table_name(cfg.get("table_name"))
     now = db.now()
-    bundle_str = json.dumps(bundle, ensure_ascii=False)
+    wire_obj = _wrap_cloud_payload_if_encrypted(cfg, bundle)
+    bundle_str = json.dumps(wire_obj, ensure_ascii=False)
 
     try:
         async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as cli:
@@ -1680,7 +1867,7 @@ async def _remote_db_push(cfg: dict[str, Any], secret: str, bundle: dict[str, An
                     f"{url}/rest/v1/{tbl}",
                     allow_lan=allow_lan,
                     headers=headers,
-                    json={"id": ns, "bundle_json": bundle, "updated_at": now},
+                    json={"id": ns, "bundle_json": wire_obj, "updated_at": now},
                 )
                 if r.status_code >= 400:
                     raise HTTPException(502, f"Supabase 数据库写入失败 (HTTP {r.status_code})")
@@ -1913,15 +2100,13 @@ class PairIn(BaseModel):
 
 @router.post("/pair")
 def pair_device(body: PairIn, request: Request) -> dict[str, Any]:
-    expected = _get_or_create_pin()
     incoming = body.pin.strip()
-    if not _is_loopback(request) and not hmac.compare_digest(incoming, expected):
-        raise HTTPException(401, "配对凭证无效")
-    if incoming and not hmac.compare_digest(incoming, expected):
-        raise HTTPException(401, "配对凭证无效")
+    if not _is_loopback(request) or incoming:
+        _verify_pin_with_backoff(request, incoming, detail="配对凭证无效")
     now = db.now()
-    _record_peer_device(body.device_name or "知络手机端", role="手机端", state="connected")
-    return {"paired": True, "server_name": socket.gethostname() or "KnowWeave", "paired_at": now}
+    safe_peer_name = sync_crypto.sanitize_friendly_device_name(body.device_name or "知络手机端")
+    _record_peer_device(safe_peer_name, role="手机端", state="connected")
+    return {"paired": True, "server_name": sync_crypto.sanitize_friendly_device_name(), "paired_at": now}
 
 
 @router.get("/manifest")
@@ -2006,43 +2191,160 @@ async def lan_direct_sync(
     - 首次扫码或卸载重装后的新手机通过 6 位 PIN 校验后，自动签发新的持久 device_token 供后续一键按需同步；
     - 双向合并笔记增删改、闪卡复习、学习习惯规则与移动端直连对话，返回最新全量数据包。
     """
-    host = (request.client.host if request.client else "") or ""
-    is_loopback = host in ("", "127.0.0.1", "::1", "localhost", "testclient")
+    is_loopback = _is_loopback(request)
     pin_required = bool(db.get_setting("sync_require_pin", True))
     incoming_pin = (x_sync_pin or body.pin or "").strip()
     incoming_dev_tok = (x_device_token or body.device_token or "").strip()
+    bearer_tok = _extract_bearer(authorization)
 
-    authed_dev = _device_from_token(incoming_dev_tok) if incoming_dev_tok else None
-    if not authed_dev:
-        if (not is_loopback and (pin_required or not _is_private_lan_client(request))) or incoming_pin or authorization:
-            auth_res = _check_auth(request, incoming_pin, authorization, device_token=incoming_dev_tok)
-            if isinstance(auth_res, dict) and auth_res.get("device"):
-                authed_dev = auth_res["device"]
+    authed_dev = None
+    if incoming_dev_tok:
+        # 显式携带设备令牌（X-Device-Token 或 body.device_token）：无效或已撤销立即拒绝，绝不在任何 PIN 策略下复活重签
+        authed_dev = _device_from_token(incoming_dev_tok)
+        if not authed_dev:
+            raise HTTPException(401, "设备同步凭证已被撤销或失效，请重新扫码配对")
+    elif bearer_tok:
+        auth_res = _check_auth(request, "", authorization, device_token=None)
+        if isinstance(auth_res, dict) and auth_res.get("device"):
+            authed_dev = auth_res["device"]
+    else:
+        if _is_revoked_device_id(body.device_id):
+            # 已被电脑端撤销的设备在任何 PIN 策略下均不得免验复活；仅允许凭有效当前 6 位 PIN 显式重新配对
+            if not incoming_pin:
+                raise HTTPException(403, "该设备授权已被电脑端撤销，请重新扫码配对")
+            _check_auth(request, incoming_pin, None, device_token=None, device_id=body.device_id)
+        elif (not is_loopback and (pin_required or not _is_private_lan_client(request))) or incoming_pin:
+            _check_auth(request, incoming_pin, None, device_token=None, device_id=body.device_id)
 
     # 已认证新设备或未持令牌的首次配对设备：签发持久化设备令牌（按 device_id 隔离，支持多手机共存）
     issued_token = ""
     if authed_dev:
         eff_device_id = authed_dev["device_id"]
-        eff_device_name = (body.device_name or "").strip()[:48] or authed_dev.get("device_name") or "知络手机端"
+        raw_name = (body.device_name or "").strip()[:48] or authed_dev.get("device_name") or "知络手机端"
+        eff_device_name = sync_crypto.sanitize_friendly_device_name(raw_name)
         if eff_device_name != authed_dev.get("device_name"):
             db.exec("UPDATE sync_devices SET device_name=?, last_seen=? WHERE device_id=?", (eff_device_name, db.now(), eff_device_id))
     else:
-        eff_device_name = (body.device_name or "知络手机端").strip()[:48] or "知络手机端"
+        eff_device_name = sync_crypto.sanitize_friendly_device_name(body.device_name or "知络手机端")
         eff_device_id, issued_token = _issue_device_token(body.device_id, eff_device_name, role="手机端")
 
+    return await _execute_lan_sync_merge(
+        {
+            "bundle": body.bundle,
+            "deleted_notes": [d.model_dump() for d in body.deleted_notes],
+            "notes": [n.model_dump() for n in body.notes],
+            "card_reviews": [c.model_dump() for c in body.card_reviews],
+            "learn_rules": body.learn_rules,
+            "chat_sessions": body.chat_sessions,
+            "user_preferences": body.user_preferences,
+            "goals": body.goals,
+            "plan_completions": body.plan_completions,
+        },
+        device_id=eff_device_id,
+        device_name=eff_device_name,
+        port=request.url.port or 8765,
+        issued_token=issued_token,
+    )
+
+
+class PairExchangeIn(BaseModel):
+    device_id: str = ""
+    device_name: str = "知络手机端"
+    role: str = "手机端"
+    pin: str = ""
+    client_public_key: str
+    client_nonce: str
+    protocol_version: str = sync_crypto.RELAY_PROTOCOL_VERSION
+
+
+@router.post("/pair/exchange")
+def pair_key_exchange(
+    body: PairExchangeIn,
+    request: Request,
+    x_sync_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """扫码配对 X25519 + HKDF-SHA256 密钥协商：双方各自本地派生 AES-256-GCM 会话密钥，签发持久化 kwdev_ 令牌。"""
+    if body.protocol_version != sync_crypto.RELAY_PROTOCOL_VERSION:
+        raise HTTPException(400, f"不支持的配对协议版本（仅支持 {sync_crypto.RELAY_PROTOCOL_VERSION}）")
+    incoming_pin = (x_sync_pin or body.pin or "").strip()
+    pin_required = bool(db.get_setting("sync_require_pin", True))
+    if not _is_loopback(request) or pin_required or incoming_pin or _is_revoked_device_id(body.device_id):
+        _verify_pin_with_backoff(request, incoming_pin, device_id=body.device_id, detail="配对凭证无效")
+
+    client_nonce = (body.client_nonce or "").strip()
+    if len(client_nonce) < 12 or len(client_nonce) > 128:
+        raise HTTPException(400, "无效的客户端随机挑战数（client_nonce）")
+
+    host_ident = sync_crypto.get_or_create_host_identity()
+    server_nonce = sync_crypto.b64u_encode(secrets.token_bytes(16))
+    eff_device_name = sync_crypto.sanitize_friendly_device_name(body.device_name or "知络手机端")
+    clean_did = re.sub(r"[^A-Za-z0-9_.:-]", "", (body.device_id or "").strip())[:48] or f"dev_{secrets.token_hex(6)}"
+
+    # 先完成 X25519 公钥合法性校验与会话密钥派生，通过后再写库签发设备令牌（杜绝 400 留孤儿或意外复活撤销设备）
+    try:
+        session_key = sync_crypto.derive_session_key(
+            host_ident["private_key_raw"],
+            body.client_public_key,
+            client_nonce=client_nonce,
+            server_nonce=server_nonce,
+            host_device_id=host_ident["host_device_id"],
+            peer_device_id=clean_did,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, f"密钥协商参数无效：{exc}") from None
+
+    eff_device_id, raw_token = _issue_device_token(clean_did, eff_device_name, role=body.role or "手机端")
+    meta = sync_crypto.save_peer_session(
+        eff_device_id,
+        session_key=session_key,
+        peer_public_key=body.client_public_key.strip(),
+        host_device_id=host_ident["host_device_id"],
+    )
+    now = db.now()
+    _record_peer_device(eff_device_name, role=body.role or "手机端", state="paired", device_id=eff_device_id)
+    friendly_name = sync_crypto.sanitize_friendly_device_name()
+    return {
+        "ok": True,
+        "protocol_version": sync_crypto.RELAY_PROTOCOL_VERSION,
+        "cipher": sync_crypto.AEAD_CIPHER,
+        "host_device_id": host_ident["host_device_id"],
+        "server_name": friendly_name,
+        "host_public_key": host_ident["public_key"],
+        "host_key_fingerprint": host_ident["key_fingerprint"],
+        "server_nonce": server_nonce,
+        "key_id": meta["key_id"],
+        "device_id": eff_device_id,
+        "device_name": eff_device_name,
+        "device_token": raw_token,
+        "paired_at": now,
+    }
+
+
+async def _execute_lan_sync_merge(
+    payload: dict[str, Any],
+    *,
+    device_id: str,
+    device_name: str,
+    port: int,
+    issued_token: str = "",
+) -> dict[str, Any]:
+    """执行双端同步合并（供直连 /lan-sync 与 AEAD /envelope 复用）。"""
     applied: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
 
-    if body.bundle and isinstance(body.bundle, dict):
-        a1, c1 = await _merge_full_bundle_into_db(body.bundle)
+    bundle_in = payload.get("bundle")
+    if isinstance(bundle_in, dict) and bundle_in:
+        a1, c1 = await _merge_full_bundle_into_db(bundle_in)
         applied.extend(a1)
         conflicts.extend(c1)
 
-    if body.deleted_notes:
-        applied.extend(_merge_deleted_notes_into_store([d.model_dump() for d in body.deleted_notes]))
+    deleted_in = payload.get("deleted_notes") or []
+    if deleted_in:
+        applied.extend(_merge_deleted_notes_into_store(deleted_in))
 
-    if body.notes:
-        a2, c2 = _merge_notes_into_store([n.model_dump() for n in body.notes])
+    notes_in = payload.get("notes") or []
+    if notes_in:
+        a2, c2 = _merge_notes_into_store(notes_in)
         applied.extend(a2)
         conflicts.extend(c2)
         try:
@@ -2051,46 +2353,201 @@ async def lan_direct_sync(
         except Exception:  # noqa: BLE001
             pass
 
-    if body.card_reviews:
-        applied.extend(_merge_card_reviews([c.model_dump() for c in body.card_reviews]))
-
-    if body.learn_rules:
-        applied.extend(_merge_learn_rules(body.learn_rules))
-
-    if body.chat_sessions:
-        applied.extend(_merge_chat_sessions(body.chat_sessions))
-
-    if body.user_preferences:
-        applied.extend(_merge_user_preferences(body.user_preferences))
-
-    if body.goals:
-        applied.extend(_merge_goals_list(body.goals))
-
-    if body.plan_completions:
-        applied.extend(_merge_plan_completions(body.plan_completions))
+    if payload.get("card_reviews"):
+        applied.extend(_merge_card_reviews(payload["card_reviews"]))
+    if payload.get("learn_rules"):
+        applied.extend(_merge_learn_rules(payload["learn_rules"]))
+    if payload.get("chat_sessions"):
+        applied.extend(_merge_chat_sessions(payload["chat_sessions"]))
+    if payload.get("user_preferences"):
+        applied.extend(_merge_user_preferences(payload["user_preferences"]))
+    if payload.get("goals"):
+        applied.extend(_merge_goals_list(payload["goals"]))
+    if payload.get("plan_completions"):
+        applied.extend(_merge_plan_completions(payload["plan_completions"]))
 
     merged_bundle = _build_sync_bundle()
     now = db.now()
-    port = request.url.port or 8765
-    ips = _lan_ips()
-    primary_url = f"http://{ips[0]}:{port}" if ips else f"http://127.0.0.1:{port}"
+    friendly_name = sync_crypto.sanitize_friendly_device_name()
+    mdns_host = sync_crypto.make_mdns_hostname(friendly_name)
+    mdns_url = f"http://{mdns_host}:{port}"
+    host_ident = sync_crypto.get_or_create_host_identity()
     db.set_setting("last_mobile_sync_at", now)
-    _record_peer_device(eff_device_name, role="手机端", state="paired", device_id=eff_device_id)
+    _record_peer_device(device_name, role="手机端", state="paired", device_id=device_id)
     return {
         "ok": True,
         "mode": "lan_direct",
-        "server_name": socket.gethostname() or "KnowWeave",
+        "server_name": friendly_name,
+        "host_device_id": host_ident["host_device_id"],
         "server_time": now,
-        "recommended_url": primary_url,
-        "lan_urls": [f"http://{ip}:{port}" for ip in ips],
-        "device_id": eff_device_id,
-        "device_name": eff_device_name,
+        "mdns_host": mdns_host,
+        "mdns_url": mdns_url,
+        "recommended_url": mdns_url,
+        "lan_urls": [mdns_url],
+        "device_id": device_id,
+        "device_name": device_name,
         **({"device_token": issued_token} if issued_token else {}),
         "applied": applied,
         "conflicts": conflicts,
         "counts": _collect_counts(),
         "bundle": merged_bundle,
     }
+
+
+_REMOTE_SAFE_PREF_KEYS: dict[str, tuple[str, ...]] = {
+    "appearance": (
+        "theme", "ui_skin", "palette", "custom_accent", "guide_style",
+        "button_style", "canvas_motif", "motion", "font_body", "density", "language",
+    ),
+    "profile": (
+        "display_name", "tutor_name", "stage", "grade", "major",
+        "learning_tracks", "bio", "daily_minutes", "language",
+    ),
+    "interaction": ("confirm_note_write", "auto_summary"),
+}
+
+
+def _safe_remote_prefs_view() -> dict[str, Any]:
+    raw = db.get_setting("user_preferences", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    out: dict[str, Any] = {}
+    for sec, allowed_keys in _REMOTE_SAFE_PREF_KEYS.items():
+        sec_val = raw.get(sec)
+        if isinstance(sec_val, dict):
+            out[sec] = {k: sec_val[k] for k in allowed_keys if k in sec_val}
+        else:
+            out[sec] = {}
+    return out
+
+
+def _apply_remote_whitelisted_prefs_patch(payload: dict[str, Any]) -> dict[str, Any]:
+    cur = db.get_setting("user_preferences", {})
+    cur = dict(cur) if isinstance(cur, dict) else {}
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    changed = False
+    for sec, allowed_keys in _REMOTE_SAFE_PREF_KEYS.items():
+        inc = payload.get(sec)
+        if not isinstance(inc, dict):
+            continue
+        sec_cur = dict(cur.get(sec) or {}) if isinstance(cur.get(sec), dict) else {}
+        sec_changed = False
+        for k in allowed_keys:
+            if k in inc and inc[k] is not None:
+                sec_cur[k] = inc[k]
+                sec_changed = True
+        if sec_changed:
+            cur[sec] = sec_cur
+            if sec in ("appearance", "profile"):
+                cur[f"{sec}_updated_at"] = now_ms
+            changed = True
+    if changed:
+        db.set_setting("user_preferences", cur)
+    return {"preferences": _safe_remote_prefs_view(), "updated": changed}
+
+
+@router.post("/envelope")
+async def sync_aead_envelope(
+    envelope: dict[str, Any],
+    request: Request,
+    x_device_token: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """应用层 AES-256-GCM AEAD 加密信封统一入口（relay_protocol_v1，带防重放单调序号校验）。"""
+    header = envelope.get("header") if isinstance(envelope, dict) else None
+    if not isinstance(header, dict):
+        raise HTTPException(400, "缺少有效的 relay_protocol_v1 信封路由头")
+
+    sender_device_id = str(header.get("sender_device_id") or "").strip()
+    if not sender_device_id:
+        raise HTTPException(400, "信封缺少发送方设备标识")
+
+    # 1) 验证设备令牌（如携带）与本地非撤销授权状态
+    tok_raw = (x_device_token or "").strip()
+    bearer = _extract_bearer(authorization)
+    supplied_tok = tok_raw or (bearer if bearer.startswith("kwdev_") else "")
+    if supplied_tok:
+        dev = _device_from_token(supplied_tok)
+        if not dev or dev["device_id"] != sender_device_id:
+            raise HTTPException(401, "设备同步凭证已被撤销或与信封发送方不匹配")
+    else:
+        row = db.q1(
+            "SELECT device_id, device_name, role FROM sync_devices WHERE device_id=? AND revoked=0",
+            (sender_device_id,),
+        )
+        if not row:
+            raise HTTPException(401, "设备未配对或已被电脑端撤销授权")
+        dev = dict(row)
+
+    # 2) 在互斥锁内原子执行 AEAD 验签 + 防重放单调序号校验并立即提交 last_rx_seq（先于任何 await，杜绝并发重放 TOCTOU）
+    host_ident = sync_crypto.get_or_create_host_identity()
+    try:
+        inner, session_key, _accepted_seq = sync_crypto.verify_and_open_peer_envelope(
+            sender_device_id,
+            envelope,
+            expected_target_device_id=host_ident["host_device_id"],
+        )
+    except sync_crypto.EnvelopeVerificationError as exc:
+        if exc.reason_code == "session_missing":
+            raise HTTPException(401, str(exc)) from None
+        raise HTTPException(403, str(exc)) from None
+
+    action = str(inner.get("action") or "").strip()
+    payload = inner.get("payload") if isinstance(inner.get("payload"), dict) else {}
+    port = request.url.port or 8765
+
+    if action == "lan_sync":
+        result = await _execute_lan_sync_merge(
+            payload,
+            device_id=dev["device_id"],
+            device_name=dev.get("device_name") or "知络手机端",
+            port=port,
+        )
+    elif action == "ping":
+        friendly_name = sync_crypto.sanitize_friendly_device_name()
+        result = {
+            "ok": True,
+            "server_name": friendly_name,
+            "host_device_id": host_ident["host_device_id"],
+            "server_time": db.now(),
+            "counts": _collect_counts(),
+        }
+    elif action == "remote_prefs_get":
+        result = {"preferences": _safe_remote_prefs_view()}
+    elif action == "remote_prefs_patch":
+        result = _apply_remote_whitelisted_prefs_patch(payload)
+    elif action == "remote_code_check":
+        import asyncio
+        from ..harness import code_runner
+
+        lang = str(payload.get("language") or "python").strip()[:24]
+        code = str(payload.get("code") or "")[:32000]
+        stdin_txt = str(payload.get("stdin") or "")[:8000]
+        test_cases = payload.get("test_cases") if isinstance(payload.get("test_cases"), list) else None
+        setup_sql = str(payload.get("setup_sql") or "")[:8000]
+        result = await asyncio.to_thread(
+            code_runner.run_code_sandbox,
+            lang,
+            code,
+            stdin_txt,
+            test_cases,
+            setup_sql,
+        )
+    else:
+        raise HTTPException(403, f"远控动作不在安全白名单内：{action or 'unknown'}")
+
+    try:
+        next_tx_seq = sync_crypto.allocate_peer_tx_seq(sender_device_id)
+    except ValueError:
+        raise HTTPException(401, "设备会话在执行期间已被撤销") from None
+    db.exec("UPDATE sync_devices SET last_seen=? WHERE device_id=?", (db.now(), sender_device_id))
+    return sync_crypto.seal_envelope(
+        {"ok": True, "action": action, "result": result},
+        session_key=session_key,
+        sender_device_id=host_ident["host_device_id"],
+        target_device_id=sender_device_id,
+        seq=next_tx_seq,
+    )
 
 
 @router.post("/push")

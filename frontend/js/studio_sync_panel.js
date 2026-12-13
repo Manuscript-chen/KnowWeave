@@ -28,6 +28,8 @@ import {
  getPendingOutboxCount,
  getMobileCloudSyncConfig,
  saveMobileCloudSyncConfig,
+ sanitizeNoLanIp,
+ sendEncryptedRemoteAction,
 } from './sync_manager.js?v=84';
 import { renderQrSvg } from './qr_svg.js?v=84';
 
@@ -39,9 +41,7 @@ class _StudioSyncPanel {
   const isMobView = isMobShell;
   const devIdent = getLocalDeviceIdentity();
   const lanPolicy = getLanLinkPolicy();
-  const sanitizeNoLanIp = (txt) =>
-   String(txt || '').replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '局域网主机').trim();
-  const [info, serverDbCfg, bundle, preSnaps, localPreSnap, outboxInfo, prefs] = await Promise.all([
+  const [info, serverDbCfg, bundle, preSnaps, localPreSnap, outboxInfo, prefs, mdnsResp] = await Promise.all([
    isMobShell && isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/sync/info').catch(() => null),
    isMobShell && isMobileUnconfigured()
     ? Promise.resolve(null)
@@ -51,6 +51,7 @@ class _StudioSyncPanel {
    getLocalPreRestoreSnapshot().catch(() => null),
    getPendingOutboxCount().catch(() => ({ total: 0, dirtyNotes: 0, deletedNotes: 0, cardReviews: 0 })),
    isMobShell && isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/system/preferences').catch(() => null),
+   isMobShell && isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/sync/mdns/peers').catch(() => null),
   ]);
   const privPrefs = prefs?.privacy || {};
   const isAirgapped = Boolean(privPrefs.airgapped_offline ?? privPrefs.local_only);
@@ -63,18 +64,33 @@ class _StudioSyncPanel {
   const activeMode = status.mode || 'lan';
   const liveLanBase = getApiBase() && !isLoopbackUrl(getApiBase()) ? getApiBase() : '';
   const connectedLan = liveLanBase || (status.lanUrl && !isLoopbackUrl(status.lanUrl) ? status.lanUrl : '');
+  const friendlyHostName = sanitizeNoLanIp(info?.server_name || 'KnowWeave-Desktop') || 'KnowWeave-Desktop';
+  const mdnsInfo = info?.mdns || mdnsResp?.mdns || null;
+  const mdnsPeers = Array.isArray(mdnsResp?.peers) ? mdnsResp.peers : [];
   const pcPrimaryUrl =
-   info?.recommended_url && !isLoopbackUrl(info.recommended_url)
-    ? info.recommended_url
-    : (info?.lan_urls || []).find((u) => !isLoopbackUrl(u)) || '';
+   (info?.mdns_url && !isLoopbackUrl(info.mdns_url) ? info.mdns_url : '') ||
+   (info?.recommended_url && !isLoopbackUrl(info.recommended_url) ? info.recommended_url : '') ||
+   (info?.lan_urls || []).find((u) => !isLoopbackUrl(u)) ||
+   '';
   const pairPin = info?.pin || '';
+  const pairPubKey = info?.pairing_public_key || '';
+  const pairHostDid = info?.host_device_id || '';
+  const pairKeyFp = info?.pairing_key_fingerprint || '';
   const devicePairCode = pcPrimaryUrl
-   ? encodeDevicePairCode(pcPrimaryUrl, pairPin, 15, info?.lan_urls || [], info?.server_name || '')
+   ? encodeDevicePairCode(pcPrimaryUrl, pairPin, 15, info?.lan_urls || [], friendlyHostName, {
+      publicKey: pairPubKey,
+      hostDeviceId: pairHostDid,
+     })
    : '';
-  // 使用紧凑 URI 编码二维码（低密度 V4~V5，手机秒扫），且 qr_svg.js 已扩容至 V10（271 字节）绝不溢出消失
-  const qrPayload = pcPrimaryUrl
-   ? encodeCompactQrPairUri(pcPrimaryUrl, pairPin, info?.lan_urls || [], info?.server_name || '')
-   : '';
+  // 优先使用服务端下发的标准化紧凑配对 URI（含 mDNS .local 主机名、X25519 公钥与 6 位 PIN，零明文内网 IP）
+  const qrPayload =
+   info?.pair_uri ||
+   (pcPrimaryUrl
+    ? encodeCompactQrPairUri(pcPrimaryUrl, pairPin, info?.lan_urls || [], friendlyHostName, {
+       publicKey: pairPubKey,
+       hostDeviceId: pairHostDid,
+      })
+    : '');
   const qrSvgHTML = qrPayload
    ? renderQrSvg(qrPayload, { pixelSize: 148, margin: 3 }) || renderQrSvg(devicePairCode, { pixelSize: 148, margin: 3 })
    : '';
@@ -124,16 +140,34 @@ class _StudioSyncPanel {
     if (!discoveredList.some((d) => d.id === rid)) {
      discoveredList.push({
       id: rid,
-      name: rc.device_name || '知络手机端',
+      name: sanitizeNoLanIp(rc.device_name || '知络手机端'),
       role: rc.role || '手机端',
       url: '',
       lastSeen: rc.last_seen || rc.synced_at || '',
       state: rc.state || 'connected',
+      isPairedDevice: true,
+      aeadPaired: Boolean(rc.aead_paired),
       failReason: '',
      });
     }
    }
   }
+  for (const mp of mdnsPeers) {
+   const mid = mp.device_id || mp.id;
+   if (!mid || discoveredList.some((d) => d.id === mid)) continue;
+   discoveredList.push({
+    id: mid,
+    name: sanitizeNoLanIp(mp.name || mp.device_name || '同 Wi-Fi 知络设备'),
+    role: mp.role || 'mDNS 发现',
+    url: isMobView ? mp.mdns_url || '' : '',
+    lastSeen: mp.last_seen || '',
+    state: 'pending_pair',
+    isPairedDevice: false,
+    aeadPaired: false,
+    failReason: '',
+   });
+  }
+  this._renderedPeerList = discoveredList;
 
   const safeLastErr = sanitizeNoLanIp(status.lastError || '');
   // 真实 5 态连接状态：未发现 / 发现中 / 待配对 / 已连接 / 失败（绝不假成功、不只显示设备数）
@@ -259,9 +293,12 @@ class _StudioSyncPanel {
           ? `<div style="display:grid;gap:8px">
               ${
                connectedLan
-                ? `<button type="button" class="btn primary" id="btnOneTapOnDemandSync" style="width:100%;justify-content:center;min-height:42px;font-weight:600">
-                    ↻ 立即与电脑双向传数据${outboxInfo.total > 0 ? `（含 ${outboxInfo.total} 项本地更新）` : ''}${status.hasDeviceToken ? ' · 免验证码' : ''}
-                   </button>`
+                ? `<div style="display:flex;gap:6px;flex-wrap:wrap">
+                    <button type="button" class="btn primary" id="btnOneTapOnDemandSync" style="flex:1 1 200px;justify-content:center;min-height:42px;font-weight:600">
+                     ↻ 立即与电脑双向传数据${outboxInfo.total > 0 ? `（含 ${outboxInfo.total} 项本地更新）` : ''}${status.hasDeviceToken ? ' · 免验证码' : ''}
+                    </button>
+                    <button type="button" class="btn ghost sm" id="btnVerifyAeadChannel" style="min-height:42px" title="通过 AES-256-GCM 加密信封验证电脑端远程通道连通性">验证加密通道</button>
+                   </div>`
                 : ''
               }
               <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px">
@@ -325,19 +362,22 @@ class _StudioSyncPanel {
                  <div class="row-between" style="padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg-elev);gap:8px;flex-wrap:wrap" data-dev-idx="${idx}">
                   <div style="min-width:0;flex:1">
                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <b style="font-size:13px">${esc(dev.name || '知络设备')}</b>
+                    <b style="font-size:13px">${esc(sanitizeNoLanIp(dev.name || '知络设备'))}</b>
                     <span class="chip">${esc(dev.role || (isMobView ? '电脑' : '手机设备'))}</span>
                     <span class="chip ${stCls}">${esc(stText)}</span>
+                    ${dev.aeadPaired ? `<span class="chip ok mono">AES-256-GCM</span>` : ''}
                    </div>
                    <div class="tiny mono" style="margin-top:3px">标识 #${esc(String(dev.id || idx).slice(-6))} · 最近同步 ${esc(seenStr)}${dev.latencyMs != null ? ` · ${dev.latencyMs}ms` : ''}</div>
                   </div>
                   ${
                    dev.url
-                    ? `<button type="button" class="btn sm ${dev.state === 'connected' ? '' : 'primary'}" data-connect-dev-url="${esc(dev.url)}" data-connect-dev-name="${esc(dev.name || '')}">${dev.state === 'connected' ? '↻ 立即双向同步' : dev.state === 'trusted' ? '↻ 一键同步 →' : dev.state === 'failed' ? '再试一次' : '连这台电脑 →'}</button>`
-                    : `<div style="display:flex;gap:6px;align-items:center">
+                    ? `<button type="button" class="btn sm ${dev.state === 'connected' ? '' : 'primary'}" data-connect-dev-idx="${idx}">${dev.state === 'connected' ? '↻ 立即双向同步' : dev.state === 'trusted' ? '↻ 一键同步 →' : dev.state === 'failed' ? '再试一次' : '连这台电脑 →'}</button>`
+                    : dev.isPairedDevice
+                    ? `<div style="display:flex;gap:6px;align-items:center">
                         <span class="tiny">手机端按需一键同步</span>
                         <button type="button" class="btn sm ghost danger" data-revoke-dev-id="${esc(dev.id || '')}" title="撤销此设备的免验证码同步授权（不影响其他手机）">撤销授权</button>
                        </div>`
+                    : `<span class="tiny">同 Wi-Fi mDNS 已发现</span>`
                   }
                  </div>`;
                })
@@ -368,13 +408,18 @@ class _StudioSyncPanel {
         ${
          !isMobView && (qrSvgHTML || devicePairCode)
           ? `<div class="card" id="pcPermanentQrCard" style="padding:12px;background:var(--bg-subtle);display:flex;gap:14px;align-items:center;flex-wrap:wrap">
-              ${qrSvgHTML || `<div class="tiny mono" style="padding:12px;border:1px dashed var(--line);border-radius:10px">二维码渲染兜底：请复制右侧配对码</div>`}
+              <div id="pcPairQrSvgWrap" style="flex:none">${qrSvgHTML || `<div class="tiny mono" style="padding:12px;border:1px dashed var(--line);border-radius:10px">二维码渲染兜底：请复制右侧配对码</div>`}</div>
               <div style="flex:1;min-width:170px;display:grid;gap:6px">
                <div class="row-between" style="flex-wrap:wrap;gap:6px">
-                <span class="tiny" style="font-weight:600;color:var(--ink)">常驻配对二维码 · 支持多台手机与重装设备随时扫码</span>
-                ${pairPin ? `<span class="chip accent mono">新设备验证码 ${esc(pairPin)}</span>` : ''}
+                <span class="tiny" style="font-weight:600;color:var(--ink)" id="syncFriendlyHostName">本机名称：${esc(friendlyHostName)} · 默认配对就绪</span>
+                ${pairPin ? `<span class="chip accent mono" id="syncPairPinChip">新设备验证码 ${esc(pairPin)}</span>` : ''}
                </div>
-               <div style="font-size:13px;color:var(--ink-2);line-height:1.55">首次扫码或卸载重装后扫一次即可签发<b>持久设备令牌</b>：以后手机点「立即双向传数据」免验证码直传，可同时配对多台手机/平板，互不覆盖。</div>
+               <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                <span class="chip ok" id="syncMdnsBadge">同 Wi-Fi mDNS 自动发现（${esc(mdnsInfo?.status === 'advertising' ? '广播中' : '就绪')}）</span>
+                <span class="chip mono" id="syncAeadBadge">${esc(info?.aead_cipher || 'AES-256-GCM')} · ${esc(info?.relay_protocol_version || 'relay_protocol_v1')}</span>
+                ${pairKeyFp ? `<span class="tiny mono" id="syncKeyFingerprint">指纹 ${esc(pairKeyFp)}</span>` : ''}
+               </div>
+               <div style="font-size:13px;color:var(--ink-2);line-height:1.55">开箱即处于安全配对态，无需数据线。首次扫码即完成 <b>X25519 密钥协商</b> 并签发持久设备令牌，后续同步与远控全部经 <b>AES-256-GCM</b> 防重放加密信封封装，界面与日志零明文内网地址暴露。</div>
                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;align-items:center">
                 <button type="button" class="btn sm primary" id="btnCopyPairCode" data-pair-code="${esc(devicePairCode || qrPayload)}">复制配对码发给手机</button>
                 <button type="button" class="btn sm ghost" id="btnRotatePairPin">↻ 刷新验证码</button>
@@ -552,9 +597,20 @@ class _StudioSyncPanel {
           <span class="track" style="flex:none;margin-top:2px"></span>
           <span style="min-width:0">
            <span style="display:block;font-size:12.5px;font-weight:600">允许连接局域网服务（如家庭 NAS WebDAV）</span>
-           <span class="tiny" style="display:block;margin-top:2px">默认严格拦截内网 IP；仅勾选后放行 10.x / 172.16.x / 192.168.x 私网地址，仍永久拦截 169.254.169.254 云元数据与非 HTTP 协议。</span>
+           <span class="tiny" style="display:block;margin-top:2px">默认严格拦截内网地址；仅勾选后放行受控私网服务，仍永久拦截云元数据链路地址与非 HTTP 协议。</span>
           </span>
          </label>
+          <div style="padding:8px 10px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--line);display:grid;gap:8px">
+           <label class="switch" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer">
+            <input type="checkbox" id="chkCloudEncryptEnvelope" ${dbCfg.encrypt_envelope ? 'checked' : ''}>
+            <span class="track" style="flex:none;margin-top:2px"></span>
+            <span style="min-width:0">
+             <span style="display:block;font-size:12.5px;font-weight:600">启用云端 AEAD 端到端加密信封（AES-256-GCM · relay_protocol_v1）</span>
+             <span class="tiny" style="display:block;margin-top:2px">推送至 WebDAV / 私有云盘前先经本地端到端密封，第三方存储仅见密文，篡改任一字节立即拒绝导入。</span>
+            </span>
+           </label>
+           <input class="input mono" type="password" id="cdbE2ePassphrase" placeholder="${dbCfg.has_e2e_passphrase ? '端到端加密口令已安全保存（不改请留空）' : '设置至少 6 位端到端加密口令（开启加密信封时必填）'}">
+          </div>
          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
           <button type="button" class="btn" id="btnSaveCdbCfg">保存云端配置</button>
           <button type="button" class="btn primary" id="btnRunCdbBoth" ${isAirgapped ? 'disabled title="纯断网模式下已禁用外部同步"' : ''}>↻ 立即双向同步${outboxInfo.total > 0 ? ` (${outboxInfo.total})` : ''}</button>
@@ -734,10 +790,13 @@ class _StudioSyncPanel {
    }
   });
 
-  box.querySelectorAll('[data-connect-dev-url]').forEach((devBtn) => {
+  box.querySelectorAll('[data-connect-dev-idx]').forEach((devBtn) => {
    devBtn.addEventListener('click', async () => {
-    const url = devBtn.dataset.connectDevUrl;
-    const name = devBtn.dataset.connectDevName || '这台电脑';
+    const idx = Number(devBtn.dataset.connectDevIdx);
+    const targetPeer = (this._renderedPeerList || [])[idx];
+    const url = targetPeer?.url || '';
+    const name = sanitizeNoLanIp(targetPeer?.name || '这台电脑');
+    if (!url) return;
     const pinVal = box.querySelector('#lanPinInp')?.value?.trim() || '';
     devBtn.disabled = true;
     devBtn.textContent = '正在连…';
@@ -750,11 +809,25 @@ class _StudioSyncPanel {
      await this.renderSync(box);
     } catch (e) {
      const hit = (this._discoveredLanDevices || []).find((d) => d.url === url);
-     if (hit) { hit.state = 'failed'; hit.failReason = e?.message || '配对码不对或超时了'; }
-     toast(`没连上 ${name}：${e?.message || '配对码不对或超时了'}`, '✕', 4800);
+     if (hit) { hit.state = 'failed'; hit.failReason = sanitizeNoLanIp(e?.message || '配对码不对或超时了'); }
+     toast(`没连上 ${name}：${sanitizeNoLanIp(e?.message || '配对码不对或超时了')}`, '✕', 4800);
      await this.renderSync(box);
     }
    });
+  });
+
+  box.querySelector('#btnVerifyAeadChannel')?.addEventListener('click', async (ev) => {
+   const btn = ev.currentTarget;
+   btn.disabled = true;
+   try {
+    const opened = await sendEncryptedRemoteAction('ping', {}, { targetUrl: connectedLan });
+    const hostLabel = sanitizeNoLanIp(opened?.result?.server_name || '已配对电脑');
+    toast(`AES-256-GCM 加密通道验签通过 · ${hostLabel}`, '✓', 3200);
+   } catch (e) {
+    toast(sanitizeNoLanIp(e?.message || '加密通道验签未通过，请重新扫码配对'), '✕', 4200);
+   } finally {
+    btn.disabled = false;
+   }
   });
 
   box.querySelector('#btnConnectLanManual')?.addEventListener('click', async (ev) => {
@@ -1023,13 +1096,17 @@ class _StudioSyncPanel {
    const provider = box.querySelector('#cdbProvider')?.value || 'webdav';
    const toru = box.querySelector('#cdbTableOrUser')?.value?.trim() || '';
    const secretVal = box.querySelector('#cdbSecret')?.value?.trim() || '';
+   const encEnv = Boolean(box.querySelector('#chkCloudEncryptEnvelope')?.checked);
+   const e2ePass = box.querySelector('#cdbE2ePassphrase')?.value?.trim() || '';
    const payload = {
     provider,
     endpoint_url: box.querySelector('#cdbUrl')?.value?.trim() || '',
     namespace: box.querySelector('#cdbNamespace')?.value?.trim() || 'default',
     table_name: provider === 'webdav' ? 'knowweave_sync' : (toru || 'knowweave_sync'),
     username: provider === 'webdav' ? toru : '',
+    encrypt_envelope: encEnv,
     ...(secretVal ? { secret: secretVal } : {}),
+    ...(e2ePass ? { e2e_passphrase: e2ePass } : {}),
    };
    if (isMobileDirectCloud) {
     saveMobileCloudSyncConfig(payload);

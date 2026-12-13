@@ -39,8 +39,354 @@ const SYNC_BUNDLE_KEY = 'kw_sync_bundle_v1';
 const SYNC_OUTBOX_KEY = 'kw_sync_outbox_v1';
 const SYNC_DEVICE_KEY = 'kw_sync_device_identity_v1';
 const SYNC_CLOUD_CFG_KEY = 'kw_mobile_cloud_sync_cfg_v1';
+const SYNC_AEAD_META_KEY = 'kw_sync_aead_meta_v1';
 const IDB_NAME = 'knowweave_sync_db';
 const IDB_STORE = 'bundles';
+
+export const RELAY_PROTOCOL_VERSION = 'relay_protocol_v1';
+export const RELAY_MIN_CLIENT_VERSION = '1.0';
+export const AEAD_CIPHER = 'AES-256-GCM';
+
+export function sanitizeNoLanIp(text) {
+  return String(text || '').replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, '局域网主机').trim();
+}
+
+/* ==================== 应用层 X25519 + HKDF-SHA256 + AES-256-GCM (relay_protocol_v1) 加密信封引擎 ==================== */
+const _X25519_P = (1n << 255n) - 19n;
+const _X25519_A24 = 121665n;
+
+function _modP(x) {
+  const r = x % _X25519_P;
+  return r >= 0n ? r : r + _X25519_P;
+}
+
+function _modPowP(base, exp) {
+  let result = 1n;
+  let b = _modP(base);
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % _X25519_P;
+    b = (b * b) % _X25519_P;
+    e >>= 1n;
+  }
+  return result;
+}
+
+function _decodeLE(bytes) {
+  let out = 0n;
+  for (let i = 0; i < bytes.length; i++) {
+    out |= BigInt(bytes[i]) << BigInt(8 * i);
+  }
+  return out;
+}
+
+function _encodeLE32(val) {
+  let v = _modP(val);
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+function _x25519ScalarMult(scalarBytes, uBytes) {
+  const kBytes = new Uint8Array(scalarBytes);
+  kBytes[0] &= 248;
+  kBytes[31] &= 127;
+  kBytes[31] |= 64;
+  const k = _decodeLE(kBytes);
+
+  const uCopy = new Uint8Array(uBytes);
+  uCopy[31] &= 127;
+  const u = _modP(_decodeLE(uCopy));
+
+  let x1 = u;
+  let x2 = 1n;
+  let z2 = 0n;
+  let x3 = u;
+  let z3 = 1n;
+  let swap = 0n;
+
+  for (let t = 254; t >= 0; t--) {
+    const kt = (k >> BigInt(t)) & 1n;
+    swap ^= kt;
+    if (swap) {
+      [x2, x3] = [x3, x2];
+      [z2, z3] = [z3, z2];
+    }
+    swap = kt;
+    const A = _modP(x2 + z2);
+    const AA = _modP(A * A);
+    const B = _modP(x2 - z2);
+    const BB = _modP(B * B);
+    const E = _modP(AA - BB);
+    const C = _modP(x3 + z3);
+    const D = _modP(x3 - z3);
+    const DA = _modP(D * A);
+    const CB = _modP(C * B);
+    const sum = _modP(DA + CB);
+    const diff = _modP(DA - CB);
+    x3 = _modP(sum * sum);
+    z3 = _modP(x1 * _modP(diff * diff));
+    x2 = _modP(AA * BB);
+    z2 = _modP(E * _modP(AA + _modP(_X25519_A24 * E)));
+  }
+  if (swap) {
+    [x2, x3] = [x3, x2];
+    [z2, z3] = [z3, z2];
+  }
+  return _encodeLE32(_modP(x2 * _modPowP(z2, _X25519_P - 2n)));
+}
+
+export function b64uEncodeBytes(bytes) {
+  let bin = '';
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function b64uDecodeBytes(str) {
+  const s = String(str || '').trim();
+  if (!s || !/^[A-Za-z0-9_-]+$/.test(s)) throw new Error('无效的 Base64URL 数据');
+  const padded = s + '='.repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function x25519GenerateKeypair() {
+  const priv = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(priv);
+  const basePoint = new Uint8Array(32);
+  basePoint[0] = 9;
+  const pub = _x25519ScalarMult(priv, basePoint);
+  return { privateKey: priv, publicKeyB64u: b64uEncodeBytes(pub) };
+}
+
+export function x25519SharedSecret(localPrivateKey, peerPublicKeyB64u) {
+  const peerPub = b64uDecodeBytes(peerPublicKeyB64u);
+  if (peerPub.length !== 32) throw new Error('对端 X25519 公钥长度无效');
+  const shared = _x25519ScalarMult(localPrivateKey, peerPub);
+  let zeroAcc = 0;
+  for (let i = 0; i < shared.length; i++) zeroAcc |= shared[i];
+  if (zeroAcc === 0) throw new Error('退化的 X25519 共享密钥已被拒绝');
+  return shared;
+}
+
+async function _sha256Bytes(data) {
+  const buf = await globalThis.crypto.subtle.digest('SHA-256', data);
+  return new Uint8Array(buf);
+}
+
+function _bytesToHex(u8) {
+  let out = '';
+  for (let i = 0; i < u8.length; i++) out += u8[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+export async function computeAeadKeyId(sessionKeyBytes) {
+  const h = await _sha256Bytes(sessionKeyBytes);
+  return _bytesToHex(h).slice(0, 16);
+}
+
+export async function deriveAeadSessionKey({
+  localPrivateKey,
+  peerPublicKeyB64u,
+  clientNonce,
+  serverNonce,
+  hostDeviceId,
+  peerDeviceId,
+}) {
+  const shared = x25519SharedSecret(localPrivateKey, peerPublicKeyB64u);
+  const enc = new TextEncoder();
+  const salt = await _sha256Bytes(enc.encode(`${clientNonce}|${serverNonce}`));
+  const info = enc.encode(`knowweave:${RELAY_PROTOCOL_VERSION}:aead:v1|${hostDeviceId}|${peerDeviceId}`);
+  const hkdfKey = await globalThis.crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt, info },
+    hkdfKey,
+    256
+  );
+  return new Uint8Array(bits);
+}
+
+function _canonicalHeaderAad(header) {
+  const sorted = {};
+  for (const k of Object.keys(header).sort()) sorted[k] = header[k];
+  return new TextEncoder().encode(JSON.stringify(sorted));
+}
+
+export async function sealAeadEnvelope(
+  payload,
+  { sessionKey, senderDeviceId, targetDeviceId, seq, ttl = 60, envelopeId = '', timestamp = null }
+) {
+  const keyU8 = sessionKey instanceof Uint8Array ? sessionKey : b64uDecodeBytes(sessionKey);
+  const ts = timestamp == null ? Math.floor(Date.now() / 1000) : Math.floor(Number(timestamp));
+  const rndEnv = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(rndEnv);
+  const header = {
+    protocol_version: RELAY_PROTOCOL_VERSION,
+    min_client_version: RELAY_MIN_CLIENT_VERSION,
+    envelope_id: envelopeId || `env_${_bytesToHex(rndEnv)}`,
+    sender_device_id: String(senderDeviceId),
+    target_device_id: String(targetDeviceId),
+    key_id: await computeAeadKeyId(keyU8),
+    seq: Number(seq),
+    timestamp: ts,
+    ttl: Number(ttl),
+    cipher: AEAD_CIPHER,
+  };
+  const nonce = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(nonce);
+  const aad = _canonicalHeaderAad(header);
+  const plaintext = new TextEncoder().encode(JSON.stringify(payload));
+  const aesKey = await globalThis.crypto.subtle.importKey('raw', keyU8, { name: 'AES-GCM' }, false, ['encrypt']);
+  const ctAndTag = new Uint8Array(
+    await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 }, aesKey, plaintext)
+  );
+  const ciphertext = ctAndTag.subarray(0, ctAndTag.length - 16);
+  const mac = ctAndTag.subarray(ctAndTag.length - 16);
+  return {
+    header,
+    nonce: b64uEncodeBytes(nonce),
+    ciphertext: b64uEncodeBytes(ciphertext),
+    mac: b64uEncodeBytes(mac),
+  };
+}
+
+export async function openAeadEnvelope(
+  envelope,
+  { sessionKey, expectedSenderDeviceId = '', expectedTargetDeviceId = '', minSeq = 1, enforceTtl = true }
+) {
+  const header = envelope?.header;
+  if (!header || typeof header !== 'object') throw new Error('缺少加密信封路由头');
+  if (header.protocol_version !== RELAY_PROTOCOL_VERSION) throw new Error('不支持的加密信封协议版本');
+  if (header.cipher !== AEAD_CIPHER) throw new Error('不支持的加密套件');
+  if (expectedSenderDeviceId && header.sender_device_id !== expectedSenderDeviceId) throw new Error('信封发送方标识不匹配');
+  if (expectedTargetDeviceId && header.target_device_id !== expectedTargetDeviceId) throw new Error('信封目标标识不匹配');
+  const seq = Number(header.seq);
+  if (!Number.isInteger(seq) || seq < Number(minSeq)) throw new Error('检测到重放攻击：信封序号未单调递增');
+  if (enforceTtl) {
+    const nowTs = Math.floor(Date.now() / 1000);
+    if (Math.abs(nowTs - Number(header.timestamp || 0)) > Number(header.ttl || 60)) {
+      throw new Error('加密信封已过期');
+    }
+  }
+  const keyU8 = sessionKey instanceof Uint8Array ? sessionKey : b64uDecodeBytes(sessionKey);
+  const expectedKid = await computeAeadKeyId(keyU8);
+  if (header.key_id !== expectedKid) throw new Error('会话密钥标识不匹配');
+
+  const nonce = b64uDecodeBytes(envelope.nonce);
+  const ct = b64uDecodeBytes(envelope.ciphertext);
+  const mac = b64uDecodeBytes(envelope.mac);
+  if (nonce.length !== 12 || mac.length !== 16) throw new Error('加密信封 Nonce 或认证标签受损');
+  const combined = new Uint8Array(ct.length + mac.length);
+  combined.set(ct, 0);
+  combined.set(mac, ct.length);
+  const aad = _canonicalHeaderAad(header);
+  const aesKey = await globalThis.crypto.subtle.importKey('raw', keyU8, { name: 'AES-GCM' }, false, ['decrypt']);
+  let plainBuf;
+  try {
+    plainBuf = await globalThis.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 },
+      aesKey,
+      combined
+    );
+  } catch {
+    throw new Error('加密信封验签失败：密文或路由头可能被篡改');
+  }
+  return JSON.parse(new TextDecoder().decode(plainBuf));
+}
+
+function _aeadSecretKey(serverKey) {
+  const clean = String(serverKey || 'default')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '_')
+    .slice(0, 48);
+  return `sync_aead_key_${clean}`;
+}
+
+function _loadAllAeadMeta() {
+  try {
+    const raw = nativeStorageGet(SYNC_AEAD_META_KEY) || localStorage.getItem(SYNC_AEAD_META_KEY);
+    return raw ? JSON.parse(raw) || {} : {};
+  } catch {
+    return {};
+  }
+}
+
+function _saveAllAeadMeta(map) {
+  try {
+    const s = JSON.stringify(map);
+    localStorage.setItem(SYNC_AEAD_META_KEY, s);
+    nativeStorageSet(SYNC_AEAD_META_KEY, s);
+  } catch {}
+}
+
+export async function derivePassphraseAeadKey(passphrase, namespace = 'default') {
+  const cleanPass = String(passphrase || '').trim();
+  if (cleanPass.length < 6) throw new Error('端到端加密口令至少需要 6 位字符');
+  const enc = new TextEncoder();
+  const salt = await _sha256Bytes(enc.encode(`knowweave:cloud_aead:v1:${namespace}`));
+  const baseKey = await globalThis.crypto.subtle.importKey('raw', enc.encode(cleanPass), 'PBKDF2', false, ['deriveBits']);
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 200000 },
+    baseKey,
+    256
+  );
+  return new Uint8Array(bits);
+}
+
+export function getPeerAeadSession(serverNameOrUrl = '') {
+  const metaMap = _loadAllAeadMeta();
+  const trimmed = String(serverNameOrUrl || '').trim();
+  const candidates = trimmed ? [trimmed] : [loadMeta().serverName, 'default'].filter(Boolean);
+  for (const key of candidates) {
+    const norm = _aeadSecretKey(key);
+    const sessionKeyB64u = nativeSecretGet(norm) || '';
+    const info = metaMap[norm];
+    if (sessionKeyB64u && info?.hostDeviceId) {
+      return { ...info, sessionKeyB64u };
+    }
+  }
+  return null;
+}
+
+export function savePeerAeadSession(session, serverName = '', url = '') {
+  if (!session?.sessionKeyB64u || !session?.hostDeviceId) return;
+  const metaMap = _loadAllAeadMeta();
+  const keys = [];
+  if (serverName) keys.push(_aeadSecretKey(serverName));
+  if (url) keys.push(_aeadSecretKey(url));
+  if (!keys.length) keys.push(_aeadSecretKey('default'));
+  const cleanMeta = {
+    hostDeviceId: String(session.hostDeviceId),
+    keyId: String(session.keyId || ''),
+    txSeq: Number(session.txSeq || 0),
+    rxSeq: Number(session.rxSeq || 0),
+    protocolVersion: RELAY_PROTOCOL_VERSION,
+  };
+  for (const k of keys) {
+    nativeSecretSet(k, session.sessionKeyB64u);
+    metaMap[k] = cleanMeta;
+  }
+  _saveAllAeadMeta(metaMap);
+}
+
+export function clearPeerAeadSession(serverName = '', url = '') {
+  const metaMap = _loadAllAeadMeta();
+  const keys = [];
+  if (serverName) keys.push(_aeadSecretKey(serverName));
+  if (url) keys.push(_aeadSecretKey(url));
+  if (!keys.length) keys.push(_aeadSecretKey('default'));
+  for (const k of keys) {
+    nativeSecretSet(k, '');
+    delete metaMap[k];
+  }
+  _saveAllAeadMeta(metaMap);
+}
 
 function loadMeta() {
   try {
@@ -593,28 +939,43 @@ function compactHostPort(rawUrl) {
   }
 }
 
-export function encodeCompactQrPairUri(rawUrl, pin = '', extraUrls = [], serverName = '') {
+function _isRawPrivateIpv4Url(rawUrl) {
+  try {
+    const u = new URL(normalizeBaseUrl(rawUrl));
+    return /^(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$/.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function encodeCompactQrPairUri(rawUrl, pin = '', extraUrls = [], serverName = '', { publicKey = '', hostDeviceId = '' } = {}) {
   const clean = normalizeBaseUrl(rawUrl);
   if (!clean) return '';
   const params = new URLSearchParams();
   params.set('u', compactHostPort(clean));
-  const alts = [...new Set((extraUrls || []).map((x) => normalizeBaseUrl(x)).filter((u) => u && u !== clean && !isLoopbackUrl(u)))].slice(0, 2);
+  const alts = [...new Set((extraUrls || []).map((x) => normalizeBaseUrl(x)).filter((u) => u && u !== clean && !isLoopbackUrl(u) && !_isRawPrivateIpv4Url(u)))].slice(0, 2);
   if (alts.length) params.set('a', alts.map(compactHostPort).join(','));
-  if (pin) params.set('p', String(pin).trim());
-  if (serverName) params.set('n', String(serverName).trim().slice(0, 20));
+  if (pin) params.set('pin', String(pin).trim());
+  if (publicKey) params.set('pk', String(publicKey).trim());
+  if (hostDeviceId) params.set('did', String(hostDeviceId).trim());
+  params.set('v', '1');
+  if (serverName) params.set('n', sanitizeNoLanIp(serverName).slice(0, 16));
   return `knowweave://pair?${params.toString()}`;
 }
 
-export function encodeDevicePairCode(rawUrl, pin = '', ttlMinutes = 15, extraUrls = [], serverName = '') {
+export function encodeDevicePairCode(rawUrl, pin = '', ttlMinutes = 15, extraUrls = [], serverName = '', { publicKey = '', hostDeviceId = '' } = {}) {
   const clean = normalizeBaseUrl(rawUrl);
   if (!clean) return '';
   try {
-    const alt = [...new Set([clean, ...(extraUrls || [])].map((u) => normalizeBaseUrl(u)).filter((u) => u && !isLoopbackUrl(u)))].slice(0, 4);
+    const alt = [...new Set([clean, ...(extraUrls || [])].map((u) => normalizeBaseUrl(u)).filter((u) => u && !isLoopbackUrl(u) && !_isRawPrivateIpv4Url(u)))].slice(0, 4);
     const exp = Date.now() + Math.max(1, Number(ttlMinutes || 15)) * 60 * 1000;
     const payload = JSON.stringify({
       u: clean,
       ...(alt.length > 1 ? { alt } : {}),
-      ...(serverName ? { n: String(serverName).slice(0, 32) } : {}),
+      ...(serverName ? { n: sanitizeNoLanIp(serverName).slice(0, 32) } : {}),
+      ...(publicKey ? { pk: String(publicKey).trim() } : {}),
+      ...(hostDeviceId ? { did: String(hostDeviceId).trim() } : {}),
+      v: 1,
       p: pin || '',
       exp,
     });
@@ -630,7 +991,7 @@ export function encodeDevicePairCode(rawUrl, pin = '', ttlMinutes = 15, extraUrl
 
 export function parsePairInput(rawInput) {
   const raw = String(rawInput || '').trim();
-  if (!raw) return { url: '', candidates: [], pin: '', expired: false };
+  if (!raw) return { url: '', candidates: [], pin: '', publicKey: '', hostDeviceId: '', expired: false };
   if (/^KWPAIR-[A-Za-z0-9_-]+$/i.test(raw)) {
     try {
       let b64 = raw.slice(7).replace(/-/g, '+').replace(/_/g, '/');
@@ -643,8 +1004,10 @@ export function parsePairInput(rawInput) {
         return {
           url: primary,
           candidates,
-          serverName: decoded.n || '',
+          serverName: sanitizeNoLanIp(decoded.n || ''),
           pin: decoded.p || '',
+          publicKey: decoded.pk || '',
+          hostDeviceId: decoded.did || '',
           exp: decoded.exp || 0,
           pinExpired,
           expired: false,
@@ -655,11 +1018,13 @@ export function parsePairInput(rawInput) {
   let pin = '';
   try {
     const fake = raw.startsWith('knowweave://') ? raw.replace(/^knowweave:\/\//i, 'http://kw.local/') : raw;
-    if (/[?&](?:u|url|pair|p|pin)=/i.test(fake)) {
+    if (/[?&](?:u|h|url|pair|p|pin|pk)=/i.test(fake)) {
       const u = new URL(fake, 'http://kw.local');
       pin = u.searchParams.get('pin') || u.searchParams.get('p') || '';
-      const serverName = u.searchParams.get('n') || '';
-      const inner = u.searchParams.get('url') || u.searchParams.get('pair') || u.searchParams.get('u');
+      const serverName = sanitizeNoLanIp(u.searchParams.get('n') || '');
+      const publicKey = u.searchParams.get('pk') || '';
+      const hostDeviceId = u.searchParams.get('did') || '';
+      const inner = u.searchParams.get('url') || u.searchParams.get('pair') || u.searchParams.get('u') || u.searchParams.get('h');
       const altRaw = u.searchParams.get('a') || '';
       if (inner) {
         if (/^KWPAIR-/i.test(inner)) return parsePairInput(inner);
@@ -669,12 +1034,12 @@ export function parsePairInput(rawInput) {
           .map((x) => normalizeBaseUrl(x.trim()))
           .filter(Boolean);
         const candidates = [...new Set([normInner, ...altUrls].filter(Boolean))];
-        return { url: normInner, candidates, serverName, pin, expired: false };
+        return { url: normInner, candidates, serverName, pin, publicKey, hostDeviceId, expired: false };
       }
     }
   } catch {}
   const norm = normalizeBaseUrl(raw);
-  return { url: norm, candidates: norm ? [norm] : [], pin, expired: false };
+  return { url: norm, candidates: norm ? [norm] : [], pin, publicKey: '', hostDeviceId: '', expired: false };
 }
 
 export function getSyncStatus() {
@@ -968,34 +1333,120 @@ export async function connectAndSyncLan(targetInput, { deviceName = '', pin = ''
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 25000);
   try {
-    const res = await fetch(`${cleanUrl}/api/sync/lan-sync`, {
-      method: 'POST',
-      headers,
-      signal: ctrl.signal,
-      body: JSON.stringify({
-        device_id: devIdent.deviceId,
-        device_name: effDevName,
-        device_token: savedDevTok,
-        pin: usePin,
-        notes: dirtyNotes,
-        deleted_notes: outbox.deleted_notes,
-        card_reviews: outbox.card_reviews,
-        learn_rules: learnRules,
-        chat_sessions: localChats,
-        ...(localUserPrefs ? { user_preferences: localUserPrefs } : {}),
-        goals: outbox.goals || [],
-        plan_completions: outbox.plan_completions || [],
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      if (res.status === 401 && savedDevTok) {
-        clearPeerDeviceTokens(resolvedServerName, cleanUrl);
-      }
-      throw new Error(data.detail || `和电脑同步没成功 (HTTP ${res.status})`);
+    const syncPayload = {
+      notes: dirtyNotes,
+      deleted_notes: outbox.deleted_notes,
+      card_reviews: outbox.card_reviews,
+      learn_rules: learnRules,
+      chat_sessions: localChats,
+      ...(localUserPrefs ? { user_preferences: localUserPrefs } : {}),
+      goals: outbox.goals || [],
+      plan_completions: outbox.plan_completions || [],
+    };
+
+    // 优先通过扫码密钥协商 + relay_protocol_v1 AES-256-GCM AEAD 加密信封执行双向同步（拒绝静默降级明文）
+    let data = null;
+    let usedAead = false;
+    let legacyFallbackAllowed = false;
+    let activeTok = savedDevTok;
+    let aeadSess = getPeerAeadSession(resolvedServerName) || getPeerAeadSession(cleanUrl);
+    const hasWebCrypto = Boolean(globalThis.crypto?.subtle);
+
+    if (!hasWebCrypto && parsed.publicKey) {
+      throw new Error('当前环境缺少 WebCrypto 加密能力，已拒绝降级为明文配对');
     }
-    if (data.device_token) {
-      savePeerDeviceToken(data.device_token, data.server_name || resolvedServerName, cleanUrl);
+
+    if (hasWebCrypto && (!aeadSess || (usePin && !savedDevTok) || parsed.publicKey)) {
+      const kp = x25519GenerateKeypair();
+      const cliNonceBytes = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(cliNonceBytes);
+      const clientNonce = b64uEncodeBytes(cliNonceBytes);
+      const exRes = await fetch(`${cleanUrl}/api/sync/pair/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(usePin ? { 'X-Sync-Pin': usePin } : {}) },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          device_id: devIdent.deviceId,
+          device_name: effDevName,
+          pin: usePin,
+          client_public_key: kp.publicKeyB64u,
+          client_nonce: clientNonce,
+          protocol_version: RELAY_PROTOCOL_VERSION,
+        }),
+      });
+      if (exRes.ok) {
+        const ex = await exRes.json();
+        if (parsed.publicKey && ex.host_public_key && ex.host_public_key !== parsed.publicKey) {
+          throw new Error('电脑端公钥指纹与二维码不匹配，已中止配对以防中间人攻击');
+        }
+        const sessionKey = await deriveAeadSessionKey({
+          localPrivateKey: kp.privateKey,
+          peerPublicKeyB64u: ex.host_public_key,
+          clientNonce,
+          serverNonce: ex.server_nonce,
+          hostDeviceId: ex.host_device_id,
+          peerDeviceId: ex.device_id || devIdent.deviceId,
+        });
+        activeTok = ex.device_token || activeTok;
+        if (activeTok) savePeerDeviceToken(activeTok, ex.server_name || resolvedServerName, cleanUrl);
+        aeadSess = {
+          sessionKeyB64u: b64uEncodeBytes(sessionKey),
+          hostDeviceId: ex.host_device_id,
+          keyId: ex.key_id,
+          txSeq: 0,
+          rxSeq: 0,
+        };
+        savePeerAeadSession(aeadSess, ex.server_name || resolvedServerName, cleanUrl);
+      } else if (exRes.status === 404 && !parsed.publicKey) {
+        // 仅当目标为不支持 /pair/exchange 的旧版后端且非扫码加密配对时允许兼容回退
+        legacyFallbackAllowed = true;
+      } else {
+        const errObj = await exRes.json().catch(() => ({}));
+        throw new Error(sanitizeNoLanIp(errObj.detail || `配对密钥协商失败 (HTTP ${exRes.status})`));
+      }
+    }
+
+    if (hasWebCrypto && aeadSess?.sessionKeyB64u && aeadSess?.hostDeviceId && activeTok) {
+      const opened = await _postEncryptedEnvelope(cleanUrl, {
+        action: 'lan_sync',
+        payload: syncPayload,
+        serverName: resolvedServerName,
+        deviceId: devIdent.deviceId,
+        deviceToken: activeTok,
+        aeadSession: aeadSess,
+        signal: ctrl.signal,
+      });
+      data = opened?.result || {};
+      usedAead = true;
+    }
+
+    if (!usedAead) {
+      if (!legacyFallbackAllowed && parsed.publicKey) {
+        throw new Error('端到端加密通道未就绪，已拒绝降级为明文同步');
+      }
+      const res = await fetch(`${cleanUrl}/api/sync/lan-sync`, {
+        method: 'POST',
+        headers,
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          device_id: devIdent.deviceId,
+          device_name: effDevName,
+          device_token: savedDevTok,
+          pin: usePin,
+          ...syncPayload,
+        }),
+      });
+      data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 401 && savedDevTok) {
+          clearPeerDeviceTokens(resolvedServerName, cleanUrl);
+          clearPeerAeadSession(resolvedServerName, cleanUrl);
+        }
+        throw new Error(sanitizeNoLanIp(data.detail || `和电脑同步没成功 (HTTP ${res.status})`));
+      }
+      if (data.device_token) {
+        savePeerDeviceToken(data.device_token, data.server_name || resolvedServerName, cleanUrl);
+      }
     }
     clearOutbox();
 
@@ -1014,17 +1465,87 @@ export async function connectAndSyncLan(targetInput, { deviceName = '', pin = ''
       mode: 'lan',
       lanUrl: cleanUrl,
       accountEndpoint: cleanUrl,
-      serverName: data.server_name || resolvedServerName,
+      serverName: sanitizeNoLanIp(data.server_name || resolvedServerName),
       conflicts: data.conflicts || [],
     });
-    return { ...data, url: cleanUrl, counts, serverName: data.server_name || resolvedServerName, linkPolicy: effPolicy };
+    return {
+      ...data,
+      aead: usedAead,
+      url: cleanUrl,
+      counts,
+      serverName: sanitizeNoLanIp(data.server_name || resolvedServerName),
+      linkPolicy: effPolicy,
+    };
   } catch (e) {
-    const msg = e?.name === 'AbortError' ? '同步超时了，看看 Wi-Fi 信号稳不稳再试一下' : e?.message || '和电脑同步没成功';
+    const rawMsg = e?.name === 'AbortError' ? '同步超时了，看看 Wi-Fi 信号稳不稳再试一下' : e?.message || '和电脑同步没成功';
+    const msg = sanitizeNoLanIp(rawMsg);
     saveMeta({ status: 'error', lastError: msg });
     throw new Error(msg);
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function _postEncryptedEnvelope(
+  cleanUrl,
+  { action, payload = {}, serverName = '', deviceId = '', deviceToken = '', aeadSession = null, signal = undefined }
+) {
+  const devIdent = deviceId ? { deviceId } : getLocalDeviceIdentity();
+  const sess = aeadSession || getPeerAeadSession(serverName) || getPeerAeadSession(cleanUrl);
+  const tok = deviceToken || getPeerDeviceToken(serverName) || getPeerDeviceToken(cleanUrl);
+  if (!sess?.sessionKeyB64u || !sess?.hostDeviceId || !tok) {
+    throw new Error('尚未完成扫码密钥协商，请重新扫码配对');
+  }
+  const nextTxSeq = Number(sess.txSeq || 0) + 1;
+  // 先持久化已分配的 txSeq 再发包，防止响应丢包时下次重用旧序号触发 replay_seq 死锁
+  savePeerAeadSession({ ...sess, txSeq: nextTxSeq }, serverName, cleanUrl);
+
+  const envReq = await sealAeadEnvelope(
+    { action, payload },
+    {
+      sessionKey: sess.sessionKeyB64u,
+      senderDeviceId: devIdent.deviceId,
+      targetDeviceId: sess.hostDeviceId,
+      seq: nextTxSeq,
+    }
+  );
+  const res = await fetch(`${cleanUrl}/api/sync/envelope`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Device-Token': tok },
+    ...(signal ? { signal } : {}),
+    body: JSON.stringify(envReq),
+  });
+  const envData = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearPeerDeviceTokens(serverName, cleanUrl);
+      clearPeerAeadSession(serverName, cleanUrl);
+    }
+    throw new Error(sanitizeNoLanIp(envData.detail || `加密信封通道请求失败 (HTTP ${res.status})`));
+  }
+  const opened = await openAeadEnvelope(envData, {
+    sessionKey: sess.sessionKeyB64u,
+    expectedSenderDeviceId: sess.hostDeviceId,
+    expectedTargetDeviceId: devIdent.deviceId,
+    minSeq: Number(sess.rxSeq || 0) + 1,
+  });
+  savePeerAeadSession(
+    { ...sess, txSeq: nextTxSeq, rxSeq: Number(envData.header?.seq || Number(sess.rxSeq || 0) + 1) },
+    opened?.result?.server_name || serverName,
+    cleanUrl
+  );
+  return opened;
+}
+
+export async function sendEncryptedRemoteAction(action, payload = {}, { targetUrl = '' } = {}) {
+  const meta = loadMeta();
+  const cleanUrl = normalizeBaseUrl(targetUrl || meta.lanUrl || getApiBase() || '');
+  if (!cleanUrl) throw new Error('请先扫码配对电脑后再发起加密远控请求');
+  return await _postEncryptedEnvelope(cleanUrl, {
+    action,
+    payload,
+    serverName: meta.serverName || '',
+  });
 }
 
 export async function autoDiscoverAndSyncLan({ onProgress, deviceName = '', pin = '' } = {}) {
@@ -1053,11 +1574,22 @@ export function getMobileCloudSyncConfig() {
     namespace: cfg.namespace || 'default',
     table_name: cfg.table_name || 'knowweave_sync',
     username: cfg.username || '',
+    encrypt_envelope: Boolean(cfg.encrypt_envelope),
     has_secret: Boolean(nativeSecretGet('sync_cloud_secret')),
+    has_e2e_passphrase: Boolean(nativeSecretGet('sync_cloud_e2e_passphrase')),
   };
 }
 
-export function saveMobileCloudSyncConfig({ provider, endpoint_url, namespace, table_name, username, secret } = {}) {
+export function saveMobileCloudSyncConfig({
+  provider,
+  endpoint_url,
+  namespace,
+  table_name,
+  username,
+  secret,
+  encrypt_envelope,
+  e2e_passphrase,
+} = {}) {
   const cleanUrl = String(endpoint_url || '').trim().replace(/\/+$/, '');
   const clean = {
     provider: ['supabase', 'turso', 'webdav', 'rest_kv'].includes(provider) ? provider : 'webdav',
@@ -1065,6 +1597,7 @@ export function saveMobileCloudSyncConfig({ provider, endpoint_url, namespace, t
     namespace: String(namespace || 'default').trim().slice(0, 64) || 'default',
     table_name: String(table_name || 'knowweave_sync').trim().replace(/[^A-Za-z0-9_]/g, '') || 'knowweave_sync',
     username: String(username || '').trim().slice(0, 120),
+    encrypt_envelope: Boolean(encrypt_envelope),
   };
   try {
     const s = JSON.stringify(clean);
@@ -1074,7 +1607,65 @@ export function saveMobileCloudSyncConfig({ provider, endpoint_url, namespace, t
   if (secret !== undefined && String(secret).trim()) {
     nativeSecretSet('sync_cloud_secret', String(secret).trim());
   }
+  if (e2e_passphrase !== undefined && String(e2e_passphrase).trim()) {
+    if (String(e2e_passphrase).trim().length < 6) {
+      throw new Error('端到端加密口令至少需要 6 位字符');
+    }
+    nativeSecretSet('sync_cloud_e2e_passphrase', String(e2e_passphrase).trim());
+  }
   return getMobileCloudSyncConfig();
+}
+
+async function _wrapMobileCloudPayloadIfEncrypted(cfg, bundle) {
+  if (!cfg?.encrypt_envelope) return bundle;
+  const ns = cfg.namespace || 'default';
+  const pass = nativeSecretGet('sync_cloud_e2e_passphrase') || '';
+  if (!pass) throw new Error('已启用云端 AEAD 端到端加密信封，请先设置至少 6 位的端到端加密口令');
+  const key = await derivePassphraseAeadKey(pass, ns);
+  const devIdent = getLocalDeviceIdentity();
+  const meta = loadMeta();
+  const nextSeq = Number(meta.cloudEnvSeq || 0) + 1;
+  saveMeta({ cloudEnvSeq: nextSeq });
+  return await sealAeadEnvelope(
+    { bundle },
+    {
+      sessionKey: key,
+      senderDeviceId: devIdent.deviceId,
+      targetDeviceId: `cloud:${ns}`,
+      seq: nextSeq,
+    }
+  );
+}
+
+async function _unwrapMobileCloudPayloadIfEncrypted(cfg, obj) {
+  if (!obj || typeof obj !== 'object') {
+    if (cfg?.encrypt_envelope) throw new Error('已启用云端 AEAD 端到端加密信封，远端返回了无效载荷');
+    return null;
+  }
+  const isEnv = Boolean(obj.header && obj.header.protocol_version === RELAY_PROTOCOL_VERSION);
+  if (!isEnv) {
+    if (cfg?.encrypt_envelope) {
+      throw new Error('已启用云端 AEAD 端到端加密信封，已拒绝未加密或协议头被篡改的远端载荷');
+    }
+    return obj;
+  }
+  const ns = cfg?.namespace || 'default';
+  const pass = nativeSecretGet('sync_cloud_e2e_passphrase') || '';
+  if (!pass) throw new Error('远端云同步包已启用端到端 AEAD 加密，请先填写端到端加密口令');
+  const key = await derivePassphraseAeadKey(pass, ns);
+  const meta = loadMeta();
+  const minSeq = Math.max(1, Number((meta.cloudLastRxSeqByNs || {})[ns] || 0));
+  const opened = await openAeadEnvelope(obj, {
+    sessionKey: key,
+    expectedTargetDeviceId: `cloud:${ns}`,
+    minSeq,
+    enforceTtl: false,
+  });
+  const accSeq = Number(obj.header?.seq || 1);
+  if (accSeq > Number((meta.cloudLastRxSeqByNs || {})[ns] || 0)) {
+    saveMeta({ cloudLastRxSeqByNs: { ...(meta.cloudLastRxSeqByNs || {}), [ns]: accSeq } });
+  }
+  return opened?.bundle && typeof opened.bundle === 'object' ? opened.bundle : opened;
 }
 
 function encodeBasicAuth(user, pass) {
@@ -1099,7 +1690,8 @@ async function mobileCloudPull(cfg, secret) {
     if (!r.ok) throw new Error(`Supabase 读取失败 (HTTP ${r.status})`);
     const rows = JSON.parse(r.text || '[]');
     if (Array.isArray(rows) && rows[0]?.bundle_json) {
-      return typeof rows[0].bundle_json === 'string' ? JSON.parse(rows[0].bundle_json) : rows[0].bundle_json;
+      const parsed = typeof rows[0].bundle_json === 'string' ? JSON.parse(rows[0].bundle_json) : rows[0].bundle_json;
+      return await _unwrapMobileCloudPayloadIfEncrypted(cfg, parsed);
     }
     return null;
   }
@@ -1118,7 +1710,7 @@ async function mobileCloudPull(cfg, secret) {
     if (!r.ok) throw new Error(`Turso 读取失败 (HTTP ${r.status})`);
     const res = JSON.parse(r.text || '{}');
     const rows = res?.results?.[1]?.response?.result?.rows || [];
-    if (rows?.[0]?.[0]?.value) return JSON.parse(rows[0][0].value);
+    if (rows?.[0]?.[0]?.value) return await _unwrapMobileCloudPayloadIfEncrypted(cfg, JSON.parse(rows[0][0].value));
     return null;
   }
 
@@ -1127,7 +1719,7 @@ async function mobileCloudPull(cfg, secret) {
     const r = await nativeSafeFetch({ url: `${url}/${encodeURIComponent(ns)}.kwdb.json`, method: 'GET', headers });
     if (r.status === 404) return null;
     if (!r.ok) throw new Error(`WebDAV 读取失败 (HTTP ${r.status})`);
-    return r.text ? JSON.parse(r.text) : null;
+    return r.text ? await _unwrapMobileCloudPayloadIfEncrypted(cfg, JSON.parse(r.text)) : null;
   }
 
   // rest_kv
@@ -1136,8 +1728,8 @@ async function mobileCloudPull(cfg, secret) {
   if (r.status === 404) return null;
   if (!r.ok) throw new Error(`REST 云端读取失败 (HTTP ${r.status})`);
   const data = JSON.parse(r.text || '{}');
-  if (typeof data?.result === 'string') return JSON.parse(data.result);
-  return data?.bundle || data;
+  const rawObj = typeof data?.result === 'string' ? JSON.parse(data.result) : data?.bundle || data;
+  return await _unwrapMobileCloudPayloadIfEncrypted(cfg, rawObj);
 }
 
 async function mobileCloudPush(cfg, secret, bundle) {
@@ -1146,7 +1738,8 @@ async function mobileCloudPush(cfg, secret, bundle) {
   const ns = cfg.namespace || 'default';
   const tbl = cfg.table_name || 'knowweave_sync';
   const now = new Date().toISOString();
-  const bundleStr = JSON.stringify(bundle);
+  const wireObj = await _wrapMobileCloudPayloadIfEncrypted(cfg, bundle);
+  const bundleStr = JSON.stringify(wireObj);
 
   if (prov === 'supabase') {
     const headers = {
@@ -1158,7 +1751,7 @@ async function mobileCloudPush(cfg, secret, bundle) {
       url: `${url}/rest/v1/${encodeURIComponent(tbl)}`,
       method: 'POST',
       headers,
-      body: JSON.stringify({ id: ns, bundle_json: bundle, updated_at: now }),
+      body: JSON.stringify({ id: ns, bundle_json: wireObj, updated_at: now }),
     });
     if (!r.ok) throw new Error(`Supabase 写入失败 (HTTP ${r.status})`);
     return;
@@ -1421,9 +2014,10 @@ export async function registerOrLoginAccount({ action = 'login', username, passw
   }
   const effName = deviceName || getLocalDeviceIdentity().deviceName;
   const path = action === 'register' ? '/api/sync/account/register' : '/api/sync/account/login';
+  const pairedTok = getPeerDeviceToken(loadMeta().serverName || base) || getPeerDeviceToken(base);
   const res = await fetch(`${base || ''}${path}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(pairedTok ? { 'X-Device-Token': pairedTok } : {}) },
     body: JSON.stringify({ username: String(username || '').trim(), password: String(password || ''), device_name: effName }),
   });
   const data = await res.json().catch(() => ({}));

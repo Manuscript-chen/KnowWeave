@@ -43,9 +43,13 @@ async def lifespan(_app):
                 log.debug("空闲记忆整理跳过", exc_info=True)
 
     task = asyncio.create_task(_idle_memory_consolidator())
+    from . import mdns_discovery, sync_crypto
+    sync_crypto.install_log_ip_redaction()
+    mdns_discovery.start_mdns_advertiser()
     try:
         yield
     finally:
+        mdns_discovery.stop_mdns_advertiser()
         task.cancel()
         try:
             await task
@@ -72,6 +76,10 @@ _SENSITIVE_LOCAL_PREFIXES = (
     "/api/sync/rotate-pin",
     "/api/sync/pin-policy",
     "/api/sync/resolve-conflict",
+    "/api/sync/devices",
+)
+_PAIRED_OR_LOCAL_PREFIXES = (
+    "/api/sync/account/register",
 )
 
 app = FastAPI(title="知络 KnowWeave API", version=config.APP_VERSION, lifespan=lifespan)
@@ -84,17 +92,29 @@ app.add_middleware(
 )
 
 
+def _is_loopback_client(request) -> bool:
+    from . import sync_crypto
+    return sync_crypto.is_loopback_request(request)
+
+
 @app.middleware("http")
 async def _guard_sensitive_local_origins(request, call_next):
     origin = (request.headers.get("origin") or "").strip()
     path = request.url.path
-    if origin and any(path.startswith(pfx) for pfx in _SENSITIVE_LOCAL_PREFIXES):
+    is_sensitive_local = any(path.startswith(pfx) for pfx in _SENSITIVE_LOCAL_PREFIXES)
+    is_paired_or_local = any(path.startswith(pfx) for pfx in _PAIRED_OR_LOCAL_PREFIXES)
+    if origin and (is_sensitive_local or is_paired_or_local):
         if not _ALLOWED_ORIGIN_RE.match(origin):
             return JSONResponse(status_code=403, content={"detail": "拒绝来自非受信任站点的本地执行请求"})
-    if any(path.startswith(pfx) for pfx in _SENSITIVE_LOCAL_PREFIXES):
-        host = (request.client.host if request.client else "") or ""
-        if host not in ("", "127.0.0.1", "::1", "localhost", "testclient"):
+    if is_sensitive_local:
+        if not _is_loopback_client(request):
             return JSONResponse(status_code=403, content={"detail": "此操作仅限本机客户端执行"})
+    elif is_paired_or_local and not _is_loopback_client(request):
+        from .api import sync as _sync_api
+        dev_tok = (request.headers.get("x-device-token") or "").strip()
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        if not _sync_api._paired_device_from_headers(dev_tok, auth_hdr):
+            return JSONResponse(status_code=403, content={"detail": "仅允许本机或已配对授权设备注册学习账号"})
     return await call_next(request)
 
 
