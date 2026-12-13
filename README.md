@@ -42,7 +42,7 @@ backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --hos
 - **定位与安全互联**：
   1. **轻量随身端 + 离线直连**：支持断网学习复习、独立云端模型提问与手标进度；
   2. **配对全能远程终端（同 Wi-Fi mDNS 自动发现 / 扫码配对 / 自建穿透）**：桌面默认处于可配对状态，扫码验证后双方建立**应用层端到端加密信封通道**，自动双向互转数据库并开放白名单桌面设置调整及防爆沙箱教学代码运行（严禁传输明文 API 密钥或任意主机命令；WebDAV 家用 NAS 私网连接采用显式开关校验；**官方公网中继服务端作为独立外部后端工程另行立项**；不再提供过时的 USB `adb reverse` 模式）。
-- **改前端后打包同步**：运行 `mobile\build_apk.bat`（自动同步 `frontend/` 至 `mobile/www/` 并触发 SHA-256 一致性校验）。
+- **改前端后打包同步**：运行 `mobile\build_apk.bat`（自动同步 `frontend/` 至 `mobile/www/` 并构建 APK；`frontend/` ↔ `mobile/www/` SHA-256 零漂移校验由 `scripts/preflight.py` Layer 3B 执行，可用 `--check-only` 做只读核验）。
 
 ## 目录结构
 
@@ -54,7 +54,7 @@ docs/总架构与板块规划书.md             全站架构总纲与阶段 2–
 docs/adr/                              核心架构决策记录（ADR 0001–0008）
 docs/plans/00–21                       22 份专项规划、参数字典与历史台账
 docs/tickets/                          26 张垂直切片与 Expand–Contract 工单（01–26）
-scripts/preflight.py                   零端口冲突四层发版预检总门禁（支持 --fast 极速内循环）
+scripts/preflight.py                   零端口冲突四层发版预检总门禁（支持 --fast 极速内循环与 --check-only 只读核验）
 .githooks/ & .github/workflows/        本地 pre-commit 极速钩子与 GitHub Actions 四层 CI 门禁
 backend/                               Python 3.13 + FastAPI（11 路由域）+ C++17 kw_accel + 隔离 pytest 回归套件与 Harness eval_suite
 frontend/                              零构建原生 ES Modules + 原生 CSS @layer（frontend/css/tokens.css）+ WebGL2 + WASM
@@ -86,8 +86,9 @@ git config core.hooksPath .githooks
 2. **开发内循环（极速门禁 `--fast`）与发版前全量四层门禁**（与 `.github/workflows/preflight.yml` CI 执行完全一致的单一命令，自动隔离临时库、绝不触碰端口 `8765`/`8767`）：
 
 ```powershell
-# 极速内循环（Layers 1A / 2 / 3）
+# 极速内循环（Layers 1A / 2 / 3；加 --check-only 可只读核验 mobile/www SHA-256 不修改工作树）
 backend\.venv\Scripts\python.exe scripts\preflight.py --fast
+backend\.venv\Scripts\python.exe scripts\preflight.py --fast --check-only
 
 # 全量四层发版门禁（追加 Layer 1B 全量隔离 pytest + Layer 4 桌面/手机双视口无头浏览器冒烟）
 backend\.venv\Scripts\python.exe scripts\preflight.py

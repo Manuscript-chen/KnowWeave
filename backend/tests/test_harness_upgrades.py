@@ -78,15 +78,18 @@ def test_parallel_readonly_tools_and_timeout_guard(monkeypatch):
     """验证连续只读工具自动并发执行且保序，以及单工具超时熔断。"""
     seed.seed()
     started_at: list[float] = []
+    finished_at: list[float] = []
 
     async def slow_ro_1(args, ctx):
         started_at.append(time.perf_counter())
         await asyncio.sleep(0.14)
+        finished_at.append(time.perf_counter())
         return "RO_RESULT_1"
 
     async def slow_ro_2(args, ctx):
         started_at.append(time.perf_counter())
         await asyncio.sleep(0.14)
+        finished_at.append(time.perf_counter())
         return "RO_RESULT_2"
 
     monkeypatch.setitem(
@@ -117,19 +120,16 @@ def test_parallel_readonly_tools_and_timeout_guard(monkeypatch):
     monkeypatch.setattr(agent, "llm_for", lambda *a, **kw: fake_llm)
 
     sess = sessions.create_session("parallel_test", mode="chat")
-    t0 = time.perf_counter()
 
     async def _run():
         return [ev async for ev in agent.run_turn(sess["id"], "同时查笔记和知识库")]
 
     evs = asyncio.run(_run())
-    elapsed = time.perf_counter() - t0
     sessions.delete_session(sess["id"])
 
-    # 两个各睡 0.14s 的只读工具并发执行，启动时间差应极小且保持结果顺序
-    assert len(started_at) == 2
-    assert abs(started_at[1] - started_at[0]) < 0.08
-    assert elapsed < 1.2
+    # 两个各睡 0.14s 的只读工具并发执行，区间必须重叠（max(started_at) < min(finished_at)）且保持结果顺序
+    assert len(started_at) == 2 and len(finished_at) == 2
+    assert max(started_at) < min(finished_at), f"Expected overlapping concurrent execution: start={started_at} finish={finished_at}"
     tool_results = [e for e in evs if e.get("type") == "tool_result"]
     assert [e["id"] for e in tool_results] == ["tc_1", "tc_2"]
     assert tool_results[0]["result"] == "RO_RESULT_1"

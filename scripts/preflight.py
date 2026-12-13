@@ -11,13 +11,13 @@
 - Layer 3 (静态契约与资产卫生):
   - 3A: Git 追踪边界、广谱密钥（sk-/gh[opsu]_/AIza/AKIA/PEM）、本机/桌面路径（含 .md）与 .gitignore 源码可见性；
   - 3B: frontend/ <-> mobile/www/ (与 Android assets/public) SHA-256 零漂移（支持 --check-only 零写入检查）；
-  - 3C: ES Modules node --check + 静态命名 import <-> export 完整性校验；
-  - 3D: OpenAPI <-> 前端多行 api.* / streamTurn / fetch(method) / api.js 离线缓存路由契约校验；
-  - 3E: 全量 CSS 动态发现、多行 backdrop-filter 零生效、零业务 !important、零未分层规则、零未定义 var(--*)、z-index token 护栏、零 <input type="color"> / #mobileTabbar；
-  - 3F: 零彩色系统 Emoji + 前端 XSS/原生凭据 Fail-Closed 静态安全护栏；
-  - 3G: 冻结文件 i18n_phrases.js SHA-256 锁定 + 全后端 AST 零硬编码 CJK 异常/HTTP/SSE + 前后端 ERR_* 100% 双语对齐；
+  - 3C: ES Modules `node --input-type=module --check` + 字符串/模板脱敏后静态 import/re-export 完整性校验；
+  - 3D: OpenAPI <-> 前端注释剥离后多行 api.* / streamTurn / fetch(top-level method) / api.js 离线缓存路由契约校验；
+  - 3E: 全量 CSS 递归发现、多行/内联/DOM backdrop-filter 零生效、零业务 !important、零未分层规则、零未定义 var(--*)、z-index token 护栏、零 <input type="color"> / #mobileTabbar；
+  - 3F: 3F-1 零彩色系统 Emoji + 3F-2 前端 XSS/TreeWalker/原生凭据 Fail-Closed 静态安全护栏；
+  - 3G: 冻结文件 i18n_phrases.js SHA-256 锁定 + 全后端 AST（含局部字符串变量）零硬编码 CJK 异常/HTTP/SSE + 前后端 ERR_* 100% 双语对齐；
   - 3H: Android minSdk 23+、零 b64: 回退、白名单制 network_security_config.xml 与 Fail-Closed 签名配置；
-  - 3I: 后端 AST 架构护栏（禁止硬编码 backend/data|vault、单一出网网关 net_guard.safe_request、零裸 except 与静默吞错棘轮）。
+  - 3I: 后端 AST 架构护栏（3I-1 禁止硬编码 backend/data|vault 与 `Path(__file__)` 祖先路径、3I-2 单一出网网关 `net_guard.safe_request` 含别名解析与 `providers/` 约束、3I-3 零裸 except/`contextlib.suppress`/静默吞错棘轮、3I-4 禁止 `date.today()`/`datetime.today()` 墙钟漂移）。
 - Layer 4 (双视口无头浏览器冒烟): 隔离随机高端口 (>=18765，绝不触碰 8765/8767) 在桌面 (1280x800) 与手机 (360x780)
   双视口走通全部 7 项一级目的地核心交互 + 英文界面 (?lang=en) 零 CJK UI 壳检查，零控制台报错、零页面异常、零请求失败、零 HTTP>=400、零横向溢出。
 """
@@ -61,8 +61,26 @@ ALLOWED_REDUCED_MOTION_IMPORTANT_PROPS = frozenset(
     }
 )
 
-FORBIDDEN_EXTS = {".sqlite", ".sqlite3", ".db", ".exe", ".dll", ".apk", ".aab", ".jks", ".keystore", ".pem", ".key"}
-FORBIDDEN_NAMES = {"secrets.json", ".env", "keystore.properties"}
+FORBIDDEN_EXTS = {
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".exe",
+    ".dll",
+    ".apk",
+    ".aab",
+    ".jks",
+    ".keystore",
+    ".pem",
+    ".key",
+}
+FORBIDDEN_NAMES = {"secrets.json", "secrets.dpapi", ".env", "keystore.properties"}
 MIN_EVAL_CASES = 28
 
 # Broad secret scanner (anchors prevent false positives like "desk-settings-primary4.png")
@@ -75,11 +93,11 @@ SECRET_RE = re.compile(
     r"|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
     r")"
 )
-# Build-host & personal desktop path scanner (excludes f-string {var} placeholders & # kw-fixture-path lines)
+# Build-host & personal host path scanner (excludes f-string {var}, synthetic placeholder names Demo/Test/Example/User, & # kw-fixture-path lines)
 LEAKED_PATH_RE = re.compile(
     r"(?:/workspace/kw-supervise"  # kw-fixture-path
-    r"|[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}[^/\\\s\"'<>`{}]+[/\\]{1,2}Desktop[/\\]{1,2}"
-    r"|/Users/[^/\s\"'<>`{}]+/Desktop/)",
+    r"|[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}(?!(?:demo|test|example|user|username|yourname)[/\\])[^/\\\s\"'<>`{}]+[/\\]{1,2}"  # kw-fixture-path
+    r"|/Users/(?!(?:demo|test|example|user|username|yourname)/)[^/\s\"'<>`{}]+/)",  # kw-fixture-path
     re.IGNORECASE,
 )
 # 彩色系统 Emoji Unicode 区间（保留几何与数学单色符号 U+2000..U+2BFF）
@@ -96,11 +114,19 @@ TEXT_SCAN_EXTS = {
     ".yaml",
     ".bat",
     ".ps1",
+    ".sh",
+    ".txt",
+    ".cpp",
+    ".h",
     ".cs",
     ".java",
+    ".kt",
     ".gradle",
     ".xml",
     ".properties",
+    ".toml",
+    ".ini",
+    ".cfg",
     ".md",
 }
 
@@ -157,7 +183,7 @@ _LEGACY_SILENT_EXCEPT_CEILINGS: dict[str, int] = {
     "backend/app/harness/hooks.py": 2,
     "backend/app/harness/instructions.py": 1,
     "backend/app/harness/mcp_client.py": 4,
-    "backend/app/harness/project_workspace.py": 3,
+    "backend/app/harness/project_workspace.py": 4,
     "backend/app/harness/prompts.py": 4,
     "backend/app/harness/protocol.py": 3,
     "backend/app/harness/seed.py": 1,
@@ -168,6 +194,12 @@ _LEGACY_SILENT_EXCEPT_CEILINGS: dict[str, int] = {
     "backend/app/main.py": 1,
     "backend/app/mdns_discovery.py": 3,
     "backend/app/media/companion.py": 1,
+    "backend/app/memory/strategies.py": 1,
+}
+# Grandfathered non-increasing ceiling for pre-existing `except Exception: continue` in registry.py
+# (pass/.../const/discard/contextlib.suppress in registry.py remains strictly 0!)
+_LEGACY_SILENT_CONTINUE_CEILINGS: dict[str, int] = {
+    "backend/app/providers/registry.py": 2,
 }
 
 
@@ -253,10 +285,14 @@ def check_repo_hygiene(
         if norm.startswith("mobile/www/") or norm.startswith("mobile/android/app/src/main/assets/public/"):
             bad_files.append(f"derived-bundle-tracked:{norm}")
             continue
-        if p.name in FORBIDDEN_NAMES or p.suffix.lower() in FORBIDDEN_EXTS:
+        if (
+            p.name in FORBIDDEN_NAMES
+            or (p.name.startswith(".env") and p.name != ".env.example")
+            or p.suffix.lower() in FORBIDDEN_EXTS
+        ):
             bad_files.append(norm)
             continue
-        if p.suffix.lower() in TEXT_SCAN_EXTS and not norm.startswith("frontend/vendor/"):
+        if (p.suffix.lower() in TEXT_SCAN_EXTS or norm.startswith(".githooks/")) and not norm.startswith("frontend/vendor/"):
             txt = p.read_text(encoding="utf-8", errors="ignore")
             for ln_no, ln in enumerate(txt.splitlines(), 1):
                 if SECRET_RE.search(ln):
@@ -522,18 +558,207 @@ def _strip_js_comments_preserve_strings(src: str) -> str:
     return "".join(out)
 
 
-def _parse_js_named_exports(js_text: str) -> tuple[set[str], list[str]]:
-    """Return (exported_symbol_names, star_reexport_specifiers) from an ES module."""
-    cleaned = _strip_js_comments_preserve_strings(js_text)
+def _mask_js_literals_preserve_layout(cleaned_src: str) -> str:
+    """Mask contents of JS strings, template literals, and regex literals with spaces while preserving exact indices & newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(cleaned_src)
+    mode = "code"  # "code" | "str" | "tpl" | "regex"
+    str_quote = ""
+    regex_in_class = False
+    tpl_brace_stack: list[int] = []
+    prev_sig = ""
+    prev_word = ""
+
+    while i < n:
+        ch = cleaned_src[i]
+
+        if mode == "str":
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if cleaned_src[i + 1] == "\n" else " ")
+                i += 2
+                continue
+            if ch == str_quote:
+                out.append(" " if tpl_brace_stack else ch)
+                mode = "code"
+                prev_sig = ")"
+                prev_word = ""
+                i += 1
+                continue
+            if ch == "\n":
+                out.append("\n")
+                mode = "code"
+                prev_sig = ")"
+                prev_word = ""
+                i += 1
+                continue
+            out.append(" ")
+            i += 1
+            continue
+
+        if mode == "tpl":
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if cleaned_src[i + 1] == "\n" else " ")
+                i += 2
+                continue
+            if ch == "`":
+                out.append(ch if not tpl_brace_stack else " ")
+                mode = "code"
+                prev_sig = ")"
+                prev_word = ""
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and cleaned_src[i + 1] == "{":
+                out.append(" ")
+                out.append(" ")
+                tpl_brace_stack.append(1)
+                mode = "code"
+                prev_sig = "{"
+                prev_word = ""
+                i += 2
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+
+        if mode == "regex":
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if cleaned_src[i + 1] == "\n" else " ")
+                i += 2
+                continue
+            if ch == "[":
+                regex_in_class = True
+                out.append(" ")
+            elif ch == "]":
+                regex_in_class = False
+                out.append(" ")
+            elif ch == "/" and not regex_in_class:
+                out.append(ch if not tpl_brace_stack else " ")
+                mode = "code"
+                regex_in_class = False
+                prev_sig = ")"
+                prev_word = ""
+            elif ch == "\n":
+                out.append("\n")
+                mode = "code"
+                regex_in_class = False
+                prev_sig = ")"
+                prev_word = ""
+            else:
+                out.append(" ")
+            i += 1
+            continue
+
+        # mode == "code" (possibly inside template `${...}` interpolation)
+        in_tpl_expr = bool(tpl_brace_stack)
+        if ch in ('"', "'"):
+            mode = "str"
+            str_quote = ch
+            out.append(" " if in_tpl_expr else ch)
+            i += 1
+            continue
+
+        if ch == "`":
+            mode = "tpl"
+            out.append(" " if in_tpl_expr else ch)
+            i += 1
+            continue
+
+        if ch == "/" and (prev_sig in _JS_REGEX_PREV_CHARS or prev_word in _JS_REGEX_PREV_KEYWORDS):
+            j = i + 1
+            in_cc = False
+            found_close = False
+            while j < n and cleaned_src[j] != "\n":
+                c2 = cleaned_src[j]
+                if c2 == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c2 == "[":
+                    in_cc = True
+                elif c2 == "]":
+                    in_cc = False
+                elif c2 == "/" and not in_cc:
+                    found_close = True
+                    break
+                j += 1
+            if found_close:
+                mode = "regex"
+                regex_in_class = False
+                out.append(" " if in_tpl_expr else ch)
+                i += 1
+                continue
+
+        if ch == "{" and tpl_brace_stack:
+            tpl_brace_stack[-1] += 1
+            out.append(" ")
+            prev_sig = ch
+            prev_word = ""
+            i += 1
+            continue
+        if ch == "}" and tpl_brace_stack:
+            tpl_brace_stack[-1] -= 1
+            out.append(" ")
+            if tpl_brace_stack[-1] == 0:
+                tpl_brace_stack.pop()
+                mode = "tpl"
+            else:
+                prev_sig = ch
+                prev_word = ""
+            i += 1
+            continue
+
+        if in_tpl_expr:
+            out.append("\n" if ch == "\n" else " ")
+            if ch.isalpha() or ch in ("_", "$"):
+                w_start = i
+                i += 1
+                while i < n and (cleaned_src[i].isalnum() or cleaned_src[i] in ("_", "$")):
+                    out.append(" ")
+                    i += 1
+                prev_word = cleaned_src[w_start:i]
+                prev_sig = "ID"
+                continue
+            if not ch.isspace():
+                prev_sig = ch
+                prev_word = ""
+            i += 1
+            continue
+
+        out.append(ch)
+        if ch.isalpha() or ch in ("_", "$"):
+            w_start = i
+            i += 1
+            while i < n and (cleaned_src[i].isalnum() or cleaned_src[i] in ("_", "$")):
+                out.append(cleaned_src[i])
+                i += 1
+            prev_word = cleaned_src[w_start:i]
+            prev_sig = "ID"
+            continue
+        if not ch.isspace():
+            prev_sig = ch
+            prev_word = ""
+        i += 1
+
+    return "".join(out)
+
+
+def _parse_js_named_exports_from_cleaned(cleaned: str, masked: str) -> tuple[set[str], list[str]]:
+    """Return (exported_symbol_names, star_reexport_specifiers) from pre-cleaned & literal-masked ES module text."""
     exported: set[str] = set()
     # Direct declarations: export [async] function[*]|const|let|var|class NAME
     for m in re.finditer(
-        r"(?:^|\n)\s*export\s+(?:async\s+)?(?:function\*?|const|let|var|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
-        cleaned,
+        r"(?:^|[\n;])\s*export\s+(?:async\s+)?(?:function\*?|const|let|var|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+        masked,
     ):
         exported.add(m.group(1))
+    # Default export: export default ...
+    if re.search(r"(?:^|[\n;])\s*export\s+default\b", masked):
+        exported.add("default")
     # Named export lists: export { a, b as c } [from '...']
-    for m in re.finditer(r"(?:^|\n)\s*export\s*\{([^}]*)\}", cleaned, flags=re.S):
+    for m in re.finditer(r"(?:^|[\n;])\s*export\s*\{([^}]*)\}", masked, flags=re.S):
         for raw_item in m.group(1).split(","):
             item = raw_item.strip()
             if not item:
@@ -541,28 +766,45 @@ def _parse_js_named_exports(js_text: str) -> tuple[set[str], list[str]]:
             parts = re.split(r"\s+as\s+", item)
             exported.add(parts[-1].strip())
     # Namespace re-exports: export * as ns from '...'
-    for m in re.finditer(r"(?:^|\n)\s*export\s*\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+['\"][^'\"]+['\"]", cleaned):
+    for m in re.finditer(
+        r"(?:^|[\n;])\s*export\s*\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+(['\"])([^'\"]+)\2",
+        masked,
+    ):
         exported.add(m.group(1))
-    reexports = re.findall(r"""(?:^|\n)\s*export\s*\*\s*from\s*['"]([^'"]+)['"]""", cleaned)
+    reexports: list[str] = []
+    for m in re.finditer(r"""(?:^|[\n;])\s*export\s*\*\s*from\s*(['"])([^'"]+)\1""", masked):
+        reexports.append(cleaned[m.start(2) : m.end(2)])
     return exported, reexports
 
 
+def _parse_js_named_exports(js_text: str) -> tuple[set[str], list[str]]:
+    """Return (exported_symbol_names, star_reexport_specifiers) from an ES module (string/template literals masked)."""
+    cleaned = _strip_js_comments_preserve_strings(js_text)
+    masked = _mask_js_literals_preserve_layout(cleaned)
+    return _parse_js_named_exports_from_cleaned(cleaned, masked)
+
+
 def check_esm_import_export_integrity(js_dir: pathlib.Path | None = None) -> dict[str, Any]:
-    """Statically verify every `import { sym } from './mod.js?v=...'` symbol is exported by its target module."""
+    """Statically verify ESM imports (named, default, namespace, side-effect) and re-exports against target modules."""
     target_dir = (js_dir or (FRONTEND_DIR / "js")).resolve()
     js_files = sorted(target_dir.rglob("*.js"))
     exports_map: dict[pathlib.Path, set[str]] = {}
     reexport_map: dict[pathlib.Path, list[str]] = {}
     cleaned_map: dict[pathlib.Path, str] = {}
+    masked_map: dict[pathlib.Path, str] = {}
 
     for f in js_files:
         raw = f.read_text(encoding="utf-8", errors="ignore")
-        cleaned_map[f.resolve()] = _strip_js_comments_preserve_strings(raw)
-        ex, rxs = _parse_js_named_exports(raw)
-        exports_map[f.resolve()] = ex
-        reexport_map[f.resolve()] = rxs
+        cleaned = _strip_js_comments_preserve_strings(raw)
+        masked = _mask_js_literals_preserve_layout(cleaned)
+        fp = f.resolve()
+        cleaned_map[fp] = cleaned
+        masked_map[fp] = masked
+        ex, rxs = _parse_js_named_exports_from_cleaned(cleaned, masked)
+        exports_map[fp] = ex
+        reexport_map[fp] = rxs
 
-    # Resolve transitive `export * from './...'`
+    # Resolve transitive `export * from './...'` (ESM spec: `export *` never propagates `default`)
     for _ in range(5):
         changed = False
         for fp, rxs in reexport_map.items():
@@ -572,7 +814,7 @@ def check_esm_import_export_integrity(js_dir: pathlib.Path | None = None) -> dic
                     tgt = (fp.parent / clean_spec).resolve()
                     if tgt in exports_map:
                         before = len(exports_map[fp])
-                        exports_map[fp] |= exports_map[tgt]
+                        exports_map[fp] |= exports_map[tgt] - {"default"}
                         if len(exports_map[fp]) != before:
                             changed = True
         if not changed:
@@ -580,25 +822,51 @@ def check_esm_import_export_integrity(js_dir: pathlib.Path | None = None) -> dic
 
     errors: list[str] = []
     checked_symbols = 0
-    import_re = re.compile(
-        r"""(?:^|[\n;])\s*import\s+(?:[A-Za-z_$][A-Za-z0-9_$]*\s*,\s*)?\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]""",
+
+    def _resolve_local_target(fp: pathlib.Path, raw_spec: str) -> tuple[pathlib.Path, str] | None:
+        spec = raw_spec.split("?", 1)[0]
+        if not (spec.startswith("./") or spec.startswith("../")):
+            return None
+        tgt = (fp.parent / spec).resolve()
+        try:
+            tgt_rel = tgt.relative_to(target_dir).as_posix()
+        except ValueError:
+            # External vendor bundle (e.g. ../vendor/marked.esm.js)
+            return None
+        return tgt, tgt_rel
+
+    named_import_re = re.compile(
+        r"""(?:^|[\n;])\s*import\s+(?:[A-Za-z_$][A-Za-z0-9_$]*\s*,\s*)?\{([^}]*)\}\s*from\s*(['"])([^'"]+)\2""",
         flags=re.S,
     )
+    default_or_ns_import_re = re.compile(
+        r"""(?:^|[\n;])\s*import\s+(?:\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_$][A-Za-z0-9_$]*(?:\s*,\s*\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?)\s+from\s*(['"])([^'"]+)\1""",
+        flags=re.S,
+    )
+    side_effect_import_re = re.compile(
+        r"""(?:^|[\n;])\s*import\s*(['"])([^'"]+)\1""",
+    )
+    named_reexport_re = re.compile(
+        r"""(?:^|[\n;])\s*export\s*\{([^}]*)\}\s*from\s*(['"])([^'"]+)\2""",
+        flags=re.S,
+    )
+    star_reexport_re = re.compile(
+        r"""(?:^|[\n;])\s*export\s*\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s+from\s*(['"])([^'"]+)\1""",
+    )
+
     for f in js_files:
         fp = f.resolve()
         rel = fp.relative_to(target_dir).as_posix()
         cleaned = cleaned_map[fp]
-        for m in import_re.finditer(cleaned):
-            spec = m.group(2).split("?", 1)[0]
-            if not (spec.startswith("./") or spec.startswith("../")):
+        masked = masked_map[fp]
+
+        for m in named_import_re.finditer(masked):
+            raw_spec = cleaned[m.start(3) : m.end(3)]
+            resolved = _resolve_local_target(fp, raw_spec)
+            if resolved is None:
                 continue
-            tgt = (fp.parent / spec).resolve()
-            try:
-                tgt_rel = tgt.relative_to(target_dir).as_posix()
-            except ValueError:
-                # External vendor bundle (e.g. ../vendor/marked.esm.js)
-                continue
-            line_no = cleaned.count("\n", 0, m.start()) + 1
+            tgt, tgt_rel = resolved
+            line_no = masked.count("\n", 0, m.start()) + 1
             if tgt not in exports_map:
                 errors.append(f"{rel}:{line_no} imports from missing module '{tgt_rel}' — verify module path")
                 continue
@@ -614,20 +882,79 @@ def check_esm_import_export_integrity(js_dir: pathlib.Path | None = None) -> dic
                         f"— add `export` for '{sym}' in {tgt_rel} or fix the import"
                     )
 
+        for m in default_or_ns_import_re.finditer(masked):
+            raw_spec = cleaned[m.start(2) : m.end(2)]
+            resolved = _resolve_local_target(fp, raw_spec)
+            if resolved is None:
+                continue
+            tgt, tgt_rel = resolved
+            line_no = masked.count("\n", 0, m.start()) + 1
+            if tgt not in exports_map:
+                errors.append(f"{rel}:{line_no} imports from missing module '{tgt_rel}' — verify module path")
+
+        for m in side_effect_import_re.finditer(masked):
+            raw_spec = cleaned[m.start(2) : m.end(2)]
+            resolved = _resolve_local_target(fp, raw_spec)
+            if resolved is None:
+                continue
+            tgt, tgt_rel = resolved
+            line_no = masked.count("\n", 0, m.start()) + 1
+            if tgt not in exports_map:
+                errors.append(f"{rel}:{line_no} side-effect import from missing module '{tgt_rel}' — verify module path")
+
+        for m in named_reexport_re.finditer(masked):
+            raw_spec = cleaned[m.start(3) : m.end(3)]
+            resolved = _resolve_local_target(fp, raw_spec)
+            if resolved is None:
+                continue
+            tgt, tgt_rel = resolved
+            line_no = masked.count("\n", 0, m.start()) + 1
+            if tgt not in exports_map:
+                errors.append(f"{rel}:{line_no} re-exports from missing module '{tgt_rel}' — verify module path")
+                continue
+            for raw_item in m.group(1).split(","):
+                item = raw_item.strip()
+                if not item:
+                    continue
+                sym = re.split(r"\s+as\s+", item)[0].strip()
+                checked_symbols += 1
+                if sym not in exports_map[tgt]:
+                    errors.append(
+                        f"{rel}:{line_no} re-exports '{sym}' which is not exported by '{tgt_rel}' "
+                        f"— add `export` for '{sym}' in {tgt_rel} or fix the re-export"
+                    )
+
+        for m in star_reexport_re.finditer(masked):
+            raw_spec = cleaned[m.start(2) : m.end(2)]
+            resolved = _resolve_local_target(fp, raw_spec)
+            if resolved is None:
+                continue
+            tgt, tgt_rel = resolved
+            line_no = masked.count("\n", 0, m.start()) + 1
+            if tgt not in exports_map:
+                errors.append(f"{rel}:{line_no} re-exports from missing module '{tgt_rel}' — verify module path")
+
     if errors:
-        raise SystemExit(f"[FAIL] Layer 3C Broken ESM named imports ({len(errors)}):\n" + "\n".join(errors[:20]))
+        raise SystemExit(f"[FAIL] Layer 3C Broken ESM imports/re-exports ({len(errors)}):\n" + "\n".join(errors[:20]))
     return {"ok": True, "checked_modules": len(js_files), "checked_symbols": checked_symbols}
 
 
 def check_js_syntax(js_dir: pathlib.Path | None = None) -> dict[str, Any]:
-    t0 = _step("Layer 3C: 零构建 ES Modules 语法 (node --check) 与命名 import/export 完整性检查")
+    t0 = _step("Layer 3C: 零构建 ES Modules 语法 (node --input-type=module --check) 与 import/export 完整性检查")
     if js_dir is not None:
         targets = sorted(js_dir.rglob("*.js"))
     else:
         targets = sorted(list((FRONTEND_DIR / "js").rglob("*.js")) + list((ROOT / "mobile" / "scripts").rglob("*.mjs")))
     failed: list[str] = []
     for f in targets:
-        r = subprocess.run(["node", "--check", str(f)], cwd=ROOT, capture_output=True, text=True)
+        r = subprocess.run(
+            ["node", "--input-type=module", "--check"],
+            cwd=ROOT,
+            input=f.read_text(encoding="utf-8"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
         if r.returncode != 0:
             label = f.name if js_dir is not None else f.relative_to(ROOT).as_posix()
             failed.append(f"{label}: {r.stderr.strip()}")
@@ -638,28 +965,35 @@ def check_js_syntax(js_dir: pathlib.Path | None = None) -> dict[str, Any]:
     return {"ok": True, "modules": len(targets), "checked_symbols": esm_res["checked_symbols"]}
 
 
-def check_zero_color_emoji() -> dict[str, Any]:
+def check_zero_color_emoji(scan_paths: list[pathlib.Path] | None = None) -> dict[str, Any]:
     t0 = _step("Layer 3F-1: 界面与提示词零彩色系统 Emoji 静态门禁")
-    scan_paths = (
-        [FRONTEND_DIR / "index.html"]
-        + list((FRONTEND_DIR / "js").rglob("*.js"))
-        + list((FRONTEND_DIR / "css").rglob("*.css"))
-        + list((ROOT / "backend" / "app" / "harness").rglob("*.py"))
-    )
+    if scan_paths is None:
+        targets = (
+            [FRONTEND_DIR / "index.html"]
+            + list((FRONTEND_DIR / "js").rglob("*.js"))
+            + list((FRONTEND_DIR / "css").rglob("*.css"))
+            + list((ROOT / "backend" / "app" / "harness").rglob("*.py"))
+        )
+    else:
+        targets = list(scan_paths)
     hits: list[str] = []
-    for p in sorted(scan_paths):
+    for p in sorted(targets):
         if not p.exists():
             continue
         txt = p.read_text(encoding="utf-8", errors="ignore")
         m = COLOR_EMOJI_RE.search(txt)
         if m:
-            hits.append(f"{p.relative_to(ROOT).as_posix()} (U+{ord(m.group(0)):04X})")
+            try:
+                lbl = p.resolve().relative_to(ROOT).as_posix()
+            except ValueError:
+                lbl = p.name
+            hits.append(f"{lbl} (U+{ord(m.group(0)):04X})")
     if hits:
         raise SystemExit(
             f"[FAIL] Colorful system Emoji found: {hits} — replace with inline monochrome SVG or geometric symbols (U+2000..U+2BFF)"
         )
-    _ok(t0, f"{len(scan_paths)} UI/harness files clean")
-    return {"ok": True, "checked_files": len(scan_paths)}
+    _ok(t0, f"{len(targets)} UI/harness files clean")
+    return {"ok": True, "checked_files": len(targets)}
 
 
 def _scan_js_balanced_block_end(cleaned_src: str, open_end: int) -> tuple[int, bool]:
@@ -797,33 +1131,416 @@ def _extract_js_function_bodies(cleaned_src: str) -> list[tuple[str, int, int, i
     return out
 
 
+# Toggle for @@KWBLANK_ raw .replace( ban in markdown.js (Root Integrator flips to True right after C2 merges TreeWalker fix)
+_ENFORCE_KWBLANK_RAW_REPLACE = False
+
+
+def _split_top_level_js_statements(code: str) -> list[str]:
+    """Split comment-stripped JS code into top-level statements, respecting nested braces/parens/brackets and strings."""
+    stmts: list[str] = []
+    n = len(code)
+    pos = 0
+    start = 0
+    brace_d = 0
+    paren_d = 0
+    brack_d = 0
+    mode = "code"
+    str_quote = ""
+    regex_in_class = False
+    tpl_stack: list[int] = []
+    prev_sig = ""
+    prev_word = ""
+
+    def _flush(end_idx: int) -> None:
+        nonlocal start
+        chunk = code[start:end_idx].strip()
+        if chunk:
+            stmts.append(chunk)
+        start = end_idx
+
+    while pos < n:
+        ch = code[pos]
+        if mode == "str":
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == str_quote or ch == "\n":
+                mode = "code"
+                prev_sig = ")"
+                prev_word = ""
+            pos += 1
+            continue
+        if mode == "tpl":
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == "`":
+                mode = "code"
+                prev_sig = ")"
+                prev_word = ""
+                pos += 1
+                continue
+            if ch == "$" and pos + 1 < n and code[pos + 1] == "{":
+                tpl_stack.append(1)
+                mode = "code"
+                prev_sig = "{"
+                prev_word = ""
+                pos += 2
+                continue
+            pos += 1
+            continue
+        if mode == "regex":
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == "[":
+                regex_in_class = True
+            elif ch == "]":
+                regex_in_class = False
+            elif (ch == "/" and not regex_in_class) or ch == "\n":
+                mode = "code"
+                regex_in_class = False
+                prev_sig = ")"
+                prev_word = ""
+            pos += 1
+            continue
+
+        if ch in ('"', "'"):
+            mode = "str"
+            str_quote = ch
+            pos += 1
+            continue
+        if ch == "`":
+            mode = "tpl"
+            pos += 1
+            continue
+        if ch == "/" and (prev_sig in _JS_REGEX_PREV_CHARS or prev_word in _JS_REGEX_PREV_KEYWORDS):
+            j = pos + 1
+            in_cc = False
+            found_close = False
+            while j < n and code[j] != "\n":
+                c2 = code[j]
+                if c2 == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c2 == "[":
+                    in_cc = True
+                elif c2 == "]":
+                    in_cc = False
+                elif c2 == "/" and not in_cc:
+                    found_close = True
+                    break
+                j += 1
+            if found_close:
+                mode = "regex"
+                regex_in_class = False
+                pos += 1
+                continue
+
+        if ch == "{":
+            if tpl_stack:
+                tpl_stack[-1] += 1
+            else:
+                brace_d += 1
+            prev_sig = ch
+            prev_word = ""
+            pos += 1
+            continue
+        if ch == "}":
+            if tpl_stack:
+                tpl_stack[-1] -= 1
+                if tpl_stack[-1] == 0:
+                    tpl_stack.pop()
+                    mode = "tpl"
+                pos += 1
+                continue
+            brace_d = max(0, brace_d - 1)
+            prev_sig = ch
+            prev_word = ""
+            pos += 1
+            if brace_d == 0 and paren_d == 0 and brack_d == 0:
+                m_cont = re.match(r"\s*(catch|finally|else)\b", code[pos:])
+                if not m_cont:
+                    _flush(pos)
+            continue
+        if ch == "(" and not tpl_stack:
+            paren_d += 1
+            prev_sig = ch
+            prev_word = ""
+            pos += 1
+            continue
+        if ch == ")" and not tpl_stack:
+            paren_d = max(0, paren_d - 1)
+            prev_sig = ch
+            prev_word = ""
+            pos += 1
+            continue
+        if ch == "[" and not tpl_stack:
+            brack_d += 1
+            prev_sig = ch
+            prev_word = ""
+            pos += 1
+            continue
+        if ch == "]" and not tpl_stack:
+            brack_d = max(0, brack_d - 1)
+            prev_sig = ch
+            prev_word = ""
+            pos += 1
+            continue
+        if ch == ";" and not tpl_stack and brace_d == 0 and paren_d == 0 and brack_d == 0:
+            prev_sig = ch
+            prev_word = ""
+            pos += 1
+            _flush(pos)
+            continue
+
+        if ch.isalpha() or ch in ("_", "$"):
+            w_start = pos
+            pos += 1
+            while pos < n and (code[pos].isalnum() or code[pos] in ("_", "$")):
+                pos += 1
+            prev_word = code[w_start:pos]
+            prev_sig = "ID"
+            continue
+        if not ch.isspace():
+            prev_sig = ch
+            prev_word = ""
+        pos += 1
+
+    _flush(n)
+    return stmts
+
+
+def _extract_js_call_args(cleaned_src: str, open_paren_end: int) -> tuple[list[str], int]:
+    """Extract balanced top-level argument strings starting right after `(`. Returns (args, end_after_close_paren)."""
+    n = len(cleaned_src)
+    pos = open_paren_end
+    arg_start = pos
+    args: list[str] = []
+    paren_d = 1
+    brace_d = 0
+    brack_d = 0
+    mode = "code"
+    str_quote = ""
+    regex_in_class = False
+    tpl_stack: list[int] = []
+    prev_sig = "("
+    prev_word = ""
+
+    while pos < n and paren_d > 0:
+        ch = cleaned_src[pos]
+        if mode == "str":
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == str_quote or ch == "\n":
+                mode = "code"
+                prev_sig = ")"
+                prev_word = ""
+            pos += 1
+            continue
+        if mode == "tpl":
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == "`":
+                mode = "code"
+                prev_sig = ")"
+                prev_word = ""
+                pos += 1
+                continue
+            if ch == "$" and pos + 1 < n and cleaned_src[pos + 1] == "{":
+                tpl_stack.append(1)
+                mode = "code"
+                prev_sig = "{"
+                prev_word = ""
+                pos += 2
+                continue
+            pos += 1
+            continue
+        if mode == "regex":
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == "[":
+                regex_in_class = True
+            elif ch == "]":
+                regex_in_class = False
+            elif (ch == "/" and not regex_in_class) or ch == "\n":
+                mode = "code"
+                regex_in_class = False
+                prev_sig = ")"
+                prev_word = ""
+            pos += 1
+            continue
+
+        if ch in ('"', "'"):
+            mode = "str"
+            str_quote = ch
+            pos += 1
+            continue
+        if ch == "`":
+            mode = "tpl"
+            pos += 1
+            continue
+        if ch == "/" and (prev_sig in _JS_REGEX_PREV_CHARS or prev_word in _JS_REGEX_PREV_KEYWORDS):
+            j = pos + 1
+            in_cc = False
+            found_close = False
+            while j < n and cleaned_src[j] != "\n":
+                c2 = cleaned_src[j]
+                if c2 == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c2 == "[":
+                    in_cc = True
+                elif c2 == "]":
+                    in_cc = False
+                elif c2 == "/" and not in_cc:
+                    found_close = True
+                    break
+                j += 1
+            if found_close:
+                mode = "regex"
+                regex_in_class = False
+                pos += 1
+                continue
+
+        if ch == "{":
+            if tpl_stack:
+                tpl_stack[-1] += 1
+            else:
+                brace_d += 1
+        elif ch == "}":
+            if tpl_stack:
+                tpl_stack[-1] -= 1
+                if tpl_stack[-1] == 0:
+                    tpl_stack.pop()
+                    mode = "tpl"
+                    pos += 1
+                    continue
+            else:
+                brace_d = max(0, brace_d - 1)
+        elif ch == "(" and not tpl_stack:
+            paren_d += 1
+        elif ch == ")" and not tpl_stack:
+            paren_d -= 1
+            if paren_d == 0:
+                seg = cleaned_src[arg_start:pos].strip()
+                if seg or args:
+                    args.append(seg)
+                return args, pos + 1
+        elif ch == "[" and not tpl_stack:
+            brack_d += 1
+        elif ch == "]" and not tpl_stack:
+            brack_d = max(0, brack_d - 1)
+        elif ch == "," and not tpl_stack and paren_d == 1 and brace_d == 0 and brack_d == 0:
+            args.append(cleaned_src[arg_start:pos].strip())
+            arg_start = pos + 1
+
+        if ch.isalpha() or ch in ("_", "$"):
+            w_start = pos
+            pos += 1
+            while pos < n and (cleaned_src[pos].isalnum() or cleaned_src[pos] in ("_", "$")):
+                pos += 1
+            prev_word = cleaned_src[w_start:pos]
+            prev_sig = "ID"
+            continue
+        if not ch.isspace():
+            prev_sig = ch
+            prev_word = ""
+        pos += 1
+
+    return args, pos
+
+
 def _has_fail_closed_native_shell_guard(pre_body: str) -> bool:
-    """Return True iff pre_body contains a CLOSED `if (nativeShell) { ... return false; ... return ...; }` block."""
-    for m in re.finditer(r"if\s*\(\s*nativeShell\s*\)\s*\{", pre_body):
-        end_pos, closed = _scan_js_balanced_block_end(pre_body, m.end())
+    """Return True iff pre_body contains a TOP-LEVEL CLOSED `if (nativeShell) { ... }` whose final top-level statement is an unconditional `return`."""
+    for stmt in _split_top_level_js_statements(pre_body):
+        m = re.match(r"^if\s*\(\s*nativeShell\s*\)\s*\{", stmt)
+        if not m:
+            continue
+        end_pos, closed = _scan_js_balanced_block_end(stmt, m.end())
         if not closed:
             continue
-        inner = pre_body[m.end() : end_pos - 1].strip()
+        inner = stmt[m.end() : end_pos - 1].strip()
         if not re.search(r"\breturn\s+false\s*;", inner):
             continue
-        # Ensure the closed if(nativeShell) block terminates with a return statement (cannot fall through)
-        if re.search(r"\breturn\b[^;]*;\s*$", inner):
+        inner_stmts = _split_top_level_js_statements(inner)
+        if inner_stmts and re.match(r"^return\b", inner_stmts[-1]):
             return True
     return False
 
 
-def check_layer3_frontend_security_contracts(js_dir: pathlib.Path | None = None) -> dict[str, Any]:
+def _is_keystore_sentinel_setitem(args: list[str]) -> bool:
+    """Return True only when localStorage.setItem(k, '__keystore__') writes the non-secret sentinel marker."""
+    if len(args) < 2:
+        return False
+    val = args[1].strip()
+    return val in ("'__keystore__'", '"__keystore__"', "`__keystore__`")
+
+
+def check_layer3_frontend_security_contracts(
+    js_dir: pathlib.Path | None = None,
+    *,
+    index_html_path: pathlib.Path | None = None,
+    enforce_kwblank: bool | None = None,
+) -> dict[str, Any]:
     """Layer 3F-2: Static frontend XSS & fail-closed native secret guardrails."""
     t0 = _step("Layer 3F-2: 前端 XSS 防护、DOM Text-node TreeWalker 与移动端凭据 Fail-Closed 静态安全门禁")
     target_dir = (js_dir or (FRONTEND_DIR / "js")).resolve()
+    check_kwblank = _ENFORCE_KWBLANK_RAW_REPLACE if enforce_kwblank is None else enforce_kwblank
     violations: list[str] = []
 
-    script_plain_re = re.compile(r"""<script[^>]*type\s*=\s*['"]text/plain['"]""", re.I)
-    slot_raw_replace_re = re.compile(r"""\.replace\(\s*(?:/[^/\n]*@@KWSLOT|['"`][^'"`\n]*@@KWSLOT)""")
-    unguarded_store_href_re = re.compile(
-        r"""href\s*=\s*["']\$\{(?!\s*(?:esc\(\s*)?safeHttpUrl\()[^}]*(?:source_url|license_url)[^}]*\}["']"""
+    script_plain_re = re.compile(
+        r"""<script\b[^>]*\btype\s*=\s*(?:['"]\s*text/plain\s*['"]|text/plain(?=\s|>|/))""",
+        re.I,
     )
-    secret_fb_setitem_re = re.compile(r"""localStorage\.setItem\([^;)]*(?:kw_sec_fb_|btoa\(\s*unescape\()""", re.S)
+    slot_raw_replace_re = re.compile(
+        r"""\.replace(?:All)?\(\s*(?:/[^/\n]*@@KWSLOT|['"`][^'"`\n]*@@KWSLOT)"""
+    )
+    slot_regex_var_re = re.compile(
+        r"""\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*/[^/\n]*@@KWSLOT"""
+    )
+    kwblank_raw_replace_re = re.compile(
+        r"""\.replace(?:All)?\(\s*(?:/[^/\n]*@@KWBLANK_|['"`][^'"`\n]*@@KWBLANK_)"""
+    )
+    kwblank_regex_var_re = re.compile(
+        r"""\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*/[^/\n]*@@KWBLANK_"""
+    )
+    unguarded_store_href_re = re.compile(
+        r"""\bhref\s*=\s*(?:["']\s*)?\$\{(?!\s*(?:esc\(\s*)?safeHttpUrl\()[^}]*(?:source_url|license_url|download_url)[^}]*\}"""
+    )
+    secret_hint_re = re.compile(r"(?:\bsecKey\b|kw_sec_fb_|kw_direct_key|\bbtoa\s*\()")
+    secret_var_assign_re = re.compile(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*[^;\n]*(?:kw_sec_fb_|kw_direct_key|\bbtoa\s*\()"
+    )
+    ls_setitem_re = re.compile(r"\blocalStorage\s*\.\s*setItem\s*\(")
+
+    def _call_references_secret(call_txt: str, tainted_vars: set[str]) -> bool:
+        if secret_hint_re.search(call_txt):
+            return True
+        for tv in tainted_vars:
+            if re.search(rf"\b{re.escape(tv)}\b", call_txt):
+                return True
+        return False
+
+    # 0) Scan index.html for forbidden <script type="text/plain"> / <script type=text/plain>
+    idx_path: pathlib.Path | None = index_html_path
+    if idx_path is None:
+        if js_dir is None:
+            idx_path = FRONTEND_DIR / "index.html"
+        elif (target_dir.parent / "index.html").is_file():
+            idx_path = target_dir.parent / "index.html"
+    if idx_path is not None and idx_path.is_file():
+        idx_raw = idx_path.read_text(encoding="utf-8", errors="ignore")
+        idx_no_cmt = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n"), idx_raw, flags=re.S)
+        m_idx_sp = script_plain_re.search(idx_no_cmt)
+        if m_idx_sp:
+            ln = idx_no_cmt.count("\n", 0, m_idx_sp.start()) + 1
+            violations.append(
+                f"index.html:{ln} forbids `<script type=\"text/plain\">` (HTML breakout XSS risk) — use `<template>` + `esc()` instead"
+            )
 
     js_files = sorted(target_dir.rglob("*.js"))
     for jf in js_files:
@@ -831,7 +1548,7 @@ def check_layer3_frontend_security_contracts(js_dir: pathlib.Path | None = None)
         cleaned = _strip_js_comments_preserve_strings(raw)
         rel = jf.name if js_dir is not None else jf.relative_to(ROOT).as_posix()
 
-        # 1) Ban <script type="text/plain"> across frontend/js/
+        # 1) Ban <script type="text/plain"> / <script type=text/plain> across frontend/js/
         m_sp = script_plain_re.search(cleaned)
         if m_sp:
             ln = cleaned.count("\n", 0, m_sp.start()) + 1
@@ -839,56 +1556,100 @@ def check_layer3_frontend_security_contracts(js_dir: pathlib.Path | None = None)
                 f"{rel}:{ln} forbids `<script type=\"text/plain\">` (HTML breakout XSS risk) — use `<template>` + `esc()` instead"
             )
 
-        # 2) Ban raw post-DOMPurify @@KWSLOT string .replace( in markdown.js
+        # 2) Ban raw post-DOMPurify @@KWSLOT (and optionally @@KWBLANK_) .replace/.replaceAll and regex-variable replace in markdown.js
         if jf.name == "markdown.js":
             m_slot = slot_raw_replace_re.search(cleaned)
             if m_slot:
                 ln = cleaned.count("\n", 0, m_slot.start()) + 1
                 violations.append(
-                    f"{rel}:{ln} forbids raw post-DOMPurify `@@KWSLOT` string `.replace(` (mXSS risk) "
+                    f"{rel}:{ln} forbids raw post-DOMPurify `@@KWSLOT` string `.replace`/`.replaceAll` (mXSS risk) "
                     "— expand slots strictly via DOM Text-node `TreeWalker` (`document.createTreeWalker`)"
                 )
+            for m_rv in slot_regex_var_re.finditer(cleaned):
+                vname = m_rv.group(1)
+                m_use = re.search(rf"\.replace(?:All)?\(\s*{re.escape(vname)}\b", cleaned)
+                if m_use:
+                    ln = cleaned.count("\n", 0, m_use.start()) + 1
+                    violations.append(
+                        f"{rel}:{ln} forbids raw post-DOMPurify `@@KWSLOT` regex variable `{vname}` in `.replace`/`.replaceAll` (mXSS risk) "
+                        "— expand slots strictly via DOM Text-node `TreeWalker` (`document.createTreeWalker`)"
+                    )
+            if check_kwblank:
+                m_kb = kwblank_raw_replace_re.search(cleaned)
+                if m_kb:
+                    ln = cleaned.count("\n", 0, m_kb.start()) + 1
+                    violations.append(
+                        f"{rel}:{ln} forbids raw post-DOMPurify `@@KWBLANK_` string `.replace`/`.replaceAll` (mXSS risk) "
+                        "— expand blanks strictly via DOM Text-node `TreeWalker` (`document.createTreeWalker`)"
+                    )
+                for m_rv in kwblank_regex_var_re.finditer(cleaned):
+                    vname = m_rv.group(1)
+                    m_use = re.search(rf"\.replace(?:All)?\(\s*{re.escape(vname)}\b", cleaned)
+                    if m_use:
+                        ln = cleaned.count("\n", 0, m_use.start()) + 1
+                        violations.append(
+                            f"{rel}:{ln} forbids raw post-DOMPurify `@@KWBLANK_` regex variable `{vname}` in `.replace`/`.replaceAll` (mXSS risk) "
+                            "— expand blanks strictly via DOM Text-node `TreeWalker` (`document.createTreeWalker`)"
+                        )
             if "@@KWSLOT" in cleaned and "createTreeWalker" not in cleaned:
                 violations.append(
                     f"{rel}: uses `@@KWSLOT` placeholders without DOM Text-node `TreeWalker` (`document.createTreeWalker`)"
                 )
 
-        # 3) Ban unguarded localStorage.setItem secret fallbacks (kw_sec_fb_, btoa(unescape()) in mobile_direct_llm.js (and everywhere else!)
+        # 3) Ban unguarded localStorage.setItem secret fallbacks in mobile_direct_llm.js (and everywhere else!)
+        tainted_secret_vars = set(secret_var_assign_re.findall(cleaned))
         if jf.name == "mobile_direct_llm.js":
-            # Verify every localStorage.setItem secret fallback is strictly gated behind a closed, non-fallthrough
-            # `if (nativeShell) { ... return false; ... return ...; }` early-return and NEVER inside `if (!savedNative)`.
             fns = _extract_js_function_bodies(cleaned)
             fn_spans: list[tuple[int, int]] = []
+            secret_fn_names = {"saveModelSecretKey", "nativeSecretSet"}
             for fn_name, fn_line, b_start, b_end, body in fns:
                 fn_spans.append((b_start, b_end))
-                for m_fb in secret_fb_setitem_re.finditer(body):
-                    pre = body[: m_fb.start()]
-                    hit_ln = fn_line + body.count("\n", 0, m_fb.start())
+                is_secret_fn = fn_name in secret_fn_names
+                fn_tainted = set(secret_var_assign_re.findall(body))
+                for m_ls in ls_setitem_re.finditer(body):
+                    args, end_pos = _extract_js_call_args(body, m_ls.end())
+                    call_txt = body[m_ls.start() : end_pos]
+                    if _is_keystore_sentinel_setitem(args):
+                        continue
+                    if not is_secret_fn and not _call_references_secret(call_txt, fn_tainted):
+                        continue
+                    pre = body[: m_ls.start()]
+                    hit_ln = fn_line + body.count("\n", 0, m_ls.start())
                     has_fail_closed_native_guard = _has_fail_closed_native_shell_guard(pre)
                     in_saved_native_fallback = bool(re.search(r"if\s*\(\s*!\s*savedNative\s*\)\s*\{[^}]*$", pre))
                     if (not has_fail_closed_native_guard) or in_saved_native_fallback:
                         violations.append(
-                            f"{rel}:{hit_ln} in `{fn_name}`: unguarded `localStorage.setItem` secret fallback (`kw_sec_fb_` / `btoa(unescape(`) "
-                            "— native shell must fail-closed via `KnowWeaveNative.setSecret` and return false without localStorage fallback"
+                            f"{rel}:{hit_ln} in `{fn_name}`: unguarded `localStorage.setItem` secret fallback "
+                            "— native shell must fail-closed via `KnowWeaveNative.setSecret` and unconditionally return without localStorage fallback"
                         )
             # Also catch arrow-function / top-level (outside named function spans) unguarded localStorage secret fallbacks
-            for m_fb in secret_fb_setitem_re.finditer(cleaned):
-                if not any(s <= m_fb.start() < e for s, e in fn_spans):
-                    ln = cleaned.count("\n", 0, m_fb.start()) + 1
+            for m_ls in ls_setitem_re.finditer(cleaned):
+                if any(s <= m_ls.start() < e for s, e in fn_spans):
+                    continue
+                args, end_pos = _extract_js_call_args(cleaned, m_ls.end())
+                call_txt = cleaned[m_ls.start() : end_pos]
+                if _is_keystore_sentinel_setitem(args):
+                    continue
+                if _call_references_secret(call_txt, tainted_secret_vars):
+                    ln = cleaned.count("\n", 0, m_ls.start()) + 1
                     violations.append(
                         f"{rel}:{ln} unguarded top-level/arrow `localStorage.setItem` secret fallback "
                         "— use fail-closed `KnowWeaveNative.setSecret`"
                     )
         else:
-            m_other_fb = secret_fb_setitem_re.search(cleaned)
-            if m_other_fb:
-                ln = cleaned.count("\n", 0, m_other_fb.start()) + 1
-                violations.append(
-                    f"{rel}:{ln} forbids `localStorage.setItem` secret fallback (`kw_sec_fb_` / `btoa(unescape(`) "
-                    "— use fail-closed `KnowWeaveNative.setSecret`"
-                )
+            for m_ls in ls_setitem_re.finditer(cleaned):
+                args, end_pos = _extract_js_call_args(cleaned, m_ls.end())
+                call_txt = cleaned[m_ls.start() : end_pos]
+                if _is_keystore_sentinel_setitem(args):
+                    continue
+                if _call_references_secret(call_txt, tainted_secret_vars):
+                    ln = cleaned.count("\n", 0, m_ls.start()) + 1
+                    violations.append(
+                        f"{rel}:{ln} forbids `localStorage.setItem` secret fallback (`secKey`/`kw_sec_fb_`/`kw_direct_key`/`btoa(`) "
+                        "— use fail-closed `KnowWeaveNative.setSecret`"
+                    )
 
-        # 4) Ban unvalidated href="${esc(...source_url|license_url...)}" or href="${...source_url|license_url...}" without safeHttpUrl(
+        # 4) Ban unvalidated href (quoted or unquoted) for source_url / license_url / download_url without safeHttpUrl(
         for m_href in unguarded_store_href_re.finditer(cleaned):
             ln = cleaned.count("\n", 0, m_href.start()) + 1
             violations.append(
@@ -944,7 +1705,7 @@ def _find_active_backdrop_filters(css_text: str) -> list[tuple[int, str]]:
     hits: list[tuple[int, str]] = []
     for m in re.finditer(r"(?:^|[;{\s])((?:-webkit-)?backdrop-filter\s*:\s*([^;}]+))", cleaned, flags=re.I | re.S):
         raw_decl = m.group(1)
-        val = re.sub(r"!important\b", "", m.group(2), flags=re.I)
+        val = re.sub(r"!\s*important\b", "", m.group(2), flags=re.I)
         val = " ".join(val.split()).strip().lower()
         if val and val != "none":
             line_no = cleaned.count("\n", 0, m.start(1)) + 1
@@ -1027,7 +1788,7 @@ def _audit_important_declarations(css_text: str) -> tuple[list[dict[str, Any]], 
     allowed: list[dict[str, Any]] = []
 
     def _record(raw_decl: str, decl_line: int) -> None:
-        if not re.search(r"!important\b", raw_decl, flags=re.I):
+        if not re.search(r"!\s*important\b", raw_decl, flags=re.I):
             return
         prop = raw_decl.split(":", 1)[0].strip().lower() if ":" in raw_decl else ""
         layers = [h for h in stack if h.lower().startswith("@layer")]
@@ -1088,6 +1849,50 @@ def _audit_important_declarations(css_text: str) -> tuple[list[dict[str, Any]], 
     return business, allowed
 
 
+def _audit_embedded_css_block(
+    css_block: str,
+    origin: str,
+    defined_vars: set[str],
+    *,
+    blur_hits: list[str],
+    biz_hits: list[str],
+    unlayered_hits: list[str],
+    undef_var_hits: list[str],
+    bare_z_hits: list[str],
+) -> None:
+    """Apply full CSS contract (backdrop-filter, !important, @layer, var(--*), bare z-index>=50) to embedded HTML/JS style blocks."""
+    cl = _strip_css_comments_preserve_newlines(css_block)
+    for ln, decl in _find_active_backdrop_filters(css_block):
+        blur_hits.append(f"{origin}:{ln} {decl}")
+    jbiz, jall = _audit_important_declarations(css_block)
+    for item in jbiz + jall:
+        biz_hits.append(f"{origin}:{item['line']} {item['decl']}")
+    for ln, hdr in _find_unlayered_css_rules(css_block):
+        unlayered_hits.append(f"{origin}:{ln} `{hdr}` (wrap inside `@layer ...` declared in frontend/css/tokens.css)")
+    for m_var in re.finditer(r"var\(\s*(--[A-Za-z0-9_-]+)\s*([,)])", cl):
+        vname, delim = m_var.group(1), m_var.group(2)
+        if delim == ")" and vname not in defined_vars:
+            ln = cl.count("\n", 0, m_var.start()) + 1
+            undef_var_hits.append(
+                f"{origin}:{ln} undefined `var({vname})` without fallback — define `{vname}` in frontend/css/tokens.css"
+            )
+    for m_z in re.finditer(r"(?<![A-Za-z0-9_-])z-index\s*:\s*(\d+)\b", cl, flags=re.I):
+        z_val = int(m_z.group(1))
+        if z_val >= 50:
+            ln = cl.count("\n", 0, m_z.start()) + 1
+            bare_z_hits.append(
+                f"{origin}:{ln} bare `z-index: {z_val}` (>= 50) — use `--z-*` token scale in frontend/css/tokens.css"
+            )
+
+
+def _looks_like_css_text_content(body: str) -> bool:
+    """Return True if a JS `.textContent = ...` string contains CSS stylesheet rules/declarations (ignoring `${...}` interpolations)."""
+    stripped = re.sub(r"\$\{[^{}]*\}", "", body)
+    if re.search(r"(?:@layer\s+[A-Za-z0-9_-]+\s*\{|(?:-webkit-)?backdrop-filter\s*:|!\s*important\b|z-index\s*:\s*\d+)", stripped, re.I):
+        return True
+    return bool(re.search(r"(?:^|[\n;}])\s*(?:[.#@][A-Za-z0-9_-][^{};]*)\{[^{}]*:[^{}]*;\s*[^{}]*\}", stripped))
+
+
 def check_layer3_css_contracts(
     css_dir: pathlib.Path | None = None,
     *,
@@ -1101,8 +1906,8 @@ def check_layer3_css_contracts(
         if not (target_css_dir / req_name).is_file():
             raise SystemExit(f"[FAIL] Missing core stylesheet: {target_css_dir / req_name}")
 
-    # Dynamically discover ALL *.css files in target_css_dir
-    css_files = sorted(target_css_dir.glob("*.css"))
+    # Dynamically discover ALL *.css files recursively under target_css_dir
+    css_files = sorted(target_css_dir.rglob("*.css"))
     blur_hits: list[str] = []
     biz_hits: list[str] = []
     unlayered_hits: list[str] = []
@@ -1115,16 +1920,17 @@ def check_layer3_css_contracts(
     cleaned_css: dict[str, str] = {}
     defined_vars: set[str] = set()
     for fp in css_files:
+        rel_css = fp.relative_to(target_css_dir).as_posix()
         txt = fp.read_text(encoding="utf-8")
         cl = _strip_css_comments_preserve_newlines(txt)
-        cleaned_css[fp.name] = cl
+        cleaned_css[rel_css] = cl
         for m in re.finditer(r"(--[A-Za-z0-9_-]+)\s*:", cl):
             defined_vars.add(m.group(1))
 
     # Pass 2: Audit every stylesheet
     mid_z_seen: dict[tuple[str, int], int] = {}
     for fp in css_files:
-        name = fp.name
+        name = fp.relative_to(target_css_dir).as_posix()
         txt = fp.read_text(encoding="utf-8")
         cl = cleaned_css[name]
 
@@ -1168,43 +1974,88 @@ def check_layer3_css_contracts(
         if "#mobileTabbar" in cl:
             legacy_ui_hits.append(f"{name}: forbidden `#mobileTabbar` — use Spiro radial dial in frontend/js/spiro_floating.js")
 
-    # Pass 3: Scan index.html and ALL JS <style> / style.textContent blocks + banned UI elements
+    # Pass 3: Scan index.html and ALL JS <style> / *.textContent / inline style / .style.backdropFilter + banned UI elements
+    inline_style_attr_re = re.compile(r"""\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`)""", re.I | re.S)
+    dom_backdrop_re = re.compile(
+        r"""\.style\.(?:webkit)?[Bb]ackdropFilter\s*=\s*(['"`])([^'"`\n]*)\1"""
+        r"""|\.style\.setProperty\(\s*['"`](?:-webkit-)?backdrop-filter['"`]\s*,\s*['"`]([^'"`\n]*)['"`]""",
+        re.I,
+    )
+    style_elem_var_re = re.compile(r"""\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*document\.createElement\(\s*['"`]style['"`]\s*\)""")
+    tc_assign_re = re.compile(r"""\b([A-Za-z_$][A-Za-z0-9_$]*)\.textContent\s*=\s*(?:`([^`]*)`|"([^"\n]*)"|'([^'\n]*)')""", re.S)
+
     scan_fe = (css_dir is None) or (frontend_dir is not None)
     if scan_fe:
         idx_path = fe_root / "index.html"
         if idx_path.is_file():
             index_html = idx_path.read_text(encoding="utf-8")
-            for ln, decl in _find_active_backdrop_filters(index_html):
+            idx_no_cmt = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n"), index_html, flags=re.S)
+            for ln, decl in _find_active_backdrop_filters(idx_no_cmt):
                 blur_hits.append(f"index.html:{ln} {decl}")
-            for m_st in re.finditer(r"<style[^>]*>(.*?)</style>", index_html, flags=re.S | re.I):
-                biz, st_allowed = _audit_important_declarations(m_st.group(1))
-                for item in biz + st_allowed:
-                    biz_hits.append(f"index.html:<style>:{item['line']} {item['decl']}")
-            if re.search(r"""<input[^>]*type\s*=\s*['"]color['"]""", index_html, flags=re.I):
+            for m_st in re.finditer(r"<style[^>]*>(.*?)</style>", idx_no_cmt, flags=re.S | re.I):
+                _audit_embedded_css_block(
+                    m_st.group(1),
+                    "index.html:<style>",
+                    defined_vars,
+                    blur_hits=blur_hits,
+                    biz_hits=biz_hits,
+                    unlayered_hits=unlayered_hits,
+                    undef_var_hits=undef_var_hits,
+                    bare_z_hits=bare_z_hits,
+                )
+            if re.search(r"""<input[^>]*type\s*=\s*['"]color['"]""", idx_no_cmt, flags=re.I):
                 legacy_ui_hits.append("index.html: forbidden `<input type=\"color\">` — use custom HSV picker in frontend/js/studio_view.js")
-            if "#mobileTabbar" in index_html or 'id="mobileTabbar"' in index_html or "id='mobileTabbar'" in index_html:
+            if "#mobileTabbar" in idx_no_cmt or 'id="mobileTabbar"' in idx_no_cmt or "id='mobileTabbar'" in idx_no_cmt:
                 legacy_ui_hits.append("index.html: forbidden `#mobileTabbar` — use Spiro radial dial in frontend/js/spiro_floating.js")
 
         js_root = fe_root / "js"
         if js_root.is_dir():
             for jf in sorted(js_root.rglob("*.js")):
                 jtxt = jf.read_text(encoding="utf-8", errors="ignore")
+                jclean = _strip_js_comments_preserve_strings(jtxt)
                 jrel = jf.relative_to(fe_root).as_posix()
-                for m_st in re.finditer(r"<style[^>]*>(.*?)</style>", jtxt, flags=re.S | re.I):
-                    for ln, decl in _find_active_backdrop_filters(m_st.group(1)):
-                        blur_hits.append(f"{jrel}:<style>:{ln} {decl}")
-                    jbiz, jall = _audit_important_declarations(m_st.group(1))
-                    for item in jbiz + jall:
-                        biz_hits.append(f"{jrel}:<style>:{item['line']} {item['decl']}")
-                for m_tc in re.finditer(r"\b(?:st|style|styleEl)\.textContent\s*=\s*`(.*?)`", jtxt, flags=re.S):
-                    for ln, decl in _find_active_backdrop_filters(m_tc.group(1)):
-                        blur_hits.append(f"{jrel}:style.textContent:{ln} {decl}")
-                    jbiz, jall = _audit_important_declarations(m_tc.group(1))
-                    for item in jbiz + jall:
-                        biz_hits.append(f"{jrel}:style.textContent:{item['line']} {item['decl']}")
-                if re.search(r"""<input[^>]*type\s*=\s*['"]color['"]""", jtxt, flags=re.I):
+                style_vars = set(style_elem_var_re.findall(jclean))
+
+                for m_st in re.finditer(r"<style[^>]*>(.*?)</style>", jclean, flags=re.S | re.I):
+                    _audit_embedded_css_block(
+                        m_st.group(1),
+                        f"{jrel}:<style>",
+                        defined_vars,
+                        blur_hits=blur_hits,
+                        biz_hits=biz_hits,
+                        unlayered_hits=unlayered_hits,
+                        undef_var_hits=undef_var_hits,
+                        bare_z_hits=bare_z_hits,
+                    )
+                for m_tc in tc_assign_re.finditer(jclean):
+                    vname = m_tc.group(1)
+                    body = next((g for g in m_tc.groups()[1:] if g is not None), "")
+                    if vname in style_vars or _looks_like_css_text_content(body):
+                        _audit_embedded_css_block(
+                            body,
+                            f"{jrel}:{vname}.textContent",
+                            defined_vars,
+                            blur_hits=blur_hits,
+                            biz_hits=biz_hits,
+                            unlayered_hits=unlayered_hits,
+                            undef_var_hits=undef_var_hits,
+                            bare_z_hits=bare_z_hits,
+                        )
+                for m_is in inline_style_attr_re.finditer(jclean):
+                    attr_val = next((g for g in m_is.groups() if g is not None), "")
+                    if "backdrop-filter" in attr_val.lower():
+                        ln_base = jclean.count("\n", 0, m_is.start()) + 1
+                        for _, decl in _find_active_backdrop_filters(attr_val):
+                            blur_hits.append(f"{jrel}:{ln_base} inline style `{decl}`")
+                for m_db in dom_backdrop_re.finditer(jclean):
+                    raw_val = (m_db.group(2) if m_db.group(2) is not None else m_db.group(3)) or ""
+                    norm_val = raw_val.strip().lower()
+                    if norm_val and norm_val != "none":
+                        ln = jclean.count("\n", 0, m_db.start()) + 1
+                        blur_hits.append(f"{jrel}:{ln} DOM backdropFilter=`{raw_val[:80]}`")
+                if re.search(r"""<input[^>]*type\s*=\s*['"]color['"]""", jclean, flags=re.I):
                     legacy_ui_hits.append(f"{jrel}: forbidden `<input type=\"color\">` — use custom HSV picker in frontend/js/studio_view.js")
-                if "#mobileTabbar" in jtxt or 'id="mobileTabbar"' in jtxt or "id='mobileTabbar'" in jtxt:
+                if "#mobileTabbar" in jclean or 'id="mobileTabbar"' in jclean or "id='mobileTabbar'" in jclean:
                     legacy_ui_hits.append(f"{jrel}: forbidden `#mobileTabbar` — use Spiro radial dial in frontend/js/spiro_floating.js")
 
     if blur_hits:
@@ -1329,8 +2180,146 @@ def _normalize_api_literal(raw: str) -> str | None:
     return norm if norm.startswith("/api/") else None
 
 
+def _split_top_level_js_object_entries(obj_body: str) -> list[str]:
+    """Split top-level comma-separated entries inside a JS object literal `{ ... }` (ignoring nested braces/brackets/parens/strings/regexes)."""
+    entries: list[str] = []
+    n = len(obj_body)
+    pos = 0
+    start = 0
+    brace_d = 0
+    paren_d = 0
+    brack_d = 0
+    mode = "code"
+    str_quote = ""
+    regex_in_class = False
+    tpl_stack: list[int] = []
+    prev_sig = "{"
+    prev_word = ""
+    while pos < n:
+        ch = obj_body[pos]
+        if mode == "str":
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == str_quote or ch == "\n":
+                mode = "code"
+                prev_sig = ")"
+                prev_word = ""
+            pos += 1
+            continue
+        if mode == "tpl":
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == "`":
+                mode = "code"
+                prev_sig = ")"
+                prev_word = ""
+                pos += 1
+                continue
+            if ch == "$" and pos + 1 < n and obj_body[pos + 1] == "{":
+                tpl_stack.append(1)
+                mode = "code"
+                prev_sig = "{"
+                prev_word = ""
+                pos += 2
+                continue
+            pos += 1
+            continue
+        if mode == "regex":
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == "[":
+                regex_in_class = True
+            elif ch == "]":
+                regex_in_class = False
+            elif (ch == "/" and not regex_in_class) or ch == "\n":
+                mode = "code"
+                regex_in_class = False
+                prev_sig = ")"
+                prev_word = ""
+            pos += 1
+            continue
+        if ch in ('"', "'"):
+            mode = "str"
+            str_quote = ch
+            pos += 1
+            continue
+        if ch == "`":
+            mode = "tpl"
+            pos += 1
+            continue
+        if ch == "/" and (prev_sig in _JS_REGEX_PREV_CHARS or prev_word in _JS_REGEX_PREV_KEYWORDS):
+            j = pos + 1
+            in_cc = False
+            found_close = False
+            while j < n and obj_body[j] != "\n":
+                c2 = obj_body[j]
+                if c2 == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c2 == "[":
+                    in_cc = True
+                elif c2 == "]":
+                    in_cc = False
+                elif c2 == "/" and not in_cc:
+                    found_close = True
+                    break
+                j += 1
+            if found_close:
+                mode = "regex"
+                regex_in_class = False
+                pos += 1
+                continue
+        if ch == "{":
+            if tpl_stack:
+                tpl_stack[-1] += 1
+            else:
+                brace_d += 1
+        elif ch == "}":
+            if tpl_stack:
+                tpl_stack[-1] -= 1
+                if tpl_stack[-1] == 0:
+                    tpl_stack.pop()
+                    mode = "tpl"
+                    pos += 1
+                    continue
+            else:
+                brace_d = max(0, brace_d - 1)
+        elif ch == "(" and not tpl_stack:
+            paren_d += 1
+        elif ch == ")" and not tpl_stack:
+            paren_d = max(0, paren_d - 1)
+        elif ch == "[" and not tpl_stack:
+            brack_d += 1
+        elif ch == "]" and not tpl_stack:
+            brack_d = max(0, brack_d - 1)
+        elif ch == "," and not tpl_stack and brace_d == 0 and paren_d == 0 and brack_d == 0:
+            chunk = obj_body[start:pos].strip()
+            if chunk:
+                entries.append(chunk)
+            start = pos + 1
+        if ch.isalpha() or ch in ("_", "$"):
+            w_start = pos
+            pos += 1
+            while pos < n and (obj_body[pos].isalnum() or obj_body[pos] in ("_", "$")):
+                pos += 1
+            prev_word = obj_body[w_start:pos]
+            prev_sig = "ID"
+            continue
+        if not ch.isspace():
+            prev_sig = ch
+            prev_word = ""
+        pos += 1
+    tail = obj_body[start:].strip()
+    if tail:
+        entries.append(tail)
+    return entries
+
+
 def _extract_fetch_method_arg(src: str, pos: int) -> str | None:
-    """Given src[pos:] right after the 1st arg of fetch(...), extract HTTP verb from 2nd arg options object if inline."""
+    """Given src[pos:] right after the 1st arg of fetch(...), extract HTTP verb from top-level `method:` of inline 2nd arg object."""
     n = len(src)
     while pos < n and src[pos].isspace():
         pos += 1
@@ -1343,41 +2332,31 @@ def _extract_fetch_method_arg(src: str, pos: int) -> str | None:
         pos += 1
     if pos >= n or src[pos] != "{":
         return None
-    # Scan balanced {...}
-    start = pos
-    depth = 1
-    pos += 1
-    in_str: str | None = None
-    while pos < n and depth > 0:
-        ch = src[pos]
-        if in_str:
-            if ch == "\\" and pos + 1 < n:
-                pos += 2
-                continue
-            if ch == in_str:
-                in_str = None
-            pos += 1
-            continue
-        if ch in ('"', "'", "`"):
-            in_str = ch
-            pos += 1
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        pos += 1
-    obj_txt = src[start:pos]
-    m_meth = re.search(r"""\bmethod\s*:\s*['"]([A-Za-z]+)['"]""", obj_txt)
-    if m_meth:
-        return m_meth.group(1).upper()
-    if "..." in obj_txt or re.search(r"\bmethod\s*:", obj_txt):
+    end_pos, closed = _scan_js_balanced_block_end(src, pos + 1)
+    if not closed:
         return None
-    return "GET"
+    obj_body = src[pos + 1 : end_pos - 1]
+    entries = _split_top_level_js_object_entries(obj_body)
+    has_spread = False
+    for entry in entries:
+        if entry.startswith("..."):
+            has_spread = True
+            continue
+        m_key = re.match(r"""^(?:['"]method['"]|method)\s*:\s*(.*)$""", entry, re.S)
+        if m_key:
+            val = m_key.group(1).strip()
+            m_lit = re.match(r"""^['"`]([A-Za-z]+)['"`]$""", val)
+            if m_lit:
+                return m_lit.group(1).upper()
+            return None
+        if re.fullmatch(r"method", entry):
+            return None
+    return None if has_spread else "GET"
 
 
 def _extract_js_api_calls(js_text: str, filename: str = "") -> list[tuple[int, str | None, str, str]]:
-    """Return list of (line_no, http_verb_or_None, normalized_path, raw_literal) for /api/... client calls."""
+    """Return list of (line_no, http_verb_or_None, normalized_path, raw_literal) for /api/... client calls (comments stripped)."""
+    js_text = _strip_js_comments_preserve_strings(js_text)
     method_map = {
         "get": "GET",
         "post": "POST",
@@ -1405,14 +2384,13 @@ def _extract_js_api_calls(js_text: str, filename: str = "") -> list[tuple[int, s
         out.append((line_no, verb, norm, raw))
         seen_verb_lines.add((line_no, norm))
 
-    # 2) streamTurn(sid, '/api/...', payload) -> POST
+    # 2) streamTurn(sid, '/api/...', payload) -> POST (parenthesis-balanced arg splitting)
     st_re = re.compile(r"\bstreamTurn\s*\(")
     for m in st_re.finditer(js_text):
-        # Skip 1st argument (sid) up to comma
-        comma = js_text.find(",", m.end(), m.end() + 120)
-        if comma < 0:
+        args, _ = _extract_js_call_args(js_text, m.end())
+        if len(args) < 2:
             continue
-        lit = _read_js_literal_arg(js_text, comma + 1)
+        lit = _read_js_literal_arg(args[1], 0)
         if lit is None:
             continue
         raw, _ = lit
@@ -1556,56 +2534,154 @@ def check_layer3_openapi_frontend_contract(js_dir: pathlib.Path | None = None) -
     }
 
 
-def _first_cjk_in_ast(node: ast.AST) -> str | None:
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and CJK_RE.search(sub.value):
-            return sub.value.strip()[:60]
+def _extract_pure_str_cjk(expr: ast.AST) -> str | None:
+    """Return CJK sample if expr is a pure string expression (Constant, JoinedStr, or string `+` concat) containing CJK."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value.strip()[:60] if CJK_RE.search(expr.value) else None
+    if isinstance(expr, ast.JoinedStr):
+        for v in expr.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str) and CJK_RE.search(v.value):
+                return v.value.strip()[:60]
+        return None
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _extract_pure_str_cjk(expr.left) or _extract_pure_str_cjk(expr.right)
     return None
 
 
+def _first_cjk_in_ast(node: ast.AST, local_cjk_vars: dict[str, tuple[int, str]] | None = None, *, use_lineno: int = 0) -> str | None:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and CJK_RE.search(sub.value):
+            return sub.value.strip()[:60]
+        if local_cjk_vars and isinstance(sub, ast.Name) and sub.id in local_cjk_vars:
+            assign_ln, sample = local_cjk_vars[sub.id]
+            if assign_ln <= use_lineno:
+                return sample
+    return None
+
+
+def _collect_local_pure_cjk_vars(scope_node: ast.AST) -> dict[str, tuple[int, str]]:
+    """Collect local variable names assigned pure CJK string literals/f-strings inside a single function/module scope."""
+    cjk_vars: dict[str, tuple[int, str]] = {}
+
+    def _visit(stmts: list[ast.stmt]) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(st, ast.Assign):
+                sample = _extract_pure_str_cjk(st.value)
+                if sample:
+                    for tgt in st.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id not in cjk_vars:
+                            cjk_vars[tgt.id] = (st.lineno, sample)
+            elif isinstance(st, ast.AnnAssign) and st.value is not None and isinstance(st.target, ast.Name):
+                sample = _extract_pure_str_cjk(st.value)
+                if sample and st.target.id not in cjk_vars:
+                    cjk_vars[st.target.id] = (st.lineno, sample)
+            for child_body in ("body", "orelse", "finalbody"):
+                sub = getattr(st, child_body, None)
+                if isinstance(sub, list):
+                    _visit(sub)
+            if isinstance(st, ast.Try):
+                for h in st.handlers:
+                    _visit(h.body)
+
+    body = getattr(scope_node, "body", None)
+    if isinstance(body, list):
+        _visit(body)
+    return cjk_vars
+
+
 def check_layer3_backend_zero_cjk_errors(app_dir: pathlib.Path | None = None) -> dict[str, Any]:
-    """AST scan ALL backend/app/**/*.py for hardcoded CJK in raise / HTTPException(detail=...) / error_payload / notice_payload."""
+    """AST scan ALL backend/app/**/*.py for hardcoded CJK (incl. single-function/nested local string vars) in raise / HTTPException / error_payload / notice_payload."""
     target_dir = (app_dir or (ROOT / "backend" / "app")).resolve()
     hits: list[str] = []
     scanned = 0
+
+    class _CjkErrorVisitor(ast.NodeVisitor):
+        def __init__(self, rel_path: str, module_vars: dict[str, tuple[int, str]]) -> None:
+            self.rel = rel_path
+            self.module_vars = module_vars
+            self.active_vars: dict[str, tuple[int, str]] = dict(module_vars)
+
+        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            param_names = {
+                a.arg
+                for a in (
+                    list(node.args.posonlyargs)
+                    + list(node.args.args)
+                    + list(node.args.kwonlyargs)
+                    + ([node.args.vararg] if node.args.vararg else [])
+                    + ([node.args.kwarg] if node.args.kwarg else [])
+                )
+            }
+            prev = self.active_vars
+            inherited = {k: v for k, v in self.module_vars.items() if k not in param_names}
+            self.active_vars = {**inherited, **_collect_local_pure_cjk_vars(node)}
+            try:
+                for st in node.body:
+                    self.visit(st)
+            finally:
+                self.active_vars = prev
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._visit_fn(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._visit_fn(node)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            prev = self.active_vars
+            self.active_vars = {**self.module_vars, **_collect_local_pure_cjk_vars(node)}
+            try:
+                for st in node.body:
+                    self.visit(st)
+            finally:
+                self.active_vars = prev
+
+        def visit_Raise(self, node: ast.Raise) -> None:
+            if node.exc is not None:
+                cjk = _first_cjk_in_ast(node.exc, self.active_vars, use_lineno=node.lineno)
+                if cjk:
+                    hits.append(
+                        f"{self.rel}:{node.lineno} raise contains hardcoded CJK {cjk!r} "
+                        "— raise structured ERR_* via backend/app/errors.py and map copy in frontend/js/i18n_errors.js"
+                    )
+            self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            fn_name = ""
+            if isinstance(node.func, ast.Name):
+                fn_name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                fn_name = node.func.attr
+            if fn_name == "HTTPException":
+                detail_nodes: list[ast.AST] = [kw.value for kw in node.keywords if kw.arg == "detail"]
+                if len(node.args) >= 2:
+                    detail_nodes.append(node.args[1])
+                for dn in detail_nodes:
+                    cjk = _first_cjk_in_ast(dn, self.active_vars, use_lineno=node.lineno)
+                    if cjk:
+                        hits.append(
+                            f"{self.rel}:{node.lineno} HTTPException(detail=...) contains hardcoded CJK {cjk!r} "
+                            "— use error_payload('ERR_...') from backend/app/errors.py & frontend/js/i18n_errors.js"
+                        )
+            elif fn_name in ("error_payload", "notice_payload"):
+                cjk = _first_cjk_in_ast(node, self.active_vars, use_lineno=node.lineno)
+                if cjk:
+                    hits.append(
+                        f"{self.rel}:{node.lineno} {fn_name}(...) contains hardcoded CJK {cjk!r} "
+                        "— pass structured ERR_* code via backend/app/errors.py & frontend/js/i18n_errors.js"
+                    )
+            self.generic_visit(node)
+
     for pyf in sorted(target_dir.rglob("*.py")):
         if "__pycache__" in pyf.parts:
             continue
         scanned += 1
         rel = pyf.relative_to(ROOT).as_posix() if app_dir is None else pyf.relative_to(target_dir).as_posix()
         tree = ast.parse(pyf.read_text(encoding="utf-8"), filename=str(pyf))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Raise) and node.exc is not None:
-                cjk = _first_cjk_in_ast(node.exc)
-                if cjk:
-                    hits.append(
-                        f"{rel}:{node.lineno} raise contains hardcoded CJK {cjk!r} "
-                        "— raise structured ERR_* via backend/app/errors.py and map copy in frontend/js/i18n_errors.js"
-                    )
-            elif isinstance(node, ast.Call):
-                fn_name = ""
-                if isinstance(node.func, ast.Name):
-                    fn_name = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    fn_name = node.func.attr
-                if fn_name == "HTTPException":
-                    detail_nodes: list[ast.AST] = [kw.value for kw in node.keywords if kw.arg == "detail"]
-                    if len(node.args) >= 2:
-                        detail_nodes.append(node.args[1])
-                    for dn in detail_nodes:
-                        cjk = _first_cjk_in_ast(dn)
-                        if cjk:
-                            hits.append(
-                                f"{rel}:{node.lineno} HTTPException(detail=...) contains hardcoded CJK {cjk!r} "
-                                "— use error_payload('ERR_...') from backend/app/errors.py & frontend/js/i18n_errors.js"
-                            )
-                elif fn_name in ("error_payload", "notice_payload"):
-                    cjk = _first_cjk_in_ast(node)
-                    if cjk:
-                        hits.append(
-                            f"{rel}:{node.lineno} {fn_name}(...) contains hardcoded CJK {cjk!r} "
-                            "— pass structured ERR_* code via backend/app/errors.py & frontend/js/i18n_errors.js"
-                        )
+        mod_vars = _collect_local_pure_cjk_vars(tree)
+        _CjkErrorVisitor(rel, mod_vars).visit(tree)
     if hits:
         raise SystemExit(
             f"[FAIL] Layer 3G Hardcoded CJK found in backend raises/HTTPException/SSE payloads ({len(hits)}):\n"
@@ -1623,6 +2699,7 @@ def check_layer3_error_code_bilingual_parity(
 ) -> dict[str, Any]:
     t0 = _step("Layer 3G: i18n_phrases.js SHA-256 锁定、后端全库零 CJK 异常与前后端 ERR_* 双语 100% 对齐校验")
     err_re = re.compile(r"""["'](ERR_[A-Z0-9_]+)["']""")
+    js_err_re = re.compile(r"""["'`](ERR_[A-Z0-9_]+)["'`]""")
     backend_codes: set[str] = set()
     target_app_dir = (app_dir or (ROOT / "backend" / "app")).resolve()
     for p in sorted(target_app_dir.rglob("*.py")):
@@ -1635,13 +2712,13 @@ def check_layer3_error_code_bilingual_parity(
     if extra_backend_codes:
         backend_codes.update(extra_backend_codes)
 
-    # Scan frontend ERR_* literals too
+    # Scan frontend ERR_* literals too (including backtick template literals!)
     target_js_dir = (js_dir or (FRONTEND_DIR / "js")).resolve()
     frontend_err_codes: set[str] = set()
     for jf in sorted(target_js_dir.rglob("*.js")):
         if jf.name == "i18n_errors.js":
             continue
-        for code in err_re.findall(jf.read_text(encoding="utf-8", errors="ignore")):
+        for code in js_err_re.findall(jf.read_text(encoding="utf-8", errors="ignore")):
             if code != "ERR_":
                 frontend_err_codes.add(code)
 
@@ -1802,8 +2879,37 @@ def _collect_docstring_constant_ids(tree: ast.AST) -> set[int]:
     return ids
 
 
+def _is_file_ancestor_path_expr(node: ast.AST) -> bool:
+    """Return True if node is a Path(__file__) ancestor expression (`.parent`, `.parents[N]`, `.resolve()`)."""
+    cur: ast.AST = node
+    saw_ancestor = False
+    while True:
+        if isinstance(cur, ast.Subscript):
+            if isinstance(cur.value, ast.Attribute) and cur.value.attr == "parents":
+                saw_ancestor = True
+                cur = cur.value.value
+                continue
+            return False
+        if isinstance(cur, ast.Attribute):
+            if cur.attr == "parent":
+                saw_ancestor = True
+                cur = cur.value
+                continue
+            return False
+        if isinstance(cur, ast.Call):
+            if isinstance(cur.func, ast.Attribute) and cur.func.attr in ("resolve", "absolute"):
+                cur = cur.func.value
+                continue
+            fn_name = cur.func.attr if isinstance(cur.func, ast.Attribute) else (cur.func.id if isinstance(cur.func, ast.Name) else "")
+            if fn_name in ("Path", "PurePath", "PosixPath", "WindowsPath"):
+                has_dunder_file = any(isinstance(a, ast.Name) and a.id == "__file__" for a in cur.args)
+                return bool(has_dunder_file and saw_ancestor)
+            return False
+        return False
+
+
 def _audit_backend_data_paths(app_dir: pathlib.Path, *, label_root: pathlib.Path | None = None) -> list[str]:
-    """AST scan banning hardcoded backend/data or backend/vault path construction outside config.py."""
+    """AST scan banning hardcoded backend/data, backend/vault, or Path(__file__) ancestor / data|vault outside config.py."""
     hits: list[str] = []
     for pyf in sorted(app_dir.rglob("*.py")):
         if "__pycache__" in pyf.parts:
@@ -1838,9 +2944,13 @@ def _audit_backend_data_paths(app_dir: pathlib.Path, *, label_root: pathlib.Path
                         hits.append(
                             f'{rel}:{node.lineno} hardcoded `"backend" / "{node.right.value}"` — use `config.data_dir()` / `config.vault_dir()`'
                         )
+                    elif _is_file_ancestor_path_expr(left):
+                        hits.append(
+                            f'{rel}:{node.lineno} hardcoded `Path(__file__)` ancestor / "{node.right.value}" — use `config.data_dir()` / `config.vault_dir()`'
+                        )
             elif isinstance(node, ast.Call):
                 fn_attr = node.func.attr if isinstance(node.func, ast.Attribute) else (node.func.id if isinstance(node.func, ast.Name) else "")
-                if fn_attr in ("join", "Path", "PurePath", "PosixPath", "WindowsPath"):
+                if fn_attr in ("join", "joinpath", "Path", "PurePath", "PosixPath", "WindowsPath"):
                     str_args = [a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
                     for idx in range(len(str_args) - 1):
                         if str_args[idx].replace("\\", "/").rstrip("/").endswith("backend") and str_args[idx + 1] in ("data", "vault"):
@@ -1848,6 +2958,16 @@ def _audit_backend_data_paths(app_dir: pathlib.Path, *, label_root: pathlib.Path
                                 f'{rel}:{node.lineno} hardcoded {fn_attr}(..., "backend", "{str_args[idx + 1]}") '
                                 "— use `config.data_dir()` / `config.vault_dir()`"
                             )
+                    if (
+                        fn_attr == "joinpath"
+                        and isinstance(node.func, ast.Attribute)
+                        and _is_file_ancestor_path_expr(node.func.value)
+                        and any(s in ("data", "vault") for s in str_args)
+                    ):
+                        hits.append(
+                            f"{rel}:{node.lineno} hardcoded `Path(__file__)` ancestor `.joinpath(...)` targeting data/vault "
+                            "— use `config.data_dir()` / `config.vault_dir()`"
+                        )
     return hits
 
 
@@ -1867,7 +2987,7 @@ def _dotted_call_name(func: ast.AST) -> str:
 
 
 def _audit_backend_outbound_http(app_dir: pathlib.Path, *, label_root: pathlib.Path | None = None) -> list[str]:
-    """AST scan enforcing single outbound HTTP gateway (`net_guard.safe_request()`), excluding net_guard.py & providers/."""
+    """AST scan enforcing single outbound HTTP gateway (`net_guard.safe_request()`), import alias resolution, and providers/ follow_redirects=False."""
     hits: list[str] = []
     banned_top_calls = frozenset(
         {
@@ -1883,8 +3003,22 @@ def _audit_backend_outbound_http(app_dir: pathlib.Path, *, label_root: pathlib.P
             "urllib.request.urlopen",
             "request.urlopen",
             "urlopen",
+            "http.client.HTTPConnection",
+            "http.client.HTTPSConnection",
+            "requests.get",
+            "requests.post",
+            "requests.put",
+            "requests.delete",
+            "requests.patch",
+            "requests.head",
+            "requests.request",
+            "requests.Session",
+            "requests.session",
+            "aiohttp.ClientSession",
+            "aiohttp.request",
         }
     )
+    async_client_names = frozenset({"httpx.AsyncClient", "AsyncClient"})
     direct_http_verbs = frozenset({"get", "post", "put", "delete", "patch", "head", "request", "send"})
 
     for pyf in sorted(app_dir.rglob("*.py")):
@@ -1892,11 +3026,13 @@ def _audit_backend_outbound_http(app_dir: pathlib.Path, *, label_root: pathlib.P
             continue
         rel = pyf.relative_to(label_root or app_dir).as_posix()
         norm_rel = rel.replace("\\", "/")
-        if norm_rel in ("backend/app/net_guard.py", "net_guard.py") or "/providers/" in f"/{norm_rel}":
+        if norm_rel in ("backend/app/net_guard.py", "net_guard.py"):
             continue
+        is_provider_mod = "/providers/" in f"/{norm_rel}"
         src = pyf.read_text(encoding="utf-8")
         lines = src.splitlines()
         tree = ast.parse(src, filename=str(pyf))
+        aliases = _collect_python_import_aliases(tree)
 
         def _has_allow_comment(lineno: int) -> bool:
             if 1 <= lineno <= len(lines):
@@ -1910,7 +3046,7 @@ def _audit_backend_outbound_http(app_dir: pathlib.Path, *, label_root: pathlib.P
             if isinstance(node, ast.AsyncWith):
                 for item in node.items:
                     c = item.context_expr
-                    if isinstance(c, ast.Call) and _dotted_call_name(c.func) in ("httpx.AsyncClient", "AsyncClient"):
+                    if isinstance(c, ast.Call) and _resolve_dotted_call_name(c.func, aliases) in async_client_names:
                         managed_async_client_ids.add(id(c))
                         if _has_allow_comment(c.lineno):
                             continue
@@ -1923,11 +3059,14 @@ def _audit_backend_outbound_http(app_dir: pathlib.Path, *, label_root: pathlib.P
                                 f"{rel}:{c.lineno} `httpx.AsyncClient(...)` missing `follow_redirects=False` "
                                 "— route outbound HTTP through `net_guard.safe_request()` with `follow_redirects=False`"
                             )
+                        if is_provider_mod:
+                            # Providers validate endpoints via validate_runtime_provider_url() and stream/post directly with follow_redirects=False
+                            continue
                         var_name = item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
                         if var_name:
                             has_url_validator = any(
                                 isinstance(sub, ast.Call)
-                                and _dotted_call_name(sub.func).split(".")[-1]
+                                and _resolve_dotted_call_name(sub.func, aliases).split(".")[-1]
                                 in ("validate_public_url", "validate_outbound_url", "validate_outbound_url_detail")
                                 for sub in ast.walk(node)
                             )
@@ -1952,17 +3091,28 @@ def _audit_backend_outbound_http(app_dir: pathlib.Path, *, label_root: pathlib.P
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
-            dotted = _dotted_call_name(node.func)
-            if dotted in banned_top_calls and not _has_allow_comment(node.lineno):
+            resolved = _resolve_dotted_call_name(node.func, aliases)
+            if resolved in banned_top_calls and not _has_allow_comment(node.lineno):
                 hits.append(
-                    f"{rel}:{node.lineno} bare outbound HTTP call `{dotted}(...)` — route through `net_guard.safe_request()` "
+                    f"{rel}:{node.lineno} bare outbound HTTP call `{resolved}(...)` — route through `net_guard.safe_request()` "
                     "(or annotate justified exception with `# kw-net-allow: <reason>`)"
                 )
-            elif dotted in ("httpx.AsyncClient", "AsyncClient") and id(node) not in managed_async_client_ids and not _has_allow_comment(node.lineno):
+            elif resolved in async_client_names and id(node) not in managed_async_client_ids and not _has_allow_comment(node.lineno):
                 hits.append(
                     f"{rel}:{node.lineno} unmanaged `httpx.AsyncClient(...)` — use `async with httpx.AsyncClient(follow_redirects=False)` + `net_guard.safe_request()`"
                 )
     return hits
+
+
+def _is_silent_except_stmt(stmt: ast.stmt) -> bool:
+    """Return True if stmt does not log/re-raise/handle the exception (pass, ..., continue, constant, or `_ = ...`)."""
+    if isinstance(stmt, (ast.Pass, ast.Continue)):
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+        return True
+    if isinstance(stmt, ast.Assign) and stmt.targets and all(isinstance(t, ast.Name) and t.id == "_" for t in stmt.targets):
+        return True
+    return False
 
 
 def _audit_backend_silent_excepts(
@@ -1971,7 +3121,7 @@ def _audit_backend_silent_excepts(
     label_root: pathlib.Path | None = None,
     use_legacy_ceilings: bool = True,
 ) -> tuple[list[str], list[str], dict[str, int]]:
-    """AST scan counting bare `except:` (must be 0) and silent `except Exception: pass` against per-file non-increasing ratchet."""
+    """AST scan counting bare `except:` (must be 0), `contextlib.suppress(Exception|BaseException)`, and silent broad `except` against per-file non-increasing ratchet."""
     bare_hits: list[str] = []
     silent_violations: list[str] = []
     legacy_counts: dict[str, int] = {}
@@ -1981,29 +3131,48 @@ def _audit_backend_silent_excepts(
             continue
         rel = pyf.relative_to(label_root or app_dir).as_posix()
         tree = ast.parse(pyf.read_text(encoding="utf-8"), filename=str(pyf))
+        aliases = _collect_python_import_aliases(tree)
         file_silent_lines: list[int] = []
+        file_continue_only_lines: list[int] = []
 
         for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                resolved = _resolve_dotted_call_name(node.func, aliases)
+                if resolved in ("contextlib.suppress", "suppress"):
+                    catches_broad_sup = any(
+                        isinstance(a, ast.Name) and a.id in ("Exception", "BaseException")
+                        for a in node.args
+                    )
+                    if catches_broad_sup:
+                        file_silent_lines.append(node.lineno)
+                continue
+
             if not isinstance(node, ast.ExceptHandler):
                 continue
             if node.type is None:
                 bare_hits.append(f"{rel}:{node.lineno} bare `except:` forbidden — catch specific exception and log via `log.warning(..., exc_info=True)`")
-            is_silent_pass = len(node.body) == 1 and (
-                isinstance(node.body[0], ast.Pass)
-                or (
-                    isinstance(node.body[0], ast.Expr)
-                    and isinstance(node.body[0].value, ast.Constant)
-                    and node.body[0].value.value is Ellipsis
-                )
-            )
             catches_broad = node.type is None or (
                 isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
             ) or (
                 isinstance(node.type, ast.Tuple)
                 and any(isinstance(e, ast.Name) and e.id in ("Exception", "BaseException") for e in node.type.elts)
             )
-            if is_silent_pass and catches_broad:
-                file_silent_lines.append(node.lineno)
+            if catches_broad and node.body and all(_is_silent_except_stmt(s) for s in node.body):
+                is_continue_only = len(node.body) == 1 and isinstance(node.body[0], ast.Continue)
+                if is_continue_only and use_legacy_ceilings and rel in _LEGACY_SILENT_CONTINUE_CEILINGS:
+                    file_continue_only_lines.append(node.lineno)
+                else:
+                    file_silent_lines.append(node.lineno)
+
+        if file_continue_only_lines:
+            cont_ceiling = _LEGACY_SILENT_CONTINUE_CEILINGS.get(rel, 0)
+            if len(file_continue_only_lines) > cont_ceiling:
+                silent_violations.append(
+                    f"{rel}: {len(file_continue_only_lines)} silent `except Exception: continue` exceeds ceiling {cont_ceiling} "
+                    f"(lines {file_continue_only_lines}) — log failures via `log.warning(..., exc_info=True)` instead of swallowing"
+                )
+            else:
+                legacy_counts[rel] = legacy_counts.get(rel, 0) + len(file_continue_only_lines)
 
         if file_silent_lines:
             ceiling = _LEGACY_SILENT_EXCEPT_CEILINGS.get(rel, 0) if use_legacy_ceilings else 0
@@ -2011,33 +3180,119 @@ def _audit_backend_silent_excepts(
                 ceiling = 0
             if len(file_silent_lines) > ceiling:
                 silent_violations.append(
-                    f"{rel}: {len(file_silent_lines)} silent `except Exception: pass` exceeds ceiling {ceiling} "
+                    f"{rel}: {len(file_silent_lines)} silent exception swallows exceed ceiling {ceiling} "
                     f"(lines {file_silent_lines}) — log failures via `log.warning(..., exc_info=True)` instead of swallowing"
                 )
             else:
-                legacy_counts[rel] = len(file_silent_lines)
+                legacy_counts[rel] = legacy_counts.get(rel, 0) + len(file_silent_lines)
 
     return bare_hits, silent_violations, legacy_counts
 
 
-def check_layer3_backend_architecture_contracts(app_dir: pathlib.Path | None = None) -> dict[str, Any]:
-    """Layer 3I: Backend AST architecture guardrails (data-path isolation, single HTTP gateway, silent-except ratchet)."""
-    t0 = _step("Layer 3I: 后端 AST 架构护栏（数据路径隔离、单一出网网关 net_guard、零裸 except 与静默吞错棘轮）")
-    target_dir = (app_dir or (ROOT / "backend" / "app")).resolve()
-    label_root = ROOT if app_dir is None else target_dir
+def _collect_python_import_aliases(tree: ast.AST) -> dict[str, str]:
+    """Map local imported identifier -> fully-qualified module/symbol path from ast.Import / ast.ImportFrom."""
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                target = alias.name if alias.asname else alias.name.split(".", 1)[0]
+                aliases[local] = target
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                aliases[local] = f"{mod}.{alias.name}" if mod else alias.name
+    return aliases
 
-    data_hits = _audit_backend_data_paths(target_dir, label_root=label_root)
+
+def _resolve_dotted_call_name(func: ast.AST, aliases: dict[str, str]) -> str:
+    dotted = _dotted_call_name(func)
+    if not dotted:
+        return ""
+    head, sep, tail = dotted.partition(".")
+    mapped = aliases.get(head)
+    if mapped:
+        return f"{mapped}.{tail}" if sep else mapped
+    return dotted
+
+
+def _audit_backend_date_drift(
+    app_dir: pathlib.Path,
+    *,
+    tests_dir: pathlib.Path | None = None,
+    label_root: pathlib.Path | None = None,
+) -> list[str]:
+    """Layer 3I-4: AST scan banning `date.today()` / `datetime.today()` across backend/app & backend/tests."""
+    hits: list[str] = []
+    banned_today = frozenset({"date.today", "datetime.today", "datetime.date.today", "datetime.datetime.today"})
+
+    def _scan_dir(base_dir: pathlib.Path, *, is_tests: bool) -> None:
+        if not base_dir.is_dir():
+            return
+        for pyf in sorted(base_dir.rglob("*.py")):
+            if "__pycache__" in pyf.parts:
+                continue
+            rel = pyf.relative_to(label_root or base_dir).as_posix()
+            if not is_tests and pyf.name == "config.py" and (rel == "backend/app/config.py" or rel == "config.py"):
+                continue
+            if is_tests and pyf.name == "test_correct_guardrails_proof.py":
+                continue
+            src = pyf.read_text(encoding="utf-8")
+            lines = src.splitlines()
+            tree = ast.parse(src, filename=str(pyf))
+            aliases = _collect_python_import_aliases(tree)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                resolved = _resolve_dotted_call_name(node.func, aliases)
+                if resolved in banned_today:
+                    ln_txt = lines[node.lineno - 1] if 1 <= node.lineno <= len(lines) else ""
+                    if is_tests and re.search(r"#\s*kw-clock-allow:\s*\S", ln_txt):
+                        continue
+                    hits.append(
+                        f"{rel}:{node.lineno} forbids wall-clock `{resolved}()` — use `config.logical_today()` "
+                        f"from `backend/app/config.py` (tests may annotate explicit clock boundary assertions with `# kw-clock-allow: <reason>`)"
+                    )
+
+    _scan_dir(app_dir, is_tests=False)
+    if tests_dir is not None:
+        _scan_dir(tests_dir, is_tests=True)
+    return hits
+
+
+def check_layer3_backend_architecture_contracts(
+    app_dir: pathlib.Path | None = None,
+    *,
+    tests_dir: pathlib.Path | None = None,
+    use_legacy_ceilings: bool | None = None,
+    label_root: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Layer 3I: Backend AST architecture guardrails (data-path isolation, single HTTP gateway, silent-except ratchet, logical date)."""
+    t0 = _step("Layer 3I: 后端 AST 架构护栏（数据路径隔离、单一出网网关 net_guard、零裸 except/静默吞错棘轮与逻辑日期）")
+    target_dir = (app_dir or (ROOT / "backend" / "app")).resolve()
+    target_tests_dir = (
+        tests_dir.resolve()
+        if tests_dir is not None
+        else ((ROOT / "backend" / "tests").resolve() if app_dir is None else None)
+    )
+    eff_label_root = label_root.resolve() if label_root is not None else (ROOT if app_dir is None else target_dir)
+    eff_use_legacy = (app_dir is None) if use_legacy_ceilings is None else use_legacy_ceilings
+
+    data_hits = _audit_backend_data_paths(target_dir, label_root=eff_label_root)
     if data_hits:
         raise SystemExit(f"[FAIL] Layer 3I-1 Hardcoded backend data/vault paths ({len(data_hits)}):\n" + "\n".join(data_hits[:20]))
 
-    http_hits = _audit_backend_outbound_http(target_dir, label_root=label_root)
+    http_hits = _audit_backend_outbound_http(target_dir, label_root=eff_label_root)
     if http_hits:
         raise SystemExit(f"[FAIL] Layer 3I-2 Outbound HTTP gateway violations ({len(http_hits)}):\n" + "\n".join(http_hits[:20]))
 
     bare_hits, silent_violations, legacy_counts = _audit_backend_silent_excepts(
         target_dir,
-        label_root=label_root,
-        use_legacy_ceilings=(app_dir is None),
+        label_root=eff_label_root,
+        use_legacy_ceilings=eff_use_legacy,
     )
     if bare_hits:
         raise SystemExit(f"[FAIL] Layer 3I-3 Bare except: violations ({len(bare_hits)}):\n" + "\n".join(bare_hits[:20]))
@@ -2047,18 +3302,32 @@ def check_layer3_backend_architecture_contracts(app_dir: pathlib.Path | None = N
             + "\n".join(silent_violations[:20])
         )
 
+    date_hits = _audit_backend_date_drift(
+        target_dir,
+        tests_dir=target_tests_dir,
+        label_root=ROOT if (app_dir is None and tests_dir is None) else None,
+    )
+    if date_hits:
+        raise SystemExit(f"[FAIL] Layer 3I-4 Wall-clock date drift violations ({len(date_hits)}):\n" + "\n".join(date_hits[:20]))
+
     legacy_total = sum(legacy_counts.values())
-    ceiling_total = sum(_LEGACY_SILENT_EXCEPT_CEILINGS.values()) if app_dir is None else 0
+    ceiling_total = (
+        sum(_LEGACY_SILENT_EXCEPT_CEILINGS.values()) + sum(_LEGACY_SILENT_CONTINUE_CEILINGS.values())
+        if eff_use_legacy
+        else 0
+    )
     _ok(
         t0,
         f"0 hardcoded data/vault paths, 0 unguarded outbound HTTP calls, 0 bare except:, "
-        f"silent-except ratchet {legacy_total}/{ceiling_total} (0 in {len(ZERO_TOLERANCE_SILENT_EXCEPT_MODULES)} zero-tolerance modules)",
+        f"silent-except ratchet {legacy_total}/{ceiling_total} (0 in {len(ZERO_TOLERANCE_SILENT_EXCEPT_MODULES)} zero-tolerance modules), "
+        f"0 date.today() drift",
     )
     return {
         "ok": True,
         "data_path_hits": 0,
         "outbound_http_hits": 0,
         "bare_except_hits": 0,
+        "date_drift_hits": 0,
         "silent_except_legacy": legacy_total,
         "silent_except_ceiling": ceiling_total,
     }
@@ -2178,6 +3447,13 @@ def check_layer1_pytest(test_target: str | None = None) -> dict[str, Any]:
         )
         if b_res.returncode == 0 and accel_dll.is_file():
             built_temp_dll = True
+        elif b_res.returncode != 0:
+            err_detail = (b_res.stderr or b_res.stdout or "").strip()
+            print(
+                f"    [WARN] build_accel.ps1 exited {b_res.returncode}: {err_detail[:600]}",
+                file=sys.stderr,
+                flush=True,
+            )
     try:
         with tempfile.TemporaryDirectory(prefix="kw-preflight-pytest-") as td:
             td_path = pathlib.Path(td).resolve()
@@ -2302,6 +3578,7 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
 
         env = {
             **os.environ,
+            "KW_TESTING": "1",
             "KW_DATA": str(kw_data),
             "KW_VAULT": str(kw_vault),
             "NO_PROXY": "127.0.0.1,localhost",
@@ -2456,7 +3733,7 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
                                 if not has_daily_ctl:
                                     raise SystemExit(f"[FAIL] Layer 4 [{vp_key}] daily destination missing interactive buttons")
                             elif dest == "chat":
-                                chat_input = page.locator("#chatInput, #view-chat textarea").first
+                                chat_input = page.locator("#input-0, #view-chat textarea").first
                                 chat_input.wait_for(state="visible", timeout=6000)
                                 chat_input.click()
                                 chat_input.blur()

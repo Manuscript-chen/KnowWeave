@@ -52,10 +52,20 @@ jobs:
         shell: pwsh
         run: python -m playwright install chromium
 
+      - name: Cache WebView2 SDK binaries
+        uses: actions/cache@v4
+        with:
+          path: backend/native/webview2
+          key: webview2-${{ runner.os }}-${{ hashFiles('backend/native/build_desktop.ps1') }}
+
+      - name: Prepare WebView2 SDK binaries
+        shell: pwsh
+        run: pwsh -File backend/native/build_desktop.ps1 -DownloadOnly
+
       - name: Sync derived mobile web bundle
         shell: pwsh
         run: node mobile/scripts/sync_web.mjs
 
       - name: Run four-layer preflight gate
         shell: pwsh
-        run: python scripts/preflight.py
+        run: python scripts/preflight.py --check-only

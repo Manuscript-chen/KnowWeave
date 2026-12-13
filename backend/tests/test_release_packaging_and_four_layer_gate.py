@@ -535,9 +535,9 @@ def test_slice5_preflight_layer4_dual_viewport_seven_destinations_and_cli():
         assert vp["http_errors"] == 0, vp
         assert vp["max_overflow_x"] == 0, vp
 
-    # CLI fast-mode check (Layer 1A DB quick_check + Layer 2 eval_suite + all Layer 3 static contracts)
+    # CLI fast-mode check (Layer 1A DB quick_check + Layer 2 eval_suite + all Layer 3 static contracts, read-only --check-only)
     r_fast = subprocess.run(
-        [sys.executable, str(WT_ROOT / "scripts" / "preflight.py"), "--fast"],
+        [sys.executable, str(WT_ROOT / "scripts" / "preflight.py"), "--fast", "--check-only"],
         cwd=WT_ROOT,
         capture_output=True,
         text=True,

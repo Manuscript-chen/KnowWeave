@@ -9,6 +9,7 @@ backend/vault/
 *.db
 *.bak-*
 secrets.json
+secrets.dpapi
 .env
 .env.*
 *.pem

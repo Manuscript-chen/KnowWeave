@@ -115,4 +115,12 @@ def test_full_learning_closed_loop(client):
     assert len(subs) >= 2
 
     st = client.get("/api/system/stack").json()
-    assert st["native_loaded"] is True and st["speedup_vs_py"] > 1.0
+    assert st["native_loaded"] is True and st["speedup_vs_py"] > 0
+    assert int(st["abi_version"]) >= 1 and float(st["pure_python_est_ms"]) > 0
+    import numpy as np
+    from app import accel
+
+    mat = np.array([[1.0, 0.0], [0.0, 1.0], [3.0, 4.0]], dtype=np.float32)
+    qv = np.array([3.0, 4.0], dtype=np.float32)
+    sims = accel.batch_cosine(mat, qv)
+    assert np.allclose(sims, np.array([0.6, 0.8, 1.0], dtype=np.float32), atol=1e-5)

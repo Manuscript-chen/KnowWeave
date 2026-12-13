@@ -168,7 +168,7 @@ def _find_unlayered_top_level_rules(css: str) -> tuple[list[str], list[str]]:
     return violations, errors
 
 
-def test_slice1_canonical_layer_order_zero_unlayered_rules_and_tokens_link_sync():
+def test_slice1_canonical_layer_order_zero_unlayered_rules_and_tokens_link_sync(tmp_path):
     """Seam S1: tokens.css 独立加载并同步至 mobile/www；四张核心样式表全部声明规范 @layer 顺序且零游离业务规则。"""
     index_html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
     tokens_path = CSS_DIR / "tokens.css"
@@ -217,12 +217,26 @@ def test_slice1_canonical_layer_order_zero_unlayered_rules_and_tokens_link_sync(
     sv_violations, sv_errors = _find_unlayered_top_level_rules(m_style.group(1))
     assert not sv_errors and not sv_violations, f"store_view.js injected style must be layered: {sv_errors + sv_violations}"
 
-    # 4) mobile/scripts/sync_web.mjs syncs tokens.css identically to mobile/www/css/tokens.css
-    r = subprocess.run(["node", str(SYNC_SCRIPT)], cwd=WT_ROOT, capture_output=True, text=True, check=False)
-    assert r.returncode == 0, f"sync_web.mjs failed: {r.stderr}"
-    synced_tokens = MOBILE_WWW_DIR / "css" / "tokens.css"
-    assert synced_tokens.exists(), "sync_web.mjs must copy frontend/css/tokens.css to mobile/www/css/tokens.css"
-    assert hashlib.sha256(tokens_path.read_bytes()).hexdigest() == hashlib.sha256(synced_tokens.read_bytes()).hexdigest()
+    # 4) Verify mobile/scripts/sync_web.mjs syncs tokens.css identically inside isolated tmp_path (never mutating live mobile/www/)
+    iso_fe = tmp_path / "frontend"
+    (iso_fe / "css").mkdir(parents=True)
+    (iso_fe / "index.html").write_text(index_html, encoding="utf-8")
+    (iso_fe / "css" / "tokens.css").write_bytes(tokens_path.read_bytes())
+    iso_script_dir = tmp_path / "mobile" / "scripts"
+    iso_script_dir.mkdir(parents=True)
+    iso_sync_script = iso_script_dir / "sync_web.mjs"
+    iso_sync_script.write_text(SYNC_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+
+    r = subprocess.run(["node", str(iso_sync_script)], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert r.returncode == 0, f"sync_web.mjs failed in isolated workspace: {r.stderr}"
+    iso_synced_tokens = tmp_path / "mobile" / "www" / "css" / "tokens.css"
+    assert iso_synced_tokens.exists(), "sync_web.mjs must copy frontend/css/tokens.css to mobile/www/css/tokens.css"
+    assert hashlib.sha256(tokens_path.read_bytes()).hexdigest() == hashlib.sha256(iso_synced_tokens.read_bytes()).hexdigest()
+
+    # If live mobile/www/css/tokens.css already exists, verify read-only SHA-256 parity without rewriting it
+    live_synced_tokens = MOBILE_WWW_DIR / "css" / "tokens.css"
+    if live_synced_tokens.is_file():
+        assert hashlib.sha256(tokens_path.read_bytes()).hexdigest() == hashlib.sha256(live_synced_tokens.read_bytes()).hexdigest()
 
 
 def _extract_selector_block(css_text: str, selector: str) -> dict[str, str]:
