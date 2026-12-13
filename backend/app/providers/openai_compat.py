@@ -404,6 +404,7 @@ class OpenAICompatProvider(Provider):
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         out: list[list[float]] = []
+        total_prompt_tokens = 0
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
             for i in range(0, len(texts), 64):
                 batch = texts[i:i + 64]
@@ -411,6 +412,10 @@ class OpenAICompatProvider(Provider):
                                       json={"model": self.model["model"], "input": batch})
                 if r.status_code >= 400:
                     raise ProviderError(f"HTTP {r.status_code}: {r.text[:300]}")
-                data = sorted(r.json()["data"], key=lambda d: d.get("index", 0))
+                payload = r.json()
+                u = payload.get("usage") or {}
+                total_prompt_tokens += int(u.get("prompt_tokens") or u.get("total_tokens") or 0)
+                data = sorted(payload["data"], key=lambda d: d.get("index", 0))
                 out += [d["embedding"] for d in data]
+        self._last_embed_tokens = total_prompt_tokens
         return out

@@ -7,6 +7,228 @@ import { api, cacheSet, isMobileUnconfigured } from './api.js?v=84';
 import { COLOR_MOOD_PRESETS, esc, openModal, toast } from './ui.js?v=84';
 import { getUiLang, setUiLang } from './i18n.js?v=84';
 import { saveLocalUserPreferencesForSync, recordLocalGoalForSync } from './sync_manager.js?v=84';
+import { hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
+
+const ONBOARDING_CLOUD_PRESETS = [
+ {
+  id: 'bailian_token_plan',
+  label: '阿里云百炼 Token Plan',
+  billing_mode: 'subscription',
+  provider: 'openai',
+  base_url: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+  console_url: 'https://bailian.console.aliyun.com/',
+  hint: '包月配额轨 · 按每日次数/Token 额度防护（不计算虚构美元）',
+ },
+ {
+  id: 'qianwen_token_plan',
+  label: '千问 AI Token Plan',
+  billing_mode: 'subscription',
+  provider: 'openai',
+  base_url: 'https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1',
+  console_url: 'https://platform.qianwenai.com/home/api-keys',
+  hint: '包月配额轨 · 套餐专属 Key（常见前缀 sk-sp-…）',
+ },
+ {
+  id: 'zhipu_coding',
+  label: '智谱 Coding Plan',
+  billing_mode: 'subscription',
+  provider: 'openai',
+  base_url: 'https://open.bigmodel.cn/api/coding/paas/v4',
+  console_url: 'https://open.bigmodel.cn/usercenter/apikeys',
+  hint: '包月配额轨 · Coding Plan 专属接口，支持次数/Token 双额度条',
+ },
+ {
+  id: 'deepseek',
+  label: 'DeepSeek（按量）',
+  billing_mode: 'payg',
+  provider: 'openai',
+  base_url: 'https://api.deepseek.com/v1',
+  console_url: 'https://platform.deepseek.com/api_keys',
+  hint: '按量参考轨 · 支持可编辑参考单价与每日美元红线',
+ },
+ {
+  id: 'bailian_payg',
+  label: '阿里云百炼（按量）',
+  billing_mode: 'payg',
+  provider: 'openai',
+  base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  console_url: 'https://bailian.console.aliyun.com/',
+  hint: '按量参考轨 · 标准按量接口，汇总对话/摘要/记忆/嵌入/重排开销',
+ },
+ {
+  id: 'openai',
+  label: 'OpenAI API',
+  billing_mode: 'payg',
+  provider: 'openai',
+  base_url: 'https://api.openai.com/v1',
+  console_url: 'https://platform.openai.com/api-keys',
+  hint: '按量参考轨 · 官方 OpenAI 接口',
+ },
+ {
+  id: 'anthropic',
+  label: 'Claude（Anthropic）',
+  billing_mode: 'payg',
+  provider: 'anthropic',
+  base_url: 'https://api.anthropic.com',
+  console_url: 'https://console.anthropic.com/settings/keys',
+  hint: '按量参考轨 · 原生 Anthropic 协议与提示缓存',
+ },
+];
+
+let _demoState = { isDemo: false, app: null, observerBound: false };
+
+function _renderDemoChrome() {
+ if (typeof document === 'undefined') return;
+ const app = _demoState.app;
+ const lang = getUiLang();
+ const tx = (zh, en, ja) => (lang === 'en' ? en : lang === 'ja' ? ja : zh);
+ const sidebar = document.getElementById('sidebar');
+ const existingSb = document.getElementById('kwDemoModeSidebarBadge');
+
+ if (!_demoState.isDemo) {
+  existingSb?.remove();
+  document.querySelectorAll('[data-kw-demo-strip="1"]').forEach((el) => el.remove());
+  return;
+ }
+
+ // 1) 桌面常驻侧栏（覆盖全部七大一级目的地，侧栏收起时自动切换为 42px 紧凑图标按钮）
+ const isMobileViewport = (window.innerWidth || 1280) <= 860;
+ const isDesktopCollapsed = !isMobileViewport && Boolean(document.getElementById('shell')?.classList.contains('collapsed'));
+ if (sidebar) {
+  let sbBtn = existingSb;
+  if (!sbBtn) {
+   sbBtn = document.createElement('button');
+   sbBtn.type = 'button';
+   sbBtn.id = 'kwDemoModeSidebarBadge';
+   sbBtn.setAttribute('data-demo-mode', 'offline_demo');
+   const foot = sidebar.querySelector('.sb-foot');
+   if (foot) sidebar.insertBefore(sbBtn, foot);
+   else sidebar.appendChild(sbBtn);
+  }
+  const fullTip = tx(
+   '当前未配置云端 API 密钥，正以离线演示模式运行（全功能零报错）。点击前往配置云端或包月套餐模型。',
+   'No cloud API key configured yet — running in honest Offline Demo Mode (zero errors). Click to connect a model.',
+   'クラウドAPIキー未設定のためオフラインデモモードで動作中。クリックしてモデルを設定。'
+  );
+  sbBtn.title = fullTip;
+  sbBtn.setAttribute('aria-label', tx('离线演示模式 · 配置云端模型', 'Offline Demo Mode · Setup Model', 'オフラインデモ · モデル設定'));
+  const renderKey = `${lang}|${isDesktopCollapsed ? 'col' : 'exp'}`;
+  if (sbBtn.dataset.demoRenderKey !== renderKey) {
+   sbBtn.dataset.demoRenderKey = renderKey;
+   if (isDesktopCollapsed) {
+    sbBtn.style.cssText =
+     'margin:6px auto 4px;padding:0;width:42px;height:42px;border-radius:10px;border:1px solid var(--warn);' +
+     'background:color-mix(in srgb, var(--warn) 10%, var(--bg-elev));color:var(--warn);' +
+     'display:flex;align-items:center;justify-content:center;cursor:pointer;' +
+     'font-size:15px;font-weight:700;line-height:1;flex:none;';
+    sbBtn.innerHTML = '<span aria-hidden="true">◇</span>';
+   } else {
+    sbBtn.style.cssText =
+     'margin:6px 10px 4px;padding:7px 10px;border-radius:10px;border:1px solid var(--warn);' +
+     'background:color-mix(in srgb, var(--warn) 10%, var(--bg-elev));color:var(--ink);' +
+     'display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:pointer;' +
+     'font-size:12px;line-height:1.35;text-align:left;flex:none;width:calc(100% - 20px);';
+    sbBtn.innerHTML = `<span style="display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden">
+     <span style="color:var(--warn);font-weight:700;flex:none">◇</span>
+     <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600">${esc(tx('离线演示模式', 'Offline Demo Mode', 'オフラインデモ'))}</span>
+    </span>
+    <span style="color:var(--accent);font-size:11px;white-space:nowrap;flex:none">${esc(tx('配模型 →', 'Setup →', '設定 →'))}</span>`;
+   }
+  }
+  sbBtn.onclick = () => app?.switchView?.('studio', 'models');
+ }
+
+ // 2) 手机端：在当前激活的非模态一级目的地视图顶部挂载轻量 1 行标识条（flex:none 绝不压字）
+ const activeView = document.querySelector('#mainStage > .view.active');
+ const canMountStrip = isMobileViewport && Boolean(activeView) && !activeView.classList.contains('is-modal-overlay');
+ document.querySelectorAll('[data-kw-demo-strip="1"]').forEach((el) => {
+  if (!canMountStrip || el.parentElement !== activeView) el.remove();
+ });
+ if (canMountStrip && activeView && !activeView.querySelector(':scope > [data-kw-demo-strip="1"]')) {
+  const strip = document.createElement('div');
+  strip.setAttribute('data-kw-demo-strip', '1');
+  strip.setAttribute('role', 'status');
+  strip.style.cssText =
+   'flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;' +
+   'padding:5px 12px;font-size:12px;line-height:1.35;' +
+   'background:color-mix(in srgb, var(--warn) 11%, var(--bg-elev));' +
+   'border-bottom:1px solid color-mix(in srgb, var(--warn) 38%, var(--line));color:var(--ink);';
+  strip.innerHTML = `<span style="display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden">
+   <span style="color:var(--warn);font-weight:700;flex:none">◇</span>
+   <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
+    tx('离线演示模式 · 未配密钥也可零报错体验', 'Offline Demo Mode · Zero-error preview', 'オフラインデモモード · エラーなし体験')
+   )}</span>
+  </span>
+  <button type="button" class="btn sm ghost" data-demo-setup-btn="1" style="padding:2px 8px;height:24px;font-size:11.5px;flex:none;color:var(--accent)">${esc(
+   tx('配置云端模型 →', 'Setup Model →', 'モデル設定 →')
+  )}</button>`;
+  strip.querySelector('[data-demo-setup-btn]')?.addEventListener('click', () => {
+   app?.switchView?.('studio', 'models');
+  });
+  activeView.prepend(strip);
+ }
+}
+
+export async function syncGlobalDemoModeIndicator(app, modelsMeta = null) {
+ if (app) _demoState.app = app;
+ if (typeof window !== 'undefined' && !_demoState.observerBound) {
+  _demoState.observerBound = true;
+  const stage = document.getElementById('mainStage');
+  const shell = document.getElementById('shell');
+  if (stage && typeof MutationObserver !== 'undefined') {
+   const moView = new MutationObserver(() => {
+    if (_demoState.isDemo) _renderDemoChrome();
+   });
+   const observeDirectViews = () => {
+    stage.querySelectorAll(':scope > .view').forEach((v) => {
+     if (v.dataset.kwDemoObserved === '1') return;
+     v.dataset.kwDemoObserved = '1';
+     moView.observe(v, { attributes: true, attributeFilter: ['class'], childList: true });
+    });
+   };
+   observeDirectViews();
+   const moStage = new MutationObserver(() => {
+    observeDirectViews();
+    if (_demoState.isDemo) _renderDemoChrome();
+   });
+   moStage.observe(stage, { childList: true });
+  }
+  if (shell && typeof MutationObserver !== 'undefined') {
+   const moShell = new MutationObserver(() => {
+    if (_demoState.isDemo) _renderDemoChrome();
+   });
+   moShell.observe(shell, { attributes: true, attributeFilter: ['class'] });
+  }
+  window.addEventListener('resize', () => {
+   if (_demoState.isDemo) _renderDemoChrome();
+  });
+ }
+
+ let meta = modelsMeta;
+ if (!meta && !isMobileUnconfigured()) {
+  try {
+   meta = await api.get('/api/system/models');
+  } catch {
+   meta = null;
+  }
+ }
+ const hasDirect = hasConfiguredDirectModel();
+ let isDemo = false;
+ if (!hasDirect) {
+  if (meta && typeof meta.demo_mode === 'boolean') {
+   isDemo = meta.demo_mode;
+  } else if (meta && meta.routes) {
+   const chatId = meta.routes.chat || 'mock';
+   const tutorId = meta.routes.tutor || 'mock';
+   isDemo = chatId === 'mock' && tutorId === 'mock';
+  } else if (isMobileUnconfigured()) {
+   isDemo = true;
+  }
+ }
+ _demoState.isDemo = isDemo;
+ _renderDemoChrome();
+ return isDemo;
+}
 
 export const EDUCATION_TAXONOMY = [
  {
@@ -306,10 +528,18 @@ function getLocalizedTracks(lang) {
 /* ==================== 1. 学段背景与多元并行学习任务设置面板 ==================== */
 export async function openOnboardingModal(app, onFinished) {
  let savedProfile = {};
+ let modelsInfo = null;
  try {
-  const cur = await api.get('/api/system/preferences');
+  const [cur, mRes] = await Promise.all([
+   api.get('/api/system/preferences').catch(() => ({})),
+   isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/system/models').catch(() => null),
+  ]);
   savedProfile = cur?.profile || {};
+  modelsInfo = mRes;
  } catch {}
+ const isDemoNow = modelsInfo ? Boolean(modelsInfo.demo_mode) : !hasConfiguredDirectModel();
+ let pickedCloudPresetId = ONBOARDING_CLOUD_PRESETS[0].id;
+ let cloudSetupOpen = false;
 
  const uiLang = getUiLang();
  const isEn = uiLang === 'en';
@@ -344,9 +574,9 @@ export async function openOnboardingModal(app, onFinished) {
     <div class="row-between" style="flex-wrap:wrap;gap:8px;align-items:center">
      <p class="muted" style="margin:0;font-size:13px;line-height:1.65;flex:1;min-width:220px">
       ${esc(tx(
-       '学段和主修方向只是帮 AI 拿准给你讲题时的深浅，不会限制你学别的领域。下面还可以随便勾选你想顺带一起学的跨学科方向。',
-       'Your stage and major only calibrate AI explanation depth — you can explore any subject freely and pick cross-disciplinary tracks below.',
-       '学習段階と専攻はAIの解説の深さを合わせるための目安です。他分野も自由に学べます。'
+       '优先接入云端大模型或常见包月套餐账号（百炼 Token Plan / 千问 / 智谱 Coding Plan / DeepSeek 等）；暂未准备密钥也可直接以离线演示模式零报错体验全部功能。',
+       'Start by connecting a cloud LLM or subscription plan (Bailian Token Plan, Zhipu Coding Plan, DeepSeek, OpenAI, Claude) — or skip keys to explore every section in honest zero-error Offline Demo Mode.',
+       'まずはクラウドLLMや月額プラン（Token Plan / Coding Plan / DeepSeek 等）を接続しましょう。キー未設定でもオフラインデモモードで全機能をエラーなく試せます。'
       ))}
      </p>
      <div class="seg" id="obLangSeg" aria-label="Interface language" style="flex:none">
@@ -354,6 +584,52 @@ export async function openOnboardingModal(app, onFinished) {
       <button type="button" data-ob-lang="en" class="${uiLang === 'en' ? 'on' : ''}">EN</button>
       <button type="button" data-ob-lang="ja" class="${uiLang === 'ja' ? 'on' : ''}">日本語</button>
      </div>
+    </div>
+
+    <div class="card" id="obCloudGuideCard" style="padding:13px 15px;display:grid;gap:10px;border-color:${isDemoNow ? 'var(--accent)' : 'var(--line)'}">
+     <div class="row-between" style="flex-wrap:wrap;gap:8px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+       <b style="font-size:13.5px">${esc(tx('0. 云端大模型与包月套餐快速接入', '0. Cloud LLM & Subscription Plan Quick Setup', '0. クラウドLLM・月額プランかんたん接続'))}</b>
+       <span class="chip ${isDemoNow ? 'warn' : 'ok'}" id="obDemoModeBadge">${
+        isDemoNow
+         ? esc(tx('◇ 当前：离线演示模式（未配密钥 · 零报错）', '◇ Offline Demo Mode (No key · Zero-error)', '◇ オフラインデモモード（キー未設定）'))
+         : esc(tx('✓ 已接入实时 AI 模型', '✓ Live AI Model Active', '✓ オンラインモデル接続済み'))
+       }</span>
+      </div>
+      <button type="button" class="btn sm ghost" id="btnObJumpModels">${esc(tx('进入完整模型工坊 →', 'Open Models Studio →', 'モデル設定へ →'))}</button>
+     </div>
+     <div style="display:grid;gap:6px">
+      <div class="tiny">${esc(tx('包月 / 套餐轨（按每日次数与 Token 额度管控，不显示虚构美元）：', 'Subscription / Plan Track (daily call & token quotas, no phantom USD):', '月額プラン（回数・トークン上限管理）：'))}</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px" id="obPlanPresetRow">
+       ${ONBOARDING_CLOUD_PRESETS.filter((p) => p.billing_mode === 'subscription')
+        .map((p) => `<button type="button" class="btn sm kw-ob-chip" data-ob-cloud-preset="${esc(p.id)}">${esc(p.label)}</button>`)
+        .join('')}
+      </div>
+      <div class="tiny" style="margin-top:2px">${esc(tx('按量计费轨（可编辑参考单价与每日金额红线）：', 'Pay-As-You-Go Track (editable reference pricing & daily USD cap):', '従量課金（編集可能な参考単価・日次上限）：'))}</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px" id="obPaygPresetRow">
+       ${ONBOARDING_CLOUD_PRESETS.filter((p) => p.billing_mode === 'payg')
+        .map((p) => `<button type="button" class="btn sm kw-ob-chip" data-ob-cloud-preset="${esc(p.id)}">${esc(p.label)}</button>`)
+        .join('')}
+      </div>
+     </div>
+     <div id="obQuickModelBox" style="display:none;padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--line);gap:8px">
+      <div class="row-between" style="flex-wrap:wrap;gap:6px">
+       <span class="tiny" id="obQuickPresetMeta" style="color:var(--ink-2)"></span>
+       <a id="obQuickConsoleLink" class="btn sm ghost" href="#" target="_blank" rel="noopener noreferrer">${esc(tx('去控制台获取 Key ↗', 'Get API Key ↗', 'キー取得 ↗'))}</a>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(190px, 1fr));gap:8px">
+       <input class="input mono" type="password" id="obQuickApiKey" autocomplete="off" placeholder="${esc(tx('粘贴 API 密钥（仅加密保存在本机）', 'Paste API key (stored securely on device)', 'APIキーを貼り付け（端末内に暗号化保存）'))}">
+       <div style="display:flex;gap:6px">
+        <input class="input mono" id="obQuickModelId" style="flex:1;min-width:0" placeholder="${esc(tx('输入模型 ID 或点发现', 'Model ID or click Discover', 'モデルIDを入力または取得'))}">
+        <button type="button" class="btn sm" id="btnObQuickDiscover">${esc(tx('发现模型', 'Discover', '取得'))}</button>
+       </div>
+      </div>
+      <div class="row-between" style="flex-wrap:wrap;gap:8px">
+       <span class="tiny" id="obQuickCloudStatus" style="color:var(--accent)"></span>
+       <button type="button" class="btn sm primary" id="btnObQuickSaveModel">${esc(tx('保存并设为默认模型', 'Save & Activate Model', '保存して有効化'))}</button>
+      </div>
+     </div>
+     <div class="tiny" style="color:var(--ink-3)">${esc(tx('后台本地模型绝对禁用锁已开启：未显式选中本地模型时，绝不会在后台私自唤醒 Ollama 占用算力。', 'Background Local-Model Lock active: local Ollama ports are never contacted unless explicitly selected.', 'ローカルモデル自動起動防止ロック有効：明示選択しない限りローカル推論は起動しません。'))}</div>
     </div>
 
     <div class="card" style="padding:14px 16px;display:grid;gap:13px">
@@ -442,6 +718,150 @@ export async function openOnboardingModal(app, onFinished) {
    }
   },
   onMount: (mRoot, close) => {
+   const quickBox = mRoot.querySelector('#obQuickModelBox');
+   const quickMeta = mRoot.querySelector('#obQuickPresetMeta');
+   const quickConsole = mRoot.querySelector('#obQuickConsoleLink');
+   const quickKeyInp = mRoot.querySelector('#obQuickApiKey');
+   const quickMidInp = mRoot.querySelector('#obQuickModelId');
+   const quickStatus = mRoot.querySelector('#obQuickCloudStatus');
+   const syncQuickPreset = (pid) => {
+    const pr = ONBOARDING_CLOUD_PRESETS.find((x) => x.id === pid) || ONBOARDING_CLOUD_PRESETS[0];
+    pickedCloudPresetId = pr.id;
+    mRoot.querySelectorAll('[data-ob-cloud-preset]').forEach((b) => {
+     b.classList.toggle('on', cloudSetupOpen && b.dataset.obCloudPreset === pr.id);
+    });
+    if (quickBox) quickBox.style.display = cloudSetupOpen ? 'grid' : 'none';
+    if (quickMeta) quickMeta.textContent = `${pr.label} · ${pr.hint}`;
+    if (quickConsole) quickConsole.href = pr.console_url;
+   };
+   mRoot.querySelectorAll('[data-ob-cloud-preset]').forEach((btn) => {
+    btn.onclick = () => {
+     const pid = btn.dataset.obCloudPreset;
+     if (cloudSetupOpen && pickedCloudPresetId === pid) {
+      cloudSetupOpen = false;
+     } else {
+      cloudSetupOpen = true;
+      pickedCloudPresetId = pid;
+     }
+     syncQuickPreset(pickedCloudPresetId);
+     if (cloudSetupOpen) quickKeyInp?.focus();
+    };
+   });
+   mRoot.querySelector('#btnObJumpModels')?.addEventListener('click', () => {
+    close();
+    app?.switchView?.('studio', 'models');
+   });
+   mRoot.querySelector('#btnObQuickDiscover')?.addEventListener('click', async (ev) => {
+    const pr = ONBOARDING_CLOUD_PRESETS.find((x) => x.id === pickedCloudPresetId) || ONBOARDING_CLOUD_PRESETS[0];
+    const kVal = (quickKeyInp?.value || '').trim();
+    if (!kVal) {
+     if (quickStatus) quickStatus.textContent = tx('请先粘贴 API 密钥再自动发现可用模型', 'Paste your API key first to discover models', '先にAPIキーを貼り付けてください');
+     quickKeyInp?.focus();
+     return;
+    }
+    const b = ev.currentTarget;
+    const orig = b.textContent;
+    b.disabled = true;
+    b.textContent = tx('探测中…', 'Probing…', '取得中…');
+    try {
+     const res = await api.post('/api/system/models/discover', {
+      provider_id: pr.id,
+      protocol: pr.provider,
+      base_url: pr.base_url,
+      api_key: kVal,
+     });
+     if (res.ok && Array.isArray(res.models) && res.models.length) {
+      const firstId = res.models[0]?.id || '';
+      if (quickMidInp && firstId) quickMidInp.value = firstId;
+      if (quickStatus) {
+       quickStatus.style.color = 'var(--ok)';
+       quickStatus.textContent = tx(`✓ 已发现 ${res.models.length} 个模型，已预填 ${firstId}`, `✓ Found ${res.models.length} models (prefilled ${firstId})`, `✓ ${res.models.length}件取得（${firstId}）`);
+      }
+     } else if (quickStatus) {
+      quickStatus.style.color = 'var(--err)';
+      quickStatus.textContent = res.warning || tx('未能拉取模型目录，可直接手动输入模型 ID', 'Could not list models; enter model ID manually', '一覧取得不可。モデルIDを手入力してください');
+     }
+    } catch (err) {
+     if (quickStatus) {
+      quickStatus.style.color = 'var(--err)';
+      quickStatus.textContent = err?.message || tx('发现失败', 'Discovery failed', '取得に失敗しました');
+     }
+    } finally {
+     b.disabled = false;
+     b.textContent = orig;
+    }
+   });
+   mRoot.querySelector('#btnObQuickSaveModel')?.addEventListener('click', async (ev) => {
+    const pr = ONBOARDING_CLOUD_PRESETS.find((x) => x.id === pickedCloudPresetId) || ONBOARDING_CLOUD_PRESETS[0];
+    const kVal = (quickKeyInp?.value || '').trim();
+    const midVal = (quickMidInp?.value || '').trim();
+    if (!kVal) {
+     if (quickStatus) {
+      quickStatus.style.color = 'var(--err)';
+      quickStatus.textContent = tx('请先粘贴 API 密钥', 'Please paste an API key first', 'APIキーを入力してください');
+     }
+     quickKeyInp?.focus();
+     return;
+    }
+    if (!midVal) {
+     if (quickStatus) {
+      quickStatus.style.color = 'var(--err)';
+      quickStatus.textContent = tx('请填写模型 ID 或先点“发现模型”', 'Enter a model ID or click Discover first', 'モデルIDを入力してください');
+     }
+     quickMidInp?.focus();
+     return;
+    }
+    const b = ev.currentTarget;
+    b.disabled = true;
+    try {
+     const saved = await api.post('/api/system/models', {
+      name: midVal,
+      provider: pr.provider,
+      base_url: pr.base_url,
+      model: midVal,
+      api_key: kVal,
+      extra: {
+       provider_id: pr.id,
+       provider_label: pr.label,
+       source_kind: 'third_party',
+       billing_mode: pr.billing_mode,
+      },
+     });
+     if (saved?.id) {
+      await api.put('/api/system/routes', {
+       routes: {
+        chat: saved.id,
+        tutor: saved.id,
+        quiz: saved.id,
+        summarize: saved.id,
+        extract: saved.id,
+        title: saved.id,
+        verify: saved.id,
+       },
+      });
+     }
+     await app?.chat?.refreshMeta?.();
+     await syncGlobalDemoModeIndicator(app);
+     const badge = mRoot.querySelector('#obDemoModeBadge');
+     if (badge) {
+      badge.className = 'chip ok';
+      badge.textContent = tx(`✓ 已启用 ${midVal}`, `✓ Active: ${midVal}`, `✓ 有効：${midVal}`);
+     }
+     if (quickStatus) {
+      quickStatus.style.color = 'var(--ok)';
+      quickStatus.textContent = tx(`已保存并切换默认模型为 ${midVal}`, `Saved and activated ${midVal}`, `${midVal} を保存して有効化しました`);
+     }
+     toast(tx(`已接入模型 ${midVal}`, `Connected model ${midVal}`, `${midVal} を接続しました`), '✓');
+    } catch (err) {
+     if (quickStatus) {
+      quickStatus.style.color = 'var(--err)';
+      quickStatus.textContent = err?.message || tx('保存模型失败', 'Failed to save model', '保存に失敗しました');
+     }
+    } finally {
+     b.disabled = false;
+    }
+   });
+
    mRoot.querySelector('#obMoodGrid')?.addEventListener('click', (ev) => {
     const card = ev.target.closest('[data-ob-mood]');
     if (!card) return;

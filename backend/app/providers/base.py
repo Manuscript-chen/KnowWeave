@@ -93,6 +93,16 @@ class ProviderError(RuntimeError):
     pass
 
 
+class BudgetExceededError(ProviderError):
+    """预算双轨闸门熔断异常（包月次数/Token 配额上限或按量金额红线）。"""
+
+    def __init__(self, message: str, *, track: str = "", reason: str = "", budget_status: dict | None = None):
+        super().__init__(message)
+        self.track = track
+        self.reason = reason
+        self.budget_status = budget_status or {}
+
+
 class Provider:
     def __init__(self, model: dict, api_key: str | None):
         self.model = model

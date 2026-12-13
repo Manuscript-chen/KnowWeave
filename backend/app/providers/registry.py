@@ -17,9 +17,9 @@ from typing import AsyncIterator
 import numpy as np
 
 from .. import config, db
-from ..util import parse_json, strip_thinking
+from ..util import count_tokens, parse_json, strip_thinking
 from .anthropic import AnthropicProvider
-from .base import ChatRequest, ChatResult, Message, Provider, ProviderError, ToolSpec, Usage
+from .base import BudgetExceededError, ChatRequest, ChatResult, Message, Provider, ProviderError, ToolSpec, Usage
 from .mock import MockProvider
 from .openai_compat import OpenAICompatProvider
 
@@ -41,30 +41,30 @@ TASKS: dict[str, str] = {
 PROVIDERS = {"openai": OpenAICompatProvider, "anthropic": AnthropicProvider, "mock": MockProvider}
 
 PRESETS = [  # 服务端「添加模型」快捷预置（绝不写死过时模型 ID，仅提供已验证官方接口与控制台链接）
-    {"name": "阿里云百炼（按量）", "provider": "openai", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "console_url": "https://bailian.console.aliyun.com/", "model": "", "context_window": 128000},
-    {"name": "阿里云百炼 Token Plan", "provider": "openai", "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", "console_url": "https://bailian.console.aliyun.com/", "model": "", "context_window": 128000},
-    {"name": "千问 AI 平台（按量）", "provider": "openai", "base_url": "https://maas.qianwenaiapi.com/compatible-mode/v1", "console_url": "https://platform.qianwenai.com/home/api-keys", "model": "", "context_window": 128000},
-    {"name": "千问 AI 平台 Token Plan", "provider": "openai", "base_url": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1", "console_url": "https://platform.qianwenai.com/home/api-keys", "model": "", "context_window": 128000},
-    {"name": "DeepSeek", "provider": "openai", "base_url": "https://api.deepseek.com/v1", "console_url": "https://platform.deepseek.com/api_keys", "model": "", "context_window": 64000},
-    {"name": "硅基流动 SiliconFlow", "provider": "openai", "base_url": "https://api.siliconflow.cn/v1", "console_url": "https://cloud.siliconflow.cn/account/ak", "model": "", "context_window": 128000},
-    {"name": "智谱开放平台（按量）", "provider": "openai", "base_url": "https://open.bigmodel.cn/api/paas/v4", "console_url": "https://open.bigmodel.cn/usercenter/apikeys", "model": "", "context_window": 128000},
-    {"name": "智谱 Coding Plan", "provider": "openai", "base_url": "https://open.bigmodel.cn/api/coding/paas/v4", "console_url": "https://open.bigmodel.cn/usercenter/apikeys", "model": "", "context_window": 128000},
-    {"name": "Kimi / Moonshot", "provider": "openai", "base_url": "https://api.moonshot.cn/v1", "console_url": "https://platform.moonshot.cn/console/api-keys", "model": "", "context_window": 128000},
-    {"name": "火山方舟 / 豆包", "provider": "openai", "base_url": "https://ark.cn-beijing.volces.com/api/v3", "console_url": "https://console.volcengine.com/ark", "model": "", "context_window": 128000},
-    {"name": "腾讯混元 Hunyuan", "provider": "openai", "base_url": "https://api.hunyuan.cloud.tencent.com/v1", "console_url": "https://console.cloud.tencent.com/tokenhub", "model": "", "context_window": 128000},
-    {"name": "MiniMax 开放平台", "provider": "openai", "base_url": "https://api.minimaxi.com/v1", "console_url": "https://platform.minimaxi.com/", "model": "", "context_window": 128000},
-    {"name": "阶跃星辰 StepFun", "provider": "openai", "base_url": "https://api.stepfun.com/v1", "console_url": "https://platform.stepfun.com/interface-key", "model": "", "context_window": 128000},
-    {"name": "OpenAI / ChatGPT API", "provider": "openai", "base_url": "https://api.openai.com/v1", "console_url": "https://platform.openai.com/api-keys", "model": "", "context_window": 128000},
-    {"name": "Anthropic / Claude（原生）", "provider": "anthropic", "base_url": "https://api.anthropic.com", "console_url": "https://console.anthropic.com/settings/keys", "model": "", "context_window": 200000, "supports_cache": 1},
-    {"name": "Google AI Studio / Gemini", "provider": "openai", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "console_url": "https://aistudio.google.com/apikey", "model": "", "context_window": 200000},
-    {"name": "OpenRouter", "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "console_url": "https://openrouter.ai/settings/keys", "model": "", "context_window": 128000},
-    {"name": "Azure OpenAI", "provider": "openai", "base_url": "https://{resource}.openai.azure.com/openai/v1", "console_url": "https://ai.azure.com/", "model": "", "context_window": 128000},
-    {"name": "Groq", "provider": "openai", "base_url": "https://api.groq.com/openai/v1", "console_url": "https://console.groq.com/keys", "model": "", "context_window": 128000},
-    {"name": "Together AI", "provider": "openai", "base_url": "https://api.together.xyz/v1", "console_url": "https://api.together.xyz/settings/api-keys", "model": "", "context_window": 128000},
-    {"name": "Fireworks AI", "provider": "openai", "base_url": "https://api.fireworks.ai/inference/v1", "console_url": "https://fireworks.ai/account/api-keys", "model": "", "context_window": 128000},
-    {"name": "Mistral AI", "provider": "openai", "base_url": "https://api.mistral.ai/v1", "console_url": "https://console.mistral.ai/api-keys", "model": "", "context_window": 128000},
-    {"name": "xAI (Grok)", "provider": "openai", "base_url": "https://api.x.ai/v1", "console_url": "https://console.x.ai/", "model": "", "context_window": 128000},
-    {"name": "本机 Ollama 服务", "provider": "openai", "base_url": "http://localhost:11434/v1", "console_url": "https://ollama.com/", "model": "", "context_window": 32000},
+    {"name": "阿里云百炼（按量）", "provider": "openai", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "console_url": "https://bailian.console.aliyun.com/", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "阿里云百炼 Token Plan", "provider": "openai", "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", "console_url": "https://bailian.console.aliyun.com/", "model": "", "context_window": 128000, "billing_mode": "subscription"},
+    {"name": "千问 AI 平台（按量）", "provider": "openai", "base_url": "https://maas.qianwenaiapi.com/compatible-mode/v1", "console_url": "https://platform.qianwenai.com/home/api-keys", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "千问 AI 平台 Token Plan", "provider": "openai", "base_url": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1", "console_url": "https://platform.qianwenai.com/home/api-keys", "model": "", "context_window": 128000, "billing_mode": "subscription"},
+    {"name": "DeepSeek", "provider": "openai", "base_url": "https://api.deepseek.com/v1", "console_url": "https://platform.deepseek.com/api_keys", "model": "", "context_window": 64000, "billing_mode": "payg"},
+    {"name": "硅基流动 SiliconFlow", "provider": "openai", "base_url": "https://api.siliconflow.cn/v1", "console_url": "https://cloud.siliconflow.cn/account/ak", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "智谱开放平台（按量）", "provider": "openai", "base_url": "https://open.bigmodel.cn/api/paas/v4", "console_url": "https://open.bigmodel.cn/usercenter/apikeys", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "智谱 Coding Plan", "provider": "openai", "base_url": "https://open.bigmodel.cn/api/coding/paas/v4", "console_url": "https://open.bigmodel.cn/usercenter/apikeys", "model": "", "context_window": 128000, "billing_mode": "subscription"},
+    {"name": "Kimi / Moonshot", "provider": "openai", "base_url": "https://api.moonshot.cn/v1", "console_url": "https://platform.moonshot.cn/console/api-keys", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "火山方舟 / 豆包", "provider": "openai", "base_url": "https://ark.cn-beijing.volces.com/api/v3", "console_url": "https://console.volcengine.com/ark", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "腾讯混元 Hunyuan", "provider": "openai", "base_url": "https://api.hunyuan.cloud.tencent.com/v1", "console_url": "https://console.cloud.tencent.com/tokenhub", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "MiniMax 开放平台", "provider": "openai", "base_url": "https://api.minimaxi.com/v1", "console_url": "https://platform.minimaxi.com/", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "阶跃星辰 StepFun", "provider": "openai", "base_url": "https://api.stepfun.com/v1", "console_url": "https://platform.stepfun.com/interface-key", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "OpenAI / ChatGPT API", "provider": "openai", "base_url": "https://api.openai.com/v1", "console_url": "https://platform.openai.com/api-keys", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "Anthropic / Claude（原生）", "provider": "anthropic", "base_url": "https://api.anthropic.com", "console_url": "https://console.anthropic.com/settings/keys", "model": "", "context_window": 200000, "supports_cache": 1, "billing_mode": "payg"},
+    {"name": "Google AI Studio / Gemini", "provider": "openai", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "console_url": "https://aistudio.google.com/apikey", "model": "", "context_window": 200000, "billing_mode": "payg"},
+    {"name": "OpenRouter", "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "console_url": "https://openrouter.ai/settings/keys", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "Azure OpenAI", "provider": "openai", "base_url": "https://{resource}.openai.azure.com/openai/v1", "console_url": "https://ai.azure.com/", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "Groq", "provider": "openai", "base_url": "https://api.groq.com/openai/v1", "console_url": "https://console.groq.com/keys", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "Together AI", "provider": "openai", "base_url": "https://api.together.xyz/v1", "console_url": "https://api.together.xyz/settings/api-keys", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "Fireworks AI", "provider": "openai", "base_url": "https://api.fireworks.ai/inference/v1", "console_url": "https://fireworks.ai/account/api-keys", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "Mistral AI", "provider": "openai", "base_url": "https://api.mistral.ai/v1", "console_url": "https://console.mistral.ai/api-keys", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "xAI (Grok)", "provider": "openai", "base_url": "https://api.x.ai/v1", "console_url": "https://console.x.ai/", "model": "", "context_window": 128000, "billing_mode": "payg"},
+    {"name": "本机 Ollama 服务", "provider": "openai", "base_url": "http://localhost:11434/v1", "console_url": "https://ollama.com/", "model": "", "context_window": 32000, "billing_mode": "local"},
 ]
 
 
@@ -414,14 +414,144 @@ def _infer_supports_cache(m: dict) -> int:
     return 0
 
 
+def _read_health_cache() -> dict[str, dict]:
+    raw = db.get_setting("model_health_cache", {}) or {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _save_health_entry(model_id: str, entry: dict) -> None:
+    if not model_id:
+        return
+    cache = dict(_read_health_cache())
+    sanitized = {
+        "ok": entry.get("ok"),
+        "status": str(entry.get("status") or ""),
+        "http_status": entry.get("http_status"),
+        "auth_invalid": bool(entry.get("auth_invalid")),
+        "latency_ms": entry.get("latency_ms"),
+        "error": _sanitize_discover_error(entry.get("error") or "") if entry.get("error") else "",
+        "checked_at": str(entry.get("checked_at") or db.now()),
+    }
+    cache[model_id] = sanitized
+    db.set_setting("model_health_cache", cache)
+
+
+def _clear_health_entry(model_id: str) -> None:
+    if not model_id:
+        return
+    cache = dict(_read_health_cache())
+    if model_id in cache:
+        cache.pop(model_id, None)
+        db.set_setting("model_health_cache", cache)
+
+
+def is_local_model(model: dict | None) -> bool:
+    """判断模型是否为本机/端侧推理服务（Ollama / llama.cpp / LM Studio / localhost / 127.0.0.1 / ::1 / 0.0.0.0 / 显式标记 local）。"""
+    if not model:
+        return False
+    if model.get("id") == "mock" or str(model.get("provider") or "").lower() == "mock":
+        return False
+    if str(model.get("provider") or "").lower() == "ollama":
+        return True
+    if _is_local(model):
+        return True
+    base_u = str(model.get("base_url") or "").strip().lower()
+    if ":11434" in base_u:
+        return True
+    ex = model.get("extra")
+    if isinstance(ex, str):
+        ex = config.loads(ex, {}) or {}
+    if isinstance(ex, dict):
+        bm = str(ex.get("billing_mode") or ex.get("billing_track") or "").strip().lower()
+        if bm == "local" or ex.get("is_local") or ex.get("isOnDevice") or ex.get("provider_id") == "ondevice_gguf":
+            return True
+    return False
+
+
+_SUBSCRIPTION_HINT_TOKENS = (
+    "token-plan",
+    "token_plan",
+    "token plan",
+    "/api/coding/",
+    "coding plan",
+    "coding_plan",
+    "zhipu_coding",
+    "bailian_token_plan",
+    "qianwen_token_plan",
+    "包月",
+    "套餐",
+    "subscription",
+)
+
+
+def infer_model_billing_mode(model: dict | None) -> str:
+    """推断模型计费模式：subscription | payg | free | local。"""
+    if not model:
+        return "free"
+    if model.get("id") == "mock" or str(model.get("provider") or "").lower() == "mock":
+        return "free"
+    ex = model.get("extra")
+    if isinstance(ex, str):
+        ex = config.loads(ex, {}) or {}
+    if isinstance(ex, dict):
+        explicit = str(ex.get("billing_mode") or ex.get("billing_track") or "").strip().lower()
+        if explicit in ("subscription", "payg", "free", "local"):
+            return explicit
+        if explicit == "quota":
+            return "subscription"
+    if is_local_model(model):
+        return "local"
+    sig_parts = [
+        str(model.get("base_url") or ""),
+        str(model.get("name") or ""),
+        str(ex.get("provider_id") or "") if isinstance(ex, dict) else "",
+        str(ex.get("provider_label") or "") if isinstance(ex, dict) else "",
+        str(ex.get("plan_note") or ex.get("planNote") or "") if isinstance(ex, dict) else "",
+    ]
+    sig = " ".join(sig_parts).lower()
+    if any(tok in sig for tok in _SUBSCRIPTION_HINT_TOKENS):
+        return "subscription"
+    if ":free" in str(model.get("model") or "").lower():
+        return "free"
+    return "payg"
+
+
+def model_billing_track(model: dict | None) -> str:
+    """将模型计费模式映射为预算双轨：quota（包月/免费/本地配额轨）或 payg（按量参考价目轨）。"""
+    mode = infer_model_billing_mode(model)
+    return "payg" if mode == "payg" else "quota"
+
+
+def is_demo_mode(routes: dict[str, str] | None = None) -> bool:
+    """判断系统当前是否处于离线演示模式（主对话与导师路由均为内置 mock）。"""
+    r = routes if routes is not None else get_routes()
+    chat_mid = str(r.get("chat") or "mock")
+    tutor_mid = str(r.get("tutor") or "mock")
+    if chat_mid != "mock":
+        m = get_model(chat_mid)
+        if m and m.get("enabled", 1) and str(m.get("provider") or "").lower() != "mock":
+            return False
+    if tutor_mid != "mock":
+        m = get_model(tutor_mid)
+        if m and m.get("enabled", 1) and str(m.get("provider") or "").lower() != "mock":
+            return False
+    return True
+
+
 def list_models() -> list[dict]:
     rows = db.q("SELECT * FROM models ORDER BY created")
     backend = get_secret_storage_status()["backend"]
+    health_cache = _read_health_cache()
     for r in rows:
         r["has_key"] = r["provider"] == "mock" or bool(get_api_key(r["id"])) or _is_local(r)
         r["extra"] = config.loads(r.get("extra"), {})
         r["supports_cache"] = _infer_supports_cache(r)
         r["key_storage"] = backend
+        r["is_local"] = is_local_model(r)
+        r["billing_mode"] = infer_model_billing_mode(r)
+        r["billing_track"] = model_billing_track(r)
+        if r["id"] in health_cache:
+            r["health"] = health_cache[r["id"]]
     return rows
 
 
@@ -435,7 +565,7 @@ def _is_local_url(url: str) -> bool:
     try:
         sp = urlsplit(raw if "://" in raw else f"http://{raw}")
         host = (sp.hostname or "").strip().lower().rstrip(".")
-        return host in ("localhost", "127.0.0.1", "::1", "localhost.localdomain")
+        return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "localhost.localdomain") or host.endswith(".localhost")
     except Exception:  # noqa: BLE001
         return False
 
@@ -471,10 +601,15 @@ def _infer_model_context_window(model_id: str, fallback: int = 128000) -> int:
     return int(fallback or 128000)
 
 
-def _sanitize_discover_error(raw: str) -> str:
+def _sanitize_discover_error(raw: str, *, extra_secrets: list[str] | None = None) -> str:
     import re
     s = str(raw or "").strip()
+    for sec in extra_secrets or ():
+        tok = str(sec or "").strip()
+        if len(tok) >= 6:
+            s = s.replace(tok, "[REDACTED_KEY]")
     s = re.sub(r"\bsk-[A-Za-z0-9_-]{6,}\b", "[REDACTED_KEY]", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bAIza[0-9A-Za-z_-]{16,}\b", "[REDACTED_KEY]", s)
     s = re.sub(r"\b(?:Bearer|Token)\s+[A-Za-z0-9._~+/=-]{6,}\b", "Bearer [REDACTED]", s, flags=re.IGNORECASE)
     s = re.sub(r"([?&]key=)[^&\s]+", r"\1[REDACTED]", s, flags=re.IGNORECASE)
     return s[:240]
@@ -749,7 +884,10 @@ def save_model(data: dict, model_id: str | None = None) -> dict:
     explicit_key = (data.get("api_key") or "").strip()
     if explicit_key:
         set_api_key(model_id, explicit_key)
-    elif not get_api_key(model_id) and not _is_local(fields):
+        _clear_health_entry(model_id)
+    elif "base_url" in fields:
+        _clear_health_entry(model_id)
+    if not explicit_key and not get_api_key(model_id) and not _is_local(fields):
         inherited = find_stored_api_key(
             inherit_from_model_id=str(data.get("inherit_key_from") or ""),
             provider_id=str(raw_extra.get("provider_id") or "") if isinstance(raw_extra, dict) else "",
@@ -759,6 +897,25 @@ def save_model(data: dict, model_id: str | None = None) -> dict:
             set_api_key(model_id, inherited)
     cleanup_and_normalize_models()
     out = get_model(model_id) or (db.q1("SELECT * FROM models WHERE model=?", (fields.get("model"),)) or {})
+    # 若用户在模型编辑器中显式修改了 price_in / price_out，同步覆盖价目表中同 model_id / model 名旧条目，防止旧价目表暗中遮蔽
+    if out and ("price_in" in fields or "price_out" in fields):
+        saved_dt = db.get_setting("dual_track_budget", {}) or {}
+        if isinstance(saved_dt, dict) and isinstance(saved_dt.get("price_table"), dict):
+            pt = dict(saved_dt["price_table"])
+            changed = False
+            out_mid = str(out.get("id") or "")
+            out_mname = str(out.get("model") or "").strip().lower()
+            for pk in list(pt.keys()):
+                if pk == out_mid or pk.strip().lower() == out_mname:
+                    cur_e = dict(pt[pk]) if isinstance(pt[pk], dict) else {}
+                    if "price_in" in fields:
+                        cur_e["price_in"] = max(0.0, float(fields["price_in"] or 0.0))
+                    if "price_out" in fields:
+                        cur_e["price_out"] = max(0.0, float(fields["price_out"] or 0.0))
+                    pt[pk] = cur_e
+                    changed = True
+            if changed:
+                db.set_setting("dual_track_budget", {**saved_dt, "price_table": pt})
     if out:
         out["has_key"] = out.get("provider") == "mock" or bool(get_api_key(out["id"])) or _is_local(out)
         out["extra"] = config.loads(out.get("extra"), {})
@@ -772,6 +929,7 @@ def delete_model(model_id: str) -> None:
     db.exec("UPDATE task_routes SET model_id='mock' WHERE model_id=?", (model_id,))
     db.exec("UPDATE sessions SET model_id='' WHERE model_id=?", (model_id,))
     set_api_key(model_id, None)
+    _clear_health_entry(model_id)
 
 
 def batch_update_group(
@@ -811,6 +969,9 @@ def batch_update_group(
             db.update("models", "id", mid, fields)
         if api_key and api_key.strip():
             set_api_key(mid, api_key.strip())
+            _clear_health_entry(mid)
+        elif base_url is not None:
+            _clear_health_entry(mid)
         updated += 1
     cleanup_and_normalize_models()
     return {"ok": True, "updated": updated, "models": list_models(), "routes": get_routes()}
@@ -1100,7 +1261,7 @@ async def discover_available_models(
         if not ids and last_err:
             raise RuntimeError(last_err)
     except Exception as e:  # noqa: BLE001
-        clean_err = _sanitize_discover_error(str(e))
+        clean_err = _sanitize_discover_error(str(e), extra_secrets=[resolved_key] if resolved_key else None)
         return {
             "ok": False,
             "models": [],
@@ -1206,14 +1367,16 @@ def _redact_trace_value(val):
 
 def record_trace(*, session_id=None, run_id=None, kind="llm", name="", input=None, output=None, model_id=None,
                  usage: Usage | None = None, cost=0.0, latency_ms=0, error=None) -> None:
+    from datetime import timezone
     u = usage or Usage()
+    ts_utc = config.local_now().astimezone(timezone.utc).isoformat(timespec="seconds")
     db.insert("traces", {"id": db.new_id(), "session_id": session_id, "run_id": run_id, "kind": kind, "name": name,
                          "input": _redact_trace_value(input),
                          "output": _redact_trace_value(output),
                          "model_id": model_id, "tokens_in": u.input, "tokens_out": u.output, "tokens_cached": u.cached,
                          "cost": max(0.0, float(cost or 0.0)), "latency_ms": latency_ms,
                          "error": _redact_trace_value(error)[:500] if error is not None else None,
-                         "created": db.now()})
+                         "created": ts_utc})
 
 
 def _is_transient_llm_error(exc: Exception) -> bool:
@@ -1232,11 +1395,39 @@ def _is_transient_llm_error(exc: Exception) -> bool:
     )
 
 
+def _is_rerank_model_name(model_name: str) -> bool:
+    m_low = str(model_name or "").strip().lower()
+    return "rerank" in m_low
+
+
+def _is_embed_model_name(model_name: str) -> bool:
+    m_low = str(model_name or "").strip().lower()
+    if not m_low or _is_rerank_model_name(m_low):
+        return False
+    if "embed" in m_low or "bge-m3" in m_low:
+        return True
+    tail = m_low.rsplit("/", 1)[-1]
+    return tail.startswith(("bge-", "gte-", "m3e-", "e5-", "nomic-embed", "mxbai-embed", "snowflake-arctic-embed"))
+
+
 def _fallback_candidate_models(primary_id: str, task: str | None = None) -> list[dict]:
-    """按优先级返回可用真实备选模型（绝不自动降级到 mock），最多 2 个。"""
+    """按优先级返回可用真实备选模型（绝不自动降级到 mock，严禁纳入未选中的本地 Ollama 或已触发预算熔断的模型），最多 2 个。"""
     local_only = is_local_only_mode()
+    budget = get_budget_status()
     out: list[dict] = []
     seen = {primary_id, "mock"}
+
+    def _eligible(m: dict | None) -> bool:
+        if not m or not m.get("enabled", 1) or m.get("provider") == "mock":
+            return False
+        if is_local_model(m):
+            return False
+        if local_only and is_cloud_model(m):
+            return False
+        if _is_model_track_throttled(m, budget):
+            return False
+        return True
+
     try:
         custom_fb = db.get_setting("model_fallbacks", {}) or {}
         if isinstance(custom_fb, dict):
@@ -1244,7 +1435,7 @@ def _fallback_candidate_models(primary_id: str, task: str | None = None) -> list
             for mid in cand_ids:
                 if mid and mid not in seen:
                     m = get_model(mid)
-                    if m and m.get("enabled", 1) and m.get("provider") != "mock" and (not local_only or not is_cloud_model(m)):
+                    if _eligible(m):
                         seen.add(mid)
                         out.append(m)
     except Exception:  # noqa: BLE001
@@ -1255,21 +1446,17 @@ def _fallback_candidate_models(primary_id: str, task: str | None = None) -> list
             mid = routes.get(pref_t)
             if mid and mid not in seen:
                 m = get_model(mid)
-                if m and m.get("enabled", 1) and m.get("provider") != "mock" and (not local_only or not is_cloud_model(m)):
+                if _eligible(m):
                     seen.add(mid)
                     out.append(m)
         for m in list_models():
             mid = m.get("id")
-            if not mid or mid in seen or not m.get("enabled", 1) or m.get("provider") == "mock":
-                continue
-            if local_only and is_cloud_model(m):
+            if not mid or mid in seen or not _eligible(m):
                 continue
             mname = str(m.get("model") or "").lower()
-            if "embed" in mname or "rerank" in mname:
+            if _is_embed_model_name(mname) or _is_rerank_model_name(mname):
                 continue
-            # 仅选已配置密钥或本地端点（ollama / 127.0.0.1 / localhost）的真实可用模型
-            is_local = m.get("provider") == "ollama" or _is_local(m)
-            if is_local or get_api_key(mid):
+            if get_api_key(mid):
                 seen.add(mid)
                 out.append(m)
     except Exception:  # noqa: BLE001
@@ -1277,12 +1464,347 @@ def _fallback_candidate_models(primary_id: str, task: str | None = None) -> list
     return out[:2]
 
 
+_PURPOSE_TO_BG_TASK: dict[str, str] = {
+    "mem_consolidate": "memory",
+    "mem_extract": "memory",
+    "mem_session_summary": "memory",
+    "mem_triples": "memory",
+    "mem_card": "memory",
+    "mem_evolve": "memory",
+    "memory": "memory",
+    "embed": "embed",
+    "rerank": "rerank",
+    "title": "title",
+    "summarize": "summarize",
+    "compact": "summarize",
+    "report": "summarize",
+    "media_study_pack": "summarize",
+    "extract": "extract",
+    "filter": "filter",
+    "ctx_filter": "filter",
+    "ctx_compress": "filter",
+    "contextualize": "filter",
+    "verify": "verify",
+    "recommendations": "summarize",
+}
+
+
+def is_local_model_explicitly_routed(model_id: str, task: str | None = None, *, routes: dict[str, str] | None = None) -> bool:
+    """判断本地模型是否被用户显式选作当前任务的有效路由。"""
+    if not model_id or model_id == "mock":
+        return False
+    r = routes if routes is not None else get_routes()
+    t = str(task or "").strip().lower()
+    if t in _AUX_BG_TASKS:
+        return r.get(t) == model_id
+    if t:
+        return r.get(t) == model_id or r.get("chat") == model_id
+    return any(v == model_id for v in r.values())
+
+
+def check_local_model_lock(
+    model: dict | None,
+    *,
+    task: str | None = None,
+    purpose: str | None = None,
+    explicit_override: bool = False,
+) -> None:
+    """后台本地模型绝对禁用锁：未显式路由本地模型时，禁止向本机 Ollama 等推理端口发起任何请求。"""
+    if not is_local_model(model):
+        return
+    p_low = str(purpose or "").strip().lower()
+    if p_low == "test":
+        return
+    t_low = str(task or "").strip().lower()
+    bg_task = _PURPOSE_TO_BG_TASK.get(p_low) or ("memory" if p_low.startswith("mem_") else "") or (t_low if t_low in _AUX_BG_TASKS else "")
+    mid = str((model or {}).get("id") or "")
+    routes = get_routes()
+    if bg_task:
+        if routes.get(bg_task) != mid:
+            raise ProviderError(
+                f"后台本地模型绝对禁用锁已生效：任务「{bg_task}」未显式路由至本地模型，已阻止唤醒本机推理端口"
+            )
+        return
+    if explicit_override:
+        return
+    if not is_local_model_explicitly_routed(mid, t_low or "chat", routes=routes):
+        raise ProviderError("本地模型未被显式选为当前有效路由，已阻止自动唤醒本机推理服务")
+
+
+DEFAULT_REFERENCE_PRICING: dict[str, dict] = {
+    "gpt-4o": {"label": "OpenAI GPT-4o", "price_in": 2.5, "price_out": 10.0},
+    "gpt-4o-mini": {"label": "OpenAI GPT-4o mini", "price_in": 0.15, "price_out": 0.60},
+    "gpt-4.1": {"label": "OpenAI GPT-4.1", "price_in": 2.0, "price_out": 8.0},
+    "gpt-4.1-mini": {"label": "OpenAI GPT-4.1 mini", "price_in": 0.40, "price_out": 1.60},
+    "claude-sonnet-4": {"label": "Claude Sonnet 4", "price_in": 3.0, "price_out": 15.0},
+    "claude-3-7-sonnet": {"label": "Claude 3.7 Sonnet", "price_in": 3.0, "price_out": 15.0},
+    "claude-3-5-sonnet": {"label": "Claude 3.5 Sonnet", "price_in": 3.0, "price_out": 15.0},
+    "deepseek-chat": {"label": "DeepSeek Chat", "price_in": 0.27, "price_out": 1.10},
+    "deepseek-reasoner": {"label": "DeepSeek Reasoner", "price_in": 0.55, "price_out": 2.19},
+    "qwen-max": {"label": "通义千问 Qwen-Max", "price_in": 1.60, "price_out": 6.40},
+    "qwen-plus": {"label": "通义千问 Qwen-Plus", "price_in": 0.40, "price_out": 1.20},
+    "qwen-turbo": {"label": "通义千问 Qwen-Turbo", "price_in": 0.05, "price_out": 0.20},
+    "qwen3": {"label": "通义千问 Qwen3", "price_in": 0.30, "price_out": 1.20},
+    "glm-4": {"label": "智谱 GLM-4（按量）", "price_in": 0.50, "price_out": 1.50},
+    "gemini-2.5-pro": {"label": "Gemini 2.5 Pro", "price_in": 1.25, "price_out": 10.0},
+    "gemini-2.5-flash": {"label": "Gemini 2.5 Flash", "price_in": 0.15, "price_out": 0.60},
+    "text-embedding-3-small": {"label": "OpenAI Embedding 3 Small", "price_in": 0.02, "price_out": 0.0, "price_embed": 0.02},
+    "text-embedding-v3": {"label": "DashScope Embedding v3", "price_in": 0.07, "price_out": 0.0, "price_embed": 0.07},
+    "bge-m3": {"label": "BGE-M3 Embedding", "price_in": 0.01, "price_out": 0.0, "price_embed": 0.01},
+    "bge-reranker": {"label": "BGE Reranker", "price_in": 0.05, "price_out": 0.0, "price_rerank": 0.05},
+}
+
+
+def get_budget_config() -> dict:
+    """读取预算双轨配置，并与历史 harness.daily_usd_limit / daily_call_limit 保持双向一致。"""
+    hs = db.get_setting("harness", {}) or {}
+    if not isinstance(hs, dict):
+        hs = {}
+    saved = db.get_setting("dual_track_budget", {}) or {}
+    if not isinstance(saved, dict):
+        saved = {}
+
+    payg_usd = float(saved.get("payg_daily_usd_limit", 0.0) or 0.0)
+    if "daily_usd_limit" in hs and hs.get("daily_usd_limit") is not None:
+        payg_usd = float(hs.get("daily_usd_limit") or 0.0)
+    aux_calls = int(saved.get("aux_daily_call_limit", 0) or 0)
+    if "daily_call_limit" in hs and hs.get("daily_call_limit") is not None:
+        aux_calls = int(hs.get("daily_call_limit") or 0)
+    aux_use_paid = bool(hs.get("aux_use_paid_model", saved.get("aux_use_paid_model", True)))
+
+    raw_pt = saved.get("price_table") if isinstance(saved.get("price_table"), dict) else {}
+    clean_pt: dict[str, dict] = {}
+    for k, v in raw_pt.items():
+        if isinstance(v, dict) and str(k).strip():
+            clean_pt[str(k).strip()] = {
+                "label": str(v.get("label") or ""),
+                "price_in": max(0.0, float(v.get("price_in") or 0.0)),
+                "price_out": max(0.0, float(v.get("price_out") or 0.0)),
+                "price_embed": None if v.get("price_embed") is None else max(0.0, float(v.get("price_embed") or 0.0)),
+                "price_rerank": None if v.get("price_rerank") is None else max(0.0, float(v.get("price_rerank") or 0.0)),
+            }
+
+    return {
+        "subscription_daily_call_limit": max(0, int(saved.get("subscription_daily_call_limit") or 0)),
+        "subscription_daily_token_limit": max(0, int(saved.get("subscription_daily_token_limit") or 0)),
+        "payg_daily_usd_limit": max(0.0, payg_usd),
+        "aux_daily_call_limit": max(0, aux_calls),
+        "aux_use_paid_model": aux_use_paid,
+        "price_table": clean_pt,
+        "rollover_hour": config.get_rollover_hour(),
+    }
+
+
+def save_budget_config(changes: dict) -> dict:
+    """严格经 Pydantic 校验并持久化预算双轨配置与可编辑参考价目表，同时同步到 harness 历史字段。"""
+    cur = get_budget_config()
+    merged_pt = dict(cur.get("price_table") or {})
+    if "price_table" in changes:
+        inc_pt = changes.get("price_table")
+        if not isinstance(inc_pt, dict):
+            raise ValueError("price_table 必须是键值映射对象")
+        if changes.get("replace_price_table"):
+            merged_pt = {}
+        for k, v in inc_pt.items():
+            key_s = str(k or "").strip()
+            if not key_s:
+                continue
+            if v is None:
+                merged_pt.pop(key_s, None)
+            else:
+                merged_pt[key_s] = v
+
+    candidate = {
+        "subscription_daily_call_limit": changes.get("subscription_daily_call_limit", cur["subscription_daily_call_limit"]),
+        "subscription_daily_token_limit": changes.get("subscription_daily_token_limit", cur["subscription_daily_token_limit"]),
+        "payg_daily_usd_limit": changes.get(
+            "payg_daily_usd_limit",
+            changes.get("daily_usd_limit", cur["payg_daily_usd_limit"]),
+        ),
+        "aux_daily_call_limit": changes.get(
+            "aux_daily_call_limit",
+            changes.get("daily_call_limit", cur["aux_daily_call_limit"]),
+        ),
+        "aux_use_paid_model": changes.get("aux_use_paid_model", cur["aux_use_paid_model"]),
+        "price_table": merged_pt,
+    }
+    validated = config.DualTrackBudgetConfigSchema.model_validate(candidate)
+    dumped = validated.model_dump()
+    db.set_setting("dual_track_budget", dumped)
+
+    hs = dict(db.get_setting("harness", {}) or {})
+    hs["daily_usd_limit"] = float(dumped["payg_daily_usd_limit"])
+    hs["daily_call_limit"] = int(dumped["aux_daily_call_limit"])
+    hs["aux_use_paid_model"] = bool(dumped["aux_use_paid_model"])
+    db.set_setting("harness", hs)
+    return get_budget_config()
+
+
+def _match_price_entry(table: dict[str, dict], model_id: str, model_name: str) -> tuple[dict | None, str]:
+    if not table:
+        return None, ""
+    if model_id and model_id in table:
+        return table[model_id], f"id:{model_id}"
+    m_low = (model_name or "").strip().lower()
+    if not m_low:
+        return None, ""
+    low_map = {k.strip().lower(): (k, v) for k, v in table.items() if isinstance(v, dict)}
+    if m_low in low_map:
+        orig_k, val = low_map[m_low]
+        return val, f"exact:{orig_k}"
+    best_k = ""
+    best_v = None
+    for lk, (orig_k, val) in low_map.items():
+        if lk == "default_payg":
+            continue
+        if m_low.startswith(lk) or lk in m_low:
+            if len(lk) > len(best_k):
+                best_k = orig_k
+                best_v = val
+    if best_v is not None:
+        return best_v, f"pattern:{best_k}"
+    return None, ""
+
+
+def _format_pricing_entry(entry: dict, source: str) -> dict:
+    pin = max(0.0, float(entry.get("price_in") or 0.0))
+    pout = max(0.0, float(entry.get("price_out") or 0.0))
+    pemb = max(0.0, float(entry["price_embed"])) if entry.get("price_embed") is not None else pin
+    prer = max(0.0, float(entry["price_rerank"])) if entry.get("price_rerank") is not None else pin
+    return {"price_in": pin, "price_out": pout, "price_embed": pemb, "price_rerank": prer, "source": source}
+
+
+def resolve_model_pricing(model: dict | None, budget_cfg: dict | None = None) -> dict:
+    """解析模型生效参考单价（USD / 1M Tokens）。包月/免费/本地轨恒为 0，严禁造假美元账。"""
+    if not model or model_billing_track(model) != "payg":
+        return {"price_in": 0.0, "price_out": 0.0, "price_embed": 0.0, "price_rerank": 0.0, "source": "quota_no_usd"}
+
+    cfg_b = budget_cfg if budget_cfg is not None else get_budget_config()
+    user_pt = cfg_b.get("price_table") or {}
+    mid = str(model.get("id") or "")
+    mname = str(model.get("model") or "")
+
+    # 1) 用户价目表精确覆盖（model_id 或 model 名）
+    if mid and mid in user_pt and isinstance(user_pt[mid], dict):
+        return _format_pricing_entry(user_pt[mid], f"user:{mid}")
+
+    m_low = mname.strip().lower()
+    user_low = {k.strip().lower(): (k, v) for k, v in user_pt.items() if isinstance(v, dict)}
+    if m_low and m_low in user_low:
+        orig_k, e = user_low[m_low]
+        return _format_pricing_entry(e, f"user:{orig_k}")
+
+    # 2) 模型自身显式单价（price_in / price_out > 0）
+    raw_pin = max(0.0, float(model.get("price_in") or 0.0))
+    raw_pout = max(0.0, float(model.get("price_out") or 0.0))
+    if raw_pin > 0.0 or raw_pout > 0.0:
+        return {"price_in": raw_pin, "price_out": raw_pout, "price_embed": raw_pin, "price_rerank": raw_pin, "source": "model"}
+
+    # 3) 用户价目表前缀规则
+    hit_u, src_u = _match_price_entry(user_pt, "", mname)
+    if hit_u is not None:
+        return _format_pricing_entry(hit_u, f"user_{src_u}")
+
+    # 4) 内置默认参考价目表
+    hit_d, src_d = _match_price_entry(DEFAULT_REFERENCE_PRICING, "", mname)
+    if hit_d is not None:
+        return _format_pricing_entry(hit_d, f"ref_{src_d}")
+
+    # 5) 用户自定义兜底 default_payg
+    if "default_payg" in user_low:
+        _, e = user_low["default_payg"]
+        return _format_pricing_entry(e, "user:default_payg")
+
+    return {"price_in": 0.0, "price_out": 0.0, "price_embed": 0.0, "price_rerank": 0.0, "source": "unset"}
+
+
+def compute_usage_cost_for_model(model: dict | None, u: Usage, *, kind: str = "llm", budget_cfg: dict | None = None) -> float:
+    """按计费轨道与可编辑参考价目表计算单次调用参考费用；非按量轨恒返回 0.0。"""
+    if not model or model_billing_track(model) != "payg":
+        return 0.0
+    pr = resolve_model_pricing(model, budget_cfg=budget_cfg)
+    if kind == "embed":
+        return max(0.0, (max(0, int(u.input or 0)) * pr["price_embed"]) / 1e6)
+    if kind == "rerank":
+        return max(0.0, (max(0, int(u.input or 0)) * pr["price_rerank"]) / 1e6)
+    pin = pr["price_in"]
+    pout = pr["price_out"]
+    cached = max(0, int(u.cached or 0))
+    cache_write = max(0, int(getattr(u, "cache_write", 0) or 0))
+    uncached = max(0, int(u.input or 0) - cached - cache_write)
+    out_t = max(0, int(u.output or 0))
+    return max(0.0, (uncached * pin + cached * pin * 0.1 + cache_write * pin * 1.25 + out_t * pout) / 1e6)
+
+
+def check_budget_gate(model: dict | None, *, purpose: str | None = None) -> None:
+    """预算双轨硬闸门：在发出任何上游网络请求前校验包月轨配额或按量轨金额红线，越线即抛 BudgetExceededError。"""
+    if not model:
+        return
+    mid = str(model.get("id") or "")
+    if mid == "mock" or str(model.get("provider") or "").lower() == "mock":
+        return
+    if (purpose or "").strip().lower() == "test":
+        return
+
+    st = get_budget_status()
+    mode = infer_model_billing_mode(model)
+    track = model_billing_track(model)
+
+    if track == "quota":
+        ex = model.get("extra")
+        if isinstance(ex, str):
+            ex = config.loads(ex, {}) or {}
+        pm = (st.get("per_model") or {}).get(mid) or {}
+        if isinstance(ex, dict):
+            m_call_lim = max(0, int(ex.get("daily_call_limit") or 0))
+            m_tok_lim = max(0, int(ex.get("daily_token_limit") or 0))
+            if m_call_lim > 0 and int(pm.get("calls") or 0) >= m_call_lim:
+                raise BudgetExceededError(
+                    f"模型「{model.get('name') or mid}」已达今日调用次数上限（{pm.get('calls', 0)}/{m_call_lim} 次），已熔断并在 {st['rollover_hour']:02d}:00 切日重置",
+                    track="subscription",
+                    reason="model_call_limit",
+                    budget_status=st,
+                )
+            if m_tok_lim > 0 and int(pm.get("tokens_total") or 0) >= m_tok_lim:
+                raise BudgetExceededError(
+                    f"模型「{model.get('name') or mid}」已达今日 Token 配额上限（{pm.get('tokens_total', 0)}/{m_tok_lim}），已熔断并在 {st['rollover_hour']:02d}:00 切日重置",
+                    track="subscription",
+                    reason="model_token_limit",
+                    budget_status=st,
+                )
+        if mode in ("subscription", "free"):
+            sub = st.get("subscription") or {}
+            if sub.get("exceeded"):
+                rsn = sub.get("reason") or "quota_limit"
+                if rsn == "call_limit":
+                    detail = f"今日包月/免费轨调用次数已达上限（{sub.get('calls', 0)}/{sub.get('call_limit', 0)} 次）"
+                else:
+                    detail = f"今日包月/免费轨 Token 配额已达上限（{sub.get('tokens', 0)}/{sub.get('token_limit', 0)} Tokens）"
+                raise BudgetExceededError(
+                    f"{detail}，预算双轨闸门已熔断，将于 {st['rollover_hour']:02d}:00 自动清零重算。",
+                    track="subscription",
+                    reason=rsn,
+                    budget_status=st,
+                )
+    else:
+        payg = st.get("payg") or {}
+        if payg.get("exceeded"):
+            raise BudgetExceededError(
+                f"今日按量轨参考开销已触达金额红线（${payg.get('cost', 0.0):.4f} / ${payg.get('usd_limit', 0.0):.4f} USD），"
+                f"预算双轨闸门已熔断，将于 {st['rollover_hour']:02d}:00 自动清零重算。",
+                track="payg",
+                reason="usd_limit",
+                budget_status=st,
+            )
+
+
 class LLM:
     _RETRY_DELAYS: tuple[float, ...] = (0.55, 1.35)
 
-    def __init__(self, model: dict, task: str | None = None):
+    def __init__(self, model: dict, task: str | None = None, *, explicit_override: bool = False):
         self.model = model
         self.task = task
+        self._explicit_override = bool(explicit_override)
         self.provider = make_provider(model)
 
     @property
@@ -1290,17 +1812,26 @@ class LLM:
         return self.model["id"]
 
     @property
+    def billing_mode(self) -> str:
+        return infer_model_billing_mode(self.model)
+
+    @property
+    def billing_track(self) -> str:
+        return model_billing_track(self.model)
+
+    @property
     def context_window(self) -> int:
         return int(self.model.get("context_window") or 32000)
 
-    def cost(self, u: Usage) -> float:
-        pin = float(self.model.get("price_in") or 0)
-        pout = float(self.model.get("price_out") or 0)
-        cached = max(0, int(u.cached or 0))
-        cache_write = max(0, int(getattr(u, "cache_write", 0) or 0))
-        uncached = max(0, int(u.input or 0) - cached - cache_write)
-        out_t = max(0, int(u.output or 0))
-        return max(0.0, (uncached * pin + cached * pin * 0.1 + cache_write * pin * 1.25 + out_t * pout) / 1e6)
+    def cost(self, u: Usage, *, model_override: dict | None = None) -> float:
+        target = model_override or self.model
+        return compute_usage_cost_for_model(target, u, kind="llm")
+
+    def embed_cost(self, tokens_in: int) -> float:
+        return compute_usage_cost_for_model(self.model, Usage(input=max(0, int(tokens_in or 0))), kind="embed")
+
+    def rerank_cost(self, tokens_in: int) -> float:
+        return compute_usage_cost_for_model(self.model, Usage(input=max(0, int(tokens_in or 0))), kind="rerank")
 
     def _req(self, messages, *, system=None, system_dynamic=None, tools=None, temperature=0.7, max_tokens=None,
              json_mode=False, purpose=None, reasoning_effort=None, context_window_override=None, session_id=None,
@@ -1322,6 +1853,8 @@ class LLM:
         if is_airgapped_offline() and is_cloud_model(self.model):
             raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端模型请求")
         req = self._req(messages, session_id=session_id, **kw)
+        check_local_model_lock(self.model, task=self.task, purpose=req.purpose, explicit_override=self._explicit_override)
+        check_budget_gate(self.model, purpose=req.purpose)
         t0 = time.perf_counter()
         text, usage, err = [], Usage(), None
         active_model = self.model
@@ -1342,6 +1875,12 @@ class LLM:
         try:
             for cand_model, cand_prov, is_fb in candidates:
                 cand_req = req if not is_fb else self._req(messages, session_id=session_id, model_override=cand_model, **kw)
+                if is_fb:
+                    try:
+                        check_local_model_lock(cand_model, task=self.task, purpose=cand_req.purpose, explicit_override=False)
+                        check_budget_gate(cand_model, purpose=cand_req.purpose)
+                    except ProviderError:
+                        continue
                 max_attempts = (len(self._RETRY_DELAYS) + 1) if str(cand_model.get("provider") or "").lower() != "mock" else 1
                 for attempt in range(max_attempts):
                     emitted_any = False
@@ -1386,7 +1925,8 @@ class LLM:
             _ = active_provider
             record_trace(session_id=session_id, run_id=run_id, kind="llm", name=req.purpose or "chat",
                          input={"messages": len(req.messages), "tools": len(req.tools or []), "effort": req.reasoning_effort},
-                         output="".join(text)[:2000], model_id=active_model["id"], usage=usage, cost=self.cost(usage),
+                         output="".join(text)[:2000], model_id=active_model["id"], usage=usage,
+                         cost=self.cost(usage, model_override=active_model),
                          latency_ms=int((time.perf_counter() - t0) * 1000), error=err)
 
     async def complete(self, messages, *, session_id=None, run_id=None, keep_thinking: bool = False, **kw) -> ChatResult:
@@ -1396,6 +1936,8 @@ class LLM:
         if is_airgapped_offline() and is_cloud_model(self.model):
             raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端模型请求")
         req = self._req(messages, session_id=session_id, **kw)
+        check_local_model_lock(self.model, task=self.task, purpose=req.purpose, explicit_override=self._explicit_override)
+        check_budget_gate(self.model, purpose=req.purpose)
         t0 = time.perf_counter()
         allow_fallback = (
             str(self.model.get("provider") or "").lower() != "mock"
@@ -1414,6 +1956,12 @@ class LLM:
         res: ChatResult | None = None
         for cand_model, cand_prov, is_fb in candidates:
             cand_req = req if not is_fb else self._req(messages, session_id=session_id, model_override=cand_model, **kw)
+            if is_fb:
+                try:
+                    check_local_model_lock(cand_model, task=self.task, purpose=cand_req.purpose, explicit_override=False)
+                    check_budget_gate(cand_model, purpose=cand_req.purpose)
+                except ProviderError:
+                    continue
             max_attempts = (len(self._RETRY_DELAYS) + 1) if str(cand_model.get("provider") or "").lower() != "mock" else 1
             for attempt in range(max_attempts):
                 try:
@@ -1445,7 +1993,8 @@ class LLM:
             res.text = strip_thinking(res.text)
         record_trace(session_id=session_id, run_id=run_id, kind="llm", name=req.purpose or "complete",
                      input={"messages": len(req.messages)}, output=res.text[:2000], model_id=used_model["id"],
-                     usage=res.usage, cost=self.cost(res.usage), latency_ms=int((time.perf_counter() - t0) * 1000))
+                     usage=res.usage, cost=self.cost(res.usage, model_override=used_model),
+                     latency_ms=int((time.perf_counter() - t0) * 1000))
         return res
 
     async def text(self, prompt, **kw) -> str:
@@ -1463,18 +2012,29 @@ class LLM:
                 return data
         return default if default is not None else {"_raw": last}
 
-    async def embed(self, texts: list[str]) -> list[np.ndarray]:
+    async def embed(self, texts: list[str], *, purpose: str = "embed") -> list[np.ndarray]:
         if not texts:
             return []
         if is_airgapped_offline() and is_cloud_model(self.model):
             raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端向量请求")
+        check_local_model_lock(self.model, task=self.task or "embed", purpose=purpose, explicit_override=self._explicit_override)
+        check_budget_gate(self.model, purpose=purpose)
         t0 = time.perf_counter()
-        vecs = await self.provider.embed(texts)
-        record_trace(kind="embed", name="embed", input={"n": len(texts)}, model_id=self.id,
+        try:
+            vecs = await self.provider.embed(texts)
+        except Exception as e:  # noqa: BLE001
+            record_trace(kind="embed", name=purpose, input={"n": len(texts)}, model_id=self.id,
+                         error=str(e), latency_ms=int((time.perf_counter() - t0) * 1000))
+            raise
+        prov_toks = int(getattr(self.provider, "_last_embed_tokens", 0) or 0)
+        est_toks = prov_toks if prov_toks > 0 else sum(max(1, count_tokens(t or "")) for t in texts)
+        u = Usage(input=est_toks, output=0, cached=0)
+        record_trace(kind="embed", name=purpose, input={"n": len(texts)}, model_id=self.id,
+                     usage=u, cost=self.embed_cost(est_toks),
                      latency_ms=int((time.perf_counter() - t0) * 1000))
         return [np.asarray(v, dtype=np.float32) for v in vecs]
 
-    async def rerank(self, query: str, documents: list[str], *, top_n: int | None = None) -> list[dict]:
+    async def rerank(self, query: str, documents: list[str], *, top_n: int | None = None, purpose: str = "rerank") -> list[dict]:
         """调用标准 Cross-Encoder Reranker 接口（兼容 SiliconFlow / Jina / Cohere / vLLM / DashScope / TEI）。
 
         返回 `[{"index": int, "score": float(0..10), "raw_score": float}]`，失败时抛 ProviderError。
@@ -1485,6 +2045,8 @@ class LLM:
             raise ProviderError("mock 模型不支持独立 Rerank API")
         if is_airgapped_offline() and is_cloud_model(self.model):
             raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端重排请求")
+        check_local_model_lock(self.model, task=self.task or "rerank", purpose=purpose, explicit_override=self._explicit_override)
+        check_budget_gate(self.model, purpose=purpose)
         import httpx
 
         base = (self.model.get("base_url") or "").strip().rstrip("/")
@@ -1543,53 +2105,76 @@ class LLM:
             if 0 <= idx < len(documents):
                 norm10 = raw_sc * 10.0 if 0.0 <= raw_sc <= 1.0 else raw_sc
                 out.append({"index": idx, "score": round(max(0.0, min(10.0, norm10)), 4), "raw_score": raw_sc})
+        rr_toks = 0
+        if isinstance(data, dict):
+            u_obj = data.get("usage") or {}
+            if isinstance(u_obj, dict):
+                rr_toks = int(u_obj.get("total_tokens") or u_obj.get("prompt_tokens") or 0)
+        if rr_toks <= 0:
+            rr_toks = max(1, count_tokens(query or "") + sum(count_tokens(d or "") for d in documents))
+        rr_usage = Usage(input=rr_toks, output=0, cached=0)
         record_trace(kind="rerank", name="rerank", input={"n": len(documents)},
                      output=f"scored={len(out)}", model_id=self.id,
+                     usage=rr_usage, cost=self.rerank_cost(rr_toks),
                      latency_ms=int((time.perf_counter() - t0) * 1000))
         return out
 
 
 def _fallback_real_model(routes: dict[str, str]) -> dict | None:
-    """当辅助文本任务（如总结笔记/抽取概念/命名/核查）仍指向 mock 但用户已配置并启用真实对话模型时，自动继承真实模型。"""
+    """当辅助文本任务（如总结笔记/抽取概念/命名/核查）仍指向 mock 但用户已将主对话路由到真实云端模型时，自动继承该云端模型；严禁自动唤醒本地模型或未路由模型。"""
     for pref_task in ("chat", "tutor", "quiz"):
         mid = routes.get(pref_task)
         if mid and mid != "mock":
             m = get_model(mid)
-            if m and m.get("enabled", 1) and m.get("provider") != "mock":
-                return m
-    for m in list_models():
-        if m.get("id") != "mock" and m.get("enabled", 1) and m.get("provider") != "mock":
-            mname = str(m.get("model") or "").lower()
-            if "embed" not in mname and "rerank" not in mname:
+            if m and m.get("enabled", 1) and m.get("provider") != "mock" and not is_local_model(m):
                 return m
     return None
 
 
 # 自动继承真实对话模型的用户可见质量任务（filter / memory / embed 保持本地极速，不拖慢每轮对话）
 _REAL_MODEL_FALLBACK_TASKS = frozenset({"chat", "tutor", "quiz", "summarize", "extract", "title", "verify"})
-_AUX_BG_TASKS = frozenset({"summarize", "extract", "title", "verify", "filter", "rerank"})
+_AUX_BG_TASKS = frozenset({"summarize", "extract", "title", "verify", "filter", "memory", "embed", "rerank"})
+
+
+def _classify_budget_category(kind: str, name: str) -> str:
+    k = str(kind or "").strip().lower()
+    n = str(name or "").strip().lower()
+    if k == "embed" or n == "embed":
+        return "embed"
+    if k == "rerank" or n == "rerank":
+        return "rerank"
+    if n in ("chat", "tutor", "feynman", "quiz", "reading", "media_qa"):
+        return "chat"
+    if n in ("summarize", "compact", "report", "media_study_pack"):
+        return "summarize"
+    if n.startswith("mem_") or n in ("memory", "extract"):
+        return "memory"
+    return "other"
 
 
 def get_budget_status() -> dict:
-    """汇总今日 AI 模型消耗与用户预算防护状态（按统一逻辑日 rollover_hour 计算）。"""
+    """汇总今日双轨 AI 模型消耗与用户预算防护状态（按统一逻辑日 rollover_hour 计算）。"""
     from datetime import timedelta
 
-    hs = db.get_setting("harness", {}) or {}
-    if not isinstance(hs, dict):
-        hs = {}
-    daily_usd_limit = max(0.0, float(hs.get("daily_usd_limit") or 0.0))
-    daily_call_limit = max(0, int(hs.get("daily_call_limit") or 0))
-    aux_use_paid = bool(hs.get("aux_use_paid_model", True))
+    cfg_b = get_budget_config()
+    daily_usd_limit = float(cfg_b["payg_daily_usd_limit"])
+    daily_call_limit = int(cfg_b["aux_daily_call_limit"])
+    aux_use_paid = bool(cfg_b["aux_use_paid_model"])
+    sub_call_limit = int(cfg_b["subscription_daily_call_limit"])
+    sub_token_limit = int(cfg_b["subscription_daily_token_limit"])
 
-    start_utc, end_utc = config.logical_day_bounds_utc()
+    rollover_h = config.get_rollover_hour()
+    today_date = config.logical_today(rollover_hour=rollover_h)
+    start_utc, end_utc = config.logical_day_bounds_utc(today_date, rollover_hour=rollover_h)
     pad_since = (start_utc - timedelta(days=1)).isoformat(timespec="seconds")
     pad_until = (end_utc + timedelta(days=1)).isoformat(timespec="seconds")
     raw_rows = db.q(
-        "SELECT name, tokens_in, tokens_out, tokens_cached, cost, created "
-        "FROM traces WHERE kind='llm' AND created >= ? AND created <= ?",
+        "SELECT kind, name, model_id, tokens_in, tokens_out, tokens_cached, cost, created "
+        "FROM traces WHERE kind IN ('llm', 'embed', 'rerank') AND created >= ? AND created <= ?",
         (pad_since, pad_until),
     )
 
+    models_by_id = {m["id"]: m for m in db.q("SELECT * FROM models")}
     today_calls = 0
     aux_calls = 0
     today_tin = 0
@@ -1599,24 +2184,108 @@ def get_budget_status() -> dict:
     today_aux_cost_raw = 0.0
     _interactive_names = {"chat", "tutor", "feynman", "quiz", "reading", "test"}
 
+    sub_calls = 0
+    sub_tokens = 0
+    payg_calls = 0
+    payg_tokens = 0
+    payg_cost_raw = 0.0
+    payg_breakdown: dict[str, dict] = {
+        k: {"calls": 0, "tokens": 0, "cost": 0.0}
+        for k in ("chat", "summarize", "memory", "embed", "rerank", "other")
+    }
+    per_model: dict[str, dict] = {}
+
     for r in raw_rows:
         dt_utc = config.parse_utc_dt(r.get("created"))
         if dt_utc is None or not (start_utc <= dt_utc < end_utc):
             continue
+        kind = str(r.get("kind") or "llm")
+        name = str(r.get("name") or "")
+        mid = str(r.get("model_id") or "")
+        m_row = models_by_id.get(mid)
+        b_mode = infer_model_billing_mode(m_row) if m_row else "free"
+        b_track = "payg" if (m_row and model_billing_track(m_row) == "payg") else "quota"
+
+        tin = max(0, int(r.get("tokens_in") or 0))
+        tout = max(0, int(r.get("tokens_out") or 0))
+        tcached = max(0, int(r.get("tokens_cached") or 0))
+        tot_tok = tin + tout
+        rec_cost = max(0.0, float(r.get("cost") or 0.0))
+
+        # 包月/免费/本地轨严禁产生虚构美元开销；仅兼容历史单测直接向 mock/无模型 trace 注入非零 cost 的场景
+        if b_track == "payg":
+            if rec_cost > 0.0:
+                eff_cost = rec_cost
+            elif tot_tok > 0:
+                eff_cost = compute_usage_cost_for_model(m_row, Usage(input=tin, output=tout, cached=tcached), kind=kind, budget_cfg=cfg_b)
+            else:
+                eff_cost = 0.0
+        else:
+            eff_cost = rec_cost if (mid == "mock" or m_row is None) else 0.0
+
         today_calls += 1
-        today_tin += int(r.get("tokens_in") or 0)
-        today_tout += int(r.get("tokens_out") or 0)
-        today_tcached += int(r.get("tokens_cached") or 0)
-        c_val = float(r.get("cost") or 0.0)
-        today_cost_raw += c_val
-        if str(r.get("name") or "") not in _interactive_names:
+        today_tin += tin
+        today_tout += tout
+        today_tcached += tcached
+        today_cost_raw += eff_cost
+        is_interactive = (kind == "llm" and name in _interactive_names)
+        if not is_interactive:
             aux_calls += 1
-            today_aux_cost_raw += c_val
+            today_aux_cost_raw += eff_cost
+
+        if mid:
+            pm = per_model.get(mid)
+            if pm is None:
+                pm = {
+                    "model_id": mid,
+                    "name": (m_row.get("name") if m_row else mid) or mid,
+                    "billing_mode": b_mode,
+                    "billing_track": b_track,
+                    "show_usd": b_track == "payg",
+                    "calls": 0,
+                    "tokens_in": 0,
+                    "tokens_out": 0,
+                    "tokens_total": 0,
+                    "cost": 0.0,
+                }
+                per_model[mid] = pm
+            pm["calls"] += 1
+            pm["tokens_in"] += tin
+            pm["tokens_out"] += tout
+            pm["tokens_total"] += tot_tok
+            pm["cost"] = round(pm["cost"] + (eff_cost if b_track == "payg" else 0.0), 6)
+
+        if b_mode == "subscription" or (b_mode == "free" and mid != "mock"):
+            if name != "test":
+                sub_calls += 1
+                sub_tokens += tot_tok
+        elif b_track == "payg":
+            payg_calls += 1
+            payg_tokens += tot_tok
+            payg_cost_raw += eff_cost
+            cat = _classify_budget_category(kind, name)
+            bk = payg_breakdown[cat]
+            bk["calls"] += 1
+            bk["tokens"] += tot_tok
+            bk["cost"] = round(bk["cost"] + eff_cost, 6)
 
     today_cost = round(max(0.0, today_cost_raw), 6)
-    usd_exceeded = bool(daily_usd_limit > 0 and today_cost >= daily_usd_limit)
+    payg_cost = round(max(0.0, payg_cost_raw), 6)
+
+    sub_calls_exceeded = bool(sub_call_limit > 0 and sub_calls >= sub_call_limit)
+    sub_tokens_exceeded = bool(sub_token_limit > 0 and sub_tokens >= sub_token_limit)
+    sub_exceeded = sub_calls_exceeded or sub_tokens_exceeded
+    sub_reason = "call_limit" if sub_calls_exceeded else ("token_limit" if sub_tokens_exceeded else "")
+
+    payg_exceeded = bool(daily_usd_limit > 0 and payg_cost >= daily_usd_limit)
+    # 兼容历史：若仅有无模型的直接 trace cost 也检查 today_cost
+    usd_exceeded = bool(daily_usd_limit > 0 and max(payg_cost, today_cost) >= daily_usd_limit)
     calls_exceeded = bool(daily_call_limit > 0 and aux_calls >= daily_call_limit)
+
     return {
+        "logical_date": today_date.isoformat(),
+        "rollover_hour": rollover_h,
+        "next_reset_at": end_utc.isoformat(timespec="seconds"),
         "today_calls": today_calls,
         "today_aux_calls": aux_calls,
         "today_chat_calls": max(0, today_calls - aux_calls),
@@ -1630,8 +2299,48 @@ def get_budget_status() -> dict:
         "aux_use_paid_model": aux_use_paid,
         "usd_exceeded": usd_exceeded,
         "calls_exceeded": calls_exceeded,
-        "bg_throttled": usd_exceeded or calls_exceeded,
+        "bg_throttled": usd_exceeded or calls_exceeded or sub_exceeded,
+        "subscription": {
+            "track": "quota",
+            "show_usd": False,
+            "calls": sub_calls,
+            "call_limit": sub_call_limit,
+            "call_ratio": round(min(1.0, sub_calls / sub_call_limit), 4) if sub_call_limit > 0 else 0.0,
+            "tokens": sub_tokens,
+            "token_limit": sub_token_limit,
+            "token_ratio": round(min(1.0, sub_tokens / sub_token_limit), 4) if sub_token_limit > 0 else 0.0,
+            "calls_exceeded": sub_calls_exceeded,
+            "tokens_exceeded": sub_tokens_exceeded,
+            "exceeded": sub_exceeded,
+            "reason": sub_reason,
+        },
+        "payg": {
+            "track": "payg",
+            "show_usd": True,
+            "calls": payg_calls,
+            "tokens": payg_tokens,
+            "cost": payg_cost,
+            "usd_limit": daily_usd_limit,
+            "usd_ratio": round(min(1.0, payg_cost / daily_usd_limit), 4) if daily_usd_limit > 0 else 0.0,
+            "exceeded": payg_exceeded,
+            "breakdown": payg_breakdown,
+        },
+        "per_model": per_model,
     }
+
+
+def _is_model_track_throttled(model: dict | None, budget: dict) -> bool:
+    if not model or model.get("id") == "mock" or str(model.get("provider") or "").lower() == "mock":
+        return False
+    if budget.get("calls_exceeded"):
+        return True
+    track = model_billing_track(model)
+    if track == "payg":
+        return bool((budget.get("payg") or {}).get("exceeded") or budget.get("usd_exceeded"))
+    mode = infer_model_billing_mode(model)
+    if mode in ("subscription", "free"):
+        return bool((budget.get("subscription") or {}).get("exceeded"))
+    return False
 
 
 def llm_for(task: str) -> LLM:
@@ -1640,28 +2349,24 @@ def llm_for(task: str) -> LLM:
     model = get_model(route_id) or get_model("mock")
     if not model.get("enabled", 1):
         model = get_model("mock")
-    # 隐私设置“仅本地模式”：禁止路由到任何云端模型，优先选本地推理模型，否则退回本地模拟模型
+    # 隐私设置“仅本地模式”：禁止路由到任何云端模型
     if is_local_only_mode():
         if is_cloud_model(model):
-            local_cand = next(
-                (m for m in list_models() if m.get("enabled", 1) and m.get("id") != "mock" and not is_cloud_model(m)),
-                None,
-            )
-            model = local_cand or get_model("mock")
+            model = get_model("mock")
         return LLM(model, task)
-    # 预算防护：若后台辅助任务被用户关闭付费借用或已触发今日预算/调用熔断，则保持轻量本地/模拟模型，不静默消耗主对话额度
+    # 预算双轨防护：若后台辅助任务所在计费轨已触发今日熔断，则退回 mock，不静默消耗主对话额度
     is_aux = task in _AUX_BG_TASKS
     budget = get_budget_status() if is_aux else None
-    if is_aux and budget and budget["bg_throttled"] and is_cloud_model(model):
+    if is_aux and budget and _is_model_track_throttled(model, budget):
         model = get_model("mock")
         return LLM(model, task)
     # 笔记生成/重排、概念关联抽取、自动命名、事实核查与对话类任务若仍指向默认 mock，
     # 自动沿用用户已启用的真实对话模型，避免“对话走真模型、生成笔记却退回假模板”；
     # filter / memory / embed 保持轻量快速，避免每轮对话前额外串行请求拖慢首字延迟。
     if task in _REAL_MODEL_FALLBACK_TASKS and (model.get("id") == "mock" or model.get("provider") == "mock"):
-        if not (is_aux and budget and (not budget["aux_use_paid_model"] or budget["bg_throttled"])):
+        if not (is_aux and budget and not budget["aux_use_paid_model"]):
             real_m = _fallback_real_model(routes)
-            if real_m is not None:
+            if real_m is not None and not (is_aux and budget and _is_model_track_throttled(real_m, budget)):
                 model = real_m
     return LLM(model, task)
 
@@ -1672,7 +2377,7 @@ def llm_by_id(model_id: str | None, task: str = "chat") -> LLM:
         if m:
             if is_local_only_mode() and is_cloud_model(m):
                 return llm_for(task)
-            return LLM(m, task)
+            return LLM(m, task, explicit_override=True)
     return llm_for(task)
 
 
@@ -1685,24 +2390,329 @@ async def embed_texts(texts: list[str]) -> list[np.ndarray]:
         return [np.asarray(mock_embed(t), dtype=np.float32) for t in texts]
 
 
+def _extract_http_status_from_error(err_text: str) -> int | None:
+    import re
+    m = re.search(r"\bHTTP\s+(\d{3})\b", str(err_text or ""), flags=re.IGNORECASE)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
 async def test_model(model_id: str) -> dict:
     raw_m = get_model(model_id)
     if raw_m and is_airgapped_offline() and is_cloud_model(raw_m):
-        return {"ok": False, "error": "已开启纯断网模式（Airgapped Offline），已阻止测试云端模型"}
+        res = {
+            "ok": False,
+            "status": "blocked_airgapped",
+            "http_status": None,
+            "auth_invalid": False,
+            "error": "已开启纯断网模式（Airgapped Offline），已阻止测试云端模型",
+        }
+        _save_health_entry(model_id, res)
+        return res
     llm = llm_by_id(model_id)
+    known_secret = (get_api_key(model_id) or "").strip()
     t0 = time.perf_counter()
     try:
         m_low = (llm.model.get("model") or "").lower()
-        if llm.task == "embed" or "embed" in m_low:
-            v = await llm.embed(["测试"])
-            return {"ok": True, "latency_ms": int((time.perf_counter() - t0) * 1000), "dim": int(len(v[0]))}
-        if llm.task == "rerank" or "rerank" in m_low:
-            rr = await llm.rerank("什么是快速排序？", ["快速排序采用分治策略，平均复杂度 O(n log n)。", "今天天气不错。"])
-            return {"ok": True, "latency_ms": int((time.perf_counter() - t0) * 1000), "scored": len(rr)}
+        if llm.task == "embed" or _is_embed_model_name(m_low):
+            v = await llm.embed(["测试"], purpose="test")
+            res = {
+                "ok": True,
+                "status": "healthy",
+                "http_status": 200,
+                "auth_invalid": False,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "dim": int(len(v[0])),
+            }
+            _save_health_entry(model_id, res)
+            return res
+        if llm.task == "rerank" or _is_rerank_model_name(m_low):
+            rr = await llm.rerank("什么是快速排序？", ["快速排序采用分治策略，平均复杂度 O(n log n)。", "今天天气不错。"], purpose="test")
+            res = {
+                "ok": True,
+                "status": "healthy",
+                "http_status": 200,
+                "auth_invalid": False,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "scored": len(rr),
+            }
+            _save_health_entry(model_id, res)
+            return res
         r = await llm.complete([Message("user", "只回复两个字：你好")], max_tokens=128, purpose="test")
-        return {"ok": True, "latency_ms": int((time.perf_counter() - t0) * 1000), "reply": r.text[:50]}
+        res = {
+            "ok": True,
+            "status": "healthy",
+            "http_status": 200,
+            "auth_invalid": False,
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "reply": r.text[:50],
+        }
+        _save_health_entry(model_id, res)
+        return res
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": str(e)[:300]}
+        clean_err = _sanitize_discover_error(str(e), extra_secrets=[known_secret] if known_secret else None)
+        code = _extract_http_status_from_error(clean_err)
+        auth_bad = code in (401, 403)
+        res = {
+            "ok": False,
+            "status": "auth_invalid" if auth_bad else ("rate_limited" if code == 429 else "error"),
+            "http_status": code,
+            "auth_invalid": auth_bad,
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "error": clean_err[:300],
+        }
+        _save_health_entry(model_id, res)
+        return res
+
+
+async def probe_model_health(model_id: str, *, include_local: bool = False) -> dict:
+    """单模型轻量验活：优先探测 /models 鉴别 401/403 失效密钥；404/405 回退最小推理探测；默认不唤醒本地 Ollama。"""
+    import httpx
+
+    row = get_model(model_id)
+    if not row:
+        return {
+            "model_id": model_id,
+            "ok": False,
+            "status": "not_found",
+            "http_status": 404,
+            "auth_invalid": False,
+            "error": "模型不存在",
+        }
+    base_meta = {
+        "model_id": row["id"],
+        "name": row.get("name") or row.get("model") or row["id"],
+        "model": row.get("model") or "",
+        "provider": row.get("provider") or "openai",
+        "base_url": row.get("base_url") or "",
+        "billing_mode": infer_model_billing_mode(row),
+        "billing_track": model_billing_track(row),
+    }
+    if row["id"] == "mock" or str(row.get("provider") or "").lower() == "mock":
+        return {
+            **base_meta,
+            "ok": True,
+            "status": "offline_demo",
+            "http_status": None,
+            "auth_invalid": False,
+            "latency_ms": 0,
+            "error": "",
+            "checked_at": db.now(),
+        }
+    if is_local_model(row) and not include_local:
+        return {
+            **base_meta,
+            "ok": None,
+            "status": "skipped_local",
+            "http_status": None,
+            "auth_invalid": False,
+            "latency_ms": None,
+            "error": "已按本地模型禁用锁跳过主动探测（仅在显式勾选或单独测速时探测本地端口）",
+            "checked_at": db.now(),
+        }
+    if is_airgapped_offline() and is_cloud_model(row):
+        res = {
+            **base_meta,
+            "ok": False,
+            "status": "blocked_airgapped",
+            "http_status": None,
+            "auth_invalid": False,
+            "latency_ms": 0,
+            "error": "已开启纯断网模式（Airgapped Offline），已阻止云端验活请求",
+            "checked_at": db.now(),
+        }
+        _save_health_entry(row["id"], res)
+        return res
+
+    raw_base = str(row.get("base_url") or "").strip()
+    if raw_base.startswith("__ondevice_port__:"):
+        port_part = raw_base.split(":", 1)[1] if ":" in raw_base else "8080"
+        raw_base = f"http://127.0.0.1:{int(port_part or 8080)}/v1"
+    clean_base = raw_base.rstrip("/")
+    if not clean_base:
+        clean_base = "https://api.anthropic.com" if row.get("provider") == "anthropic" else "https://api.openai.com/v1"
+
+    allow_lan = is_allow_lan_services()
+    url_err = _validate_discover_url(clean_base, allow_lan=allow_lan)
+    if url_err:
+        res = {
+            **base_meta,
+            "ok": False,
+            "status": "blocked_ssrf",
+            "http_status": None,
+            "auth_invalid": False,
+            "latency_ms": 0,
+            "error": url_err,
+            "checked_at": db.now(),
+        }
+        _save_health_entry(row["id"], res)
+        return res
+
+    api_key = (get_api_key(row["id"]) or "").strip()
+    if not is_local_model(row) and not api_key:
+        res = {
+            **base_meta,
+            "ok": False,
+            "status": "missing_key",
+            "http_status": None,
+            "auth_invalid": True,
+            "latency_ms": 0,
+            "error": "未配置 API 密钥，请先填入有效密钥",
+            "checked_at": db.now(),
+        }
+        _save_health_entry(row["id"], res)
+        return res
+
+    t0 = time.perf_counter()
+    proto = str(row.get("provider") or "openai").strip().lower()
+    if "generativelanguage.googleapis.com" in clean_base.lower() and not clean_base.lower().endswith("/openai"):
+        proto = "gemini"
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=6.0), follow_redirects=False) as client:
+            if proto == "anthropic":
+                anth_root = clean_base[:-3] if clean_base.lower().endswith("/v1") else clean_base
+                url = f"{anth_root}/v1/models"
+                hdrs = {
+                    "Accept": "application/json",
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                }
+                resp = await _safe_discover_get(client, url, headers=hdrs, allow_lan=allow_lan)
+            elif proto == "gemini":
+                gem_root = clean_base[:-7] if clean_base.lower().endswith("/models") else clean_base
+                resp = await _safe_discover_get(
+                    client,
+                    f"{gem_root}/models",
+                    params={"key": api_key},
+                    headers={"Accept": "application/json"},
+                    allow_lan=allow_lan,
+                )
+            else:
+                hdrs = {"Accept": "application/json"}
+                if api_key:
+                    hdrs["Authorization"] = f"Bearer {api_key}"
+                    if ".openai.azure.com" in clean_base.lower():
+                        hdrs["api-key"] = api_key
+                probe_url = clean_base if clean_base.lower().endswith("/models") else f"{clean_base}/models"
+                resp = await _safe_discover_get(client, probe_url, headers=hdrs, allow_lan=allow_lan)
+
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        code = int(resp.status_code)
+        if 200 <= code < 300:
+            res = {
+                **base_meta,
+                "ok": True,
+                "status": "healthy",
+                "http_status": code,
+                "auth_invalid": False,
+                "latency_ms": lat_ms,
+                "error": "",
+                "checked_at": db.now(),
+            }
+            _save_health_entry(row["id"], res)
+            return res
+        if code in (401, 403):
+            snippet = _sanitize_discover_error(resp.text[:180], extra_secrets=[api_key] if api_key else None)
+            res = {
+                **base_meta,
+                "ok": False,
+                "status": "auth_invalid",
+                "http_status": code,
+                "auth_invalid": True,
+                "latency_ms": lat_ms,
+                "error": f"HTTP {code} 密钥无效或无访问权限" + (f"：{snippet}" if snippet else ""),
+                "checked_at": db.now(),
+            }
+            _save_health_entry(row["id"], res)
+            return res
+        if code in (404, 405, 501):
+            # 部分网关不开放 GET /models，回退最小推理探测
+            fallback_res = await test_model(row["id"])
+            res = {
+                **base_meta,
+                "ok": bool(fallback_res.get("ok")),
+                "status": str(fallback_res.get("status") or ("healthy" if fallback_res.get("ok") else "error")),
+                "http_status": fallback_res.get("http_status"),
+                "auth_invalid": bool(fallback_res.get("auth_invalid")),
+                "latency_ms": fallback_res.get("latency_ms", lat_ms),
+                "error": _sanitize_discover_error(fallback_res.get("error") or "", extra_secrets=[api_key] if api_key else None),
+                "checked_at": db.now(),
+            }
+            _save_health_entry(row["id"], res)
+            return res
+        snippet = _sanitize_discover_error(resp.text[:180], extra_secrets=[api_key] if api_key else None)
+        res = {
+            **base_meta,
+            "ok": False,
+            "status": "rate_limited" if code == 429 else "unreachable",
+            "http_status": code,
+            "auth_invalid": False,
+            "latency_ms": lat_ms,
+            "error": f"HTTP {code}" + (f"：{snippet}" if snippet else ""),
+            "checked_at": db.now(),
+        }
+        _save_health_entry(row["id"], res)
+        return res
+    except Exception as e:  # noqa: BLE001
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        clean_err = _sanitize_discover_error(str(e), extra_secrets=[api_key] if api_key else None)
+        code = _extract_http_status_from_error(clean_err)
+        auth_bad = code in (401, 403)
+        res = {
+            **base_meta,
+            "ok": False,
+            "status": "auth_invalid" if auth_bad else "unreachable",
+            "http_status": code,
+            "auth_invalid": auth_bad,
+            "latency_ms": lat_ms,
+            "error": clean_err,
+            "checked_at": db.now(),
+        }
+        _save_health_entry(row["id"], res)
+        return res
+
+
+async def health_check_models(
+    model_ids: list[str] | None = None,
+    *,
+    include_local: bool = False,
+) -> dict:
+    """并发一键验活已配置模型账号，汇总健康、401/403 密钥失效与其他异常条目。"""
+    import asyncio
+
+    all_rows = db.q("SELECT * FROM models ORDER BY created")
+    if model_ids:
+        wanted = set(model_ids)
+        targets = [r for r in all_rows if r["id"] in wanted]
+    else:
+        targets = [r for r in all_rows if r["id"] != "mock" and str(r.get("provider") or "").lower() != "mock"]
+
+    sem = asyncio.Semaphore(5)
+
+    async def _run_one(mid: str) -> dict:
+        async with sem:
+            return await probe_model_health(mid, include_local=include_local)
+
+    results = list(await asyncio.gather(*(_run_one(r["id"]) for r in targets))) if targets else []
+    healthy_count = sum(1 for r in results if r.get("ok") is True)
+    invalid_key_count = sum(1 for r in results if r.get("auth_invalid") is True)
+    skipped_local_count = sum(1 for r in results if r.get("status") == "skipped_local")
+    error_count = sum(1 for r in results if r.get("ok") is False)
+    return {
+        "ok": True,
+        "checked": len(results) - skipped_local_count,
+        "total": len(results),
+        "healthy_count": healthy_count,
+        "invalid_key_count": invalid_key_count,
+        "error_count": error_count,
+        "skipped_local_count": skipped_local_count,
+        "results": results,
+    }
 
 
 async def rerank_documents(query: str, documents: list[str], *, top_n: int | None = None) -> list[dict] | None:
@@ -1715,5 +2725,5 @@ async def rerank_documents(query: str, documents: list[str], *, top_n: int | Non
     return await llm.rerank(query, documents, top_n=top_n)
 
 
-__all__ = ["LLM", "llm_for", "llm_by_id", "embed_texts", "rerank_documents", "TASKS", "PRESETS", "ensure_defaults",
+__all__ = ["LLM", "BudgetExceededError", "llm_for", "llm_by_id", "embed_texts", "rerank_documents", "TASKS", "PRESETS", "ensure_defaults",
            "Message", "ToolSpec", "ChatRequest", "record_trace"]

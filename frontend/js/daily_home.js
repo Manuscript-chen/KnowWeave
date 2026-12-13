@@ -16,7 +16,7 @@ import {
 import { esc, toast, openModal, openServerConfigModal, stripThinkingText, renderStatusMark } from './ui.js?v=84';
 import { renderMarkdown, renderInlineMath, truncateMathSafe } from './markdown.js?v=84';
 import { getOriginFromEvent } from './transitions.js?v=84';
-import { openGoalPlannerModal, openOnboardingModal } from './onboarding_goals.js?v=84';
+import { openGoalPlannerModal, openOnboardingModal, syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { buildUnifiedTodayRecs, saveTodayClaim, recordConceptBehaviorEvent, cleanSubjectLabel, cleanReasonText } from './today_rec_store.js?v=84';
 import { mountEmptyStarfield } from './starfield_empty.js?v=84';
@@ -666,9 +666,9 @@ export class DailyHomeController {
   /* 状态文案如实反映模型配置：未配置真实模型（路由到内置 mock）时不再写「已就绪」 */
   const chatMetaForStatus = this.app?.chat?.meta || {};
   const routedTutorId = chatMetaForStatus.routes?.tutor || chatMetaForStatus.routes?.chat || '';
-  const tutorIsDemo = !hasDirectLlm && (this.offline || (Array.isArray(chatMetaForStatus.models) && chatMetaForStatus.models.length > 0 && (!routedTutorId || routedTutorId === 'mock')));
-  const tutorStatusShort = tutorIsDemo ? tx('演示模式', 'Demo Mode', 'デモモード') : tx(`${esc(tutorTitle)} 已就绪`, `${esc(tutorTitle)} Ready`, `${esc(tutorTitle)} 準備完了`);
-  const tutorStatusLong = tutorIsDemo ? tx('演示模式 · 配好模型后可真正问答', 'Demo Mode · Add an API model in Settings for live tutoring', 'デモモード · 設定でモデルを追加すると本格的な指導が利用可能') : tx(`${esc(tutorTitle)} 已就绪`, `${esc(tutorTitle)} Ready`, `${esc(tutorTitle)} 準備完了`);
+  const tutorIsDemo = !hasDirectLlm && (this.offline || (chatMetaForStatus.demo_mode === true) || (Array.isArray(chatMetaForStatus.models) && chatMetaForStatus.models.length > 0 && (!routedTutorId || routedTutorId === 'mock')));
+  const tutorStatusShort = tutorIsDemo ? tx('离线演示模式', 'Offline Demo Mode', 'オフラインデモ') : tx(`${esc(tutorTitle)} 已就绪`, `${esc(tutorTitle)} Ready`, `${esc(tutorTitle)} 準備完了`);
+  const tutorStatusLong = tutorIsDemo ? tx('◇ 离线演示模式 · 未配置云端密钥，零报错畅游全功能（随时可配模型）', '◇ Offline Demo Mode · Zero-error preview without an API key (connect anytime)', '◇ オフラインデモモード · キー未設定でもエラーなしで体験可能') : tx(`${esc(tutorTitle)} 已就绪`, `${esc(tutorTitle)} Ready`, `${esc(tutorTitle)} 準備完了`);
   const hideOfflineBanner = sessionStorage.getItem('kw_hide_daily_offline') === '1';
   const conflictCnt = getPendingSyncConflicts().length;
   const tq = d.todayQueue || { items: [], counts: { cards: 0, wrong: 0, nodes: 0, notes: 0, total: 0 }, sprint_config: { rollover_hour: 0, buffer_days: 3, daily_minutes: 60 } };
@@ -848,6 +848,7 @@ export class DailyHomeController {
            <button type="button" class="btn sm primary" id="btnDailyQuickSend">${esc(t('home.ask_now'))}</button>
           </div>
           <div class="daily-empty-actions">
+           ${tutorIsDemo ? `<button type="button" class="btn sm primary" id="btnEmptySetupCloudModel">${esc(tx('接入云端 / 套餐模型 →', 'Connect Cloud / Plan Model →', 'クラウド・月額モデルを設定 →'))}</button>` : ''}
            <button type="button" class="btn sm" id="btnEmptyGoChat">${esc(t('home.enter_chat'))}</button>
            <button type="button" class="btn sm" id="btnEmptyGoStore">${esc(t('home.open_store'))}</button>
            <button type="button" class="btn sm ghost" id="btnHeroSetGoal">◎ ${esc(t('home.set_goal'))}</button>
@@ -935,7 +936,7 @@ export class DailyHomeController {
              ${heroSubjClean ? `<span class="kw-meta-tag">${esc(heroSubjClean)}</span>` : ''}
              ${Number(plan.today_minutes || 0) > 0 ? `<span class="kw-meta-tag kw-num" title="今日累计真实学习时长（含对话、做题与复习）">今日已学 ${Number(plan.today_minutes || 0)} 分钟</span>` : ''}
              ${hero ? `<span class="kw-meta-tag kw-num" title="仅代表当前知识点 ${esc(heroTitle)} 的掌握度">${tx(`本节点掌握 ${Math.round(Number(hero.mastery || 0) * 100)}%`, `Node Mastery ${Math.round(Number(hero.mastery || 0) * 100)}%`, `習得度 ${Math.round(Number(hero.mastery || 0) * 100)}%`)}</span>` : ''}
-             ${tutorIsDemo ? `<button type="button" class="kw-text-link tiny" id="btnHeroModelHint" title="当前未配置在线模型，问答将使用离线模拟回复">${tx('离线模拟模型 · 去配置 →', 'Offline Demo · Setup Model →', 'オフラインデモ · モデル設定 →')}</button>` : ''}
+             ${tutorIsDemo ? `<button type="button" class="kw-text-link tiny" id="btnHeroModelHint" title="当前未配置在线模型，正以离线演示模式运行">${tx('◇ 离线演示模式 · 去配置模型 →', '◇ Offline Demo Mode · Setup Model →', '◇ オフラインデモ · モデル設定 →')}</button>` : ''}
             </div>
             <h2 class="daily-hero-title">${renderInlineMath(heroTitle)}</h2>
             <p class="muted daily-hero-desc">${renderInlineMath(heroDesc)}</p>
@@ -2273,9 +2274,13 @@ export class DailyHomeController {
   container.querySelector('#dailyGoalRingBtn')?.addEventListener('click', openGoals);
   container.querySelector('#btnHeroSetGoal')?.addEventListener('click', openGoals);
   container.querySelector('#btnEmptyPlanGoal')?.addEventListener('click', openGoals);
+  container.querySelector('#btnEmptySetupCloudModel')?.addEventListener('click', () => {
+   this.app.switchView('studio', 'models');
+  });
   container.querySelector('#btnEmptyGoChat')?.addEventListener('click', (e) => {
    this.chat.setHomeMode('chat', getOriginFromEvent(e));
   });
+  syncGlobalDemoModeIndicator(this.app, this.app?.chat?.meta || null);
   container.querySelector('#btnEmptyGoStore')?.addEventListener('click', (e) => {
    this.app.switchView('store', { fullView: true, tab: 'all', returnView: 'daily' }, e);
   });

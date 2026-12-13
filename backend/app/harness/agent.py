@@ -2042,6 +2042,9 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 "output": est_output,
             },
             "cost": round(llm.cost(usage_total), 6),
+            "billing_mode": llm.billing_mode,
+            "billing_track": llm.billing_track,
+            "show_usd": llm.billing_track == "payg",
             "model": llm.model.get("name"),
             "is_mock": is_mock_model,
         }
@@ -2073,8 +2076,19 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             yield {"type": "habit_updated", **tctx.extra["habit_updated"]}
         yield {"type": "done", "message_id": last_msg_id, "is_mock": is_mock_model}
     except Exception as e:  # noqa: BLE001
+        from ..providers.base import BudgetExceededError
         ename = type(e).__name__
         detail = str(e).strip()
+        if isinstance(e, BudgetExceededError):
+            yield {
+                "type": "error",
+                "message": detail or "已触达今日预算双轨闸门上限，当前模型已熔断。",
+                "retryable": False,
+                "error_type": "BudgetExceededError",
+                "budget_track": e.track,
+                "budget_reason": e.reason,
+            }
+            return
         if any(k in ename for k in ("ConnectError", "Timeout", "Network", "Connection")) or "ConnectError" in detail:
             msg = f"无法连接模型或记忆接口（{ename}）。请检查网络/代理或前往「设置 → 模型服务」切换可用模型后重试。"
         else:

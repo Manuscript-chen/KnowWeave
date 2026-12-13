@@ -4,11 +4,12 @@ First-time users see the onboarding wizard to skip into a clean workspace or imp
 
 ## Sub-features
 
-- `ob-auto-open` displays the onboarding modal automatically when `profile.onboarded` is `false`.
-- `ob-skip` enters a neutral blank `今日` workspace without injecting a forced default major.
+- `ob-auto-open` displays the onboarding modal automatically when `profile.onboarded` is `false`, leading with `#obCloudGuideCard` (Cloud PAYG & Token Plan / Coding Plan quick setup plus honest Offline Demo Mode badge `#obDemoModeBadge`).
+- `ob-skip` enters a neutral blank `今日` workspace without injecting a forced default major, keeping `#kwDemoModeSidebarBadge` (desktop) and `[data-kw-demo-strip="1"]` (mobile) visible across all 7 destinations until a live model is routed.
 - `ob-demo-seed` imports starter notes, concepts, question set, and FSRS cards from the onboarding button.
 - `daily-overview` renders the daily plan, goal ring, quick question input, and navigation actions.
 - `nav-responsive` switches views via the desktop sidebar (`1440x900`) and mobile floating dial (`390x844`).
+- `models-health-and-budget` provides one-click cloud key health check (`#btnHealthCheckAllModels` highlighting `401/403` invalid keys in `#kwHealthCheckSummary`) and the Dual-Track AI Budget panel (`#kwDualTrackBudgetCard`, with `#kwBudgetTrackSub` quota bars free of phantom USD, `#kwBudgetTrackPayg` editable reference price table + USD redline aligned to `rollover_hour`, and `#kwBgLocalLockChip` background local-model lock status).
 
 ## How to get to it (user POV)
 
@@ -29,6 +30,7 @@ Preconditions:
 - **Confirm seeded side effects.** Run `{"action": "api_check", "path": "/api/system/preferences", "contains": "\"onboarded\":true"}` and `{"action": "api_check", "path": "/api/notes/list", "contains": "傅里叶级数"}`. Preferences persist `onboarded: true` and 6 seeded notes exist.
 - **Alternative clean skip path.** On a separate blank instance, click `#btnObSkip`, wait for `#modalRoot` hidden, reload, and verify `#modalRoot` stays hidden while `/api/notes/list` returns `[]`.
 - **Mobile navigation dial.** Run `drive --viewport mobile --feature daily-and-onboarding --entry-point mobile-dial` with `goto "/?lang=zh-CN"`, `click "#spiroCoreHit"`, `wait_visible "#spiroDialRing"`, `screenshot "mobile-dial-open"`, `click "[data-dial-id=\"nav_notes\"]"`, and `wait_visible "#view-notes.active"`. The radial dial opens and switches to `笔记`.
+- **Models one-click health check & dual-track budget.** Navigate to `设置` -> `模型服务` (`#studioNavBar [data-st-tab="models"]` on desktop; `#spiroCoreHit` -> `[data-dial-id="nav_studio"]` -> `[data-mob-st-tab="ai"]` -> `[data-open-st-tab="models"]` on mobile), verify `#kwDualTrackBudgetCard` (`#kwBudgetTrackSub` shows call/token quota bars without `$`, `#kwBudgetTrackPayg` shows editable reference pricing & USD redline), save limits with `#btnSaveDualBudget`, reload to verify persistence, and click `#btnHealthCheckAllModels` to confirm `#kwHealthCheckSummary` flags invalid/missing cloud keys (`[data-health-badge="auth_invalid"]`) while skipping unrouted local Ollama models.
 - **Proof.** Capture `daily-loaded.aria.txt`, `daily-loaded.png`, and `mobile-dial-open.png`; confirm clean `.transcript.json`.
 
 ## Gotchas

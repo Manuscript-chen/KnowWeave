@@ -26,7 +26,42 @@ def _reject_bool_int(v: Any) -> Any:
     return v
 
 
+def _reject_bool_float(v: Any) -> Any:
+    import math
+    if isinstance(v, bool):
+        raise ValueError("布尔值不能作为数值配置项")
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan", "+nan", "-nan"):
+            raise ValueError("配置项必须是有限实数")
+    if isinstance(v, (int, float)) and (math.isnan(float(v)) or math.isinf(float(v))):
+        raise ValueError("配置项必须是有限实数")
+    return v
+
+
 StrictIntField = Annotated[int, BeforeValidator(_reject_bool_int)]
+StrictFloatField = Annotated[float, BeforeValidator(_reject_bool_float)]
+
+
+class ReferencePriceEntry(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    label: str = ""
+    price_in: StrictFloatField = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    price_out: StrictFloatField = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    price_embed: StrictFloatField | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    price_rerank: StrictFloatField | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+
+
+class DualTrackBudgetConfigSchema(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    subscription_daily_call_limit: StrictIntField = Field(default=0, ge=0)
+    subscription_daily_token_limit: StrictIntField = Field(default=0, ge=0)
+    payg_daily_usd_limit: StrictFloatField = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    aux_daily_call_limit: StrictIntField = Field(default=0, ge=0)
+    aux_use_paid_model: bool = True
+    price_table: dict[str, ReferencePriceEntry] = Field(default_factory=dict)
 
 
 class ProfilePrefs(BaseModel):

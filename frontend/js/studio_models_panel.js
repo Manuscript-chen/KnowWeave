@@ -2,18 +2,55 @@
 import { api, isMobileUnconfigured, isLoopbackUrl } from './api.js?v=84';
 import { esc, toast, openModal, openPopover, enhanceSelects } from './ui.js?v=84';
 import { DIRECT_PROVIDER_PRESETS, findDirectProviderPreset, listDirectModels, listDirectProviders, getDirectProvider, saveDirectProvider, deleteDirectProvider, makeProviderModelEntryId, inferModelContextWindow, fetchProviderAvailableModels, getActiveDirectModel, setActiveDirectModelId, testDirectModelConnection } from './mobile_direct_llm.js?v=84';
+import { syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
 
 class _StudioModelsPanel {
  /* ==================== 11. 模型接入与按任务路由 ==================== */
  async renderModels(box) {
-  const [data, prefsData] = await Promise.all([
+  const isMobView = this._isMobileTarget();
+  const [data, prefsData, budgetResp] = await Promise.all([
    api.get('/api/system/models').catch(() => ({
     models: [{ id: 'mock', name: '离线内置占位模型', provider: 'mock', model: 'mock', context_window: 32000 }],
     routes: {},
     tasks: {},
+    demo_mode: true,
    })),
    isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/system/preferences').catch(() => null),
+   isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/system/budget').catch(() => null),
   ]);
+  syncGlobalDemoModeIndicator(this.app, data);
+  const budgetCfg = budgetResp?.config || {
+   subscription_daily_call_limit: 0,
+   subscription_daily_token_limit: 0,
+   payg_daily_usd_limit: 0,
+   aux_daily_call_limit: 0,
+   aux_use_paid_model: true,
+   price_table: {},
+   rollover_hour: 0,
+  };
+  const budgetSt = budgetResp?.status || {
+   logical_date: new Date().toISOString().slice(0, 10),
+   rollover_hour: budgetCfg.rollover_hour ?? 0,
+   subscription: { show_usd: false, calls: 0, call_limit: 0, call_ratio: 0, tokens: 0, token_limit: 0, token_ratio: 0, exceeded: false, reason: '' },
+   payg: {
+    show_usd: true,
+    calls: 0,
+    tokens: 0,
+    cost: 0,
+    usd_limit: 0,
+    usd_ratio: 0,
+    exceeded: false,
+    breakdown: {
+     chat: { calls: 0, tokens: 0, cost: 0 },
+     summarize: { calls: 0, tokens: 0, cost: 0 },
+     memory: { calls: 0, tokens: 0, cost: 0 },
+     embed: { calls: 0, tokens: 0, cost: 0 },
+     rerank: { calls: 0, tokens: 0, cost: 0 },
+     other: { calls: 0, tokens: 0, cost: 0 },
+    },
+   },
+  };
+  const defaultPriceTable = budgetResp?.default_price_table || {};
   const privPrefs = prefsData?.privacy || {};
   let allowLanServices = Boolean(privPrefs.allow_lan_services);
   let allowLanOllama = Boolean(allowLanServices || privPrefs.allow_lan_ollama);
@@ -104,7 +141,6 @@ class _StudioModelsPanel {
 
   const safeHttpUrl = (u) => (/^https?:\/\//i.test(String(u || '').trim()) ? String(u).trim() : '');
 
-  const isMobView = this._isMobileTarget();
   const renderCatalogSection = (provObj, isCustomMode) => {
    const catModels = Array.isArray(provObj?.models) ? provObj.models : [];
    const activeId = activeDirect?.id || '';
@@ -263,7 +299,7 @@ class _StudioModelsPanel {
 
   const usableActiveDirect = activeDirect && (activeDirect.has_key || activeDirect.isOnDevice) ? activeDirect : null;
   const pcRoutedModel = !isMobileUnconfigured()
-   ? models.find((x) => x.id === routes.chat && x.id !== 'mock') || models.find((x) => x.id !== 'mock') || null
+   ? models.find((x) => x.id === routes.chat && x.id !== 'mock') || null
    : null;
   const effectiveDefaultInfo = isMobView
    ? usableActiveDirect
@@ -291,21 +327,142 @@ class _StudioModelsPanel {
    ? { label: `默认：${usableActiveDirect.model}`, cls: 'ok', sub: '' }
    : null;
 
+  const isDemoModeModels = Boolean(data.demo_mode && !usableActiveDirect);
+  const invalidKeyModels = models.filter((m) => m.id !== 'mock' && m.health?.auth_invalid);
+  const realNonMockModels = models.filter((m) => m.id !== 'mock');
+  const subSt = budgetSt.subscription || {};
+  const paygSt = budgetSt.payg || {};
+  const paygBk = paygSt.breakdown || {};
+  const subCallPct = subSt.call_limit > 0 ? Math.min(100, Math.round((subSt.call_ratio || 0) * 100)) : 0;
+  const subTokPct = subSt.token_limit > 0 ? Math.min(100, Math.round((subSt.token_ratio || 0) * 100)) : 0;
+  const paygUsdPct = paygSt.usd_limit > 0 ? Math.min(100, Math.round((paygSt.usd_ratio || 0) * 100)) : 0;
+
+  // 构建可编辑参考价目表行（合并已配置按量模型 + 用户已编辑条目 + 常用默认规则）
+  const priceRowsMap = new Map();
+  const addPriceRow = (key, entry, isConfigured = false) => {
+   const k = String(key || '').trim();
+   if (!k || priceRowsMap.has(k.toLowerCase())) return;
+   priceRowsMap.set(k.toLowerCase(), {
+    key: k,
+    label: entry?.label || k,
+    price_in: Number(entry?.price_in ?? 0),
+    price_out: Number(entry?.price_out ?? 0),
+    price_embed: entry?.price_embed ?? null,
+    price_rerank: entry?.price_rerank ?? null,
+    isConfigured,
+   });
+  };
+  for (const [k, v] of Object.entries(budgetCfg.price_table || {})) {
+   addPriceRow(k, v, true);
+  }
+  for (const m of realNonMockModels) {
+   if (m.billing_track !== 'payg') continue;
+   const mk = String(m.model || '').trim();
+   if (!mk) continue;
+   const defMatch = defaultPriceTable[mk.toLowerCase()] || Object.entries(defaultPriceTable).find(([dk]) => mk.toLowerCase().includes(dk))?.[1];
+   addPriceRow(mk, {
+    label: m.name || mk,
+    price_in: Number(m.price_in || defMatch?.price_in || 0),
+    price_out: Number(m.price_out || defMatch?.price_out || 0),
+    price_embed: defMatch?.price_embed ?? null,
+    price_rerank: defMatch?.price_rerank ?? null,
+   }, true);
+  }
+  for (const defKey of ['deepseek-chat', 'qwen-plus', 'gpt-4o', 'bge-m3', 'bge-reranker']) {
+   if (defaultPriceTable[defKey]) addPriceRow(defKey, defaultPriceTable[defKey], false);
+  }
+  const savedPriceKeys = new Set(Object.keys(budgetCfg.price_table || {}).map((k) => String(k).toLowerCase()));
+  const editablePriceRows = Array.from(priceRowsMap.values());
+
+  const billingBadgeHTML = (m) => {
+   const bm = m.billing_mode || (m.is_local ? 'local' : 'payg');
+   if (bm === 'subscription') return '<span class="chip accent">包月配额轨</span>';
+   if (bm === 'free') return '<span class="chip">免费配额轨</span>';
+   if (bm === 'local') return '<span class="chip">本地推理（需显式路由）</span>';
+   return '<span class="chip">按量参考轨</span>';
+  };
+  const healthBadgeHTML = (m) => {
+   const h = m.health;
+   if (!h || !h.status) return '';
+   if (h.auth_invalid) {
+    const codeTxt = h.http_status ? `HTTP ${h.http_status}` : '未填密钥';
+    return `<span class="chip" data-health-badge="auth_invalid" style="border-color:var(--err);color:var(--err);background:color-mix(in srgb, var(--err) 12%, transparent)">△ ${esc(codeTxt)} 密钥失效</span>`;
+   }
+   if (h.ok === true) {
+    return `<span class="chip ok" data-health-badge="healthy">✓ 正常${h.latency_ms != null ? ` · ${h.latency_ms}ms` : ''}</span>`;
+   }
+   if (h.status === 'blocked_airgapped') {
+    return `<span class="chip warn" data-health-badge="blocked_airgapped">纯断网已拦截</span>`;
+   }
+   return `<span class="chip warn" data-health-badge="${esc(h.status)}">△ 异常${h.http_status ? ` ${h.http_status}` : ''}</span>`;
+  };
+
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:10px;min-width:0">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;max-width:100%">
-     <b style="font-size:15.5px">${isMobView ? '手机模型设置' : '模型服务与供应商'}</b>
+     <b style="font-size:15.5px">${isMobView ? '手机模型设置' : '模型服务、验活与预算双轨'}</b>
      ${
       effectiveDefaultInfo
-       ? `<span class="chip ${effectiveDefaultInfo.cls} kw-def-model-chip" title="${esc(effectiveDefaultInfo.label)}">${esc(effectiveDefaultInfo.label)}</span>`
-       : ''
+       ? `<span class="chip ${effectiveDefaultInfo.cls} kw-def-model-chip" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(effectiveDefaultInfo.label)}">${esc(effectiveDefaultInfo.label)}</span>`
+       : `<span class="chip warn" id="kwModelsDemoChip">◇ 离线演示模式</span>`
      }
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
+     ${!isMobileUnconfigured() ? `<button type="button" class="btn sm" id="btnHealthCheckAllModels" title="并发探测全部已配置云端账号，精准识别 401/403 失效密钥（默认不唤醒本地 Ollama）">一键验活全部账号</button>` : ''}
      <button type="button" class="btn sm" id="btnOpenCustomApiModal">自定义接口${customProviders.length ? ` (${customProviders.length})` : ''}</button>
      <button type="button" class="btn sm primary" id="btnOpenThirdPartyModal">+ 接入主流平台</button>
     </div>
    </div>
+
+   ${
+    isDemoModeModels
+     ? `<div class="card" id="kwModelsDemoBanner" style="margin-bottom:12px;padding:12px 14px;border-color:var(--warn);background:color-mix(in srgb, var(--warn) 8%, var(--bg-elev));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+         <div style="min-width:0;flex:1 1 240px">
+          <div style="font-size:13.5px;font-weight:600;color:var(--ink)">◇ 当前处于离线演示模式（未配置云端 API 密钥 · 全站零报错体验）</div>
+          <div class="tiny" style="margin-top:3px">推荐先接入阿里云百炼 Token Plan / 千问 / 智谱 Coding Plan 等包月套餐，或 DeepSeek / OpenAI / Claude 按量接口。</div>
+         </div>
+         <button type="button" class="btn sm primary" id="btnDemoBannerConnect">+ 立即接入云端 / 套餐</button>
+        </div>`
+     : ''
+   }
+
+   ${
+    !isMobileUnconfigured()
+     ? `<div id="kwHealthCheckSummary" class="card" style="margin-bottom:12px;padding:11px 14px;display:${invalidKeyModels.length || this._lastHealthSummary ? 'grid' : 'none'};gap:8px;border-color:${invalidKeyModels.length ? 'var(--err)' : 'var(--line)'}">
+         ${
+          this._lastHealthSummary
+           ? `<div class="row-between" style="flex-wrap:wrap;gap:6px">
+               <b style="font-size:13px">一键验活结果：已查 ${this._lastHealthSummary.checked} 个云端账号 · 正常 ${this._lastHealthSummary.healthy_count} 个${
+                this._lastHealthSummary.invalid_key_count
+                 ? ` · <span style="color:var(--err)">失效密钥 (401/403) ${this._lastHealthSummary.invalid_key_count} 个</span>`
+                 : ''
+               }${this._lastHealthSummary.skipped_local_count ? ` · 本地锁跳过 ${this._lastHealthSummary.skipped_local_count} 个` : ''}</b>
+              </div>`
+           : invalidKeyModels.length
+             ? `<div style="font-size:13px;font-weight:600;color:var(--err)">△ 检测到 ${invalidKeyModels.length} 个云端模型密钥失效（401 / 403），请及时更换密钥</div>`
+             : ''
+         }
+         ${
+          invalidKeyModels.length
+           ? `<div style="display:grid;gap:6px">
+               ${invalidKeyModels
+                .map(
+                 (im) => `<div data-invalid-key-row="${esc(im.id)}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:7px 10px;border-radius:9px;background:color-mix(in srgb, var(--err) 9%, var(--bg-subtle));border:1px solid color-mix(in srgb, var(--err) 45%, transparent)">
+                   <div style="min-width:0;flex:1">
+                    <span class="chip" style="border-color:var(--err);color:var(--err);margin-right:6px">${esc(im.health?.http_status ? `HTTP ${im.health.http_status}` : '未填密钥')}</span>
+                    <b style="font-size:12.5px">${esc(im.name)}</b>
+                    <span class="tiny" style="margin-left:6px;color:var(--err)">${esc(im.health?.error || '密钥无效或权限不足')}</span>
+                   </div>
+                   <button type="button" class="btn sm" data-fix-invalid-m="${esc(im.id)}">更换密钥</button>
+                  </div>`
+                )
+                .join('')}
+              </div>`
+           : ''
+         }
+        </div>`
+     : ''
+   }
 
    ${
     isMobView && effectiveDefaultInfo?.sub
@@ -328,12 +485,132 @@ class _StudioModelsPanel {
          <div class="row-between" style="gap:10px;padding-top:6px;border-top:1px solid var(--line)">
           <div style="min-width:0;flex:1">
            <div style="font-size:13px;font-weight:600;color:var(--ink)">允许连接本机 / 局域网 Ollama 模型服务</div>
-           <div class="tiny" style="margin-top:2px">默认遵循 Fail-Closed 安全策略拦截回环与内网发现地址；仅在连接本机或局域网推理服务时开启（云元数据地址始终拦截）。</div>
+           <div class="tiny" style="margin-top:2px">默认遵循 Fail-Closed 安全策略拦截回环与内网发现地址；且<strong>后台本地模型绝对禁用锁</strong>始终生效——未显式将任务路由到本地模型时，后台记忆/知识库/标题/推荐严禁私自唤醒本机 Ollama。</div>
           </div>
           <label class="switch" title="允许本机与局域网模型服务访问">
            <input type="checkbox" id="chkAllowLanOllama" ${allowLanOllama ? 'checked' : ''}>
            <span class="track"></span>
           </label>
+         </div>
+        </div>
+
+        <div class="card" id="kwDualTrackBudgetCard" style="margin-bottom:12px;padding:13px 15px;display:grid;gap:12px">
+         <div class="row-between" style="flex-wrap:wrap;gap:8px">
+          <div>
+           <b style="font-size:14px">预算双轨闸门与可编辑参考价目表</b>
+           <div class="tiny" style="margin-top:2px">逻辑日 <b>${esc(budgetSt.logical_date || '')}</b> · 遵循全局切日时间 <b>${String(Number(budgetSt.rollover_hour ?? 0)).padStart(2, '0')}:00</b> 自动清零重算</div>
+          </div>
+          <span class="chip ok" id="kwBgLocalLockChip">✓ 后台本地模型禁用锁：生效中</span>
+         </div>
+
+         <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(250px, 1fr));gap:12px">
+          <div id="kwBudgetTrackSub" style="padding:11px 12px;border-radius:11px;background:var(--bg-subtle);border:1px solid ${subSt.exceeded ? 'var(--err)' : 'var(--line)'};display:grid;gap:8px">
+           <div class="row-between" style="gap:6px;flex-wrap:wrap">
+            <b style="font-size:13px">包月 / 套餐 / 免费配额轨</b>
+            <span class="chip ${subSt.exceeded ? 'warn' : 'ok'}" id="kwSubBudgetBadge">${subSt.exceeded ? '△ 已达配额上限（熔断）' : '✓ 配额正常'}</span>
+           </div>
+           <div class="tiny">面向 Token Plan / Coding Plan 与免费模型，仅统计次数与 Token 进度，不展示虚构美元账单。</div>
+           <div>
+            <div class="row-between tiny">
+             <span>今日调用次数</span>
+             <span class="mono"><b>${Number(subSt.calls || 0)}</b>${subSt.call_limit > 0 ? ` / ${subSt.call_limit} 次 (${subCallPct}%)` : ' 次（不限）'}</span>
+            </div>
+            <div style="height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:4px">
+             <div style="height:100%;width:${subCallPct}%;background:${subSt.calls_exceeded ? 'var(--err)' : 'var(--accent)'};transition:width .25s ease"></div>
+            </div>
+           </div>
+           <div>
+            <div class="row-between tiny">
+             <span>今日 Token 额度</span>
+             <span class="mono"><b>${Number(subSt.tokens || 0).toLocaleString()}</b>${subSt.token_limit > 0 ? ` / ${Number(subSt.token_limit).toLocaleString()} (${subTokPct}%)` : ' Tokens（不限）'}</span>
+            </div>
+            <div style="height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:4px">
+             <div style="height:100%;width:${subTokPct}%;background:${subSt.tokens_exceeded ? 'var(--err)' : 'var(--ok)'};transition:width .25s ease"></div>
+            </div>
+           </div>
+           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:2px;align-items:end">
+            <label class="tiny" style="display:grid;gap:3px">
+             <span>每日次数上限 (0=不限)</span>
+             <input class="input mono" type="number" min="0" step="1" id="budSubCallLimit" value="${Number(budgetCfg.subscription_daily_call_limit || 0)}">
+            </label>
+            <label class="tiny" style="display:grid;gap:3px">
+             <span>每日 Token 上限 (0=不限)</span>
+             <input class="input mono" type="number" min="0" step="1000" id="budSubTokenLimit" value="${Number(budgetCfg.subscription_daily_token_limit || 0)}">
+            </label>
+           </div>
+          </div>
+
+          <div id="kwBudgetTrackPayg" style="padding:11px 12px;border-radius:11px;background:var(--bg-subtle);border:1px solid ${paygSt.exceeded ? 'var(--err)' : 'var(--line)'};display:grid;gap:8px">
+           <div class="row-between" style="gap:6px;flex-wrap:wrap">
+            <b style="font-size:13px">按量计费参考红线轨 (USD)</b>
+            <span class="chip ${paygSt.exceeded ? 'warn' : 'ok'}" id="kwPaygBudgetBadge">${paygSt.exceeded ? '△ 已跨金额红线（熔断）' : '✓ 预算正常'}</span>
+           </div>
+           <div class="tiny">按下方可编辑参考单价汇总主对话与后台辅助（摘要 / 记忆 / 嵌入 / 重排）。</div>
+           <div>
+            <div class="row-between tiny">
+             <span>今日参考估算</span>
+             <span class="mono"><b>$${Number(paygSt.cost || 0).toFixed(4)}</b>${paygSt.usd_limit > 0 ? ` / $${Number(paygSt.usd_limit).toFixed(2)} USD (${paygUsdPct}%)` : ' USD（不限）'}</span>
+            </div>
+            <div style="height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:4px">
+             <div style="height:100%;width:${paygUsdPct}%;background:${paygSt.exceeded ? 'var(--err)' : 'var(--accent)'};transition:width .25s ease"></div>
+            </div>
+           </div>
+           <div class="tiny mono" style="line-height:1.55;color:var(--ink-2)">
+            对话 $${Number(paygBk.chat?.cost || 0).toFixed(4)} · 摘要 $${Number(paygBk.summarize?.cost || 0).toFixed(4)} · 记忆 $${Number(paygBk.memory?.cost || 0).toFixed(4)} · 嵌入 $${Number(paygBk.embed?.cost || 0).toFixed(4)} · 重排 $${Number(paygBk.rerank?.cost || 0).toFixed(4)}${Number(paygBk.other?.cost || 0) > 0 ? ` · 其他 $${Number(paygBk.other.cost).toFixed(4)}` : ''}
+           </div>
+           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:2px;align-items:end">
+            <label class="tiny" style="display:grid;gap:3px">
+             <span>每日红线 USD (0=不限)</span>
+             <input class="input mono" type="number" min="0" step="0.05" id="budPaygUsdLimit" value="${Number(budgetCfg.payg_daily_usd_limit || 0)}">
+            </label>
+            <label class="tiny" style="display:grid;gap:3px">
+             <span>后台调用上限 (0=不限)</span>
+             <input class="input mono" type="number" min="0" step="1" id="budAuxCallLimit" value="${Number(budgetCfg.aux_daily_call_limit || 0)}">
+            </label>
+           </div>
+          </div>
+         </div>
+
+         <details id="kwRefPriceDetails" style="border-top:1px solid var(--line);padding-top:8px">
+          <summary class="tiny" style="cursor:pointer;font-weight:600;color:var(--ink)">可编辑参考价目表（USD / 1M Tokens · 点击展开自定义按量模型单价）</summary>
+          <div id="kwRefPriceTableWrap" style="margin-top:8px;display:grid;gap:6px;overflow-x:auto">
+           <table class="kw-table" style="font-size:12px">
+            <thead>
+             <tr>
+              <th>模型标识 / 规则</th>
+              <th align="right">输入 $/1M</th>
+              <th align="right">输出 $/1M</th>
+              <th align="right">嵌入/重排 $/1M</th>
+             </tr>
+            </thead>
+            <tbody>
+             ${editablePriceRows
+              .map(
+               (pr) => `<tr data-pt-row="${esc(pr.key)}" data-pt-label="${esc(pr.label || pr.key)}" data-pt-saved="${savedPriceKeys.has(String(pr.key).toLowerCase()) ? '1' : '0'}">
+                 <td><code class="mono">${esc(pr.key)}</code>${pr.label && pr.label !== pr.key ? `<span class="tiny" style="margin-left:5px">${esc(pr.label)}</span>` : ''}</td>
+                 <td align="right"><input class="input mono" type="number" min="0" step="0.01" data-pt-in="${esc(pr.key)}" value="${Number(pr.price_in || 0)}" style="width:76px;height:28px;text-align:right"></td>
+                 <td align="right"><input class="input mono" type="number" min="0" step="0.01" data-pt-out="${esc(pr.key)}" value="${Number(pr.price_out || 0)}" style="width:76px;height:28px;text-align:right"></td>
+                 <td align="right"><input class="input mono" type="number" min="0" step="0.01" data-pt-aux="${esc(pr.key)}" value="${Number(pr.price_embed ?? pr.price_rerank ?? pr.price_in ?? 0)}" style="width:76px;height:28px;text-align:right"></td>
+                </tr>`
+              )
+              .join('')}
+            </tbody>
+           </table>
+           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <input class="input mono" id="ptNewKey" placeholder="新增模型标识（如 my-model）" style="flex:1 1 160px;height:30px">
+            <input class="input mono" id="ptNewIn" type="number" min="0" step="0.01" placeholder="输入 $/1M" style="width:94px;height:30px">
+            <input class="input mono" id="ptNewOut" type="number" min="0" step="0.01" placeholder="输出 $/1M" style="width:94px;height:30px">
+           </div>
+          </div>
+         </details>
+
+         <div class="row-between" style="flex-wrap:wrap;gap:8px">
+          <label class="switch" style="font-size:12.5px">
+           <input type="checkbox" id="budAuxPaid" ${budgetCfg.aux_use_paid_model !== false ? 'checked' : ''}>
+           <span class="track"></span>
+           <span>允许后台辅助任务（自动命名 / 摘要 / 概念抽取）在预算内沿用云端主模型</span>
+          </label>
+          <button type="button" class="btn sm primary" id="btnSaveDualBudget">保存双轨预算与参考单价</button>
          </div>
         </div>`
      : ''
@@ -466,15 +743,19 @@ class _StudioModelsPanel {
                    .map((m) => {
                     const isDefault = routes.chat === m.id;
                     const ctxK = m.context_window ? `${Math.round(m.context_window / 1000)}K` : '32K';
-                    return `<div class="kw-mgroup-item ${isDefault ? 'is-routed' : ''}">
+                    const isAuthBad = Boolean(m.health?.auth_invalid);
+                    return `<div class="kw-mgroup-item ${isDefault ? 'is-routed' : ''}" data-model-id="${esc(m.id)}" data-health-status="${esc(m.health?.status || '')}" style="${isAuthBad ? 'border-color:var(--err);background:color-mix(in srgb, var(--err) 6%, transparent)' : ''}">
                      <div class="kw-mgroup-item-info">
                       <div class="kw-mgroup-item-top">
-                       <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.has_key ? 'var(--ok)' : 'var(--warn)'};flex:none"></span>
+                       <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${isAuthBad ? 'var(--err)' : m.has_key ? 'var(--ok)' : 'var(--warn)'};flex:none"></span>
                        <b class="kw-break-anywhere" style="font-size:13px">${esc(m.name)}</b>
                        ${isDefault ? `<span class="chip ${isMobView && usableActiveDirect ? '' : 'accent'}">${isMobView ? (usableActiveDirect ? '电脑备用默认' : '电脑兜底默认') : '默认'}</span>` : ''}
+                       ${billingBadgeHTML(m)}
+                       ${healthBadgeHTML(m)}
                        <code class="mono tiny kw-break-anywhere">${esc(m.model)}</code>
                        <span class="tiny mono">· ${ctxK}</span>
                       </div>
+                      ${isAuthBad && m.health?.error ? `<div class="tiny" style="margin-top:4px;color:var(--err)">${esc(m.health.error)}</div>` : ''}
                       <div class="tiny" id="mtest-res-${esc(m.id)}" style="margin-top:5px;display:none;padding:5px 9px;border-radius:8px;background:var(--bg-subtle)"></div>
                      </div>
                      <div class="model-row-acts">
@@ -515,11 +796,118 @@ class _StudioModelsPanel {
              : ''
            }
           </div>
+          ${
+           Object.keys(tasks).length
+            ? `<details id="kwTaskRoutesDetails" style="border-top:1px solid var(--line);padding-top:10px">
+                <summary class="tiny" style="cursor:pointer;font-weight:600;color:var(--ink)">按任务模型路由分工（未显式选中本地模型时，后台任务绝不唤醒本地推理端口）</summary>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(230px, 1fr));gap:8px;margin-top:10px">
+                 ${Object.entries(tasks)
+                  .map(([tk, desc]) => {
+                   const curMid = routes[tk] || 'mock';
+                   return `<label style="display:grid;gap:4px">
+                    <span class="tiny"><b>${esc(tk)}</b> · ${esc(desc)}</span>
+                    <select class="input" data-route-task="${esc(tk)}">
+                     ${models.map((m) => `<option value="${esc(m.id)}" ${m.id === curMid ? 'selected' : ''}>${esc(m.name)}${m.is_local ? ' (本地)' : ''}</option>`).join('')}
+                    </select>
+                   </label>`;
+                  })
+                  .join('')}
+                </div>
+                <div style="margin-top:10px;display:flex;justify-content:flex-end">
+                 <button type="button" class="btn sm primary" id="btnSaveRoutes">保存任务路由分工</button>
+                </div>
+               </details>`
+            : ''
+          }
          </div>
         </details>`
      : ''
    }
   `;
+
+  box.querySelector('#btnDemoBannerConnect')?.addEventListener('click', () => {
+   box.querySelector('#btnOpenThirdPartyModal')?.click();
+  });
+
+  box.querySelector('#btnHealthCheckAllModels')?.addEventListener('click', async (e) => {
+   const btn = e.currentTarget;
+   const origTxt = btn.textContent;
+   btn.disabled = true;
+   btn.textContent = '正在验活全部账号…';
+   try {
+    const res = await api.post('/api/system/models/health-check', { include_local: false });
+    this._lastHealthSummary = res;
+    if (res.invalid_key_count > 0) {
+     toast(`验活完成：发现 ${res.invalid_key_count} 个 401/403 失效云端密钥，已高亮标出`, '△', 4600);
+    } else if (res.checked === 0) {
+     toast('当前尚未配置云端模型账号（离线演示模式）', '◇', 3200);
+    } else {
+     toast(`验活完成：${res.healthy_count}/${res.checked} 个云端账号连接正常`, '✓', 3400);
+    }
+    this._serverModelsOpen = true;
+    await this.renderModels(box);
+   } catch (err) {
+    toast(err?.message || '一键验活失败', '✕');
+    btn.disabled = false;
+    btn.textContent = origTxt;
+   }
+  });
+
+  box.querySelectorAll('[data-fix-invalid-m]').forEach((btn) => {
+   btn.onclick = () => {
+    const target = models.find((m) => m.id === btn.dataset.fixInvalidM);
+    if (target) openModelEditor(target);
+   };
+  });
+
+  box.querySelector('#kwRefPriceTableWrap')?.addEventListener('input', (e) => {
+   const tr = e.target?.closest?.('[data-pt-row]');
+   if (tr) tr.dataset.ptDirty = '1';
+  });
+
+  box.querySelector('#btnSaveDualBudget')?.addEventListener('click', async (e) => {
+   const btn = e.currentTarget;
+   btn.disabled = true;
+   try {
+    const priceTablePatch = {};
+    box.querySelectorAll('[data-pt-row]').forEach((tr) => {
+     if (tr.dataset.ptDirty !== '1' && tr.dataset.ptSaved !== '1') return;
+     const k = tr.dataset.ptRow;
+     const lbl = tr.dataset.ptLabel || k;
+     const pin = Number(tr.querySelector('[data-pt-in]')?.value || 0);
+     const pout = Number(tr.querySelector('[data-pt-out]')?.value || 0);
+     const paux = Number(tr.querySelector('[data-pt-aux]')?.value || 0);
+     if (k) {
+      priceTablePatch[k] = {
+       label: lbl,
+       price_in: Math.max(0, pin),
+       price_out: Math.max(0, pout),
+       price_embed: Math.max(0, paux),
+       price_rerank: Math.max(0, paux),
+      };
+     }
+    });
+    const newK = (box.querySelector('#ptNewKey')?.value || '').trim();
+    if (newK) {
+     const newIn = Math.max(0, Number(box.querySelector('#ptNewIn')?.value || 0));
+     const newOut = Math.max(0, Number(box.querySelector('#ptNewOut')?.value || 0));
+     priceTablePatch[newK] = { label: newK, price_in: newIn, price_out: newOut, price_embed: newIn, price_rerank: newIn };
+    }
+    await api.put('/api/system/budget', {
+     subscription_daily_call_limit: Math.max(0, Math.round(Number(box.querySelector('#budSubCallLimit')?.value || 0))),
+     subscription_daily_token_limit: Math.max(0, Math.round(Number(box.querySelector('#budSubTokenLimit')?.value || 0))),
+     payg_daily_usd_limit: Math.max(0, Number(box.querySelector('#budPaygUsdLimit')?.value || 0)),
+     aux_daily_call_limit: Math.max(0, Math.round(Number(box.querySelector('#budAuxCallLimit')?.value || 0))),
+     aux_use_paid_model: Boolean(box.querySelector('#budAuxPaid')?.checked),
+     price_table: priceTablePatch,
+    });
+    toast('已保存预算双轨上限与可编辑参考单价', '✓');
+    await this.renderModels(box);
+   } catch (err) {
+    toast(err?.message || '保存双轨预算失败', '✕');
+    btn.disabled = false;
+   }
+  });
 
   box.querySelector('#chkAllowLanOllama')?.addEventListener('change', async (e) => {
    const chk = e.currentTarget;
@@ -647,6 +1035,7 @@ class _StudioModelsPanel {
         }
         updatedCount = okCnt;
        }
+       this._lastHealthSummary = null;
        this._serverModelsOpen = true;
        await this.app.chat.refreshMeta();
        close();
@@ -700,6 +1089,7 @@ class _StudioModelsPanel {
         }
         deletedCount = okCnt;
        }
+       this._lastHealthSummary = null;
        this._serverModelsOpen = true;
        await this.app.chat.refreshMeta();
        close();
@@ -755,6 +1145,7 @@ class _StudioModelsPanel {
    for (const id of dupIds) {
     await api.del(`/api/system/models/${id}`);
    }
+   this._lastHealthSummary = null;
    await this.app.chat.refreshMeta();
    toast(`已清理 ${dupIds.length} 个重复模型项`, '✓');
    await this.renderModels(box);
@@ -820,6 +1211,7 @@ class _StudioModelsPanel {
   box.querySelectorAll('[data-del-m]').forEach((btn) => {
    btn.onclick = async () => {
     await api.del(`/api/system/models/${btn.dataset.delM}`);
+    this._lastHealthSummary = null;
     await this.app.chat.refreshMeta();
     await this.renderModels(box);
    };
@@ -911,6 +1303,25 @@ class _StudioModelsPanel {
         <div class="m-field">
          <label>最大上下文长度（Tokens）</label>
          <input class="input mono" type="number" id="mCtx" value="${Number(existing?.context_window || 128000)}" step="1000">
+        </div>
+       </div>
+       <div class="grid-2" style="gap:12px;margin-top:10px">
+        <div class="m-field">
+         <label>计费轨道（预算双轨闸门）</label>
+         <select class="input" id="mBillingMode">
+          <option value="auto" ${!existing?.extra?.billing_mode ? 'selected' : ''}>自动识别（Token Plan / Coding Plan 走包月轨）</option>
+          <option value="subscription" ${existing?.extra?.billing_mode === 'subscription' ? 'selected' : ''}>包月 / 套餐配额轨（仅看次数与 Token，不计美元）</option>
+          <option value="payg" ${existing?.extra?.billing_mode === 'payg' ? 'selected' : ''}>按量计费参考轨（按参考单价卡金额红线）</option>
+          <option value="free" ${existing?.extra?.billing_mode === 'free' ? 'selected' : ''}>免费配额轨（不计美元）</option>
+          <option value="local" ${existing?.extra?.billing_mode === 'local' ? 'selected' : ''}>本机本地模型（需显式路由才会唤醒）</option>
+         </select>
+        </div>
+        <div class="m-field">
+         <label>参考单价 USD / 1M Tokens（按量轨生效：输入 / 输出）</label>
+         <div style="display:flex;gap:6px">
+          <input class="input mono" type="number" min="0" step="0.01" id="mPriceIn" value="${Number(existing?.price_in || 0)}" placeholder="输入 $/1M" style="flex:1">
+          <input class="input mono" type="number" min="0" step="0.01" id="mPriceOut" value="${Number(existing?.price_out || 0)}" placeholder="输出 $/1M" style="flex:1">
+         </div>
         </div>
        </div>
       </div>
@@ -1037,7 +1448,13 @@ class _StudioModelsPanel {
        return;
       }
       const thinkChoice = mRoot.querySelector('#mThinking').value;
+      const billingChoice = mRoot.querySelector('#mBillingMode')?.value || 'auto';
       const prevExtra = existing?.extra ? JSON.parse(JSON.stringify(existing.extra)) : { ...(selectedGroupMeta || {}) };
+      if (billingChoice && billingChoice !== 'auto') {
+       prevExtra.billing_mode = billingChoice;
+      } else {
+       delete prevExtra.billing_mode;
+      }
       if (thinkChoice === 'on' || thinkChoice === 'off') {
        prevExtra.body = { ...(prevExtra.body || {}), enable_thinking: thinkChoice === 'on' };
       } else if (prevExtra.body) {
@@ -1052,6 +1469,8 @@ class _StudioModelsPanel {
        base_url: baseVal,
        model: modelIdVal,
        context_window: Number(mRoot.querySelector('#mCtx').value || 128000),
+       price_in: Math.max(0, Number(mRoot.querySelector('#mPriceIn')?.value || 0)),
+       price_out: Math.max(0, Number(mRoot.querySelector('#mPriceOut')?.value || 0)),
        extra: prevExtra,
        api_key: mRoot.querySelector('#mKey').value.trim() || undefined,
        inherit_key_from: donorId || undefined,
@@ -1061,6 +1480,7 @@ class _StudioModelsPanel {
       } else {
        await api.post('/api/system/models', payload);
       }
+      this._lastHealthSummary = null;
       this._serverModelsOpen = true;
       await this.app.chat.refreshMeta();
       close();
@@ -1130,6 +1550,7 @@ class _StudioModelsPanel {
       })),
      });
      if (syncServer) this._serverModelsOpen = true;
+     this._lastHealthSummary = null;
     } catch (syncErr) {
      if (isNotFoundRouteErr(syncErr)) {
       // 兼容未重启的旧后端进程：自动逐条回退调用已有 POST /api/system/models

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from .. import config, db
 from ..providers import registry
@@ -20,8 +20,8 @@ class ModelIn(BaseModel):
     supports_tools: int | None = None
     supports_vision: int | None = None
     supports_cache: int | None = None
-    price_in: float | None = None
-    price_out: float | None = None
+    price_in: config.StrictFloatField | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    price_out: config.StrictFloatField | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     extra: dict | None = None
     enabled: int | None = None
     api_key: str | None = None
@@ -36,10 +36,33 @@ class DiscoverModelsIn(BaseModel):
     inherit_from_model_id: str = ""
 
 
+class HealthCheckIn(BaseModel):
+    model_ids: list[str] | None = None
+    include_local: bool = False
+
+
 @router.get("/models")
 def models():
-    return {"models": registry.list_models(), "presets": registry.PRESETS, "tasks": registry.TASKS,
-            "routes": registry.get_routes()}
+    routes = registry.get_routes()
+    demo = registry.is_demo_mode(routes)
+    return {
+        "models": registry.list_models(),
+        "presets": registry.PRESETS,
+        "tasks": registry.TASKS,
+        "routes": routes,
+        "demo_mode": demo,
+        "mode_label": "offline_demo" if demo else "live",
+        "key_storage": registry.get_secret_storage_status()["backend"],
+    }
+
+
+@router.post("/models/health-check")
+async def health_check_models(body: HealthCheckIn | None = None):
+    payload = body or HealthCheckIn()
+    return await registry.health_check_models(
+        model_ids=payload.model_ids,
+        include_local=bool(payload.include_local),
+    )
 
 
 @router.post("/models")
@@ -152,6 +175,34 @@ def put_settings(data: dict):
         else:
             db.set_setting(k, v)
     return get_settings()
+
+
+@router.get("/budget")
+def get_budget():
+    return {
+        "config": registry.get_budget_config(),
+        "status": registry.get_budget_status(),
+        "default_price_table": registry.DEFAULT_REFERENCE_PRICING,
+    }
+
+
+@router.put("/budget")
+def put_budget(changes: dict):
+    if not isinstance(changes, dict):
+        raise HTTPException(422, "budget payload must be a JSON object")
+    try:
+        cfg_saved = registry.save_budget_config(changes)
+    except ValidationError as exc:
+        safe_errs = [{"loc": list(e.get("loc") or ()), "msg": str(e.get("msg") or ""), "type": str(e.get("type") or "")} for e in exc.errors()]
+        raise HTTPException(422, safe_errs) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return {
+        "ok": True,
+        "config": cfg_saved,
+        "status": registry.get_budget_status(),
+        "default_price_table": registry.DEFAULT_REFERENCE_PRICING,
+    }
 
 
 @router.get("/usage")
