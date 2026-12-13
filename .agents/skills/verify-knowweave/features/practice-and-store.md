@@ -1,0 +1,39 @@
+# Practice and content store
+
+The `练习` center combines question sets with grading feedback, spaced-repetition review cards, wrong-question review, a staging drafts inbox, and the `资料商城` content store backed by offline seed packs in `knowweave-content-packs/`.
+
+## Sub-features
+
+- `learn-grade-question` enters an answer in a question set and displays graded feedback.
+- `learn-tabs` switches between `题库` (`practice`), `计划与卡片` (`overview`), `错题本` (`wrong`), and `草稿箱` (`drafts`).
+- `store-browse` opens `资料商城` from the `练习` topbar and lists offline open-licensed packs from `MANIFEST.json`.
+- `store-install-pack` installs an offline quiz pack (e.g., `digital-logic-zh`) into question sets without network access.
+- `store-persist` shows the newly installed question set in `练习` and `/api/learn/sets`.
+
+## How to get to it (user POV)
+
+- Click `练习` (`#mainNav button[data-view="learn"]`) in the desktop sidebar.
+- Inside `练习`, click `#btnLearnOpenStore` (`资料商城`) in the topbar tab strip (`#learnTabSeg`).
+- Press `Ctrl+K` and choose `打开练习` or `打开资料商城（开放题库与讲义下载）`.
+- On mobile (`<= 860px`), open `#spiroCoreHit` and tap `[data-dial-id="nav_learn"]`.
+
+## Driving it with kw_verify
+
+Preconditions:
+
+- Isolated instance launched with `--seed-demo` (`onboarded: true`) and healthy per `kw_verify.py doctor`.
+- Offline seed packs are present in `knowweave-content-packs/MANIFEST.json` (including `digital-logic-zh`).
+
+- **Open practice view.** Run `goto "/?lang=zh-CN"`, click `#mainNav button[data-view="learn"]`, and `wait_visible "#questionArena"`. The seeded set `微积分与傅里叶精选题` loads with question cards and `[data-submit-q]` buttons.
+- **Submit an answer and check grading.** Wait for the first `[data-submit-q]` button, fill the corresponding answer input (`input[id^="qans-"], input.inline-blank-inp` `nth: 0`) with `"0"`, click `[data-submit-q]` `nth: 0`, and wait for `.qa-answer-box` (`nth: 0`) to become visible with grading breakdown text. Capture `learn-graded.png` and `learn-graded.aria.txt`.
+- **Inspect wrong book and drafts tabs.** Click `#learnTabSeg button[data-t="wrong"]` and assert seeded wrong questions appear (`api_check /api/learn/wrong`). Click `#learnTabSeg button[data-t="drafts"]` and assert the drafts inbox renders cleanly.
+- **Open content store and install offline pack.** Click `#btnLearnOpenStore`, wait for `#view-store.active` (or mini-store `[data-pack-id="digital-logic-zh"]`), locate pack `digital-logic-zh`, click `[data-install-pack="digital-logic-zh"]`, and wait for installation confirmation (`api_check /api/learn/sets` containing `"数字逻辑"` or `"digital-logic-zh"`).
+- **Confirm installed pack in practice.** Return to `练习` (`#mainNav button[data-view="learn"]`), reload if needed, and verify the new question set appears in `#view-learn`.
+- **Proof.** Capture `learn-graded.png`, `store-catalog.png`, `store-installed.aria.txt`, and `/api/learn/sets` JSON.
+
+## Gotchas
+
+- `store_view.js` supports both full-screen `#view-store` and compact mini-window (`{ mini: true }`). Check which mode `#btnLearnOpenStore` opens on the current checkout before choosing `#storeSearchInp` vs `#miniStoreSearchInp`.
+- Question grading for math blanks uses SymPy equivalence; invalid syntax or blank submission returns feedback rather than throwing an error.
+- Only lightweight seed packs (`<= 8 MB`, marked `"on_box": true` in `knowweave-content-packs/MANIFEST.json`) work fully offline; remote catalog indexes require internet access and must not be assumed available in isolated offline runs.
+- Ticket `08-staging-drafts-box-gate-and-deep-logic-notes.md` tightens the AI staging drafts gate; check `/api/learn/drafts` when verifying AI-generated cards or questions.

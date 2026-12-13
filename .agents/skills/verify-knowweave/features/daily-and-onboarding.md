@@ -1,0 +1,38 @@
+# Daily home and onboarding
+
+First-time users see the onboarding wizard to skip into a clean workspace or import starter demo data, then land on the `今日` daily overview with desktop sidebar and mobile dial navigation.
+
+## Sub-features
+
+- `ob-auto-open` displays the onboarding modal automatically when `profile.onboarded` is `false`.
+- `ob-skip` enters a neutral blank `今日` workspace without injecting a forced default major.
+- `ob-demo-seed` imports starter notes, concepts, question set, and FSRS cards from the onboarding button.
+- `daily-overview` renders the daily plan, goal ring, quick question input, and navigation actions.
+- `nav-responsive` switches views via the desktop sidebar (`1440x900`) and mobile floating dial (`390x844`).
+
+## How to get to it (user POV)
+
+- Open `/` on a clean data directory (`onboarded: false`) to trigger the onboarding modal automatically.
+- Click the `今日` button (`#mainNav button[data-view="daily"]`) or brand logo (`#btnRailBrand`) in the desktop sidebar.
+- Press `Ctrl+K` and select `修改学段、年级与在学方向` or `回到今日`.
+- On mobile (`<= 860px`), tap the floating dial trigger (`#spiroCoreHit`) and pick the `今日` petal (`[data-dial-id="nav_daily"]`).
+
+## Driving it with kw_verify
+
+Preconditions:
+
+- For `ob-*`: launch a clean blank instance (`kw_verify.py launch` without `--seed-demo`); `doctor` reports `onboarded: false` and `notes: 0`.
+- For `daily-overview` and `nav-responsive`: launch with `--seed-demo` (or finish `ob-demo-seed`); `doctor` reports `onboarded: true`.
+
+- **Verify first-launch onboarding.** Run `drive` with `{"action": "goto", "path": "/?lang=zh-CN"}` and `{"action": "wait_visible", "selector": "#btnObDemo"}`. The onboarding modal opens inside `#modalRoot` with `#btnObSkip`, `#btnObDemo`, `#btnObBlank`, and `#btnObAiStart`.
+- **Import starter demo from UI.** Capture action state (`screenshot` + `aria_snapshot` named `onboarding-modal`), then run `{"action": "click", "selector": "#btnObDemo"}` and `{"action": "wait_hidden", "selector": "#modalRoot", "timeout_ms": 25000}`. The modal closes and `#homeDailyLayer` becomes active with seeded daily plan and recommendations.
+- **Confirm seeded side effects.** Run `{"action": "api_check", "path": "/api/system/preferences", "contains": "\"onboarded\":true"}` and `{"action": "api_check", "path": "/api/notes/list", "contains": "傅里叶级数"}`. Preferences persist `onboarded: true` and 6 seeded notes exist.
+- **Alternative clean skip path.** On a separate blank instance, click `#btnObSkip`, wait for `#modalRoot` hidden, reload, and verify `#modalRoot` stays hidden while `/api/notes/list` returns `[]`.
+- **Mobile navigation dial.** Run `drive --viewport mobile --feature daily-and-onboarding --entry-point mobile-dial` with `goto "/?lang=zh-CN"`, `click "#spiroCoreHit"`, `wait_visible "#spiroDialRing"`, `screenshot "mobile-dial-open"`, `click "[data-dial-id=\"nav_notes\"]"`, and `wait_visible "#view-notes.active"`. The radial dial opens and switches to `笔记`.
+- **Proof.** Capture `daily-loaded.aria.txt`, `daily-loaded.png`, and `mobile-dial-open.png`; confirm clean `.transcript.json`.
+
+## Gotchas
+
+- `kw_verify.py launch --seed-demo` sets `onboarded: true`, so the onboarding modal will not open automatically on a `--seed-demo` instance; use a clean launch to test `ob-*`.
+- On baseline `v0.4.0`, `#mobileTabbar` still exists in `frontend/index.html` alongside `#spiroDialRing` (scheduled for removal in ticket `13-unified-seven-destinations-and-media-course-companion.md`). Always test `#spiroCoreHit` rather than relying on `#mobileTabbar`.
+- Desktop `#mainNav` currently has 6 buttons (`今日`, `对话`, `笔记`, `知识网`, `练习`, `设置`); `网课` is in the floating dial and `Ctrl+K` until ticket 13 lands.

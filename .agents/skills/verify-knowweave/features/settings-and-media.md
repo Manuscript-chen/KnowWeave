@@ -1,0 +1,39 @@
+# Settings and media companion
+
+The `设置` studio configures skins, light/dark theme, bilingual UI (`zh-CN` / `en`), model routing, Harness extensions, and local diagnostics, while `网课` provides the audio/video course companion with timestamped notes and sample lesson playback.
+
+## Sub-features
+
+- `studio-open` opens `设置` as a centered desktop modal overlay (`#view-studio.is-modal-overlay`) or full mobile index.
+- `studio-appearance-persist` switches theme (`light` / `dark`), skin (`atelier` / `classic` / `pure`), and UI language (`zh-CN` / `en`) and persists them across reload and `/api/system/preferences`.
+- `studio-privacy-locks` exposes independent `私密目录隔离保护` (`#prPrivateVaultEnabled`) and `纯断网模式` (`#prAirgappedOffline`) toggles in `外观与通用`, `允许连接本机 / 局域网 Ollama 模型服务` (`#chkAllowLanOllama`) + `#kwKeyStorageBadge` in `模型服务`, and `允许连接局域网服务（如家庭 NAS WebDAV）` (`#chkAllowLanWebdav`) in `同步与状态 -> 外部云数据库`.
+- `studio-tabs` navigates studio groups (`外观与通用`, `模型服务`, `同步与状态`).
+- `media-enter` reaches the `网课` view via the floating dial, `Ctrl+K`, or `/?view=media`.
+- `media-sample-lesson` loads the built-in sample micro-lesson (`#btnMediaTrySample`) and creates a timestamped lesson record.
+
+## How to get to it (user POV)
+
+- Click `设置` (`#mainNav button[data-view="studio"]`) or user profile pill (`#btnUserPrefs`) in the desktop sidebar.
+- Use sidebar quick toggles `#btnThemeInvert` (light/dark) and `#btnSkinQuick` (skin popover).
+- Open `网课` via the floating dial (`#spiroCoreHit` → `[data-dial-id="nav_media"]`), `Ctrl+K` → `打开网课字幕与听记`, or `/?view=media`.
+
+## Driving it with kw_verify
+
+Preconditions:
+
+- Isolated instance launched with `--seed-demo` (`onboarded: true`) and healthy per `kw_verify.py doctor`.
+
+- **Open settings studio.** Run `goto "/?lang=zh-CN"`, click `#mainNav button[data-view="studio"]`, and `wait_visible "#apSkinGrid"`. On desktop, `#view-studio` opens with class `is-modal-overlay`.
+- **Switch skin, theme, and language.** Click `#apSkinGrid [data-skin="classic"]`, assert `html` has `data-skin="classic"`; click `#apThemeSeg button[data-v="dark"]`, assert `html` has `data-theme="dark"`; click `#apLangSeg button[data-v="en"]`, wait for `html[lang="en"]` (`assert_attr` `lang="en"` on `html`). Wait `600ms` for the `350ms` debounced `PUT /api/system/preferences` save, then verify with `api_check /api/system/preferences` containing `"classic"`, `"dark"`, and `"en"`.
+- **Confirm persistence across reload.** Run `reload`, assert `html` still has `data-skin="classic"` and `data-theme="dark"`. Capture `settings-dark-en.png` and `settings-dark-en.aria.txt`.
+- **Restore `zh-CN` and light `atelier` (optional clean reset)** or open `网课`: run `goto "/?view=media&lang=zh-CN"` (or open via `Ctrl+K` → `打开网课字幕与听记`), `wait_visible "#btnMediaTrySample"`, capture `media-empty.png`, click `#btnMediaTrySample`, and wait for the sample lesson workspace (`#mediaNotesRender` or `#mediaQaInp`) to render. Verify persistence via `api_check /api/media/lessons`.
+- **Proof.** Capture `settings-dark-en.png`, `media-sample-loaded.png`, `media-sample-loaded.aria.txt`, and `/api/system/preferences` response.
+
+## Gotchas
+
+- `persistAppearancePatch` in `main.js` debounces `PUT /api/system/preferences` by `350ms`; reloading immediately after a skin/theme/language click can race the server write (though `localStorage` updates immediately). Wait briefly or confirm `/api/system/preferences` before reloading.
+- Passing `/?lang=zh-CN` in the URL overrides saved `appearance.language` on boot (`main.js` line 390); when testing language persistence across reload, navigate to `/` without `?lang=`.
+- On baseline `v0.4.0`, `网课` is not yet a top-level button in desktop `#mainNav` (only in `#spiroDialRing`, `Ctrl+K`, and `/?view=media`). Once ticket `13-unified-seven-destinations-and-media-course-companion.md` lands, add `#mainNav button[data-view="media"]` as a primary entry point here via `/maintain-verification-skill`.
+- Local microphone ASR (`Web Speech API` / `/api/media/asr`) requires real audio hardware and microphone permission and is unavailable in headless Chromium; mark live mic dictation `verified-unreachable` in headless runs.
+- Custom `.switch` toggles hide the native `<input type="checkbox">` visually; wait for and click `label.switch:has(#<id>)`, then assert checked state with `assert_count "#<id>:checked"`.
+- On mobile (`390x844`), `#spiroDialRing` is a zero-size anchor wrapper (`width: 0; height: 0`); wait for the petal button itself (e.g. `[data-dial-id="nav_studio"]`), then click `#mobSettingsTabBar [data-mob-st-tab="ai"]` -> `[data-open-st-tab="prefs"]` to open full preferences and privacy locks.
