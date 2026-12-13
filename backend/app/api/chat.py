@@ -1682,6 +1682,7 @@ class MessageDraftIn(BaseModel):
     body: str | None = None
     folder: str | None = None
     subject: str | None = None
+    style: str | None = None
 
 
 @router.post("/sessions/{sid}/message-draft")
@@ -1693,6 +1694,7 @@ async def create_message_draft(sid: str, body: MessageDraftIn):
         body=body.body or "",
         folder=body.folder or "",
         subject=body.subject or "",
+        style_id=body.style,
     )
 
 
@@ -1720,12 +1722,26 @@ class AcceptIn(BaseModel):
 
 @router.put("/drafts/{did}")
 def update_draft(did: str, body: AcceptIn):
-    return session_end.update_draft(did, body.model_dump(exclude_none=True))
+    try:
+        return session_end.update_draft(did, body.model_dump(exclude_none=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+@router.post("/drafts/{did}/restyle")
+async def restyle_draft(did: str, body: EndIn):
+    try:
+        return await session_end.restyle_note_draft(did, body.style or "deep_logic")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
 
 
 @router.post("/drafts/{did}/accept")
 async def accept(did: str, body: AcceptIn):
-    return await session_end.accept_draft(did, body.model_dump(exclude_none=True))
+    try:
+        return await session_end.accept_draft(did, body.model_dump(exclude_none=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
 
 
 @router.post("/drafts/{did}/reject")

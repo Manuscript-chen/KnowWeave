@@ -291,6 +291,11 @@ def install_plugin(data: dict):
     return plugins.save_plugin(data)
 
 
+@router.post("/plugins/validate")
+def validate_plugin(data: dict):
+    return plugins.validate_plugin_manifest(data)
+
+
 @router.put("/plugins/{pid}")
 def update_plugin(pid: str, data: dict):
     return plugins.save_plugin(data, pid=pid)

@@ -178,7 +178,7 @@ def _mock_summary(req) -> str:
     else:
         subj, rel_concept = "综合学习", "前置概念"
         extra_line = "- **关键要点**：对照核心定义、推导过程与适用边界"
-    style_label = style.group(1).strip() if style else "大纲"
+    style_label = style.group(1).strip() if style else "深度逻辑推导"
     if "康奈尔" in style_label:
         body = (
             f"> [!abstract] 核心洞察\n> 围绕「{topic}」把底层动机与关键机制串联起来，避免死记硬背结论。\n\n"
@@ -189,12 +189,27 @@ def _mock_summary(req) -> str:
             f"| 哪里最容易混淆或踩坑？ | 忽略前提假设与边界失效条件。 |\n\n"
             f"## 底部核心总结\n> [!success] 一句话\n> {topic}的核心在于厘清基本定义、因果机制与适用边界。\n"
         )
+    elif "大纲" in style_label or "outline" in style_label.lower():
+        body = (
+            f"## 核心大纲 · {topic}\n"
+            f"- **一、核心定义**：围绕「{topic}」建立与 [[{rel_concept}]] 的结构关联。\n"
+            f"- **二、关键要点**：{extra_line.lstrip('- ')}\n"
+            f"- **三、易错边界**：注意前提假设与边界失效条件。\n\n"
+            f"## 待确认疑问\n- 暂无\n"
+        )
     else:
         body = (
-            f"> [!abstract] 核心洞察\n> {topic}的核心在于厘清基本定义、因果机制与适用边界。\n\n"
-            f"## 核心要点\n- **定义**：围绕「{topic}」建立与已有知识之间的因果联系\n"
-            f"{extra_line}\n"
-            f"- 与 [[{rel_concept}]] 相关\n\n## 本次疑问\n- 暂无\n"
+            f"> [!abstract] 核心洞察\n> 「{topic}」并非孤立结论，而是由底层结构与 [[{rel_concept}]] 自然推演出的必然结果。\n\n"
+            f"## 问题起点与底层模型\n"
+            f"面对复杂对象的分解与刻画，朴素直觉往往在边界处失效；引入「{topic}」的核心动机，是将问题映射到可分析的底层模型中。\n\n"
+            f"## 逐步推导与机制建立\n"
+            f"1. **前提假设**：明确对象所属空间与成立条件，承接 [[{rel_concept}]]。\n"
+            f"2. **核心机制**：{extra_line.lstrip('- ')}\n"
+            f"3. **因果收束**：每一步变换都由上一步的不变量驱动，而不是凭空套公式。\n\n"
+            f"> [!example] 具体算例验证\n> 代入典型边界条件逐步验算，可直观确认「{topic}」在正例成立而在破坏前提时失效。\n\n"
+            f"## 完整逻辑链\n"
+            f"问题动机 → 底层模型 → [[{rel_concept}]] → {topic}核心推导 → 边界检验\n\n"
+            f"> [!success] 一句话\n> 理解「{topic}」的关键，是抓牢它从底层模型推演出来的因果链条与成立边界。\n"
         )
     return json.dumps(
         {"title": topic, "subject": subj, "folder": subj, "body": body,
@@ -243,7 +258,7 @@ async def _candidate_concepts(names: list[str], k: int = 8) -> list[dict]:
     return [{"id": r["id"], "name": r["name"], "subject": r["subject"], "sim": round(s, 3)} for s, r in best]
 
 
-async def create_draft(session_id: str, style_id: str | None = None) -> dict:
+async def _build_summary_payload(session_id: str, style_id: str | None = None) -> dict:
     from .seed import settings
     s = sessions.get_session(session_id)
     if not s:
@@ -337,7 +352,6 @@ async def create_draft(session_id: str, style_id: str | None = None) -> dict:
     topic_ctx = f"{s.get('title', '')} {dialog[:300]}"
     raw_title = str(data.get("title") or s["title"]).strip()
     if _BAD_CONCEPT_RE.search(raw_title) and len(raw_title) > 14:
-        # 若标题误用口语问句，优先取第一个有效概念名或 H1 标题
         h1_m = re.search(r"(?m)^#\s+(.+)$", str(data.get("body") or ""))
         if h1_m and not _BAD_CONCEPT_RE.search(h1_m.group(1)):
             raw_title = h1_m.group(1).strip()
@@ -351,7 +365,6 @@ async def create_draft(session_id: str, style_id: str | None = None) -> dict:
                 if card.get("back"):
                     card["back"], _ = expression.sanitize_learner_text(str(card["back"]), topic_ctx)
 
-    # 清洗概念列表：剔除把整句口语问句当概念的垃圾条目，去重
     clean_concepts: list[dict] = []
     seen_cn: set[str] = set()
     for c in data.get("concepts", []) if isinstance(data.get("concepts"), list) else []:
@@ -388,9 +401,12 @@ async def create_draft(session_id: str, style_id: str | None = None) -> dict:
             seen_pair.add((src.casefold(), dst.casefold()))
             links.append({"from": src, "to": dst, "type": l.get("type", "similar"), "reason": l.get("reason", ""),
                           "confidence": float(l.get("confidence", 0.6) or 0.6)})
-    payload = {
+    style_short = str(style["id"]).removeprefix("style:")
+    return {
         **data,
+        "session_id": session_id,
         "style": style["id"],
+        "style_id": style_short,
         "style_name": style.get("name") or style["id"],
         "model_used": sum_llm.model.get("name") or sum_llm.model.get("model") or sum_llm.id,
         "is_mock": is_mock_model,
@@ -399,6 +415,10 @@ async def create_draft(session_id: str, style_id: str | None = None) -> dict:
         "candidates": cands,
         "session_title": s["title"],
     }
+
+
+async def create_draft(session_id: str, style_id: str | None = None) -> dict:
+    payload = await _build_summary_payload(session_id, style_id)
     return _insert_draft_row(session_id, payload, source="summary")
 
 
@@ -566,28 +586,28 @@ def _record_session_draft_ref(
 
 
 def _insert_draft_row(session_id: str, payload: dict, *, source: str = "summary", message_id: str = "") -> dict:
-    did = db.new_id()
-    db.insert(
-        "drafts",
-        {
-            "id": did,
-            "session_id": session_id,
-            "kind": "note",
-            "payload": config.dumps(payload),
-            "status": "pending",
-            "created": db.now(),
-        },
+    from ..learn import drafts as draft_store
+
+    pl = {**payload, "session_id": session_id}
+    source_type = "chat_message" if source == "chat_message" else "chat_summary"
+    source_ref = f"session:{session_id}#{message_id}" if message_id else (f"session:{session_id}" if session_id else "")
+    row = draft_store.create_draft(
+        kind="note",
+        title=str(pl.get("title") or "笔记草稿"),
+        payload=pl,
+        source_type=source_type,
+        source_ref=source_ref,
     )
     _record_session_draft_ref(
         session_id,
-        did,
-        title=str(payload.get("title") or "笔记草稿"),
-        style_name=str(payload.get("style_name") or ""),
+        row["id"],
+        title=str(pl.get("title") or "笔记草稿"),
+        style_name=str(pl.get("style_name") or ""),
         status="pending",
         source=source,
         message_id=message_id,
     )
-    return get_draft(did)
+    return row
 
 
 async def create_message_draft(
@@ -598,8 +618,11 @@ async def create_message_draft(
     body: str = "",
     folder: str = "",
     subject: str = "",
+    style_id: str | None = None,
 ) -> dict:
     """将对话中的单条解答送入草稿箱（而非绕过草稿箱直接落库），支持审阅与编辑知识脉络后再正式入库。"""
+    from .seed import settings
+
     s = sessions.get_session(session_id)
     if not s:
         raise ValueError("会话不存在")
@@ -617,21 +640,26 @@ async def create_message_draft(
     clean_title, _ = expression.sanitize_learner_text(clean_title, clean_body[:200])
     clean_body, _ = expression.sanitize_learner_text(clean_body, clean_title)
     subj = str(subject or folder or "学习笔记").strip()
+    style = prompts.note_style(style_id or (s.get("settings") or {}).get("note_style") or settings().get("default_note_style"))
+    style_short = str(style["id"]).removeprefix("style:")
     # 尝试从标题/双链中提取候选概念并匹配已有图谱概念，便于草稿箱中继续编辑关联
     wiki_terms = [_clean_concept_name(w.split("|")[0].split("#")[0]) for w in re.findall(r"\[\[([^\]]+)\]\]", clean_body)]
     seed_names = [n for n in dict.fromkeys([_clean_concept_name(clean_title), *wiki_terms]) if _is_valid_concept_name(n)][:4]
     cands = await _candidate_concepts(seed_names, k=6) if seed_names else []
     payload = {
+        "session_id": session_id,
         "title": clean_title or "对话摘录",
         "subject": subj,
         "folder": str(folder or subj or "学习笔记").strip(),
         "body": clean_body,
+        "raw_source_body": clean_body,
         "concepts": [{"name": cn, "subject": subj, "summary": f"来自对话摘录：{clean_title}", "mastery": 0.55} for cn in seed_names],
         "cards": [],
         "parking": [],
         "open_questions": [],
-        "style": "style:outline",
-        "style_name": "对话摘录草稿",
+        "style": style["id"],
+        "style_id": style_short,
+        "style_name": style.get("name") or "深度逻辑推导（默认）",
         "model_used": "对话摘录",
         "is_mock": False,
         "source": "chat_message",
@@ -643,15 +671,144 @@ async def create_message_draft(
     return _insert_draft_row(session_id, payload, source="chat_message", message_id=message_id or "")
 
 
+def _local_restyle_note(title: str, raw_body: str, style: dict) -> str:
+    """将已有单篇笔记草稿按目标体裁（deep_logic / outline / cornell 等）就地重构，忠实保留原有事实与公式。"""
+    sid = str(style.get("id") or "style:deep_logic").removeprefix("style:")
+    clean_raw = str(raw_body or "").strip()
+    lines = [ln.strip() for ln in clean_raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    bullets = [re.sub(r"^[-*>\d\.\s]+", "", ln).strip() for ln in lines if re.sub(r"^[-*>\d\.\s]+", "", ln).strip()]
+    core_snippet = bullets[0] if bullets else f"围绕「{title}」梳理底层机制与适用前提。"
+    if sid == "outline":
+        pts = bullets[:8] or [clean_raw or f"围绕「{title}」记录核心定义与关键结论。"]
+        bullet_md = "\n".join(f"- {p}" for p in pts)
+        return (
+            f"## 核心大纲 · {title}\n\n"
+            f"### 一、结构化要点\n{bullet_md}\n\n"
+            f"### 二、易错边界与待确认\n- 核对每一步推导的前提假设与边界条件。\n"
+        )
+    if sid == "cornell":
+        pts = bullets[:5] or [clean_raw or f"围绕「{title}」记录核心推导。"]
+        rows = "\n".join(f"| 要点 {i + 1} | {p.replace('|', '/')} |" for i, p in enumerate(pts))
+        return (
+            f"> [!abstract] 核心洞察\n> {core_snippet}\n\n"
+            f"## 线索提问 × 推演笔记\n\n"
+            f"| 线索提问 | 核心内容与推导 |\n| --- | --- |\n{rows}\n\n"
+            f"## 底部核心总结\n> [!success] 一句话\n> {title} 的关键在于理清前提、推演步骤与边界。\n"
+        )
+    # deep_logic (默认深度逻辑推导)
+    return (
+        f"> [!abstract] 核心洞察\n> {core_snippet}\n\n"
+        f"## 问题起点与底层模型\n"
+        f"围绕「{title}」，先定位待解决的核心问题与背后的底层模型约束。\n\n"
+        f"## 逐步推导与机制展开\n"
+        f"{clean_raw or core_snippet}\n\n"
+        f"## 完整逻辑链\n"
+        f"问题动机 → 前提条件 → 「{title}」核心推导 → 边界检验\n\n"
+        f"> [!success] 一句话\n> 掌握「{title}」要紧扣因果推导链条与前提失效边界。\n"
+    )
+
+
+async def restyle_note_draft(did: str, style_id: str | None = None) -> dict:
+    """原地切换单篇待审笔记草稿的体裁（deep_logic / outline 等），不生成重复草稿且不写入正式库。"""
+    from ..learn import drafts as draft_store
+
+    d = get_draft(did)
+    if not d or d["status"] != "pending":
+        raise ValueError("草稿不存在或已处理")
+    if d.get("kind") != "note":
+        raise ValueError("该草稿不是笔记类型，请使用学习草稿箱入库接口")
+    if d.get("kind") != "note":
+        raise ValueError("仅笔记草稿支持切换写作体裁")
+
+    target_style = prompts.note_style(style_id or "deep_logic")
+    style_short = str(target_style["id"]).removeprefix("style:")
+    cur_p = dict(d.get("payload") or {})
+    sid = d.get("session_id") or cur_p.get("session_id")
+
+    if cur_p.get("source") == "summary" and not cur_p.get("body_edited_by_user") and sid and sessions.get_session(sid):
+        regenerated = await _build_summary_payload(sid, style_short)
+        next_payload = {
+            **cur_p,
+            **regenerated,
+            "title": cur_p.get("title") or regenerated.get("title") or d.get("title"),
+            "folder": cur_p.get("folder") or regenerated.get("folder") or "",
+            "subject": cur_p.get("subject") or regenerated.get("subject") or "",
+            "style": target_style["id"],
+            "style_id": style_short,
+            "style_name": target_style.get("name") or style_short,
+        }
+        if cur_p.get("links"):
+            next_payload["links"] = cur_p["links"]
+    else:
+        raw_src = str(cur_p.get("raw_source_body") or cur_p.get("body") or "").strip()
+        title = str(cur_p.get("title") or d.get("title") or "笔记草稿").strip()
+        sum_llm = llm_for("summarize")
+        is_mock_model = str(sum_llm.model.get("provider") or "").lower() == "mock"
+        new_body = ""
+        if not is_mock_model and raw_src:
+            try:
+                restyle_prompt = (
+                    f"请将以下学习笔记按「{target_style.get('name')}」体裁重新排布，忠实保留原有事实、公式与个人理解，不编造新内容：\n"
+                    f"结构要求：{' → '.join(target_style.get('structure', []))}\n"
+                    f"风格指令：{target_style.get('instructions', '')}\n\n"
+                    f"标题：{title}\n原文：\n{truncate_tokens(raw_src, 3600)}\n\n"
+                    "直接输出重构后的 Markdown 正文，不要包裹 JSON。"
+                )
+                txt = await sum_llm.text(
+                    restyle_prompt,
+                    system=expression.SYSTEM_EXPRESSION_RULES,
+                    purpose="summarize",
+                    session_id=sid,
+                    temperature=0.25,
+                    max_tokens=3072,
+                )
+                if txt and txt.strip():
+                    new_body, _ = expression.sanitize_learner_text(txt.strip(), title)
+            except Exception:  # noqa: BLE001
+                new_body = ""
+        if not new_body:
+            new_body = _local_restyle_note(title, raw_src, target_style)
+        next_payload = {
+            **cur_p,
+            "raw_source_body": raw_src,
+            "body": new_body,
+            "style": target_style["id"],
+            "style_id": style_short,
+            "style_name": target_style.get("name") or style_short,
+        }
+
+    updated = draft_store.update_draft_row(
+        did,
+        title=str(next_payload.get("title") or d.get("title") or "笔记草稿"),
+        payload=next_payload,
+    )
+    if sid:
+        _record_session_draft_ref(
+            sid,
+            did,
+            title=str(next_payload.get("title") or "笔记草稿"),
+            style_name=str(next_payload.get("style_name") or ""),
+            status="pending",
+            source=str(next_payload.get("source") or "summary"),
+            message_id=str(next_payload.get("source_message_id") or ""),
+        )
+    return updated
+
+
 def update_draft(did: str, edits: dict | None = None) -> dict:
     """更新待确认草稿的标题、目录、正文与用户手动修改后的知识脉络关联（用于「先放草稿箱」持久化编辑）。"""
     d = get_draft(did)
     if not d or d["status"] != "pending":
         raise ValueError("草稿不存在或已处理")
+    if d.get("kind") != "note":
+        raise ValueError("该草稿不是笔记类型，请使用学习草稿箱入库接口")
     ed = edits or {}
     p = {**d["payload"]}
     for k in ("title", "body", "folder", "subject"):
         if k in ed and ed[k] is not None:
+            if k == "body" and ed[k] != p.get("body"):
+                p["raw_source_body"] = ed[k]
+                p["body_edited_by_user"] = True
             p[k] = ed[k]
     if isinstance(ed.get("links"), list):
         clean_links = []
@@ -671,7 +828,9 @@ def update_draft(did: str, edits: dict | None = None) -> dict:
                 "origin": str(l.get("origin") or "user"),
             })
         p["links"] = clean_links
-    db.update("drafts", "id", did, {"payload": config.dumps(p)})
+    from ..learn import drafts as draft_store
+
+    draft_store.update_draft_row(did, title=str(p.get("title") or d.get("title") or "笔记草稿"), payload=p)
     _record_session_draft_ref(
         d.get("session_id"),
         did,
@@ -685,23 +844,15 @@ def update_draft(did: str, edits: dict | None = None) -> dict:
 
 
 def get_draft(did: str) -> dict | None:
-    r = db.q1("SELECT * FROM drafts WHERE id=?", (did,))
-    if r:
-        r["payload"] = config.loads(r["payload"], {})
-    return r
+    from ..learn import drafts as draft_store
+
+    return draft_store.get_draft(did)
 
 
 def list_drafts(status: str | None = "pending", session_id: str | None = None) -> list[dict]:
-    if session_id:
-        rows = db.q(
-            "SELECT * FROM drafts WHERE session_id=? AND (? IS NULL OR status=?) ORDER BY created DESC",
-            (session_id, status, status),
-        )
-    else:
-        rows = db.q("SELECT * FROM drafts WHERE (? IS NULL OR status=?) ORDER BY created DESC", (status, status))
-    for r in rows:
-        r["payload"] = config.loads(r["payload"], {})
-    return rows
+    from ..learn import drafts as draft_store
+
+    return draft_store.list_drafts(status, kind="note", session_id=session_id)
 
 
 async def accept_draft(did: str, edits: dict | None = None) -> dict:
@@ -709,6 +860,8 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
     d = get_draft(did)
     if not d or d["status"] != "pending":
         raise ValueError("草稿不存在或已处理")
+    if d.get("kind") != "note":
+        raise ValueError("该草稿不是笔记类型，请使用学习草稿箱入库接口")
     ed = edits or {}
     p = {**d["payload"], **{k: v for k, v in ed.items() if k in ("title", "body", "folder", "subject")}}
     # 优先采纳用户在弹窗中手动编辑/新增/删改后的 links 列表；否则兼容旧版 accepted_links 下标过滤
@@ -738,10 +891,28 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
     result = {"note": None, "concepts": [], "links": [], "cards": 0}
     main_mastery = max([float(c.get("mastery", 0.5) or 0.5) for c in p.get("concepts", []) if isinstance(c, dict)] or [0.5])
     from ..vault import store
-    note = store.create_note(p.get("title") or "未命名笔记", p.get("body", ""), p.get("folder") or p.get("subject") or "",
-                             frontmatter={"status": "mastered" if main_mastery >= 0.8 else "learning", "mastery": round(main_mastery, 2),
-                                          "subject": p.get("subject") or "", "source": f"session-{d['session_id']}", "origin": "ai"},
-                             origin="ai")
+    sid = d.get("session_id") or p.get("session_id") or ""
+    src_type = str(d.get("source_type") or ("chat_message" if p.get("source") == "chat_message" else "chat_summary"))
+    note_style_short = str(p.get("style_id") or str(p.get("style") or "deep_logic").removeprefix("style:"))
+    fm: dict = {
+        "status": "mastered" if main_mastery >= 0.8 else "learning",
+        "mastery": round(main_mastery, 2),
+        "subject": p.get("subject") or "",
+        "source": f"session-{sid}" if sid else (d.get("source_ref") or p.get("source") or "ai_draft"),
+        "source_type": src_type,
+        "draft_id": did,
+        "note_style": note_style_short,
+        "origin": "ai",
+    }
+    if p.get("source_message_id"):
+        fm["source_message_id"] = str(p["source_message_id"])
+    note = store.create_note(
+        p.get("title") or "未命名笔记",
+        p.get("body", ""),
+        p.get("folder") or p.get("subject") or "",
+        frontmatter=fm,
+        origin="ai",
+    )
     result["note"] = note["path"]
     try:
         from ..graph import graph
@@ -808,18 +979,27 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
         from ..memory import strategies
         from ..memory.base import LearningEvent
         from .seed import settings
-        s = sessions.get_session(d["session_id"]) or {}
+        s = sessions.get_session(sid) if sid else {}
+        s = s or {}
         strat = strategies.get_strategy(s.get("memory_strategy") or settings().get("default_memory", "v6"))
-        await strat.ingest(LearningEvent("session_end", session_id=d["session_id"], content=p.get("body", "")[:3000],
-                                         data={"title": p.get("title"), "concepts": result["concepts"]}))
-        try:
-            await strat.consolidate()
-        except Exception:  # noqa: BLE001
-            pass
-        ctxeng.invalidate(d["session_id"])
+        if sid:
+            await strat.ingest(LearningEvent("session_end", session_id=sid, content=p.get("body", "")[:3000],
+                                             data={"title": p.get("title"), "concepts": result["concepts"]}))
+            try:
+                await strat.consolidate()
+            except Exception:  # noqa: BLE001
+                pass
+            ctxeng.invalidate(sid)
     except Exception:  # noqa: BLE001
         pass
-    db.update("drafts", "id", did, {"status": "accepted", "payload": config.dumps({**p, "result": result})})
+    from ..learn import drafts as draft_store
+
+    draft_store.update_draft_row(
+        did,
+        title=str(p.get("title") or d.get("title") or "笔记草稿"),
+        payload={**p, "result": result},
+        status="committed",
+    )
     _record_session_draft_ref(
         d.get("session_id"),
         did,
@@ -830,13 +1010,12 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
         source=str(p.get("source") or "summary"),
         message_id=str(p.get("source_message_id") or ""),
     )
-    if p.get("source") != "chat_message":
+    if p.get("source") != "chat_message" and d.get("session_id"):
         sessions.update_session(d["session_id"], {"ended": 1})
     return result
 
 
 def reject_draft(did: str) -> None:
-    d = get_draft(did)
-    db.update("drafts", "id", did, {"status": "rejected"})
-    if d and d.get("session_id"):
-        _record_session_draft_ref(d["session_id"], did, status="rejected")
+    from ..learn import drafts as draft_store
+
+    draft_store.discard_draft(did)

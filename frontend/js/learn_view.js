@@ -27,6 +27,8 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   this._qTranslations = new Map();
   this._qShowTranslated = new Set();
   this._translatingQids = new Set();
+  this._draftKindFilter = 'all'; // all | note | card | question
+  this._selectedDraftIds = new Set();
  }
 
  _detectStemLang(text) {
@@ -157,17 +159,24 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     </div>
 
     <div class="page-wrap kw-learn-wrap">
-     ${
-      drafts.length && this.tab !== 'drafts'
-       ? `<div class="kw-draft-strip">
-           <span>有 <b>${drafts.length}</b> 条 AI 生成草稿待确认入库</span>
-           <div class="kw-draft-strip-acts">
-            <button type="button" class="btn sm ghost" id="btnOpenDraftInboxBanner">逐条审阅</button>
-            <button type="button" class="btn sm" id="btnCommitAllDraftsBanner">全部入库</button>
-           </div>
-          </div>`
-       : ''
-     }
+     ${(() => {
+      if (!drafts.length || this.tab === 'drafts') return '';
+      const nNote = drafts.filter((x) => x.kind === 'note').length;
+      const nCard = drafts.filter((x) => x.kind === 'card').length;
+      const nQ = drafts.filter((x) => x.kind === 'question').length;
+      const parts = [
+       nNote ? `笔记 ${nNote}` : '',
+       nCard ? `闪卡 ${nCard}` : '',
+       nQ ? `题目 ${nQ}` : '',
+      ].filter(Boolean);
+      return `<div class="kw-draft-strip">
+       <span>有 <b>${drafts.length}</b> 条 AI 生成草稿待审阅入库${parts.length ? `（${parts.join(' · ')}）` : ''}</span>
+       <div class="kw-draft-strip-acts">
+        <button type="button" class="btn sm ghost" id="btnOpenDraftInboxBanner">逐条审阅</button>
+        <button type="button" class="btn sm" id="btnCommitAllDraftsBanner">全部批准入库</button>
+       </div>
+      </div>`;
+     })()}
 
      ${this.tab === 'overview' ? this.renderOverviewHTML(plan, curCard, cards.length, cardIdx, parking, activeGoals, recs) : ''}
      ${this.tab === 'drafts' ? this.renderDraftsHTML(drafts) : ''}
@@ -181,53 +190,163 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
  }
 
  renderDraftsHTML(drafts = []) {
+  const validIds = new Set(drafts.map((d) => String(d.id)));
+  for (const sid of Array.from(this._selectedDraftIds || [])) {
+   if (!validIds.has(sid)) this._selectedDraftIds.delete(sid);
+  }
+  const nNote = drafts.filter((d) => d.kind === 'note').length;
+  const nCard = drafts.filter((d) => d.kind === 'card').length;
+  const nQ = drafts.filter((d) => d.kind === 'question').length;
+  const filter = this._draftKindFilter || 'all';
+  const visible = filter === 'all' ? drafts : drafts.filter((d) => d.kind === filter);
+  const selectedInVisible = visible.filter((d) => this._selectedDraftIds.has(String(d.id)));
+  const allVisChecked = visible.length > 0 && selectedInVisible.length === visible.length;
+  const QTYPE_LBL = { choice: '单选', multi: '多选', judge: '判断', blank: '填空', numeric: '数值', short: '简答', proof: '证明', programming: '编程' };
+  const SRC_LBL = { chat_summary: '对话总结', chat_message: '单条回答', ai_review: 'AI 闪卡', ai_generate: 'AI 自动出题', classic_web: '经典题抽取', classic_recall: '经典题回忆', goal: '目标拆解', note: '笔记提取', graph: '知识网', media: '网课伴学', pack: '学习包', tool_outline: '提纲工具' };
+
   return `
    <div class="card" style="padding:16px">
-    <div class="row-between" style="margin-bottom:14px;flex-wrap:wrap;gap:8px">
+    <div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:10px">
      <div>
-      <b style="font-size:15px">待确认草稿箱 (${drafts.length})</b>
-      <div class="tiny" style="margin-top:3px">检查没问题后点确认入库就能正式收进题库或复习卡；原题没给答案的会如实标出待补充，不会擅自编造。</div>
+      <b style="font-size:15.5px">统一 AI 待审草稿箱 (${drafts.length})</b>
+      <div class="tiny" style="margin-top:3px">所有 AI 生成的笔记、复习闪卡与练习题都先暂存在此；未经你批准不会写入正式笔记库、复习卡表或题库。</div>
      </div>
-     ${drafts.length ? `<button type="button" class="btn sm primary" id="btnDraftCommitAll">✓ 全部确认入库 (${drafts.length})</button>` : ''}
+     ${
+      drafts.length
+       ? `<div class="kw-draft-batch-acts">
+           <label class="tiny" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+            <input type="checkbox" id="chkDraftSelectAll" ${allVisChecked ? 'checked' : ''}>
+            <span>全选 (${selectedInVisible.length}/${visible.length})</span>
+           </label>
+           ${
+            selectedInVisible.length
+             ? `<button type="button" class="btn sm primary" id="btnDraftCommitSelected">✓ 批量批准 (${selectedInVisible.length})</button>
+                <button type="button" class="btn sm ghost danger" id="btnDraftDiscardSelected">批量丢弃 (${selectedInVisible.length})</button>`
+             : ''
+           }
+           <button type="button" class="btn sm primary" id="btnDraftCommitAll">✓ 全部批准入库 (${drafts.length})</button>
+          </div>`
+       : ''
+     }
+    </div>
+    <div class="kw-draft-filter-bar" id="draftKindFilterBar">
+     <button type="button" class="btn sm ${filter === 'all' ? 'primary' : 'ghost'}" data-draft-filter="all">全部 (${drafts.length})</button>
+     <button type="button" class="btn sm ${filter === 'note' ? 'primary' : 'ghost'}" data-draft-filter="note">笔记 (${nNote})</button>
+     <button type="button" class="btn sm ${filter === 'card' ? 'primary' : 'ghost'}" data-draft-filter="card">闪卡 (${nCard})</button>
+     <button type="button" class="btn sm ${filter === 'question' ? 'primary' : 'ghost'}" data-draft-filter="question">题目 (${nQ})</button>
     </div>
     ${
-     drafts.length
-      ? `<div style="display:grid;gap:10px">
-         ${drafts
+     visible.length
+      ? `<div style="display:grid;gap:12px">
+         ${visible
           .map((d) => {
            const pl = d.payload || {};
+           const idStr = String(d.id);
+           const checked = this._selectedDraftIds.has(idStr);
+           const srcTag = SRC_LBL[d.source_type] || d.source_type || '';
+           const srcBtn =
+            d.source_ref || srcTag
+             ? `<button type="button" class="chip" style="cursor:pointer" data-draft-src-type="${esc(d.source_type || '')}" data-draft-src-ref="${esc(d.source_ref || '')}">来源：${esc(srcTag ? `${srcTag}${d.source_ref ? ` · ${String(d.source_ref).slice(0, 22)}` : ''}` : String(d.source_ref).slice(0, 28))} →</button>`
+             : '';
+
+           if (d.kind === 'note') {
+            const rawStyle = String(pl.style_id || pl.style || 'deep_logic').replace(/^style:/, '');
+            const isOutline = rawStyle === 'outline';
+            const isDeep = !isOutline;
+            const bodyTxt = String(pl.body || '');
+            const titleTxt = String(pl.title || d.title || '学习笔记');
+            const folderTxt = String(pl.folder || pl.subject || '学习笔记');
+            return `<div class="card kw-draft-card is-note" data-draft-card="${esc(idStr)}" data-draft-kind="note">
+             <div class="row-between" style="flex-wrap:wrap;gap:8px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+               <input type="checkbox" data-draft-sel="${esc(idStr)}" ${checked ? 'checked' : ''} aria-label="选择此草稿">
+               <span class="chip accent">笔记草稿</span>
+               <span class="chip ${isDeep ? 'ok' : ''}" data-draft-style-chip="${esc(idStr)}">${esc(isOutline ? '简明大纲 (outline)' : '深度逻辑推导 (deep_logic)')}</span>
+               ${Array.isArray(pl.cards) && pl.cards.length ? `<span class="chip">附带 ${pl.cards.length} 张随文闪卡</span>` : ''}
+               ${srcBtn}
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+               <div class="seg kw-draft-style-seg" role="group" aria-label="切换笔记体裁">
+                <button type="button" class="${isDeep ? 'on' : ''}" data-draft-restyle="${esc(idStr)}" data-style="deep_logic">深度逻辑推导</button>
+                <button type="button" class="${isOutline ? 'on' : ''}" data-draft-restyle="${esc(idStr)}" data-style="outline">简明大纲</button>
+               </div>
+               <button type="button" class="btn sm ghost" data-draft-save="${esc(idStr)}">保存修改</button>
+               <button type="button" class="btn sm ghost" data-draft-modal="${esc(idStr)}">知识网关联</button>
+               <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">✓ 批准入库</button>
+               <button type="button" class="btn sm ghost danger" data-draft-del="${esc(idStr)}">丢弃</button>
+              </div>
+             </div>
+             <div class="kw-draft-note-meta">
+              <input class="input" data-draft-edit-title="${esc(idStr)}" value="${esc(titleTxt)}" placeholder="笔记标题" style="flex:1;min-width:160px">
+              <input class="input" data-draft-edit-folder="${esc(idStr)}" value="${esc(folderTxt)}" placeholder="目标文件夹" style="width:150px">
+             </div>
+             <div class="kw-draft-note-grid">
+              <div style="min-width:0">
+               <div class="tiny" style="margin-bottom:4px">Markdown 正文（可直接编辑，支持 LaTeX 与 [[双链]]）</div>
+               <textarea class="textarea mono" rows="8" data-draft-edit-body="${esc(idStr)}">${esc(bodyTxt)}</textarea>
+              </div>
+              <div style="min-width:0">
+               <div class="tiny" style="margin-bottom:4px">实时渲染预览</div>
+               <div class="card prose kw-draft-preview-pane" data-draft-preview="${esc(idStr)}">${renderMarkdown(bodyTxt)}</div>
+              </div>
+             </div>
+            </div>`;
+           }
+
            const isCard = d.kind === 'card';
            const qTxt = isCard ? pl.front || d.title : pl.stem || d.title;
            const aTxt = String(isCard ? pl.back || '' : pl.answer || '').trim();
-           return `<div class="card" style="padding:12px 14px;background:var(--bg-subtle);display:grid;gap:8px" data-draft-card="${esc(d.id)}">
+           const expTxt = String(pl.explanation || '').trim();
+           const optsArr = Array.isArray(pl.options) ? pl.options : [];
+           const qtypeChip = !isCard && pl.qtype ? `<span class="chip">${esc(QTYPE_LBL[pl.qtype] || pl.qtype)}</span>` : '';
+           return `<div class="card kw-draft-card ${isCard ? 'is-card' : 'is-question'}" data-draft-card="${esc(idStr)}" data-draft-kind="${esc(d.kind)}">
             <div class="row-between" style="flex-wrap:wrap;gap:6px">
              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span class="chip ${isCard ? 'accent' : 'ok'}">${isCard ? '复习卡草稿' : '练习题草稿'}</span>
+              <input type="checkbox" data-draft-sel="${esc(idStr)}" ${checked ? 'checked' : ''} aria-label="选择此草稿">
+              <span class="chip ${isCard ? 'accent' : 'ok'}">${isCard ? '复习闪卡草稿' : '练习题草稿'}</span>
+              ${qtypeChip}
               ${!aTxt ? `<span class="chip warn">答案待补充（未编造）</span>` : ''}
-              ${
-               d.source_ref
-                ? `<button type="button" class="chip" style="cursor:pointer" data-draft-src-type="${esc(d.source_type || '')}" data-draft-src-ref="${esc(d.source_ref)}">来源：${esc(String(d.source_ref).slice(0, 28))} →</button>`
-                : ''
-              }
+              ${srcBtn}
              </div>
-             <div style="display:flex;gap:6px">
-              <button type="button" class="btn sm primary" data-draft-commit="${esc(d.id)}">✓ 确认入库</button>
-              <button type="button" class="btn sm ghost danger" data-draft-del="${esc(d.id)}">丢弃</button>
+             <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn sm ghost" data-draft-save="${esc(idStr)}">保存修改</button>
+              <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">✓ 批准入库</button>
+              <button type="button" class="btn sm ghost danger" data-draft-del="${esc(idStr)}">丢弃</button>
              </div>
             </div>
             <div>
-             <div class="tiny" style="margin-bottom:3px">${isCard ? '卡片正面（可编辑）' : '题目题干（可编辑）'}</div>
-             <textarea class="textarea" rows="2" data-draft-edit-q="${esc(d.id)}">${esc(qTxt || '')}</textarea>
+             <div class="tiny" style="margin-bottom:3px">${isCard ? '卡片正面提问（可编辑）' : '题目题干（可编辑）'}</div>
+             <textarea class="textarea" rows="2" data-draft-edit-q="${esc(idStr)}">${esc(qTxt || '')}</textarea>
             </div>
+            ${
+             !isCard && (optsArr.length || pl.qtype === 'choice' || pl.qtype === 'multi')
+              ? `<div>
+                  <div class="tiny" style="margin-bottom:3px">选项（每行一个，可编辑）</div>
+                  <textarea class="textarea" rows="3" data-draft-edit-opts="${esc(idStr)}">${esc(optsArr.join('\n'))}</textarea>
+                 </div>`
+              : ''
+            }
             <div>
              <div class="tiny" style="margin-bottom:3px">${isCard ? '卡片背面解答（可补充或修改）' : '参考答案（留空则保持待补充）'}</div>
-             <textarea class="textarea" rows="2" data-draft-edit-a="${esc(d.id)}" placeholder="暂无标准答案，可在此手动补充…">${esc(aTxt)}</textarea>
+             <textarea class="textarea" rows="2" data-draft-edit-a="${esc(idStr)}" placeholder="暂无标准答案，可在此手动补充…">${esc(aTxt)}</textarea>
             </div>
+            ${
+             !isCard
+              ? `<div>
+                  <div class="tiny" style="margin-bottom:3px">核对解析（可编辑）</div>
+                  <textarea class="textarea" rows="2" data-draft-edit-exp="${esc(idStr)}" placeholder="补充解析思路或易错边界…">${esc(expTxt)}</textarea>
+                 </div>`
+              : ''
+            }
            </div>`;
           })
           .join('')}
         </div>`
-      : `<div class="empty-state" style="padding:36px 16px">草稿箱已经清空啦 ✓ 你在笔记、知识脉络、AI 出题或网课里生成的复习卡和题目，都会先放在这里等你过目确认。</div>`
+      : `<div class="empty-state" style="padding:36px 16px">${
+         drafts.length
+          ? '当前分类下暂无待审草稿，切换上方分类可查看其他待审内容。'
+          : '草稿箱已经清空 ✓ 你在对话总结、单条回答转存、AI 闪卡提炼或 AI 出题中生成的内容，都会先暂存在这里等你审阅确认。'
+        }</div>`
     }
    </div>
   `;
@@ -307,9 +426,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
 
     <div class="kw-overview-col">
      <div class="card">
-      <div class="row-between" style="margin-bottom:12px">
+      <div class="row-between" style="margin-bottom:12px;gap:8px;flex-wrap:wrap">
        <b>间隔复习记忆卡</b>
-       <span class="chip ${totalCards ? 'warn' : 'ok'}">${totalCards ? `待复习 ${cardIdx + 1} / ${totalCards}` : '今日已清零'}</span>
+       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn sm ghost" id="btnOverviewAiFlash">AI 提炼新闪卡</button>
+        <span class="chip ${totalCards ? 'warn' : 'ok'}">${totalCards ? `待复习 ${cardIdx + 1} / ${totalCards}` : '今日已清零'}</span>
+       </div>
       </div>
       ${
        curCard
@@ -343,7 +465,6 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
         <div class="row-between" style="gap:8px;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--line)">
          <span class="tiny">到期记忆卡已全部完成复习</span>
          <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button type="button" class="btn sm" id="btnOverviewAiFlash">AI 提炼新闪卡</button>
           <button type="button" class="btn sm" id="btnOverviewGoPractice">去题库练习 →</button>
          </div>
         </div>
@@ -586,40 +707,274 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    this.render();
   });
 
+  this.root.querySelector('#draftKindFilterBar')?.addEventListener('click', (e) => {
+   const b = e.target.closest('[data-draft-filter]');
+   if (!b) return;
+   syncVisibleEditsIntoState();
+   this._draftKindFilter = b.dataset.draftFilter || 'all';
+   this.render();
+  });
+
+  const collectDraftEdits = (id, target) => {
+   const selId = CSS.escape(String(id));
+   if (!this.root.querySelector(`[data-draft-card="${selId}"]`)) return null;
+   if (target.kind === 'note') {
+    const titleEl = this.root.querySelector(`[data-draft-edit-title="${selId}"]`);
+    const folderEl = this.root.querySelector(`[data-draft-edit-folder="${selId}"]`);
+    const bodyEl = this.root.querySelector(`[data-draft-edit-body="${selId}"]`);
+    const titleVal = (titleEl ? titleEl.value : String(target.payload?.title || target.title || '')).trim();
+    const folderVal = (folderEl ? folderEl.value : String(target.payload?.folder || '')).trim();
+    const bodyVal = bodyEl ? bodyEl.value : String(target.payload?.body || '');
+    return {
+     title: titleVal || target.title || '学习笔记',
+     payload: { ...(target.payload || {}), title: titleVal || target.title || '学习笔记', folder: folderVal, body: bodyVal },
+    };
+   }
+   const qEl = this.root.querySelector(`[data-draft-edit-q="${selId}"]`);
+   const aEl = this.root.querySelector(`[data-draft-edit-a="${selId}"]`);
+   const qVal = (qEl ? qEl.value : String(target.kind === 'card' ? target.payload?.front || target.title || '' : target.payload?.stem || target.title || '')).trim();
+   const aVal = (aEl ? aEl.value : String(target.kind === 'card' ? target.payload?.back || '' : target.payload?.answer || '')).trim();
+   if (target.kind === 'card') {
+    return {
+     title: (qVal || target.title || '复习闪卡').slice(0, 60),
+     payload: { ...(target.payload || {}), front: qVal || target.payload?.front || target.title, back: aVal },
+    };
+   }
+   const expEl = this.root.querySelector(`[data-draft-edit-exp="${selId}"]`);
+   const optsEl = this.root.querySelector(`[data-draft-edit-opts="${selId}"]`);
+   const nextPl = {
+    ...(target.payload || {}),
+    stem: qVal || target.payload?.stem || target.title,
+    answer: aVal,
+    explanation: expEl ? expEl.value.trim() : String(target.payload?.explanation || ''),
+   };
+   if (optsEl) {
+    nextPl.options = optsEl.value
+     .split('\n')
+     .map((x) => x.trim())
+     .filter(Boolean);
+   }
+   return { title: (nextPl.stem || target.title || '练习题').slice(0, 80), payload: nextPl };
+  };
+
+  const syncVisibleEditsIntoState = () => {
+   const renderedCards = Array.from(this.root.querySelectorAll('[data-draft-card]'));
+   for (const cardEl of renderedCards) {
+    const id = String(cardEl.dataset.draftCard || '');
+    const target = (this.data?.drafts || []).find((x) => String(x.id) === id);
+    if (!target) continue;
+    const edits = collectDraftEdits(id, target);
+    if (!edits) continue;
+    target.title = edits.title;
+    target.payload = edits.payload;
+   }
+  };
+
+  const getVisibleSelectedIds = () => {
+   const filter = this._draftKindFilter || 'all';
+   const visibleIds = new Set(
+    (this.data?.drafts || [])
+     .filter((d) => filter === 'all' || d.kind === filter)
+     .map((d) => String(d.id))
+   );
+   return Array.from(this._selectedDraftIds || []).filter((id) => visibleIds.has(id));
+  };
+
+  this.root.querySelectorAll('[data-draft-edit-body]').forEach((ta) => {
+   ta.oninput = () => {
+    const id = ta.dataset.draftEditBody;
+    const prev = this.root.querySelector(`[data-draft-preview="${CSS.escape(id)}"]`);
+    if (prev) prev.innerHTML = renderMarkdown(ta.value);
+   };
+  });
+
+  this.root.querySelectorAll('[data-draft-sel]').forEach((cb) => {
+   cb.onchange = () => {
+    syncVisibleEditsIntoState();
+    const id = String(cb.dataset.draftSel || '');
+    if (cb.checked) this._selectedDraftIds.add(id);
+    else this._selectedDraftIds.delete(id);
+    this.render();
+   };
+  });
+
+  this.root.querySelector('#chkDraftSelectAll')?.addEventListener('change', (e) => {
+   syncVisibleEditsIntoState();
+   const checked = Boolean(e.currentTarget.checked);
+   const filter = this._draftKindFilter || 'all';
+   const vis = (this.data?.drafts || []).filter((d) => filter === 'all' || d.kind === filter);
+   for (const d of vis) {
+    if (checked) this._selectedDraftIds.add(String(d.id));
+    else this._selectedDraftIds.delete(String(d.id));
+   }
+   this.render();
+  });
+
   const commitAllDrafts = async () => {
+   const renderedCards = Array.from(this.root.querySelectorAll('[data-draft-card]'));
+   for (const cardEl of renderedCards) {
+    const id = String(cardEl.dataset.draftCard || '');
+    if (!id || id.startsWith('ldr_')) continue;
+    const target = (this.data.drafts || []).find((x) => String(x.id) === id);
+    if (!target) continue;
+    const edits = collectDraftEdits(id, target);
+    if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
+   }
    await api.post('/api/learn/drafts/commit-all', {}).catch(() => {});
    const local = this._loadLocalDrafts();
    for (const d of local) {
     if (d.kind === 'card') {
-     await api.post('/api/learn/cards', { kind: 'concept', ref_id: d.source_ref || 'draft', front: d.payload?.front || d.title, back: d.payload?.back || '（待补充）' }).catch(() => {});
+     const edits = collectDraftEdits(d.id, d);
+     await api.post('/api/learn/cards', {
+      kind: 'concept',
+      ref_id: d.source_ref || 'draft',
+      front: edits?.payload?.front || d.payload?.front || d.title,
+      back: edits?.payload?.back || d.payload?.back || '（待补充）',
+     }).catch(() => {});
     }
    }
    this._saveLocalDrafts([]);
-   toast('已将全部草稿确认入库', '✓');
+   this._selectedDraftIds.clear();
+   toast('已将全部待审草稿批准写入对应正式库', '✓');
    await this.show();
   };
   this.root.querySelector('#btnCommitAllDraftsBanner')?.addEventListener('click', commitAllDrafts);
   this.root.querySelector('#btnDraftCommitAll')?.addEventListener('click', commitAllDrafts);
 
+  this.root.querySelector('#btnDraftCommitSelected')?.addEventListener('click', async () => {
+   const ids = getVisibleSelectedIds();
+   if (!ids.length) return;
+   const serverIds = ids.filter((id) => !id.startsWith('ldr_'));
+   const localIds = new Set(ids.filter((id) => id.startsWith('ldr_')));
+   for (const id of serverIds) {
+    const target = (this.data.drafts || []).find((x) => String(x.id) === id);
+    if (target) {
+     const edits = collectDraftEdits(id, target);
+     if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
+    }
+   }
+   if (serverIds.length) {
+    await api.post('/api/learn/drafts/commit-all', { ids: serverIds });
+   }
+   if (localIds.size) {
+    const curLocal = this._loadLocalDrafts();
+    for (const d of curLocal) {
+     if (localIds.has(d.id) && d.kind === 'card') {
+      const edits = collectDraftEdits(d.id, d);
+      await api.post('/api/learn/cards', {
+       kind: 'concept',
+       ref_id: d.source_ref || 'draft',
+       front: edits?.payload?.front || d.payload?.front || d.title,
+       back: edits?.payload?.back || d.payload?.back || '（待补充）',
+      }).catch(() => {});
+     }
+    }
+    this._saveLocalDrafts(curLocal.filter((d) => !localIds.has(d.id)));
+   }
+   ids.forEach((id) => this._selectedDraftIds.delete(id));
+   toast(`已批量批准 ${ids.length} 条草稿入库 ✓`, '✓');
+   await this.show();
+  });
+
+  this.root.querySelector('#btnDraftDiscardSelected')?.addEventListener('click', async () => {
+   const ids = getVisibleSelectedIds();
+   if (!ids.length) return;
+   const serverIds = ids.filter((id) => !id.startsWith('ldr_'));
+   const localIds = new Set(ids.filter((id) => id.startsWith('ldr_')));
+   if (serverIds.length) {
+    await api.post('/api/learn/drafts/discard-batch', { ids: serverIds });
+   }
+   if (localIds.size) {
+    this._saveLocalDrafts(this._loadLocalDrafts().filter((d) => !localIds.has(d.id)));
+   }
+   ids.forEach((id) => this._selectedDraftIds.delete(id));
+   toast(`已批量丢弃 ${ids.length} 条草稿`, '×');
+   await this.show();
+  });
+
+  this.root.querySelectorAll('[data-draft-restyle]').forEach((btn) => {
+   btn.onclick = async () => {
+    const id = btn.dataset.draftRestyle;
+    const style = btn.dataset.style || 'deep_logic';
+    btn.disabled = true;
+    try {
+     const target = (this.data.drafts || []).find((x) => String(x.id) === String(id));
+     if (target) {
+      const edits = collectDraftEdits(id, target);
+      if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
+     }
+     const updated = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/restyle`, { style });
+     const idx = (this.data.drafts || []).findIndex((x) => String(x.id) === String(id));
+     if (idx >= 0 && updated) this.data.drafts[idx] = updated;
+     toast(style === 'outline' ? '已切换为简明大纲体裁' : '已切换为深度逻辑推导体裁', '✓');
+     this.render();
+     requestAnimationFrame(() => {
+      this.root.querySelector(`[data-draft-card="${CSS.escape(String(id))}"]`)?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+     });
+    } catch (err) {
+     toast(err?.message || '切换体裁失败', '✕');
+     btn.disabled = false;
+    }
+   };
+  });
+
+  this.root.querySelectorAll('[data-draft-save]').forEach((btn) => {
+   btn.onclick = async () => {
+    const id = btn.dataset.draftSave;
+    const target = (this.data.drafts || []).find((x) => String(x.id) === String(id));
+    if (!target) return;
+    const edits = collectDraftEdits(id, target);
+    if (!edits) return;
+    if (String(id).startsWith('ldr_')) {
+     const nextLocal = this._loadLocalDrafts().map((x) => (x.id === id ? { ...x, ...edits } : x));
+     this._saveLocalDrafts(nextLocal);
+    } else {
+     const res = await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits);
+     const idx = (this.data.drafts || []).findIndex((x) => String(x.id) === String(id));
+     if (idx >= 0 && res) this.data.drafts[idx] = { ...target, title: res.title ?? edits.title, payload: res.payload ?? edits.payload };
+    }
+    toast('草稿修改已保存', '✓');
+   };
+  });
+
+  this.root.querySelectorAll('[data-draft-modal]').forEach((btn) => {
+   btn.onclick = async () => {
+    const id = btn.dataset.draftModal;
+    const target = (this.data.drafts || []).find((x) => String(x.id) === String(id));
+    if (target) {
+     const edits = collectDraftEdits(id, target);
+     if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
+    }
+    const fresh = await api.get(`/api/learn/drafts/${encodeURIComponent(id)}`).catch(() => target);
+    if (fresh && this.app.chat?.showDraftReviewModal) {
+     this.app.chat.showDraftReviewModal(fresh, fresh.session_id || null);
+    }
+   };
+  });
+
   this.root.querySelectorAll('[data-draft-commit]').forEach((btn) => {
    btn.onclick = async () => {
     const id = btn.dataset.draftCommit;
-    const qVal = this.root.querySelector(`[data-draft-edit-q="${CSS.escape(id)}"]`)?.value?.trim() || '';
-    const aVal = this.root.querySelector(`[data-draft-edit-a="${CSS.escape(id)}"]`)?.value?.trim() || '';
-    const target = (this.data.drafts || []).find((x) => x.id === id);
+    const target = (this.data.drafts || []).find((x) => String(x.id) === String(id));
     if (!target) return;
+    const edits = collectDraftEdits(id, target);
     if (String(id).startsWith('ldr_')) {
      const rest = this._loadLocalDrafts().filter((x) => x.id !== id);
      this._saveLocalDrafts(rest);
      if (!this.offline && target.kind === 'card') {
-      await api.post('/api/learn/cards', { kind: 'concept', ref_id: target.source_ref || 'draft', front: qVal || target.title, back: aVal || '（待补充）' }).catch(() => {});
+      await api.post('/api/learn/cards', {
+       kind: 'concept',
+       ref_id: target.source_ref || 'draft',
+       front: edits?.payload?.front || target.payload?.front || target.title,
+       back: edits?.payload?.back || target.payload?.back || '（待补充）',
+      }).catch(() => {});
      }
     } else {
-     const nextPl = target.kind === 'card' ? { ...target.payload, front: qVal, back: aVal } : { ...target.payload, stem: qVal, answer: aVal };
-     await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, { payload: nextPl }).catch(() => {});
+     if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
      await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/commit`, {});
     }
-    toast('已确认入库 ✓', '✓');
+    this._selectedDraftIds.delete(String(id));
+    toast(target.kind === 'note' ? '笔记草稿已批准写入正式笔记库 ✓' : target.kind === 'card' ? '复习闪卡已批准入库 ✓' : '练习题已批准入正式题库 ✓', '✓');
     await this.show();
    };
   });
@@ -632,15 +987,16 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     } else {
      await api.del(`/api/learn/drafts/${encodeURIComponent(id)}`).catch(() => {});
     }
+    this._selectedDraftIds.delete(String(id));
     toast('已丢弃该条草稿', '×');
     await this.show();
    };
   });
 
   this.root.querySelectorAll('[data-draft-src-ref]').forEach((btn) => {
-   btn.onclick = () => {
-    const tp = btn.dataset.draftSrcType;
-    const ref = btn.dataset.draftSrcRef;
+   btn.onclick = async () => {
+    const tp = btn.dataset.draftSrcType || '';
+    const ref = btn.dataset.draftSrcRef || '';
     if (tp === 'note' && ref) {
      if (ref.endsWith('.md')) this.app.openNoteByPath(ref);
      else this.app.openNoteByTitle(ref);
@@ -648,10 +1004,17 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
      this.app.switchView('graph', ref);
     } else if (tp === 'media') {
      this.app.switchView('media', ref);
-    } else if (tp === 'chat' || tp === 'session') {
-     this.app.switchView('chat');
-    } else if (tp === 'quiz') {
+    } else if (['chat', 'session', 'chat_summary', 'chat_message', 'tool_outline'].includes(tp)) {
+     await this.app.switchView('chat');
+     const sidMatch = String(ref).match(/^session:([^#]+)/);
+     if (sidMatch && this.app.chat?.selectSession) {
+      await this.app.chat.selectSession(sidMatch[1]).catch(() => {});
+     }
+    } else if (['quiz', 'ai_generate', 'classic_web', 'classic_recall'].includes(tp)) {
      this.tab = 'practice';
+     this.render();
+    } else if (['ai_review', 'goal'].includes(tp)) {
+     this.tab = 'overview';
      this.render();
     } else if (ref) {
      toast(`来源：${ref}`, '◎');
@@ -741,11 +1104,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   this.root.querySelector('#btnOverviewAiFlash')?.addEventListener('click', async (ev) => {
    const btn = ev.currentTarget;
    btn.disabled = true;
-   toast('正在根据在学主题提炼复习记忆卡…', '✓');
+   toast('正在根据在学主题提炼复习闪卡草稿…', '◎');
    try {
     const res = await api.post('/api/learn/ai-arrange', { kind: 'review' });
     await this.show();
-    toast(`已生成 ${res.created_cards || 3} 张复习记忆卡`, '✓');
+    const cnt = res?.drafts_created ?? res?.drafts?.length ?? 0;
+    toast(`已将 ${cnt} 张 AI 复习闪卡暂存至草稿箱，审阅确认后正式入库`, '□', 3800);
    } catch (err) {
     toast(err?.message || '生成失败', '✕');
     btn.disabled = false;
@@ -803,26 +1167,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    const n = Number(this.root.querySelector('#practiceTopicCount')?.value || 3);
    const btn = e.currentTarget;
    btn.disabled = true;
-   toast(`正在围绕 ${concept} 生成 ${n} 道练习题…`, '✓');
+   toast(`正在围绕 ${concept} 生成 ${n} 道练习题草稿…`, '◎');
    try {
     const res = await api.post('/api/learn/generate', { concept, n });
-    const genQs = res?.questions || [];
-    if (genQs.length) {
-     await api
-      .post('/api/learn/drafts', {
-       items: genQs.slice(0, 6).map((q) => ({
-        kind: 'card',
-        title: String(q.stem || concept).slice(0, 56),
-        payload: { front: q.stem || '', back: q.answer || '', concept },
-        source_type: 'quiz',
-        source_ref: concept,
-       })),
-      })
-      .catch(() => {});
-    }
+    const stagedCnt = res?.drafts_created ?? res?.drafts?.length ?? 0;
     await this.show();
-    if (res?.set?.id) await this.loadSetQuestions(res.set.id);
-    toast(`已生成 ${genQs.length || n} 道题，并同步生成对应复习卡草稿待确认`, '✓');
+    toast(`已将 ${stagedCnt || n} 道 AI 练习题暂存至草稿箱，请先审阅确认入库`, '□', 4000);
    } finally {
     btn.disabled = false;
    }
@@ -840,12 +1190,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    const n = Number(this.root.querySelector('#practiceTopicCount')?.value || 4);
    const btn = e.currentTarget;
    btn.disabled = true;
-   toast(`正在检索整理 ${concept} 经典考题…`, '✓');
+   toast(`正在检索整理 ${concept} 经典考题至草稿箱…`, '◎');
    try {
     const res = await api.post('/api/learn/search-classic', { concept, n });
+    const stagedCnt = res?.drafts_created ?? res?.drafts?.length ?? 0;
     await this.show();
-    if (res?.set?.id) await this.loadSetQuestions(res.set.id);
-    toast(`已入库题集：${res.set?.name || concept}`, '✓');
+    toast(`已将 ${stagedCnt} 道经典考题暂存至草稿箱，请先审阅确认入库`, '□', 4000);
    } finally {
     btn.disabled = false;
    }

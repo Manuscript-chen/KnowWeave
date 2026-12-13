@@ -846,36 +846,70 @@ def _clean_study_copy(text: str, topic_hint: str = "") -> str:
     return cleaned
 
 
+def _normalize_llm_question_item(
+    item: Any,
+    *,
+    concept: str,
+    default_source: str,
+    default_difficulty: float,
+    force_unverified: bool = False,
+) -> dict[str, Any] | None:
+    if not isinstance(item, dict) or not str(item.get("stem") or "").strip():
+        return None
+    qtype = item.get("qtype") if item.get("qtype") in QTYPES else "short"
+    options = item.get("options") if isinstance(item.get("options"), list) else []
+    if qtype in ("choice", "multi") and len(options) < 2:
+        qtype = "short"
+        options = []
+    stem_clean = _clean_study_copy(str(item["stem"]), concept)
+    opts_clean = [_clean_study_copy(str(o), concept) for o in options] if qtype in ("choice", "multi") else []
+    exp_clean = _clean_study_copy(str(item.get("explanation") or ""), concept)
+    answer = str(item.get("answer") or "")
+    if qtype in ("choice", "multi") and answer:
+        letters = _choice_letters(answer, opts_clean)
+        if letters:
+            answer = letters
+    verified = 0 if force_unverified else (_verify_numeric(answer, item.get("check")) if qtype == "numeric" else 0)
+    try:
+        diff = max(0.0, min(1.0, float(item.get("difficulty", default_difficulty))))
+    except (TypeError, ValueError):
+        diff = default_difficulty
+    origin = str(item.get("origin") or "").strip()
+    source = default_source if not origin or origin == "不确定" else f"{default_source} · {origin}"[:200]
+    url = str(item.get("source_url") or "")
+    if url and not re.match(r"^https?://", url):
+        url = ""
+    return {
+        "stem": stem_clean,
+        "qtype": qtype,
+        "options": opts_clean,
+        "answer": answer,
+        "explanation": exp_clean,
+        "concepts": [concept],
+        "difficulty": diff,
+        "source": source,
+        "source_url": url,
+        "verified": verified,
+    }
+
+
 def _save_llm_questions(raw: list, set_id: str, concept: str, default_source: str,
                         default_difficulty: float, n: int) -> list[dict]:
     saved: list[dict] = []
     for item in raw:
         if len(saved) >= n:
             break
-        if not isinstance(item, dict) or not str(item.get("stem") or "").strip():
+        norm = _normalize_llm_question_item(
+            item, concept=concept, default_source=default_source, default_difficulty=default_difficulty
+        )
+        if not norm:
             continue
-        qtype = item.get("qtype") if item.get("qtype") in QTYPES else "short"
-        options = item.get("options") if isinstance(item.get("options"), list) else []
-        if qtype in ("choice", "multi") and len(options) < 2:
-            qtype = "short"
-            options = []
-        stem_clean = _clean_study_copy(str(item["stem"]), concept)
-        opts_clean = [_clean_study_copy(str(o), concept) for o in options] if qtype in ("choice", "multi") else []
-        exp_clean = _clean_study_copy(str(item.get("explanation") or ""), concept)
-        answer = str(item.get("answer") or "")
-        verified = _verify_numeric(answer, item.get("check")) if qtype == "numeric" else 0
         try:
-            diff = float(item.get("difficulty", default_difficulty))
-        except (TypeError, ValueError):
-            diff = default_difficulty
-        origin = str(item.get("origin") or "").strip()
-        source = default_source if not origin or origin == "不确定" else f"{default_source} · {origin}"[:200]
-        url = str(item.get("source_url") or "")
-        if url and not re.match(r"^https?://", url):
-            url = ""
-        try:
-            q = add_question(set_id, stem_clean, qtype, opts_clean,
-                             answer, exp_clean, [concept], diff, source, url, verified)
+            q = add_question(
+                set_id, norm["stem"], norm["qtype"], norm["options"],
+                norm["answer"], norm["explanation"], norm["concepts"],
+                norm["difficulty"], norm["source"], norm["source_url"], norm["verified"],
+            )
         except ValueError as e:
             log.warning("跳过非法题目: %s", e)
             continue
@@ -883,9 +917,54 @@ def _save_llm_questions(raw: list, set_id: str, concept: str, default_source: st
     return saved
 
 
+def _stage_llm_questions(
+    raw: list,
+    *,
+    concept: str,
+    default_source: str,
+    default_difficulty: float,
+    n: int,
+    source_type: str,
+    target_set_id: str | None = None,
+    target_set_name: str = "",
+    target_set_source: str = "ai_draft",
+    force_unverified: bool = False,
+) -> list[dict]:
+    from . import drafts as draft_store
+
+    staged: list[dict] = []
+    for item in raw:
+        if len(staged) >= n:
+            break
+        norm = _normalize_llm_question_item(
+            item,
+            concept=concept,
+            default_source=default_source,
+            default_difficulty=default_difficulty,
+            force_unverified=force_unverified,
+        )
+        if not norm:
+            continue
+        payload = {
+            **norm,
+            "set_id": target_set_id,
+            "target_set_name": target_set_name or f"{concept} · AI 生成",
+            "target_set_source": target_set_source,
+        }
+        dr = draft_store.create_draft(
+            kind="question",
+            title=norm["stem"][:80],
+            payload=payload,
+            source_type=source_type,
+            source_ref=norm["source_url"] or concept,
+        )
+        staged.append({**dr, "draft_id": dr["id"], "staged": True, **norm})
+    return staged
+
+
 async def generate_questions(concept: str, n: int = 5, difficulty: float = 0.5,
-                             set_id: str | None = None) -> list[dict]:
-    """围绕概念 AI 出题（purpose=gen_questions，task quiz）；数值题用 sympy 校验 check 算式后 verified=1。"""
+                             set_id: str | None = None, *, stage_to_drafts: bool = True) -> list[dict]:
+    """围绕概念 AI 出题（purpose=gen_questions，task quiz）；默认暂存草稿箱等待学习者确认入库。"""
     concept = (concept or "").strip()
     if not concept:
         raise ValueError("concept 不能为空")
@@ -896,7 +975,7 @@ async def generate_questions(concept: str, n: int = 5, difficulty: float = 0.5,
     if set_id:
         if not db.q1("SELECT id FROM question_sets WHERE id=?", (set_id,)):
             raise NotFound(f"题集不存在: {set_id}")
-    else:
+    elif not stage_to_drafts:
         set_id = _find_or_create_set(f"{concept} · AI 生成", "ai", f"围绕 {concept} 自动生成的练习")["id"]
     from ..harness import assembler
     c_obj = _gcall("get_concept", concept) or _gcall("find_concept", concept)
@@ -910,6 +989,18 @@ async def generate_questions(concept: str, n: int = 5, difficulty: float = 0.5,
     sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
     data = await _llm().json(assembled.user_prompt, system=sys_full, purpose="gen_questions", default={"questions": []})
     raw = data.get("questions", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    if stage_to_drafts:
+        return _stage_llm_questions(
+            raw,
+            concept=concept,
+            default_source="AI 生成",
+            default_difficulty=difficulty,
+            n=n,
+            source_type="ai_generate",
+            target_set_id=set_id,
+            target_set_name=f"{concept} · AI 生成",
+            target_set_source="ai",
+        )
     return _save_llm_questions(raw, set_id, concept, "AI 生成", difficulty, n)
 
 
@@ -935,8 +1026,8 @@ def _tavily_key() -> str | None:
         return None
 
 
-async def search_classic(concept: str, n: int = 8) -> dict:
-    """检索经典题：使用统一免费多源/SearXNG/Tavily 联网引擎搜索并提纯前 3 篇正文抽题；未开启或无结果时退回 AI 回忆。"""
+async def search_classic(concept: str, n: int = 8, *, stage_to_drafts: bool = True) -> dict:
+    """检索经典题：使用统一免费多源/SearXNG/Tavily 联网引擎搜索并提纯前 3 篇正文抽题；未开启或无结果时退回 AI 回忆。默认暂存草稿箱待审阅入库。"""
     concept = (concept or "").strip()
     if not concept:
         raise ValueError("concept 不能为空")
@@ -962,7 +1053,6 @@ async def search_classic(concept: str, n: int = 8) -> dict:
             logs.append(f"通过 {provider_used} 检索到 {len(results)} 条结果（耗时 {search_res.get('elapsed_ms', 0)}ms）")
             if results:
                 from ..harness import assembler
-                qset = _find_or_create_set(f"{concept} · 经典题（联网）", "web", f"{provider_used} 搜索 {concept} 抽取")
                 assembled = assembler.build_scenario_prompt(
                     "exercise_gen",
                     task_payload=EXTRACT_PROMPT.format(concept=concept, n=n, results=json.dumps(results, ensure_ascii=False)),
@@ -973,8 +1063,22 @@ async def search_classic(concept: str, n: int = 8) -> dict:
                     assembled.user_prompt, system=sys_full,
                     purpose="extract_questions", default={"questions": []})
                 raw = data.get("questions", []) if isinstance(data, dict) else []
-                questions = _save_llm_questions(raw, qset["id"], concept, "网络搜索", 0.6, n)
-                logs.append(f"从联网资料中抽取 {len(questions)} 道题")
+                if stage_to_drafts:
+                    questions = _stage_llm_questions(
+                        raw,
+                        concept=concept,
+                        default_source="网络搜索",
+                        default_difficulty=0.6,
+                        n=n,
+                        source_type="classic_web",
+                        target_set_name=f"{concept} · 经典题（联网）",
+                        target_set_source="web",
+                    )
+                    logs.append(f"从联网资料中抽取 {len(questions)} 道题并暂存至草稿箱")
+                else:
+                    qset = _find_or_create_set(f"{concept} · 经典题（联网）", "web", f"{provider_used} 搜索 {concept} 抽取")
+                    questions = _save_llm_questions(raw, qset["id"], concept, "网络搜索", 0.6, n)
+                    logs.append(f"从联网资料中抽取 {len(questions)} 道题")
         except Exception as e:  # noqa: BLE001 - 联网失败时退回 AI 回忆
             logs.append(f"联网检索未命中，改用 AI 回忆：{str(e)[:120]}")
     else:
@@ -983,7 +1087,6 @@ async def search_classic(concept: str, n: int = 8) -> dict:
         from ..harness import assembler
         c_obj = _gcall("get_concept", concept) or _gcall("find_concept", concept)
         c_subj = str((c_obj or {}).get("subject") or concept or "").strip()
-        qset = _find_or_create_set(f"{concept} · 经典题（AI 回忆）", "classic", AI_RECALL_SOURCE)
         assembled = assembler.build_scenario_prompt(
             "exercise_gen",
             task_payload=RECALL_PROMPT.format(concept=concept, n=n),
@@ -994,14 +1097,37 @@ async def search_classic(concept: str, n: int = 8) -> dict:
         data = await _llm().json(assembled.user_prompt, system=sys_full, purpose="recall_classic",
                                  default={"questions": []})
         raw = data.get("questions", []) if isinstance(data, dict) else []
-        questions = _save_llm_questions(raw, qset["id"], concept, AI_RECALL_SOURCE, 0.6, n)
-        # AI 回忆一律未核验
-        for q in questions:
-            if q.get("verified"):
-                db.update("questions", "id", q["id"], {"verified": 0})
-                q["verified"] = 0
-        logs.append(f"AI 回忆得到 {len(questions)} 道题（verified=0）")
-    return {"set": get_set(qset["id"]) if qset else None, "questions": questions, "log": logs}
+        if stage_to_drafts:
+            questions = _stage_llm_questions(
+                raw,
+                concept=concept,
+                default_source=AI_RECALL_SOURCE,
+                default_difficulty=0.6,
+                n=n,
+                source_type="classic_recall",
+                target_set_name=f"{concept} · 经典题（AI 回忆）",
+                target_set_source="classic",
+                force_unverified=True,
+            )
+            logs.append(f"AI 回忆得到 {len(questions)} 道题并暂存至草稿箱（verified=0）")
+        else:
+            qset = _find_or_create_set(f"{concept} · 经典题（AI 回忆）", "classic", AI_RECALL_SOURCE)
+            questions = _save_llm_questions(raw, qset["id"], concept, AI_RECALL_SOURCE, 0.6, n)
+            for q in questions:
+                if q.get("verified"):
+                    db.update("questions", "id", q["id"], {"verified": 0})
+                    q["verified"] = 0
+            logs.append(f"AI 回忆得到 {len(questions)} 道题（verified=0）")
+    if stage_to_drafts:
+        return {
+            "staged": True,
+            "set": None,
+            "drafts_created": len(questions),
+            "drafts": questions,
+            "questions": questions,
+            "log": logs,
+        }
+    return {"staged": False, "set": get_set(qset["id"]) if qset else None, "questions": questions, "log": logs}
 
 
 # ================================================================ 判分 + 错题本

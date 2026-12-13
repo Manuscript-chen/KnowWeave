@@ -555,13 +555,13 @@ async def _adapt_teaching_habit(args, ctx):
     return str(res.get("summary") or "已处理讲解习惯调整。")
 
 
-@tool("create_quiz", "围绕概念生成练习题并存入题库。", {"concept": {"type": "string"}, "n": {"type": "integer"}, "style": {"type": "string", "enum": ["variant", "diagnostic", "recall"]}}, ["concept"], "learning")
+@tool("create_quiz", "围绕概念生成练习题并暂存至草稿箱，等待学习者审阅确认后正式入题库。", {"concept": {"type": "string"}, "n": {"type": "integer"}, "style": {"type": "string", "enum": ["variant", "diagnostic", "recall"]}}, ["concept"], "learning")
 async def _quiz(args, ctx):
     from ..learn import exercises
     style = (args.get("style") or "").strip()
     style_lbl = {"variant": "（变式迁移题）", "diagnostic": "（概念诊断题）", "recall": "（基础回顾题）"}.get(style, "")
     concept_arg = f"{args['concept']}{style_lbl}"
-    qs = await exercises.generate_questions(concept_arg, n=int(args.get("n") or 3))
+    qs = await exercises.generate_questions(concept_arg, n=int(args.get("n") or 3), stage_to_drafts=True)
     if not qs:
         return "未生成题目。"
     blocks = []
@@ -575,6 +575,7 @@ async def _quiz(args, ctx):
         if q.get("explanation"):
             lines.append(f"   核对解析：{q.get('explanation')}")
         blocks.append("\n".join(lines))
+    blocks.append(f"（以上 {len(qs)} 道练习题已暂存至待确认草稿箱，审阅确认后正式入题库。）")
     return "\n\n".join(blocks)
 
 
@@ -1011,10 +1012,30 @@ async def _write_note_outline(args, ctx):
             checkpoints.record_note_before(ctx.run_id, ctx.session_id, target_path, "write_note_outline")
             store.append_to_note(target_path, "\n" + body)
             return f"已将结构化提纲追加写入：{target_path}（共 {len(sections)} 条要点）"
-    from . import checkpoints
-    note = store.create_note(title, f"# {title}\n\n" + "\n".join(f"- {s}" for s in sections) + "\n", "学习梳理", origin="ai")
-    checkpoints.record_note_created(ctx.run_id, ctx.session_id, note["path"], "write_note_outline")
-    return f"已新建结构化提纲笔记：{note['path']}（共 {len(sections)} 条要点）"
+    from ..learn import drafts as draft_store
+    md_body = f"# {title}\n\n" + "\n".join(f"- {s}" for s in sections) + "\n"
+    dr = draft_store.create_draft(
+        kind="note",
+        title=title,
+        payload={
+            "session_id": ctx.session_id or "",
+            "title": title,
+            "subject": "学习梳理",
+            "folder": "学习梳理",
+            "body": md_body,
+            "raw_source_body": md_body,
+            "style": "style:outline",
+            "style_id": "outline",
+            "style_name": "简明结构化大纲",
+            "source": "tool_outline",
+            "concepts": [],
+            "cards": [],
+            "links": [],
+        },
+        source_type="tool_outline",
+        source_ref=f"session:{ctx.session_id}" if ctx.session_id else title,
+    )
+    return f"已将结构化提纲暂存至待确认草稿箱（草稿 ID：{dr['id']}，共 {len(sections)} 条要点），确认后正式写入笔记库。"
 
 
 @tool(

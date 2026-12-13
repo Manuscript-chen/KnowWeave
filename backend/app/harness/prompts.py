@@ -663,9 +663,13 @@ def expand_slash(text: str) -> tuple[str, str | None]:
 
 
 def note_style(style_id: str | None) -> dict:
-    sid = style_id or "outline"
+    sid = style_id or "deep_logic"
     if not sid.startswith("style:"):
         sid = f"style:{sid}"
-    row = db.q1("SELECT * FROM templates WHERE id=?", (sid,)) or db.q1("SELECT * FROM templates WHERE id='style:outline'")
+    row = (
+        db.q1("SELECT * FROM templates WHERE id=?", (sid,))
+        or db.q1("SELECT * FROM templates WHERE id='style:deep_logic'")
+        or db.q1("SELECT * FROM templates WHERE id='style:outline'")
+    )
     body = config.loads(row["body"], {}) if row else {}
-    return {"id": row["id"] if row else sid, "name": row["name"] if row else "大纲", **body}
+    return {"id": row["id"] if row else sid, "name": row["name"] if row else "深度逻辑推导（默认）", **body}

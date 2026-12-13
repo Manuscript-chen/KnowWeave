@@ -320,6 +320,62 @@ def delete_plugin(pid: str) -> None:
     db.exec("DELETE FROM plugins WHERE id=?", (pid,))
 
 
+def validate_plugin_manifest(data: dict[str, Any]) -> dict[str, Any]:
+    """对插件清单或轻量小工具规则执行诚实的静态校验（明确声明未实装独立运行时沙箱）。"""
+    import re
+
+    payload = data if isinstance(data, dict) else {}
+    issues: list[str] = []
+    rule_text = str(payload.get("rule_text") or "").strip()
+    manifest = payload.get("manifest") if isinstance(payload.get("manifest"), dict) else {}
+    secret_re = re.compile(r"(?:api[_-]?key|password|secret|access[_-]?token|private[_-]?key|\btoken\b)", re.I)
+    url_re = re.compile(r"https?://", re.I)
+
+    if rule_text:
+        if len(rule_text) < 4:
+            issues.append("规则内容过短，请写明具体触发场景与输出要求。")
+        if len(rule_text) > 600:
+            issues.append(f"规则内容超过 600 字上限（当前 {len(rule_text)} 字）。")
+        if secret_re.search(rule_text):
+            issues.append("规则文本包含敏感凭据关键词（api_key/token/secret/password），请移除。")
+        if url_re.search(rule_text):
+            issues.append("轻量规则不得内嵌外部 http/https 链接，请移除外链。")
+
+    if manifest:
+        for k in ("api_key", "secret", "token", "password"):
+            if k in manifest or k in payload:
+                issues.append(f"清单不得携带敏感字段：{k}。")
+        for t in (manifest.get("tools") or []):
+            if not isinstance(t, dict):
+                issues.append("tools 清单项必须为对象。")
+                continue
+            if not t.get("builtin_handler"):
+                kind = str(t.get("kind") or "template").strip().lower()
+                if kind not in ("sympy", "http", "template"):
+                    issues.append(f"工具 {t.get('name') or '?'} 的类型不受支持：{kind}。")
+        for sk in (manifest.get("skills") or []):
+            if isinstance(sk, dict):
+                instr = str(sk.get("instructions") or "")
+                if secret_re.search(instr):
+                    issues.append(f"技能 {sk.get('name') or '?'} 包含敏感凭据关键词。")
+
+    if not rule_text and not manifest:
+        issues.append("请提供待校验的规则文本（rule_text）或插件清单（manifest）。")
+
+    ok = len(issues) == 0
+    return {
+        "ok": ok,
+        "sandbox_available": False,
+        "check_mode": "static_lint_only",
+        "issues": issues,
+        "notice": (
+            "仅执行规则与清单静态校验（独立运行时沙箱尚未实装）；静态检查未发现外链或敏感词，请确认权限说明后再启用。"
+            if ok
+            else "静态校验未通过（独立运行时沙箱尚未实装），请先修正以下问题。"
+        ),
+    }
+
+
 # ------------------------------------------------------------------- 插件贡献的命令 / 技能 / 工具执行
 def active_plugin_commands() -> list[dict[str, Any]]:
     cmds: list[dict[str, Any]] = []

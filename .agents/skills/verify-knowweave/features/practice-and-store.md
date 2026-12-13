@@ -5,7 +5,8 @@ The `练习` center combines question sets with grading feedback, spaced-repetit
 ## Sub-features
 
 - `learn-grade-question` enters an answer in a question set and displays graded feedback.
-- `learn-tabs` switches between `题库` (`practice`), `计划与卡片` (`overview`), `错题本` (`wrong`), and `草稿箱` (`drafts`).
+- `learn-tabs` switches between `题库` (`practice`), `计划与闪卡` (`overview`), `错题本` (`wrong`), and `草稿箱` (`drafts`).
+- `staging-drafts-box` previews all pending AI-generated notes (`kind="note"`), flashcards (`kind="card"`), and practice questions (`kind="question"`) from `study_drafts`, allows inline editing and in-place `deep_logic` (default) <-> `outline` style toggling on note drafts, and supports single or batch approve/discard before anything enters formal vault/cards/questions.
 - `store-browse` opens `资料商城` from the `练习` topbar and lists offline open-licensed packs from `MANIFEST.json`.
 - `store-install-pack` installs an offline quiz pack (e.g., `digital-logic-zh`) into question sets without network access.
 - `store-persist` shows the newly installed question set in `练习` and `/api/learn/sets`.
@@ -36,4 +37,5 @@ Preconditions:
 - `store_view.js` supports both full-screen `#view-store` and compact mini-window (`{ mini: true }`). Check which mode `#btnLearnOpenStore` opens on the current checkout before choosing `#storeSearchInp` vs `#miniStoreSearchInp`.
 - Question grading for math blanks uses SymPy equivalence; invalid syntax or blank submission returns feedback rather than throwing an error.
 - Only lightweight seed packs (`<= 8 MB`, marked `"on_box": true` in `knowweave-content-packs/MANIFEST.json`) work fully offline; remote catalog indexes require internet access and must not be assumed available in isolated offline runs.
-- Ticket `08-staging-drafts-box-gate-and-deep-logic-notes.md` tightens the AI staging drafts gate; check `/api/learn/drafts` when verifying AI-generated cards or questions.
+- Ticket `08-staging-drafts-box-gate-and-deep-logic-notes.md` enforces the Staging Drafts Box gate: clicking `#btnAiGenQ` (`/api/learn/generate`), `#btnClassicQ` (`/api/learn/search-classic`), or `#btnOverviewAiFlash` (`/api/learn/ai-arrange {kind: "review"}`) stages items into `study_drafts` with `0` formal writes until approved in `#learnTabSeg button[data-t="drafts"]` (`[data-draft-commit]`, `#btnDraftCommitSelected`, `#btnDraftCommitAll`).
+- Single-note style toggling in the Drafts Box (`[data-draft-restyle][data-style="outline"]` / `deep_logic`) calls `POST /api/learn/drafts/{id}/restyle` in-place without duplicating drafts or writing to the vault.

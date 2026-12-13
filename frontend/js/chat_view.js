@@ -5022,7 +5022,7 @@ export class ChatController {
      return;
     }
     if (ev.target.closest('[data-goto-drafts-box]')) {
-     await this.app.switchView('notes', { openDrafts: true });
+     await this.app.switchView('learn', { tab: 'drafts' });
      return;
     }
     const revertBtn = ev.target.closest('[data-revert-run]');
@@ -5061,13 +5061,13 @@ export class ChatController {
      }
      try {
       const d = await api.get(`/api/chat/drafts/${did}`);
-      if (d?.status === 'accepted' && d?.payload?.result?.note) {
+      if ((d?.status === 'accepted' || d?.status === 'committed') && d?.payload?.result?.note) {
        await this.app.openNoteByPath(d.payload.result.note);
        return;
       }
       if (d) this.showDraftReviewModal(d, d.session_id || dSid);
      } catch {
-      await this.app.switchView('notes', { openDrafts: true });
+      await this.app.switchView('learn', { tab: 'drafts' });
      }
     }
    });

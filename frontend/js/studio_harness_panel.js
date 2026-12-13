@@ -1,4 +1,4 @@
-/* 工坊子模块：Harness 扩展与知识库面板（插件 / 工具沙箱 / 技能 / 人格 / 模板 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG） */
+/* 工坊子模块：Harness 扩展与知识库面板（插件 / 工具试运行 / 技能 / 人格 / 模板 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG） */
 import { api, isMobileUnconfigured } from './api.js?v=84';
 import { t } from './i18n.js?v=84';
 import { esc, toast, openModal, enhanceSelects } from './ui.js?v=84';
@@ -101,7 +101,7 @@ class _StudioHarnessPanel {
    const cmds = p.manifest?.commands || [];
    if (p.manifest?.ui_mount) tags.push('界面画布渲染');
    if (cmds.length) tags.push(`对话快捷指令(${cmds.length})`);
-   if (tools.some((t) => t.kind === 'sympy' || t.kind === 'python')) tags.push('电脑端符号/沙箱计算');
+   if (tools.some((t) => t.kind === 'sympy' || t.kind === 'python')) tags.push('电脑端符号计算');
    else if (tools.length) tags.push('只读学习资料辅助');
    if (!tags.length) tags.push('仅提示词规则（零敏感权限）');
    return tags;
@@ -168,8 +168,8 @@ class _StudioHarnessPanel {
      : activeTier === 'tier2'
      ? `<div class="card" style="margin-bottom:14px;padding:14px 16px;display:grid;gap:10px">
          <div>
-          <b>自然语言生成轻量学习小工具（提案 → 权限清单 → 沙箱试跑 → 批准安装 → 版本回滚）</b>
-          <div class="tiny" style="margin-top:3px">描述你需要的小工具，先生成可见的权限与挂载点提案并沙箱预演，经你批准后才启用；密钥始终只存系统安全库，绝不写进工具包。</div>
+          <b>自然语言生成轻量学习小工具（提案 → 权限清单 → 规则静态检查 → 批准安装 → 版本回滚）</b>
+          <div class="tiny" style="margin-top:3px">描述你需要的小工具，先预览权限清单并执行规则静态检查（当前未实装独立运行时沙箱，仅检查外链、敏感词与长度），经你批准后才启用；密钥始终只存系统安全库，绝不写进工具包。</div>
          </div>
          <div style="display:flex;gap:8px;flex-wrap:wrap">
           <input class="input" id="nlToolIdeaInp" placeholder="例如：把十进制整数转成二进制/十六进制并标出位宽；或按步骤检查微积分换元法边界…" style="flex:1;min-width:220px">
@@ -199,14 +199,14 @@ class _StudioHarnessPanel {
                </div>
                <p class="muted" style="font-size:13px;line-height:1.6;margin:0">${esc(nt.summary || '')}</p>
                <div class="plugin-foot">
-                <button type="button" class="btn sm ghost" data-dryrun-nlt="${esc(nt.id)}">▷ 试跑验证</button>
+                <button type="button" class="btn sm ghost" data-lint-nlt="${esc(nt.id)}">静态检查</button>
                 ${nt.prev_version ? `<button type="button" class="btn sm ghost" data-rollback-nlt="${esc(nt.id)}">↶ 回滚上版</button>` : ''}
                 <button type="button" class="btn sm ghost danger" style="margin-left:auto" data-del-nlt="${esc(nt.id)}">卸载</button>
                </div>
               </div>`
              )
              .join('')
-           : `<div class="empty-state" style="grid-column:1/-1;padding:24px">暂未批准安装自然语言小工具。在上方输入想法即可先预览权限清单并沙箱试跑。</div>`
+           : `<div class="empty-state" style="grid-column:1/-1;padding:24px">暂未批准安装自然语言小工具。在上方输入想法即可先预览权限清单并执行规则静态检查。</div>`
          }
         </div>`
      : `<div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
@@ -374,7 +374,31 @@ class _StudioHarnessPanel {
    };
   });
 
-  // 第二层：自然语言小工具提案流（权限清单 -> 沙箱试跑 -> 批准安装 -> 版本回滚）
+  const runStaticRuleCheck = async (item) => {
+   const ruleText = String(item?.rule_text || '').trim();
+   try {
+    if (!isMobileUnconfigured()) {
+     return await api.post('/api/harness/plugins/validate', { name: item?.name || '', rule_text: ruleText });
+    }
+   } catch {}
+   const issues = [];
+   if (ruleText.length < 4) issues.push('规则内容过短');
+   if (ruleText.length > 600) issues.push('规则内容超过 600 字上限');
+   if (/api[_-]?key|password|token|secret|private[_-]?key/i.test(ruleText)) issues.push('包含敏感凭据关键词');
+   if (/https?:\/\//i.test(ruleText)) issues.push('包含外部 http/https 链接');
+   const ok = issues.length === 0;
+   return {
+    ok,
+    sandbox_available: false,
+    check_mode: 'static_lint_only',
+    issues,
+    notice: ok
+     ? '仅执行规则静态校验（独立运行时沙箱尚未实装）：未发现外链或敏感词。'
+     : `静态校验未通过（未实装独立运行时沙箱）：${issues.join('；')}`,
+   };
+  };
+
+  // 第二层：自然语言小工具提案流（权限清单 -> 规则静态检查 -> 批准安装 -> 版本回滚）
   box.querySelector('#btnProposeNlTool')?.addEventListener('click', () => {
    const idea = (box.querySelector('#nlToolIdeaInp')?.value || '').trim();
    if (!idea) {
@@ -391,7 +415,7 @@ class _StudioHarnessPanel {
     summary: idea,
     rule_text: `当用户提出 ${idea} 时，请按清晰分步结构直接输出可验证结果与关键边界说明。`,
     enabled: true,
-    dry_run_ok: false,
+    static_check_ok: false,
    };
    const host = box.querySelector('#nlProposalHost');
    if (!host) return;
@@ -399,33 +423,44 @@ class _StudioHarnessPanel {
     <div class="card" style="padding:12px 14px;border-color:var(--accent);background:var(--bg-subtle);display:grid;gap:8px">
      <div class="row-between" style="flex-wrap:wrap;gap:6px">
       <b>工具提案预览：${esc(proposal.name)}</b>
-      <span class="chip accent">待试跑与批准</span>
+      <span class="chip accent">待静态检查与批准</span>
      </div>
      <div class="tiny"><b>挂载入口：</b>${esc(proposal.mount_point)}</div>
      <div class="tiny"><b>人话权限说明：</b>${proposal.permissions.map((x) => esc(x)).join(' · ')}</div>
      <div class="tiny"><b>生成行为规则：</b>${esc(proposal.rule_text)}</div>
-     <div id="nlDryRunResult" class="tiny" style="color:var(--ok);display:none"></div>
+     <div id="nlStaticCheckResult" class="tiny" style="color:var(--ok);display:none"></div>
      <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button type="button" class="btn sm" id="btnPropDryRun">1. 沙箱试跑验证</button>
+      <button type="button" class="btn sm" id="btnPropStaticCheck">1. 规则静态检查</button>
       <button type="button" class="btn sm primary" id="btnPropApprove">2. 批准安装并启用</button>
       <button type="button" class="btn sm ghost" id="btnPropCancel">取消</button>
      </div>
     </div>`;
-   host.querySelector('#btnPropDryRun').onclick = () => {
-    const out = host.querySelector('#nlDryRunResult');
-    const badSecret = /api[_-]?key|password|token|secret|http:\/\/|https:\/\//i.test(proposal.rule_text);
-    const tooLong = proposal.rule_text.length > 600;
-    proposal.dry_run_ok = !badSecret && !tooLong && proposal.summary.length >= 4;
+   host.querySelector('#btnPropStaticCheck').onclick = async () => {
+    const out = host.querySelector('#nlStaticCheckResult');
+    const res = await runStaticRuleCheck(proposal);
+    proposal.static_check_ok = Boolean(res.ok);
     if (out) {
      out.style.display = 'block';
-     out.style.color = proposal.dry_run_ok ? 'var(--ok)' : 'var(--warn)';
-     out.textContent = proposal.dry_run_ok
-      ? `✓ 规则静态检查通过（${proposal.rule_text.length} 字）：无外链/敏感词，批准后将同步写入本机技能库并在对话中自动生效。`
-      : '⚠ 规则包含外链/敏感词或过长过短，请精简后再试跑。';
+     out.style.color = res.ok ? 'var(--ok)' : 'var(--warn)';
+     out.textContent = res.ok
+      ? `✓ ${res.notice}`
+      : `△ ${res.notice}${(res.issues || []).length ? `（${res.issues.join('；')}）` : ''}`;
     }
    };
    host.querySelector('#btnPropCancel').onclick = () => { host.innerHTML = ''; };
    host.querySelector('#btnPropApprove').onclick = async () => {
+    const checkRes = await runStaticRuleCheck(proposal);
+    proposal.static_check_ok = Boolean(checkRes.ok);
+    const out = host.querySelector('#nlStaticCheckResult');
+    if (!checkRes.ok) {
+     if (out) {
+      out.style.display = 'block';
+      out.style.color = 'var(--warn)';
+      out.textContent = `△ ${checkRes.notice}${(checkRes.issues || []).length ? `（${checkRes.issues.join('；')}）` : ''}`;
+     }
+     toast(`静态检查未通过，已拦截安装：${(checkRes.issues || []).join('；')}`, '△', 4000);
+     return;
+    }
     const existing = nlTools.find((x) => x.name === proposal.name);
     if (existing) {
      proposal.prev_version = { ...existing, prev_version: null };
@@ -487,8 +522,19 @@ class _StudioHarnessPanel {
     );
    };
   });
-  box.querySelectorAll('[data-dryrun-nlt]').forEach((b) => {
-   b.onclick = () => toast('✓ 沙箱试跑验证通过：权限声明合规，未访问任何敏感密钥', '✓');
+  box.querySelectorAll('[data-lint-nlt]').forEach((b) => {
+   b.onclick = async () => {
+    const item = nlTools.find((x) => x.id === b.dataset.lintNlt);
+    if (!item) return;
+    const res = await runStaticRuleCheck(item);
+    toast(
+     res.ok
+      ? `静态检查通过（未实装独立运行时沙箱）：${item.name} 无外链或敏感词`
+      : `静态检查未通过：${(res.issues || []).join('；') || res.notice}`,
+     res.ok ? '✓' : '△',
+     4200
+    );
+   };
   });
   box.querySelectorAll('[data-rollback-nlt]').forEach((b) => {
    b.onclick = async () => {
@@ -629,6 +675,11 @@ class _StudioHarnessPanel {
      mRoot.querySelector('#confirmInstallPl').onclick = async () => {
       try {
        const data = JSON.parse(mRoot.querySelector('#newPluginJson').value);
+       const valRes = await api.post('/api/harness/plugins/validate', data).catch(() => null);
+       if (valRes && !valRes.ok) {
+        toast(`插件清单静态检查未通过：${(valRes.issues || []).join('；') || valRes.notice}`, '△', 4200);
+        return;
+       }
        await api.post('/api/harness/plugins', data);
        await this.app.chat.refreshMeta();
        close();
@@ -643,7 +694,7 @@ class _StudioHarnessPanel {
   });
  }
 
- /* ==================== 3. 工具注册表、权限策略、自定义工具与实时沙箱试运行 ==================== */
+ /* ==================== 3. 工具注册表、权限策略、自定义工具与试运行 ==================== */
  async renderTools(box) {
   const [tools, mcpRes] = await Promise.all([
    api.get('/api/harness/tools').catch(() => []),
@@ -672,7 +723,7 @@ class _StudioHarnessPanel {
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:14px;flex-wrap:wrap;gap:10px">
     <div>
-     <h2 style="margin:0">辅助工具权限与沙箱试运行</h2>
+     <h2 style="margin:0">辅助工具权限与试运行</h2>
      <div class="tiny" style="margin-top:4px">常用 10 项核心工具默认按严格参数运行，冷门工具与外部 MCP 工具按需解锁；只读检索支持自动并发提速。</div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -869,7 +920,7 @@ class _StudioHarnessPanel {
      sampleArgs[k] = k === 'expression' ? 'integrate(sin(x)**2, (x, 0, pi))' : k === 'query' || k === 'name' || k === 'concept' ? '傅里叶级数' : spec.type === 'integer' ? 3 : '';
     }
     openModal({
-     title: `▷ 工具沙箱试运行 · ${esc(t.name)}`,
+     title: `▷ 工具试运行 · ${esc(t.name)}`,
      width: 600,
      bodyHTML: `
       <div class="tiny" style="margin-bottom:6px">输入参数 (JSON)</div>

@@ -13934,3 +13934,58 @@ button.kw-mcal-cell.is-selected .kw-mcal-num {
     gap: 9px;
   }
 }
+
+/* ---------- 统一 AI 待审草稿箱（笔记 / 闪卡 / 题目） ---------- */
+.kw-draft-batch-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.kw-draft-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.kw-draft-card {
+  padding: 13px 15px;
+  background: var(--bg-subtle);
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.kw-draft-card.is-note {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+}
+.kw-draft-note-meta {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.kw-draft-note-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.kw-draft-preview-pane {
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: 13px;
+  background: var(--bg-elev);
+}
+.kw-draft-style-seg {
+  display: inline-flex;
+  flex-wrap: nowrap;
+}
+@media (max-width: 760px) {
+  .kw-draft-note-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .kw-draft-note-meta input {
+    width: 100% !important;
+  }
+}

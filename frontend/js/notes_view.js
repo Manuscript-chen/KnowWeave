@@ -447,7 +447,7 @@ export class NotesController {
        ? `<div class="card kw-notes-drafts-box" id="notesDraftsSection" style="padding:8px 10px;margin-bottom:8px">
          <div class="row-between" style="margin-bottom:5px;gap:6px">
           <div class="tiny" style="font-weight:600;color:var(--ink)">AI 待确认草稿箱 (${this.drafts.length})</div>
-          <span class="tiny" style="color:var(--ink-3)">点击审阅入库</span>
+          <button type="button" class="kw-text-link tiny" id="btnNotesGotoUnifiedDrafts">统一草稿箱 →</button>
          </div>
          ${
           this.drafts.length
@@ -944,6 +944,10 @@ export class NotesController {
   this.root.querySelector('#btnToggleArchivedNotes')?.addEventListener('click', () => {
    this.archivedCollapsed = !this.archivedCollapsed;
    this.render();
+  });
+
+  this.root.querySelector('#btnNotesGotoUnifiedDrafts')?.addEventListener('click', () => {
+   this.app.switchView('learn', { tab: 'drafts' });
   });
 
   this.root.querySelectorAll('[data-reject-draft]').forEach((btn) => {

@@ -37,3 +37,4 @@ Preconditions:
 - While a turn is streaming, `[data-send-btn]` is replaced by `[data-stop-run]`. Wait for `[data-send-btn]` to reappear before reloading or taking the final screenshot.
 - Without a configured cloud API key, replies come from `backend/app/providers/mock.py` (`离线模拟模型`). Record in your report that mock streaming proved UI/SSE/DB persistence, not live LLM reasoning.
 - On narrow viewports (`<= 860px`), split chat (`Ctrl+\`) is disabled by design (`main.js`).
+- Triggering chat summary (`#btnTopSummarize` / `[data-end-summarize]`, `POST /api/chat/sessions/{sid}/end`) or single-message save (`[data-msg-act="save-note"]`, `POST /api/chat/sessions/{sid}/message-draft`) creates a `kind="note"` draft in `study_drafts` using default style `style:deep_logic` with `0` formal vault writes until explicitly approved; `#modalQuickStyleSeg` toggles `deep_logic` <-> `outline` in-place via `POST /api/chat/drafts/{did}/restyle`.

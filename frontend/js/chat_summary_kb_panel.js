@@ -105,8 +105,9 @@ class _ChatSummaryKbPanel {
    }
    return Array.from(set).filter(Boolean).slice(0, 32);
   };
+  const rawStyleShort = String(p.style_id || p.style || 'deep_logic').replace(/^style:/, '');
   const styleOptions = (this.meta.styles || [])
-   .map((t) => `<option value="${esc(t.id)}" ${t.id === p.style ? 'selected' : ''}>${esc(t.name)}</option>`)
+   .map((t) => `<option value="${esc(t.id)}" ${t.id === p.style || t.id === `style:${rawStyleShort}` ? 'selected' : ''}>${esc(t.name)}</option>`)
    .join('');
 
   const renderLinksHTML = () => {
@@ -149,11 +150,15 @@ class _ChatSummaryKbPanel {
    width: 1080,
    bodyHTML: `
     <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
-     <div style="flex:1;min-width:200px"><input class="input" id="draftTitle" value="${esc(p.title || '')}" placeholder="笔记标题"></div>
-     <div style="width:150px"><input class="input" id="draftFolder" value="${esc(p.folder || p.subject || this.app.defaultNoteFolder?.() || '学习笔记')}" placeholder="文件夹"></div>
+     <div style="flex:1;min-width:180px"><input class="input" id="draftTitle" value="${esc(p.title || '')}" placeholder="笔记标题"></div>
+     <div style="width:140px"><input class="input" id="draftFolder" value="${esc(p.folder || p.subject || this.app.defaultNoteFolder?.() || '学习笔记')}" placeholder="文件夹"></div>
+     <div class="seg kw-draft-style-seg" id="modalQuickStyleSeg" role="group" aria-label="快捷切换深度推导或简明大纲">
+      <button type="button" data-quick-style="deep_logic" class="${rawStyleShort !== 'outline' ? 'on' : ''}">深度逻辑推导</button>
+      <button type="button" data-quick-style="outline" class="${rawStyleShort === 'outline' ? 'on' : ''}">简明大纲</button>
+     </div>
      ${
-      sid
-       ? `<select class="input" id="draftStyleSel" style="width:190px">${styleOptions}</select>
+      styleOptions
+       ? `<select class="input" id="draftStyleSel" style="width:170px">${styleOptions}</select>
          <button type="button" class="btn" id="btnRegenDraft">按此风格重排</button>`
        : ''
      }
@@ -257,16 +262,18 @@ class _ChatSummaryKbPanel {
     refreshLinksUI();
 
     const regenBtn = mRoot.querySelector('#btnRegenDraft');
-    regenBtn?.addEventListener('click', async () => {
-     const selEl = mRoot.querySelector('#draftStyleSel');
-     const stId = selEl.value;
-     const stLabel = selEl.options[selEl.selectedIndex]?.text || '所选风格';
-     regenBtn.disabled = true;
-     const oldLbl = regenBtn.textContent;
-     regenBtn.textContent = `正在按 ${stLabel} 重排…`;
-     badgeBox.innerHTML = `<span class="chip accent">正在按 ${esc(stLabel)} 重新整理笔记…</span>`;
+    const selEl = mRoot.querySelector('#draftStyleSel');
+    const quickSeg = mRoot.querySelector('#modalQuickStyleSeg');
+
+    const applyRestyleInPlace = async (stId, stLabel = '') => {
+     const cleanShort = String(stId || 'deep_logic').replace(/^style:/, '');
+     const lbl = stLabel || (cleanShort === 'outline' ? '简明大纲' : '深度逻辑推导');
+     if (regenBtn) regenBtn.disabled = true;
+     quickSeg?.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+     badgeBox.innerHTML = `<span class="chip accent">正在原地按 ${esc(lbl)} 切换体裁…</span>`;
      try {
-      const nextDraft = await api.post(`/api/chat/sessions/${sid}/end`, { style: stId });
+      await persistDraftEdits();
+      const nextDraft = await api.post(`/api/chat/drafts/${activeDraft.id}/restyle`, { style: cleanShort });
       activeDraft = nextDraft;
       p = nextDraft.payload || {};
       linkItems = (p.links || []).map((l) => ({
@@ -285,18 +292,37 @@ class _ChatSummaryKbPanel {
       if (datalistEl) datalistEl.innerHTML = buildConceptSuggestions(p).map((c) => `<option value="${esc(c)}">`).join('');
       refreshLinksUI();
       badgeBox.innerHTML = renderModelBadge(p);
-      this._syncLocalDraftRef(sid, nextDraft);
+      const curShort = String(p.style_id || p.style || cleanShort).replace(/^style:/, '');
+      quickSeg?.querySelectorAll('[data-quick-style]').forEach((b) => {
+       b.classList.toggle('on', b.dataset.quickStyle === (curShort === 'outline' ? 'outline' : 'deep_logic'));
+      });
+      if (selEl) {
+       const matchOpt = Array.from(selEl.options).find((o) => o.value === p.style || o.value === `style:${curShort}`);
+       if (matchOpt) selEl.value = matchOpt.value;
+      }
+      this._syncLocalDraftRef(sid || activeDraft.session_id, nextDraft);
       this.render();
       const headTitle = mRoot.closest('.modal-card')?.querySelector('.modal-head h3');
       if (headTitle && p.title) headTitle.textContent = `总结确认 · ${p.title}`;
-      toast(`已按 ${stLabel} 重新排好笔记`, '✓');
+      toast(`已原地切换为 ${lbl} 体裁`, '✓');
      } catch (e) {
       badgeBox.innerHTML = renderModelBadge(p);
       toast(e.message || '风格重排失败', '✕');
      } finally {
-      regenBtn.disabled = false;
-      regenBtn.textContent = oldLbl;
+      if (regenBtn) regenBtn.disabled = false;
+      quickSeg?.querySelectorAll('button').forEach((b) => { b.disabled = false; });
      }
+    };
+
+    regenBtn?.addEventListener('click', () => {
+     const stId = selEl?.value || 'style:deep_logic';
+     const stLabel = selEl?.options[selEl.selectedIndex]?.text || '所选风格';
+     applyRestyleInPlace(stId, stLabel);
+    });
+    quickSeg?.addEventListener('click', (e) => {
+     const b = e.target.closest('[data-quick-style]');
+     if (!b) return;
+     applyRestyleInPlace(b.dataset.quickStyle, b.textContent.trim());
     });
 
     const persistDraftEdits = async () => {
@@ -318,7 +344,7 @@ class _ChatSummaryKbPanel {
     mRoot.querySelector('#btnModalGotoDrafts')?.addEventListener('click', async () => {
      await persistDraftEdits();
      close();
-     await this.app.switchView('notes', { openDrafts: true });
+     await this.app.switchView('learn', { tab: 'drafts' });
     });
 
     mRoot.querySelector('#btnKeepDraft').onclick = async () => {

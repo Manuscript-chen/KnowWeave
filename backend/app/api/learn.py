@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
 from .. import config, db
-from ..learn import NotFound, exercises, fsrs, learner, planner
+from ..learn import NotFound, drafts as draft_store, exercises, fsrs, learner, planner
 
 router = APIRouter(prefix="/api/learn", tags=["learn"])
 
@@ -454,15 +454,38 @@ async def post_ai_arrange(body: AIArrangeIn):
                 {"front": f"如何用一句话说明 {nm} 解决的核心问题与成立前提？", "back": f"先明确 {nm} 的输入输出关系与边界条件，再结合典型场景验证。", "concept": nm}
                 for nm in seed_names[:3]
             ]
-        created = []
+        staged_drafts = []
         for item in raw_cards[:4]:
-            if isinstance(item, dict) and str(item.get("front") or "").strip() and str(item.get("back") or "").strip():
-                ref = str(item.get("concept") or seed_names[0])[:32]
+            if isinstance(item, dict) and str(item.get("front") or "").strip():
+                ref = str(item.get("concept") or seed_names[0])[:64]
                 front_clean, _ = expression.sanitize_learner_text(str(item["front"]).strip(), user_text=topic_str)
-                back_clean, _ = expression.sanitize_learner_text(str(item["back"]).strip(), user_text=topic_str)
-                created.append(fsrs.new_card("concept", ref, front_clean, back_clean))
+                raw_back = str(item.get("back") or "").strip()
+                back_clean = expression.sanitize_learner_text(raw_back, user_text=topic_str)[0] if raw_back else ""
+                staged_drafts.append(
+                    _create_study_draft(
+                        kind="card",
+                        title=front_clean[:60],
+                        payload={
+                            "front": front_clean,
+                            "back": back_clean,
+                            "kind": "concept",
+                            "ref_id": ref,
+                            "concept": ref,
+                        },
+                        source_type="ai_review",
+                        source_ref=ref,
+                    )
+                )
         new_plan = planner.daily_plan(regenerate=True)
-        return {"kind": "review", "created_cards": len(created), "cards": created, "plan": new_plan}
+        return {
+            "kind": "review",
+            "staged": True,
+            "drafts_created": len(staged_drafts),
+            "drafts": staged_drafts,
+            "created_cards": 0,
+            "cards": [],
+            "plan": new_plan,
+        }
 
     if kind == "gaps":
         from ..harness import assembler, expression
@@ -607,7 +630,20 @@ class GenerateIn(BaseModel):
 @router.post("/generate")
 async def generate(body: GenerateIn):
     try:
-        return await exercises.generate_questions(body.concept, body.n, body.difficulty, body.set_id)
+        staged = await exercises.generate_questions(
+            body.concept,
+            body.n,
+            body.difficulty,
+            body.set_id,
+            stage_to_drafts=True,
+        )
+        return {
+            "staged": True,
+            "drafts_created": len(staged),
+            "drafts": staged,
+            "questions": [],
+            "set": None,
+        }
     except NotFound as e:
         raise _nf(e) from None
 
@@ -949,18 +985,20 @@ async def goals_ai_plan(body: AIGoalPlanIn):
             ref = created_concepts[0]["id"] if created_concepts else "goal"
             front_txt = str(cd["front"]).strip()
             back_txt = str(cd.get("back") or "").strip()
-            if body.draft_cards:
-                _create_study_draft(
-                    kind="card",
-                    title=front_txt[:48],
-                    payload={"front": front_txt, "back": back_txt, "kind": "concept", "ref_id": ref, "concept": created_concepts[0]["name"] if created_concepts else title},
-                    source_type="goal",
-                    source_ref=title,
-                )
-                drafts_created += 1
-            elif back_txt:
-                fsrs.new_card("concept", ref, front_txt, back_txt)
-                cards_created += 1
+            _create_study_draft(
+                kind="card",
+                title=front_txt[:60],
+                payload={
+                    "front": front_txt,
+                    "back": back_txt,
+                    "kind": "concept",
+                    "ref_id": ref,
+                    "concept": created_concepts[0]["name"] if created_concepts else title,
+                },
+                source_type="goal",
+                source_ref=title,
+            )
+            drafts_created += 1
 
     # 将旧目标设为非主活跃或共存，创建新目标并重排今日计划
     concept_names = [c["name"] for c in created_concepts]
@@ -1339,42 +1377,7 @@ def rollback_profile_snapshot(snap_id: str):
 
 
 def _create_study_draft(kind: str, title: str, payload: dict[str, Any], source_type: str = "", source_ref: str = "") -> dict[str, Any]:
-    did = f"dr_{db.new_id()[:10]}"
-    now = db.now()
-    # 诚实留空：缺答案字段原样保留空串，绝不编造
-    clean_payload = dict(payload or {})
-    if kind == "card":
-        clean_payload.setdefault("front", title)
-        clean_payload.setdefault("back", "")
-    elif kind == "question":
-        clean_payload.setdefault("stem", title)
-        clean_payload.setdefault("answer", "")
-        clean_payload.setdefault("explanation", "")
-    db.insert(
-        "study_drafts",
-        {
-            "id": did,
-            "kind": kind,
-            "title": (title or "待确认草稿")[:120],
-            "payload_json": json.dumps(clean_payload, ensure_ascii=False),
-            "source_type": source_type[:40],
-            "source_ref": source_ref[:240],
-            "status": "pending",
-            "created": now,
-            "updated": now,
-        },
-        replace=True,
-    )
-    return {
-        "id": did,
-        "kind": kind,
-        "title": title,
-        "payload": clean_payload,
-        "source_type": source_type,
-        "source_ref": source_ref,
-        "status": "pending",
-        "created": now,
-    }
+    return draft_store.create_draft(kind, title, payload, source_type=source_type, source_ref=source_ref)
 
 
 class DraftItemIn(BaseModel):
@@ -1390,28 +1393,8 @@ class DraftBatchIn(BaseModel):
 
 
 @router.get("/drafts")
-def list_study_drafts(status: str = "pending"):
-    rows = db.q(
-        "SELECT * FROM study_drafts WHERE status=? ORDER BY created DESC LIMIT 100",
-        (status,),
-    )
-    out = []
-    for r in rows:
-        try:
-            pl = json.loads(r.get("payload_json") or "{}")
-        except Exception:  # noqa: BLE001
-            pl = {}
-        out.append({
-            "id": r["id"],
-            "kind": r["kind"],
-            "title": r["title"],
-            "payload": pl,
-            "source_type": r.get("source_type") or "",
-            "source_ref": r.get("source_ref") or "",
-            "status": r["status"],
-            "created": r["created"],
-        })
-    return out
+def list_study_drafts(status: str = "pending", kind: str | None = None):
+    return draft_store.list_drafts(status, kind=kind)
 
 
 @router.post("/drafts")
@@ -1423,63 +1406,156 @@ def create_study_drafts(body: DraftBatchIn):
     return {"created": created, "count": len(created)}
 
 
+@router.get("/drafts/{draft_id}")
+def get_study_draft(draft_id: str):
+    d = draft_store.get_draft(draft_id)
+    if not d:
+        raise HTTPException(404, "草稿不存在")
+    return d
+
+
 @router.put("/drafts/{draft_id}")
 def update_study_draft(draft_id: str, fields: dict[str, Any]):
-    row = db.q1("SELECT * FROM study_drafts WHERE id=?", (draft_id,))
-    if not row:
+    existing = draft_store.get_draft(draft_id)
+    if not existing:
         raise HTTPException(404, "草稿不存在")
-    pl = json.loads(row["payload_json"] or "{}")
+    if existing["status"] != "pending":
+        raise HTTPException(400, "草稿已处理，无法继续修改")
+    pl = dict(existing.get("payload") or {})
+    prev_body = pl.get("body")
     if isinstance(fields.get("payload"), dict):
         pl.update(fields["payload"])
-    title = str(fields.get("title") or row["title"])[:120]
-    db.exec(
-        "UPDATE study_drafts SET title=?, payload_json=?, updated=? WHERE id=?",
-        (title, json.dumps(pl, ensure_ascii=False), db.now(), draft_id),
-    )
-    return {"ok": True, "id": draft_id, "title": title, "payload": pl}
-
-
-def _commit_one_draft(row: dict[str, Any]) -> dict[str, Any]:
-    pl = json.loads(row.get("payload_json") or "{}")
-    kind = row["kind"]
-    if kind == "card":
-        front = str(pl.get("front") or row["title"] or "").strip()
-        back = str(pl.get("back") or "").strip()
-        ref = str(pl.get("ref_id") or row.get("source_ref") or "draft")
-        committed = fsrs.new_card(str(pl.get("kind") or "concept"), ref, front, back or "（待你补充回答）")
-    else:
-        sets = exercises.list_sets()
-        set_id = pl.get("set_id") or (sets[0]["id"] if sets else exercises.create_set("AI 确认入库题集", "ai_draft", "经草稿箱审阅确认入库")["id"])
-        committed = exercises.add_question(
-            set_id=set_id,
-            stem=str(pl.get("stem") or row["title"] or "").strip(),
-            qtype=str(pl.get("qtype") or "short"),
-            options=pl.get("options"),
-            answer=str(pl.get("answer") or ""),
-            explanation=str(pl.get("explanation") or ""),
-            concepts=pl.get("concepts") or ([pl["concept"]] if pl.get("concept") else None),
-            source=row.get("source_ref") or "ai_draft",
+    for k in ("body", "folder", "subject", "style", "style_id", "style_name", "links", "front", "back", "stem", "answer", "explanation", "options"):
+        if k in fields and fields[k] is not None:
+            pl[k] = fields[k]
+    title = str(fields.get("title") if fields.get("title") is not None else pl.get("title") or existing["title"])[:120]
+    if existing["kind"] == "note":
+        pl["title"] = title
+        if pl.get("body") != prev_body:
+            pl["raw_source_body"] = pl.get("body") or ""
+            pl["body_edited_by_user"] = True
+    updated = draft_store.update_draft_row(draft_id, title=title, payload=pl)
+    if existing["kind"] == "note" and updated.get("session_id"):
+        from ..harness import session_end
+        session_end._record_session_draft_ref(
+            updated["session_id"],
+            draft_id,
+            title=title,
+            style_name=str(pl.get("style_name") or ""),
+            status="pending",
+            source=str(pl.get("source") or "summary"),
+            message_id=str(pl.get("source_message_id") or ""),
         )
-    db.exec("UPDATE study_drafts SET status='committed', updated=? WHERE id=?", (db.now(), row["id"]))
-    return {"id": row["id"], "kind": kind, "committed": committed}
+    return {"ok": True, **updated}
+
+
+class DraftRestyleIn(BaseModel):
+    style: str = "deep_logic"
+
+
+@router.post("/drafts/{draft_id}/restyle")
+async def restyle_study_draft(draft_id: str, body: DraftRestyleIn):
+    from ..harness import session_end
+    try:
+        return await session_end.restyle_note_draft(draft_id, body.style)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+class DraftBatchActionIn(BaseModel):
+    ids: list[str] | None = None
+    kind: str | None = None
+
+
+async def _commit_one_draft(draft: dict[str, Any]) -> dict[str, Any]:
+    pl = dict(draft.get("payload") or {})
+    kind = draft["kind"]
+    if kind == "note":
+        from ..harness import session_end
+        committed = await session_end.accept_draft(draft["id"], {})
+        return {"id": draft["id"], "kind": "note", "committed": committed}
+    if kind == "card":
+        front = str(pl.get("front") or draft["title"] or "").strip()
+        back = str(pl.get("back") or "").strip()
+        ref = str(pl.get("ref_id") or draft.get("source_ref") or f"draft:{draft['id']}")
+        committed = fsrs.new_card(str(pl.get("kind") or "concept"), ref, front, back or "（待你补充回答）")
+        draft_store.update_draft_row(
+            draft["id"],
+            payload={**pl, "result": {"card_id": committed["id"], "ref_id": ref}},
+            status="committed",
+        )
+        return {"id": draft["id"], "kind": "card", "committed": committed}
+
+    set_id = pl.get("set_id")
+    if set_id and not exercises.get_set(str(set_id)):
+        set_id = None
+    if not set_id:
+        target_name = str(pl.get("target_set_name") or "").strip()
+        target_src = str(pl.get("target_set_source") or "ai_draft").strip()
+        if target_name:
+            set_id = exercises._find_or_create_set(target_name, target_src, "经草稿箱审阅确认入库")["id"]
+        else:
+            sets = exercises.list_sets()
+            set_id = sets[0]["id"] if sets else exercises.create_set("AI 确认入库题集", "ai_draft", "经草稿箱审阅确认入库")["id"]
+    src_val = str(pl.get("source") or draft.get("source_ref") or "ai_draft")
+    committed = exercises.add_question(
+        set_id=set_id,
+        stem=str(pl.get("stem") or draft["title"] or "").strip(),
+        qtype=str(pl.get("qtype") or "short"),
+        options=pl.get("options"),
+        answer=str(pl.get("answer") or ""),
+        explanation=str(pl.get("explanation") or ""),
+        concepts=pl.get("concepts") or ([pl["concept"]] if pl.get("concept") else None),
+        difficulty=float(pl.get("difficulty", 0.5) if pl.get("difficulty") is not None else 0.5),
+        source=src_val,
+        source_url=str(pl.get("source_url") or ""),
+        verified=int(pl.get("verified") or 0),
+    )
+    draft_store.update_draft_row(
+        draft["id"],
+        payload={**pl, "result": {"question_id": committed["id"], "set_id": committed["set_id"]}},
+        status="committed",
+    )
+    return {"id": draft["id"], "kind": "question", "committed": committed}
 
 
 @router.post("/drafts/{draft_id}/commit")
-def commit_study_draft(draft_id: str):
-    row = db.q1("SELECT * FROM study_drafts WHERE id=? AND status='pending'", (draft_id,))
-    if not row:
+async def commit_study_draft(draft_id: str, body: dict[str, Any] | None = None):
+    draft = draft_store.get_draft(draft_id)
+    if not draft or draft["status"] != "pending":
         raise HTTPException(404, "待确认草稿不存在或已入库")
-    return _commit_one_draft(row)
+    if body:
+        update_study_draft(draft_id, body)
+        draft = draft_store.get_draft(draft_id)
+    return await _commit_one_draft(draft)  # type: ignore[arg-type]
 
 
 @router.post("/drafts/commit-all")
-def commit_all_study_drafts():
-    rows = db.q("SELECT * FROM study_drafts WHERE status='pending' ORDER BY created ASC")
-    res = [_commit_one_draft(r) for r in rows]
+async def commit_all_study_drafts(body: DraftBatchActionIn | None = None):
+    kind_filter = body.kind if body and body.kind and body.kind != "all" else None
+    pending = draft_store.list_drafts("pending", kind=kind_filter, limit=500)
+    if body and body.ids is not None:
+        wanted = set(body.ids)
+        pending = [d for d in pending if d["id"] in wanted]
+    pending.reverse()  # 按创建先后顺序提交
+    res = [await _commit_one_draft(d) for d in pending]
     return {"ok": True, "committed_count": len(res), "items": res}
+
+
+@router.post("/drafts/discard-batch")
+def discard_batch_study_drafts(body: DraftBatchActionIn):
+    kind_filter = body.kind if body.kind and body.kind != "all" else None
+    pending = draft_store.list_drafts("pending", kind=kind_filter, limit=500)
+    if body.ids is not None:
+        wanted = set(body.ids)
+        targets = [d for d in pending if d["id"] in wanted]
+    else:
+        targets = pending
+    discarded_ids = [d["id"] for d in targets if draft_store.discard_draft(d["id"])]
+    return {"ok": True, "discarded_count": len(discarded_ids), "ids": discarded_ids}
 
 
 @router.delete("/drafts/{draft_id}")
 def delete_study_draft(draft_id: str):
-    db.exec("UPDATE study_drafts SET status='discarded', updated=? WHERE id=?", (db.now(), draft_id))
+    draft_store.discard_draft(draft_id)
     return {"ok": True}
