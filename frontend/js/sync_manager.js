@@ -507,7 +507,7 @@ export function setLanLinkPolicy(policy = 'ondemand') {
   return next;
 }
 
-/* ==================== 本地离线 Outbox（记录删除墓碑 / 闪卡复习 / 变更统计） ==================== */
+/* ==================== 本地离线 Outbox（记录删除墓碑 / 闪卡复习 / 做题与概念事件流水 / 变更统计） ==================== */
 function loadOutbox() {
   try {
     const raw = nativeStorageGet(SYNC_OUTBOX_KEY) || localStorage.getItem(SYNC_OUTBOX_KEY);
@@ -516,19 +516,34 @@ function loadOutbox() {
       return {
         deleted_notes: Array.isArray(parsed.deleted_notes) ? parsed.deleted_notes : [],
         card_reviews: Array.isArray(parsed.card_reviews) ? parsed.card_reviews : [],
+        attempts: Array.isArray(parsed.attempts) ? parsed.attempts : [],
+        review_logs: Array.isArray(parsed.review_logs) ? parsed.review_logs : [],
+        concept_behavior_events: Array.isArray(parsed.concept_behavior_events) ? parsed.concept_behavior_events : [],
         goals: Array.isArray(parsed.goals) ? parsed.goals : [],
         plan_completions: Array.isArray(parsed.plan_completions) ? parsed.plan_completions : [],
         prefs_dirty: Boolean(parsed.prefs_dirty),
       };
     }
   } catch {}
-  return { deleted_notes: [], card_reviews: [], goals: [], plan_completions: [], prefs_dirty: false };
+  return {
+    deleted_notes: [],
+    card_reviews: [],
+    attempts: [],
+    review_logs: [],
+    concept_behavior_events: [],
+    goals: [],
+    plan_completions: [],
+    prefs_dirty: false,
+  };
 }
 
 function saveOutbox(ob) {
   const clean = {
     deleted_notes: Array.isArray(ob?.deleted_notes) ? ob.deleted_notes.slice(-200) : [],
     card_reviews: Array.isArray(ob?.card_reviews) ? ob.card_reviews.slice(-500) : [],
+    attempts: Array.isArray(ob?.attempts) ? ob.attempts.slice(-500) : [],
+    review_logs: Array.isArray(ob?.review_logs) ? ob.review_logs.slice(-500) : [],
+    concept_behavior_events: Array.isArray(ob?.concept_behavior_events) ? ob.concept_behavior_events.slice(-500) : [],
     goals: Array.isArray(ob?.goals) ? ob.goals.slice(-100) : [],
     plan_completions: Array.isArray(ob?.plan_completions) ? ob.plan_completions.slice(-200) : [],
     prefs_dirty: Boolean(ob?.prefs_dirty),
@@ -542,7 +557,16 @@ function saveOutbox(ob) {
 }
 
 function clearOutbox() {
-  saveOutbox({ deleted_notes: [], card_reviews: [], goals: [], plan_completions: [], prefs_dirty: false });
+  saveOutbox({
+    deleted_notes: [],
+    card_reviews: [],
+    attempts: [],
+    review_logs: [],
+    concept_behavior_events: [],
+    goals: [],
+    plan_completions: [],
+    prefs_dirty: false,
+  });
 }
 
 function collectLocalChatSessionsForSync() {
@@ -643,15 +667,26 @@ export async function getPendingOutboxCount() {
   const dirtyNotes = (bundle?.notes || []).filter((n) => n?.dirty).length;
   const ob = loadOutbox();
   const deletedNotes = ob.deleted_notes.length;
-  const cardReviews = ob.card_reviews.length;
+  const revKeySet = new Set();
+  for (const cr of ob.card_reviews || []) {
+    revKeySet.add(String(cr?.id || `${cr?.card_id || ''}|${cr?.rating || ''}|${cr?.reviewed_at || ''}`));
+  }
+  for (const rl of ob.review_logs || []) {
+    revKeySet.add(String(rl?.id || `${rl?.card_id || ''}|${rl?.rating || ''}|${rl?.created || ''}`));
+  }
+  const cardReviews = revKeySet.size;
+  const attempts = (ob.attempts || []).length;
+  const conceptEvents = (ob.concept_behavior_events || []).length;
   const goals = (ob.goals || []).length;
   const planCompletions = (ob.plan_completions || []).length;
   const prefsDirty = ob.prefs_dirty ? 1 : 0;
   return {
-    total: dirtyNotes + deletedNotes + cardReviews + goals + planCompletions + prefsDirty,
+    total: dirtyNotes + deletedNotes + cardReviews + attempts + conceptEvents + goals + planCompletions + prefsDirty,
     dirtyNotes,
     deletedNotes,
     cardReviews,
+    attempts,
+    conceptEvents,
     goals,
     planCompletions,
     prefsDirty,
@@ -766,8 +801,10 @@ export async function recordLocalCardReviewForSync(cardId, rating) {
   const r = Number(rating);
   if (!cid || ![1, 2, 3, 4].includes(r)) return null;
   const now = new Date().toISOString();
+  const rid = `rl_mob_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const ob = loadOutbox();
-  ob.card_reviews.push({ card_id: cid, rating: r, reviewed_at: now });
+  ob.card_reviews.push({ id: rid, card_id: cid, rating: r, reviewed_at: now });
+  ob.review_logs = [...(ob.review_logs || []), { id: rid, card_id: cid, rating: r, elapsed_days: 0, created: now }];
   saveOutbox(ob);
 
   // 本地估算下次复习时间并更新离线缓存卡片（连回电脑/云端时由 FSRS 精确重放）
@@ -783,10 +820,67 @@ export async function recordLocalCardReviewForSync(cardId, rating) {
         last_review: now,
         reps: Number(bundle.learn.cards[idx].reps || 0) + 1,
       };
+      bundle.learn.review_logs = [...(bundle.learn.review_logs || []), { id: rid, card_id: cid, rating: r, elapsed_days: 0, created: now }];
       await idbSet('latest', bundle);
     }
   }
-  return { card_id: cid, rating: r, due: dueIso, offline_queued: true };
+  return { id: rid, card_id: cid, rating: r, due: dueIso, offline_queued: true };
+}
+
+export async function recordLocalAttemptForSync(attempt) {
+  if (!attempt || !attempt.question_id) return null;
+  const now = attempt.created || new Date().toISOString();
+  const entry = {
+    id: String(attempt.id || `att_mob_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`),
+    question_id: String(attempt.question_id),
+    session_id: attempt.session_id ? String(attempt.session_id) : null,
+    answer: String(attempt.answer || ''),
+    correct: attempt.correct ? 1 : 0,
+    score: attempt.score != null ? Number(attempt.score) : attempt.correct ? 1.0 : 0.0,
+    feedback: String(attempt.feedback || ''),
+    cause: String(attempt.cause || ''),
+    created: now,
+  };
+  const ob = loadOutbox();
+  ob.attempts = [...(ob.attempts || []).filter((x) => x.id !== entry.id), entry];
+  saveOutbox(ob);
+  const bundle = (await getSyncedBundle()) || { notes: [], memories: [], kb_docs: [], learn: {} };
+  bundle.learn = bundle.learn || {};
+  const cur = Array.isArray(bundle.learn.attempts) ? bundle.learn.attempts : [];
+  bundle.learn.attempts = [...cur.filter((x) => x.id !== entry.id), entry];
+  await idbSet('latest', bundle);
+  return entry;
+}
+
+export async function recordLocalConceptEventForSync(ev) {
+  if (!ev || !ev.event_type) return null;
+  const now = ev.created || new Date().toISOString();
+  const entry = {
+    id: String(ev.id || `cbe_mob_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`),
+    concept_id: String(ev.concept_id || ''),
+    concept_name: String(ev.concept_name || ''),
+    concept_subject: ev.concept_subject ?? null,
+    event_type: String(ev.event_type),
+    payload: ev.payload && typeof ev.payload === 'object' ? { ...ev.payload } : {},
+    created: now,
+  };
+  const ob = loadOutbox();
+  ob.concept_behavior_events = [...(ob.concept_behavior_events || []).filter((x) => x.id !== entry.id), entry];
+  saveOutbox(ob);
+  const bundle = (await getSyncedBundle()) || { notes: [], memories: [], kb_docs: [], graph: {}, learn: {} };
+  bundle.graph = bundle.graph || { nodes: [], edges: [], concept_behavior_events: [] };
+  const cur = Array.isArray(bundle.graph.concept_behavior_events) ? bundle.graph.concept_behavior_events : [];
+  bundle.graph.concept_behavior_events = [...cur.filter((x) => x.id !== entry.id), entry];
+  if (entry.event_type === 'user_manual_mastery' && Array.isArray(bundle.graph.nodes)) {
+    const idx = bundle.graph.nodes.findIndex((n) => n?.id && n.id === entry.concept_id);
+    if (idx >= 0) {
+      const mVal = entry.payload?.mastery != null ? Number(entry.payload.mastery) : bundle.graph.nodes[idx].mastery;
+      const stVal = entry.payload?.status || (mVal >= 0.8 ? 'mastered' : mVal > 0 ? 'learning' : 'new');
+      bundle.graph.nodes[idx] = { ...bundle.graph.nodes[idx], mastery: mVal, status: stVal, updated: now };
+    }
+  }
+  await idbSet('latest', bundle);
+  return entry;
 }
 
 /* ==================== IndexedDB 离线大包持久化 ==================== */
@@ -1178,24 +1272,26 @@ export function getPendingSyncConflicts() {
   return Array.isArray(list) ? list.filter((c) => c && !c.resolved) : [];
 }
 
-export async function resolveSyncConflict(conflictId, strategy = 'keep_both', mergedContent = '') {
+export async function resolveSyncConflict(conflictIdOrObj, strategy = 'keep_both', mergedContent = '') {
   const meta = loadMeta();
   const list = Array.isArray(meta.conflicts) ? [...meta.conflicts] : [];
-  const idx = list.findIndex((c) => (c.id || c.path) === conflictId || c.path === conflictId);
-  if (idx < 0) return { ok: false };
-  const target = list[idx];
+  const isObj = Boolean(conflictIdOrObj && typeof conflictIdOrObj === 'object');
+  const lookupId = isObj ? conflictIdOrObj.id || conflictIdOrObj.conflict_copy || conflictIdOrObj.path : conflictIdOrObj;
+  const idx = list.findIndex((c) => (c.id || c.path) === lookupId || c.conflict_copy === lookupId || c.path === lookupId);
+  const target = isObj ? { ...(idx >= 0 ? list[idx] : {}), ...conflictIdOrObj } : idx >= 0 ? list[idx] : null;
+  if (!target || !target.path) return { ok: false };
 
-  if (!isMobileUnconfigured()) {
-    await api
-      .post('/api/sync/resolve-conflict', {
-        path: target.path,
-        conflict_copy: target.conflict_copy || '',
-        strategy,
-        local_content: target.local_content || '',
-        remote_content: target.remote_content || '',
-        merged_content: mergedContent || '',
-      })
-      .catch(() => {});
+  if (!isNativeMobileShell() && !isMobileUnconfigured()) {
+    await api.post('/api/sync/resolve-conflict', {
+      path: target.path,
+      conflict_copy: target.conflict_copy || '',
+      strategy,
+      local_content: target.local_content || '',
+      remote_content: target.remote_content || '',
+      merged_content: mergedContent || '',
+      delete_conflict_copy: true,
+      keep_as_note: strategy === 'keep_both',
+    });
   }
 
   const bundle = await getSyncedBundle();
@@ -1215,8 +1311,10 @@ export async function resolveSyncConflict(conflictId, strategy = 'keep_both', me
     }
   }
 
-  list[idx] = { ...target, resolved: true, resolved_strategy: strategy, resolved_at: new Date().toISOString() };
-  saveMeta({ conflicts: list.filter((c) => !c.resolved) });
+  if (idx >= 0) {
+    list[idx] = { ...target, resolved: true, resolved_strategy: strategy, resolved_at: new Date().toISOString() };
+    saveMeta({ conflicts: list.filter((c) => !c.resolved) });
+  }
   try {
     window.dispatchEvent(new CustomEvent('kw:conflicts-changed', { detail: { count: getPendingSyncConflicts().length } }));
   } catch {}
@@ -1313,8 +1411,11 @@ export async function connectAndSyncLan(targetInput, { deviceName = '', pin = ''
     .map((n) => ({
       path: n.path,
       content: n.content,
-      base_hash: n.hash || '',
+      base_sha256: n.base_sha256 || n.sha256 || '',
+      base_hash: n.base_hash || n.hash || '',
+      ...(n.base_mtime != null ? { base_mtime: n.base_mtime } : n.mtime != null ? { base_mtime: n.mtime } : {}),
       updated_at: n.updated || new Date().toISOString(),
+      device_name: effDevName,
     }));
   const learnRules = loadLocalLearnRules();
   const localChats = collectLocalChatSessionsForSync();
@@ -1337,6 +1438,9 @@ export async function connectAndSyncLan(targetInput, { deviceName = '', pin = ''
       notes: dirtyNotes,
       deleted_notes: outbox.deleted_notes,
       card_reviews: outbox.card_reviews,
+      attempts: outbox.attempts || [],
+      review_logs: outbox.review_logs || [],
+      concept_behavior_events: outbox.concept_behavior_events || [],
       learn_rules: learnRules,
       chat_sessions: localChats,
       ...(localUserPrefs ? { user_preferences: localUserPrefs } : {}),
@@ -1486,55 +1590,81 @@ export async function connectAndSyncLan(targetInput, { deviceName = '', pin = ''
   }
 }
 
+const _aeadQueueByUrl = new Map();
+
 async function _postEncryptedEnvelope(
   cleanUrl,
   { action, payload = {}, serverName = '', deviceId = '', deviceToken = '', aeadSession = null, signal = undefined }
 ) {
-  const devIdent = deviceId ? { deviceId } : getLocalDeviceIdentity();
-  const sess = aeadSession || getPeerAeadSession(serverName) || getPeerAeadSession(cleanUrl);
-  const tok = deviceToken || getPeerDeviceToken(serverName) || getPeerDeviceToken(cleanUrl);
-  if (!sess?.sessionKeyB64u || !sess?.hostDeviceId || !tok) {
-    throw new Error('尚未完成扫码密钥协商，请重新扫码配对');
-  }
-  const nextTxSeq = Number(sess.txSeq || 0) + 1;
-  // 先持久化已分配的 txSeq 再发包，防止响应丢包时下次重用旧序号触发 replay_seq 死锁
-  savePeerAeadSession({ ...sess, txSeq: nextTxSeq }, serverName, cleanUrl);
+  const queueKey = normalizeBaseUrl(cleanUrl) || 'default';
+  const prevChain = _aeadQueueByUrl.get(queueKey) || Promise.resolve();
+  const runOp = async () => {
+    const devIdent = deviceId ? { deviceId } : getLocalDeviceIdentity();
+    const persisted = getPeerAeadSession(serverName) || getPeerAeadSession(cleanUrl);
+    const sess = persisted && (!aeadSession || persisted.keyId === aeadSession.keyId)
+      ? {
+          ...(aeadSession || {}),
+          ...persisted,
+          txSeq: Math.max(Number(aeadSession?.txSeq || 0), Number(persisted.txSeq || 0)),
+          rxSeq: Math.max(Number(aeadSession?.rxSeq || 0), Number(persisted.rxSeq || 0)),
+        }
+      : aeadSession || persisted;
+    const tok = deviceToken || getPeerDeviceToken(serverName) || getPeerDeviceToken(cleanUrl);
+    if (!sess?.sessionKeyB64u || !sess?.hostDeviceId || !tok) {
+      throw new Error('尚未完成扫码密钥协商，请重新扫码配对');
+    }
+    const nextTxSeq = Number(sess.txSeq || 0) + 1;
+    // 先持久化已分配的 txSeq 再发包，防止并发/响应丢包时重用旧序号触发 replay_seq 死锁
+    savePeerAeadSession({ ...sess, txSeq: nextTxSeq }, serverName, cleanUrl);
 
-  const envReq = await sealAeadEnvelope(
-    { action, payload },
-    {
+    const envReq = await sealAeadEnvelope(
+      { action, payload },
+      {
+        sessionKey: sess.sessionKeyB64u,
+        senderDeviceId: devIdent.deviceId,
+        targetDeviceId: sess.hostDeviceId,
+        seq: nextTxSeq,
+      }
+    );
+    const res = await fetch(`${cleanUrl}/api/sync/envelope`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Device-Token': tok },
+      ...(signal ? { signal } : {}),
+      body: JSON.stringify(envReq),
+    });
+    const envData = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 401) {
+        clearPeerDeviceTokens(serverName, cleanUrl);
+        clearPeerAeadSession(serverName, cleanUrl);
+      }
+      throw new Error(sanitizeNoLanIp(envData.detail || `加密信封通道请求失败 (HTTP ${res.status})`));
+    }
+    const opened = await openAeadEnvelope(envData, {
       sessionKey: sess.sessionKeyB64u,
-      senderDeviceId: devIdent.deviceId,
-      targetDeviceId: sess.hostDeviceId,
-      seq: nextTxSeq,
-    }
+      expectedSenderDeviceId: sess.hostDeviceId,
+      expectedTargetDeviceId: devIdent.deviceId,
+      minSeq: Number(sess.rxSeq || 0) + 1,
+    });
+    const latestAfter = getPeerAeadSession(serverName) || getPeerAeadSession(cleanUrl) || sess;
+    const respSeq = Number(envData.header?.seq || Number(sess.rxSeq || 0) + 1);
+    savePeerAeadSession(
+      {
+        ...sess,
+        txSeq: Math.max(nextTxSeq, Number(latestAfter?.txSeq || 0)),
+        rxSeq: Math.max(respSeq, Number(latestAfter?.rxSeq || 0)),
+      },
+      opened?.result?.server_name || serverName,
+      cleanUrl
+    );
+    return opened;
+  };
+  const nextPromise = prevChain.then(runOp, runOp);
+  _aeadQueueByUrl.set(
+    queueKey,
+    nextPromise.catch(() => {})
   );
-  const res = await fetch(`${cleanUrl}/api/sync/envelope`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Device-Token': tok },
-    ...(signal ? { signal } : {}),
-    body: JSON.stringify(envReq),
-  });
-  const envData = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    if (res.status === 401) {
-      clearPeerDeviceTokens(serverName, cleanUrl);
-      clearPeerAeadSession(serverName, cleanUrl);
-    }
-    throw new Error(sanitizeNoLanIp(envData.detail || `加密信封通道请求失败 (HTTP ${res.status})`));
-  }
-  const opened = await openAeadEnvelope(envData, {
-    sessionKey: sess.sessionKeyB64u,
-    expectedSenderDeviceId: sess.hostDeviceId,
-    expectedTargetDeviceId: devIdent.deviceId,
-    minSeq: Number(sess.rxSeq || 0) + 1,
-  });
-  savePeerAeadSession(
-    { ...sess, txSeq: nextTxSeq, rxSeq: Number(envData.header?.seq || Number(sess.rxSeq || 0) + 1) },
-    opened?.result?.server_name || serverName,
-    cleanUrl
-  );
-  return opened;
+  return await nextPromise;
 }
 
 export async function sendEncryptedRemoteAction(action, payload = {}, { targetUrl = '' } = {}) {
@@ -1546,6 +1676,43 @@ export async function sendEncryptedRemoteAction(action, payload = {}, { targetUr
     payload,
     serverName: meta.serverName || '',
   });
+}
+
+export function hasPairedRemoteTerminal(targetUrl = '') {
+  const meta = loadMeta();
+  const cleanUrl = normalizeBaseUrl(targetUrl || meta.lanUrl || getApiBase() || '');
+  if (!cleanUrl || (isNativeMobileShell() && isLoopbackUrl(cleanUrl))) return false;
+  const sess = getPeerAeadSession(meta.serverName || '') || getPeerAeadSession(cleanUrl);
+  const tok = getPeerDeviceToken(meta.serverName || '') || getPeerDeviceToken(cleanUrl);
+  return Boolean(sess?.sessionKeyB64u && sess?.hostDeviceId && tok);
+}
+
+export async function getRemoteDesktopPreferences({ targetUrl = '' } = {}) {
+  const opened = await sendEncryptedRemoteAction('remote_prefs_get', {}, { targetUrl });
+  return opened?.result || { preferences: {} };
+}
+
+export async function patchRemoteDesktopPreferences(patch = {}, { targetUrl = '' } = {}) {
+  const opened = await sendEncryptedRemoteAction('remote_prefs_patch', patch || {}, { targetUrl });
+  return opened?.result || { preferences: {}, updated: false };
+}
+
+export async function runRemoteSandboxedCodeCheck(
+  { language = 'python', code = '', stdin = '', testCases = null, setupSql = '' } = {},
+  { targetUrl = '' } = {}
+) {
+  const opened = await sendEncryptedRemoteAction(
+    'remote_code_check',
+    {
+      language: String(language || 'python'),
+      code: String(code || ''),
+      stdin: String(stdin || ''),
+      ...(Array.isArray(testCases) ? { test_cases: testCases } : {}),
+      ...(setupSql ? { setup_sql: String(setupSql) } : {}),
+    },
+    { targetUrl }
+  );
+  return opened?.result || { ok: false, stage: 'error', language, stdout: '', stderr: '远程防爆沙箱未返回结果' };
 }
 
 export async function autoDiscoverAndSyncLan({ onProgress, deviceName = '', pin = '' } = {}) {
@@ -1833,32 +2000,51 @@ export function mergeBundlesClientSide(localBundle, remoteBundle, outbox = { del
     if (!ln.dirty || ln.content === rn.content) continue;
     const lTs = String(ln.updated || '');
     const rTs = String(rn.updated || '');
-    if (ln.hash && rn.hash && ln.hash !== rn.hash) {
-      const stamp = now.replace(/[-:TZ.]/g, '').slice(0, 14);
-      const conflictCopy = `${ln.path.replace(/\.md$/i, '')}.conflict-${stamp}.md`;
-      if (lTs >= rTs) {
+    const baseMismatch =
+      (ln.sha256 && rn.sha256 && ln.sha256 !== rn.sha256) ||
+      (ln.hash && rn.hash && ln.hash !== rn.hash);
+    if (baseMismatch) {
+      const compactStamp = now.replace(/[-:TZ.]/g, '').slice(0, 14);
+      const stamp = `${compactStamp.slice(0, 8)}-${compactStamp.slice(8, 14)}`;
+      const slugifyDev = (raw, fb) =>
+        sanitizeNoLanIp(raw || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '-')
+          .replace(/^[-_]+|[-_]+$/g, '')
+          .slice(0, 24) || fb;
+      const lMs = Date.parse(lTs) || 0;
+      const rMs = Date.parse(rTs) || 0;
+      if (lMs >= rMs) {
+        const devSlug = slugifyDev(rem.server_name, 'remote');
+        const conflictCopy = `${ln.path.replace(/\.md$/i, '')}.conflict-${devSlug}-${stamp}.md`;
         noteMap.set(ln.path, { ...ln, dirty: false });
         conflicts.push({
           id: `cf_${stamp}_${noteMap.size}`,
           path: ln.path,
           conflict_copy: conflictCopy,
+          device: devSlug,
+          timestamp: stamp,
           winner: 'local',
           local_content: ln.content,
           remote_content: rn.content,
-          reason: '云端与本机都修改过此笔记，已暂保留本机较新版并记录冲突项',
+          reason: '云端与本机都修改过此笔记，已暂保留本机较新版并记录冲突备份副本',
         });
       } else {
+        const devSlug = slugifyDev(loc.server_name || getLocalDeviceIdentity().deviceName, 'mobile');
+        const conflictCopy = `${ln.path.replace(/\.md$/i, '')}.conflict-${devSlug}-${stamp}.md`;
         conflicts.push({
           id: `cf_${stamp}_${noteMap.size}`,
           path: ln.path,
           conflict_copy: conflictCopy,
+          device: devSlug,
+          timestamp: stamp,
           winner: 'remote',
           local_content: ln.content,
           remote_content: rn.content,
-          reason: '云端版本较新，已拉取云端版并保留冲突选择',
+          reason: '云端版本较新，已拉取云端版并完整保留本机版本作为冲突备份副本',
         });
       }
-    } else if (lTs >= rTs) {
+    } else if ((Date.parse(lTs) || 0) >= (Date.parse(rTs) || 0)) {
       noteMap.set(ln.path, { ...ln, dirty: false });
     }
   }
@@ -1925,6 +2111,84 @@ export function mergeBundlesClientSide(localBundle, remoteBundle, outbox = { del
   }
   const remGraph = rem.graph || {};
   const locGraph = loc.graph || {};
+  const unionAppendOnly = (lists = [], idFn = (x) => x?.id) => {
+    const m = new Map();
+    for (const arr of lists) {
+      for (const item of arr || []) {
+        const k = idFn(item);
+        if (k && !m.has(String(k))) m.set(String(k), item);
+      }
+    }
+    return [...m.values()].sort((a, b) => {
+      const ta = Date.parse(a?.created || '') || 0;
+      const tb = Date.parse(b?.created || '') || 0;
+      return ta !== tb ? ta - tb : String(a?.id || '').localeCompare(String(b?.id || ''));
+    });
+  };
+  const mergedAttempts = unionAppendOnly([remLearn.attempts, locLearn.attempts, outbox.attempts]);
+  const obCardRevLogs = (outbox.card_reviews || []).map((cr) => ({
+    id: cr.id || `rl_${cr.card_id}_${cr.rating}_${cr.reviewed_at || ''}`,
+    card_id: cr.card_id,
+    rating: cr.rating,
+    elapsed_days: cr.elapsed_days || 0,
+    created: cr.reviewed_at || cr.created || now,
+  }));
+  const mergedReviewLogs = unionAppendOnly([remLearn.review_logs, locLearn.review_logs, outbox.review_logs, obCardRevLogs]);
+  const mergedConceptEvents = unionAppendOnly([
+    remGraph.concept_behavior_events,
+    locGraph.concept_behavior_events,
+    outbox.concept_behavior_events,
+  ]);
+  const mergedGraphNodes = mergeById(remGraph.nodes || [], locGraph.nodes || []);
+  // 按完整 UTC 时间序重放手标掌握度与错题债事件（ADR-0002：LWW 手标收敛 + 新错题债强制降回 review）
+  const eventsByConcept = new Map();
+  for (const ev of mergedConceptEvents) {
+    if (!ev?.concept_id) continue;
+    const cid = String(ev.concept_id);
+    if (!eventsByConcept.has(cid)) eventsByConcept.set(cid, []);
+    eventsByConcept.get(cid).push(ev);
+  }
+  for (let i = 0; i < mergedGraphNodes.length; i++) {
+    const n = mergedGraphNodes[i];
+    const evs = eventsByConcept.get(String(n?.id || ''));
+    if (!evs || !evs.length) continue;
+    let curM = Number(n.mastery || 0);
+    let curSt = String(n.status || 'new');
+    let lastTs = n.updated || '';
+    let latestManual = null;
+    let touched = false;
+    for (const ev of evs) {
+      const et = String(ev?.event_type || '').toLowerCase();
+      const pl = typeof ev?.payload === 'string' ? (() => { try { return JSON.parse(ev.payload); } catch { return {}; } })() : ev?.payload || {};
+      if (et === 'user_manual_mastery') {
+        const mVal = pl.mastery != null ? Math.max(0, Math.min(1, Number(pl.mastery))) : curM;
+        const stVal = pl.status || (mVal >= 0.8 ? 'mastered' : mVal > 0 ? 'learning' : 'new');
+        curM = Number(mVal.toFixed(3));
+        curSt = stVal;
+        latestManual = { mastery: curM, status: curSt };
+        lastTs = ev.created || lastTs;
+        touched = true;
+      } else if (et === 'wrong_debt') {
+        curM = curM > 0.45 ? 0.45 : curM > 0 ? Math.max(0.1, Number((curM - 0.05).toFixed(3))) : 0;
+        curSt = 'review';
+        lastTs = ev.created || lastTs;
+        touched = true;
+      } else if (et === 'debt_cleared') {
+        if (latestManual) {
+          curM = Math.max(curM, latestManual.mastery);
+          curSt = latestManual.status === 'mastered' || curM >= 0.8 ? 'mastered' : latestManual.status;
+        } else {
+          curM = Math.min(0.72, Math.max(curM, 0.55));
+          curSt = 'learning';
+        }
+        lastTs = ev.created || lastTs;
+        touched = true;
+      }
+    }
+    if (touched) {
+      mergedGraphNodes[i] = { ...n, mastery: curM, status: curSt, updated: lastTs };
+    }
+  }
 
   const merged = {
     format: 'knowweave-sync-v4',
@@ -1934,6 +2198,9 @@ export function mergeBundlesClientSide(localBundle, remoteBundle, outbox = { del
     notes: [...noteMap.values()],
     deleted_notes: [...tombMap.entries()].map(([path, deleted_at]) => ({ path, deleted_at })).slice(-200),
     card_reviews: [...(outbox.card_reviews || [])],
+    attempts: mergedAttempts,
+    review_logs: mergedReviewLogs,
+    concept_behavior_events: mergedConceptEvents,
     plan_completions: [...(outbox.plan_completions || [])],
     memories: mergeById(rem.memories || [], loc.memories || []),
     kb_docs: mergeById(rem.kb_docs || [], loc.kb_docs || [], (d) => `${d?.kb_name || ''}::${d?.title || ''}`),
@@ -1941,13 +2208,15 @@ export function mergeBundlesClientSide(localBundle, remoteBundle, outbox = { del
     chat_sessions: mergedSessions,
     learn_rules: mergedRules,
     graph: {
-      nodes: mergeById(remGraph.nodes || [], locGraph.nodes || []),
+      nodes: mergedGraphNodes,
       edges: mergeById(remGraph.edges || [], locGraph.edges || []),
+      concept_behavior_events: mergedConceptEvents,
     },
     learn: {
       profile: { ...(locLearn.profile || {}), ...(remLearn.profile || {}), ...(mergedPrefs.profile?.major ? { major: mergedPrefs.profile.major, stage: mergedPrefs.profile.stage, grade: mergedPrefs.profile.grade } : {}) },
       goals: mergeById(remLearn.goals || [], [...(locLearn.goals || []), ...(outbox.goals || [])]),
       plan: mergedPlan,
+      plans: mergeById(remLearn.plans || [], locLearn.plans || [], (p) => p?.date),
       recommendations: remLearn.recommendations || locLearn.recommendations || [],
       parking: mergeById(remLearn.parking || [], locLearn.parking || []),
       report: remLearn.report || locLearn.report || {},
@@ -1955,8 +2224,10 @@ export function mergeBundlesClientSide(localBundle, remoteBundle, outbox = { del
       adaptive_home: remLearn.adaptive_home || locLearn.adaptive_home || null,
       question_sets: mergeById(remLearn.question_sets || [], locLearn.question_sets || []),
       questions: mergeById(remLearn.questions || [], locLearn.questions || []),
+      attempts: mergedAttempts,
       wrong_book: mergeById(remLearn.wrong_book || [], locLearn.wrong_book || [], (w) => w?.question_id),
       cards: mergeById(remLearn.cards || [], locLearn.cards || []),
+      review_logs: mergedReviewLogs,
     },
   };
   return { merged, conflicts };
@@ -2068,8 +2339,11 @@ export async function runAccountSync({ deviceName = '' } = {}) {
       .map((n) => ({
         path: n.path,
         content: n.content,
-        base_hash: n.hash || '',
+        base_sha256: n.base_sha256 || n.sha256 || '',
+        base_hash: n.base_hash || n.hash || '',
+        ...(n.base_mtime != null ? { base_mtime: n.base_mtime } : n.mtime != null ? { base_mtime: n.mtime } : {}),
         updated_at: n.updated || new Date().toISOString(),
+        device_name: deviceName || getLocalDeviceIdentity().deviceName,
       }));
 
     let fullLocalBundle = null;
@@ -2079,6 +2353,9 @@ export async function runAccountSync({ deviceName = '' } = {}) {
       fullLocalBundle = {
         deleted_notes: outbox.deleted_notes,
         card_reviews: outbox.card_reviews,
+        attempts: outbox.attempts || [],
+        review_logs: outbox.review_logs || [],
+        concept_behavior_events: outbox.concept_behavior_events || [],
         learn_rules: loadLocalLearnRules(),
         chat_sessions: collectLocalChatSessionsForSync(),
       };

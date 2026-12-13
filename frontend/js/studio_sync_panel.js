@@ -30,6 +30,10 @@ import {
  saveMobileCloudSyncConfig,
  sanitizeNoLanIp,
  sendEncryptedRemoteAction,
+ hasPairedRemoteTerminal,
+ getRemoteDesktopPreferences,
+ patchRemoteDesktopPreferences,
+ runRemoteSandboxedCodeCheck,
 } from './sync_manager.js?v=84';
 import { renderQrSvg } from './qr_svg.js?v=84';
 
@@ -41,7 +45,7 @@ class _StudioSyncPanel {
   const isMobView = isMobShell;
   const devIdent = getLocalDeviceIdentity();
   const lanPolicy = getLanLinkPolicy();
-  const [info, serverDbCfg, bundle, preSnaps, localPreSnap, outboxInfo, prefs, mdnsResp] = await Promise.all([
+  const [info, serverDbCfg, bundle, preSnaps, localPreSnap, outboxInfo, prefs, mdnsResp, serverConflictsResp] = await Promise.all([
    isMobShell && isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/sync/info').catch(() => null),
    isMobShell && isMobileUnconfigured()
     ? Promise.resolve(null)
@@ -52,6 +56,7 @@ class _StudioSyncPanel {
    getPendingOutboxCount().catch(() => ({ total: 0, dirtyNotes: 0, deletedNotes: 0, cardReviews: 0 })),
    isMobShell && isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/system/preferences').catch(() => null),
    isMobShell && isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/sync/mdns/peers').catch(() => null),
+   isMobShell ? Promise.resolve(null) : api.get('/api/sync/conflicts').catch(() => null),
   ]);
   const privPrefs = prefs?.privacy || {};
   const isAirgapped = Boolean(privPrefs.airgapped_offline ?? privPrefs.local_only);
@@ -190,7 +195,25 @@ class _StudioSyncPanel {
    ? { text: '无线通道已就绪 · 等手机连入', cls: 'accent' }
    : { text: isMobView ? '还没连电脑' : '还没连入手机', cls: '' };
   const stBadge = connPhase;
-  const conflicts = status.conflicts || [];
+  const serverConflicts = Array.isArray(serverConflictsResp?.conflicts) ? serverConflictsResp.conflicts : [];
+  const mergedConflictsMap = new Map();
+  for (const sc of serverConflicts) {
+   const key = sc?.conflict_copy || sc?.id || sc?.path;
+   if (key) mergedConflictsMap.set(key, sc);
+  }
+  for (const lc of status.conflicts || []) {
+   const key = lc?.conflict_copy || lc?.id || lc?.path;
+   if (key && !mergedConflictsMap.has(key)) mergedConflictsMap.set(key, lc);
+  }
+  const conflicts = [...mergedConflictsMap.values()];
+  const remoteTermInfo = info?.remote_terminal || {
+   enabled: true,
+   aead_paired_count: recentClients.filter((d) => d?.aead_paired).length,
+   sandbox_hardened: true,
+   plaintext_keys_blocked: true,
+   privileged_hard_wall_403: true,
+  };
+  const mobileRemoteReady = isMobView && hasPairedRemoteTerminal(connectedLan);
   const curCounts = bundle
    ? {
       notes: (bundle.notes || []).filter((n) => !n.is_memory).length,
@@ -267,10 +290,10 @@ class _StudioSyncPanel {
          </div>
          <div class="tiny">${esc(c.reason || (isMobView ? '这篇笔记在手机和电脑上都改过，留哪一版？' : '这篇笔记在电脑和手机上都改过，你想留哪一版？'))}</div>
          <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button type="button" class="btn sm" data-cf-act="keep_local" data-cf-id="${esc(cid)}">${isMobView ? '留手机这版' : '留电脑这版'}</button>
-          <button type="button" class="btn sm" data-cf-act="use_remote" data-cf-id="${esc(cid)}">${isMobView ? '用电脑那版' : '用手机那版'}</button>
-          <button type="button" class="btn sm primary" data-cf-act="keep_both" data-cf-id="${esc(cid)}">${isMobView ? '两版都留着' : '两版都留着（存冲突副本）'}</button>
-          <button type="button" class="btn sm ghost" data-cf-act="manual_merge" data-cf-id="${esc(cid)}">${isMobView ? '自己手动合…' : '自己手动合并…'}</button>
+          <button type="button" class="btn sm" data-cf-act="keep_local" data-cf-id="${esc(cid)}">${isMobView ? '保留当前主稿' : '保留当前主稿（清理副本）'}</button>
+          <button type="button" class="btn sm" data-cf-act="use_remote" data-cf-id="${esc(cid)}">${isMobView ? '改用备份副本' : '恢复备份副本为主稿'}</button>
+          <button type="button" class="btn sm primary" data-cf-act="keep_both" data-cf-id="${esc(cid)}">${isMobView ? '两版都留着' : '两版都留着（另存独立笔记）'}</button>
+          <button type="button" class="btn sm ghost" data-cf-act="manual_merge" data-cf-id="${esc(cid)}">手动对比合并…</button>
          </div>
         </div>`;
        })
@@ -359,15 +382,15 @@ class _StudioSyncPanel {
                 const stCls = dev.state === 'connected' || dev.state === 'paired' ? 'ok' : dev.state === 'failed' ? 'err' : 'accent';
                 const seenStr = dev.lastSeen ? String(dev.lastSeen).slice(11, 19) : '刚刚';
                 return `
-                 <div class="row-between" style="padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg-elev);gap:8px;flex-wrap:wrap" data-dev-idx="${idx}">
-                  <div style="min-width:0;flex:1">
-                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <b style="font-size:13px">${esc(sanitizeNoLanIp(dev.name || '知络设备'))}</b>
+                 <div class="row-between" style="padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg-elev);gap:8px;flex-wrap:wrap;min-width:0;max-width:100%;box-sizing:border-box" data-dev-idx="${idx}">
+                  <div style="min-width:0;flex:1 1 180px;max-width:100%">
+                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;max-width:100%">
+                    <b style="font-size:13px;word-break:break-word">${esc(sanitizeNoLanIp(dev.name || '知络设备'))}</b>
                     <span class="chip">${esc(dev.role || (isMobView ? '电脑' : '手机设备'))}</span>
-                    <span class="chip ${stCls}">${esc(stText)}</span>
+                    <span class="chip ${stCls}" style="white-space:normal;max-width:100%">${esc(stText)}</span>
                     ${dev.aeadPaired ? `<span class="chip ok mono">AES-256-GCM</span>` : ''}
                    </div>
-                   <div class="tiny mono" style="margin-top:3px">标识 #${esc(String(dev.id || idx).slice(-6))} · 最近同步 ${esc(seenStr)}${dev.latencyMs != null ? ` · ${dev.latencyMs}ms` : ''}</div>
+                   <div class="tiny mono" style="margin-top:3px;word-break:break-word">标识 #${esc(String(dev.id || idx).slice(-6))} · 最近同步 ${esc(seenStr)}${dev.latencyMs != null ? ` · ${dev.latencyMs}ms` : ''}</div>
                   </div>
                   ${
                    dev.url
@@ -433,6 +456,45 @@ class _StudioSyncPanel {
              </div>`
           : ''
         }
+
+        <div class="card" id="syncRemoteTerminalCard" style="padding:10px 12px;background:var(--bg-subtle);display:grid;gap:8px">
+         <div class="row-between" style="flex-wrap:wrap;gap:6px">
+          <b style="font-size:12.5px">配对远程终端（Paired Remote Terminal）</b>
+          <span class="chip ${(!isMobView && remoteTermInfo.aead_paired_count > 0) || mobileRemoteReady ? 'ok' : 'accent'}" id="syncRemoteTerminalStatus">
+           ${
+            isMobView
+             ? mobileRemoteReady
+               ? 'AEAD 远控已就绪'
+               : '待扫码配对激活'
+             : remoteTermInfo.aead_paired_count > 0
+             ? `已接入 ${remoteTermInfo.aead_paired_count} 台加密终端`
+             : '配对就绪 · 零未授权访问'
+           }
+          </span>
+         </div>
+         <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <span class="chip ok">白名单调参（外观/时长/切日）</span>
+          <span class="chip ok">防爆代码沙箱代跑</span>
+          <span class="chip mono">403 禁明文密钥/抹库/覆库/MCP/越界文件</span>
+         </div>
+         <div class="tiny" style="line-height:1.55">
+          ${
+           isMobView
+            ? '仅通过 AES-256-GCM 加密信封执行白名单偏好调节与隔离防爆沙箱教学代码检验，绝不接触电脑明文 API 密钥、整库覆盖或宿主机命令。'
+            : '离线双端做题、闪卡与行为事件自动无损取并集，手标掌握度按最新操作时间戳收敛，笔记并发修改自动留存同目录 .conflict 副本（零检索索引污染）；配对终端仅限白名单调参与防爆沙箱代跑，越权操作 100% 返回 403。'
+          }
+         </div>
+         ${
+          mobileRemoteReady
+           ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+               <button type="button" class="btn sm" id="btnRemoteReadPrefs">读取电脑白名单设置</button>
+               <button type="button" class="btn sm" id="btnRemoteToggleTheme">切换电脑深浅主题</button>
+               <button type="button" class="btn sm primary" id="btnRemoteSandboxTest">▷ 远程沙箱试跑 Python</button>
+              </div>
+              <div class="tiny mono" id="remoteTerminalOut" style="display:none;padding:6px 8px;border-radius:8px;background:var(--bg-elev);border:1px solid var(--line);white-space:pre-wrap"></div>`
+           : ''
+         }
+        </div>
 
         <div class="tiny" style="line-height:1.65;padding:10px 12px;border-radius:10px;background:var(--bg-subtle)">
          ${
@@ -830,6 +892,62 @@ class _StudioSyncPanel {
    }
   });
 
+  const remoteOutEl = box.querySelector('#remoteTerminalOut');
+  const showRemoteOut = (txt) => {
+   if (!remoteOutEl) return;
+   remoteOutEl.style.display = 'block';
+   remoteOutEl.textContent = sanitizeNoLanIp(txt);
+  };
+  box.querySelector('#btnRemoteReadPrefs')?.addEventListener('click', async (ev) => {
+   const btn = ev.currentTarget;
+   btn.disabled = true;
+   try {
+    const r = await getRemoteDesktopPreferences({ targetUrl: connectedLan });
+    const p = r?.preferences || {};
+    const theme = p?.appearance?.theme || 'auto';
+    const dm = p?.profile?.daily_minutes ?? 60;
+    const rh = p?.sprint_config?.rollover_hour ?? 0;
+    showRemoteOut(`白名单偏好 · 主题=${theme} · 每日=${dm}分钟 · 切日=${rh}:00`);
+    toast('已通过加密信封读取电脑白名单设置', '✓', 2600);
+   } catch (e) {
+    toast(sanitizeNoLanIp(e?.message || '读取失败'), '✕', 3600);
+   } finally {
+    btn.disabled = false;
+   }
+  });
+  box.querySelector('#btnRemoteToggleTheme')?.addEventListener('click', async (ev) => {
+   const btn = ev.currentTarget;
+   btn.disabled = true;
+   try {
+    const cur = await getRemoteDesktopPreferences({ targetUrl: connectedLan });
+    const nextTheme = cur?.preferences?.appearance?.theme === 'dark' ? 'light' : 'dark';
+    const r = await patchRemoteDesktopPreferences({ appearance: { theme: nextTheme } }, { targetUrl: connectedLan });
+    showRemoteOut(`已远程调整电脑外观主题 → ${r?.preferences?.appearance?.theme || nextTheme}`);
+    toast(`已远程切换电脑主题为 ${nextTheme}`, '✓', 2600);
+   } catch (e) {
+    toast(sanitizeNoLanIp(e?.message || '远控调参失败'), '✕', 3600);
+   } finally {
+    btn.disabled = false;
+   }
+  });
+  box.querySelector('#btnRemoteSandboxTest')?.addEventListener('click', async (ev) => {
+   const btn = ev.currentTarget;
+   btn.disabled = true;
+   try {
+    const r = await runRemoteSandboxedCodeCheck(
+     { language: 'python', code: 'print("KnowWeave Remote Sandbox OK:", sum(range(1, 11)))', stdin: '' },
+     { targetUrl: connectedLan }
+    );
+    showRemoteOut(`${r?.ok ? '✓ 通过' : '✕ 失败'} (${r?.duration_ms ?? 0}ms): ${String(r?.stdout || r?.stderr || '').trim()}`);
+    toast(r?.ok ? '电脑防爆沙箱代跑通过' : '电脑防爆沙箱返回异常', r?.ok ? '✓' : '△', 3200);
+   } catch (e) {
+    showRemoteOut(`✕ 拦截/失败: ${e?.message || '远控沙箱异常'}`);
+    toast(sanitizeNoLanIp(e?.message || '远程沙箱请求失败'), '✕', 3800);
+   } finally {
+    btn.disabled = false;
+   }
+  });
+
   box.querySelector('#btnConnectLanManual')?.addEventListener('click', async (ev) => {
    const val = box.querySelector('#lanIpInp')?.value?.trim() || '';
    const pinVal = box.querySelector('#lanPinInp')?.value?.trim() || '';
@@ -942,7 +1060,7 @@ class _StudioSyncPanel {
          toast('合并内容不能为空', '△');
          return;
         }
-        await resolveSyncConflict(cid, 'manual_merge', mergedTxt);
+        await resolveSyncConflict(target, 'manual_merge', mergedTxt);
         close();
         toast('已保存手动合并结果', '✓');
         await this.renderSync(box);
@@ -951,10 +1069,10 @@ class _StudioSyncPanel {
      });
      return;
     }
-    await resolveSyncConflict(cid, strategy);
+    await resolveSyncConflict(target, strategy);
     const labelMap = isMobView
-     ? { keep_local: '留手机这版', use_remote: '用电脑那版', keep_both: '两版都留着' }
-     : { keep_local: '留电脑这版', use_remote: '用手机那版', keep_both: '两版都留着（存冲突副本）' };
+     ? { keep_local: '保留当前主稿', use_remote: '改用备份副本', keep_both: '两版都留着' }
+     : { keep_local: '保留当前主稿（清理副本）', use_remote: '恢复备份副本为主稿', keep_both: '两版都留着（另存独立笔记）' };
     toast(`已按 ${labelMap[strategy] || strategy} 处理好冲突`, '✓');
     await this.renderSync(box);
    };

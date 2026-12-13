@@ -17,6 +17,7 @@ import plaintext from '../vendor/hljs/languages/plaintext.js';
 import { api, isNativeMobileShell, isMobileUnconfigured } from './api.js?v=84';
 import { esc, toast, openPopover } from './ui.js?v=84';
 import { ICONS } from './icons.js?v=84';
+import { hasPairedRemoteTerminal, runRemoteSandboxedCodeCheck } from './sync_manager.js?v=84';
 
 const HLJS_LANGS = [
   ['python', python],
@@ -509,12 +510,22 @@ export function mountVSCodeIDE(
       version: '',
     };
 
+  const REMOTE_AEAD_SANDBOX_LANGS = new Set(['python', 'javascript', 'typescript', 'sql']);
+  const isRemoteSandboxReadyFor = (langId) =>
+    Boolean(isRemoteBackend && hasPairedRemoteTerminal() && REMOTE_AEAD_SANDBOX_LANGS.has(String(langId || '').toLowerCase()));
+
   const formatEnvStatusText = (m) => {
-    if (curLang === 'javascript' && (isLightweightBrowserJs(curCode) || !backendConnected || !m.available || isRemoteBackend)) {
+    if (curLang === 'javascript' && isLightweightBrowserJs(curCode) && (!backendConnected || !m.available || isRemoteBackend)) {
+      return '浏览器隔离沙箱已就绪 (sandbox iframe)';
+    }
+    if (isRemoteSandboxReadyFor(curLang)) {
+      return '配对远程防爆沙箱已就绪 (AES-256-GCM)';
+    }
+    if (curLang === 'javascript' && (!backendConnected || !m.available || isRemoteBackend)) {
       return '浏览器隔离沙箱已就绪 (sandbox iframe)';
     }
     if (!backendConnected) {
-      return isRemoteBackend ? '手机离线可高亮写代码 · 连上电脑就能运行' : '本机后台未响应 · 暂仅代码高亮';
+      return isRemoteBackend ? '手机离线可高亮写代码 · 扫码配对后可远程沙箱代跑 Python/JS/TS/SQL' : '本机后台未响应 · 暂仅代码高亮';
     }
     if (isRemoteBackend) {
       return m.available ? `已连电脑 (${m.version || m.label})` : '电脑上还没装这个编译器';
@@ -524,11 +535,14 @@ export function mountVSCodeIDE(
 
   const buildOutputInnerHTML = (res) => {
     if (!res) {
+      if (isRemoteSandboxReadyFor(curLang) && !(curLang === 'javascript' && isLightweightBrowserJs(curCode))) {
+        return `<div class="vsc-term-empty">配对远程防爆沙箱（AES-256-GCM）已就绪，点上方 ▷ 运行代码 即可由已配对电脑在隔离沙箱内代跑。</div>`;
+      }
       if (curLang === 'javascript' && (!backendConnected || isRemoteBackend)) {
         return `<div class="vsc-term-empty">轻量 JS 隔离沙箱（sandbox iframe）已就绪，点上方 ▷ 运行代码 即可在无宿主凭据权限的独立沙箱内安全试跑。</div>`;
       }
       if (!backendConnected && isRemoteBackend) {
-        return `<div class="vsc-term-empty">手机离线也能高亮写代码并请 AI 逐行批改；切成 JavaScript 可在隔离沙箱内直接跑，配对连上电脑就能代跑全部编译语言。</div>`;
+        return `<div class="vsc-term-empty">手机离线也能高亮写代码并请 AI 逐行批改；切成 JavaScript 可在隔离沙箱内直接跑，扫码配对电脑后可通过远程防爆沙箱代跑 Python / JS / TS / SQL。</div>`;
       }
       return `<div class="vsc-term-empty">写好代码后点上方 ▷ 运行代码，就能在这里看到安全沙箱运行输出</div>`;
     }
@@ -763,9 +777,10 @@ export function mountVSCodeIDE(
   const refreshLangButtonUI = () => {
     const m = getLangMeta(curLang);
     const localJsReady = curLang === 'javascript';
+    const remoteReady = isRemoteSandboxReadyFor(curLang);
     langLbl.textContent = m.label;
-    langBtn.classList.toggle('is-ready', Boolean((backendConnected && m.available) || localJsReady));
-    langBtn.classList.toggle('is-missing', !((backendConnected && m.available) || localJsReady));
+    langBtn.classList.toggle('is-ready', Boolean((backendConnected && m.available) || localJsReady || remoteReady));
+    langBtn.classList.toggle('is-missing', !((backendConnected && m.available) || localJsReady || remoteReady));
     if (!backendConnected && !lastResult) {
       outBox.innerHTML = buildOutputInnerHTML(null);
     }
@@ -1208,14 +1223,18 @@ export function mountVSCodeIDE(
   const openLangPicker = () => {
     const isMob = (window.innerWidth || 1280) <= 860;
     const badgeFor = (r) => {
-      if (!backendConnected) return isRemoteBackend ? (r.id === 'javascript' ? '手机可跑' : '连电脑跑') : '服务未连';
-      if (isRemoteBackend) return r.available ? '电脑能跑' : '电脑未装';
+      if (!backendConnected) {
+        if (isRemoteSandboxReadyFor(r.id)) return '沙箱可代跑';
+        return isRemoteBackend ? (r.id === 'javascript' ? '手机可跑' : '仅桌面端') : '服务未连';
+      }
+      if (isRemoteBackend) return isRemoteSandboxReadyFor(r.id) ? '沙箱可代跑' : r.available ? '电脑能跑' : '电脑未装';
       return r.available ? '本机已就绪' : '未安装';
     };
     const subFor = (r) => {
       if (isMob) return '';
       if (!backendConnected) {
-        return isRemoteBackend ? '手机离线可高亮写代码，连同一 Wi-Fi 电脑就能编译运行' : '本机后台服务启动后即可直接编译运行';
+        if (isRemoteSandboxReadyFor(r.id)) return '已通过 AES-256-GCM 配对，可由电脑防爆沙箱代跑';
+        return isRemoteBackend ? '手机离线可高亮写代码；远程防爆沙箱仅开放 Python/JS/TS/SQL' : '本机后台服务启动后即可直接编译运行';
       }
       if (isRemoteBackend) {
         return r.available ? `已连电脑：${r.version || '可用'}` : '所连电脑还没装这个编译器';
@@ -1343,8 +1362,11 @@ export function mountVSCodeIDE(
       setIoMode('stdout');
     }
     const stdinVal = stdinBox?.value || '';
+    const canUseRemoteAeadSandbox = isRemoteSandboxReadyFor(curLang);
+    const preferRemoteNodeJs = curLang === 'javascript' && canUseRemoteAeadSandbox && !isLightweightBrowserJs(code);
     const canUseIsolatedJs =
       curLang === 'javascript' &&
+      !preferRemoteNodeJs &&
       (isMobileUnconfigured() || !backendConnected || !getLangMeta('javascript').available || isLightweightBrowserJs(code));
 
     if (canUseIsolatedJs) {
@@ -1358,6 +1380,41 @@ export function mountVSCodeIDE(
         outBox.innerHTML = buildOutputInnerHTML(lastResult);
         requestAnimationFrame(() => outBox?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }));
         onRunComplete?.(lastResult);
+      } finally {
+        if (runBtn) {
+          runBtn.disabled = false;
+          runBtn.textContent = '▷ 运行代码';
+        }
+      }
+      return;
+    }
+
+    if (canUseRemoteAeadSandbox) {
+      if (runBtn) {
+        runBtn.disabled = true;
+        runBtn.textContent = '远程防爆沙箱运行中…';
+      }
+      outBox.innerHTML = buildOutputInnerHTML({ _running: true });
+      try {
+        const res = await runRemoteSandboxedCodeCheck({
+          language: curLang,
+          code,
+          stdin: stdinVal,
+        });
+        lastResult = res;
+        outBox.innerHTML = buildOutputInnerHTML(res);
+        requestAnimationFrame(() => outBox?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }));
+        onRunComplete?.(res);
+      } catch (e) {
+        lastResult = {
+          ok: false,
+          stage: 'error',
+          language: curLang,
+          stdout: '',
+          stderr: e?.message || '配对远程防爆沙箱请求被拒绝或未连通',
+          duration_ms: 0,
+        };
+        outBox.innerHTML = buildOutputInnerHTML(lastResult);
       } finally {
         if (runBtn) {
           runBtn.disabled = false;

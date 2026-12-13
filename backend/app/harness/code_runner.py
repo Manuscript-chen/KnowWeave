@@ -1257,3 +1257,668 @@ def sqlparse_split(sql: str) -> list[str]:
     if tail:
         parts.append(tail)
     return parts
+
+
+# ================================================================== 配对远程终端防爆教学代码沙箱
+# 仅放行具备强运行时隔离边界的教学语言（C/C++/Java/Go/Rust 等原生无容器编译语言按默认拒绝 403 处理）
+REMOTE_ALLOWED_LANGUAGES: frozenset[str] = frozenset({
+    "python", "javascript", "typescript", "sql",
+})
+
+_REMOTE_FORBIDDEN_COMMON_RE = re.compile(
+    r"(?:"
+    r"\.\.[/\\]"
+    r"|secrets\.dpapi"
+    r"|secrets\.json"
+    r"|knowweave\.db"
+    r"|(?:^|['\"`/\s\\])\.env(?:\b|['\"`/\s\\])"
+    r"|\bKW_DATA\b"
+    r"|\bKW_VAULT\b"
+    r"|/etc/(?:passwd|shadow|hosts)"
+    r"|[A-Za-z]:[/\\](?:Windows|Users|ProgramData)"
+    r"|\.ssh[/\\]"
+    r"|\.git[/\\]"
+    r"|CryptUnprotectData"
+    r"|\bwinreg\b"
+    r"|\bkeyring\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_REMOTE_PY_FORBIDDEN_MODULES: frozenset[str] = frozenset({
+    "os", "posix", "nt", "subprocess", "shutil", "pathlib", "glob", "tempfile",
+    "socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp",
+    "ftplib", "smtplib", "telnetlib", "ctypes", "cffi", "mmap", "multiprocessing",
+    "signal", "pty", "fcntl", "winreg", "msvcrt", "_winapi", "keyring", "sqlite3",
+    "importlib", "runpy", "code", "codeop", "webbrowser", "pkgutil", "inspect",
+    "gc", "builtins", "io", "fileinput", "linecache", "shelve", "dbm", "pickle",
+    "marshal", "zipfile", "tarfile", "gzip", "bz2", "lzma", "sysconfig",
+    "platform", "getpass", "pwd", "grp", "resource", "asyncio", "faulthandler",
+    "bdb", "pdb", "trace", "tracemalloc", "atexit", "threading", "concurrent",
+})
+
+_REMOTE_PY_FORBIDDEN_ATTRS: frozenset[str] = frozenset({
+    "__subclasses__", "__globals__", "__builtins__", "__loader__", "__spec__",
+    "__import__", "__code__", "__closure__", "__mro__", "__bases__", "__dict__",
+    "__traceback__", "tb_frame", "tb_next", "f_back", "f_globals", "f_locals",
+    "f_builtins", "f_code", "gi_frame", "cr_frame", "ag_frame", "__context__",
+    "__cause__", "__self__", "__func__", "__class__", "_getframe", "addaudithook",
+    "settrace", "setprofile", "excepthook", "unraisablehook", "modules",
+    "meta_path", "path_hooks", "executable", "prefix", "base_prefix", "exec_prefix",
+})
+
+_REMOTE_PY_FORBIDDEN_CALLS: frozenset[str] = frozenset({
+    "__import__", "eval", "exec", "compile", "breakpoint",
+    "globals", "locals", "vars", "getattr", "setattr", "delattr",
+})
+
+_REMOTE_JS_FORBIDDEN_RE = re.compile(
+    r"(?:"
+    r"\b(?:child_process|worker_threads|cluster|inspector|v8|dgram|tls|net|dns|http|https|http2|vm|perf_hooks|repl)\b"
+    r"|['\"]node:(?!fs['\"])"
+    r"|from\s+['\"](?:node:)?(?!fs['\"])"
+    r"|require\s*\(\s*['\"](?:node:)?(?!fs['\"])"
+    r"|\bprocess\s*\.\s*(?:env|binding|dlopen|getBuiltinModule|kill|chdir|cwd|mainModule|exit)"
+    r"|\b(?:eval|Function)\s*\("
+    r"|\bimport\s*\("
+    r"|\b(?:fetch|XMLHttpRequest|WebSocket)\b"
+    r"|\bfs\s*\.\s*(?!readFileSync\s*\(\s*0\b)[A-Za-z_$]\w*"
+    r"|\bfs\s*\.\s*readFileSync\s*\(\s*(?!0\s*(?:,|\)))"
+    r"|\bfs\s*\["
+    r")",
+    re.IGNORECASE,
+)
+
+_REMOTE_SQL_FORBIDDEN_RE = re.compile(
+    r"\b(?:ATTACH|DETACH|PRAGMA|LOAD_EXTENSION)\b",
+    re.IGNORECASE,
+)
+
+_SANDBOX_VIOLATION_MARKER = "__KW_SANDBOX_VIOLATION__"
+_NODE_PERMISSION_DENIED_MARKERS = (
+    "ERR_ACCESS_DENIED",
+    "Code generation from strings disallowed",
+)
+
+
+class RemoteSandboxViolationError(PermissionError):
+    """配对远程代码沙箱越权/逃逸尝试异常（API 层严格映射为 HTTP 403）。"""
+
+    def __init__(self, message: str, *, reason_code: str = "sandbox_escape_blocked") -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+def _validate_remote_source(lang: str, src: str, setup_sql: str = "") -> None:
+    if lang not in REMOTE_ALLOWED_LANGUAGES:
+        raise RemoteSandboxViolationError(
+            f"配对远程防爆沙箱仅支持具备强运行时隔离的教学语言（Python / JS / TS / SQL），已拒绝：{lang}",
+            reason_code="disallowed_language",
+        )
+    combined = f"{src}\n{setup_sql}" if setup_sql else src
+    if _REMOTE_FORBIDDEN_COMMON_RE.search(combined):
+        raise RemoteSandboxViolationError(
+            "检测到访问沙箱外宿主机路径、环境变量或密钥文件的越权尝试，已以 403 拦截",
+            reason_code="host_path_or_secret_blocked",
+        )
+    # 动态检查是否直接拼入了真实宿主机数据/笔记库目录路径
+    for host_root in (config.data_dir(), config.vault_dir()):
+        raw_p = str(host_root.resolve())
+        posix_p = raw_p.replace("\\", "/")
+        if raw_p and (raw_p.lower() in combined.lower() or posix_p.lower() in combined.lower()):
+            raise RemoteSandboxViolationError(
+                "禁止在远程沙箱中引用宿主机数据目录或笔记库路径",
+                reason_code="host_root_blocked",
+            )
+
+    if lang == "python":
+        try:
+            tree = ast.parse(src, filename="main.py")
+        except SyntaxError:
+            return
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = (alias.name or "").split(".", 1)[0]
+                    if top in _REMOTE_PY_FORBIDDEN_MODULES:
+                        raise RemoteSandboxViolationError(
+                            f"远程教学沙箱禁止导入宿主机/系统模块：{top}",
+                            reason_code="forbidden_import",
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if node.level and node.level > 0:
+                    raise RemoteSandboxViolationError("远程教学沙箱禁止相对模块导入", reason_code="forbidden_import")
+                top = (node.module or "").split(".", 1)[0]
+                if top in _REMOTE_PY_FORBIDDEN_MODULES:
+                    raise RemoteSandboxViolationError(
+                        f"远程教学沙箱禁止导入宿主机/系统模块：{top}",
+                        reason_code="forbidden_import",
+                    )
+            elif isinstance(node, ast.Attribute):
+                if node.attr in _REMOTE_PY_FORBIDDEN_ATTRS:
+                    raise RemoteSandboxViolationError(
+                        f"远程教学沙箱禁止访问反射或解释器内部属性：{node.attr}",
+                        reason_code="forbidden_attr",
+                    )
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in _REMOTE_PY_FORBIDDEN_CALLS:
+                    raise RemoteSandboxViolationError(
+                        f"远程教学沙箱禁止调用高危内建函数：{node.func.id}",
+                        reason_code="forbidden_builtin",
+                    )
+    elif lang in ("javascript", "typescript"):
+        if _REMOTE_JS_FORBIDDEN_RE.search(src):
+            raise RemoteSandboxViolationError(
+                "远程 JS/TS 教学沙箱仅允许纯算法逻辑与 fs.readFileSync(0) 标准输入，禁止访问宿主机文件、进程或网络",
+                reason_code="forbidden_js_api",
+            )
+    elif lang == "sql":
+        if _REMOTE_SQL_FORBIDDEN_RE.search(combined):
+            raise RemoteSandboxViolationError(
+                "远程 SQL 教学沙箱仅允许纯内存表查询，禁止 ATTACH/DETACH/PRAGMA/load_extension",
+                reason_code="forbidden_sql_op",
+            )
+
+
+def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
+    user_file = Path(launcher_dir) / "main.py"
+    user_file.write_text(src, encoding="utf-8")
+    forbidden_mods_repr = repr(sorted(_REMOTE_PY_FORBIDDEN_MODULES))
+    wrapper_code = f'''def _make_audit(
+    compiled,
+    user_src_real,
+    stdlib_roots,
+    forbidden_mods,
+    marker,
+    stderr_write,
+    stderr_flush,
+    realpath,
+    abspath,
+    fsdecode,
+    sep,
+    is_nt,
+    write_flags_mask,
+):
+    def _norm(p: str) -> str:
+        return p.lower() if is_nt else p
+
+    user_src_norm = _norm(user_src_real)
+    stdlib_norms = tuple(_norm(sr) for sr in stdlib_roots if sr)
+    blocked_exact = frozenset({{
+        "sys.addaudithook", "sys._getframe", "sys.settrace", "sys.setprofile",
+        "sys.excepthook", "sys.unraisablehook", "compile", "code.__new__",
+        "marshal.loads", "pickle.find_class",
+    }})
+    blocked_prefixes = (
+        "subprocess.", "socket.", "urllib.", "http.client.", "ctypes.",
+        "winreg.", "shutil.", "webbrowser.", "gc.", "sqlite3.", "glob.",
+        "pathlib.", "tempfile.", "os.system", "os.popen", "os.spawn",
+        "os.exec", "os.fork", "os.posix_spawn", "os.startfile", "os.chdir",
+        "os.chmod", "os.chown", "os.link", "os.symlink", "os.remove",
+        "os.unlink", "os.rename", "os.mkdir", "os.rmdir", "os.listdir",
+        "os.scandir", "os.open", "os.putenv", "os.unsetenv", "os.truncate",
+        "os.ftruncate", "os.utime", "os.kill",
+    )
+
+    def _is_under_stdlib(path_real: str) -> bool:
+        p_norm = _norm(path_real)
+        for r_norm in stdlib_norms:
+            if p_norm == r_norm or p_norm.startswith(r_norm + sep):
+                return True
+        return False
+
+    def _deny(reason: str) -> None:
+        stderr_write(f"{{marker}}: {{reason}}\\n")
+        stderr_flush()
+        raise PermissionError(f"{{marker}}: {{reason}}")
+
+    def _kw_audit(event: str, args) -> None:
+        if event == "exec":
+            if not (args and args[0] is compiled):
+                _deny("blocked dynamic exec")
+            return
+        if event in blocked_exact or event.startswith(blocked_prefixes):
+            _deny(f"blocked event {{event}}")
+        if event == "import" and args:
+            top = str(args[0] or "").split(".", 1)[0]
+            if top in forbidden_mods:
+                _deny(f"blocked import {{top}}")
+        if event == "open" and args:
+            target = args[0]
+            mode = str(args[1] if len(args) > 1 and args[1] is not None else "r")
+            flags = args[2] if len(args) > 2 else 0
+            if isinstance(target, int):
+                if target in (0, 1, 2):
+                    return
+                _deny(f"blocked raw fd open {{target}}")
+            if any(ch in mode for ch in ("w", "a", "x", "+")):
+                _deny("blocked write-mode file open")
+            if isinstance(flags, int) and (flags & write_flags_mask):
+                _deny("blocked write-flag file open")
+            try:
+                raw_path = fsdecode(target)
+            except Exception:
+                _deny("blocked non-decodable path")
+            real_p = realpath(abspath(raw_path))
+            if _norm(real_p) == user_src_norm or _is_under_stdlib(real_p):
+                return
+            _deny("blocked file open outside stdlib")
+
+    return _kw_audit
+
+
+def _boot():
+    import builtins as _bi
+    import os as _os
+    import sys as _sys
+
+    user_src_real = _os.path.realpath({str(user_file)!r})
+    stdlib_roots = tuple(
+        _os.path.realpath(p)
+        for p in (_sys.prefix, _sys.base_prefix, getattr(_sys, "exec_prefix", ""), getattr(_sys, "base_exec_prefix", ""))
+        if p
+    )
+    write_flags_mask = (
+        getattr(_os, "O_WRONLY", 1)
+        | getattr(_os, "O_RDWR", 2)
+        | getattr(_os, "O_CREAT", 0)
+        | getattr(_os, "O_TRUNC", 0)
+        | getattr(_os, "O_APPEND", 0)
+    )
+    with open(user_src_real, "r", encoding="utf-8") as fh:
+        code_str = fh.read()
+    code_obj = compile(code_str, "main.py", "exec")
+    audit_fn = _make_audit(
+        code_obj,
+        user_src_real,
+        stdlib_roots,
+        frozenset({forbidden_mods_repr}),
+        {_SANDBOX_VIOLATION_MARKER!r},
+        _sys.stderr.write,
+        _sys.stderr.flush,
+        _os.path.realpath,
+        _os.path.abspath,
+        _os.fsdecode,
+        _os.sep,
+        _os.name == "nt",
+        write_flags_mask,
+    )
+    safe_bi = dict(vars(_bi))
+    safe_bi.pop("breakpoint", None)
+    exec_fn = _bi.exec
+    _sys.setrecursionlimit(500)
+    if hasattr(_sys, "set_int_max_str_digits"):
+        _sys.set_int_max_str_digits(4300)
+    _sys.addaudithook(audit_fn)
+    ns = {{"__name__": "__main__", "__file__": "main.py", "__builtins__": safe_bi}}
+    del _bi, _os, _sys, fh, code_str, user_src_real, stdlib_roots, write_flags_mask, audit_fn, safe_bi
+    globals().clear()
+    exec_fn(code_obj, ns, ns)
+
+
+_boot()
+'''
+    wrapper_path = Path(launcher_dir) / "_kw_py_sandbox.py"
+    wrapper_path.write_text(wrapper_code, encoding="utf-8")
+    return wrapper_path
+
+
+def _write_remote_node_sandbox_files(launcher_dir: str, src: str, ext: str) -> tuple[Path, Path]:
+    src_path = Path(launcher_dir) / f"main{ext}"
+    src_path.write_text(src, encoding="utf-8")
+    guard_code = f'''"use strict";
+const Module = require("module");
+const realFs = require("fs");
+const MARKER = {_SANDBOX_VIOLATION_MARKER!r};
+
+function deny(msg) {{
+  process.stderr.write(MARKER + ": " + msg + "\\n");
+  process.exit(43);
+}}
+
+let stdinCache = null;
+const safeFs = Object.freeze({{
+  readFileSync(fd, enc) {{
+    if (fd !== 0) deny("fs.readFileSync only permits fd 0 (stdin)");
+    if (stdinCache === null) stdinCache = realFs.readFileSync(0);
+    return enc ? stdinCache.toString(typeof enc === "string" ? enc : (enc.encoding || "utf8")) : stdinCache;
+  }},
+}});
+
+const blockedModules = new Set([
+  "child_process", "worker_threads", "cluster", "net", "http", "https", "http2",
+  "dgram", "dns", "tls", "vm", "os", "inspector", "v8", "repl", "perf_hooks",
+  "module", "fs/promises", "async_hooks", "diagnostics_channel", "wasi",
+]);
+
+for (const modName of ["net", "tls", "http", "https", "http2", "dgram", "dns"]) {{
+  try {{
+    const m = require(modName);
+    for (const fn of ["connect", "createConnection", "request", "get", "createSocket", "lookup", "resolve", "createServer"]) {{
+      if (typeof m[fn] === "function") {{
+        m[fn] = () => deny("blocked network API " + modName + "." + fn);
+      }}
+    }}
+    if (m.Socket && m.Socket.prototype) {{
+      m.Socket.prototype.connect = () => deny("blocked net.Socket.connect");
+    }}
+  }} catch {{}}
+}}
+
+const origLoad = Module._load;
+Module._load = function kwGuardedLoad(request, parent, isMain) {{
+  if (isMain) return origLoad.apply(this, arguments);
+  const norm = String(request || "").replace(/^node:/, "");
+  if (norm === "fs") return safeFs;
+  if (blockedModules.has(norm) || norm.startsWith("internal/")) {{
+    deny("blocked module " + norm);
+  }}
+  return origLoad.apply(this, arguments);
+}};
+
+for (const g of ["fetch", "WebSocket", "XMLHttpRequest"]) {{
+  try {{ delete globalThis[g]; }} catch {{}}
+}}
+for (const k of Object.keys(process.env)) {{
+  try {{ delete process.env[k]; }} catch {{}}
+}}
+for (const pfn of ["getBuiltinModule", "binding", "dlopen", "kill", "chdir"]) {{
+  try {{
+    Object.defineProperty(process, pfn, {{
+      value: () => deny("blocked process." + pfn),
+      writable: false,
+      configurable: false,
+    }});
+  }} catch {{}}
+}}
+'''
+    guard_path = Path(launcher_dir) / "_kw_node_guard.cjs"
+    guard_path.write_text(guard_code, encoding="utf-8")
+    return guard_path, src_path
+
+
+def _parse_node_major(version_str: str) -> int:
+    m = re.search(r"v?(\d+)\.", str(version_str or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _run_remote_subproc(
+    cmd: list[str],
+    cwd: str,
+    stdin_text: str = "",
+    timeout_s: float = 2.5,
+    search_path: str = "",
+) -> tuple[int, str, str, bool]:
+    """远程防爆沙箱专用子进程执行：彻底剥离 KW_DATA / KW_VAULT / 宿主用户目录与敏感环境变量，并限制输出上限。"""
+    env = {
+        "PATH": search_path or _augmented_path(),
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+        "USERPROFILE": cwd,
+        "HOME": cwd,
+        "TEMP": cwd,
+        "TMP": cwd,
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+        "PYTHONNOUSERSITE": "1",
+        "KW_SANDBOX": "1",
+    }
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            input=(stdin_text or "").encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+            env=env,
+        )
+        out_txt = _clean_output(proc.stdout, limit=4096)
+        err_txt = _clean_output(proc.stderr, limit=4096)
+        clean_err = err_txt.strip()
+        if (
+            _SANDBOX_VIOLATION_MARKER in clean_err
+            or _SANDBOX_VIOLATION_MARKER in out_txt
+            or any(mk in clean_err for mk in _NODE_PERMISSION_DENIED_MARKERS)
+        ):
+            raise RemoteSandboxViolationError(
+                "远程沙箱运行时检测到越权访问沙箱外文件、动态代码逃逸或系统资源，已强制终止并返回 403",
+                reason_code="runtime_sandbox_violation",
+            )
+        return proc.returncode, out_txt, clean_err, False
+    except subprocess.TimeoutExpired as e:
+        return -1, _clean_output(e.stdout or b"", limit=4096), f"远程沙箱运行超时（超过 {timeout_s:.1f} 秒，已强制终止）", True
+
+
+def _run_remote_sql_sandbox(sql_code: str, setup_sql: str = "", t0: float = 0.0) -> dict[str, Any]:
+    conn = sqlite3.connect(":memory:")
+    deadline = time.perf_counter() + 2.0
+    conn.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 10000)
+
+    def _sql_authorizer(action: int, arg1: Any, arg2: Any, db_name: Any, trigger: Any) -> int:
+        if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_PRAGMA):
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_FUNCTION and str(arg2 or "").lower() == "load_extension":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(_sql_authorizer)
+    try:
+        seed = setup_sql.strip() if setup_sql and setup_sql.strip() else DEFAULT_SQL_SEED
+        conn.executescript(seed)
+        statements = [s.strip() for s in sqlparse_split(sql_code) if s.strip()]
+        out_blocks: list[str] = []
+        last_rows: list[dict[str, Any]] = []
+        cur = conn.cursor()
+        for stmt in statements:
+            cur.execute(stmt)
+            if cur.description:
+                cols = [d[0] for d in cur.description]
+                fetched = cur.fetchmany(50)
+                last_rows = [dict(zip(cols, r)) for r in fetched]
+                header = " | ".join(cols)
+                sep = "-+-".join("-" * max(4, len(c)) for c in cols)
+                body = "\n".join(" | ".join(str(v) for v in r) for r in fetched)
+                out_blocks.append(f"{header}\n{sep}\n{body}" if fetched else f"{header}\n(查询成功，返回 0 行)")
+            else:
+                out_blocks.append(f"语句执行成功（影响行数: {max(0, cur.rowcount)}）")
+        conn.commit()
+        return {
+            "ok": True,
+            "stage": "run",
+            "language": "sql",
+            "runtime_version": f"SQLite {sqlite3.sqlite_version}",
+            "sandbox_mode": "remote_hardened",
+            "exit_code": 0,
+            "stdout": "\n\n".join(out_blocks)[:4096],
+            "stderr": "",
+            "sql_rows": last_rows,
+            "duration_ms": int((time.perf_counter() - t0) * 1000),
+        }
+    except sqlite3.DatabaseError as e:
+        msg = str(e)
+        if "not authorized" in msg.lower():
+            raise RemoteSandboxViolationError(
+                f"远程 SQL 沙箱拦截越权操作：{msg}",
+                reason_code="sql_authorizer_denied",
+            ) from None
+        return {
+            "ok": False,
+            "stage": "sql_error",
+            "language": "sql",
+            "runtime_version": f"SQLite {sqlite3.sqlite_version}",
+            "sandbox_mode": "remote_hardened",
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": f"SQL 执行错误：{msg}",
+            "duration_ms": int((time.perf_counter() - t0) * 1000),
+        }
+    finally:
+        conn.close()
+
+
+def _strip_sandbox_dirs(text: str, *dirs: str) -> str:
+    out = text
+    for d in dirs:
+        if d:
+            out = out.replace(d + os.sep, "").replace(d + "/", "")
+    return out
+
+
+def run_remote_code_sandbox(
+    language: str,
+    code: str,
+    stdin_text: str = "",
+    test_cases: list[dict[str, Any]] | None = None,
+    setup_sql: str = "",
+) -> dict[str, Any]:
+    """配对远程终端专用防爆教学代码沙箱：
+    - 仅放行具备强运行时隔离的教学语言白名单（Python / JavaScript / TypeScript / SQL）；
+    - Python 使用不可撤销闭包 sys.addaudithook + 独立启动器目录 + 零写入权限；
+    - JS/TS 使用 Node C++ `--permission` + `--disallow-code-generation-from-strings` + 预载模块网络拦截守卫；
+    - SQL 使用纯内存 SQLite + Authorizer；
+    - 任何逃逸/越权尝试一律抛出 RemoteSandboxViolationError（由 API 映射为 HTTP 403）。
+    """
+    t0 = time.perf_counter()
+    raw_lang = (language or "").strip().lower()
+    raw_lang = LANG_ALIASES.get(raw_lang, raw_lang)
+    src = (code or "").replace("\r\n", "\n").strip()
+    lang = raw_lang if raw_lang else detect_lang_from_path("", src)
+
+    _validate_remote_source(lang, src, setup_sql=setup_sql)
+
+    if not src:
+        return {
+            "ok": False,
+            "stage": "validate",
+            "language": lang,
+            "sandbox_mode": "remote_hardened",
+            "stdout": "",
+            "stderr": "代码内容为空，请先输入代码。",
+            "duration_ms": 0,
+        }
+
+    if lang == "sql":
+        return _run_remote_sql_sandbox(src, setup_sql=setup_sql, t0=t0)
+
+    rt_report = detect_installed_runtimes()
+    rt = rt_report["_by_id"].get("javascript" if lang == "typescript" else lang)
+    spath = rt_report["_search_path"]
+    if not rt or not rt.get("available"):
+        label = rt["label"] if rt else lang
+        return {
+            "ok": False,
+            "stage": "runtime_missing",
+            "language": lang,
+            "sandbox_mode": "remote_hardened",
+            "stdout": "",
+            "stderr": f"宿主机尚未检测到 {label} 安全沙箱运行环境。",
+            "duration_ms": int((time.perf_counter() - t0) * 1000),
+        }
+
+    with tempfile.TemporaryDirectory(prefix="kw_remote_lnch_") as launcher_dir:
+        binary = rt["binary"]
+        exec_cmd: list[str] = []
+        runtime_ver = rt.get("version") or ""
+
+        if lang == "python":
+            try:
+                ast.parse(src, filename="main.py")
+            except SyntaxError as e:
+                ms = int((time.perf_counter() - t0) * 1000)
+                err_msg = f"第 {e.lineno} 行语法错误：{e.msg}\n  {e.text.strip() if e.text else ''}"
+                return {
+                    "ok": False,
+                    "stage": "syntax",
+                    "language": lang,
+                    "sandbox_mode": "remote_hardened",
+                    "stdout": "",
+                    "stderr": err_msg.strip(),
+                    "duration_ms": ms,
+                }
+            wrapper = _write_remote_python_wrapper(launcher_dir, src)
+            exec_cmd = [binary, "-I", "-B", str(wrapper)]
+
+        elif lang in ("javascript", "typescript"):
+            node_major = _parse_node_major(runtime_ver)
+            if node_major < 22:
+                raise RemoteSandboxViolationError(
+                    f"宿主机 Node.js 版本（{runtime_ver or '未知'}）低于 22，无法启用 --permission 防爆沙箱，已默认拒绝",
+                    reason_code="unsafe_node_version",
+                )
+            ext = ".ts" if lang == "typescript" else ".js"
+            guard_path, src_path = _write_remote_node_sandbox_files(launcher_dir, src, ext)
+            exec_cmd = [
+                binary,
+                "--permission",
+                "--disallow-code-generation-from-strings",
+                *(["--experimental-strip-types", "--no-warnings"] if lang == "typescript" else []),
+                f"--allow-fs-read={guard_path}",
+                f"--allow-fs-read={src_path}",
+                "--require",
+                str(guard_path),
+                str(src_path),
+            ]
+            if lang == "typescript":
+                runtime_ver = f"{runtime_ver} (原生 TypeScript)"
+
+        cases = [c for c in (test_cases or []) if isinstance(c, dict)]
+        if cases:
+            results = []
+            all_passed = True
+            first_err = ""
+            for idx, tc in enumerate(cases[:8]):
+                tc_in = str(tc.get("input") or "")[:4000]
+                expected = str(tc.get("expected") or "").strip()
+                with tempfile.TemporaryDirectory(prefix="kw_remote_case_") as case_cwd:
+                    rc, out, err, timed_out = _run_remote_subproc(
+                        exec_cmd, cwd=case_cwd, stdin_text=tc_in, timeout_s=2.5, search_path=spath
+                    )
+                    clean_err = _strip_sandbox_dirs(err, case_cwd, launcher_dir)
+                actual = out.strip()
+                passed = (rc == 0) and (not timed_out) and (actual == expected if expected else True)
+                if not passed:
+                    all_passed = False
+                    if clean_err and not first_err:
+                        first_err = clean_err
+                results.append({
+                    "index": idx + 1,
+                    "input": tc_in,
+                    "expected": expected,
+                    "actual": actual,
+                    "stderr": clean_err,
+                    "passed": passed,
+                })
+            return {
+                "ok": all_passed,
+                "stage": "test",
+                "language": lang,
+                "runtime_version": runtime_ver,
+                "sandbox_mode": "remote_hardened",
+                "stdout": "\n".join(
+                    f"用例 #{r['index']}: {'通过 ✓' if r['passed'] else '未通过 ✕'} | 输出: {r['actual'] or '(空)'}"
+                    + (f" | 期望: {r['expected']}" if r["expected"] and not r["passed"] else "")
+                    for r in results
+                ),
+                "stderr": first_err,
+                "test_results": results,
+                "duration_ms": int((time.perf_counter() - t0) * 1000),
+            }
+
+        with tempfile.TemporaryDirectory(prefix="kw_remote_sb_") as work_dir:
+            rc, out, err, timed_out = _run_remote_subproc(
+                exec_cmd, cwd=work_dir, stdin_text=stdin_text, timeout_s=2.5, search_path=spath
+            )
+            clean_out = _strip_sandbox_dirs(out, work_dir, launcher_dir)
+            clean_err = _strip_sandbox_dirs(err, work_dir, launcher_dir)
+        return {
+            "ok": rc == 0 and not timed_out,
+            "stage": "run",
+            "language": lang,
+            "runtime_version": runtime_ver,
+            "sandbox_mode": "remote_hardened",
+            "exit_code": rc,
+            "timed_out": timed_out,
+            "stdout": clean_out,
+            "stderr": clean_err,
+            "duration_ms": int((time.perf_counter() - t0) * 1000),
+        }

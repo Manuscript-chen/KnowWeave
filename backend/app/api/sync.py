@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import posixpath
 import re
 import secrets
@@ -22,14 +23,16 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from .. import db, mdns_discovery, net_guard, sync_crypto
+from .. import config, db, mdns_discovery, net_guard, sync_crypto
+from ..graph import graph as graph_mod
 from ..learn import exercises, fsrs, learner, planner
 from ..providers import registry
 from ..rag import kb as kb_mod
 from ..vault import store
 
+log = logging.getLogger("kw.sync")
 router = APIRouter(prefix="/api/sync", tags=["sync"])
 
 
@@ -401,6 +404,10 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
     flags = net_guard.get_privacy_flags()
     private_vault = flags["private_vault"]
     all_notes = store.list_notes()
+    notes_db_meta = {
+        r["path"]: r
+        for r in db.q("SELECT path, updated, hash, mtime FROM notes")
+    }
     notes_out: list[dict[str, Any]] = []
     for meta in all_notes:
         if _is_sync_private_note_path(meta.get("path")):
@@ -409,7 +416,14 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
         if not full:
             continue
         content = full.get("content") or ""
-        h = (meta.get("hash") or _sha256_text(content))[:16]
+        sha256_full = str(full.get("sha256") or hashlib.sha256(content.encode("utf-8")).hexdigest())
+        h = sha256_full[:16]
+        dbm = notes_db_meta.get(meta["path"]) or {}
+        mtime_val = float(full.get("mtime") or dbm.get("mtime") or 0.0)
+        upd_iso = _normalize_utc_iso(
+            dbm.get("updated") or (datetime.fromtimestamp(mtime_val, timezone.utc).isoformat(timespec="seconds") if mtime_val > 0 else ""),
+            fallback_now=True,
+        )
         parts = meta["path"].split("/")
         folder = parts[0] if len(parts) > 1 else "根目录"
         notes_out.append({
@@ -419,8 +433,10 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
             "is_memory": meta["path"].startswith("_memories/"),
             "content": content,
             "body": full.get("body") or content,
+            "sha256": sha256_full,
             "hash": h,
-            "updated": meta.get("updated") or "",
+            "mtime": mtime_val,
+            "updated": upd_iso,
             "size": len(content.encode("utf-8")),
         })
 
@@ -488,7 +504,7 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
     chat_sessions_out: list[dict[str, Any]] = []
     try:
         sess_rows = db.q(
-            "SELECT id, title, mode, topic, summary, created, updated, archived, pinned "
+            "SELECT id, title, mode, topic, summary, meta, created, updated, archived, pinned "
             "FROM sessions WHERE COALESCE(archived, 0)=0 ORDER BY updated DESC LIMIT 30"
         )
         for sr in sess_rows:
@@ -498,12 +514,13 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
                 "ORDER BY created ASC LIMIT 60",
                 (sr["id"],),
             )
-            chat_sessions_out.append({
+            sr_meta = config.loads(sr.get("meta"), None) if isinstance(sr.get("meta"), str) else sr.get("meta")
+            sess_item: dict[str, Any] = {
                 "id": sr["id"],
                 "title": sr.get("title") or "新对话",
                 "mode": sr.get("mode") or "chat",
                 "topic": sr.get("topic") or "",
-                "summary": (sr.get("summary") or "")[:1500],
+                "summary": (sr.get("summary") or "")[:4000],
                 "created": sr.get("created") or "",
                 "updated": sr.get("updated") or "",
                 "pinned": int(sr.get("pinned") or 0),
@@ -516,7 +533,10 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
                     }
                     for mr in msg_rows
                 ],
-            })
+            }
+            if isinstance(sr_meta, dict) and sr_meta:
+                sess_item["meta"] = sr_meta
+            chat_sessions_out.append(sess_item)
     except Exception:  # noqa: BLE001
         pass
 
@@ -562,16 +582,22 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
         adaptive_out = learner.build_adaptive_home_blueprint()
     except Exception:  # noqa: BLE001
         adaptive_out = None
-    sprint_cfg_out = db.get_setting("sprint_config", {}) or {}
+    sprint_legacy = db.get_setting("sprint_config", {}) or {}
+    sprint_saved = db.get_setting("learn_sprint_config", {}) or {}
+    sprint_cfg_out = {
+        **(sprint_legacy if isinstance(sprint_legacy, dict) else {}),
+        **(sprint_saved if isinstance(sprint_saved, dict) else {}),
+    }
 
     # 导出轻量知识网节点与关联（剥离二进制 embedding 向量，补齐 source_kind 与 subjects 以便手机离线完整展示知识网）
     graph_nodes_out: list[dict[str, Any]] = []
     graph_edges_out: list[dict[str, Any]] = []
     graph_subjects_out: list[str] = []
+    concept_events_out: list[dict[str, Any]] = []
     try:
         graph_nodes_out = [
             gn for gn in db.q(
-                "SELECT id, name, subject, kind, summary, status, mastery, importance, note_path, created, updated "
+                "SELECT id, name, subject, kind, summary, aliases, status, mastery, importance, note_path, created, updated "
                 "FROM concepts ORDER BY updated DESC LIMIT 600"
             )
             if not (gn.get("note_path") and _is_sync_private_note_path(gn.get("note_path")))
@@ -583,8 +609,12 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
         }
         subj_set: set[str] = set()
         kept_node_ids: set[str] = set()
+        node_meta_by_id: dict[str, dict[str, Any]] = {}
         for gn in graph_nodes_out:
-            kept_node_ids.add(str(gn.get("id") or ""))
+            cid = str(gn.get("id") or "")
+            kept_node_ids.add(cid)
+            node_meta_by_id[cid] = gn
+            gn["aliases"] = config.loads(gn.get("aliases"), []) if isinstance(gn.get("aliases"), str) else list(gn.get("aliases") or [])
             if gn.get("note_path"):
                 gn["source_kind"] = "note"
             else:
@@ -605,8 +635,64 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
             )
             if str(ge.get("src") or "") in kept_node_ids and str(ge.get("dst") or "") in kept_node_ids
         ]
+        for ev in db.q(
+            "SELECT id, concept_id, event_type, payload, created "
+            "FROM concept_behavior_events ORDER BY created ASC, rowid ASC LIMIT 10000"
+        ):
+            ev_cid = str(ev.get("concept_id") or "")
+            if ev_cid not in kept_node_ids:
+                continue
+            nmeta = node_meta_by_id.get(ev_cid) or {}
+            concept_events_out.append({
+                "id": str(ev["id"]),
+                "concept_id": ev_cid,
+                "concept_name": str(nmeta.get("name") or ""),
+                "concept_subject": nmeta.get("subject"),
+                "event_type": str(ev.get("event_type") or ""),
+                "payload": config.loads(ev.get("payload"), {}) or {},
+                "created": _normalize_utc_iso(ev.get("created")),
+            })
     except Exception:  # noqa: BLE001
         pass
+
+    attempts_out = [
+        {
+            "id": str(r["id"]),
+            "question_id": r.get("question_id"),
+            "session_id": r.get("session_id"),
+            "answer": r.get("answer") or "",
+            "correct": int(r.get("correct") or 0),
+            "score": float(r.get("score") or 0.0),
+            "feedback": r.get("feedback") or "",
+            "cause": r.get("cause") or "",
+            "created": _normalize_utc_iso(r.get("created")),
+        }
+        for r in db.q(
+            "SELECT id, question_id, session_id, answer, correct, score, feedback, cause, created "
+            "FROM attempts ORDER BY created ASC, rowid ASC LIMIT 5000"
+        )
+    ]
+    review_logs_out = [
+        {
+            "id": str(r["id"]),
+            "card_id": str(r.get("card_id") or ""),
+            "rating": int(r.get("rating") or 3),
+            "elapsed_days": float(r.get("elapsed_days") or 0.0),
+            "created": _normalize_utc_iso(r.get("created")),
+        }
+        for r in db.q(
+            "SELECT id, card_id, rating, elapsed_days, created "
+            "FROM review_logs ORDER BY created ASC, rowid ASC LIMIT 5000"
+        )
+    ]
+    plans_out = [
+        {
+            "date": str(r["date"]),
+            "payload": config.loads(r.get("payload"), {}) or {},
+            "created": _normalize_utc_iso(r.get("created")),
+        }
+        for r in db.q("SELECT date, payload, created FROM plans ORDER BY date DESC LIMIT 90")
+    ]
 
     now = db.now()
     return {
@@ -627,11 +713,13 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
             "edges": graph_edges_out,
             "links": graph_edges_out,
             "subjects": graph_subjects_out,
+            "concept_behavior_events": concept_events_out,
         },
         "learn": {
             "profile": prof_data,
             "goals": planner.list_goals(),
             "plan": daily_plan_out,
+            "plans": plans_out,
             "recommendations": recs_out,
             "parking": parking_out,
             "report": report_out,
@@ -639,21 +727,73 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
             "adaptive_home": adaptive_out,
             "question_sets": exercises.list_sets(),
             "questions": exercises.list_questions(),
+            "attempts": attempts_out,
             "wrong_book": exercises.wrong_book(include_graduated=False),
             "cards": db.q("SELECT * FROM review_cards ORDER BY due LIMIT 2000"),
+            "review_logs": review_logs_out,
         },
     }
 
 
-def _merge_notes_into_store(push_notes: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+_CONFLICT_FILE_RE = re.compile(
+    r"^(?P<stem>.+)\.conflict-(?:(?P<device>[A-Za-z0-9_-]+)-)?(?P<ts>\d{8}-\d{6})(?:-\d+)?\.md$",
+    re.IGNORECASE,
+)
+
+
+def _safe_conflict_device_slug(raw_name: str | None, fallback: str = "peer") -> str:
+    cleaned = sync_crypto.sanitize_no_lan_ip(raw_name or "")
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", cleaned).strip("-_").lower()
+    if not slug:
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "-", fallback).strip("-_").lower() or "peer"
+    return slug[:24]
+
+
+def _build_conflict_copy_path(note_path: str, device_label: str, stamp: str | None = None, *, fallback_device: str = "peer") -> str:
+    stem = note_path[:-3] if note_path.lower().endswith(".md") else note_path
+    safe_dev = _safe_conflict_device_slug(device_label, fallback=fallback_device)
+    ts = stamp or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    cand = f"{stem}.conflict-{safe_dev}-{ts}.md"
+    idx = 2
+    while store.read_note(cand) is not None and idx <= 50:
+        cand = f"{stem}.conflict-{safe_dev}-{ts}-{idx}.md"
+        idx += 1
+    return cand
+
+
+def _resolve_note_server_dt(existing: dict[str, Any], db_row: dict[str, Any] | None) -> datetime | None:
+    st_mtime = float(existing.get("mtime") or 0.0)
+    row_mtime = float((db_row or {}).get("mtime") or 0.0)
+    file_dt = datetime.fromtimestamp(st_mtime, timezone.utc) if st_mtime > 0 else None
+    row_upd_dt = _parse_utc_dt_safe((db_row or {}).get("updated"))
+    if file_dt is not None and row_mtime > 0 and abs(st_mtime - row_mtime) > 1.0:
+        return file_dt
+    if row_upd_dt is not None and file_dt is not None and abs((row_upd_dt - file_dt).total_seconds()) > 2.0:
+        return row_upd_dt
+    return file_dt or row_upd_dt
+
+
+def _merge_notes_into_store(
+    push_notes: list[dict[str, Any]],
+    *,
+    peer_device_name: str = "",
+    peer_device_id: str = "",
+    allow_implicit_conflict: bool = False,
+    skip_older_snapshot: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     applied: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
+    host_label = sync_crypto.sanitize_friendly_device_name() or "desktop"
 
     for item in push_notes:
         path = str(item.get("path") or "").strip()
         content = str(item.get("content") or "")
-        base_hash = str(item.get("base_hash") or "")
-        cli_ts = str(item.get("updated_at") or item.get("updated") or "")
+        base_sha256 = str(item.get("base_sha256") or "").strip()
+        base_hash = str(item.get("base_hash") or "").strip()
+        base_mtime = item.get("base_mtime")
+        base_updated = str(item.get("base_updated") or "").strip()
+        cli_ts = str(item.get("updated_at") or item.get("updated") or "").strip()
+        item_dev = str(item.get("device_name") or peer_device_name or peer_device_id or "mobile").strip()
         if not path or ".conflict-" in path.lower() or _is_sync_private_note_path(path):
             continue
         existing = None
@@ -664,47 +804,88 @@ def _merge_notes_into_store(push_notes: list[dict[str, Any]]) -> tuple[list[dict
 
         if existing is None:
             saved = store.write_note(path, content, origin="account_sync")
-            applied.append({"path": saved["path"], "action": "created", "hash": (saved.get("hash") or "")[:16]})
+            saved_sha = str(saved.get("sha256") or _sha256_text(content))
+            applied.append({"path": saved["path"], "action": "created", "hash": saved_sha[:16], "sha256": saved_sha})
             continue
 
         cur_content = existing.get("content") or ""
-        cur_hash = (existing.get("hash") or _sha256_text(cur_content))[:16]
         if content == cur_content:
             continue
 
-        if base_hash and base_hash != cur_hash:
-            srv_ts = existing.get("updated") or ""
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-            stem = path[:-3] if path.lower().endswith(".md") else path
-            conflict_path = f"{stem}.conflict-{stamp}.md"
+        db_row = db.q1("SELECT updated, hash, mtime FROM notes WHERE path=?", (existing["path"],))
+        cur_sha256 = str(existing.get("sha256") or hashlib.sha256(cur_content.encode("utf-8")).hexdigest())
+        cur_hash16 = cur_sha256[:16]
+        cur_sha1 = str((db_row or {}).get("hash") or "")
+        cur_mtime = float(existing.get("mtime") or 0.0)
+        srv_dt = _resolve_note_server_dt(existing, db_row)
+        cli_dt = _parse_utc_dt_safe(cli_ts)
+        if cli_dt is None and item.get("mtime") is not None:
+            try:
+                cli_dt = datetime.fromtimestamp(float(item["mtime"]), timezone.utc)
+            except (TypeError, ValueError):
+                cli_dt = None
 
-            if cli_ts and srv_ts and cli_ts < srv_ts:
+        if skip_older_snapshot:
+            if cli_dt is None or srv_dt is None or cli_dt <= srv_dt:
+                continue
+
+        hash_mismatch = (
+            (bool(base_sha256) and base_sha256 != cur_sha256)
+            or (bool(base_hash) and base_hash not in (cur_hash16, cur_sha256, cur_sha1))
+        )
+        mtime_mismatch = False
+        if base_mtime is not None and cur_mtime > 0:
+            try:
+                mtime_mismatch = abs(float(base_mtime) - cur_mtime) > 1.0
+            except (TypeError, ValueError):
+                mtime_mismatch = False
+        upd_mismatch = False
+        if base_updated and srv_dt is not None:
+            b_dt = _parse_utc_dt_safe(base_updated)
+            if b_dt is not None and abs((b_dt - srv_dt).total_seconds()) > 1.0:
+                upd_mismatch = True
+
+        has_base = bool(base_sha256 or base_hash or base_updated or base_mtime is not None)
+        implicit_conflict = allow_implicit_conflict and not has_base
+
+        if hash_mismatch or mtime_mismatch or upd_mismatch or implicit_conflict:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+            if cli_dt is not None and srv_dt is not None and cli_dt < srv_dt:
+                conflict_path = _build_conflict_copy_path(path, item_dev, stamp, fallback_device="mobile")
                 store.write_note(conflict_path, content, origin="sync_conflict")
                 conflicts.append({
-                    "id": f"cf_{_sha256_text(path + stamp)[:10]}",
+                    "id": f"cf_{_sha256_text(path + conflict_path)[:10]}",
                     "path": path,
                     "conflict_copy": conflict_path,
+                    "device": _safe_conflict_device_slug(item_dev, fallback="mobile"),
+                    "timestamp": stamp,
                     "winner": "server",
                     "local_content": cur_content,
                     "remote_content": content,
-                    "reason": "主机版本修改时间更新，另一端版本已保留为冲突副本，可随时选择四项冲突策略",
+                    "reason": "当前主稿修改时间更新，另一端版本已完整保留为同目录冲突备份副本（不污染公用索引）",
                 })
             else:
+                conflict_path = _build_conflict_copy_path(path, host_label, stamp, fallback_device="desktop")
                 store.write_note(conflict_path, cur_content, origin="sync_conflict")
                 saved = store.write_note(path, content, origin="account_sync")
-                applied.append({"path": saved["path"], "action": "updated", "hash": (saved.get("hash") or "")[:16]})
+                saved_sha = str(saved.get("sha256") or _sha256_text(content))
+                applied.append({"path": saved["path"], "action": "updated", "hash": saved_sha[:16], "sha256": saved_sha})
                 conflicts.append({
-                    "id": f"cf_{_sha256_text(path + stamp)[:10]}",
+                    "id": f"cf_{_sha256_text(path + conflict_path)[:10]}",
                     "path": path,
                     "conflict_copy": conflict_path,
+                    "device": _safe_conflict_device_slug(host_label, fallback="desktop"),
+                    "timestamp": stamp,
                     "winner": "client",
                     "local_content": content,
                     "remote_content": cur_content,
-                    "reason": "当前推送版本修改时间更新，原版本已保留为冲突副本，可随时选择四项冲突策略",
+                    "reason": "推送版本修改时间更新并已升为主稿，原主稿已完整保留为同目录冲突备份副本（不污染公用索引）",
                 })
         else:
             saved = store.write_note(path, content, origin="account_sync")
-            applied.append({"path": saved["path"], "action": "updated", "hash": (saved.get("hash") or "")[:16]})
+            saved_sha = str(saved.get("sha256") or _sha256_text(content))
+            applied.append({"path": saved["path"], "action": "updated", "hash": saved_sha[:16], "sha256": saved_sha})
 
     return applied, conflicts
 
@@ -737,10 +918,163 @@ def _merge_deleted_notes_into_store(deleted_notes: list[dict[str, Any]]) -> list
     return applied
 
 
-def _merge_card_reviews(card_reviews: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """幂等回放移动端离线闪卡复习记录（仅当复习时间晚于本机 last_review 时执行）。"""
+def _normalize_utc_iso(raw_ts: Any, fallback_now: bool = True) -> str:
+    """将任意 ISO 时间戳统一规整为 UTC `+00:00` 秒级字符串，确保 SQLite 字典序即真实时间序。"""
+    if raw_ts is not None and str(raw_ts).strip():
+        dt = config.parse_utc_dt(str(raw_ts).strip())
+        if dt is not None:
+            return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return db.now() if fallback_now else ""
+
+
+def _parse_utc_dt_safe(raw_ts: Any) -> datetime | None:
+    if raw_ts is None:
+        return None
+    s = str(raw_ts).strip()
+    if not s:
+        return None
+    return config.parse_utc_dt(s)
+
+
+def _merge_attempts(incoming_attempts: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """无损并集合并做题流水（attempts）：按主键 id 或内容摘要幂等去重，绝不覆盖或丢弃任一端记录。"""
     applied: list[dict[str, Any]] = []
-    for item in card_reviews or []:
+    for item in incoming_attempts or []:
+        if not isinstance(item, dict):
+            continue
+        qid = str(item.get("question_id") or "").strip()
+        if not qid:
+            continue
+        created = _normalize_utc_iso(item.get("created"))
+        answer = str(item.get("answer") or "")
+        sess_id = item.get("session_id")
+        aid = str(item.get("id") or "").strip()
+        if not aid:
+            sess_key = str(sess_id or "")
+            aid = f"att_{_sha256_text(f'{qid}|{sess_key}|{answer}|{created}')[:12]}"
+        if db.q1("SELECT id FROM attempts WHERE id=?", (aid,)):
+            continue
+        try:
+            correct_v = 1 if item.get("correct") else 0
+            score_raw = item.get("score")
+            score_v = float(score_raw) if score_raw is not None else float(correct_v)
+            db.insert(
+                "attempts",
+                {
+                    "id": aid,
+                    "question_id": qid,
+                    "session_id": str(sess_id) if sess_id is not None else None,
+                    "answer": answer[:8000],
+                    "correct": correct_v,
+                    "score": score_v,
+                    "feedback": str(item.get("feedback") or "")[:4000],
+                    "cause": str(item.get("cause") or "")[:120],
+                    "created": created,
+                },
+            )
+            applied.append({"attempt_id": aid, "question_id": qid, "action": "attempt_merged"})
+        except Exception:  # noqa: BLE001
+            log.warning("Failed to merge attempt %s for question %s", aid, qid, exc_info=True)
+    return applied
+
+
+def _recompute_card_fsrs_from_logs(card_id: str, newly_inserted: int) -> None:
+    """按完整 review_logs 时间序确定性重算/推进 FSRS 复习卡状态，保证双端离线交错复习后完全收敛。"""
+    card = fsrs.get_card(card_id)
+    if not card or newly_inserted <= 0:
+        return
+    raw_logs = db.q(
+        "SELECT id, rating, created FROM review_logs WHERE card_id=? ORDER BY created ASC, id ASC",
+        (card_id,),
+    )
+    if not raw_logs:
+        return
+
+    parsed_logs: list[tuple[datetime, str, int]] = []
+    for r in raw_logs:
+        try:
+            rating = int(r.get("rating") or 0)
+        except (TypeError, ValueError):
+            continue
+        if rating not in (1, 2, 3, 4):
+            continue
+        dt = _parse_utc_dt_safe(r.get("created")) or datetime.now(timezone.utc)
+        parsed_logs.append((dt, str(r["id"]), rating))
+    if not parsed_logs:
+        return
+    parsed_logs.sort(key=lambda x: (x[0], x[1]))
+
+    prev_reps = int(card.get("reps") or 0)
+    if len(parsed_logs) >= prev_reps:
+        sim = {
+            "state": "new",
+            "stability": 0.0,
+            "difficulty": 0.0,
+            "last_review": None,
+            "reps": 0,
+            "lapses": 0,
+            "due": card.get("created") or db.now(),
+        }
+        for dt, _lid, rating in parsed_logs:
+            res = fsrs._schedule(sim, dt)[rating]
+            sim["lapses"] = int(sim["lapses"]) + (1 if rating == 1 and sim["state"] == "review" else 0)
+            sim["reps"] = int(sim["reps"]) + 1
+            sim["stability"] = res["stability"]
+            sim["difficulty"] = res["difficulty"]
+            sim["due"] = res["due"]
+            sim["state"] = res["state"]
+            sim["last_review"] = fsrs._iso(dt)
+        db.update(
+            "review_cards",
+            "id",
+            card_id,
+            {
+                "stability": sim["stability"],
+                "difficulty": sim["difficulty"],
+                "due": sim["due"],
+                "state": sim["state"],
+                "last_review": sim["last_review"],
+                "reps": sim["reps"],
+                "lapses": sim["lapses"],
+            },
+        )
+        return
+
+    # 兼容历史仅同步卡片快照而缺失早期 review_logs 的场景：累加 reps 并推进晚于 prev_last 的记录
+    sim = dict(card)
+    prev_last = _parse_utc_dt_safe(card.get("last_review"))
+    sim["reps"] = prev_reps + newly_inserted
+    for dt, _lid, rating in parsed_logs:
+        if prev_last is not None and dt <= prev_last:
+            continue
+        res = fsrs._schedule(sim, dt)[rating]
+        sim["lapses"] = int(sim.get("lapses") or 0) + (1 if rating == 1 and sim.get("state") == "review" else 0)
+        sim["stability"] = res["stability"]
+        sim["difficulty"] = res["difficulty"]
+        sim["due"] = res["due"]
+        sim["state"] = res["state"]
+        sim["last_review"] = fsrs._iso(dt)
+    db.update(
+        "review_cards",
+        "id",
+        card_id,
+        {
+            "stability": sim["stability"],
+            "difficulty": sim["difficulty"],
+            "due": sim["due"],
+            "state": sim["state"],
+            "last_review": sim["last_review"],
+            "reps": sim["reps"],
+            "lapses": sim["lapses"],
+        },
+    )
+
+
+def _merge_review_logs(incoming_logs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """无损并集合并闪卡复习流水（review_logs）：保留所有时间点的复习记录，并重算受影响卡片 FSRS 状态。"""
+    applied: list[dict[str, Any]] = []
+    affected_cards: dict[str, int] = {}
+    for item in incoming_logs or []:
         if not isinstance(item, dict):
             continue
         cid = str(item.get("card_id") or "").strip()
@@ -748,24 +1082,426 @@ def _merge_card_reviews(card_reviews: list[dict[str, Any]]) -> list[dict[str, An
             rating = int(item.get("rating") or 0)
         except (TypeError, ValueError):
             continue
-        rev_ts = str(item.get("reviewed_at") or "").strip()
         if not cid or rating not in (1, 2, 3, 4):
             continue
-        row = db.q1("SELECT id, last_review FROM review_cards WHERE id=?", (cid,))
-        if not row:
-            continue
-        prev_ts = str(row.get("last_review") or "")
-        if prev_ts and rev_ts and rev_ts <= prev_ts:
-            continue
+        created = _normalize_utc_iso(item.get("created") or item.get("reviewed_at"))
+        rid = str(item.get("id") or "").strip()
+        if rid:
+            if db.q1("SELECT id FROM review_logs WHERE id=?", (rid,)):
+                continue
+        else:
+            if db.q1(
+                "SELECT id FROM review_logs WHERE card_id=? AND rating=? AND created=?",
+                (cid, rating, created),
+            ):
+                continue
+            rid = f"rl_{_sha256_text(f'{cid}|{rating}|{created}')[:12]}"
+            if db.q1("SELECT id FROM review_logs WHERE id=?", (rid,)):
+                continue
         try:
-            now_dt = datetime.fromisoformat(rev_ts.replace("Z", "+00:00")) if rev_ts else datetime.now(timezone.utc)
+            elapsed = float(item.get("elapsed_days") or 0.0)
+        except (TypeError, ValueError):
+            elapsed = 0.0
+        try:
+            db.insert(
+                "review_logs",
+                {
+                    "id": rid,
+                    "card_id": cid,
+                    "rating": rating,
+                    "elapsed_days": max(0.0, elapsed),
+                    "created": created,
+                },
+            )
+            affected_cards[cid] = affected_cards.get(cid, 0) + 1
+            applied.append({"review_log_id": rid, "card_id": cid, "rating": rating, "action": "review_log_merged"})
         except Exception:  # noqa: BLE001
-            now_dt = datetime.now(timezone.utc)
+            log.warning("Failed to merge review_log %s for card %s", rid, cid, exc_info=True)
+
+    for cid, cnt in affected_cards.items():
         try:
-            fsrs.review(cid, rating, now=now_dt)
-            applied.append({"card_id": cid, "action": "card_reviewed", "rating": rating})
+            _recompute_card_fsrs_from_logs(cid, cnt)
+        except Exception:  # noqa: BLE001
+            log.warning("Failed to recompute FSRS state for card %s", cid, exc_info=True)
+    return applied
+
+
+def _merge_card_reviews(card_reviews: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """无损合并移动端离线闪卡复习记录（兼容 card_reviews 负载，绝不丢弃早于本机 last_review 的离线复习）。"""
+    normalized = [
+        {
+            "id": item.get("id") or "",
+            "card_id": item.get("card_id"),
+            "rating": item.get("rating"),
+            "elapsed_days": item.get("elapsed_days", 0.0),
+            "created": item.get("reviewed_at") or item.get("created") or "",
+        }
+        for item in (card_reviews or [])
+        if isinstance(item, dict)
+    ]
+    return _merge_review_logs(normalized)
+
+
+def _merge_graph_nodes_and_edges(graph_in: dict[str, Any] | None) -> dict[str, str]:
+    """幂等合并非私密知识网概念与关系，返回 incoming_concept_id -> local_concept_id 映射表。"""
+    remap: dict[str, str] = {}
+    if not isinstance(graph_in, dict):
+        return remap
+    for node in graph_in.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        inc_id = str(node.get("id") or "").strip()
+        name = str(node.get("name") or "").strip()
+        subject = node.get("subject")
+        note_path = node.get("note_path")
+        if note_path and _is_sync_private_note_path(str(note_path)):
+            continue
+        if inc_id and db.q1("SELECT id FROM concepts WHERE id=?", (inc_id,)):
+            remap[inc_id] = inc_id
+            continue
+        if name:
+            hit = graph_mod.find_concept(name, subject)
+            if hit:
+                if inc_id:
+                    remap[inc_id] = hit["id"]
+                continue
+        if not name:
+            continue
+        cid = inc_id or db.new_id()
+        now_iso = db.now()
+        aliases_raw = node.get("aliases")
+        aliases_json = config.dumps(aliases_raw) if isinstance(aliases_raw, list) else (str(aliases_raw) if isinstance(aliases_raw, str) else "[]")
+        try:
+            db.insert(
+                "concepts",
+                {
+                    "id": cid,
+                    "name": name[:200],
+                    "subject": str(subject).strip()[:100] if subject else None,
+                    "kind": str(node.get("kind") or "concept") if str(node.get("kind") or "concept") in graph_mod.KINDS else "concept",
+                    "summary": str(node.get("summary") or "").strip() or None,
+                    "aliases": aliases_json,
+                    "embedding": None,
+                    "status": str(node.get("status") or "new") if str(node.get("status") or "new") in graph_mod.STATUSES else "new",
+                    "mastery": max(0.0, min(1.0, float(node.get("mastery") or 0.0))),
+                    "importance": max(0.0, min(1.0, float(node.get("importance") or 0.0))),
+                    "note_path": str(note_path).strip() if note_path else None,
+                    "created": _normalize_utc_iso(node.get("created") or now_iso),
+                    "updated": _normalize_utc_iso(node.get("updated") or now_iso),
+                },
+            )
+            if inc_id:
+                remap[inc_id] = cid
+        except Exception:  # noqa: BLE001
+            hit = graph_mod.find_concept(name, subject)
+            if hit and inc_id:
+                remap[inc_id] = hit["id"]
+
+    for edge in (graph_in.get("edges") or graph_in.get("links") or []):
+        if not isinstance(edge, dict):
+            continue
+        src = remap.get(str(edge.get("src") or ""), str(edge.get("src") or ""))
+        dst = remap.get(str(edge.get("dst") or ""), str(edge.get("dst") or ""))
+        ltype = str(edge.get("type") or "")
+        if not src or not dst or src == dst or ltype not in graph_mod.LINK_TYPES:
+            continue
+        if not db.q1("SELECT id FROM concepts WHERE id=?", (src,)) or not db.q1("SELECT id FROM concepts WHERE id=?", (dst,)):
+            continue
+        try:
+            graph_mod.add_link(
+                src,
+                dst,
+                ltype,
+                reason=str(edge.get("reason") or ""),
+                confirmed=bool(edge.get("confirmed")),
+                origin=str(edge.get("origin") or "sync"),
+                confidence=float(edge.get("confidence") if edge.get("confidence") is not None else 0.5),
+            )
         except Exception:  # noqa: BLE001
             pass
+    return remap
+
+
+def _merge_concept_behavior_events(
+    incoming_events: list[dict[str, Any]] | None,
+    *,
+    concept_id_remap: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """无损并集合并概念行为事件流水（concept_behavior_events），统一规整为 UTC ISO 时间戳。"""
+    applied: list[dict[str, Any]] = []
+    affected: set[str] = set()
+    remap = concept_id_remap or {}
+
+    for item in incoming_events or []:
+        if not isinstance(item, dict):
+            continue
+        et = str(item.get("event_type") or "").strip().lower()
+        if et not in graph_mod.BEHAVIOR_EVENT_TYPES:
+            continue
+
+        raw_cid = str(item.get("concept_id") or "").strip()
+        cname = str(item.get("concept_name") or "").strip()
+        csubj = item.get("concept_subject")
+        target_cid = remap.get(raw_cid, raw_cid)
+
+        concept_row = graph_mod.get_concept(target_cid) if target_cid else None
+        if concept_row is None and cname:
+            concept_row = graph_mod.find_concept(cname, csubj)
+            if concept_row is None:
+                # 若对端离线创建了该概念，自动补齐概念壳以避免丢弃行为流水
+                new_cid = raw_cid or db.new_id()
+                now_iso = db.now()
+                try:
+                    db.insert(
+                        "concepts",
+                        {
+                            "id": new_cid,
+                            "name": cname[:200],
+                            "subject": str(csubj).strip()[:100] if csubj else None,
+                            "kind": "concept",
+                            "summary": None,
+                            "aliases": "[]",
+                            "embedding": None,
+                            "status": "new",
+                            "mastery": 0.0,
+                            "importance": 0.0,
+                            "note_path": None,
+                            "created": now_iso,
+                            "updated": now_iso,
+                        },
+                    )
+                    concept_row = graph_mod.get_concept(new_cid)
+                except Exception:  # noqa: BLE001
+                    concept_row = graph_mod.find_concept(cname, csubj)
+        if concept_row is None:
+            continue
+        if concept_row.get("note_path") and _is_sync_private_note_path(concept_row.get("note_path")):
+            continue
+        target_cid = str(concept_row["id"])
+
+        raw_pl = item.get("payload")
+        if isinstance(raw_pl, str):
+            pl_dict = config.loads(raw_pl, {}) or {}
+        elif isinstance(raw_pl, dict):
+            pl_dict = dict(raw_pl)
+        else:
+            pl_dict = {}
+        # 兼容顶层快捷字段（如 manual_mastery_overrides 风格）
+        for extra_k in ("mastery", "status", "source", "reason", "cause", "question_id", "note_path"):
+            if extra_k not in pl_dict and item.get(extra_k) is not None:
+                pl_dict[extra_k] = item[extra_k]
+        if et == "user_manual_mastery":
+            if pl_dict.get("mastery") is not None:
+                pl_dict["mastery"] = round(max(0.0, min(1.0, float(pl_dict["mastery"]))), 3)
+            raw_st = str(pl_dict.get("status") or "").strip()
+            if raw_st and raw_st in graph_mod.STATUSES:
+                pl_dict["status"] = raw_st
+            elif pl_dict.get("mastery") is not None:
+                m_val = float(pl_dict["mastery"])
+                pl_dict["status"] = "mastered" if m_val >= graph_mod.MASTERED_AT else ("learning" if m_val > 0 else "new")
+            else:
+                pl_dict["status"] = "mastered"
+                pl_dict["mastery"] = graph_mod.STATUS_DEFAULT_MASTERY["mastered"]
+
+        created = _normalize_utc_iso(item.get("created") or item.get("updated_at") or item.get("timestamp"))
+        pl_json = json.dumps(pl_dict, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        eid = str(item.get("id") or "").strip()
+        if not eid:
+            eid = f"cbe_{_sha256_text(f'{target_cid}|{et}|{created}|{pl_json}')[:12]}"
+        if db.q1("SELECT id FROM concept_behavior_events WHERE id=?", (eid,)):
+            continue
+        try:
+            db.insert(
+                "concept_behavior_events",
+                {
+                    "id": eid,
+                    "concept_id": target_cid,
+                    "event_type": et,
+                    "payload": pl_json,
+                    "created": created,
+                },
+            )
+            affected.add(target_cid)
+            applied.append({"event_id": eid, "concept_id": target_cid, "event_type": et, "action": "concept_event_merged"})
+        except Exception:  # noqa: BLE001
+            log.warning("Failed to merge concept_behavior_event %s for concept %s", eid, target_cid, exc_info=True)
+
+    for cid in sorted(affected):
+        try:
+            _recompute_concept_mastery_from_events(cid)
+        except Exception:  # noqa: BLE001
+            log.warning("Failed to recompute concept mastery for concept %s", cid, exc_info=True)
+
+    return applied, affected
+
+
+def _recompute_concept_mastery_from_events(concept_id: str) -> dict[str, Any] | None:
+    """按概念完整事件流（UTC 时间升序 + id 确定性断平）重算双轨掌握度与状态，确保手标掌握度严格按最新操作时间戳 LWW 收敛。"""
+    concept = graph_mod.get_concept(concept_id)
+    if not concept:
+        return None
+    rows = db.q(
+        "SELECT id, concept_id, event_type, payload, created FROM concept_behavior_events WHERE concept_id=?",
+        (concept_id,),
+    )
+    if not rows:
+        return concept
+
+    ordered: list[tuple[datetime, str, dict[str, Any]]] = []
+    epoch0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    for r in rows:
+        dt = _parse_utc_dt_safe(r.get("created")) or epoch0
+        ordered.append((dt, str(r.get("id") or ""), r))
+    ordered.sort(key=lambda x: (x[0], x[1]))
+
+    cur_m = 0.0
+    cur_st = "idea" if concept.get("kind") == "idea" else "new"
+    seen_desc: list[dict[str, Any]] = []
+    note_path = concept.get("note_path")
+
+    for _dt, _eid, ev in ordered:
+        et = str(ev.get("event_type") or "").strip().lower()
+        pl = config.loads(ev.get("payload"), {}) or {}
+        if et == "note_written" and pl.get("note_path") and not note_path:
+            note_path = str(pl["note_path"]).strip()
+        seen_desc.insert(0, ev)
+        snap = {**concept, "mastery": cur_m, "status": cur_st, "note_path": note_path}
+        req = graph_mod._analyze_concept_events(snap, seen_desc)
+
+        if et == "user_manual_mastery":
+            raw_st = str(pl.get("status") or "").strip()
+            manual_st = raw_st if raw_st in graph_mod.STATUSES else None
+            if pl.get("mastery") is not None:
+                manual_m = round(max(0.0, min(1.0, float(pl["mastery"]))), 3)
+            elif manual_st is not None:
+                manual_m = graph_mod.STATUS_DEFAULT_MASTERY[manual_st]
+            else:
+                manual_m = graph_mod.STATUS_DEFAULT_MASTERY["mastered"]
+            if manual_st is None:
+                if manual_m >= graph_mod.MASTERED_AT:
+                    manual_st = "mastered"
+                elif manual_m > 0:
+                    manual_st = "learning"
+                else:
+                    manual_st = "idea" if cur_st == "idea" else "new"
+            cur_m = manual_m
+            cur_st = manual_st
+        elif et == "wrong_debt":
+            if cur_m > graph_mod.WRONG_DEBT_CAP:
+                cur_m = graph_mod.WRONG_DEBT_CAP
+            elif cur_m > 0:
+                cur_m = max(0.10, round(cur_m - 0.05, 3))
+            else:
+                cur_m = 0.0
+            cur_st = "review"
+        elif et == "debt_cleared":
+            man = req.get("manual_override")
+            if req.get("manual_override_active") and isinstance(man, dict):
+                man_m = float(man.get("mastery") or 0.0)
+                man_st = str(man.get("status") or "learning")
+                cur_m = max(cur_m, man_m)
+                cur_st = "mastered" if (man_st == "mastered" or cur_m >= graph_mod.MASTERED_AT) else man_st
+            elif req["can_master_auto"]:
+                cur_m = max(cur_m, 0.85)
+                cur_st = "mastered"
+            else:
+                cur_m = min(graph_mod.AUTO_PASSIVE_CAP, max(cur_m, 0.55))
+                cur_st = "learning"
+        elif et == "touched":
+            pass
+        elif et == "note_viewed":
+            if not (req["has_debt"] or req["manual_override_active"] or cur_st == "mastered" or req["can_master"]):
+                cur_m = min(graph_mod.AUTO_PASSIVE_CAP, round(cur_m + 0.08, 3)) if cur_m < graph_mod.AUTO_PASSIVE_CAP else graph_mod.AUTO_PASSIVE_CAP
+                cur_st = "review" if cur_st == "review" else "learning"
+        elif et == "deferred":
+            cur_st = "review" if cur_m > 0 else "learning"
+            if not req["manual_override_active"]:
+                cur_m = min(cur_m, graph_mod.AUTO_PASSIVE_CAP)
+        elif et == "dialogue_learning":
+            if not req["manual_override_active"]:
+                cur_m = min(graph_mod.AUTO_PASSIVE_CAP, max(cur_m, 0.15))
+                if cur_st == "new":
+                    cur_st = "learning"
+        elif req["has_debt"]:
+            if et == "quiz_passed":
+                cur_m = min(0.65, max(cur_m, round(cur_m + 0.06, 3)))
+            else:
+                cur_m = min(cur_m, graph_mod.WRONG_DEBT_CAP)
+            cur_st = "review"
+        elif et in ("dialogue_understood", "note_written", "quiz_passed", "usable_verified"):
+            if req["manual_override_active"]:
+                pass
+            elif req["can_master_auto"]:
+                cur_m = max(cur_m, 0.9 if et == "usable_verified" else 0.85)
+                cur_st = "mastered"
+            elif cur_st == "mastered":
+                cur_m = max(cur_m, graph_mod.MASTERED_AT)
+                cur_st = "mastered"
+            else:
+                base = 0.62 if et in ("dialogue_understood", "note_written", "usable_verified") else min(graph_mod.AUTO_PASSIVE_CAP, round(cur_m + 0.12, 3))
+                cur_m = min(graph_mod.AUTO_PASSIVE_CAP, max(cur_m, base))
+                cur_st = "learning"
+
+    upd: dict[str, Any] = {"mastery": round(cur_m, 3), "status": cur_st, "updated": db.now()}
+    if note_path and not concept.get("note_path"):
+        upd["note_path"] = note_path
+    db.update("concepts", "id", concept_id, upd)
+    return graph_mod.get_concept(concept_id)
+
+
+def _merge_plans(incoming_plans: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """幂等合并每日学习计划记录（plans），对同日已完成块取并集以保留双端打卡进度。"""
+    applied: list[dict[str, Any]] = []
+    for item in incoming_plans or []:
+        if not isinstance(item, dict):
+            continue
+        day = str(item.get("date") or "").strip()[:10]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        raw_pl = item.get("payload")
+        inc_pl = config.loads(raw_pl, {}) if isinstance(raw_pl, str) else (dict(raw_pl) if isinstance(raw_pl, dict) else {})
+        if not inc_pl:
+            continue
+        cur_row = db.q1("SELECT payload, created FROM plans WHERE date=?", (day,))
+        if not cur_row:
+            db.insert(
+                "plans",
+                {
+                    "date": day,
+                    "payload": config.dumps(inc_pl),
+                    "created": _normalize_utc_iso(item.get("created")),
+                },
+                replace=True,
+            )
+            applied.append({"date": day, "action": "plan_merged"})
+            continue
+        cur_pl = config.loads(cur_row.get("payload"), {}) or {}
+        cur_blocks = list(cur_pl.get("blocks") or [])
+        inc_blocks = list(inc_pl.get("blocks") or [])
+        changed = False
+        if not cur_blocks and inc_blocks:
+            cur_blocks = [dict(b) if isinstance(b, dict) else b for b in inc_blocks]
+            changed = True
+        else:
+            for i in range(min(len(cur_blocks), len(inc_blocks))):
+                if isinstance(cur_blocks[i], dict) and isinstance(inc_blocks[i], dict):
+                    if bool(inc_blocks[i].get("done")) and not bool(cur_blocks[i].get("done")):
+                        cur_blocks[i] = {**cur_blocks[i], "done": True}
+                        changed = True
+            if len(inc_blocks) > len(cur_blocks):
+                cur_blocks.extend(dict(b) if isinstance(b, dict) else b for b in inc_blocks[len(cur_blocks):])
+                changed = True
+        if changed:
+            cur_pl["blocks"] = cur_blocks
+            done_cnt = sum(1 for b in cur_blocks if isinstance(b, dict) and b.get("done"))
+            tot = len(cur_blocks)
+            prog = dict(cur_pl.get("progress") or {})
+            prog["done"] = done_cnt
+            prog["total"] = tot
+            prog["ratio"] = round(done_cnt / tot, 4) if tot else 0
+            cur_pl["progress"] = prog
+            db.update("plans", "date", day, {"payload": config.dumps(cur_pl)})
+            applied.append({"date": day, "action": "plan_blocks_unioned"})
     return applied
 
 
@@ -824,26 +1560,47 @@ def _merge_chat_sessions(incoming_sessions: list[dict[str, Any]]) -> list[dict[s
         s_mode = str(s.get("mode") or "chat")
         if s_mode not in ("chat", "tutor", "feynman", "quiz", "reading"):
             s_mode = "chat"
-        cur_s = db.q1("SELECT id, updated FROM sessions WHERE id=?", (sid,))
+        s_summary = str(s.get("summary") or "")[:4000]
+        raw_meta = s.get("meta")
+        inc_meta = config.loads(raw_meta, None) if isinstance(raw_meta, str) else (dict(raw_meta) if isinstance(raw_meta, dict) else None)
+        cur_s = db.q1("SELECT id, updated, summary, meta FROM sessions WHERE id=?", (sid,))
         if not cur_s:
             try:
-                db.insert("sessions", {
+                sess_row: dict[str, Any] = {
                     "id": sid,
                     "title": s_title,
                     "mode": s_mode,
                     "topic": str(s.get("topic") or "")[:120],
-                    "summary": str(s.get("summary") or "")[:1500],
+                    "summary": s_summary,
                     "created": s_created,
                     "updated": s_updated,
                     "archived": 0,
                     "pinned": 1 if s.get("pinned") else 0,
                     "ended": 0,
-                })
+                }
+                if isinstance(inc_meta, dict) and inc_meta:
+                    sess_row["meta"] = config.dumps(inc_meta)
+                db.insert("sessions", sess_row)
                 applied.append({"session_id": sid, "action": "session_created"})
             except Exception:  # noqa: BLE001
+                log.warning("Failed to insert synced chat session %s", sid, exc_info=True)
                 continue
         elif s_updated > str(cur_s.get("updated") or ""):
-            db.exec("UPDATE sessions SET title=?, updated=? WHERE id=?", (s_title, s_updated, sid))
+            next_summary = s_summary if s_summary else str(cur_s.get("summary") or "")
+            cur_meta = config.loads(cur_s.get("meta"), {}) if isinstance(cur_s.get("meta"), str) else {}
+            if not isinstance(cur_meta, dict):
+                cur_meta = {}
+            merged_meta = {**cur_meta, **inc_meta} if isinstance(inc_meta, dict) and inc_meta else cur_meta
+            if merged_meta:
+                db.exec(
+                    "UPDATE sessions SET title=?, summary=?, meta=?, updated=? WHERE id=?",
+                    (s_title, next_summary, config.dumps(merged_meta), s_updated, sid),
+                )
+            else:
+                db.exec(
+                    "UPDATE sessions SET title=?, summary=?, updated=? WHERE id=?",
+                    (s_title, next_summary, s_updated, sid),
+                )
 
         msg_added = 0
         for idx, m in enumerate(s.get("messages") or []):
@@ -982,6 +1739,7 @@ async def _merge_full_bundle_into_db(
     incoming: dict[str, Any],
     *,
     for_local_backup: bool = False,
+    skip_older_snapshot: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """将来自云数据库或快照包的完整学习数据合并入本地 SQLite 与笔记库。"""
     private_vault = net_guard.get_privacy_flags()["private_vault"]
@@ -990,17 +1748,24 @@ async def _merge_full_bundle_into_db(
         {
             "path": n.get("path"),
             "content": n.get("content") or n.get("body") or "",
-            "base_hash": "",
-            "updated_at": n.get("updated") or "",
+            "base_sha256": n.get("base_sha256") or "",
+            "base_hash": n.get("base_hash") or "",
+            "base_mtime": n.get("base_mtime"),
+            "base_updated": n.get("base_updated") or "",
+            "updated_at": n.get("updated_at") or n.get("updated") or "",
+            "device_name": n.get("device_name") or incoming.get("server_name") or "",
         }
         for n in in_notes
         if isinstance(n, dict) and n.get("path")
     ]
-    applied, conflicts = _merge_notes_into_store(note_items)
+    applied, conflicts = _merge_notes_into_store(
+        note_items,
+        peer_device_name=str(incoming.get("server_name") or "remote"),
+        allow_implicit_conflict=(not for_local_backup and not skip_older_snapshot),
+        skip_older_snapshot=skip_older_snapshot,
+    )
     if incoming.get("deleted_notes"):
         applied.extend(_merge_deleted_notes_into_store(incoming.get("deleted_notes") or []))
-    if incoming.get("card_reviews"):
-        applied.extend(_merge_card_reviews(incoming.get("card_reviews") or []))
     if incoming.get("learn_rules"):
         applied.extend(_merge_learn_rules(incoming.get("learn_rules") or []))
     if incoming.get("chat_sessions"):
@@ -1009,6 +1774,8 @@ async def _merge_full_bundle_into_db(
         applied.extend(_merge_user_preferences(incoming.get("user_preferences")))
     if incoming.get("plan_completions"):
         applied.extend(_merge_plan_completions(incoming.get("plan_completions")))
+    if incoming.get("plans"):
+        applied.extend(_merge_plans(incoming.get("plans") or []))
 
     # 合并结构化记忆条目
     for m in incoming.get("memories") or []:
@@ -1214,6 +1981,31 @@ async def _merge_full_bundle_into_db(
                     }, replace=True)
                 except Exception:  # noqa: BLE001
                     pass
+        if learn_in.get("attempts"):
+            applied.extend(_merge_attempts(learn_in.get("attempts") or []))
+        if learn_in.get("review_logs"):
+            applied.extend(_merge_review_logs(learn_in.get("review_logs") or []))
+        if learn_in.get("plans"):
+            applied.extend(_merge_plans(learn_in.get("plans") or []))
+
+    # 顶层追加型流水合并（先于知识网事件重算确保卡片与概念均已入库）
+    if incoming.get("attempts"):
+        applied.extend(_merge_attempts(incoming.get("attempts") or []))
+    if incoming.get("review_logs"):
+        applied.extend(_merge_review_logs(incoming.get("review_logs") or []))
+    if incoming.get("card_reviews"):
+        applied.extend(_merge_card_reviews(incoming.get("card_reviews") or []))
+
+    graph_in = incoming.get("graph") if isinstance(incoming.get("graph"), dict) else None
+    concept_remap = _merge_graph_nodes_and_edges(graph_in)
+    all_cbe: list[dict[str, Any]] = []
+    if graph_in and isinstance(graph_in.get("concept_behavior_events"), list):
+        all_cbe.extend(graph_in["concept_behavior_events"])
+    if isinstance(incoming.get("concept_behavior_events"), list):
+        all_cbe.extend(incoming["concept_behavior_events"])
+    if all_cbe:
+        ev_applied, _affected_cids = _merge_concept_behavior_events(all_cbe, concept_id_remap=concept_remap)
+        applied.extend(ev_applied)
 
     # 自动同步到知识脉络
     try:
@@ -1391,6 +2183,9 @@ def sync_info(request: Request, authorization: str | None = Header(default=None)
         else ""
     )
 
+    aead_paired_count = sum(1 for d in recent_devices if d.get("aead_paired"))
+    conflict_count = len(_list_vault_conflict_backups()) if is_local else 0
+
     return {
         "server_name": friendly_name,
         "host_device_id": host_ident["host_device_id"],
@@ -1414,6 +2209,15 @@ def sync_info(request: Request, authorization: str | None = Header(default=None)
         "pin_required": bool(db.get_setting("sync_require_pin", True)),
         "pair_uri": pair_uri,
         "counts": _collect_counts(),
+        "conflict_count": conflict_count,
+        "remote_terminal": {
+            "enabled": True,
+            "aead_paired_count": aead_paired_count,
+            "allowed_actions": ["ping", "lan_sync", "remote_prefs_get", "remote_prefs_patch", "remote_code_check"],
+            "sandbox_hardened": True,
+            "plaintext_keys_blocked": True,
+            "privileged_hard_wall_403": True,
+        },
         "recent_devices": recent_devices,
         "account": {"username": acc["username"], "account_id": acc["id"]} if acc else None,
         "registered_accounts": int(acc_cnt["n"]) if acc_cnt else 0,
@@ -1551,8 +2355,12 @@ def account_me(authorization: str | None = Header(default=None)) -> dict[str, An
 class PushNoteItem(BaseModel):
     path: str
     content: str
+    base_sha256: str = ""
     base_hash: str = ""
+    base_mtime: float | None = None
+    base_updated: str = ""
     updated_at: str = ""
+    device_name: str = ""
 
 
 class AccountSyncIn(BaseModel):
@@ -1577,9 +2385,9 @@ async def account_sync(body: AccountSyncIn, authorization: str | None = Header(d
     if snap and snap.get("bundle_json"):
         try:
             prev_bundle = json.loads(snap["bundle_json"])
-            await _merge_full_bundle_into_db(prev_bundle)
+            await _merge_full_bundle_into_db(prev_bundle, skip_older_snapshot=True)
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to pre-merge account snapshot", exc_info=True)
 
     # 2. 合并客户端本次推送的笔记或数据包
     if body.bundle and isinstance(body.bundle, dict):
@@ -1587,7 +2395,10 @@ async def account_sync(body: AccountSyncIn, authorization: str | None = Header(d
         applied.extend(a2)
         conflicts.extend(c2)
     if body.notes:
-        a3, c3 = _merge_notes_into_store([n.model_dump() for n in body.notes])
+        a3, c3 = _merge_notes_into_store(
+            [n.model_dump() for n in body.notes],
+            peer_device_name=body.device_name,
+        )
         applied.extend(a3)
         conflicts.extend(c3)
         try:
@@ -2034,6 +2845,52 @@ async def restore_pre_snapshot(snap_id: str) -> dict[str, Any]:
     }
 
 
+def _list_vault_conflict_backups() -> list[dict[str, Any]]:
+    """扫描笔记库内现存的 .conflict-*.md 冲突备份副本，配对原笔记供桌面端可视化合并与清理。"""
+    out: list[dict[str, Any]] = []
+    for meta in store.list_notes(include_conflicts=True):
+        cpath = str(meta.get("path") or "")
+        if not store.is_conflict_path(cpath) or store.is_private_path(cpath):
+            continue
+        m = _CONFLICT_FILE_RE.match(cpath)
+        if m:
+            orig_path = f"{m.group('stem')}.md"
+            device_slug = m.group("device") or "peer"
+            ts_str = m.group("ts") or ""
+        else:
+            idx = cpath.lower().find(".conflict-")
+            orig_path = (cpath[:idx] + ".md") if idx > 0 else cpath
+            device_slug = "peer"
+            ts_str = ""
+        backup_note = store.read_note(cpath) or {}
+        primary_note = store.read_note(orig_path) or {}
+        mtime_val = float(backup_note.get("mtime") or meta.get("mtime") or 0.0)
+        upd_iso = datetime.fromtimestamp(mtime_val, timezone.utc).isoformat(timespec="seconds") if mtime_val > 0 else ""
+        out.append({
+            "id": f"cf_{_sha256_text(orig_path + '|' + cpath)[:10]}",
+            "path": orig_path,
+            "conflict_copy": cpath,
+            "device": device_slug,
+            "timestamp": ts_str,
+            "updated": upd_iso,
+            "size": len((backup_note.get("content") or "").encode("utf-8")),
+            "local_content": primary_note.get("content") or "",
+            "remote_content": backup_note.get("content") or "",
+            "reason": f"检测到来自 {device_slug} 的同目录冲突备份副本（不进入公用检索索引），可选择留用或合并清理",
+        })
+    out.sort(key=lambda x: str(x.get("updated") or ""), reverse=True)
+    return out
+
+
+@router.get("/conflicts")
+def list_sync_conflicts(request: Request) -> dict[str, Any]:
+    """仅限本机回环列出磁盘上现存的 .conflict-*.md 冲突备份副本。"""
+    if not _is_loopback(request):
+        raise HTTPException(403, "仅允许本机查看与处理冲突备份副本")
+    items = _list_vault_conflict_backups()
+    return {"conflicts": items, "count": len(items)}
+
+
 class ResolveConflictIn(BaseModel):
     path: str
     conflict_copy: str = ""
@@ -2041,10 +2898,14 @@ class ResolveConflictIn(BaseModel):
     local_content: str = ""
     remote_content: str = ""
     merged_content: str = ""
+    delete_conflict_copy: bool = True
+    keep_as_note: bool = False
 
 
 @router.post("/resolve-conflict")
-def resolve_sync_conflict(body: ResolveConflictIn) -> dict[str, Any]:
+def resolve_sync_conflict(body: ResolveConflictIn, request: Request) -> dict[str, Any]:
+    if not _is_loopback(request):
+        raise HTTPException(403, "仅允许本机处理冲突备份副本")
     path = (body.path or "").strip()
     if not path:
         raise HTTPException(400, "缺少冲突文件路径")
@@ -2054,13 +2915,18 @@ def resolve_sync_conflict(body: ResolveConflictIn) -> dict[str, Any]:
     if st not in ("keep_local", "use_remote", "keep_both", "manual_merge"):
         raise HTTPException(400, "不支持的冲突解决策略")
 
+    conflict_copy = (body.conflict_copy or "").strip()
+    if conflict_copy and (not store.is_conflict_path(conflict_copy) or store.is_private_path(conflict_copy)):
+        raise HTTPException(403, "非法的冲突备份副本路径")
+
+    saved_copy_path = ""
     if st == "keep_local":
         if body.local_content:
             store.write_note(path, body.local_content, origin="conflict_resolve")
     elif st == "use_remote":
         target_txt = body.remote_content
-        if not target_txt and body.conflict_copy:
-            alt = store.read_note(body.conflict_copy)
+        if not target_txt and conflict_copy:
+            alt = store.read_note(conflict_copy)
             target_txt = (alt or {}).get("content") or ""
         if target_txt:
             store.write_note(path, target_txt, origin="conflict_resolve")
@@ -2069,11 +2935,38 @@ def resolve_sync_conflict(body: ResolveConflictIn) -> dict[str, Any]:
             raise HTTPException(400, "手动合并内容不能为空")
         store.write_note(path, body.merged_content, origin="conflict_resolve")
     elif st == "keep_both":
-        # 保留主文件并确保冲突副本存在
-        if body.conflict_copy and body.remote_content and not store.read_note(body.conflict_copy):
-            store.write_note(body.conflict_copy, body.remote_content, origin="sync_conflict")
+        if body.keep_as_note:
+            alt_txt = body.remote_content
+            if not alt_txt and conflict_copy:
+                alt = store.read_note(conflict_copy)
+                alt_txt = (alt or {}).get("content") or ""
+            stem = path[:-3] if path.lower().endswith(".md") else path
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            saved_copy_path = f"{stem} (保留副本-{stamp}).md"
+            if alt_txt:
+                store.write_note(saved_copy_path, alt_txt, origin="conflict_resolve")
+        elif conflict_copy and body.remote_content and not store.read_note(conflict_copy):
+            store.write_note(conflict_copy, body.remote_content, origin="sync_conflict")
 
-    return {"ok": True, "path": path, "strategy": st, "resolved_at": db.now()}
+    removed_copy = False
+    should_remove = (
+        (st in ("keep_local", "use_remote", "manual_merge") and body.delete_conflict_copy)
+        or (st == "keep_both" and body.keep_as_note and body.delete_conflict_copy)
+    )
+    if should_remove and conflict_copy:
+        if store.read_note(conflict_copy) is not None:
+            store.delete_note(conflict_copy)
+            removed_copy = True
+
+    return {
+        "ok": True,
+        "path": path,
+        "conflict_copy": conflict_copy,
+        "conflict_copy_removed": removed_copy,
+        "saved_copy_path": saved_copy_path,
+        "strategy": st,
+        "resolved_at": db.now(),
+    }
 
 
 # ================================================================== 5. 通用拉取/推送接口（支持账号 Token 或兼容旧测试）
@@ -2118,17 +3011,27 @@ def sync_manifest(
 ) -> dict[str, Any]:
     _check_auth(request, x_sync_pin or pin, authorization)
     notes = [n for n in store.list_notes() if not _is_sync_private_note_path(n.get("path"))]
-    files = [
-        {
+    notes_db_meta = {r["path"]: r for r in db.q("SELECT path, updated, hash, mtime, size FROM notes")}
+    files = []
+    for n in notes:
+        dbm = notes_db_meta.get(n["path"]) or {}
+        full = store.read_note(n["path"]) or {}
+        sha256_full = str(full.get("sha256") or "")
+        mtime_val = float(full.get("mtime") or dbm.get("mtime") or n.get("mtime") or 0.0)
+        upd_iso = _normalize_utc_iso(
+            dbm.get("updated") or (datetime.fromtimestamp(mtime_val, timezone.utc).isoformat(timespec="seconds") if mtime_val > 0 else ""),
+            fallback_now=False,
+        )
+        files.append({
             "path": n["path"],
             "kind": "memory" if n["path"].startswith("_memories/") else "note",
             "title": n.get("title") or n["path"],
-            "hash": (n.get("hash") or "")[:16],
-            "updated": n.get("updated") or "",
-            "size": int(n.get("size") or 0),
-        }
-        for n in notes
-    ]
+            "sha256": sha256_full,
+            "hash": (sha256_full[:16] if sha256_full else str(dbm.get("hash") or "")[:16]),
+            "mtime": mtime_val,
+            "updated": upd_iso,
+            "size": int(dbm.get("size") or 0),
+        })
     return {"server_time": db.now(), "files": files}
 
 
@@ -2146,20 +3049,26 @@ def sync_pull(
     return bundle
 
 
-class SyncPushIn(BaseModel):
-    device_name: str = "手机端"
-    notes: list[PushNoteItem] = Field(default_factory=list)
-
-
 class DeletedNoteItem(BaseModel):
     path: str
     deleted_at: str = ""
 
 
 class CardReviewItem(BaseModel):
+    id: str = ""
     card_id: str
     rating: int
     reviewed_at: str = ""
+
+
+class SyncPushIn(BaseModel):
+    device_name: str = "手机端"
+    notes: list[PushNoteItem] = Field(default_factory=list)
+    attempts: list[dict[str, Any]] = Field(default_factory=list)
+    review_logs: list[dict[str, Any]] = Field(default_factory=list)
+    card_reviews: list[CardReviewItem] = Field(default_factory=list)
+    concept_behavior_events: list[dict[str, Any]] = Field(default_factory=list)
+    plans: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class LanSyncIn(BaseModel):
@@ -2170,6 +3079,10 @@ class LanSyncIn(BaseModel):
     notes: list[PushNoteItem] = Field(default_factory=list)
     deleted_notes: list[DeletedNoteItem] = Field(default_factory=list)
     card_reviews: list[CardReviewItem] = Field(default_factory=list)
+    attempts: list[dict[str, Any]] = Field(default_factory=list)
+    review_logs: list[dict[str, Any]] = Field(default_factory=list)
+    concept_behavior_events: list[dict[str, Any]] = Field(default_factory=list)
+    plans: list[dict[str, Any]] = Field(default_factory=list)
     learn_rules: list[dict[str, Any]] = Field(default_factory=list)
     chat_sessions: list[dict[str, Any]] = Field(default_factory=list)
     user_preferences: dict[str, Any] | None = None
@@ -2234,6 +3147,10 @@ async def lan_direct_sync(
             "deleted_notes": [d.model_dump() for d in body.deleted_notes],
             "notes": [n.model_dump() for n in body.notes],
             "card_reviews": [c.model_dump() for c in body.card_reviews],
+            "attempts": body.attempts,
+            "review_logs": body.review_logs,
+            "concept_behavior_events": body.concept_behavior_events,
+            "plans": body.plans,
             "learn_rules": body.learn_rules,
             "chat_sessions": body.chat_sessions,
             "user_preferences": body.user_preferences,
@@ -2344,7 +3261,11 @@ async def _execute_lan_sync_merge(
 
     notes_in = payload.get("notes") or []
     if notes_in:
-        a2, c2 = _merge_notes_into_store(notes_in)
+        a2, c2 = _merge_notes_into_store(
+            notes_in,
+            peer_device_name=device_name,
+            peer_device_id=device_id,
+        )
         applied.extend(a2)
         conflicts.extend(c2)
         try:
@@ -2353,8 +3274,17 @@ async def _execute_lan_sync_merge(
         except Exception:  # noqa: BLE001
             pass
 
+    if payload.get("attempts"):
+        applied.extend(_merge_attempts(payload["attempts"]))
+    if payload.get("review_logs"):
+        applied.extend(_merge_review_logs(payload["review_logs"]))
     if payload.get("card_reviews"):
         applied.extend(_merge_card_reviews(payload["card_reviews"]))
+    if payload.get("concept_behavior_events"):
+        ev_applied, _aff = _merge_concept_behavior_events(payload["concept_behavior_events"])
+        applied.extend(ev_applied)
+    if payload.get("plans"):
+        applied.extend(_merge_plans(payload["plans"]))
     if payload.get("learn_rules"):
         applied.extend(_merge_learn_rules(payload["learn_rules"]))
     if payload.get("chat_sessions"):
@@ -2403,47 +3333,176 @@ _REMOTE_SAFE_PREF_KEYS: dict[str, tuple[str, ...]] = {
         "display_name", "tutor_name", "stage", "grade", "major",
         "learning_tracks", "bio", "daily_minutes", "language",
     ),
+    "sprint_config": ("rollover_hour", "daily_minutes"),
     "interaction": ("confirm_note_write", "auto_summary"),
 }
 
 
 def _safe_remote_prefs_view() -> dict[str, Any]:
+    defaults = config.default_user_preferences()
     raw = db.get_setting("user_preferences", {})
     if not isinstance(raw, dict):
         raw = {}
+    sprint_saved = db.get_setting("learn_sprint_config", {}) or {}
     out: dict[str, Any] = {}
     for sec, allowed_keys in _REMOTE_SAFE_PREF_KEYS.items():
+        base_sec = dict(defaults.get(sec) or {}) if isinstance(defaults.get(sec), dict) else {}
         sec_val = raw.get(sec)
         if isinstance(sec_val, dict):
-            out[sec] = {k: sec_val[k] for k in allowed_keys if k in sec_val}
-        else:
-            out[sec] = {}
+            base_sec.update(sec_val)
+        if sec == "sprint_config" and isinstance(sprint_saved, dict):
+            base_sec.update(sprint_saved)
+        out[sec] = {k: base_sec[k] for k in allowed_keys if k in base_sec}
     return out
 
 
+_REMOTE_PRIVILEGED_PREF_KEYS: frozenset[str] = frozenset({
+    "mcp_servers", "vault_path", "tavily_api_key", "api_key", "secrets",
+    "hooks", "models", "model_providers", "system_prompt", "tool_policies",
+    "db_config", "web_search",
+})
+
+
+def _is_privileged_pref_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if not low:
+        return False
+    parts = low.split(".")
+    if any(p in _REMOTE_PRIVILEGED_PREF_KEYS for p in parts):
+        return True
+    return any(low.endswith(sfx) for sfx in ("_api_key", "_secret", "_token", "_password"))
+
+
 def _apply_remote_whitelisted_prefs_patch(payload: dict[str, Any]) -> dict[str, Any]:
-    cur = db.get_setting("user_preferences", {})
-    cur = dict(cur) if isinstance(cur, dict) else {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "远控偏好补丁必须为 JSON 对象")
+
+    normalized_in: dict[str, dict[str, Any]] = {}
+    rejected_keys: list[str] = []
+    privileged_keys: list[str] = []
+    whitelisted_count = 0
+
+    for top_k, top_v in payload.items():
+        if top_k == "rollover_hour":
+            normalized_in.setdefault("sprint_config", {})["rollover_hour"] = top_v
+            whitelisted_count += 1
+            continue
+        if _is_privileged_pref_key(top_k):
+            privileged_keys.append(str(top_k))
+            rejected_keys.append(str(top_k))
+            continue
+        if top_k not in _REMOTE_SAFE_PREF_KEYS:
+            rejected_keys.append(str(top_k))
+            continue
+        if not isinstance(top_v, dict):
+            raise HTTPException(422, f"偏好分组 {top_k} 必须为对象")
+        allowed = _REMOTE_SAFE_PREF_KEYS[top_k]
+        for sub_k, sub_v in top_v.items():
+            full_k = f"{top_k}.{sub_k}"
+            if _is_privileged_pref_key(full_k):
+                privileged_keys.append(full_k)
+                rejected_keys.append(full_k)
+                continue
+            if sub_k not in allowed:
+                rejected_keys.append(full_k)
+                continue
+            if sub_v is not None:
+                normalized_in.setdefault(top_k, {})[sub_k] = sub_v
+                whitelisted_count += 1
+
+    if privileged_keys or (rejected_keys and whitelisted_count == 0):
+        bad_list = sorted(set(privileged_keys or rejected_keys))
+        raise HTTPException(403, f"远控偏好包含越权敏感字段，已拒绝：{', '.join(bad_list)}")
+
+    defaults = config.default_user_preferences()
+    raw_cur = db.get_setting("user_preferences", {})
+    cur = dict(raw_cur) if isinstance(raw_cur, dict) else {}
+    sprint_saved = db.get_setting("learn_sprint_config", {}) or {}
+
+    candidate: dict[str, Any] = {}
+    for section, sec_defaults in defaults.items():
+        if isinstance(sec_defaults, dict):
+            merged_sec = {**sec_defaults, **(cur.get(section) if isinstance(cur.get(section), dict) else {})}
+            if section == "sprint_config" and isinstance(sprint_saved, dict):
+                merged_sec.update(sprint_saved)
+            if section in normalized_in:
+                merged_sec.update(normalized_in[section])
+            candidate[section] = merged_sec
+
+    try:
+        validated = config.AppPreferencesSchema.model_validate(candidate)
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors()) from None
+    validated_dump = validated.model_dump()
+
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     changed = False
-    for sec, allowed_keys in _REMOTE_SAFE_PREF_KEYS.items():
-        inc = payload.get(sec)
-        if not isinstance(inc, dict):
+    for sec in normalized_in:
+        if sec not in validated_dump:
             continue
-        sec_cur = dict(cur.get(sec) or {}) if isinstance(cur.get(sec), dict) else {}
-        sec_changed = False
-        for k in allowed_keys:
-            if k in inc and inc[k] is not None:
-                sec_cur[k] = inc[k]
-                sec_changed = True
-        if sec_changed:
-            cur[sec] = sec_cur
+        prev_sec = cur.get(sec) if isinstance(cur.get(sec), dict) else {}
+        next_sec = validated_dump[sec]
+        if prev_sec != next_sec or sec not in cur:
+            cur[sec] = next_sec
             if sec in ("appearance", "profile"):
                 cur[f"{sec}_updated_at"] = now_ms
-            changed = True
+            if prev_sec != next_sec:
+                changed = True
+
     if changed:
         db.set_setting("user_preferences", cur)
-    return {"preferences": _safe_remote_prefs_view(), "updated": changed}
+        if "profile" in normalized_in:
+            try:
+                learner.sync_from_preferences(cur["profile"])
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to sync learner profile from remote prefs patch", exc_info=True)
+            if "daily_minutes" in normalized_in["profile"]:
+                sp_cur = db.get_setting("learn_sprint_config", {}) or {}
+                sp_cur = dict(sp_cur) if isinstance(sp_cur, dict) else {}
+                sp_cur["daily_minutes"] = int(cur["profile"]["daily_minutes"])
+                db.set_setting("learn_sprint_config", sp_cur)
+                try:
+                    planner._invalidate_today_plan()
+                except Exception:  # noqa: BLE001
+                    log.warning("Failed to invalidate today plan after remote daily_minutes patch", exc_info=True)
+        if "sprint_config" in normalized_in:
+            sp_cur = db.get_setting("learn_sprint_config", {}) or {}
+            sp_cur = dict(sp_cur) if isinstance(sp_cur, dict) else {}
+            sp_cur.update(cur.get("sprint_config") or {})
+            db.set_setting("learn_sprint_config", sp_cur)
+            try:
+                planner._invalidate_today_plan()
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to invalidate today plan after remote sprint_config patch", exc_info=True)
+        if "appearance" in normalized_in and "language" in normalized_in["appearance"]:
+            try:
+                hs_cur = db.get_setting("harness", {}) or {}
+                if hs_cur.get("language") != cur["appearance"]["language"]:
+                    db.set_setting("harness", {**hs_cur, "language": str(cur["appearance"]["language"])})
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to sync harness language after remote patch", exc_info=True)
+        if "interaction" in normalized_in and "confirm_note_write" in normalized_in["interaction"]:
+            try:
+                from ..harness import tools as _tools
+                want_ask = bool(cur["interaction"]["confirm_note_write"])
+                for tname in _tools._NOTE_WRITE_TOOLS:
+                    cur_row = db.q1("SELECT policy FROM tool_policies WHERE tool=?", (tname,))
+                    if cur_row and cur_row.get("policy") == "deny":
+                        continue
+                    _tools.set_policy(tname, "ask" if want_ask else "auto")
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to sync tool_policies after remote confirm_note_write patch", exc_info=True)
+        try:
+            from ..harness import context as _ctx
+            _ctx.invalidate_all()
+        except Exception:  # noqa: BLE001
+            log.warning("Failed to invalidate harness context after remote prefs patch", exc_info=True)
+
+    return {
+        "preferences": _safe_remote_prefs_view(),
+        "updated": changed,
+        "rejected_keys": sorted(rejected_keys),
+    }
 
 
 @router.post("/envelope")
@@ -2525,14 +3584,17 @@ async def sync_aead_envelope(
         stdin_txt = str(payload.get("stdin") or "")[:8000]
         test_cases = payload.get("test_cases") if isinstance(payload.get("test_cases"), list) else None
         setup_sql = str(payload.get("setup_sql") or "")[:8000]
-        result = await asyncio.to_thread(
-            code_runner.run_code_sandbox,
-            lang,
-            code,
-            stdin_txt,
-            test_cases,
-            setup_sql,
-        )
+        try:
+            result = await asyncio.to_thread(
+                code_runner.run_remote_code_sandbox,
+                lang,
+                code,
+                stdin_txt,
+                test_cases,
+                setup_sql,
+            )
+        except code_runner.RemoteSandboxViolationError as exc:
+            raise HTTPException(403, str(exc)) from None
     else:
         raise HTTPException(403, f"远控动作不在安全白名单内：{action or 'unknown'}")
 
@@ -2559,7 +3621,21 @@ def sync_push(
     pin: str | None = None,
 ) -> dict[str, Any]:
     _check_auth(request, x_sync_pin or pin, authorization)
-    applied, conflicts = _merge_notes_into_store([n.model_dump() for n in body.notes])
+    applied, conflicts = _merge_notes_into_store(
+        [n.model_dump() for n in body.notes],
+        peer_device_name=body.device_name,
+    )
+    if body.attempts:
+        applied.extend(_merge_attempts(body.attempts))
+    if body.review_logs:
+        applied.extend(_merge_review_logs(body.review_logs))
+    if body.card_reviews:
+        applied.extend(_merge_card_reviews([c.model_dump() for c in body.card_reviews]))
+    if body.concept_behavior_events:
+        ev_applied, _aff = _merge_concept_behavior_events(body.concept_behavior_events)
+        applied.extend(ev_applied)
+    if body.plans:
+        applied.extend(_merge_plans(body.plans))
     now = db.now()
     db.set_setting("last_mobile_sync_at", now)
     return {"ok": True, "server_time": now, "applied": applied, "conflicts": conflicts}
