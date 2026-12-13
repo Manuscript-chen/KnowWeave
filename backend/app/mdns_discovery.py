@@ -16,7 +16,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Any
 
-from . import sync_crypto
+from . import config, sync_crypto
 
 log = logging.getLogger("kw.mdns")
 
@@ -103,7 +103,12 @@ class _MdnsDiscoveryManager:
                 except ValueError:
                     self._port = 8765
 
-            if os.environ.get("KW_TESTING") == "1" or os.environ.get("KW_MDNS_DISABLE") == "1":
+            if (
+                os.environ.get("KW_TESTING") == "1"
+                or os.environ.get("KW_MDNS_DISABLE") == "1"
+                or config.is_airgapped_offline()
+            ):
+                self._cleanup_zeroconf_locked()
                 self._status = "standby"
                 return self.get_status()
 
@@ -136,8 +141,8 @@ class _MdnsDiscoveryManager:
                     parsed_addresses=bind_ips,
                 )
                 zc = Zeroconf()
-                zc.register_service(info, allow_name_change=True)
                 self._zc = zc
+                zc.register_service(info, allow_name_change=True)
                 self._service_info = info
                 self._browser = ServiceBrowser(zc, MDNS_SERVICE_TYPE, handlers=[self._on_service_state_change])
                 self._status = "advertising"

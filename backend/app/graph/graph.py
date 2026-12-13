@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import heapq
+import logging
 import math
 import re
 import sqlite3
@@ -25,6 +26,8 @@ import numpy as np
 from .. import accel, config, db
 from ..errors import DomainValueError
 from ..util import cosine, from_blob, to_blob
+
+log = logging.getLogger("kw.graph")
 
 # ------------------------------------------------------------------ 常量
 LINK_TYPES: list[str] = ["prereq", "extend", "similar", "contrast", "apply", "cross", "idea", "part"]
@@ -150,10 +153,19 @@ def _embed_text(name: str, summary: str | None) -> str:
     return f"{name}\n{summary}" if summary else name
 
 
-async def _embed(texts: list[str]) -> list[np.ndarray]:
-    """嵌入入口（单独封装，便于测试替换）。"""
-    from ..providers.registry import embed_texts
-    return await embed_texts(texts)
+async def _embed(texts: list[str]) -> list[np.ndarray | None]:
+    """嵌入入口（仅在配置真实嵌入模型时计算，零 mock_embed 伪向量持久化；未配置时返回等长 None 列表）。"""
+    if not texts:
+        return []
+    from ..rag import kb as _kb
+    if not _kb.has_real_embed_model(allow_cloud=True):
+        return [None] * len(texts)
+    from ..providers.registry import llm_for
+    try:
+        return await llm_for("embed").embed(texts)
+    except Exception:  # noqa: BLE001
+        log.warning("Graph concept embedding failed; falling back to NULL embedding", exc_info=True)
+        return [None] * len(texts)
 
 
 def _chunks(seq: list, n: int = 500) -> Iterable[list]:
@@ -247,11 +259,13 @@ def list_concepts(subject: str | None = None, status: str | None = None) -> list
 
 # ------------------------------------------------------------------ 概念写入
 async def ensure_embeddings(limit: int = 500) -> int:
-    """为缺少 embedding 的概念补算嵌入（名称/摘要变更后会被清空）。返回补算数量。"""
+    """为缺少 embedding 的概念补算嵌入（名称/摘要变更后会被清空）。未配置真实嵌入模型时返回 0。"""
     rows = db.q("SELECT id, name, summary FROM concepts WHERE embedding IS NULL LIMIT ?", (int(limit),))
     if not rows:
         return 0
     vecs = await _embed([_embed_text(r["name"], r["summary"]) for r in rows])
+    if not vecs or len(vecs) != len(rows) or any(v is None for v in vecs):
+        return 0
     for r, v in zip(rows, vecs):
         db.update("concepts", "id", r["id"], {"embedding": to_blob(v)})
     return len(rows)
@@ -290,25 +304,30 @@ async def upsert_concept(name: str, subject: str | None = None, summary: str | N
         how = "name" if _norm(existing["name"]) == _norm(name) else "alias"
         return await _merge_into(existing, how, name, subj, summary, als, note_path, status)
 
-    # ② 嵌入相似（同学科）
-    vec = (await _embed([_embed_text(name, summary)]))[0]
-    if subj:
-        cands = db.q("SELECT * FROM concepts WHERE subject=? AND embedding IS NOT NULL", (subj,))
-    else:
-        cands = db.q("SELECT * FROM concepts WHERE subject IS NULL AND embedding IS NOT NULL")
-    best, best_sim = None, -1.0
-    for r in cands:
-        sim = cosine(vec, from_blob(r["embedding"]))
-        if sim > best_sim:
-            best, best_sim = r, sim
-    if best is not None and best_sim >= DEDUP_SIM_THRESHOLD:
-        return await _merge_into(_concept_row(best), "embedding", name, subj, summary, als, note_path, status)
+    # ② 嵌入相似（同学科；仅在配置了真实嵌入模型时执行向量去重与持久化）
+    vecs = await _embed([_embed_text(name, summary)])
+    vec = vecs[0] if vecs else None
+    if vec is not None:
+        if subj:
+            cands = db.q("SELECT * FROM concepts WHERE subject=? AND embedding IS NOT NULL", (subj,))
+        else:
+            cands = db.q("SELECT * FROM concepts WHERE subject IS NULL AND embedding IS NOT NULL")
+        best, best_sim = None, -1.0
+        for r in cands:
+            rv = from_blob(r["embedding"])
+            if rv is None or len(rv) != len(vec):
+                continue
+            sim = cosine(vec, rv)
+            if sim > best_sim:
+                best, best_sim = r, sim
+        if best is not None and best_sim >= DEDUP_SIM_THRESHOLD:
+            return await _merge_into(_concept_row(best), "embedding", name, subj, summary, als, note_path, status)
 
     # ③ 新建
     cid = db.new_id()
     ts = db.now()
     row = {"id": cid, "name": name, "subject": subj, "kind": kind, "summary": summary,
-           "aliases": config.dumps(als), "embedding": to_blob(vec),
+           "aliases": config.dumps(als), "embedding": to_blob(vec) if vec is not None else None,
            "status": status or ("idea" if kind == "idea" else "new"), "mastery": 0.0, "importance": 0.0,
            "note_path": note_path, "created": ts, "updated": ts}
     try:
@@ -339,8 +358,9 @@ async def _merge_into(existing: dict, how: str, name: str, subj: str | None, sum
     if status and status != existing.get("status"):
         fields["status"] = status
     if "summary" in fields:
-        vec = (await _embed([_embed_text(existing["name"], fields["summary"])]))[0]
-        fields["embedding"] = to_blob(vec)
+        vecs = await _embed([_embed_text(existing["name"], fields["summary"])])
+        vec = vecs[0] if vecs else None
+        fields["embedding"] = to_blob(vec) if vec is not None else None
     if fields:
         fields["updated"] = db.now()
         try:

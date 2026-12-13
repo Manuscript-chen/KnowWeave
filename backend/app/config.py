@@ -17,6 +17,21 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_DIR = BACKEND_DIR.parent
 APP_VERSION = "0.4.0"
 
+# Canonical list of runtime user-data subdirectories stored inside data_dir()
+USER_DATA_SUBDIRS: tuple[str, ...] = (
+    "memories",
+    "memory_v6",
+    "memory_lab",
+    "downloaded_kbs",
+    "media_uploads",
+    "project_uploads",
+    "tool_outputs",
+    "workspace",
+    "backups",
+    "snapshots",
+    "exports",
+)
+
 DAILY_MINUTES_MIN = 1
 DAILY_MINUTES_MAX = 720
 ROLLOVER_HOUR_MIN = 0
@@ -228,8 +243,13 @@ def default_user_preferences() -> dict[str, Any]:
     return AppPreferencesSchema().model_dump()
 
 
-def _read_privacy_prefs() -> dict[str, Any]:
+_last_privacy_prefs: dict[str, dict[str, Any]] = {}
+
+
+def get_privacy_prefs() -> dict[str, Any]:
+    """Single source of truth for reading user_preferences.privacy (fail-closed on DB error)."""
     defaults = PrivacyPrefs().model_dump()
+    env_key = (os.environ.get("KW_DATA") or "").strip() or "__default__"
     try:
         from . import db
 
@@ -241,10 +261,25 @@ def _read_privacy_prefs() -> dict[str, Any]:
                 merged["local_only"] = bool(raw["airgapped_offline"])
             elif "local_only" in raw and "airgapped_offline" not in raw:
                 merged["airgapped_offline"] = bool(raw["local_only"])
+            _last_privacy_prefs[env_key] = dict(merged)
             return merged
-    except Exception:  # noqa: BLE001
-        log.debug("Failed to read privacy preferences from settings; using defaults", exc_info=True)
-    return defaults
+        _last_privacy_prefs[env_key] = dict(defaults)
+        return defaults
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Failed to read privacy preferences from settings; failing closed: %s", exc)
+        cached = _last_privacy_prefs.get(env_key)
+        base = dict(cached) if isinstance(cached, dict) else dict(defaults)
+        base["airgapped_offline"] = True
+        base["local_only"] = True
+        base["private_vault_enabled"] = True
+        base["allow_lan_services"] = False
+        base["allow_lan_ollama"] = False
+        base["allow_lan_webdav"] = False
+        return base
+
+
+def _read_privacy_prefs() -> dict[str, Any]:
+    return get_privacy_prefs()
 
 
 def is_private_vault_enabled() -> bool:
@@ -367,8 +402,19 @@ def _ensure_dir(p: Path) -> Path:
     return p
 
 
+def _is_testing_env() -> bool:
+    return (os.environ.get("KW_TESTING") or "").strip().lower() in ("1", "true", "yes")
+
+
 def data_dir() -> Path:
-    return _ensure_dir(Path(os.environ.get("KW_DATA", BACKEND_DIR / "data")))
+    env = (os.environ.get("KW_DATA") or "").strip()
+    if not env:
+        if _is_testing_env():
+            raise RuntimeError("KW_DATA must be explicitly set when KW_TESTING=1")
+        p = BACKEND_DIR / "data"
+    else:
+        p = Path(env)
+    return _ensure_dir(p)
 
 
 def db_path() -> Path:
@@ -377,9 +423,11 @@ def db_path() -> Path:
 
 def vault_dir() -> Path:
     """笔记库目录（Obsidian 兼容）。可通过设置 vault_path 或环境变量 KW_VAULT 修改。"""
-    env = os.environ.get("KW_VAULT")
+    env = (os.environ.get("KW_VAULT") or "").strip()
     if env:
         p = Path(env)
+    elif _is_testing_env():
+        raise RuntimeError("KW_VAULT must be explicitly set when KW_TESTING=1")
     else:
         from .db import get_setting  # 延迟导入，避免循环
         custom = get_setting("vault_path")

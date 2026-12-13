@@ -15,8 +15,31 @@ def up(name, subject=None, summary=None, **kw):
     return asyncio.run(g.upsert_concept(name, subject, summary, **kw))
 
 
+def _enable_fake_real_embed(monkeypatch):
+    """Configure a test real-embed route backed by deterministic vector output (matching test_rag.py)."""
+    from app.providers import mock as mock_mod, registry
+
+    real_m = registry.save_model(
+        {
+            "name": "Test Graph Real Embed",
+            "provider": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "model": "text-embedding-3-small",
+            "enabled": 1,
+        },
+        model_id="graph_test_real_emb",
+    )
+    registry.set_route("embed", real_m["id"])
+
+    async def _fake_embed(self, texts):
+        return [mock_mod.mock_embed(t) for t in texts]
+
+    monkeypatch.setattr(registry.LLM, "embed", _fake_embed)
+
+
 # ------------------------------------------------------------------ 概念去重 / 合并
-def test_upsert_dedup_name_alias_embedding():
+def test_upsert_dedup_name_alias_embedding(monkeypatch):
+    _enable_fake_real_embed(monkeypatch)
     a = up("傅里叶级数", "数学", "把周期函数展开为三角级数", aliases=["Fourier series"])
     assert a["dedup"] is None and a["status"] == "new" and a["aliases"] == ["Fourier series"]
     # 同名（大小写/空白不敏感）
@@ -53,7 +76,8 @@ def test_upsert_dedup_name_alias_embedding():
     assert ok["note_path"] == "数学/w.md"
 
 
-def test_update_delete_merge():
+def test_update_delete_merge(monkeypatch):
+    _enable_fake_real_embed(monkeypatch)
     a = up("欧拉公式", "数学", "e^{ix}=cos x + i sin x")
     b = up("Euler formula", "数学")
     c = up("复数", "数学")
@@ -292,7 +316,8 @@ def test_communities_deterministic():
     assert all(k.startswith("c_") for k in c1)
 
 
-def test_insights():
+def test_insights(monkeypatch):
+    _enable_fake_real_embed(monkeypatch)
     a = up("负反馈调节", "生物")
     b = up("负反馈控制", "自动化")
     up("负反馈机制", "生物")              # 同学科 → 不作为洞察

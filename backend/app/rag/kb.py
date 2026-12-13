@@ -376,8 +376,8 @@ def _note_embed_text(title: str, body: str) -> str:
     return truncate_tokens(f"{title or ''}\n{body or ''}".strip(), 512)
 
 
-def _scan_mock_vectors() -> tuple[list[tuple[str, str]], list[str], list[str]]:
-    """统一扫描库中残留的 mock_embed 伪向量：返回 ([(chunk_id, doc_id)], [note_path], [memory_item_id])。"""
+def _scan_mock_vectors() -> tuple[list[tuple[str, str]], list[str], list[str], list[str]]:
+    """统一扫描库中残留的 mock_embed 伪向量：返回 ([(chunk_id, doc_id)], [note_path], [memory_item_id], [concept_id])。"""
     fake_chunks: list[tuple[str, str]] = []
     for r in db.q(
         "SELECT c.id, c.doc_id, c.text, c.context, c.embedding, d.meta AS doc_meta "
@@ -422,7 +422,20 @@ def _scan_mock_vectors() -> tuple[list[tuple[str, str]], list[str], list[str]]:
     except Exception:  # noqa: BLE001
         log.debug("Failed to scan memory_items for mock embeddings", exc_info=True)
 
-    return fake_chunks, fake_notes, fake_mems
+    fake_concepts: list[str] = []
+    try:
+        for r in db.q("SELECT id, name, summary, embedding FROM concepts WHERE embedding IS NOT NULL"):
+            v = from_blob(r["embedding"])
+            if v is not None and len(v) == MOCK_EMBED_DIM:
+                name_s = str(r.get("name") or "")
+                summ_s = str(r.get("summary") or "")
+                full_txt = f"{name_s}\n{summ_s}" if summ_s else name_s
+                if is_mock_embedding(v, full_txt) or (summ_s and is_mock_embedding(v, name_s)):
+                    fake_concepts.append(r["id"])
+    except Exception:  # noqa: BLE001
+        log.debug("Failed to scan concepts for mock embeddings", exc_info=True)
+
+    return fake_chunks, fake_notes, fake_mems, fake_concepts
 
 
 def embed_backfill_status() -> dict[str, Any]:
@@ -456,7 +469,7 @@ def embed_backfill_status() -> dict[str, Any]:
     emb_map = {r["path"]: r["hash"] for r in db.q("SELECT path, hash FROM note_embeddings")}
     pending_notes = sum(1 for p, h in valid_notes.items() if emb_map.get(p) != h)
 
-    fake_chunks, fake_notes, fake_mems = _scan_mock_vectors()
+    fake_chunks, fake_notes, fake_mems, fake_concepts = _scan_mock_vectors()
 
     return {
         "has_real_embed": has_real,
@@ -469,18 +482,18 @@ def embed_backfill_status() -> dict[str, Any]:
         "queued_notes": len(q["notes"]),
         "total_pending": pending_chunks + pending_notes,
         "eligible_total_pending": eligible_pending_chunks + pending_notes,
-        "mock_vectors_remaining": len(fake_chunks) + len(fake_notes) + len(fake_mems),
+        "mock_vectors_remaining": len(fake_chunks) + len(fake_notes) + len(fake_mems) + len(fake_concepts),
         "retrieval_mode": "hybrid" if has_real else "keyword_fts5",
     }
 
 
 def cleanup_mock_embeddings() -> dict[str, int]:
-    """自动扫描并清理历史残留的 mock_embed 伪向量（chunks / note_embeddings / memory_items），并转入待补算队列。"""
-    fake_chunks, cleaned_notes, cleaned_mems = _scan_mock_vectors()
+    """自动扫描并清理历史残留的 mock_embed 伪向量（chunks / note_embeddings / memory_items / concepts），并转入待补算队列。"""
+    fake_chunks, cleaned_notes, cleaned_mems, cleaned_concepts = _scan_mock_vectors()
     cleaned_cids = [cid for cid, _ in fake_chunks]
     touched_docs = {did for _, did in fake_chunks if did}
 
-    if cleaned_cids or cleaned_notes or cleaned_mems:
+    if cleaned_cids or cleaned_notes or cleaned_mems or cleaned_concepts:
         with db.tx() as c:
             for cid in cleaned_cids:
                 c.execute("UPDATE chunks SET embedding=NULL WHERE id=?", (cid,))
@@ -495,12 +508,15 @@ def cleanup_mock_embeddings() -> dict[str, int]:
                 c.execute("DELETE FROM note_embeddings WHERE path=?", (np_path,))
             for mid in cleaned_mems:
                 c.execute("UPDATE memory_items SET embedding=NULL WHERE id=?", (mid,))
+            for concept_id in cleaned_concepts:
+                c.execute("UPDATE concepts SET embedding=NULL WHERE id=?", (concept_id,))
 
     enqueue_embed_backfill(chunk_ids=cleaned_cids, note_paths=cleaned_notes)
     return {
         "chunks_cleaned": len(cleaned_cids),
         "notes_cleaned": len(cleaned_notes),
         "memory_cleaned": len(cleaned_mems),
+        "concepts_cleaned": len(cleaned_concepts),
         "queued": len(cleaned_cids) + len(cleaned_notes),
     }
 

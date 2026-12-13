@@ -15,6 +15,7 @@ import os
 import posixpath
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -239,18 +240,68 @@ def _atomic_write(full: Path, data: bytes) -> None:
         raise
 
 
+def _is_symlink_or_reparse(path: Path) -> bool:
+    """Return True if path is a POSIX symlink or Windows symlink/NTFS junction (ignoring cloud placeholders)."""
+    try:
+        if path.is_symlink():
+            return True
+        if os.name == "nt":
+            is_junction = getattr(os.path, "isjunction", None)
+            if callable(is_junction) and is_junction(path):
+                return True
+            st = os.lstat(path)
+            if getattr(st, "st_file_attributes", 0) & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                tag = getattr(st, "st_reparse_tag", 0)
+                symlink_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+                mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+                if tag in (0, symlink_tag, mount_tag):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def _is_safe_vault_entry(path: Path, root: Path) -> bool:
+    """Return True iff path resolves strictly inside vault root (rejecting escaping symlinks/junctions)."""
+    try:
+        resolved = path.resolve(strict=False)
+        if resolved != root and not resolved.is_relative_to(root):
+            return False
+        if _is_symlink_or_reparse(path):
+            real = path.resolve(strict=True)
+            if real != root and not real.is_relative_to(root):
+                return False
+        return True
+    except OSError:
+        return False
+
+
 def _walk(exts: tuple[str, ...]) -> list[tuple[str, Path]]:
-    """遍历 vault 中指定扩展名的文件（跳过隐藏文件/目录），返回 [(相对路径, 绝对路径)]。"""
+    """遍历 vault 中指定扩展名的文件（跳过隐藏文件/目录与越界符号链接/重解析点），返回 [(相对路径, 绝对路径)]。"""
     root = vault_root()
     out: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        rel_dir = Path(dirpath).relative_to(root).as_posix()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_dir = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d.startswith("."):
+                continue
+            dp = cur_dir / d
+            if _is_symlink_or_reparse(dp) or not _is_safe_vault_entry(dp, root):
+                log.warning("Skipping symlink/reparse directory in vault: %s", dp)
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        rel_dir = cur_dir.relative_to(root).as_posix()
         for fn in sorted(filenames):
             if fn.startswith(".") or not fn.lower().endswith(exts):
                 continue
+            fp = cur_dir / fn
+            if not _is_safe_vault_entry(fp, root):
+                log.warning("Skipping out-of-vault symlink/reparse file: %s", fp)
+                continue
             rel = fn if rel_dir in ("", ".") else f"{rel_dir}/{fn}"
-            out.append((rel, Path(dirpath) / fn))
+            out.append((rel, fp))
     return out
 
 
@@ -437,7 +488,10 @@ def scan(full: bool = False) -> dict:
     emb_paths = {r["path"] for r in db.q("SELECT path FROM note_embeddings")}
     seen: set[str] = set()
     added = updated = 0
+    root = vault_root()
     for rel, fullp in _walk((NOTE_EXT,)):
+        if not _is_safe_vault_entry(fullp, root):
+            continue
         seen.add(rel)
         isolated_index = is_conflict_path(rel) or _is_internal_path(rel) or is_private_path(rel)
         try:
@@ -814,12 +868,17 @@ def tree() -> list:
             if e.name.startswith("."):
                 continue
             rel = f"{prefix}/{e.name}" if prefix else e.name
+            ep = Path(e.path)
             try:
                 if e.is_dir(follow_symlinks=False):
+                    if _is_symlink_or_reparse(ep) or not _is_safe_vault_entry(ep, root):
+                        continue
                     if _is_internal_path(rel) or is_private_path(rel):
                         continue
-                    folders.append({"name": e.name, "path": rel, "type": "folder", "children": build(Path(e.path), rel)})
-                elif e.is_file() and e.name.lower().endswith((NOTE_EXT, CANVAS_EXT)):
+                    folders.append({"name": e.name, "path": rel, "type": "folder", "children": build(ep, rel)})
+                elif e.is_file(follow_symlinks=True) and e.name.lower().endswith((NOTE_EXT, CANVAS_EXT)):
+                    if not _is_safe_vault_entry(ep, root):
+                        continue
                     if is_isolated_path(rel):
                         continue
                     ext = NOTE_EXT if e.name.lower().endswith(NOTE_EXT) else CANVAS_EXT
@@ -840,14 +899,18 @@ def list_folders() -> list[str]:
     """列出笔记库中所有非隐藏、非隔离的文件夹相对路径（包含空文件夹）。"""
     root = vault_root()
     out: list[str] = []
-    for dirpath, dirnames, _ in os.walk(root):
-        rel_cur = Path(dirpath).relative_to(root).as_posix()
+    for dirpath, dirnames, _ in os.walk(root, followlinks=False):
+        cur_dir = Path(dirpath)
+        rel_cur = cur_dir.relative_to(root).as_posix()
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             if d.startswith("."):
                 continue
             cand_rel = d if rel_cur in ("", ".") else f"{rel_cur}/{d}"
             if _is_internal_path(cand_rel) or is_private_path(cand_rel):
+                continue
+            dp = cur_dir / d
+            if _is_symlink_or_reparse(dp) or not _is_safe_vault_entry(dp, root):
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -1635,26 +1698,50 @@ _SAFE_ASSET_EXTS = {
 
 
 def resolve_vault_asset(rel_path: str) -> Path | None:
-    """安全解析 Obsidian 笔记内 ![[img.png]] 引用路径：支持相对路径或仅文件名查找，严格防穿越。"""
+    """安全解析 Obsidian 笔记内 ![[img.png]] 引用路径：支持相对路径或仅文件名查找，严格防穿越与隔离目录泄露。"""
     raw = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
-    if not raw or ".." in raw.split("/"):
+    if not raw or "\x00" in raw or ".." in raw.split("/"):
         return None
     root = vault_root().resolve()
-    cand = (root / raw).resolve()
+    cand_raw = root / raw
+    cand = cand_raw.resolve()
     if cand.is_file() and cand.is_relative_to(root) and cand.suffix.lower() in _SAFE_ASSET_EXTS:
-        if TRASH_DIR not in cand.relative_to(root).parts:
+        rel_parts = cand.relative_to(root).parts
+        rel_pos = cand.relative_to(root).as_posix()
+        if TRASH_DIR not in rel_parts and not any(p.startswith(".") for p in rel_parts) and not is_isolated_path(rel_pos):
             return cand
-    # 按文件名在 vault 内查找（兼容 Obsidian 短名引用 ![[diagram.png]]）
+    # 按文件名在 vault 内查找（兼容 Obsidian 短名引用 ![[diagram.png]]），严格跳过隐藏/隔离/越界目录
     fname = posixpath.basename(raw).lower()
     if not fname or Path(fname).suffix.lower() not in _SAFE_ASSET_EXTS:
         return None
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != TRASH_DIR]
-        for fn in filenames:
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(root).as_posix()
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d.startswith(".") or d == TRASH_DIR:
+                continue
+            cand_rel = d if rel_dir in ("", ".") else f"{rel_dir}/{d}"
+            if is_isolated_path(cand_rel):
+                continue
+            dp = cur_dir / d
+            if _is_symlink_or_reparse(dp) or not _is_safe_vault_entry(dp, root):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            if fn.startswith("."):
+                continue
             if fn.lower() == fname:
-                hit = (Path(dirpath) / fn).resolve()
-                if hit.is_file() and hit.is_relative_to(root):
-                    return hit
+                fp = cur_dir / fn
+                if not _is_safe_vault_entry(fp, root):
+                    continue
+                hit = fp.resolve()
+                if hit.is_file() and hit.is_relative_to(root) and hit.suffix.lower() in _SAFE_ASSET_EXTS:
+                    hit_parts = hit.relative_to(root).parts
+                    hit_rel = hit.relative_to(root).as_posix()
+                    if TRASH_DIR not in hit_parts and not any(p.startswith(".") for p in hit_parts) and not is_isolated_path(hit_rel):
+                        return hit
     return None
 
 
@@ -1699,8 +1786,14 @@ def restore_from_trash(trash_rel: str) -> dict:
     dst_rel = _norm_rel(orig_rel, NOTE_EXT)
     dst = _abs(dst_rel)
     if dst.exists():
+        parent_dir = posixpath.dirname(dst_rel)
         stem = dst.stem
-        dst_rel = _norm_rel(f"{posixpath.dirname(dst_rel)}/{stem} (恢复){NOTE_EXT}".lstrip("/"), NOTE_EXT)
+        cand_rel = _norm_rel(f"{parent_dir}/{stem} (恢复){NOTE_EXT}".lstrip("/"), NOTE_EXT)
+        idx = 2
+        while _abs(cand_rel).exists():
+            cand_rel = _norm_rel(f"{parent_dir}/{stem} (恢复 {idx}){NOTE_EXT}".lstrip("/"), NOTE_EXT)
+            idx += 1
+        dst_rel = cand_rel
         dst = _abs(dst_rel)
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:

@@ -239,6 +239,9 @@ class OpenAICompatProvider(Provider):
         return body
 
     async def stream(self, req: ChatRequest) -> AsyncIterator[dict]:
+        from .registry import validate_runtime_provider_url
+
+        validate_runtime_provider_url(self.model, resolve_dns=True)
         body = self._body(req)
         calls: dict[int, dict] = {}
         usage = Usage()
@@ -248,7 +251,7 @@ class OpenAICompatProvider(Provider):
         # 深度思考与长窗口需要更宽裕的读取超时（300s），避免思考阶段无正文输出时触发 ReadTimeout
         timeout = httpx.Timeout(300.0, connect=20.0)
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                 async with client.stream("POST", f"{self._base()}/chat/completions", headers=self._headers(), json=body) as r:
                     if r.status_code >= 400:
                         txt = (await r.aread()).decode("utf-8", "ignore")
@@ -389,7 +392,7 @@ class OpenAICompatProvider(Provider):
             if in_reasoning:
                 yield {"type": "text", "delta": "</think>\n\n"}
             if yielded_chars >= 60:
-                yield {"type": "text", "delta": "\n\n*(注：上游连接在长回复末尾提前结束，如需补充后半段可点击继续)*"}
+                yield {"type": "text", "delta": "\n\n*(Note: Upstream connection closed early near the end of a long response; send a follow-up to continue.)*"}
                 stop = "length"
             else:
                 raise ProviderError(
@@ -410,9 +413,12 @@ class OpenAICompatProvider(Provider):
         yield {"type": "done", "stop_reason": stop}
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        from .registry import validate_runtime_provider_url
+
+        validate_runtime_provider_url(self.model, resolve_dns=True)
         out: list[list[float]] = []
         total_prompt_tokens = 0
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0), follow_redirects=False) as client:
             for i in range(0, len(texts), 64):
                 batch = texts[i:i + 64]
                 r = await client.post(f"{self._base()}/embeddings", headers=self._headers(),

@@ -597,12 +597,18 @@ def test_slice8_providers_structured_english_errors(client):
     assert ei_rr_mock.value.error_code == "ERR_PROVIDER_MOCK_RERANK_UNSUPPORTED"
     assert not cjk.search(str(ei_rr_mock.value))
 
-    rr_ssrf = registry.save_model({
+    rr_ssrf = {
+        "id": "ssrf_rerank_test",
         "name": "SSRF Rerank",
         "provider": "openai",
         "base_url": "http://169.254.169.254/latest",
         "model": "bge-reranker",
-    })
+    }
+    with pytest.raises(ValueError) as ei_save_ssrf:
+        registry.save_model(rr_ssrf)
+    assert isinstance(ei_save_ssrf.value, AppError)
+    assert ei_save_ssrf.value.error_code == "ERR_SSRF_BLOCKED_IP"
+    assert not cjk.search(str(ei_save_ssrf.value))
     with pytest.raises(ProviderError) as ei_rr_ssrf:
         asyncio.run(registry.LLM(rr_ssrf, task="rerank", explicit_override=True).rerank("q", ["doc1"]))
     assert isinstance(ei_rr_ssrf.value, AppError)

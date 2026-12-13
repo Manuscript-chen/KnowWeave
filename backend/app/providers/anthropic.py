@@ -139,13 +139,16 @@ class AnthropicProvider(Provider):
         return body
 
     async def stream(self, req: ChatRequest) -> AsyncIterator[dict]:
+        from .registry import validate_runtime_provider_url
+
+        validate_runtime_provider_url(self.model, resolve_dns=True)
         body = self._body(req)
         headers = {"x-api-key": self.api_key or "", "anthropic-version": "2023-06-01", "content-type": "application/json"}
         usage = Usage()
         stop = None
         blocks: dict[int, dict] = {}
         wire_to_internal = {_to_wire_tool_name(t.name): t.name for t in (req.tools or [])}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0), follow_redirects=False) as client:
             async with client.stream("POST", f"{self._base()}/v1/messages", headers=headers, json=body) as r:
                 if r.status_code >= 400:
                     txt = (await r.aread()).decode("utf-8", "ignore")

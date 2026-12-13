@@ -2,17 +2,29 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import socket
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from . import config, db
+from . import config
 from .errors import AppError, coerce_error_code
+
+log = logging.getLogger("kw.net_guard")
 
 _MAX_URL_LEN = 2048
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
+_SENSITIVE_REDIRECT_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "apikey",
+    "api-key",
+    "x-api-key",
+    "x-auth-token",
+})
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -25,12 +37,16 @@ _RFC1918_NETS = (
 )
 _ULA_V6_NET = ipaddress.ip_network("fc00::/7")
 
-_ALWAYS_BLOCKED_HOSTS = frozenset({
-    "localhost",
-    "localhost.localdomain",
+_ALWAYS_BLOCKED_METADATA_HOSTS = frozenset({
     "metadata",
     "metadata.google.internal",
+    "metadata.azure.internal",
 })
+_LOOPBACK_HOSTNAMES = frozenset({
+    "localhost",
+    "localhost.localdomain",
+})
+_ALWAYS_BLOCKED_HOSTS = _ALWAYS_BLOCKED_METADATA_HOSTS | _LOOPBACK_HOSTNAMES
 
 
 class UnsafeOutboundUrlError(AppError, ValueError):
@@ -64,16 +80,8 @@ class AirgappedBlockedError(AppError, RuntimeError):
 
 
 def get_privacy_prefs() -> dict[str, Any]:
-    """按共享契约读取 user_preferences.privacy 字典。"""
-    getter = getattr(config, "get_user_prefs", None)
-    try:
-        prefs = getter() if callable(getter) else (db.get_setting("user_preferences", {}) or {})
-    except Exception:  # noqa: BLE001
-        prefs = {}
-    if not isinstance(prefs, dict):
-        return {}
-    priv = prefs.get("privacy", {})
-    return priv if isinstance(priv, dict) else {}
+    """按共享契约读取 user_preferences.privacy 字典（委托给 config.get_privacy_prefs 单一真值，异常时 Fail-Closed）。"""
+    return config.get_privacy_prefs()
 
 
 def get_privacy_flags() -> dict[str, Any]:
@@ -111,6 +119,7 @@ def is_forbidden_ip(
     ip_str: str,
     *,
     allow_lan: bool = False,
+    allow_loopback: bool = False,
     allow_tun_fake_ip: bool = False,
 ) -> bool:
     """判定 IP 是否属于禁止出网的地址段（回环/元数据/链路本地/CGNAT/未指定/组播/保留及默认禁止私网）。"""
@@ -126,9 +135,11 @@ def is_forbidden_ip(
     if allow_tun_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
         return False
 
+    if ip.is_loopback:
+        return not allow_loopback
+
     if (
-        ip.is_loopback
-        or ip.is_link_local
+        ip.is_link_local
         or ip.is_multicast
         or ip.is_unspecified
         or ip.is_reserved
@@ -159,6 +170,7 @@ def validate_outbound_url_detail(
     url: str,
     *,
     allow_lan: bool = False,
+    allow_loopback: bool = False,
     resolve_dns: bool = True,
     allow_tun_fake_ip: bool = True,
 ) -> tuple[bool, str, dict[str, Any]]:
@@ -177,7 +189,12 @@ def validate_outbound_url_detail(
     if not host:
         return False, "ERR_URL_HOST_INVALID", {}
 
-    if host in _ALWAYS_BLOCKED_HOSTS or host.endswith(".internal"):
+    if host in _ALWAYS_BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+        return False, "ERR_SSRF_BLOCKED_HOST", {"host": host}
+
+    if host in _LOOPBACK_HOSTNAMES or host.endswith(".localhost"):
+        if allow_loopback:
+            return True, "", {}
         return False, "ERR_SSRF_BLOCKED_HOST", {"host": host}
 
     if not allow_lan and host.endswith((".local", ".lan")):
@@ -186,7 +203,7 @@ def validate_outbound_url_detail(
     # IP 字面量直接校验（禁止字面量 Fake-IP）
     ip_cand = host.split("%", 1)[0]
     if _try_parse_ip(ip_cand) is not None:
-        if is_forbidden_ip(ip_cand, allow_lan=allow_lan, allow_tun_fake_ip=False):
+        if is_forbidden_ip(ip_cand, allow_lan=allow_lan, allow_loopback=allow_loopback, allow_tun_fake_ip=False):
             return False, "ERR_SSRF_BLOCKED_IP", {"host": host}
         return True, "", {}
 
@@ -198,7 +215,7 @@ def validate_outbound_url_detail(
             if not ips:
                 return False, "ERR_SSRF_DNS_EMPTY", {"host": host}
             for ip_s in ips:
-                if is_forbidden_ip(ip_s, allow_lan=allow_lan, allow_tun_fake_ip=allow_tun_fake_ip):
+                if is_forbidden_ip(ip_s, allow_lan=allow_lan, allow_loopback=allow_loopback, allow_tun_fake_ip=allow_tun_fake_ip):
                     return False, "ERR_SSRF_DNS_PRIVATE", {"host": host}
         except (socket.gaierror, OSError):
             return False, "ERR_SSRF_DNS_FAILED", {"host": host}
@@ -212,6 +229,7 @@ def validate_outbound_url(
     url: str,
     *,
     allow_lan: bool = False,
+    allow_loopback: bool = False,
     resolve_dns: bool = True,
     allow_tun_fake_ip: bool = True,
 ) -> tuple[bool, str]:
@@ -219,10 +237,39 @@ def validate_outbound_url(
     ok, code, _params = validate_outbound_url_detail(
         url,
         allow_lan=allow_lan,
+        allow_loopback=allow_loopback,
         resolve_dns=resolve_dns,
         allow_tun_fake_ip=allow_tun_fake_ip,
     )
     return ok, ("" if ok else code)
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    p = urlparse(str(url or "").strip())
+    scheme = (p.scheme or "").lower()
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    try:
+        port = p.port
+    except ValueError:
+        port = None
+    eff_port = int(port) if port is not None else (443 if scheme == "https" else (80 if scheme == "http" else 0))
+    return scheme, host, eff_port
+
+
+def _strip_redirect_credentials(req_kwargs: dict[str, Any]) -> None:
+    req_kwargs.pop("auth", None)
+    req_kwargs.pop("cookies", None)
+    hdrs = req_kwargs.get("headers")
+    if hdrs is None:
+        return
+    if hasattr(hdrs, "items"):
+        req_kwargs["headers"] = {
+            k: v for k, v in hdrs.items() if str(k).strip().lower() not in _SENSITIVE_REDIRECT_HEADERS
+        }
+    elif isinstance(hdrs, (list, tuple)):
+        req_kwargs["headers"] = [
+            (k, v) for k, v in hdrs if str(k).strip().lower() not in _SENSITIVE_REDIRECT_HEADERS
+        ]
 
 
 async def safe_request(
@@ -231,21 +278,28 @@ async def safe_request(
     url: str,
     *,
     allow_lan: bool = False,
+    allow_loopback: bool = False,
     max_redirects: int = 5,
     check_airgapped: bool = True,
     **kwargs: Any,
 ) -> httpx.Response:
-    """带逐跳 Fail-Closed SSRF 校验的异步 HTTP 请求封装（禁用盲目自动重定向）。"""
+    """带逐跳 Fail-Closed SSRF 校验的异步 HTTP 请求封装（禁用盲目自动重定向，跨源重定向剥离认证凭据）。"""
     if check_airgapped and get_privacy_flags()["airgapped"]:
         raise AirgappedBlockedError("ERR_AIRGAPPED_OFFLINE")
 
     cur_url = str(url or "").strip()
+    orig_origin = _url_origin(cur_url)
     cur_method = method.upper()
     req_kwargs = dict(kwargs)
     req_kwargs["follow_redirects"] = False
 
     for _hop in range(max_redirects + 1):
-        ok, code, params = validate_outbound_url_detail(cur_url, allow_lan=allow_lan, resolve_dns=True)
+        ok, code, params = validate_outbound_url_detail(
+            cur_url,
+            allow_lan=allow_lan,
+            allow_loopback=allow_loopback,
+            resolve_dns=True,
+        )
         if not ok:
             raise UnsafeOutboundUrlError(code, params=params)
 
@@ -263,7 +317,12 @@ async def safe_request(
         headers = getattr(resp, "headers", None)
         loc = headers.get("location") if headers is not None and hasattr(headers, "get") else None
         if getattr(resp, "status_code", 0) in _REDIRECT_CODES and loc:
-            cur_url = urljoin(cur_url, loc)
+            next_url = urljoin(cur_url, loc)
+            next_origin = _url_origin(next_url)
+            if next_origin != _url_origin(cur_url) or next_origin != orig_origin:
+                _strip_redirect_credentials(req_kwargs)
+            req_kwargs.pop("params", None)
+            cur_url = next_url
             if resp.status_code in (301, 302, 303) and cur_method not in ("GET", "HEAD"):
                 cur_method = "GET"
                 for body_key in ("json", "content", "data", "files"):

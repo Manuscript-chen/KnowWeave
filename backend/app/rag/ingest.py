@@ -222,7 +222,13 @@ def _extract_docx(data: bytes) -> list[dict]:
             raise DomainValueError("ERR_INGEST_DOCX_MISSING_XML") from e
         if info.file_size > MAX_DOCX_XML:
             raise DomainValueError("ERR_INGEST_DOCX_TOO_LARGE")
-        xml = zf.read(info)
+        try:
+            with zf.open(info, "r") as fp:
+                xml = fp.read(MAX_DOCX_XML + 1)
+        except zipfile.BadZipFile as e:
+            raise DomainValueError("ERR_INGEST_DOCX_INVALID_ZIP") from e
+        if len(xml) > MAX_DOCX_XML:
+            raise DomainValueError("ERR_INGEST_DOCX_TOO_LARGE")
     try:
         root = ET.fromstring(xml)
     except ET.ParseError as e:

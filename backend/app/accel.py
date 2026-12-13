@@ -102,10 +102,10 @@ def batch_cosine(matrix: np.ndarray, query: np.ndarray) -> np.ndarray:
     mat = np.ascontiguousarray(matrix, dtype=np.float32)
     qv = np.ascontiguousarray(query, dtype=np.float32)
     if mat.ndim != 2:
-        raise ValueError(f"batch_cosine matrix 须为 2D，收到 {mat.ndim}D")
+        raise ValueError(f"batch_cosine matrix must be 2D, got {mat.ndim}D")
     n, dim = mat.shape
     if qv.ndim != 1 or qv.size != dim:
-        raise ValueError(f"batch_cosine query 维度不匹配：期望 ({dim},)，收到 {qv.shape}")
+        raise ValueError(f"batch_cosine query shape mismatch: expected ({dim},), got {qv.shape}")
     if _lib is not None and n > 0 and dim > 0:
         out = np.empty(n, dtype=np.float32)
         _lib.kw_batch_cosine(
@@ -175,7 +175,7 @@ def fsrs_retrievability_batch(elapsed_days: np.ndarray, stability: np.ndarray) -
     el = np.ascontiguousarray(elapsed_days, dtype=np.float64)
     st = np.ascontiguousarray(stability, dtype=np.float64)
     if el.ndim != 1 or st.ndim != 1 or el.size != st.size:
-        raise ValueError(f"fsrs_retrievability_batch 输入须为等长 1D 数组，收到 {el.shape} vs {st.shape}")
+        raise ValueError(f"fsrs_retrievability_batch inputs must be equal-length 1D arrays, got {el.shape} vs {st.shape}")
     n = int(el.size)
     if n == 0:
         return np.zeros(0, dtype=np.float64)

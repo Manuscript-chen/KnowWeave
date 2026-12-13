@@ -185,11 +185,11 @@ def _tracked_index_file() -> Path:
 
 
 def _index_file() -> Path:
-    return _project_root() / "backend" / "data" / "store_catalog_index.json"
+    return config.data_dir() / "store_catalog_index.json"
 
 
 def _downloaded_kbs_dir() -> Path:
-    return _project_root() / "backend" / "data" / "downloaded_kbs"
+    return config.data_dir() / "downloaded_kbs"
 
 
 def _load_index_json() -> dict[str, Any]:

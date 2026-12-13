@@ -16,6 +16,7 @@ from __future__ import annotations
 import getpass
 import io
 import json
+import logging
 import os
 import platform
 import re
@@ -27,8 +28,11 @@ from typing import Any, Iterable
 from . import config, db
 from .providers import registry
 
+log = logging.getLogger("kw.crash_bundle")
+
 BUNDLE_FORMAT = "knowweave_sanitized_crash_bundle_v1"
 TELEMETRY_POLICY = "zero_background_telemetry_manual_local_export_only"
+_MAX_AUDIT_MEMBER_BYTES = 10 * 1024 * 1024
 
 # ------------------------------------------------------------------ Regex detectors & scrubbers
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -70,10 +74,9 @@ _PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"[A-Za-z]:\\[^\s\"'<>|,;)}\]]+(?:(?: +[^\s\"'<>|,;)}\]\\/:]+){1,3}\\[^\s\"'<>|,;)}\]]*)*"
     ),
-    # Windows drive forward-slash paths
+    # Windows drive forward-slash paths (any drive letter, avoiding URL schemes like https://)
     re.compile(
-        r"[A-Za-z]:/(?:Users|Documents|ProgramData|AppData|Windows|Temp|tmp|home|var|data)[^\s\"'<>|,;)}\]]*(?:(?: +[^\s\"'<>|,;)}\]\\/:]+){1,3}/[^\s\"'<>|,;)}\]]*)*",
-        re.IGNORECASE,
+        r"(?<![A-Za-z0-9_])[A-Za-z]:/[^\s\"'<>|,;)}\]]+(?:(?: +[^\s\"'<>|,;)}\]\\/:]+){1,3}/[^\s\"'<>|,;)}\]]*)*"
     ),
     # UNC network paths
     re.compile(
@@ -94,6 +97,10 @@ _PRIVATE_LAN_IPV4_RE = re.compile(
     r"169\.254\.\d{1,3}\.\d{1,3}|"
     r"127\.\d{1,3}\.\d{1,3}\.\d{1,3}"
     r")(?::\d{1,5})?\b"
+)
+_PRIVATE_LAN_IPV6_RE = re.compile(
+    r"(?<![A-Fa-f0-9:])(?:\[)?(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}):[0-9a-f:]{1,39}(?:%[A-Za-z0-9_.-]+)?(?:\])?(?::\d{1,5})?(?![A-Fa-f0-9:])",
+    re.IGNORECASE,
 )
 
 _UUID_RE = re.compile(r"\b([0-9a-f]{6})[0-9a-f]{2}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
@@ -164,16 +171,16 @@ def _collect_local_usernames(extra_usernames: Iterable[str] = ()) -> list[str]:
             val = str(getter() or "").strip()
             if len(val) >= 2:
                 candidates.add(val)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Failed to inspect local username candidate: %s", exc)
     try:
         prefs = db.get_setting("user_preferences", {}) or {}
         if isinstance(prefs, dict):
             disp = str((prefs.get("profile") or {}).get("display_name") or "").strip()
             if len(disp) >= 2:
                 candidates.add(disp)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Failed to read display_name for username scrubbing: %s", exc)
     for u in extra_usernames:
         s = str(u or "").strip()
         if len(s) >= 2:
@@ -195,14 +202,15 @@ def sanitize_diagnostic_text(
     for pat, repl in _SECRET_PATTERNS:
         s = pat.sub(repl, s)
 
-    # Scrub configured vault/data/home directory paths first (handles paths with spaces)
+    # Scrub configured vault/data/home directory paths first (case-insensitive for Windows, handles spaces)
     for dir_getter in (config.vault_dir, config.data_dir, Path.home):
         try:
             dstr = str(dir_getter())
             if dstr and len(dstr) >= 4:
-                s = s.replace(dstr, "[LOCAL_PATH]").replace(dstr.replace("\\", "/"), "[LOCAL_PATH]")
-        except Exception:  # noqa: BLE001
-            pass
+                for variant in dict.fromkeys((dstr, dstr.replace("\\", "/"))):
+                    s = re.sub(re.escape(variant), "[LOCAL_PATH]", s, flags=re.IGNORECASE)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Failed to resolve local directory path for scrubbing: %s", exc)
 
     usernames = _collect_local_usernames(extra_usernames) if scrub_usernames else []
     # Scrub space-containing usernames with a bracket-free sentinel before path regexes so
@@ -221,6 +229,7 @@ def sanitize_diagnostic_text(
     if has_spaced_sentinel:
         s = s.replace("__KW_OS_USER__", "[OS_USER]")
     s = _PRIVATE_LAN_IPV4_RE.sub("[REDACTED_LAN]", s)
+    s = _PRIVATE_LAN_IPV6_RE.sub("[REDACTED_LAN]", s)
     s = _UUID_RE.sub(r"\1...", s)
 
     for uname in usernames:
@@ -423,8 +432,8 @@ def _collect_loaded_routers() -> list[str]:
         loaded = getattr(_main, "loaded", None)
         if isinstance(loaded, list) and loaded:
             return sorted(str(x) for x in loaded)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Failed to collect loaded routers for crash bundle: %s", exc)
     return ["system"]
 
 
@@ -604,8 +613,15 @@ def audit_zip_for_sensitive_leaks(
         "private_lan_ipv4": [],
     }
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        for member in zf.namelist():
-            text = zf.read(member).decode("utf-8", errors="replace")
+        for info in zf.infolist():
+            member = info.filename
+            with zf.open(info, "r") as fp:
+                raw = fp.read(_MAX_AUDIT_MEMBER_BYTES + 1)
+            if len(raw) > _MAX_AUDIT_MEMBER_BYTES:
+                raise ValueError(
+                    f"Crash bundle member {member!r} exceeds maximum audit read limit ({_MAX_AUDIT_MEMBER_BYTES} bytes)"
+                )
+            text = raw.decode("utf-8", errors="replace")
             low = text.lower()
 
             for phrase in note_phrases:
@@ -629,7 +645,7 @@ def audit_zip_for_sensitive_leaks(
             for ip in private_ips:
                 if ip and ip in text:
                     findings["private_lan_ipv4"].append(f"{member}:ip_literal")
-            if _PRIVATE_LAN_IPV4_RE.search(text):
+            if _PRIVATE_LAN_IPV4_RE.search(text) or _PRIVATE_LAN_IPV6_RE.search(text):
                 findings["private_lan_ipv4"].append(f"{member}:ip_pattern")
     return findings
 

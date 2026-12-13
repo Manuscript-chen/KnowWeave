@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib
+import ipaddress
 import logging
 import re
 from contextlib import asynccontextmanager
@@ -65,9 +66,36 @@ async def lifespan(_app):
             pass
 
 
-_ALLOWED_ORIGIN_RE = re.compile(
-    r"^(?:https?://(?:127\.0\.0\.1|localhost|\[::1\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?::\d{1,5})?|(?:capacitor|ionic|tauri)://localhost|app://localhost)$",
+_LOOPBACK_ORIGIN_RE = re.compile(
+    r"^(?:https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?|(?:capacitor|ionic|tauri)://localhost(?::\d{1,5})?|app://[a-z0-9._-]+(?::\d{1,5})?)$",
     re.IGNORECASE,
+)
+_LAN_ORIGIN_RE = re.compile(
+    r"^https?://(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|[a-z0-9][a-z0-9.-]{0,60}\.local)(?::\d{1,5})?$",
+    re.IGNORECASE,
+)
+_ALLOWED_ORIGIN_RE = _LOOPBACK_ORIGIN_RE
+_MDNS_LOCAL_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,60}\.local$", re.IGNORECASE)
+_LAN_SYNC_EXACT_PATHS = frozenset({
+    "/api/health",
+    "/api/sync/ping",
+    "/api/sync/lan-info",
+    "/api/sync/mdns/peers",
+    "/api/sync/info",
+    "/api/sync/pair",
+    "/api/sync/pair-status",
+    "/api/sync/pair/qr",
+    "/api/sync/pair/exchange",
+    "/api/sync/manifest",
+    "/api/sync/lan-sync",
+    "/api/sync/pull",
+    "/api/sync/push",
+    "/api/sync/envelope",
+})
+_LAN_SYNC_PREFIXES = (
+    "/api/sync/account/",
+    "/api/sync/remote-",
+    "/api/sync/aead/",
 )
 _SENSITIVE_LOCAL_PREFIXES = (
     "/api/harness/code/check",
@@ -84,6 +112,7 @@ _SENSITIVE_LOCAL_PREFIXES = (
     "/api/sync/rotate-pin",
     "/api/sync/pin-policy",
     "/api/sync/resolve-conflict",
+    "/api/sync/conflicts",
     "/api/sync/devices",
 )
 _PAIRED_OR_LOCAL_PREFIXES = (
@@ -94,7 +123,7 @@ app = FastAPI(title="知络 KnowWeave API", version=config.APP_VERSION, lifespan
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=_ALLOWED_ORIGIN_RE.pattern,
+    allow_origin_regex=_LOOPBACK_ORIGIN_RE.pattern,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -105,25 +134,123 @@ def _is_loopback_client(request) -> bool:
     return sync_crypto.is_loopback_request(request)
 
 
+def _is_loopback_origin(origin: str) -> bool:
+    return bool(origin and _LOOPBACK_ORIGIN_RE.match(origin.strip()))
+
+
+def _is_lan_origin(origin: str) -> bool:
+    return bool(origin and _LAN_ORIGIN_RE.match(origin.strip()))
+
+
+def _is_lan_sync_path(path: str) -> bool:
+    p = (path or "").rstrip("/") or "/"
+    return p in _LAN_SYNC_EXACT_PATHS or any(p.startswith(pfx) for pfx in _LAN_SYNC_PREFIXES)
+
+
+def _is_allowed_host_header(raw_host: str, *, allow_mdns_local: bool = False) -> bool:
+    """Validate Host header against loopback/literal LAN IP to prevent DNS rebinding."""
+    s = (raw_host or "").strip()
+    if not s:
+        return True
+    if any(ch.isspace() for ch in s) or "/" in s or "@" in s or "\\" in s:
+        return False
+    host = s
+    if s.startswith("["):
+        end_idx = s.find("]")
+        if end_idx < 0:
+            return False
+        host = s[1:end_idx]
+        rest = s[end_idx + 1:]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+            port = int(rest[1:])
+            if not (1 <= port <= 65535):
+                return False
+    elif ":" in s:
+        h_part, p_part = s.rsplit(":", 1)
+        if not p_part.isdigit():
+            return False
+        port = int(p_part)
+        if not (1 <= port <= 65535):
+            return False
+        host = h_part
+    h = host.strip().lower().rstrip(".")
+    if h in ("localhost", "127.0.0.1", "::1", "testserver", "testclient"):
+        return True
+    if allow_mdns_local and _MDNS_LOCAL_HOST_RE.fullmatch(h):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv4Address):
+            if ip.is_loopback or ip.is_private:
+                return not (ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+            if ip in ipaddress.ip_network("100.64.0.0/10"):
+                return True
+        elif isinstance(ip, ipaddress.IPv6Address) and ip.is_loopback:
+            return True
+    except ValueError:
+        return False
+    return False
+
+
 @app.middleware("http")
 async def _guard_sensitive_local_origins(request, call_next):
-    origin = (request.headers.get("origin") or "").strip()
+    headers = getattr(request, "headers", None) or {}
     path = request.url.path
+    method = str(getattr(request, "method", "GET") or "GET").upper()
+    is_lan_sync = _is_lan_sync_path(path)
+
+    raw_host = (headers.get("host") or "").strip()
+    if raw_host and not _is_allowed_host_header(raw_host, allow_mdns_local=is_lan_sync):
+        return JSONResponse(status_code=403, content=error_payload("ERR_FORBIDDEN", {"target": "untrusted_host"}))
+
+    is_loopback_client = _is_loopback_client(request)
+    origin = (headers.get("origin") or "").strip()
+    lan_origin_on_sync = False
+    if origin:
+        if _is_loopback_origin(origin):
+            pass
+        elif is_lan_sync and not is_loopback_client and _is_lan_origin(origin):
+            lan_origin_on_sync = True
+        else:
+            if path.startswith("/api/system/diagnostics"):
+                return JSONResponse(status_code=403, content=error_payload("ERR_FORBIDDEN", {"target": "diagnostics_untrusted_origin"}))
+            return JSONResponse(status_code=403, content=error_payload("ERR_UNTRUSTED_ORIGIN"))
+
     is_sensitive_local = any(path.startswith(pfx) for pfx in _SENSITIVE_LOCAL_PREFIXES)
     is_paired_or_local = any(path.startswith(pfx) for pfx in _PAIRED_OR_LOCAL_PREFIXES)
-    if origin and (is_sensitive_local or is_paired_or_local):
-        if not _ALLOWED_ORIGIN_RE.match(origin):
-            return JSONResponse(status_code=403, content=error_payload("ERR_UNTRUSTED_ORIGIN"))
-    if is_sensitive_local:
-        if not _is_loopback_client(request):
+    if not is_loopback_client:
+        if is_paired_or_local:
+            from .api import sync as _sync_api
+            dev_tok = (headers.get("x-device-token") or "").strip()
+            auth_hdr = (headers.get("authorization") or "").strip()
+            if not _sync_api._paired_device_from_headers(dev_tok, auth_hdr):
+                return JSONResponse(status_code=403, content=error_payload("ERR_ACCOUNT_REGISTER_UNAUTHORIZED"))
+        elif is_sensitive_local:
             return JSONResponse(status_code=403, content=error_payload("ERR_LOCAL_CLIENT_ONLY"))
-    elif is_paired_or_local and not _is_loopback_client(request):
-        from .api import sync as _sync_api
-        dev_tok = (request.headers.get("x-device-token") or "").strip()
-        auth_hdr = (request.headers.get("authorization") or "").strip()
-        if not _sync_api._paired_device_from_headers(dev_tok, auth_hdr):
-            return JSONResponse(status_code=403, content=error_payload("ERR_ACCOUNT_REGISTER_UNAUTHORIZED"))
-    return await call_next(request)
+        elif not is_lan_sync:
+            return JSONResponse(status_code=403, content=error_payload("ERR_FORBIDDEN", {"target": path}))
+
+    if lan_origin_on_sync and method == "OPTIONS":
+        return JSONResponse(
+            status_code=200,
+            content={},
+            headers={
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+                "Access-Control-Allow-Headers": headers.get("access-control-request-headers") or "*",
+                "Vary": "Origin",
+            },
+        )
+
+    resp = await call_next(request)
+    if lan_origin_on_sync:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        existing_vary = resp.headers.get("Vary") or ""
+        if "origin" not in existing_vary.lower():
+            resp.headers["Vary"] = f"{existing_vary}, Origin".lstrip(", ")
+    return resp
 
 
 @app.middleware("http")
@@ -212,7 +339,13 @@ def get_vault_asset(path: str):
     fpath = _vstore.resolve_vault_asset(path)
     if not fpath:
         raise AppError("ERR_VAULT_ASSET_NOT_FOUND", status_code=404, params={"path": path})
-    return FileResponse(fpath)
+    headers = {
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if fpath.suffix.lower() == ".svg":
+        headers["Content-Disposition"] = "attachment"
+    return FileResponse(fpath, headers=headers)
 
 
 _fe = config.frontend_dir()

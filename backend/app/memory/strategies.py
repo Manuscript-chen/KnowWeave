@@ -514,7 +514,8 @@ def migrate_legacy_vault_memories() -> dict[str, int]:
                         _insert_item("v6", "file", body, key=target_rel)
                 src.unlink(missing_ok=True)
                 vault_cleaned += 1
-            except OSError:
+            except OSError as exc:
+                log.warning("Failed to migrate legacy vault memory file %s: %s", src, exc)
                 continue
         # 清理空的历史 _memories 目录树
         for d in sorted(legacy_root.rglob("*"), reverse=True):

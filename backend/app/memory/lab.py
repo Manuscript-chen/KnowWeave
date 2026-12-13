@@ -1,17 +1,27 @@
 """Memory Lab：策略 A/B 并排对比、盲测投票记分牌、30 天模拟学生自动化评测（SPEC §5）。"""
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
+import os
 import re
+import sys
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from .. import config, db
-from ..errors import DomainValueError
+from ..errors import DomainRuntimeError, DomainValueError
 from ..providers.base import Message
 from ..providers.mock import register_mock
-from ..providers.registry import llm_for
+from ..providers.registry import ensure_defaults, llm_for
 from .base import LearningEvent
 from .strategies import STRATEGIES, get_strategy
+
+log = logging.getLogger("kw.memory.lab")
+_WORKER_JSON_PREFIX = "KW_MEMLAB_JSON:"
 
 
 def _mock_lab_answer(req) -> str:
@@ -183,79 +193,137 @@ def _score_probe(probe: dict[str, Any], answer: str, context: str) -> float:
     return round(max(0.0, min(1.0, score)), 3)
 
 
-async def run_eval(strategies: list[str] | None = None, days: int = 30) -> dict[str, Any]:
-    """在完全隔离的临时 SQLite 与临时 Vault 中逐一评测记忆策略，绝不清空或污染生产记忆库与笔记库，也杜绝 V6 串读其他策略文件。"""
-    import os
-    import tempfile
-    from pathlib import Path
-
-    sids = strategies or list(STRATEGIES.keys())
+async def _eval_single_strategy_isolated(sid: str, days: int) -> dict[str, Any]:
+    """Run one strategy evaluation inside the isolated worker subprocess (never call directly from the live server)."""
     events = [e for e in SIM_EVENTS if e[0] <= days]
-    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix=f"kw_memlab_{sid}_") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_vault = tmp_root / "vault"
+        tmp_vault.mkdir(parents=True, exist_ok=True)
+        os.environ["KW_DATA"] = str(tmp_root)
+        os.environ["KW_VAULT"] = str(tmp_vault)
+        config._ensured_dirs.clear()
+        db.reset_connection()
+        try:
+            db.conn()
+            ensure_defaults()
+            strat = get_strategy(sid)
+            strat.clear()
+            for day, kind, content, data in events:
+                ts = f"2026-11-{day:02d}T20:00:00+00:00"
+                role = "user" if kind == "message" else None
+                await strat.ingest(LearningEvent(kind=kind, session_id=f"sim-{day}", role=role, content=content, data=data, ts=ts))
+            await strat.consolidate()
 
-    orig_data = os.environ.get("KW_DATA")
-    orig_vault = os.environ.get("KW_VAULT")
-    # 在切换临时沙箱前先保存主库中的路由与模型信息（评测本身采用确定性本地/模拟提取，不破坏现网）
-    for sid in sids:
-        with tempfile.TemporaryDirectory(prefix=f"kw_memlab_{sid}_") as tmpdir:
-            tmp_root = Path(tmpdir)
-            tmp_vault = tmp_root / "vault"
-            tmp_vault.mkdir(parents=True, exist_ok=True)
-            os.environ["KW_DATA"] = str(tmp_root)
-            os.environ["KW_VAULT"] = str(tmp_vault)
-            config._ensured_dirs.clear()
-            db.reset_connection()
-            try:
-                # 初始化干净的临时库表
-                db.conn()
-                strat = get_strategy(sid)
-                strat.clear()
-                for day, kind, content, data in events:
-                    ts = f"2026-11-{day:02d}T20:00:00+00:00"
-                    role = "user" if kind == "message" else None
-                    await strat.ingest(LearningEvent(kind=kind, session_id=f"sim-{day}", role=role, content=content, data=data, ts=ts))
-                await strat.consolidate()
-
-                dim_scores: dict[str, list[float]] = {}
-                details: list[dict[str, Any]] = []
-                tok_list: list[int] = []
-                lat_list: list[int] = []
-                for p in PROBES:
-                    r = await _answer_with_strategy(sid, p["q"], budget=900)
-                    sc = _score_probe(p, r["answer"], r["context"])
-                    dim_scores.setdefault(p["dim"], []).append(sc)
-                    tok_list.append(r["context_tokens"])
-                    lat_list.append(r["latency_ms"])
-                    details.append({"dim": p["dim"], "question": p["q"], "score": sc,
-                                    "context_tokens": r["context_tokens"], "answer": r["answer"][:200]})
-                dims = {d: round(sum(v) / len(v) * 100, 1) for d, v in dim_scores.items()}
-                overall = round(sum(dims.values()) / max(1, len(dims)), 1)
-                results.append({
-                    "strategy": sid,
-                    "name": strat.name,
-                    "overall": overall,
-                    "dimensions": dims,
-                    "avg_tokens": int(sum(tok_list) / max(1, len(tok_list))),
-                    "avg_latency_ms": int(sum(lat_list) / max(1, len(lat_list))),
-                    "details": details,
+            dim_scores: dict[str, list[float]] = {}
+            details: list[dict[str, Any]] = []
+            tok_list: list[int] = []
+            lat_list: list[int] = []
+            for p in PROBES:
+                r = await _answer_with_strategy(sid, p["q"], budget=900)
+                sc = _score_probe(p, r["answer"], r["context"])
+                dim_scores.setdefault(p["dim"], []).append(sc)
+                tok_list.append(r["context_tokens"])
+                lat_list.append(r["latency_ms"])
+                details.append({
+                    "dim": p["dim"],
+                    "question": p["q"],
+                    "score": sc,
+                    "context_tokens": r["context_tokens"],
+                    "answer": r["answer"][:200],
                 })
-            finally:
-                db.reset_connection()
-                if orig_data is None:
-                    os.environ.pop("KW_DATA", None)
-                else:
-                    os.environ["KW_DATA"] = orig_data
-                if orig_vault is None:
-                    os.environ.pop("KW_VAULT", None)
-                else:
-                    os.environ["KW_VAULT"] = orig_vault
-                config._ensured_dirs.clear()
-                db.conn()
+            dims = {d: round(sum(v) / len(v) * 100, 1) for d, v in dim_scores.items()}
+            overall = round(sum(dims.values()) / max(1, len(dims)), 1)
+            return {
+                "strategy": sid,
+                "name": strat.name,
+                "overall": overall,
+                "dimensions": dims,
+                "avg_tokens": int(sum(tok_list) / max(1, len(tok_list))),
+                "avg_latency_ms": int(sum(lat_list) / max(1, len(lat_list))),
+                "details": details,
+            }
+        finally:
+            db.reset_connection()
+
+
+async def run_eval(strategies: list[str] | None = None, days: int = 30) -> dict[str, Any]:
+    """在完全隔离的子进程、临时 SQLite 与临时 Vault 中逐一评测记忆策略，绝不修改现网进程环境变量或重置共享数据库连接。"""
+    sids = list(strategies) if strategies else list(STRATEGIES.keys())
+    for sid in sids:
+        get_strategy(sid)
+    days_i = max(1, int(days))
+    events = [e for e in SIM_EVENTS if e[0] <= days_i]
+
+    with tempfile.TemporaryDirectory(prefix="kw_memlab_worker_") as worker_dir:
+        worker_root = Path(worker_dir)
+        worker_vault = worker_root / "vault"
+        worker_vault.mkdir(parents=True, exist_ok=True)
+        child_env = dict(os.environ)
+        child_env["KW_DATA"] = str(worker_root)
+        child_env["KW_VAULT"] = str(worker_vault)
+        child_env["KW_TESTING"] = "1"
+        child_env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
+        child_env["PYTHONUTF8"] = "1"
+        backend_dir = str(config.BACKEND_DIR)
+        prev_pp = child_env.get("PYTHONPATH") or ""
+        child_env["PYTHONPATH"] = f"{backend_dir}{os.pathsep}{prev_pp}" if prev_pp else backend_dir
+
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "app.memory.lab",
+            "--eval-worker",
+            "--days",
+            str(days_i),
+            "--strategies",
+            json.dumps(sids, ensure_ascii=False),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=child_env,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+        except BaseException:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            raise
+
+    stdout_text = (stdout_b or b"").decode("utf-8", errors="replace")
+    stderr_text = (stderr_b or b"").decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        log.warning("Memory lab eval worker failed (rc=%s): %s", proc.returncode, stderr_text[:500])
+        raise DomainRuntimeError(
+            "ERR_INTERNAL",
+            status_code=500,
+            params={"reason": f"memory lab worker failed (rc={proc.returncode})"},
+            detail=stderr_text[:500] or f"memory lab worker exited with code {proc.returncode}",
+        )
+
+    results: list[dict[str, Any]] | None = None
+    for line in reversed(stdout_text.splitlines()):
+        if line.startswith(_WORKER_JSON_PREFIX):
+            try:
+                results = json.loads(line[len(_WORKER_JSON_PREFIX):])
+            except ValueError as exc:
+                log.warning("Invalid JSON payload from memory lab worker: %s", exc)
+                results = None
+            break
+    if not isinstance(results, list):
+        raise DomainRuntimeError(
+            "ERR_INTERNAL",
+            status_code=500,
+            params={"reason": "invalid memory lab worker output"},
+            detail=stderr_text[:500] or "missing worker JSON payload",
+        )
 
     run_id = db.new_id()
-    payload = {"id": run_id, "days": days, "events": len(events), "probes": len(PROBES), "results": results, "created": db.now()}
+    payload = {"id": run_id, "days": days_i, "events": len(events), "probes": len(PROBES), "results": results, "created": db.now()}
     db.insert("eval_runs", {
-        "id": run_id, "kind": "memory_30d", "config": config.dumps({"strategies": sids, "days": days}),
+        "id": run_id, "kind": "memory_30d", "config": config.dumps({"strategies": sids, "days": days_i}),
         "result": config.dumps(payload), "status": "done", "created": payload["created"],
     })
     return payload
@@ -267,3 +335,33 @@ def list_evals(limit: int = 20) -> list[dict[str, Any]]:
         r["config"] = config.loads(r.get("config"), {})
         r["result"] = config.loads(r.get("result"), {})
     return rows
+
+
+def _main_worker() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="KnowWeave Memory Lab isolated eval worker")
+    ap.add_argument("--eval-worker", action="store_true")
+    ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--strategies", type=str, default="[]")
+    args = ap.parse_args()
+    if not args.eval_worker:
+        return
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+    sids = json.loads(args.strategies)
+    if not isinstance(sids, list):
+        raise SystemExit("strategies must be a JSON list")
+
+    async def _run_all() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for sid in sids:
+            out.append(await _eval_single_strategy_isolated(str(sid), int(args.days)))
+        return out
+
+    res = asyncio.run(_run_all())
+    sys.stdout.write(_WORKER_JSON_PREFIX + json.dumps(res, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    _main_worker()

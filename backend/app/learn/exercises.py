@@ -1005,28 +1005,6 @@ async def generate_questions(concept: str, n: int = 5, difficulty: float = 0.5,
     return _save_llm_questions(raw, set_id, concept, "AI 生成", difficulty, n)
 
 
-async def _tavily_search(api_key: str, query: str, max_results: int = 6) -> list[dict]:
-    """调用 Tavily 搜索 API，返回 [{title, url, content}]。"""
-    import httpx
-    async with httpx.AsyncClient(timeout=20) as client:
-        r = await client.post("https://api.tavily.com/search",
-                              json={"api_key": api_key, "query": query, "max_results": max_results,
-                                    "search_depth": "basic", "include_answer": False})
-        r.raise_for_status()
-        data = r.json()
-    return [{"title": str(x.get("title", ""))[:200], "url": str(x.get("url", "")),
-             "content": str(x.get("content", ""))[:1500]} for x in data.get("results", []) if isinstance(x, dict)]
-
-
-def _tavily_key() -> str | None:
-    try:
-        from ..api.system import secret_setting
-        return secret_setting("tavily_api_key")
-    except Exception as e:  # noqa: BLE001
-        log.warning("读取 tavily_api_key 失败: %s", e)
-        return None
-
-
 async def search_classic(concept: str, n: int = 8, *, stage_to_drafts: bool = True) -> dict:
     """检索经典题：使用统一免费多源/SearXNG/Tavily 联网引擎搜索并提纯前 3 篇正文抽题；未开启或无结果时退回 AI 回忆。默认暂存草稿箱待审阅入库。"""
     concept = (concept or "").strip()

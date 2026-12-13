@@ -12,12 +12,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
+import threading
 import time
 from typing import AsyncIterator
 
 import numpy as np
 
-from .. import config, db
+from .. import config, db, net_guard
 from ..errors import AppError, DomainOSError, DomainRuntimeError, DomainValueError
 from ..util import count_tokens, parse_json, strip_thinking
 from .anthropic import AnthropicProvider
@@ -87,63 +89,64 @@ def _clean_model_display_name(name: str, fallback_model: str = "") -> str:
 
 def cleanup_and_normalize_models() -> None:
     """自动清理历史重复注册项、移除冗余 Token Plan / 主力 / 极速 / 轻量标签，并安全合并相同 (provider, base_url, model) 的重复模型。"""
-    rows = db.q("SELECT * FROM models ORDER BY created")
-    if not rows:
-        return
-    route_ids = {r["model_id"] for r in db.q("SELECT model_id FROM task_routes")}
+    with db.tx():
+        rows = db.q("SELECT * FROM models ORDER BY created")
+        if not rows:
+            return
+        route_ids = {r["model_id"] for r in db.q("SELECT model_id FROM task_routes")}
 
-    # 1. 移除未绑定路由的奇异占位项 model='auto'
-    kept_rows: list[dict] = []
-    for r in rows:
-        mid = r["id"]
-        if mid != "mock" and str(r.get("model") or "").strip().lower() == "auto" and mid not in route_ids:
-            db.exec("UPDATE sessions SET model_id='' WHERE model_id=?", (mid,))
-            db.exec("DELETE FROM models WHERE id=?", (mid,))
-            continue
-        cleaned_name = _clean_model_display_name(r.get("name") or "", r.get("model") or "")
-        if cleaned_name != (r.get("name") or ""):
-            db.update("models", "id", mid, {"name": cleaned_name})
-            r["name"] = cleaned_name
-        kept_rows.append(r)
+        # 1. 移除未绑定路由的奇异占位项 model='auto'
+        kept_rows: list[dict] = []
+        for r in rows:
+            mid = r["id"]
+            if mid != "mock" and str(r.get("model") or "").strip().lower() == "auto" and mid not in route_ids:
+                db.exec("UPDATE sessions SET model_id='' WHERE model_id=?", (mid,))
+                db.exec("DELETE FROM models WHERE id=?", (mid,))
+                continue
+            cleaned_name = _clean_model_display_name(r.get("name") or "", r.get("model") or "")
+            if cleaned_name != (r.get("name") or ""):
+                db.update("models", "id", mid, {"name": cleaned_name})
+                r["name"] = cleaned_name
+            kept_rows.append(r)
 
-    # 2. 按 (provider, base_url, model) 合并重复模型（保留密钥与路由引用，消除改名后出现多份同模型的问题）
-    groups: dict[tuple[str, str, str], list[dict]] = {}
-    for r in kept_rows:
-        if r["id"] == "mock":
-            continue
-        sig = (
-            str(r.get("provider") or "openai").strip().lower(),
-            str(r.get("base_url") or "").strip().rstrip("/").lower(),
-            str(r.get("model") or "").strip().lower(),
-        )
-        groups.setdefault(sig, []).append(r)
+        # 2. 按 (provider, base_url, model) 合并重复模型（保留密钥与路由引用，消除改名后出现多份同模型的问题）
+        groups: dict[tuple[str, str, str], list[dict]] = {}
+        for r in kept_rows:
+            if r["id"] == "mock":
+                continue
+            sig = (
+                str(r.get("provider") or "openai").strip().lower(),
+                str(r.get("base_url") or "").strip().rstrip("/").lower(),
+                str(r.get("model") or "").strip().lower(),
+            )
+            groups.setdefault(sig, []).append(r)
 
-    for _sig, grp in groups.items():
-        if len(grp) <= 1:
-            continue
-        # 优先保留当前正在路由中使用的，或已有密钥且不带 -think/-tp 后缀的记录
-        def _score(item: dict) -> tuple[int, int, int]:
-            in_route = 1 if item["id"] in route_ids else 0
-            has_k = 1 if bool(get_api_key(item["id"])) else 0
-            clean_id = 0 if (item["id"].endswith("-think") or item["id"].endswith("-tp")) else 1
-            return (in_route, has_k, clean_id)
+        for _sig, grp in groups.items():
+            if len(grp) <= 1:
+                continue
+            # 优先保留当前正在路由中使用的，或已有密钥且不带 -think/-tp 后缀的记录
+            def _score(item: dict) -> tuple[int, int, int]:
+                in_route = 1 if item["id"] in route_ids else 0
+                has_k = 1 if bool(get_api_key(item["id"])) else 0
+                clean_id = 0 if (item["id"].endswith("-think") or item["id"].endswith("-tp")) else 1
+                return (in_route, has_k, clean_id)
 
-        ordered = sorted(grp, key=_score, reverse=True)
-        keeper = ordered[0]
-        keeper_key = get_api_key(keeper["id"])
-        # 若保留项无密钥而重复项有密钥，迁移密钥句柄（不读取或打印明文到日志）
-        if not keeper_key:
+            ordered = sorted(grp, key=_score, reverse=True)
+            keeper = ordered[0]
+            keeper_key = get_api_key(keeper["id"])
+            # 若保留项无密钥而重复项有密钥，迁移密钥句柄（不读取或打印明文到日志）
+            if not keeper_key:
+                for d in ordered[1:]:
+                    dk = get_api_key(d["id"])
+                    if dk:
+                        set_api_key(keeper["id"], dk)
+                        break
+            # 若重复项里有用户改过的不含默认前缀的名字，也保留更干净的名称
             for d in ordered[1:]:
-                dk = get_api_key(d["id"])
-                if dk:
-                    set_api_key(keeper["id"], dk)
-                    break
-        # 若重复项里有用户改过的不含默认前缀的名字，也保留更干净的名称
-        for d in ordered[1:]:
-            did = d["id"]
-            db.exec("UPDATE task_routes SET model_id=? WHERE model_id=?", (keeper["id"], did))
-            db.exec("UPDATE sessions SET model_id=? WHERE model_id=?", (keeper["id"], did))
-            db.exec("DELETE FROM models WHERE id=?", (did,))
+                did = d["id"]
+                db.exec("UPDATE task_routes SET model_id=? WHERE model_id=?", (keeper["id"], did))
+                db.exec("UPDATE sessions SET model_id=? WHERE model_id=?", (keeper["id"], did))
+                db.exec("DELETE FROM models WHERE id=?", (did,))
 
 
 # ------------------------------------------------------------------ 默认数据
@@ -161,6 +164,7 @@ def ensure_defaults() -> None:
 
 # ------------------------------------------------------------------ API Key
 _SERVICE = "knowweave"
+_SECRET_LOCK = threading.RLock()
 _EPHEMERAL_SECRETS: dict[str, dict[str, str]] = {}
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
@@ -273,36 +277,103 @@ def _dpapi_unprotect(blob: bytes) -> bytes:
 
 
 def _read_dpapi_map() -> dict[str, str]:
-    f = _dpapi_secrets_file()
-    if not f.exists():
-        return {}
-    try:
-        blob = f.read_bytes()
-        if not blob:
+    with _SECRET_LOCK:
+        f = _dpapi_secrets_file()
+        if not f.exists():
             return {}
-        plain = _dpapi_unprotect(blob).decode("utf-8")
-        obj = json.loads(plain)
-        return obj if isinstance(obj, dict) else {}
-    except Exception as exc:  # noqa: BLE001
-        log.warning("failed to read DPAPI secrets map %s: %s", f, exc)
-        return {}
+        try:
+            blob = f.read_bytes()
+            if not blob:
+                raise DomainOSError(
+                    "ERR_DPAPI_UNPROTECT_FAILED",
+                    status_code=500,
+                    params={"winerror": 0},
+                    detail="DPAPI secrets file is empty or truncated",
+                )
+            plain = _dpapi_unprotect(blob).decode("utf-8")
+            obj = json.loads(plain)
+            if not isinstance(obj, dict):
+                raise DomainOSError(
+                    "ERR_DPAPI_UNPROTECT_FAILED",
+                    status_code=500,
+                    params={"winerror": 0},
+                    detail="DPAPI secrets payload is not a JSON object",
+                )
+            return obj
+        except DomainOSError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("failed to read DPAPI secrets map %s: %s", f, exc)
+            raise DomainOSError(
+                "ERR_DPAPI_UNPROTECT_FAILED",
+                status_code=500,
+                params={"winerror": 0},
+                detail=f"failed to read DPAPI secrets map: {type(exc).__name__}",
+            ) from exc
 
 
 def _write_dpapi_map(data: dict[str, str]) -> None:
-    f = _dpapi_secrets_file()
-    if not data:
-        f.unlink(missing_ok=True)
-        return
-    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-    enc = _dpapi_protect(raw)
-    tmp = f.with_suffix(".dpapi.tmp")
-    tmp.write_bytes(enc)
-    os.replace(tmp, f)
+    with _SECRET_LOCK:
+        f = _dpapi_secrets_file()
+        if not data:
+            f.unlink(missing_ok=True)
+            return
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        enc = _dpapi_protect(raw)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(f.parent), prefix=".secrets-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fp:
+                fp.write(enc)
+            os.replace(tmp_name, f)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                log.warning("failed to remove temporary DPAPI file %s", tmp_name, exc_info=True)
+            raise
 
 
 def _store_secret_no_migrate(model_id: str, key: str | None) -> str:
-    data_key = str(config.data_dir())
-    if _use_ephemeral_secrets():
+    with _SECRET_LOCK:
+        data_key = str(config.data_dir())
+        if _use_ephemeral_secrets():
+            bucket = _EPHEMERAL_SECRETS.setdefault(data_key, {})
+            if key:
+                bucket[model_id] = key
+            else:
+                bucket.pop(model_id, None)
+            return "ephemeral"
+
+        if _keyring_is_usable():
+            try:
+                import keyring
+                if key:
+                    keyring.set_password(_SERVICE, model_id, key)
+                else:
+                    try:
+                        keyring.delete_password(_SERVICE, model_id)
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("keyring delete_password skipped for %s: %s", model_id, exc)
+                if _dpapi_secrets_file().exists():
+                    dp_map = _read_dpapi_map()
+                    if model_id in dp_map:
+                        dp_map.pop(model_id, None)
+                        _write_dpapi_map(dp_map)
+                return "keyring"
+            except Exception as exc:  # noqa: BLE001
+                log.warning("keyring secret write failed for %s, falling back: %s", model_id, exc)
+
+        if os.name == "nt":
+            dp_map = _read_dpapi_map()
+            if key:
+                dp_map[model_id] = key
+            else:
+                dp_map.pop(model_id, None)
+            _write_dpapi_map(dp_map)
+            return "dpapi"
+
+        # 非 Windows 且系统钥匙串不可用时，绝不落盘明文 secrets.json，退回进程内临时存储
         bucket = _EPHEMERAL_SECRETS.setdefault(data_key, {})
         if key:
             bucket[model_id] = key
@@ -310,62 +381,28 @@ def _store_secret_no_migrate(model_id: str, key: str | None) -> str:
             bucket.pop(model_id, None)
         return "ephemeral"
 
-    if _keyring_is_usable():
-        try:
-            import keyring
-            if key:
-                keyring.set_password(_SERVICE, model_id, key)
-            else:
-                try:
-                    keyring.delete_password(_SERVICE, model_id)
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("keyring delete_password skipped for %s: %s", model_id, exc)
-            if _dpapi_secrets_file().exists():
-                dp_map = _read_dpapi_map()
-                if model_id in dp_map:
-                    dp_map.pop(model_id, None)
-                    _write_dpapi_map(dp_map)
-            return "keyring"
-        except Exception as exc:  # noqa: BLE001
-            log.warning("keyring secret write failed for %s, falling back: %s", model_id, exc)
-
-    if os.name == "nt":
-        dp_map = _read_dpapi_map()
-        if key:
-            dp_map[model_id] = key
-        else:
-            dp_map.pop(model_id, None)
-        _write_dpapi_map(dp_map)
-        return "dpapi"
-
-    # 非 Windows 且系统钥匙串不可用时，绝不落盘明文 secrets.json，退回进程内临时存储
-    bucket = _EPHEMERAL_SECRETS.setdefault(data_key, {})
-    if key:
-        bucket[model_id] = key
-    else:
-        bucket.pop(model_id, None)
-    return "ephemeral"
-
 
 def _migrate_legacy_secrets() -> None:
-    f = _secrets_file()
-    if not f.exists():
-        return
-    legacy_data: dict = {}
-    try:
-        parsed = config.loads(f.read_text("utf-8"), {})
-        if isinstance(parsed, dict):
-            legacy_data = parsed
-    except Exception:  # noqa: BLE001
-        legacy_data = {}
-    finally:
+    with _SECRET_LOCK:
+        f = _secrets_file()
+        if not f.exists():
+            return
+        try:
+            raw_text = f.read_text("utf-8")
+            parsed = json.loads(raw_text) if raw_text.strip() else {}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("failed to read legacy plaintext secrets file %s: %s", f, exc)
+            return
+        if not isinstance(parsed, dict):
+            log.warning("legacy plaintext secrets file %s is not a JSON object; leaving untouched", f)
+            return
+        for mid, val in parsed.items():
+            if mid and isinstance(val, str) and val.strip():
+                _store_secret_no_migrate(str(mid), val.strip())
         try:
             f.unlink(missing_ok=True)
         except Exception as exc:  # noqa: BLE001
             log.warning("failed to remove legacy plaintext secrets file %s: %s", f, exc)
-    for mid, val in legacy_data.items():
-        if mid and isinstance(val, str) and val.strip():
-            _store_secret_no_migrate(str(mid), val.strip())
 
 
 def get_secret_storage_status() -> dict:
@@ -387,28 +424,34 @@ def get_secret_storage_status() -> dict:
 
 def set_api_key(model_id: str, key: str | None) -> str:
     """存入系统钥匙串或 Windows DPAPI 加密库（测试模式下使用隔离内存），绝不写明文 secrets.json。"""
-    _migrate_legacy_secrets()
-    return _store_secret_no_migrate(model_id, key)
+    with _SECRET_LOCK:
+        _migrate_legacy_secrets()
+        return _store_secret_no_migrate(model_id, key)
 
 
 def get_api_key(model_id: str) -> str | None:
-    _migrate_legacy_secrets()
-    data_key = str(config.data_dir())
-    if _use_ephemeral_secrets():
+    with _SECRET_LOCK:
+        _migrate_legacy_secrets()
+        data_key = str(config.data_dir())
+        if _use_ephemeral_secrets():
+            return _EPHEMERAL_SECRETS.get(data_key, {}).get(model_id)
+        if _keyring_is_usable():
+            try:
+                import keyring
+                k = keyring.get_password(_SERVICE, model_id)
+                if k:
+                    return k
+            except Exception as exc:  # noqa: BLE001
+                log.debug("keyring get_password fallback for %s: %s", model_id, exc)
+        if os.name == "nt" and _dpapi_secrets_file().exists():
+            try:
+                val = _read_dpapi_map().get(model_id)
+                if val:
+                    return val
+            except DomainOSError as exc:
+                log.warning("failed to read DPAPI secret for %s: %s", model_id, exc)
+                return None
         return _EPHEMERAL_SECRETS.get(data_key, {}).get(model_id)
-    if _keyring_is_usable():
-        try:
-            import keyring
-            k = keyring.get_password(_SERVICE, model_id)
-            if k:
-                return k
-        except Exception as exc:  # noqa: BLE001
-            log.debug("keyring get_password fallback for %s: %s", model_id, exc)
-    if os.name == "nt" and _dpapi_secrets_file().exists():
-        val = _read_dpapi_map().get(model_id)
-        if val:
-            return val
-    return _EPHEMERAL_SECRETS.get(data_key, {}).get(model_id)
 
 
 # ------------------------------------------------------------------ 模型 CRUD
@@ -866,15 +909,18 @@ def find_stored_api_key(
 ) -> str | None:
     """按指定模型 ID、provider_id 或相同 API Base URL 查找已存储的 API Key。
 
-    安全约束：当传入目标 base_url 时，仅允许从相同主机（host[:port]）的已存模型继承密钥，
-    严禁把存量密钥发送到不同域名的任意 URL（防 SSRF 窃取密钥）。
+    安全约束：当传入目标 base_url 时，仅允许从相同源（(scheme, host, port)）的已存模型继承密钥，
+    严禁跨主机或从 HTTPS 降级至 HTTP 继承存量密钥（防 SSRF / 协议降级窃密）。
     """
-    target_host = _url_host_port(base_url)
+    has_base_url = bool(str(base_url or "").strip())
+    target_origin = _url_origin_tuple(base_url)
+    has_target_origin = bool(target_origin[0] and target_origin[1])
     if inherit_from_model_id:
         src_row = get_model(inherit_from_model_id)
         if src_row:
-            src_host = _url_host_port(src_row.get("base_url") or "")
-            if not target_host or (src_host and src_host == target_host):
+            src_origin = _url_origin_tuple(src_row.get("base_url") or "")
+            has_src_origin = bool(src_origin[0] and src_origin[1])
+            if not has_base_url or (has_target_origin and has_src_origin and src_origin == target_origin):
                 k = get_api_key(inherit_from_model_id)
                 if k:
                     return k
@@ -888,9 +934,11 @@ def find_stored_api_key(
         ex = config.loads(row.get("extra"), {}) or {}
         row_pid = str(ex.get("provider_id") or "").strip().lower() if isinstance(ex, dict) else ""
         row_url = _norm_api_url_key(row.get("base_url") or "")
-        row_host = _url_host_port(row.get("base_url") or "")
-        same_url = bool(target_url and row_url == target_url)
-        same_pid = bool(target_pid and row_pid == target_pid and (not target_host or (row_host and row_host == target_host)))
+        row_origin = _url_origin_tuple(row.get("base_url") or "")
+        has_row_origin = bool(row_origin[0] and row_origin[1])
+        same_origin = bool(has_target_origin and has_row_origin and row_origin == target_origin)
+        same_url = bool(target_url and row_url == target_url and same_origin)
+        same_pid = bool(target_pid and row_pid == target_pid and (not has_base_url or same_origin))
         if same_url or same_pid:
             k = get_api_key(row["id"])
             if k:
@@ -905,6 +953,116 @@ def get_model(model_id: str) -> dict | None:
     return row
 
 
+def _normalize_ondevice_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if raw.startswith("__ondevice_port__:"):
+        port_part = raw.split(":", 1)[1] if ":" in raw else "8080"
+        try:
+            port_i = int(port_part or 8080)
+        except ValueError:
+            port_i = 8080
+        return f"http://127.0.0.1:{port_i}/v1"
+    return raw
+
+
+def _url_origin_tuple(url: str) -> tuple[str, str, int]:
+    from urllib.parse import urlsplit
+    raw = _normalize_ondevice_url(url)
+    if not raw:
+        return ("", "", 0)
+    try:
+        sp = urlsplit(raw)
+        scheme = (sp.scheme or "").lower()
+        host = (sp.hostname or "").strip().lower().rstrip(".")
+        if not scheme or not host:
+            return ("", "", 0)
+        try:
+            port = sp.port
+        except ValueError:
+            port = None
+        eff_port = int(port) if port is not None else (443 if scheme == "https" else (80 if scheme == "http" else 0))
+        return (scheme, host, eff_port)
+    except Exception:  # noqa: BLE001
+        return ("", "", 0)
+
+
+def _is_pure_loopback_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("__ondevice_port__:"):
+        return True
+    try:
+        sp = urlsplit(raw)
+        host = (sp.hostname or "").strip().lower().rstrip(".")
+        return host in ("localhost", "127.0.0.1", "::1", "localhost.localdomain") or host.endswith(".localhost")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _validate_model_base_url(
+    url: str | None,
+    *,
+    provider: str = "openai",
+    extra: dict | None = None,
+    runtime: bool = False,
+    resolve_dns: bool = True,
+) -> None:
+    """Validate provider base_url against net_guard SSRF rules (config-save vs runtime)."""
+    prov_low = str(provider or "openai").strip().lower()
+    if prov_low == "mock":
+        return
+    raw = str(url or "").strip()
+    if not raw:
+        if not runtime:
+            return
+        raw = "https://api.anthropic.com" if prov_low == "anthropic" else "https://api.openai.com/v1"
+
+    norm = _normalize_ondevice_url(raw)
+    if not runtime:
+        from urllib.parse import urlsplit
+        sp = urlsplit(norm)
+        host = (sp.hostname or "").strip().lower().rstrip(".")
+        # Preserve local bind-alias registration (e.g. 0.0.0.0:1234) at config save; runtime still blocks 0.0.0.0.
+        if sp.scheme in ("http", "https") and host == "0.0.0.0":
+            return
+        # At config save time, strictly reject bad schemes, cloud metadata, CGNAT, link-local, multicast, and reserved IPs.
+        # RFC1918 LAN / loopback endpoints may be registered in advance; runtime enforces allow_lan=config.is_lan_allowed("ollama").
+        ok, code, params = net_guard.validate_outbound_url_detail(
+            norm,
+            allow_lan=True,
+            allow_loopback=True,
+            resolve_dns=False,
+        )
+        if not ok:
+            raise DomainValueError(code or "ERR_SSRF_BLOCKED", params=params)
+        return
+
+    allow_lan = config.is_lan_allowed("ollama")
+    allow_loopback = allow_lan or _is_pure_loopback_url(norm)
+    ok, code, params = net_guard.validate_outbound_url_detail(
+        norm,
+        allow_lan=allow_lan,
+        allow_loopback=allow_loopback,
+        resolve_dns=resolve_dns,
+    )
+    if not ok:
+        raise ProviderError(code or "ERR_SSRF_BLOCKED", status_code=400, params=params)
+
+
+def validate_runtime_provider_url(model: dict | None, *, resolve_dns: bool = True) -> None:
+    """Public runtime SSRF check invoked by LLM wrapper and HTTP provider transports before dialing."""
+    if not model:
+        return
+    _validate_model_base_url(
+        model.get("base_url"),
+        provider=str(model.get("provider") or "openai"),
+        runtime=True,
+        resolve_dns=resolve_dns,
+    )
+
+
 def save_model(data: dict, model_id: str | None = None) -> dict:
     raw_extra = data.get("extra") if isinstance(data.get("extra"), dict) else config.loads(data.get("extra"), {}) or {}
     fields = {k: data[k] for k in MODEL_FIELDS if k in data}
@@ -914,66 +1072,87 @@ def save_model(data: dict, model_id: str | None = None) -> dict:
         fields["extra"] = config.dumps(fields["extra"])
     if fields.get("provider") and fields["provider"] not in PROVIDERS:
         raise DomainValueError("ERR_PROVIDER_UNKNOWN", params={"provider": str(fields["provider"])})
-    if model_id and get_model(model_id):
-        db.update("models", "id", model_id, fields)
-    else:
-        # 若未指定 model_id 但已存在完全相同 (provider, base_url, model) 的模型，则直接原地更新而非重复插入
-        existing_same = None
-        if not model_id and fields.get("model"):
-            p_norm = str(fields.get("provider") or "openai").strip().lower()
-            b_norm = str(fields.get("base_url") or "").strip().rstrip("/").lower()
-            m_norm = str(fields.get("model") or "").strip().lower()
-            for row in db.q("SELECT * FROM models"):
-                if row["id"] == "mock":
-                    continue
-                if (
-                    str(row.get("provider") or "openai").strip().lower() == p_norm
-                    and str(row.get("base_url") or "").strip().rstrip("/").lower() == b_norm
-                    and str(row.get("model") or "").strip().lower() == m_norm
-                ):
-                    existing_same = row
-                    break
-        if existing_same:
-            model_id = existing_same["id"]
+
+    prev_row = get_model(model_id) if model_id else None
+    eff_provider = str(fields.get("provider") or (prev_row.get("provider") if prev_row else "openai") or "openai")
+    eff_extra = raw_extra if isinstance(raw_extra, dict) else (config.loads(prev_row.get("extra"), {}) if prev_row else {}) or {}
+    eff_base_url = str(fields.get("base_url") if "base_url" in fields else (prev_row.get("base_url") if prev_row else "") or "")
+    if ("base_url" in fields or "provider" in fields) and eff_base_url:
+        _validate_model_base_url(eff_base_url, provider=eff_provider, extra=eff_extra, runtime=False)
+
+    origin_changed = False
+    if prev_row is not None and "base_url" in fields:
+        old_origin = _url_origin_tuple(prev_row.get("base_url") or "")
+        new_origin = _url_origin_tuple(fields.get("base_url") or "")
+        if old_origin != new_origin:
+            origin_changed = True
+
+    with db.tx():
+        if model_id and prev_row is not None:
             db.update("models", "id", model_id, fields)
         else:
-            model_id = model_id or db.new_id()
-            db.insert("models", {"id": model_id, "created": db.now(), **fields})
-    explicit_key = (data.get("api_key") or "").strip()
-    if explicit_key:
-        set_api_key(model_id, explicit_key)
-        _clear_health_entry(model_id)
-    elif "base_url" in fields:
-        _clear_health_entry(model_id)
-    if not explicit_key and not get_api_key(model_id) and not _is_local(fields):
-        inherited = find_stored_api_key(
-            inherit_from_model_id=str(data.get("inherit_key_from") or ""),
-            provider_id=str(raw_extra.get("provider_id") or "") if isinstance(raw_extra, dict) else "",
-            base_url=str(fields.get("base_url") or ""),
-        )
-        if inherited:
-            set_api_key(model_id, inherited)
-    cleanup_and_normalize_models()
-    out = get_model(model_id) or (db.q1("SELECT * FROM models WHERE model=?", (fields.get("model"),)) or {})
-    # 若用户在模型编辑器中显式修改了 price_in / price_out，同步覆盖价目表中同 model_id / model 名旧条目，防止旧价目表暗中遮蔽
-    if out and ("price_in" in fields or "price_out" in fields):
-        saved_dt = db.get_setting("dual_track_budget", {}) or {}
-        if isinstance(saved_dt, dict) and isinstance(saved_dt.get("price_table"), dict):
-            pt = dict(saved_dt["price_table"])
-            changed = False
-            out_mid = str(out.get("id") or "")
-            out_mname = str(out.get("model") or "").strip().lower()
-            for pk in list(pt.keys()):
-                if pk == out_mid or pk.strip().lower() == out_mname:
-                    cur_e = dict(pt[pk]) if isinstance(pt[pk], dict) else {}
-                    if "price_in" in fields:
-                        cur_e["price_in"] = max(0.0, float(fields["price_in"] or 0.0))
-                    if "price_out" in fields:
-                        cur_e["price_out"] = max(0.0, float(fields["price_out"] or 0.0))
-                    pt[pk] = cur_e
-                    changed = True
-            if changed:
-                db.set_setting("dual_track_budget", {**saved_dt, "price_table": pt})
+            # 若未指定 model_id 但已存在完全相同 (provider, base_url, model) 的模型，则直接原地更新而非重复插入
+            existing_same = None
+            if not model_id and fields.get("model"):
+                p_norm = str(fields.get("provider") or "openai").strip().lower()
+                b_norm = str(fields.get("base_url") or "").strip().rstrip("/").lower()
+                m_norm = str(fields.get("model") or "").strip().lower()
+                for row in db.q("SELECT * FROM models"):
+                    if row["id"] == "mock":
+                        continue
+                    if (
+                        str(row.get("provider") or "openai").strip().lower() == p_norm
+                        and str(row.get("base_url") or "").strip().rstrip("/").lower() == b_norm
+                        and str(row.get("model") or "").strip().lower() == m_norm
+                    ):
+                        existing_same = row
+                        break
+            if existing_same:
+                model_id = existing_same["id"]
+                db.update("models", "id", model_id, fields)
+            else:
+                model_id = model_id or db.new_id()
+                db.insert("models", {"id": model_id, "created": db.now(), **fields})
+
+        explicit_key = (data.get("api_key") or "").strip()
+        if explicit_key:
+            set_api_key(model_id, explicit_key)
+            _clear_health_entry(model_id)
+        elif origin_changed:
+            set_api_key(model_id, None)
+            _clear_health_entry(model_id)
+        elif "base_url" in fields:
+            _clear_health_entry(model_id)
+
+        if not explicit_key and not origin_changed and not get_api_key(model_id) and not _is_local(fields):
+            inherited = find_stored_api_key(
+                inherit_from_model_id=str(data.get("inherit_key_from") or ""),
+                provider_id=str(raw_extra.get("provider_id") or "") if isinstance(raw_extra, dict) else "",
+                base_url=str(fields.get("base_url") or ""),
+            )
+            if inherited:
+                set_api_key(model_id, inherited)
+        cleanup_and_normalize_models()
+        out = get_model(model_id) or (db.q1("SELECT * FROM models WHERE model=?", (fields.get("model"),)) or {})
+        # 若用户在模型编辑器中显式修改了 price_in / price_out，同步覆盖价目表中同 model_id / model 名旧条目，防止旧价目表暗中遮蔽
+        if out and ("price_in" in fields or "price_out" in fields):
+            saved_dt = db.get_setting("dual_track_budget", {}) or {}
+            if isinstance(saved_dt, dict) and isinstance(saved_dt.get("price_table"), dict):
+                pt = dict(saved_dt["price_table"])
+                changed = False
+                out_mid = str(out.get("id") or "")
+                out_mname = str(out.get("model") or "").strip().lower()
+                for pk in list(pt.keys()):
+                    if pk == out_mid or pk.strip().lower() == out_mname:
+                        cur_e = dict(pt[pk]) if isinstance(pt[pk], dict) else {}
+                        if "price_in" in fields:
+                            cur_e["price_in"] = max(0.0, float(fields["price_in"] or 0.0))
+                        if "price_out" in fields:
+                            cur_e["price_out"] = max(0.0, float(fields["price_out"] or 0.0))
+                        pt[pk] = cur_e
+                        changed = True
+                if changed:
+                    db.set_setting("dual_track_budget", {**saved_dt, "price_table": pt})
     if out:
         out["has_key"] = out.get("provider") == "mock" or bool(get_api_key(out["id"])) or _is_local(out)
         out["extra"] = config.loads(out.get("extra"), {})
@@ -983,11 +1162,12 @@ def save_model(data: dict, model_id: str | None = None) -> dict:
 def delete_model(model_id: str) -> None:
     if model_id == "mock":
         raise DomainValueError("ERR_PROVIDER_MOCK_DELETE_FORBIDDEN")
-    db.exec("DELETE FROM models WHERE id=?", (model_id,))
-    db.exec("UPDATE task_routes SET model_id='mock' WHERE model_id=?", (model_id,))
-    db.exec("UPDATE sessions SET model_id='' WHERE model_id=?", (model_id,))
+    with db.tx():
+        db.exec("DELETE FROM models WHERE id=?", (model_id,))
+        db.exec("UPDATE task_routes SET model_id='mock' WHERE model_id=?", (model_id,))
+        db.exec("UPDATE sessions SET model_id='' WHERE model_id=?", (model_id,))
+        _clear_health_entry(model_id)
     set_api_key(model_id, None)
-    _clear_health_entry(model_id)
 
 
 def batch_update_group(
@@ -1002,36 +1182,47 @@ def batch_update_group(
     """按供应商 / API 分组批量修改同组所有服务端模型（地址、协议、分类标签、密钥）。"""
     if provider and provider not in PROVIDERS:
         raise DomainValueError("ERR_PROVIDER_UNKNOWN", params={"provider": str(provider)})
+    clean_base = base_url.strip() if base_url is not None else None
+    if clean_base:
+        _validate_model_base_url(clean_base, provider=provider or "openai", runtime=False)
+    explicit_key = (api_key or "").strip()
     updated = 0
-    for mid in model_ids or []:
-        if not mid or mid == "mock":
-            continue
-        row = get_model(mid)
-        if not row:
-            continue
-        fields: dict = {}
-        if base_url is not None:
-            fields["base_url"] = base_url.strip()
-        if provider:
-            fields["provider"] = provider
-        if group_label is not None or source_kind is not None:
-            ex = config.loads(row.get("extra"), {}) or {}
-            if not isinstance(ex, dict):
-                ex = {}
-            if group_label is not None and group_label.strip():
-                ex["provider_label"] = group_label.strip()[:60]
-            if source_kind in ("third_party", "custom"):
-                ex["source_kind"] = source_kind
-            fields["extra"] = config.dumps(ex)
-        if fields:
-            db.update("models", "id", mid, fields)
-        if api_key and api_key.strip():
-            set_api_key(mid, api_key.strip())
-            _clear_health_entry(mid)
-        elif base_url is not None:
-            _clear_health_entry(mid)
-        updated += 1
-    cleanup_and_normalize_models()
+    with db.tx():
+        for mid in model_ids or []:
+            if not mid or mid == "mock":
+                continue
+            row = get_model(mid)
+            if not row:
+                continue
+            fields: dict = {}
+            origin_changed = False
+            if clean_base is not None:
+                fields["base_url"] = clean_base
+                if _url_origin_tuple(row.get("base_url") or "") != _url_origin_tuple(clean_base):
+                    origin_changed = True
+            if provider:
+                fields["provider"] = provider
+            if group_label is not None or source_kind is not None:
+                ex = config.loads(row.get("extra"), {}) or {}
+                if not isinstance(ex, dict):
+                    ex = {}
+                if group_label is not None and group_label.strip():
+                    ex["provider_label"] = group_label.strip()[:60]
+                if source_kind in ("third_party", "custom"):
+                    ex["source_kind"] = source_kind
+                fields["extra"] = config.dumps(ex)
+            if fields:
+                db.update("models", "id", mid, fields)
+            if explicit_key:
+                set_api_key(mid, explicit_key)
+                _clear_health_entry(mid)
+            elif origin_changed:
+                set_api_key(mid, None)
+                _clear_health_entry(mid)
+            elif clean_base is not None:
+                _clear_health_entry(mid)
+            updated += 1
+        cleanup_and_normalize_models()
     return {"ok": True, "updated": updated, "models": list_models(), "routes": get_routes()}
 
 
@@ -1060,79 +1251,88 @@ def sync_provider_models(
     """将统一弹窗（第三方供应商 / 自定义 API）选定的模型同步登记为本机服务端模型。"""
     raw_proto = str(protocol or "openai").strip().lower()
     prov = "anthropic" if raw_proto == "anthropic" else "openai"
-    norm_url = str(base_url or "").strip()
-    if norm_url.startswith("__ondevice_port__:"):
-        port_part = norm_url.split(":", 1)[1] if ":" in norm_url else "8080"
-        norm_url = f"http://127.0.0.1:{int(port_part or 8080)}/v1"
+    norm_url = _normalize_ondevice_url(base_url)
     if raw_proto == "gemini" and norm_url and not norm_url.rstrip("/").lower().endswith("/openai"):
         norm_url = norm_url.rstrip("/") + "/openai"
+    if norm_url:
+        _validate_model_base_url(norm_url, provider=prov, runtime=False)
     norm_url_key = _norm_api_url_key(norm_url)
+    new_origin = _url_origin_tuple(norm_url)
     kind = "custom" if source_kind == "custom" else "third_party"
     clean_label = str(provider_label or provider_id or "").strip()[:60]
-
-    # 查找同分组已有密钥（用于新增同组模型时自动继承已加密保存的密钥）
-    inherited_key = (api_key or "").strip() or find_stored_api_key(provider_id=provider_id, base_url=norm_url)
-    existing_group_ids: list[str] = []
-    for r in db.q("SELECT * FROM models"):
-        if r["id"] == "mock":
-            continue
-        ex = config.loads(r.get("extra"), {}) or {}
-        same_url = norm_url_key and _norm_api_url_key(r.get("base_url") or "") == norm_url_key
-        same_pid = provider_id and isinstance(ex, dict) and ex.get("provider_id") == provider_id
-        if same_url or same_pid:
-            existing_group_ids.append(r["id"])
-            if not inherited_key:
-                k = get_api_key(r["id"])
-                if k:
-                    inherited_key = k
-
-    # 若提交了新密钥或更新了分组信息，先同步到该分组下已有模型
-    if existing_group_ids and (inherited_key or clean_label or norm_url):
-        for eid in existing_group_ids:
-            row = get_model(eid)
-            if not row:
-                continue
-            ex = config.loads(row.get("extra"), {}) or {}
-            if not isinstance(ex, dict):
-                ex = {}
-            if provider_id:
-                ex["provider_id"] = provider_id
-            if clean_label:
-                ex["provider_label"] = clean_label
-            ex["source_kind"] = kind
-            upd: dict = {"extra": config.dumps(ex)}
-            if norm_url:
-                upd["base_url"] = norm_url
-            db.update("models", "id", eid, upd)
-            if api_key and api_key.strip():
-                set_api_key(eid, api_key.strip())
+    explicit_key = (api_key or "").strip()
 
     saved_ids: list[str] = []
-    for item in models_list or []:
-        mid_str = str(item.get("id") or item.get("model") or "").strip()
-        if not mid_str:
-            continue
-        disp = str(item.get("name") or mid_str).strip()
-        ctx = int(item.get("context_window") or item.get("contextWindow") or _infer_model_context_window(mid_str, 128000))
-        ex_meta = {"source_kind": kind}
-        if provider_id:
-            ex_meta["provider_id"] = provider_id
-        if clean_label:
-            ex_meta["provider_label"] = clean_label
-        payload = {
-            "name": disp,
-            "provider": prov,
-            "base_url": norm_url,
-            "model": mid_str,
-            "context_window": max(4096, ctx),
-            "supports_cache": 1 if prov == "anthropic" else 0,
-            "extra": ex_meta,
-        }
-        if inherited_key:
-            payload["api_key"] = inherited_key
-        saved = save_model(payload)
-        if saved and saved.get("id"):
-            saved_ids.append(saved["id"])
+    with db.tx():
+        # 查找同分组已有密钥（仅从相同 (scheme, host, port) 继承，绝不跨主机或协议降级窃密）
+        inherited_key = explicit_key or find_stored_api_key(provider_id=provider_id, base_url=norm_url)
+        existing_group_ids: list[str] = []
+        for r in db.q("SELECT * FROM models"):
+            if r["id"] == "mock":
+                continue
+            ex = config.loads(r.get("extra"), {}) or {}
+            same_url = norm_url_key and _norm_api_url_key(r.get("base_url") or "") == norm_url_key
+            same_pid = provider_id and isinstance(ex, dict) and ex.get("provider_id") == provider_id
+            if same_url or same_pid:
+                existing_group_ids.append(r["id"])
+                if not inherited_key and (not norm_url or _url_origin_tuple(r.get("base_url") or "") == new_origin):
+                    k = get_api_key(r["id"])
+                    if k:
+                        inherited_key = k
+
+        # 若提交了新密钥或更新了分组信息，先同步到该分组下已有模型；若源变更且未提供新密钥，清空旧密钥
+        if existing_group_ids and (inherited_key or clean_label or norm_url):
+            for eid in existing_group_ids:
+                row = get_model(eid)
+                if not row:
+                    continue
+                ex = config.loads(row.get("extra"), {}) or {}
+                if not isinstance(ex, dict):
+                    ex = {}
+                if provider_id:
+                    ex["provider_id"] = provider_id
+                if clean_label:
+                    ex["provider_label"] = clean_label
+                ex["source_kind"] = kind
+                upd: dict = {"extra": config.dumps(ex)}
+                origin_changed = False
+                if norm_url:
+                    upd["base_url"] = norm_url
+                    if _url_origin_tuple(row.get("base_url") or "") != new_origin:
+                        origin_changed = True
+                db.update("models", "id", eid, upd)
+                if explicit_key:
+                    set_api_key(eid, explicit_key)
+                    _clear_health_entry(eid)
+                elif origin_changed:
+                    set_api_key(eid, None)
+                    _clear_health_entry(eid)
+
+        for item in models_list or []:
+            mid_str = str(item.get("id") or item.get("model") or "").strip()
+            if not mid_str:
+                continue
+            disp = str(item.get("name") or mid_str).strip()
+            ctx = int(item.get("context_window") or item.get("contextWindow") or _infer_model_context_window(mid_str, 128000))
+            ex_meta = {"source_kind": kind}
+            if provider_id:
+                ex_meta["provider_id"] = provider_id
+            if clean_label:
+                ex_meta["provider_label"] = clean_label
+            payload = {
+                "name": disp,
+                "provider": prov,
+                "base_url": norm_url,
+                "model": mid_str,
+                "context_window": max(4096, ctx),
+                "supports_cache": 1 if prov == "anthropic" else 0,
+                "extra": ex_meta,
+            }
+            if inherited_key:
+                payload["api_key"] = inherited_key
+            saved = save_model(payload)
+            if saved and saved.get("id"):
+                saved_ids.append(saved["id"])
 
     return {"ok": True, "synced": len(saved_ids), "model_ids": saved_ids, "models": list_models(), "routes": get_routes()}
 
@@ -1408,14 +1608,7 @@ def make_provider(model: dict) -> Provider:
 
 
 def _privacy_prefs() -> dict:
-    try:
-        getter = getattr(config, "get_user_prefs", None)
-        prefs = getter() if callable(getter) else (db.get_setting("user_preferences", {}) or {})
-        priv = prefs.get("privacy") if isinstance(prefs, dict) else {}
-        return priv if isinstance(priv, dict) else {}
-    except Exception as exc:  # noqa: BLE001
-        log.warning("failed to read DPAPI secrets map %s: %s", f, exc)
-        return {}
+    return config.get_privacy_prefs()
 
 
 def is_airgapped_offline() -> bool:
@@ -1977,6 +2170,7 @@ class LLM:
         req = self._req(messages, session_id=session_id, **kw)
         check_local_model_lock(self.model, task=self.task, purpose=req.purpose, explicit_override=self._explicit_override)
         check_budget_gate(self.model, purpose=req.purpose)
+        _validate_model_base_url(self.model.get("base_url"), provider=self.model.get("provider") or "openai", runtime=True, resolve_dns=False)
         t0 = time.perf_counter()
         text, usage, err = [], Usage(), None
         active_model = self.model
@@ -2001,6 +2195,7 @@ class LLM:
                     try:
                         check_local_model_lock(cand_model, task=self.task, purpose=cand_req.purpose, explicit_override=False)
                         check_budget_gate(cand_model, purpose=cand_req.purpose)
+                        _validate_model_base_url(cand_model.get("base_url"), provider=cand_model.get("provider") or "openai", runtime=True, resolve_dns=False)
                     except ProviderError:
                         continue
                 max_attempts = (len(self._RETRY_DELAYS) + 1) if str(cand_model.get("provider") or "").lower() != "mock" else 1
@@ -2063,6 +2258,7 @@ class LLM:
         req = self._req(messages, session_id=session_id, **kw)
         check_local_model_lock(self.model, task=self.task, purpose=req.purpose, explicit_override=self._explicit_override)
         check_budget_gate(self.model, purpose=req.purpose)
+        _validate_model_base_url(self.model.get("base_url"), provider=self.model.get("provider") or "openai", runtime=True, resolve_dns=False)
         t0 = time.perf_counter()
         allow_fallback = (
             str(self.model.get("provider") or "").lower() != "mock"
@@ -2085,6 +2281,7 @@ class LLM:
                 try:
                     check_local_model_lock(cand_model, task=self.task, purpose=cand_req.purpose, explicit_override=False)
                     check_budget_gate(cand_model, purpose=cand_req.purpose)
+                    _validate_model_base_url(cand_model.get("base_url"), provider=cand_model.get("provider") or "openai", runtime=True, resolve_dns=False)
                 except ProviderError:
                     continue
             max_attempts = (len(self._RETRY_DELAYS) + 1) if str(cand_model.get("provider") or "").lower() != "mock" else 1
@@ -2144,6 +2341,7 @@ class LLM:
             raise ProviderError("ERR_AIRGAPPED_EMBED_BLOCKED", status_code=403)
         check_local_model_lock(self.model, task=self.task or "embed", purpose=purpose, explicit_override=self._explicit_override)
         check_budget_gate(self.model, purpose=purpose)
+        _validate_model_base_url(self.model.get("base_url"), provider=self.model.get("provider") or "openai", runtime=True, resolve_dns=False)
         t0 = time.perf_counter()
         try:
             vecs = await self.provider.embed(texts)

@@ -305,7 +305,7 @@ def apply_migrations(c: sqlite3.Connection) -> int:
     if nested:
         c.execute("SAVEPOINT kw_migrate_sp")
     else:
-        c.execute("BEGIN")
+        c.execute("BEGIN IMMEDIATE")
 
     applied_any = False
     try:
@@ -326,9 +326,10 @@ def apply_migrations(c: sqlite3.Connection) -> int:
     except Exception:
         try:
             if nested:
-                c.execute("ROLLBACK TO SAVEPOINT kw_migrate_sp")
-                c.execute("RELEASE SAVEPOINT kw_migrate_sp")
-            else:
+                if getattr(c, "in_transaction", False):
+                    c.execute("ROLLBACK TO SAVEPOINT kw_migrate_sp")
+                    c.execute("RELEASE SAVEPOINT kw_migrate_sp")
+            elif getattr(c, "in_transaction", False):
                 c.execute("ROLLBACK")
         except sqlite3.Error:
             log.warning("SQLite migration rollback failed", exc_info=True)
@@ -348,13 +349,11 @@ def apply_migrations(c: sqlite3.Connection) -> int:
 
 def conn() -> sqlite3.Connection:
     global _conn, _conn_path, _conn_key
-    # 快速路径：每条 SQL 都会调用 conn()。旧实现每次都重算路径并 mkdir（约 50μs/次，是 SQL 本身的数十倍），
-    # 现仅在 KW_DATA 变化（测试切换数据目录）或连接被重置时才重新计算。
-    c = _conn
-    if c is not None and os.environ.get("KW_DATA") == _conn_key:
-        return c
+    # 快速路径：在 _lock 保护下检查 KW_DATA 缓存键，杜绝并发 reset_connection 竞态，同时避免热路径重复 mkdir。
     with _lock:
         key = os.environ.get("KW_DATA")
+        if _conn is not None and key == _conn_key:
+            return _conn
         path = str(config.db_path())
         if _conn is None or _conn_path != path:
             if _conn is not None:
@@ -430,7 +429,7 @@ def tx():
         if nested:
             c.execute(f"SAVEPOINT {sp}")
         else:
-            c.execute("BEGIN")
+            c.execute("BEGIN IMMEDIATE")
         _tx_depth += 1
         try:
             yield c
@@ -439,11 +438,15 @@ def tx():
             else:
                 c.execute("COMMIT")
         except Exception:
-            if nested:
-                c.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-                c.execute(f"RELEASE SAVEPOINT {sp}")
-            else:
-                c.execute("ROLLBACK")
+            if getattr(c, "in_transaction", False):
+                try:
+                    if nested:
+                        c.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                        c.execute(f"RELEASE SAVEPOINT {sp}")
+                    else:
+                        c.execute("ROLLBACK")
+                except sqlite3.Error:
+                    log.warning("SQLite transaction rollback failed", exc_info=True)
             raise
         finally:
             _tx_depth = max(0, _tx_depth - 1)
