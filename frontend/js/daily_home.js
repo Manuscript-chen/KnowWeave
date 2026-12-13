@@ -374,6 +374,7 @@ export class DailyHomeController {
     api.get('/api/learn/cross-insights?limit=6'),
     api.get('/api/learn/extensions?limit=6'),
     api.get(`/api/learn/calendar?month=${encodeURIComponent(curMonth)}`),
+    api.get('/api/learn/learning-paths?limit=16'),
    ]);
 
    const allFailed = results.every((r) => r.status === 'rejected');
@@ -412,6 +413,7 @@ export class DailyHomeController {
    const crossInsights = val(11, null);
    const extensions = val(12, []);
    const calMonth = val(13, null);
+   const learningPathsRaw = val(14, null);
    if (calMonth?.month) {
     this._calMonthCache[calMonth.month] = calMonth;
    }
@@ -419,11 +421,39 @@ export class DailyHomeController {
     todayQueue = await this._buildOfflineTodayQueue({ cards, wrong, concepts });
    }
 
-   let pathConcepts = [];
+   let learningPaths = learningPathsRaw && typeof learningPathsRaw === 'object'
+    ? {
+       tracks: Array.isArray(learningPathsRaw.tracks) ? learningPathsRaw.tracks : [],
+       total_tracks: Number(learningPathsRaw.total_tracks || 0),
+       recent_sessions: Array.isArray(learningPathsRaw.recent_sessions) ? learningPathsRaw.recent_sessions : [],
+       active_id: learningPathsRaw.active_id || '',
+       active_path: learningPathsRaw.active_path || null,
+      }
+    : { tracks: [], total_tracks: 0, recent_sessions: [], active_id: '', active_path: null };
+
+   // 若用户刚手动切换过某条在学路径且该节点仍在候选中，则保留选中并拉取其最新路径
+   if (
+    this._selectedPathId &&
+    learningPaths.tracks.some((tr) => tr.id === this._selectedPathId) &&
+    this._selectedPathId !== learningPaths.active_id &&
+    !this.offline
+   ) {
+    try {
+     const customDetail = await api.get(`/api/learn/learning-paths/${encodeURIComponent(this._selectedPathId)}`);
+     if (customDetail) {
+      learningPaths.active_id = this._selectedPathId;
+      learningPaths.active_path = customDetail;
+     }
+    } catch {}
+   } else if (learningPaths.active_id) {
+    this._selectedPathId = learningPaths.active_id;
+   }
+
+   let pathConcepts = Array.isArray(learningPaths.active_path?.nodes) ? learningPaths.active_path.nodes : [];
    const activeGoals = (goals || []).filter((g) => g.active);
    const heroTarget = this._pickHeroConcept(plan, concepts, activeGoals.length ? activeGoals : goals);
-   const pathTargetId = prereqDiag?.anchor?.id || heroTarget?.id;
-   if (pathTargetId && !this.offline) {
+   const pathTargetId = learningPaths.active_id || prereqDiag?.anchor?.id || heroTarget?.id;
+   if (!pathConcepts.length && pathTargetId && !this.offline) {
     try {
      const pRes = await api.get(`/api/graph/path?target=${encodeURIComponent(pathTargetId)}`);
      pathConcepts = (pRes.concepts || []).filter(Boolean);
@@ -440,9 +470,10 @@ export class DailyHomeController {
     insights,
     concepts,
     pathConcepts,
+    learningPaths,
     todayQueue,
     adaptive,
-    prereqDiag,
+    prereqDiag: learningPaths.active_path?.diagnostics || prereqDiag,
     crossInsights,
     extensions,
     calMonth,
@@ -1180,27 +1211,110 @@ export class DailyHomeController {
      <!-- 中下排采用独立双列 Masonry（7fr 左列 + 5fr 右列，互不拉伸，彻底消除卡片留白） -->
      <div class="daily-bento-cols">
       <div class="daily-bento-col is-left">
-       <!-- 左列 1：学习路径 · 逆向 1–2 跳前置体检 -->
-       <article class="card daily-expandable">
+       <!-- 左列 1：不限长可切换学习路径 · 按在学知识点定制与前置体检 -->
+       <article class="card daily-expandable" id="dailyLearningPathCard">
         <div class="row-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px">
          <div style="cursor:pointer" data-expand-card="path" title="点击展开完整学习路径与前置节点">
           <b>${esc(t('home.learning_path'))}</b>
-          <span class="tiny" style="margin-left:6px">${prereqDiag?.anchor?.name ? `当前锚点：${esc(prereqDiag.anchor.name)}` : '点击节点直达针对性补齐'}</span>
+          <span class="tiny" id="dailyPathAnchorLbl" style="margin-left:6px">${(() => {
+           const lp = d.learningPaths || {};
+           const ap = lp.active_path;
+           const activeTr = (lp.tracks || []).find((tr) => tr.id === lp.active_id);
+           const ancName = ap?.anchor?.name || prereqDiag?.anchor?.name || '';
+           const len = ap?.length || pathConcepts.length || 0;
+           if (!ancName) return '按你的聊天与在学内容提炼原子路径';
+           const srcCue =
+            activeTr?.source_tag === 'chat'
+             ? ' · 源自对话'
+             : activeTr?.source_tag === 'note'
+             ? ' · 关联笔记'
+             : '';
+           return `当前：${esc(ancName)}${len > 1 ? ` · 共 ${len} 步` : ' · 独立在学'}${srcCue}`;
+          })()}</span>
          </div>
          <div style="display:flex;gap:4px;flex-wrap:wrap">
+          ${
+           d.learningPaths?.active_path?.anchor?.is_coarse
+            ? `<button type="button" class="btn sm" id="btnDecomposeCurPath" title="把宽泛的章节大类拆细为 15–25 分钟可验证的具体小知识点链">拆细为小知识点</button>`
+            : ''
+          }
+          ${
+           (d.learningPaths?.recent_sessions || []).length
+            ? `<button type="button" class="btn sm ghost" id="btnCustomizeFromChat" title="直接结合最近具体聊天内容与在学笔记，提炼 3–5 步原子知识点路径">按聊天定制</button>`
+            : ''
+          }
+          <button type="button" class="btn sm ghost" id="btnCustomizeCurPath" title="围绕当前在学知识点或对话内容定制原子学习路径">定制路径</button>
           <button type="button" class="btn sm ghost" id="btnAiDiagnoseGaps">AI 梳理短板</button>
           <button type="button" class="btn sm ghost" data-expand-card="path">放大</button>
           <button type="button" class="btn sm ghost" id="btnDailyToGraph">${esc(t('home.go_graph'))}</button>
          </div>
         </div>
-        ${this._renderPathSVG(pathConcepts, gaps, concepts, plan, prereqDiag)}
         ${(() => {
+         const tracks = d.learningPaths?.tracks || [];
+         const activeId = d.learningPaths?.active_id || '';
+         if (!tracks.length) return '';
+         const maxDefault = 6;
+         let visibleTracks = tracks;
+         let hiddenCount = 0;
+         if (!this._showAllPathTracks && tracks.length > maxDefault) {
+          visibleTracks = tracks.slice(0, maxDefault);
+          if (activeId && !visibleTracks.some((tr) => tr.id === activeId)) {
+           const activeObj = tracks.find((tr) => tr.id === activeId);
+           if (activeObj) visibleTracks = [...visibleTracks.slice(0, maxDefault - 1), activeObj];
+          }
+          hiddenCount = Math.max(0, tracks.length - visibleTracks.length);
+         }
+         const srcLabel = (tr) => {
+          if (tr.source_tag === 'chat') return tr.session_title ? `来自对话《${tr.session_title}》` : '来自近期对话';
+          if (tr.source_tag === 'note' && tr.note_count) return `关联 ${tr.note_count} 篇笔记`;
+          if (tr.source_tag === 'goal') return '当前目标起点';
+          return '近期在学';
+         };
+         return `<div class="kw-path-track-bar" id="dailyPathTrackBar" role="tablist" aria-label="切换在学知识点路径">
+           ${visibleTracks
+            .map((tr) => {
+             const isOn = tr.id === activeId;
+             const pct = Math.round(Number(tr.mastery || 0) * 100);
+             const tip = `${tr.full_name || tr.name} · ${srcLabel(tr)} · 掌握 ${pct}%${
+              tr.is_coarse ? ' · 偏宽泛，可拆细为小知识点' : tr.path_length > 1 ? ` · ${tr.path_length} 步路径` : ' · 点击可定制路径'
+             }`;
+             return `<button type="button" role="tab" aria-selected="${isOn ? 'true' : 'false'}" class="kw-path-track-btn ${isOn ? 'is-active' : ''}" data-select-path="${esc(tr.id)}" title="${esc(tip)}">
+               <span class="kw-pt-name">${esc(tr.name)}</span>
+               <span class="mono tiny kw-num">${pct}%</span>
+              </button>`;
+            })
+            .join('')}
+           ${
+            tracks.length > maxDefault
+             ? `<button type="button" class="kw-path-track-btn" id="btnToggleAllPathTracks" title="${
+                this._showAllPathTracks ? '收起其余在学路径' : `展开其余 ${hiddenCount} 条在学路径`
+               }">${this._showAllPathTracks ? '收起' : `+${hiddenCount} 更多`}</button>`
+             : ''
+           }
+          </div>`;
+        })()}
+        <div id="dailyPathStageBody">
+         ${this._renderPathSVG(pathConcepts, gaps, concepts, plan, prereqDiag, d.learningPaths?.active_path || null, d.learningPaths?.recent_sessions || [])}
+        </div>
+        ${(() => {
+         const ap = d.learningPaths?.active_path || null;
+         const curDiag = ap?.diagnostics || prereqDiag;
+         const coarseNodes = (ap?.nodes || []).filter((n) => n.is_coarse);
+         const coarseTarget = ap?.anchor?.is_coarse ? ap.anchor : coarseNodes[0] || null;
+         const coarseHTML = coarseTarget
+          ? `<div class="kw-gap-pill-row">
+            <span class="tiny" style="flex:none">「${esc(coarseTarget.name)}」粒度偏宽泛（整章/大类），建议拆细为具体小知识点链：</span>
+            <button type="button" class="btn sm" data-decompose-anchor="${esc(coarseTarget.id)}" data-decompose-topic="${esc(coarseTarget.full_name || coarseTarget.name)}">拆细「${esc(coarseTarget.name)}」→</button>
+           </div>`
+          : '';
          const diagList = [
-          ...((prereqDiag?.red_nodes || []).map((n) => ({ ...n, zone: 'red' }))),
-          ...((prereqDiag?.yellow_nodes || []).map((n) => ({ ...n, zone: 'yellow' }))),
-         ].slice(0, 4);
-         if (diagList.length) {
-          return `<div class="kw-gap-pill-row">
+          ...((curDiag?.red_nodes || []).map((n) => ({ ...n, zone: 'red' }))),
+          ...((curDiag?.yellow_nodes || []).map((n) => ({ ...n, zone: 'yellow' }))),
+         ].slice(0, 6);
+         const nextSteps = (ap?.next_steps || []).slice(0, 3);
+         const relatedLessons = (ap?.related_lessons || []).slice(0, 3);
+         const diagHTML = diagList.length
+          ? `<div class="kw-gap-pill-row">
             <span class="tiny" style="flex:none">前置体检：</span>
             ${diagList
              .map(
@@ -1209,28 +1323,44 @@ export class DailyHomeController {
                 <span>${esc(nd.name)}</span>
                 <span class="mono tiny">${Math.round(Number(nd.mastery || 0) * 100)}%</span>
                </button>
-               <button type="button" class="kw-prereq-chip-add" data-insert-prereq="${esc(nd.id || nd.name)}" data-insert-anchor="${esc(prereqDiag?.anchor?.name || '')}" title="一键插入今日计划首位">+计划</button>
+               <button type="button" class="kw-prereq-chip-add" data-insert-prereq="${esc(nd.id || nd.name)}" data-insert-anchor="${esc(curDiag?.anchor?.name || '')}" title="一键插入今日计划首位">+计划</button>
               </span>`
              )
              .join('')}
+           </div>`
+          : '';
+         const nextHTML = nextSteps.length
+          ? `<div class="kw-gap-pill-row">
+            <span class="tiny" style="flex:none">后续解锁：</span>
+            ${nextSteps
+             .map(
+              (ns) => `<button type="button" class="kw-gap-pill" data-select-path="${esc(ns.id)}" title="${esc(ns.reason || ns.full_name)}">
+               <span class="kw-gap-pill-txt">${esc(ns.name)} →</span>
+              </button>`
+             )
+             .join('')}
+           </div>`
+          : '';
+         const lessonHTML = relatedLessons.length
+          ? `<div class="kw-gap-pill-row">
+            <span class="tiny" style="flex:none">关联网课：</span>
+            ${relatedLessons
+             .map(
+              (ml) => `<button type="button" class="kw-gap-pill" data-open-media-lesson="${esc(ml.id)}" title="${esc(ml.title)}">
+               <span class="kw-gap-pill-txt">${esc(ml.title)}${ml.progress_pct ? ` · ${ml.progress_pct}%` : ''} →</span>
+              </button>`
+             )
+             .join('')}
+           </div>`
+          : '';
+         if (coarseHTML || diagHTML || nextHTML || lessonHTML) return coarseHTML + diagHTML + nextHTML + lessonHTML;
+         if (ap && ap.length <= 1 && ap.anchor?.name) {
+          return `<div class="kw-gap-pill-row">
+            <span class="tiny" style="flex:none">「${esc(ap.anchor.name)}」暂无前置连边，可按你的掌握度定制专属原子学习路径：</span>
+            <button type="button" class="btn sm" data-customize-anchor="${esc(ap.anchor.id)}" data-customize-topic="${esc(ap.anchor.full_name || ap.anchor.name)}">定制「${esc(ap.anchor.name)}」路径 →</button>
            </div>`;
          }
-         const gapPills = gaps.slice(0, 3).map((g) => ({
-          label: g.title,
-          target: g.title.replace(/^补短板[：:]\s*/, ''),
-         }));
-         return gapPills.length
-          ? `<div class="kw-gap-pill-row">
-              <span class="tiny" style="flex:none">待补前置：</span>
-              ${gapPills
-               .map(
-                (gp) => `<button type="button" class="kw-gap-pill" data-gap-tutor="${esc(gp.target)}" title="${esc(gp.label)}">
-                 <span class="kw-gap-pill-txt">${esc(gp.label)}</span>
-                </button>`
-               )
-               .join('')}
-             </div>`
-          : '';
+         return '';
         })()}
        </article>
 
@@ -2059,7 +2189,7 @@ export class DailyHomeController {
   `;
  }
 
- _renderPathSVG(pathConcepts, gaps, allConcepts, plan = {}, prereqDiag = null) {
+ _renderPathSVG(pathConcepts, gaps, allConcepts, plan = {}, prereqDiag = null, activePathDetail = null, recentSessions = []) {
   const realMap = new Map();
   for (const c of allConcepts || []) {
    if (!c || c.kind === 'idea') continue;
@@ -2071,109 +2201,147 @@ export class DailyHomeController {
    const key = String(nameOrId || '').trim();
    return realMap.get(key) || realMap.get(key.toLowerCase()) || null;
   };
-  const planNames = new Set(
-   (plan?.blocks || [])
-    .filter((b) => b.kind === 'new')
-    .map((b) => String(b.concept_name || b.title || '').replace(/^学习新概念[：:\s]*/, '').trim().toLowerCase())
-    .filter(Boolean)
-  );
-  // 优先按「逆向 1–2 跳前置体检 → 今日锚点」渲染真实红/黄/绿掌握度路径
+
+  // 不截断长度、绝不拿无关节点硬凑 4 个假前置！严格按真实拓扑路径渲染
   let items = [];
-  if (prereqDiag?.anchor && Array.isArray(prereqDiag.nodes) && prereqDiag.nodes.length) {
-   const hop2 = prereqDiag.nodes.filter((n) => Number(n.hop) === 2).slice(0, 2);
-   const hop1 = prereqDiag.nodes.filter((n) => Number(n.hop) === 1).slice(0, 2);
+  let hasRealEdges = false;
+  if (activePathDetail && Array.isArray(activePathDetail.nodes) && activePathDetail.nodes.length) {
+   items = activePathDetail.nodes.map((n) => ({
+    id: n.id,
+    name: n.name || n.full_name || '',
+    fullName: n.full_name || n.name || '',
+    status: n.status || 'new',
+    mastery: Number(n.mastery || 0),
+    zone: n.zone || '',
+    reason: n.reason || '',
+   }));
+   hasRealEdges = Array.isArray(activePathDetail.edges) && activePathDetail.edges.length > 0;
+  } else if (prereqDiag?.anchor && Array.isArray(prereqDiag.nodes) && prereqDiag.nodes.length) {
+   const byHopDesc = [...prereqDiag.nodes].sort((a, b) => Number(b.hop || 1) - Number(a.hop || 1));
    items = [
-    ...hop2.map((n) => ({ name: n.name, status: n.status || 'review', mastery: Number(n.mastery || 0), zone: n.zone, reason: n.reason })),
-    ...hop1.map((n) => ({ name: n.name, status: n.status || 'review', mastery: Number(n.mastery || 0), zone: n.zone, reason: n.reason })),
+    ...byHopDesc.map((n) => ({
+     id: n.id,
+     name: n.name,
+     fullName: n.full_name || n.name,
+     status: n.status || 'review',
+     mastery: Number(n.mastery || 0),
+     zone: n.zone,
+     reason: n.reason,
+    })),
     {
+     id: prereqDiag.anchor.id,
      name: prereqDiag.anchor.name,
+     fullName: prereqDiag.anchor.full_name || prereqDiag.anchor.name,
      status: prereqDiag.anchor.status || 'learning',
      mastery: Number(prereqDiag.anchor.mastery || 0),
      zone: 'anchor',
      reason: '今日当前学习锚点',
     },
-   ].slice(-5);
-  } else {
-   items = (pathConcepts || [])
+   ];
+   hasRealEdges = items.length >= 2;
+  } else if (Array.isArray(pathConcepts) && pathConcepts.length) {
+   items = pathConcepts
     .filter((c) => c && c.kind !== 'idea')
-    .map((c) => {
+    .map((c, idx, arr) => {
      const hit = resolveReal(c.id || c.name) || c;
-     return { name: String(hit.name || '').trim(), status: hit.status || 'new', mastery: Number(hit.mastery || 0) };
-    })
-    .slice(-5);
-  }
-  const usedNames = new Set(items.map((x) => x.name.toLowerCase()).filter(Boolean));
-  if (items.length < 4) {
-   const candidates = [
-    ...(gaps || []).map((g) => {
-     const nm = String(g.title || '').replace(/^补短板[：:\s]*/, '').trim();
-     const hit = resolveReal(g.refs?.[0] || nm);
      return {
-      name: hit?.name || nm,
-      status: hit?.status || 'review',
-      mastery: Number(hit?.mastery ?? 0),
-      isGap: true,
+      id: hit.id || c.id || '',
+      name: String(hit.name || '').trim(),
+      fullName: String(hit.name || '').trim(),
+      status: hit.status || 'new',
+      mastery: Number(hit.mastery || 0),
+      zone: idx === arr.length - 1 ? 'anchor' : '',
      };
-    }),
-    ...(allConcepts || [])
-     .filter((c) => c.kind !== 'idea' && c.status !== 'mastered' && !planNames.has(String(c.name || '').trim().toLowerCase()))
-     .map((c) => ({ name: String(c.name || '').trim(), status: c.status || 'new', mastery: Number(c.mastery || 0), isGap: false })),
-    ...(allConcepts || [])
-     .filter((c) => c.kind !== 'idea' && c.status !== 'mastered')
-     .map((c) => ({ name: String(c.name || '').trim(), status: c.status || 'new', mastery: Number(c.mastery || 0), isGap: false })),
-   ].filter((x) => x.name && !usedNames.has(x.name.toLowerCase()));
+    });
+   hasRealEdges = items.length >= 2;
+  }
 
-   const before = [];
-   const after = [];
-   for (const cand of candidates) {
-    const key = cand.name.toLowerCase();
-    if (usedNames.has(key)) continue;
-    usedNames.add(key);
-    if (cand.isGap && before.length < 2) before.push(cand);
-    else after.push(cand);
-    if (before.length + items.length + after.length >= 4) break;
-   }
-   items = [...before, ...items, ...after].slice(0, 5);
-  }
   if (!items.length) {
-   return `<div class="tiny" style="padding:22px 0">制定学习目标后，这里将按知识图谱展示从前置概念到目标节点的真实掌握进度。</div>`;
+   const latestSess = Array.isArray(recentSessions) && recentSessions.length ? recentSessions[0] : null;
+   if (latestSess) {
+    return `<div style="padding:18px 0;display:flex;flex-direction:column;align-items:flex-start;gap:8px">
+     <div class="tiny">暂未绑定固定路线，可直接按你最近的聊天内容提炼 3–5 步原子知识点路径（不铺满整本教材）。</div>
+     <button type="button" class="btn sm" data-customize-session="${esc(latestSess.id)}">从对话《${esc(latestSess.title)}》提炼原子路径 →</button>
+    </div>`;
+   }
+   return `<div class="tiny" style="padding:22px 0">开始具体提问、或为笔记添加 #Tag 后，这里会按你的实际聊天与在学进度展示精简的原子知识点路径。</div>`;
   }
-  const w = 640;
-  const step = w / Math.max(1, items.length);
-  const cy = 27;
+
+  // 动态宽度：节点多时不压扁截断，自动平滑横向滚动；边严格按真实 DAG 连边绘制（分叉前置用弧线直连真实下游，绝不画假相邻箭头）
+  const step = items.length === 1 ? 260 : 136;
+  const w = Math.max(items.length === 1 ? 280 : 520, items.length * step);
+  const idxById = new Map(items.map((it, idx) => [String(it.id || ''), idx]));
+  const rawEdges = Array.isArray(activePathDetail?.edges) ? activePathDetail.edges : null;
+  const realEdgePairs = [];
+  if (rawEdges) {
+   const seenEdge = new Set();
+   for (const e of rawEdges) {
+    const iu = idxById.get(String(e.src || ''));
+    const iv = idxById.get(String(e.dst || ''));
+    if (iu === undefined || iv === undefined || iu >= iv) continue;
+    const ek = `${iu}->${iv}`;
+    if (seenEdge.has(ek)) continue;
+    seenEdge.add(ek);
+    realEdgePairs.push({ iu, iv, reason: e.reason || '' });
+   }
+  } else if (hasRealEdges) {
+   for (let i = 1; i < items.length; i++) realEdgePairs.push({ iu: i - 1, iv: i, reason: '' });
+  }
+  const hasSkipArcs = realEdgePairs.some((p) => p.iv > p.iu + 1);
+  const cy = hasSkipArcs ? 38 : 27;
+  const svgH = hasSkipArcs ? 118 : 106;
+  const edgeSVG = realEdgePairs
+   .map(({ iu, iv, reason }) => {
+    const x1 = step * (iu + 0.5) + 21;
+    const x2 = step * (iv + 0.5) - 21;
+    if (x2 <= x1 + 6) return '';
+    const prevDone = items[iu]?.zone === 'green' || items[iu]?.status === 'mastered';
+    const edgeCol = prevDone ? 'var(--ok)' : 'var(--line-2)';
+    const titleTag = reason ? `<title>${esc(reason)}</title>` : '';
+    if (iv === iu + 1) {
+     const mx = ((x1 + x2) / 2).toFixed(1);
+     return `
+      <g>${titleTag}
+       <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="${edgeCol}" stroke-width="1" opacity="0.55"/>
+       <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="3 6" opacity="0.52" class="daily-flow-line"/>
+       <polygon points="${Number(mx) - 2.4},${cy - 2.4} ${Number(mx) + 2.4},${cy} ${Number(mx) - 2.4},${cy + 2.4}" fill="var(--bg-elev)" stroke="var(--ink-3)" stroke-width="1.15" stroke-linejoin="round"/>
+      </g>`;
+    }
+    const sx = step * (iu + 0.5);
+    const tx = step * (iv + 0.5);
+    const midX = ((sx + tx) / 2).toFixed(1);
+    const span = iv - iu;
+    const arcY = Math.max(5, cy - 22 - Math.min(14, (span - 2) * 5));
+    const yStart = cy - 16;
+    return `
+     <g>${titleTag}
+      <path d="M ${sx} ${yStart} Q ${midX} ${arcY} ${tx} ${yStart}" fill="none" stroke="${edgeCol}" stroke-width="1.1" stroke-dasharray="3 3" opacity="0.68"/>
+      <polygon points="${tx - 3},${yStart - 4} ${tx + 2.6},${yStart - 1} ${tx - 3},${yStart + 2}" fill="var(--bg-elev)" stroke="var(--ink-3)" stroke-width="1.05" stroke-linejoin="round"/>
+     </g>`;
+   })
+   .join('');
+
   return `
-   <div style="overflow-x:auto;max-width:100%">
-    <svg viewBox="0 0 ${w} 106" class="daily-path-svg" style="width:100%;max-width:100%;height:auto;min-height:84px;display:block">
+   <div class="kw-path-scroll-wrap">
+    <svg viewBox="0 0 ${w} ${svgH}" class="daily-path-svg" style="width:${items.length > 4 ? `${w}px` : '100%'};min-width:${items.length > 4 ? `${w}px` : '0'};max-width:${items.length > 4 ? 'none' : '100%'};height:${svgH}px;display:block">
+     ${edgeSVG}
      ${items
       .map((c, i) => {
-       if (!i) return '';
-       const x1 = step * (i - 0.5) + 21;
-       const x2 = step * (i + 0.5) - 21;
-       if (x2 <= x1 + 6) return '';
-       const mx = ((x1 + x2) / 2).toFixed(1);
-       const prevDone = items[i - 1]?.zone === 'green' || items[i - 1]?.status === 'mastered';
-       const edgeCol = prevDone ? 'var(--ok)' : 'var(--line-2)';
-       return `
-        <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="${edgeCol}" stroke-width="1" opacity="0.55"/>
-        <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="3 6" opacity="0.52" class="daily-flow-line"/>
-        <polygon points="${Number(mx) - 2.4},${cy - 2.4} ${Number(mx) + 2.4},${cy} ${Number(mx) - 2.4},${cy + 2.4}" fill="var(--bg-elev)" stroke="var(--ink-3)" stroke-width="1.15" stroke-linejoin="round"/>`;
-      })
-      .join('')}
-     ${items
-      .map((c, i) => {
-       const cx = step * (i + 0.5);
+       const cx = items.length === 1 ? w * 0.5 : step * (i + 0.5);
        const mPct = Math.round(Number(c.mastery || 0) * 100);
        const rawN = String(c.name || '');
        const perLine = items.length > 3 ? 8 : 10;
        const linesCount = svgNameLines(rawN, perLine).length;
        const zoneLbl = c.zone === 'red' ? '前置红区' : c.zone === 'yellow' ? '前置待稳' : c.zone === 'anchor' ? '当前学习' : c.status === 'mastered' ? '已稳' : '掌握';
        const pctCol = c.zone === 'red' ? 'var(--err)' : c.zone === 'yellow' ? 'var(--warn)' : c.zone === 'anchor' ? 'var(--accent)' : c.status === 'mastered' ? 'var(--ok)' : 'var(--ink-3)';
+       const nameY = cy + 34;
+       const pctY = linesCount > 1 ? cy + 70 : cy + 53;
        return `
-        <g class="daily-path-node" data-path-concept="${esc(c.name)}" style="cursor:pointer">
-         <title>${esc(c.name)} · 掌握度 ${mPct}%${c.reason ? `（${c.reason}）` : ''}（点击开始学习）</title>
+        <g class="daily-path-node" data-path-concept="${esc(c.fullName || c.name)}" style="cursor:pointer">
+         <title>${esc(c.fullName || c.name)} · 掌握度 ${mPct}%${c.reason ? `（${c.reason}）` : ''}（点击开始学习）</title>
          ${renderPathMedallionSVG(cx, cy, c)}
-         <text y="61" text-anchor="middle" font-size="12" font-weight="${c.zone === 'anchor' ? '600' : '500'}" fill="var(--ink)">${svgNameTspans(rawN, cx, perLine)}</text>
-         <text x="${cx}" y="${linesCount > 1 ? 97 : 80}" text-anchor="middle" font-size="11" fill="${pctCol}" class="kw-num">${zoneLbl} ${mPct}%</text>
+         <text y="${nameY}" text-anchor="middle" font-size="12" font-weight="${c.zone === 'anchor' ? '600' : '500'}" fill="var(--ink)">${svgNameTspans(rawN, cx, perLine)}</text>
+         <text x="${cx}" y="${pctY}" text-anchor="middle" font-size="11" fill="${pctCol}" class="kw-num">${zoneLbl} ${mPct}%</text>
         </g>
        `;
       })
@@ -2606,6 +2774,89 @@ export class DailyHomeController {
    } catch (e) {
     toast(e.message || '梳理路径失败', '✕');
    }
+  });
+
+  // 切换不同在学知识点的专属学习路径（带单调 _pathSwitchSeq 防并发乱序）
+  container.querySelectorAll('[data-select-path]').forEach((btn) => {
+   btn.addEventListener('click', async (ev) => {
+    ev.stopPropagation();
+    const cid = btn.dataset.selectPath;
+    if (!cid || this.offline) return;
+    const seq = (this._pathSwitchSeq = (this._pathSwitchSeq || 0) + 1);
+    this._selectedPathId = cid;
+    try {
+     const detail = await api.get(`/api/learn/learning-paths/${encodeURIComponent(cid)}`);
+     if (seq !== this._pathSwitchSeq || !container.isConnected) return;
+     if (this.data) {
+      this.data.learningPaths = {
+       ...(this.data.learningPaths || { tracks: [] }),
+       active_id: cid,
+       active_path: detail,
+      };
+      this.data.pathConcepts = detail?.nodes || [];
+      if (detail?.diagnostics) this.data.prereqDiag = detail.diagnostics;
+     }
+     this.renderInto(container);
+    } catch (e) {
+     toast(e?.message || '切换学习路径失败', '✕');
+    }
+   });
+  });
+
+  // 展开/收起更多在学路径标签
+  container.querySelector('#btnToggleAllPathTracks')?.addEventListener('click', (ev) => {
+   ev.stopPropagation();
+   this._showAllPathTracks = !this._showAllPathTracks;
+   this.renderInto(container);
+  });
+
+  // 按当前在学知识点或具体聊天内容定制原子学习路径（或拆细宽泛章节节点）
+  const openCustomize = (conceptId, topicName, mode = 'auto', sessionId = '') => {
+   this._openCustomizePathModal({ conceptId, topicName, mode, sessionId, onSaved: refreshAll });
+  };
+  container.querySelector('#btnDecomposeCurPath')?.addEventListener('click', (ev) => {
+   ev.stopPropagation();
+   const ap = this.data?.learningPaths?.active_path;
+   openCustomize(ap?.anchor?.id || '', ap?.anchor?.full_name || ap?.anchor?.name || '', 'decompose');
+  });
+  container.querySelector('#btnCustomizeFromChat')?.addEventListener('click', (ev) => {
+   ev.stopPropagation();
+   const lp = this.data?.learningPaths || {};
+   const activeTr = (lp.tracks || []).find((tr) => tr.id === lp.active_id);
+   const latestSid = activeTr?.session_id || lp.recent_sessions?.[0]?.id || '';
+   openCustomize('', '', 'auto', latestSid);
+  });
+  container.querySelector('#btnCustomizeCurPath')?.addEventListener('click', (ev) => {
+   ev.stopPropagation();
+   const lp = this.data?.learningPaths || {};
+   const ap = lp.active_path;
+   const activeTr = (lp.tracks || []).find((tr) => tr.id === lp.active_id);
+   openCustomize(ap?.anchor?.id || '', ap?.anchor?.full_name || ap?.anchor?.name || '', 'auto', activeTr?.session_id || '');
+  });
+  container.querySelectorAll('[data-customize-session]').forEach((btn) => {
+   btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    openCustomize('', '', 'auto', btn.dataset.customizeSession || '');
+   });
+  });
+  container.querySelectorAll('[data-decompose-anchor]').forEach((btn) => {
+   btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    openCustomize(btn.dataset.decomposeAnchor || '', btn.dataset.decomposeTopic || '', 'decompose');
+   });
+  });
+  container.querySelectorAll('[data-open-media-lesson]').forEach((btn) => {
+   btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const lid = btn.dataset.openMediaLesson;
+    if (lid) this.app?.switchView?.('media', lid);
+   });
+  });
+  container.querySelectorAll('[data-customize-anchor]').forEach((btn) => {
+   btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    openCustomize(btn.dataset.customizeAnchor || '', btn.dataset.customizeTopic || '');
+   });
   });
 
   // 原版星盘交互与轨道微动引擎：SVG 原生坐标中心 rotate(deg 100 96) + 视差牵引 + 阻尼惯性拨动，尊重「减少动态效果」
@@ -3355,32 +3606,36 @@ export class DailyHomeController {
 
   if (kind === 'path') {
    const gaps = (recs || []).filter((r) => r.kind === 'gap');
-   const nodes = (pathConcepts?.length ? pathConcepts : concepts.filter((c) => c.kind !== 'idea')).slice(0, 10);
+   const activePathDetail = d.learningPaths?.active_path || null;
+   const nodes = activePathDetail?.nodes?.length ? activePathDetail.nodes : pathConcepts?.length ? pathConcepts : [];
    openModal({
-    title: '补短板与完整学习路径放大视图',
-    width: 780,
+    title: '完整学习路径放大视图（不限长度）',
+    width: 820,
     bodyHTML: `
      <div style="display:grid;gap:14px">
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-       <span class="tiny">点击图中或下方任意知识点即可进入 ${esc(tutorTitle)} 分步讲解</span>
-       <button type="button" class="btn sm primary" id="btnModalAiPath">让 AI 诊断并补齐前置节点</button>
+       <span class="tiny">共 ${nodes.length} 步 · 点击图中或下方任意知识点即可进入 ${esc(tutorTitle)} 分步讲解</span>
+       <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn sm" id="btnModalCustomizePath">定制此知识点路径</button>
+        <button type="button" class="btn sm primary" id="btnModalAiPath">让 AI 诊断并补齐前置节点</button>
+       </div>
       </div>
-      <div class="card" style="padding:16px">${this._renderPathSVG(pathConcepts, gaps, concepts, plan, d.prereqDiag)}</div>
+      <div class="card" style="padding:16px">${this._renderPathSVG(pathConcepts, gaps, concepts, plan, d.prereqDiag, activePathDetail)}</div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));gap:10px;max-height:42vh;overflow-y:auto">
        ${
         nodes.length
          ? nodes
            .map(
-            (c) => `<div class="card" style="padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+            (c, idx) => `<div class="card" style="padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
              <div>
-              <div class="row-between"><b>${renderInlineMath(c.name)}</b><span class="chip">${Math.round(Number(c.mastery || 0) * 100)}%</span></div>
-              <div class="tiny" style="margin-top:4px;line-height:1.5">${renderInlineMath(c.summary || c.subject || '核心路径节点')}</div>
+              <div class="row-between"><b><span class="mono tiny kw-num" style="margin-right:4px">${String(idx + 1).padStart(2, '0')}</span>${renderInlineMath(c.full_name || c.name)}</b><span class="chip kw-num">${Math.round(Number(c.mastery || 0) * 100)}%</span></div>
+              <div class="tiny" style="margin-top:4px;line-height:1.5">${renderInlineMath(c.summary || c.reason || c.subject || '核心路径节点')}</div>
              </div>
-             <button type="button" class="btn sm" data-modal-node-tutor="${esc(c.name)}">请 ${esc(tutorTitle)} 讲解 →</button>
+             <button type="button" class="btn sm" data-modal-node-tutor="${esc(c.full_name || c.name)}">请 ${esc(tutorTitle)} 讲解 →</button>
             </div>`
            )
            .join('')
-         : `<div class="tiny">暂无路径节点，点击右上角 让 AI 诊断并补齐前置节点 即可自动生成。</div>`
+         : `<div class="tiny">暂无路径节点，点击上方「定制此知识点路径」即可自由生成专属路径。</div>`
        }
       </div>
      </div>
@@ -3391,6 +3646,17 @@ export class DailyHomeController {
     `,
     onMount: (mRoot, close) => {
      mRoot.querySelector('#btnClosePathModal').onclick = close;
+     mRoot.querySelector('#btnModalCustomizePath')?.addEventListener('click', () => {
+      close();
+      this._openCustomizePathModal({
+       conceptId: activePathDetail?.anchor?.id || '',
+       topicName: activePathDetail?.anchor?.full_name || activePathDetail?.anchor?.name || '',
+       onSaved: async () => {
+        await this.load(true);
+        this.renderInto(container);
+       },
+      });
+     });
      mRoot.querySelector('#btnModalOpenFullGraph').onclick = () => {
       close();
       this.app.switchView('graph');
@@ -3412,6 +3678,265 @@ export class DailyHomeController {
 
   // insight: 跨学科关联与稍后待学清单详情
   this._openInsightDetailModal(d, openModalFlip);
+ }
+
+ _openCustomizePathModal({ conceptId = '', topicName = '', mode = 'auto', sessionId = '', onSaved = null } = {}) {
+  const recentSessions = Array.isArray(this.data?.learningPaths?.recent_sessions)
+   ? this.data.learningPaths.recent_sessions
+   : [];
+  let draftSteps = [];
+  let resolvedSubject = '';
+  let activeMode = mode === 'decompose' ? 'decompose' : mode === 'prereq' ? 'prereq' : 'auto';
+  let activeSessionId = String(sessionId || '');
+  let topicAutoFilled = !String(topicName || '').trim();
+  let canReplaceCoarse = false;
+  let replaceCoarse = true;
+  openModal({
+   title:
+    activeMode === 'decompose'
+     ? '拆细为具体原子知识点路径'
+     : activeSessionId && !topicName
+     ? '按具体聊天内容提炼原子路径'
+     : '按在学与聊天内容定制原子路径',
+   width: 640,
+   bodyHTML: `
+    <div style="display:grid;gap:12px">
+     ${
+      recentSessions.length
+       ? `<div style="display:grid;gap:6px">
+         <label class="tiny" for="kwCustPathSession">结合具体聊天内容（按你聊到的困惑提炼 3–5 步原子路径，不硬铺整本教材）</label>
+         <select class="input" id="kwCustPathSession">
+          <option value="">自动关联与主题相关的最近对话与在学笔记</option>
+          ${recentSessions
+           .map((s) => {
+            const qBrief = s.last_question && s.last_question !== s.title ? ` — ${String(s.last_question).slice(0, 26)}` : '';
+            return `<option value="${esc(s.id)}" ${s.id === activeSessionId ? 'selected' : ''}>${esc(`${s.title}${qBrief}`)}</option>`;
+           })
+           .join('')}
+         </select>
+        </div>`
+       : ''
+     }
+     <div style="display:grid;gap:6px">
+      <label class="tiny" for="kwCustPathTopic">聚焦知识点（选定对话时可留空，自动按聊天内容提取）</label>
+      <input class="input" id="kwCustPathTopic" value="${esc(topicName)}" placeholder="如：卡诺图画圈化简、建立时间与保持时间、傅里叶级数…">
+     </div>
+     <div class="row-between" style="flex-wrap:wrap;gap:8px">
+      <div class="seg" id="kwCustModeSeg" role="tablist" aria-label="路径生成方式">
+       <button type="button" data-cust-mode="prereq" class="${activeMode === 'prereq' ? 'on' : ''}">补前置路径</button>
+       <button type="button" data-cust-mode="decompose" class="${activeMode === 'decompose' ? 'on' : ''}">拆细为小知识点</button>
+      </div>
+      <label class="tiny hidden" id="kwCustReplaceWrap" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+       <input type="checkbox" id="kwCustReplaceCoarseChk" checked>
+       <span>保存时替换原宽泛章节占位</span>
+      </label>
+     </div>
+     <div style="display:grid;gap:6px">
+      <label class="tiny" for="kwCustPathNote">定制偏好（可选，如侧重底层推导、跳过某前置或聚焦某段对话问题）</label>
+      <input class="input" id="kwCustPathNote" placeholder="可留空，每个节点保持 15–25 分钟可讲透、可做题检验的具体小知识点粒度">
+     </div>
+     <div class="row-between">
+      <span class="tiny" id="kwCustPathHint">只提炼与当前聊天和在学内容紧耦合的小知识点，可自由改名、排序与增删。</span>
+      <button type="button" class="btn sm" id="btnCustPathPreview">生成原子路径预览</button>
+     </div>
+     <div id="kwCustPathStepsBox" style="display:grid;gap:6px;max-height:36vh;overflow-y:auto"></div>
+     <div style="display:flex;gap:6px">
+      <input class="input" id="kwCustNewStepInp" placeholder="+ 手动追加一个具体原子知识点名称（如：德摩根定律）" style="flex:1">
+      <button type="button" class="btn sm" id="btnCustAddStep">加入步骤</button>
+     </div>
+    </div>
+   `,
+   footHTML: `
+    <button type="button" class="btn" id="btnCustPathCancel">取消</button>
+    <button type="button" class="btn primary" id="btnCustPathSave">确认保存路径</button>
+   `,
+   onMount: (mRoot, close) => {
+    const sessionSel = mRoot.querySelector('#kwCustPathSession');
+    const topicInp = mRoot.querySelector('#kwCustPathTopic');
+    const noteInp = mRoot.querySelector('#kwCustPathNote');
+    const stepsBox = mRoot.querySelector('#kwCustPathStepsBox');
+    const newStepInp = mRoot.querySelector('#kwCustNewStepInp');
+    const modeSeg = mRoot.querySelector('#kwCustModeSeg');
+    const replaceWrap = mRoot.querySelector('#kwCustReplaceWrap');
+    const replaceChk = mRoot.querySelector('#kwCustReplaceCoarseChk');
+    const hintEl = mRoot.querySelector('#kwCustPathHint');
+
+    topicInp?.addEventListener('input', () => {
+     topicAutoFilled = !String(topicInp.value || '').trim();
+    });
+
+    const syncModeUi = () => {
+     modeSeg?.querySelectorAll('[data-cust-mode]').forEach((b) => {
+      b.classList.toggle('on', b.dataset.custMode === (activeMode === 'auto' ? 'prereq' : activeMode));
+     });
+     if (replaceWrap) replaceWrap.classList.toggle('hidden', !(activeMode === 'decompose' && canReplaceCoarse));
+    };
+
+    const renderSteps = () => {
+     syncModeUi();
+     if (!draftSteps.length) {
+      stepsBox.innerHTML = `<div class="tiny" style="padding:10px;border:1px dashed var(--line);border-radius:var(--radius-sm)">点击「生成原子路径预览」或手动追加具体小知识点。</div>`;
+      return;
+     }
+     stepsBox.innerHTML = draftSteps
+      .map(
+       (s, i) => `<div class="card" style="padding:8px 10px;display:flex;align-items:center;gap:8px">
+        <span class="mono tiny kw-num">${String(i + 1).padStart(2, '0')}</span>
+        <div style="flex:1;min-width:0">
+         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <input class="input" data-cust-name="${i}" value="${esc(s.name)}" style="height:26px;font-size:12.5px;font-weight:500;padding:2px 7px;flex:1 1 160px;min-width:120px">
+          <span class="chip ${s.is_new_tag ? 'accent' : ''}">${s.is_new_tag ? '新造 #Tag' : '复用 #Tag'}</span>
+          ${s.is_coarse ? `<span class="chip" title="该节点偏宽泛，建议改成更具体的原子知识点">偏泛</span>` : ''}
+         </div>
+         ${s.summary ? `<div class="tiny" style="margin-top:3px">${esc(s.summary)}</div>` : ''}
+        </div>
+        <div style="display:inline-flex;gap:2px;flex:none">
+         <button type="button" class="btn sm ghost" data-cust-up="${i}" ${i === 0 ? 'disabled' : ''} title="上移">↑</button>
+         <button type="button" class="btn sm ghost" data-cust-dn="${i}" ${i === draftSteps.length - 1 ? 'disabled' : ''} title="下移">↓</button>
+         <button type="button" class="btn sm ghost" data-cust-rm="${i}" title="移除该步骤">×</button>
+        </div>
+       </div>`
+      )
+      .join('');
+     stepsBox.querySelectorAll('[data-cust-name]').forEach((inp) => {
+      inp.oninput = () => {
+       const idx = Number(inp.dataset.custName);
+       if (draftSteps[idx]) draftSteps[idx].name = String(inp.value || '').trim().replace(/^#+/, '');
+      };
+     });
+     stepsBox.querySelectorAll('[data-cust-up]').forEach((b) => {
+      b.onclick = () => {
+       const idx = Number(b.dataset.custUp);
+       if (idx > 0) {
+        [draftSteps[idx - 1], draftSteps[idx]] = [draftSteps[idx], draftSteps[idx - 1]];
+        renderSteps();
+       }
+      };
+     });
+     stepsBox.querySelectorAll('[data-cust-dn]').forEach((b) => {
+      b.onclick = () => {
+       const idx = Number(b.dataset.custDn);
+       if (idx < draftSteps.length - 1) {
+        [draftSteps[idx], draftSteps[idx + 1]] = [draftSteps[idx + 1], draftSteps[idx]];
+        renderSteps();
+       }
+      };
+     });
+     stepsBox.querySelectorAll('[data-cust-rm]').forEach((b) => {
+      b.onclick = () => {
+       draftSteps.splice(Number(b.dataset.custRm), 1);
+       renderSteps();
+      };
+     });
+    };
+
+    const runPreview = async () => {
+     const tVal = String(topicInp.value || '').trim();
+     if (!tVal && !activeSessionId) {
+      toast('请先填写目标知识点，或选择一段最近对话', '!');
+      return;
+     }
+     stepsBox.innerHTML = `<div class="tiny" style="padding:10px">正在结合具体聊天记录、在学笔记与已有原子 #Tag 提炼路径…</div>`;
+     try {
+      const res = await api.post('/api/learn/learning-paths/customize', {
+       concept_id: conceptId || undefined,
+       session_id: activeSessionId || undefined,
+       topic: tVal,
+       goal_note: String(noteInp.value || '').trim(),
+       mode: activeMode,
+       preview_only: true,
+      });
+      resolvedSubject = res.subject || '';
+      if (!tVal && res.topic) {
+       topicInp.value = res.topic;
+       topicAutoFilled = true;
+      }
+      if (res.mode === 'decompose' || res.mode === 'prereq') activeMode = res.mode;
+      canReplaceCoarse = Boolean(res.can_replace_coarse);
+      draftSteps = Array.isArray(res.steps) ? res.steps : [];
+      if (hintEl) {
+       const grounded = Array.isArray(res.grounded_sessions) ? res.grounded_sessions : [];
+       const gLabel = grounded.length ? `已结合对话${grounded.map((s) => `《${s.title}》`).join('、')}` : '';
+       if (gLabel) {
+        hintEl.textContent = `${gLabel}提炼 ${draftSteps.length} 步原子路径（可改名、排序或增删）。`;
+       } else {
+        hintEl.textContent =
+         res.mode === 'decompose'
+          ? `已将宽泛主题聚焦拆细为 ${draftSteps.length} 个原子知识点（可自由改名、排序或增删）。`
+          : res.fallback_used
+          ? '当前为离线精简草案，可直接编辑为具体小知识点，或连接云端模型获得更精准拆解。'
+          : `已生成 ${draftSteps.length} 步原子前置路径（可自由改名、排序与增删）。`;
+       }
+      }
+      renderSteps();
+     } catch (e) {
+      stepsBox.innerHTML = `<div class="tiny" style="color:var(--err)">${esc(e?.message || '生成预览失败')}</div>`;
+     }
+    };
+
+    sessionSel?.addEventListener('change', () => {
+     activeSessionId = String(sessionSel.value || '');
+     if (activeSessionId && topicAutoFilled) topicInp.value = '';
+     if (activeSessionId || String(topicInp.value || '').trim()) runPreview();
+    });
+    modeSeg?.querySelectorAll('[data-cust-mode]').forEach((b) => {
+     b.onclick = () => {
+      activeMode = b.dataset.custMode || 'prereq';
+      syncModeUi();
+      if (String(topicInp.value || '').trim() || activeSessionId) runPreview();
+     };
+    });
+    replaceChk?.addEventListener('change', () => {
+     replaceCoarse = Boolean(replaceChk.checked);
+    });
+
+    renderSteps();
+    if (topicName || activeSessionId) runPreview();
+
+    mRoot.querySelector('#btnCustPathPreview').onclick = runPreview;
+    mRoot.querySelector('#btnCustAddStep').onclick = () => {
+     const nm = String(newStepInp.value || '').trim().replace(/^#+/, '');
+     if (!nm) return;
+     const insertIdx = activeMode === 'decompose' ? draftSteps.length : Math.max(0, draftSteps.length - 1);
+     draftSteps.splice(insertIdx, 0, { name: nm, summary: '', subject: resolvedSubject, is_new_tag: true, is_coarse: false });
+     newStepInp.value = '';
+     renderSteps();
+    };
+    mRoot.querySelector('#btnCustPathCancel').onclick = close;
+    mRoot.querySelector('#btnCustPathSave').onclick = async () => {
+     const cleanSteps = draftSteps.filter((s) => String(s?.name || '').trim());
+     const tVal = String(topicInp.value || '').trim() || String(cleanSteps[cleanSteps.length - 1]?.name || '').trim();
+     if (!tVal && !activeSessionId) {
+      toast('请先填写目标知识点或选择对话', '!');
+      return;
+     }
+     try {
+      const res = await api.post('/api/learn/learning-paths/customize', {
+       concept_id: conceptId || undefined,
+       session_id: activeSessionId || undefined,
+       topic: tVal,
+       goal_note: String(noteInp.value || '').trim(),
+       mode: activeMode,
+       replace_coarse: replaceCoarse,
+       preview_only: false,
+       approved_steps: cleanSteps.length ? cleanSteps : undefined,
+      });
+      if (res?.anchor_id) this._selectedPathId = res.anchor_id;
+      close();
+      const savedTopic = res?.topic || tVal;
+      toast(
+       res?.replaced_coarse_id
+        ? `已将「${savedTopic}」拆细为 ${res?.path?.length || cleanSteps.length} 个原子知识点并替换旧占位`
+        : `已保存「${savedTopic}」原子学习路径（${res?.path?.length || cleanSteps.length} 步）`,
+       '✓'
+      );
+      if (onSaved) await onSaved();
+     } catch (e) {
+      toast(e?.message || '保存定制路径失败', '✕');
+     }
+    };
+   },
+  });
  }
 
  _isReducedMotionPreferred() {

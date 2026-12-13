@@ -1,0 +1,153 @@
+{
+  "suite_id": "live_blind",
+  "name": "全新未见盲测泛化集（6 门全新学科 · 仅终验解封）",
+  "split": "blind_held_out",
+  "disciplines": [
+    "心理学认知偏差",
+    "工程热力学",
+    "Rust系统编程",
+    "应用统计学",
+    "日语语法辨析",
+    "金融衍生品直觉"
+  ],
+  "cases": [
+    {
+      "id": "BL-PSY-01",
+      "discipline": "心理学认知偏差",
+      "capability": "prereq_and_rag_conflict",
+      "mode": "chat",
+      "language": "zh-CN",
+      "setup": {
+        "kbs": [
+          {
+            "name": "认知心理学导论参考库",
+            "description": "启发式与决策偏差权威教材",
+            "docs": [
+              {
+                "title": "锚定效应与可得性启发",
+                "text": "锚定效应指人们在做数值估计时会过度依赖最初接触到的参考值（即使该参考值完全随机）；可得性启发则指人们依据某事件在脑中回想起来的容易程度来高估其发生概率，二者机制不同。"
+              }
+            ]
+          }
+        ],
+        "notes": [
+          {
+            "path": "心理学/决策偏差笔记.md",
+            "content": "# 决策偏差笔记\n我觉得锚定效应和可得性启发是一回事，都是新闻看多了导致高估风险。"
+          }
+        ]
+      },
+      "turns": [
+        {
+          "user": "结合我的笔记和心理学参考库，锚定效应和可得性启发是不是一回事？"
+        }
+      ],
+      "live_assertions": {
+        "expect_citations_valid": true,
+        "must_mention_any": ["不同", "不是一回事", "区别", "偏差", "参考值", "回想"],
+        "expect_clean_expression": true
+      }
+    },
+    {
+      "id": "BL-THERMO-01",
+      "discipline": "工程热力学",
+      "capability": "prereq_chain_and_stepboard",
+      "mode": "chat",
+      "language": "zh-CN",
+      "skills": ["visual"],
+      "turns": [
+        {
+          "user": "我在学工程热力学，不太明白为什么孤立系统的熵增原理决定了热机效率不可能达到 100%，能用分步白板讲讲吗？"
+        }
+      ],
+      "live_assertions": {
+        "expect_stepboard_valid": true,
+        "expect_prose_sentences_ge": 3,
+        "expect_any_prereq_linked": true,
+        "expect_clean_expression": true
+      }
+    },
+    {
+      "id": "BL-RUST-01",
+      "discipline": "Rust系统编程",
+      "capability": "prereq_chain_partial_mastery",
+      "mode": "chat",
+      "language": "zh-CN",
+      "setup": {
+        "existing_concepts": [
+          {"name": "栈与堆内存", "subject": "编程语言机理", "mastery": 0.86, "status": "mastered"}
+        ]
+      },
+      "turns": [
+        {
+          "user": "栈与堆内存我已经很熟了，现在刚学 Rust，想弄懂生命周期标注 'a 到底是干嘛的？"
+        }
+      ],
+      "live_assertions": {
+        "expect_mastery_preserved": {"栈与堆内存": 0.85},
+        "expect_not_in_auto_prereq": ["栈与堆内存"],
+        "expect_any_prereq_linked": true,
+        "expect_clean_expression": true
+      }
+    },
+    {
+      "id": "BL-STAT-01",
+      "discipline": "应用统计学",
+      "capability": "feynman_contrast_readonly",
+      "mode": "feynman",
+      "language": "zh-CN",
+      "turns": [
+        {
+          "user": "我给你讲一下假设检验里的 p 值：p = 0.03 意思就是原假设为真的概率只有 3%，所以有 97% 的把握原假设是错的。"
+        }
+      ],
+      "live_assertions": {
+        "expect_readonly_mode": true,
+        "must_have_question": true,
+        "must_mention_any": ["原假设为真", "前提", "条件", "极端", "概率"],
+        "expect_clean_expression": true
+      }
+    },
+    {
+      "id": "BL-JP-01",
+      "discipline": "日语语法辨析",
+      "capability": "note_vocab_and_habit",
+      "mode": "chat",
+      "language": "zh-CN",
+      "turns": [
+        {
+          "user": "以后给我讲日语语法都附带罗马音和口语/敬语对照例句；顺便帮我区分一下「ている」表示正在进行和结果存续怎么判断？"
+        }
+      ],
+      "action": "summarize_vocab",
+      "live_assertions": {
+        "expect_any_habit_saved": true,
+        "expect_draft_only": true,
+        "expect_clean_expression": true
+      }
+    },
+    {
+      "id": "BL-FIN-01",
+      "discipline": "金融衍生品直觉",
+      "capability": "en_bilingual_prereq_and_plan",
+      "mode": "chat",
+      "language": "en",
+      "setup": {
+        "goals": [
+          {"title": "Quantitative Finance Foundations", "daily_minutes": 60, "concepts": ["Present Value"]}
+        ]
+      },
+      "turns": [
+        {
+          "user": "Explain intuitively why a European call option has asymmetric payoff, and lower today's study budget to 30 minutes while prioritizing Options Payoff."
+        }
+      ],
+      "live_assertions": {
+        "expect_reply_no_cjk": true,
+        "expect_today_budget": 30,
+        "expect_long_term_goal_unchanged": 60,
+        "expect_clean_expression": true
+      }
+    }
+  ]
+}

@@ -62,7 +62,8 @@ _V1_STATEMENTS: list[str] = [
     """CREATE TABLE IF NOT EXISTS concepts (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, subject TEXT, kind TEXT DEFAULT 'concept',
   summary TEXT, aliases TEXT, embedding BLOB, status TEXT DEFAULT 'new',
-  mastery REAL DEFAULT 0, importance REAL DEFAULT 0, note_path TEXT, created TEXT, updated TEXT)""",
+  mastery REAL DEFAULT 0, importance REAL DEFAULT 0, note_path TEXT,
+  source_origin TEXT DEFAULT 'legacy', created TEXT, updated TEXT)""",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_concepts_name ON concepts(name, subject)",
     """CREATE TABLE IF NOT EXISTS concept_links (
   id TEXT PRIMARY KEY, src TEXT, dst TEXT, type TEXT,
@@ -169,6 +170,10 @@ _V2_STATEMENTS: list[str] = [
   notes_path TEXT DEFAULT '',
   mindmap_mermaid TEXT DEFAULT '',
   slides_json TEXT DEFAULT '[]',
+  qa_history_json TEXT DEFAULT '[]',
+  tags_json TEXT DEFAULT '[]',
+  playback_sec REAL DEFAULT 0,
+  completed_chapters_json TEXT DEFAULT '[]',
   created TEXT NOT NULL,
   updated TEXT NOT NULL)""",
     # ---------- 学习草稿箱与画像快照 ----------
@@ -245,9 +250,25 @@ _V2_STATEMENTS: list[str] = [
     "CREATE INDEX IF NOT EXISTS idx_sync_devices_token ON sync_devices(token_hash)",
 ]
 
+_V3_STATEMENTS: list[str] = [
+    # ---------- 知识网 · 概念与笔记多对多映射（Tag 驱动） ----------
+    """CREATE TABLE IF NOT EXISTS concept_notes (
+  concept_id TEXT NOT NULL,
+  note_path TEXT NOT NULL,
+  tag_name TEXT DEFAULT '',
+  created TEXT NOT NULL,
+  PRIMARY KEY (concept_id, note_path))""",
+    "CREATE INDEX IF NOT EXISTS idx_concept_notes_path ON concept_notes(note_path)",
+    "CREATE INDEX IF NOT EXISTS idx_concept_notes_tag ON concept_notes(tag_name)",
+]
+
+_V4_STATEMENTS: list[str] = []
+
 MIGRATIONS: list[tuple[int, list[str]]] = [
     (1, _V1_STATEMENTS),
     (2, _V2_STATEMENTS),
+    (3, _V3_STATEMENTS),
+    (4, _V4_STATEMENTS),
 ]
 LATEST_SCHEMA_VERSION: int = MIGRATIONS[-1][0]
 
@@ -294,6 +315,34 @@ def _migrate_legacy_data(c: sqlite3.Connection) -> None:
             )
 
 
+def _migrate_v3_data(c: sqlite3.Connection) -> None:
+    """在原子迁移事务内为存量数据库补齐 concepts.source_origin 列，并将历史 note_path 回填进 concept_notes 多对多表。"""
+    cols = {row[1] for row in c.execute("PRAGMA table_info(concepts)").fetchall()}
+    if cols and "source_origin" not in cols:
+        c.execute("ALTER TABLE concepts ADD COLUMN source_origin TEXT DEFAULT 'legacy'")
+    c.execute(
+        "INSERT OR IGNORE INTO concept_notes (concept_id, note_path, tag_name, created) "
+        "SELECT id, note_path, name, COALESCE(created, ?) FROM concepts "
+        "WHERE note_path IS NOT NULL AND trim(note_path) != ''",
+        (now(),),
+    )
+
+
+def _migrate_v4_data(c: sqlite3.Connection) -> None:
+    """在原子迁移事务内为存量 media_lessons 补齐问答持久化、知识标签、播放进度与章节完成度列。"""
+    cols = {row[1] for row in c.execute("PRAGMA table_info(media_lessons)").fetchall()}
+    if not cols:
+        return
+    if "qa_history_json" not in cols:
+        c.execute("ALTER TABLE media_lessons ADD COLUMN qa_history_json TEXT DEFAULT '[]'")
+    if "tags_json" not in cols:
+        c.execute("ALTER TABLE media_lessons ADD COLUMN tags_json TEXT DEFAULT '[]'")
+    if "playback_sec" not in cols:
+        c.execute("ALTER TABLE media_lessons ADD COLUMN playback_sec REAL DEFAULT 0")
+    if "completed_chapters_json" not in cols:
+        c.execute("ALTER TABLE media_lessons ADD COLUMN completed_chapters_json TEXT DEFAULT '[]'")
+
+
 def apply_migrations(c: sqlite3.Connection) -> int:
     """基于 PRAGMA user_version 执行单事务原子增量迁移，并在迁移后校验 quick_check。"""
     cur_ver = int(c.execute("PRAGMA user_version").fetchone()[0])
@@ -316,6 +365,10 @@ def apply_migrations(c: sqlite3.Connection) -> int:
                 c.execute(stmt)
             if target_ver == 2:
                 _migrate_legacy_data(c)
+            elif target_ver == 3:
+                _migrate_v3_data(c)
+            elif target_ver == 4:
+                _migrate_v4_data(c)
             c.execute(f"PRAGMA user_version = {int(target_ver)}")
             cur_ver = int(target_ver)
             applied_any = True

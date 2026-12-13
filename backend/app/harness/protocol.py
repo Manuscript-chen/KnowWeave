@@ -47,16 +47,16 @@ PROTOCOL_MODES: dict[str, dict[str, str]] = {
 
 DEFAULT_PROTOCOL = "hybrid_bc"
 
-# 每个内置技能的精炼目录描述（Discovery 阶段仅暴露 name + 何时用/何时不用；Skill 管怎么教，Tool 管动作）
+# 每个内置技能的精炼目录描述（Discovery 阶段明确何时用 + 何时勿用负边界；Skill 管怎么教，Tool 管动作）
 SKILL_DISCOVERY_HINTS: dict[str, str] = {
-    "socratic": "要求提问引导/不直接给答案",
-    "quiz_check": "出变式题、按笔记出题或核对错题",
-    "summary_outline": "列本轮薄弱点、总结入库或写笔记提纲",
-    "math": "分步公式推导、证明或验算",
-    "visual": "明确要求画图/流程图/函数图（非图论）",
-    "code": "写/改/排错或逐行讲代码",
-    "exam": "考研真题与考点剖析",
-    "research": "严格对照教材/笔记并标 [n] 出处",
+    "socratic": "要求先别给答案/提问引导时用；自由对话直接要结论时勿调",
+    "quiz_check": "出变式题、按笔记出题或核对错题时用；纯初学概念未要出题勿调",
+    "summary_outline": "列本轮逻辑链薄弱点、总结沉淀或写笔记提纲时用；日常单问勿调",
+    "math": "多步公式推导、定理证明或需验算时用；非数学闲聊/极简口算勿调",
+    "visual": "明确要求画图/分步白板/函数图或复述对照图时用；纯图论文字推导未要画图勿调",
+    "code": "写/改/排错源码或跑代码仿真验证时用；纯概念文字笔记整理勿调",
+    "exam": "明确要求按考研/竞赛真题与阅卷考点剖析时用；兴趣通识或低学段入门勿调",
+    "research": "严格对照参考库/教材/笔记标 [n] 溯源或核查笔记冲突时用；纯闲聊勿调",
 }
 
 COLD_TOOL_CATALOG: dict[str, str] = {
@@ -371,25 +371,31 @@ def get_skill_by_id(skill_id: str) -> dict[str, Any] | None:
 
 
 _SKILL_CATALOG_EN: dict[str, tuple[str, str]] = {
-    "socratic": ("Socratic Guidance", "Use step-by-step questioning without spoiling the answer when asked for hints first."),
-    "quiz_check": ("Quiz & Mistake Check", "Check real notes first before generating variant problems or grading solutions."),
-    "summary_outline": ("Summary & Outline", "Call get_logic_dag first before summarizing weak points or writing note outlines."),
-    "math": ("Math Derivation & Verification", "Use LaTeX and verify key derivations/results with calculate before replying."),
-    "visual": ("Interactive Whiteboard", "Draw step-by-step SVG whiteboards or plots when diagrams are requested."),
-    "code": ("Code Walkthrough & Sandbox", "Run code via verify_code_snippet before explaining bugs or edge cases."),
-    "exam": ("Exam Preparation", "Focus on exam patterns, standard solution steps, and common pitfalls."),
-    "research": ("Source-Grounded Reading", "Retrieve notes/KB passages first and cite with [n] without inventing unsupported facts."),
+    "socratic": ("Socratic Guidance", "Use when asked for hints first or step-by-step questioning; avoid when direct answers are requested in chat mode."),
+    "quiz_check": ("Quiz & Mistake Check", "Use to generate targeted/note-grounded variants or grade errors; avoid during pure first-time explanations."),
+    "summary_outline": ("Summary & Outline", "Use when listing logic-chain weakpoints or writing note outlines (call get_logic_dag first); avoid on simple Q&A."),
+    "math": ("Math Derivation & Verification", "Use for multi-step proofs/derivations requiring LaTeX and SymPy calculate verification; avoid on non-math chatter."),
+    "visual": ("Interactive Stepboard", "Use when diagrams, step-by-step visual walkthroughs, or contrast whiteboards are requested; do NOT trigger on text-only graph theory."),
+    "code": ("Code Walkthrough & Sandbox", "Use when writing, debugging, or simulating code via verify_code_snippet; avoid on pure prose note edits."),
+    "exam": ("Exam Preparation", "Use when explicitly asked for exam patterns, scoring rubrics, and pitfalls; avoid on casual or early-grade intuition."),
+    "research": ("Multi-Source Grounded Reading", "Use for strict textbook/note citations [n] and resolving note-vs-textbook conflicts; avoid on open brainstorming."),
+    "plugin:euler-math-lab:0": ("Euler Symbolic Math", "Use for Taylor series expansion, symbolic calculus, and rigorous LaTeX formatting."),
+    "plugin:feynman-mirror:0": ("Feynman Inversion Probe", "Use to probe understanding from intuition, counterexamples, and boundary degradation."),
+    "plugin:strict-axiom-guard:0": ("Axiom-Level Grounding", "Use for strict premise-by-premise source verification."),
 }
 
 _SKILL_CATALOG_JA: dict[str, tuple[str, str]] = {
-    "socratic": ("ソクラテス式ガイド", "ヒント優先を求められた際、答えを先出しせず段階的な問いかけで導く。"),
-    "quiz_check": ("演習・誤答チェック", "類題作成や採点前に実ノートを確認し、誤答の原因を明確に解説する。"),
-    "summary_outline": ("要約と構成整理", "弱点整理やノート構成作成の前に必ず get_logic_dag で実ノードを確認する。"),
-    "math": ("数式導出と検算", "LaTeX を用いて段階的に導出し、要所は calculate で検算してから回答する。"),
-    "visual": ("インタラクティブ図解", "図解や手順分解が求められた際にステップ式 SVG ホワイトボードやグラフを描く。"),
-    "code": ("コード解説と実行検証", "バグ調査や境界確認では verify_code_snippet で実行検証してから解説する。"),
-    "exam": ("試験対策スタイル", "頻出論点・標準解法・減点されやすい注意点を整理して指導する。"),
-    "research": ("資料精読と出典明記", "search_kb / search_notes で原文を確認し、[n] で出典を明示する。"),
+    "socratic": ("ソクラテス式ガイド", "ヒント優先や段階的質問を求められた時に使用。自由対話の直接回答要求では不要。"),
+    "quiz_check": ("演習・誤答チェック", "類題作成・ノート出題・誤答診断に使用。初回概念説明のみでは不要。"),
+    "summary_outline": ("要約と構成整理", "弱点整理やノート構成作成前に get_logic_dag で確認して使用。単発質問では不要。"),
+    "math": ("数式導出と検算", "多段階の証明・導出・calculate 検算が必要な時に使用。雑談では不要。"),
+    "visual": ("インタラクティブ図解", "図解・ステップ白板・対比図を求められた時に使用（グラフ理論の文章証明のみでは誤起動しない）。"),
+    "code": ("コード解説と実行検証", "実装・デバッグ・シミュレーションで verify_code_snippet を実行して解説する時に使用。"),
+    "exam": ("試験対策スタイル", "過去問傾向・頻出論点・減点ポイントを明示要求された時に使用。"),
+    "research": ("複数資料精読と出典調停", "参考ライブラリやノートの [n] 出典明示・矛盾確認が必要な時に使用。"),
+    "plugin:euler-math-lab:0": ("オイラー記号数学", "テイラー展開・記号微積分・LaTeX 整形が必要な時に使用。"),
+    "plugin:feynman-mirror:0": ("ファインマン反転質問", "直感・反例・境界条件の3視点から理解を検証する時に使用。"),
+    "plugin:strict-axiom-guard:0": ("公理レベル出典検証", "厳格な前提確認と出典検証が必要な時に使用。"),
 }
 
 
@@ -398,13 +404,15 @@ def build_progressive_skill_section(
     *,
     lang_code: str = "zh",
 ) -> tuple[str, list[dict[str, Any]]]:
-    """方案 B / 混合 B+C：仅注入精简技能目录（name + when/when-not）；仅用户显式置顶的技能才直接展开正文。"""
+    """方案 B / 混合 B+C：仅注入精简技能目录（name + when/when-not + 多技能协同规则）；仅用户显式置顶的技能才直接展开正文。"""
     all_skills = sorted(list_all_enabled_skills(), key=lambda x: str(x.get("id") or ""))
     pinned_set = set(pinned_ids or [])
     pinned_objs = [s for s in all_skills if s["id"] in pinned_set]
 
     if lang_code == "en":
-        catalog_lines = ["## On-Demand Skill Catalog (call `load_skill` ONLY when user intent matches)"]
+        catalog_lines = [
+            "## On-Demand Skill Catalog (call `load_skill` ONLY when user intent matches; multiple skills compose together seamlessly in one turn without suppressing prose or citations)",
+        ]
         for s in all_skills:
             en_pair = _SKILL_CATALOG_EN.get(str(s["id"]))
             if en_pair:
@@ -413,7 +421,9 @@ def build_progressive_skill_section(
                 clean_name = str(s["name"] or "").lstrip("∮⇄✦◈◎○□△ ").strip() or str(s["name"])
                 catalog_lines.append(f"- `{s['id']}` ({clean_name}): {s['description']}")
     elif lang_code == "ja":
-        catalog_lines = ["## オンデマンド技能カタログ（意図が一致するときのみ `load_skill` を呼び出す）"]
+        catalog_lines = [
+            "## オンデマンド技能カタログ（意図が一致するときのみ `load_skill` を呼び出す；複数技能は本文・出典を削らず同時協調可能）",
+        ]
         for s in all_skills:
             ja_pair = _SKILL_CATALOG_JA.get(str(s["id"]))
             if ja_pair:
@@ -423,7 +433,7 @@ def build_progressive_skill_section(
                 catalog_lines.append(f"- `{s['id']}`（{clean_name}）: {s['description']}")
     else:
         catalog_lines = [
-            "## 按需技能目录（仅意图匹配时先调 `load_skill`，无关不调）",
+            "## 按需技能目录（仅意图匹配时先调 `load_skill`，无关不调；多技能同时命中时协同生效，绝不互相覆盖或截断正文与 `[n]` 出处）",
         ]
         for s in all_skills:
             clean_name = str(s["name"] or "").lstrip("∮⇄✦◈◎○□△ ").strip() or str(s["name"])
@@ -495,12 +505,13 @@ def _spec_read_note(strict: bool = False) -> ToolSpec:
 
 
 def _spec_search_kb(strict: bool = False) -> ToolSpec:
-    desc = "检索参考教材/知识库片段。"
+    desc = "检索参考教材/知识库片段（多库挂载时可用 kb_name 定向指定某一参考库）。"
     if strict:
         params = _strict_schema(
             {
                 "query": {"type": "string"},
                 "k": {"type": "integer", "enum": [3, 5]},
+                "kb_name": {"type": "string"},
             },
             ["query", "k"],
         )
@@ -510,6 +521,7 @@ def _spec_search_kb(strict: bool = False) -> ToolSpec:
             "properties": {
                 "query": {"type": "string"},
                 "k": {"type": "integer"},
+                "kb_name": {"type": "string"},
             },
             "required": ["query"],
         }

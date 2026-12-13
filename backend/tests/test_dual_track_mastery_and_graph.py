@@ -13,6 +13,7 @@ def test_passive_note_reads_strictly_capped_at_072_without_quiz_or_feynman(clien
             "title": "拉普拉斯变换",
             "folder": "数学",
             "body": "# 拉普拉斯变换\n\n把时域微分方程映射到复频域代数方程。\n",
+            "frontmatter": {"tags": ["数学/拉普拉斯变换"]},
         },
     )
     assert created_note.status_code == 200
@@ -29,7 +30,7 @@ def test_passive_note_reads_strictly_capped_at_072_without_quiz_or_feynman(clien
         assert r_read.status_code == 200
     r_write = client.put(
         "/api/notes/write",
-        json={"path": note_path, "content": "# 拉普拉斯变换\n\n重复浏览补充一行笔记。\n"},
+        json={"path": note_path, "content": "# 拉普拉斯变换\n\n#数学/拉普拉斯变换\n\n重复浏览补充一行笔记。\n"},
     )
     assert r_write.status_code == 200
     r_touch = client.post(f"/api/graph/concepts/{cid}/events", json={"event_type": "touched"})
@@ -99,7 +100,12 @@ def test_manual_mastery_override_graph_and_notes_records_attribution(client):
     # 笔记页排期 (+3天) 不虚抬至 mastered；显式点击笔记“已掌握”则记录 user_manual_mastery
     note = client.post(
         "/api/notes/create",
-        json={"title": "特征值分解", "folder": "线代", "body": "# 特征值分解\n\n$Ax=\\lambda x$\n"},
+        json={
+            "title": "特征值分解",
+            "folder": "线代",
+            "body": "# 特征值分解\n\n$Ax=\\lambda x$\n",
+            "frontmatter": {"tags": ["线代/特征值分解"]},
+        },
     ).json()
     c_ev = next(x for x in client.get("/api/graph/concepts").json() if x.get("note_path") == note["path"])
     r_sched = client.post("/api/notes/review", json={"path": note["path"], "days": 3})
@@ -309,7 +315,12 @@ def test_manual_override_survives_note_views_spam_reads_and_manual_lowering(clie
     """回归：手标 0.75 打开笔记不被压回 0.72；130 次浏览不冲掉手标归因；双证据已掌握后手动调低不被 touched/note_viewed 回弹。"""
     note = client.post(
         "/api/notes/create",
-        json={"title": "卷积定理", "folder": "信号", "body": "# 卷积定理\n\n时域卷积对应频域乘积。\n"},
+        json={
+            "title": "卷积定理",
+            "folder": "信号",
+            "body": "# 卷积定理\n\n时域卷积对应频域乘积。\n",
+            "frontmatter": {"tags": ["信号/卷积定理"]},
+        },
     ).json()
     note_path = note["path"]
     c = next(x for x in client.get("/api/graph/concepts").json() if x.get("name") == "卷积定理")
@@ -393,6 +404,7 @@ def test_note_review_targets_main_concept_put_routes_mastery_and_private_note_id
             "title": "线性代数基础",
             "folder": "线代",
             "body": "# 线性代数基础\n\n## A_前置向量\n\n向量与线性组合定义。\n",
+            "frontmatter": {"tags": ["线代/线性代数基础"]},
         },
     ).json()
     concepts = client.get("/api/graph/concepts").json()

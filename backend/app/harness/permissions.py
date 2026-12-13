@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import shlex
 from typing import Any
 
 from .. import db
@@ -264,7 +265,26 @@ def _extract_all_path_candidates(tool_name: str, args: dict[str, Any] | None) ->
     return out
 
 
-_SHELL_CHAIN_META_RE = re.compile(r"(?:[;|&`<>]|\$\(|\r|\n)")
+_SHELL_CHAIN_META_RE = re.compile(r"(?:[;|&`<>(){}%]|\$\(|\r|\n)")
+
+_INTERPRETER_GRANT_HEADS: frozenset[str] = frozenset({
+    "python", "python3", "py", "node", "powershell", "pwsh", "cmd",
+    "sh", "bash", "perl", "ruby", "wscript", "cscript",
+})
+
+
+def _is_general_interpreter_head(head: str) -> bool:
+    raw = str(head or "").strip().strip("\"'")
+    if not raw:
+        return False
+    base = raw.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".exe", ".bat", ".cmd", ".com"):
+        if base.endswith(ext):
+            base = base[:-len(ext)]
+            break
+    if base in _INTERPRETER_GRANT_HEADS:
+        return True
+    return bool(re.fullmatch(r"python\d*(?:\.\d+)*", base))
 
 
 def _pattern_matches(
@@ -403,7 +423,15 @@ def suggest_grant_pattern(tool_name: str, args: dict[str, Any] | None) -> str:
     if tool_name in _CMD_TOOLS and target:
         if _SHELL_CHAIN_META_RE.search(target):
             return f"{tool_name}({target})"
-        head = target.split()[0]
+        try:
+            tokens = shlex.split(target, posix=False)
+        except ValueError:
+            return f"{tool_name}({target})"
+        if not tokens:
+            return f"{tool_name}({target})"
+        head = tokens[0]
+        if any(ch.isspace() or ch in ("'", '"') for ch in head) or _is_general_interpreter_head(head):
+            return f"{tool_name}({target})"
         return f"{tool_name}({head}*)"
     if tool_name in _FILE_TOOLS and target and "." in target.rsplit("/", 1)[-1]:
         ext = target.rsplit(".", 1)[-1]

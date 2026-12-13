@@ -324,7 +324,7 @@ export function buildUnifiedTodayRecs({ dailyData = null, session = null, kbs = 
         id: `node:${it.ref_id}`,
         title: it.title,
         subject: inferNodeBadge(it.title, it.concept?.subject),
-        kind: 'prereq',
+        kind: Number(it.prereq_dependents || 0) > 0 ? 'prereq' : 'learning',
         reason: inferNodeReason(it),
         mode: 'tutor',
         conceptId: it.ref_id || '',
@@ -332,14 +332,15 @@ export function buildUnifiedTodayRecs({ dailyData = null, session = null, kbs = 
     });
 
   (d.concepts || [])
-    .filter((c) => c.status !== 'mastered' && c.kind !== 'idea')
+    .filter((c) => c.status !== 'mastered' && c.kind !== 'idea' && !(c.source_origin === 'kb_catalog' && c.status === 'new' && Number(c.mastery || 0) <= 0))
+    .sort((a, b) => Number(b.mastery || 0) - Number(a.mastery || 0))
     .slice(0, 12)
     .forEach((c) => {
       pushItem({
         id: `concept:${c.id}`,
         title: c.name,
         subject: inferNodeBadge(c.name, c.subject),
-        kind: 'prereq',
+        kind: 'learning',
         reason: c.summary ? cleanReasonText(c.summary) : `从定义到反例，系统梳理 ${c.name} 的适用边界`,
         mode: 'tutor',
         conceptId: c.id,

@@ -596,10 +596,11 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
     graph_edges_out: list[dict[str, Any]] = []
     graph_subjects_out: list[str] = []
     concept_events_out: list[dict[str, Any]] = []
+    concept_notes_out: list[dict[str, Any]] = []
     try:
         graph_nodes_out = [
             gn for gn in db.q(
-                "SELECT id, name, subject, kind, summary, aliases, status, mastery, importance, note_path, created, updated "
+                "SELECT id, name, subject, kind, summary, aliases, status, mastery, importance, note_path, source_origin, created, updated "
                 "FROM concepts ORDER BY updated DESC LIMIT 600"
             )
             if not (gn.get("note_path") and _is_sync_private_note_path(gn.get("note_path")))
@@ -654,6 +655,18 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
                 "payload": config.loads(ev.get("payload"), {}) or {},
                 "created": _normalize_utc_iso(ev.get("created")),
             })
+        concept_notes_out = [
+            {
+                "concept_id": str(cn["concept_id"]),
+                "note_path": str(cn["note_path"]),
+                "tag_name": str(cn.get("tag_name") or ""),
+                "created": _normalize_utc_iso(cn.get("created")),
+            }
+            for cn in db.q("SELECT concept_id, note_path, tag_name, created FROM concept_notes ORDER BY created ASC LIMIT 5000")
+            if str(cn.get("concept_id") or "") in kept_node_ids
+            and cn.get("note_path")
+            and not _is_sync_private_note_path(str(cn["note_path"]))
+        ]
     except Exception:  # noqa: BLE001
         pass
 
@@ -716,6 +729,7 @@ def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = Fal
             "links": graph_edges_out,
             "subjects": graph_subjects_out,
             "concept_behavior_events": concept_events_out,
+            "concept_notes": concept_notes_out,
         },
         "learn": {
             "profile": prof_data,
@@ -908,15 +922,17 @@ def _merge_deleted_notes_into_store(deleted_notes: list[dict[str, Any]]) -> list
             existing = None
         if not existing:
             continue
-        cur_ts = str(existing.get("updated") or "")
-        if del_ts and cur_ts and del_ts < cur_ts:
-            # 本机在删除之后又修改过该笔记，按 LWW 保留本机更新版
+        db_row = db.q1("SELECT updated, mtime FROM notes WHERE path=?", (existing["path"],))
+        srv_dt = _resolve_note_server_dt(existing, db_row)
+        del_dt = _parse_utc_dt_safe(del_ts)
+        if del_dt is None or (srv_dt is not None and del_dt < srv_dt):
+            # 无有效墓碑时间或本机在删除之后又修改过该笔记，按 LWW 保留本机更新版
             continue
         try:
             store.delete_note(path)
             applied.append({"path": path, "action": "deleted"})
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Skipping sync delete for %s: %s", path, exc)
     return applied
 
 
@@ -1188,6 +1204,7 @@ def _merge_graph_nodes_and_edges(graph_in: dict[str, Any] | None) -> dict[str, s
                     "mastery": max(0.0, min(1.0, float(node.get("mastery") or 0.0))),
                     "importance": max(0.0, min(1.0, float(node.get("importance") or 0.0))),
                     "note_path": str(note_path).strip() if note_path else None,
+                    "source_origin": str(node.get("source_origin") or "sync").strip()[:32] or "sync",
                     "created": _normalize_utc_iso(node.get("created") or now_iso),
                     "updated": _normalize_utc_iso(node.get("updated") or now_iso),
                 },
@@ -1221,6 +1238,24 @@ def _merge_graph_nodes_and_edges(graph_in: dict[str, Any] | None) -> dict[str, s
             )
         except Exception:  # noqa: BLE001
             pass
+
+    for cn in graph_in.get("concept_notes") or []:
+        if not isinstance(cn, dict):
+            continue
+        cid_raw = str(cn.get("concept_id") or "").strip()
+        cid_mapped = remap.get(cid_raw, cid_raw)
+        npath = str(cn.get("note_path") or "").strip()
+        if not cid_mapped or not npath or _is_sync_private_note_path(npath):
+            continue
+        if not db.q1("SELECT id FROM concepts WHERE id=?", (cid_mapped,)):
+            continue
+        try:
+            db.exec(
+                "INSERT OR IGNORE INTO concept_notes (concept_id, note_path, tag_name, created) VALUES (?, ?, ?, ?)",
+                (cid_mapped, npath, str(cn.get("tag_name") or "")[:120], _normalize_utc_iso(cn.get("created") or db.now())),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Failed to merge concept_notes (%s, %s): %s", cid_mapped, npath, exc)
     return remap
 
 
@@ -1851,6 +1886,10 @@ async def _merge_full_bundle_into_db(
                     "notes_path": str(ml.get("notes_path") or ""),
                     "mindmap_mermaid": str(ml.get("mindmap_mermaid") or ""),
                     "slides_json": json.dumps(ml.get("slides") or [], ensure_ascii=False),
+                    "qa_history_json": json.dumps(ml.get("qa_history") or [], ensure_ascii=False),
+                    "tags_json": json.dumps(ml.get("tags") or [], ensure_ascii=False),
+                    "playback_sec": float(ml.get("playback_sec") or 0),
+                    "completed_chapters_json": json.dumps(ml.get("completed_chapters") or [], ensure_ascii=False),
                     "created": str(ml.get("created") or now_m),
                     "updated": str(ml.get("updated") or now_m),
                 }, replace=True)
@@ -2179,21 +2218,40 @@ def sync_info(request: Request, authorization: str | None = Header(default=None)
     mdns_url = f"http://{mdns_host}:{port}"
     host_ident = sync_crypto.get_or_create_host_identity()
     acc = _account_from_token(_extract_bearer(authorization))
-    db_cfg = db.get_setting("sync_db_config", {}) or {}
-    acc_cnt = db.q1("SELECT COUNT(*) AS n FROM sync_accounts")
-    aead_ids = sync_crypto.list_active_aead_device_ids()
-    recent_devices = [
-        {**d, "aead_paired": bool(d.get("device_id") in aead_ids)}
-        for d in _list_recent_devices()
-    ]
+    db_cfg = (db.get_setting("sync_db_config", {}) or {}) if is_local else {}
+    acc_cnt = db.q1("SELECT COUNT(*) AS n FROM sync_accounts") if is_local else None
+    aead_ids = sync_crypto.list_active_aead_device_ids() if is_local else set()
+    recent_devices = (
+        [
+            {**d, "aead_paired": bool(d.get("device_id") in aead_ids)}
+            for d in _list_recent_devices()
+        ]
+        if is_local
+        else []
+    )
     pair_uri = (
         _build_pair_uri(mdns_host, port, pin, host_ident["public_key"], host_ident["host_device_id"], friendly_name)
         if is_local
         else ""
     )
 
-    aead_paired_count = sum(1 for d in recent_devices if d.get("aead_paired"))
+    aead_paired_count = sum(1 for d in recent_devices if d.get("aead_paired")) if is_local else 0
     conflict_count = len(_list_vault_conflict_backups()) if is_local else 0
+    counts_payload = _collect_counts() if is_local else {}
+    db_sync_payload = (
+        {
+            "configured": bool(db_cfg.get("endpoint_url")),
+            "provider": db_cfg.get("provider") or "supabase",
+            "namespace": db_cfg.get("namespace") or "default",
+            "encrypt_envelope": bool(db_cfg.get("encrypt_envelope", False)),
+            "last_db_sync_at": db.get_setting("last_db_sync_at") or None,
+        }
+        if is_local
+        else {
+            "configured": False,
+            "redacted": True,
+        }
+    )
 
     return {
         "server_name": friendly_name,
@@ -2217,7 +2275,7 @@ def sync_info(request: Request, authorization: str | None = Header(default=None)
         "pin_ttl_sec": PAIR_PIN_TTL_SEC,
         "pin_required": bool(db.get_setting("sync_require_pin", True)),
         "pair_uri": pair_uri,
-        "counts": _collect_counts(),
+        "counts": counts_payload,
         "conflict_count": conflict_count,
         "remote_terminal": {
             "enabled": True,
@@ -2229,15 +2287,9 @@ def sync_info(request: Request, authorization: str | None = Header(default=None)
         },
         "recent_devices": recent_devices,
         "account": {"username": acc["username"], "account_id": acc["id"]} if acc else None,
-        "registered_accounts": int(acc_cnt["n"]) if acc_cnt else 0,
-        "db_sync": {
-            "configured": bool(db_cfg.get("endpoint_url")),
-            "provider": db_cfg.get("provider") or "supabase",
-            "namespace": db_cfg.get("namespace") or "default",
-            "encrypt_envelope": bool(db_cfg.get("encrypt_envelope", False)),
-            "last_db_sync_at": db.get_setting("last_db_sync_at") or None,
-        },
-        "last_sync_at": db.get_setting("last_mobile_sync_at") or None,
+        "registered_accounts": (int(acc_cnt["n"]) if acc_cnt else 0) if is_local else 0,
+        "db_sync": db_sync_payload,
+        "last_sync_at": (db.get_setting("last_mobile_sync_at") or None) if is_local else None,
     }
 
 

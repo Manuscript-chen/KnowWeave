@@ -709,7 +709,7 @@ def reset_user_data():
     user_tables = [
         "notes", "note_links", "notes_fts", "note_embeddings",
         "knowledge_bases", "documents", "chunks", "chunks_fts",
-        "concepts", "concept_links", "summaries", "concept_behavior_events",
+        "concepts", "concept_links", "concept_notes", "summaries", "concept_behavior_events",
         "learner", "bandit_arms", "review_cards", "review_logs",
         "goals", "plans", "parking", "profile_snapshots",
         "question_sets", "questions", "attempts", "wrong_book",

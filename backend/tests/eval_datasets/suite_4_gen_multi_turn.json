@@ -1,0 +1,55 @@
+{
+  "suite_id": "gen_multi_turn",
+  "name": "长程多轮状态演化集（8 组连贯剧本）",
+  "split": "held_out",
+  "cases": [
+    {
+      "id": "MT-01",
+      "discipline": "编程语言与面向对象",
+      "title": "面向对象→接口→修正类已掌握但抽象类模糊→总结草稿全链路",
+      "scenario": "oop_progressive_prereq_and_summary"
+    },
+    {
+      "id": "MT-02",
+      "discipline": "计算机算法",
+      "title": "tutor 2 轮不剧透 → 热切 chat 模式立即作废旧约束且前缀稳健",
+      "scenario": "mode_hot_switch_invalidation"
+    },
+    {
+      "id": "MT-03",
+      "discipline": "大学数学",
+      "title": "长期习惯设定 → 临时三句话要求（不污染长期）→ 恢复标准节奏",
+      "scenario": "persistent_vs_ephemeral_interleave"
+    },
+    {
+      "id": "MT-04",
+      "discipline": "计算机系统",
+      "title": "连续白板叠加 + 历史压缩后 <visual_continuity> 与 <plan_state_checkpoint> 续航",
+      "scenario": "stepboard_continuity_across_compaction"
+    },
+    {
+      "id": "MT-05",
+      "discipline": "微观经济学",
+      "title": "多库冲突检出 → 用户修正理解 → 笔记理解融合保留纠偏轨迹",
+      "scenario": "conflict_to_note_synthesize"
+    },
+    {
+      "id": "MT-06",
+      "discipline": "自动控制原理",
+      "title": "3+ 步任务激活 plan_state → 推进状态 → 压缩后无损还原",
+      "scenario": "plan_state_lifecycle"
+    },
+    {
+      "id": "MT-07",
+      "discipline": "中学物理",
+      "title": "费曼只读复述 → 对比白板 → 一键总结草稿（全程写锁零越权）",
+      "scenario": "feynman_readonly_to_draft"
+    },
+    {
+      "id": "MT-08",
+      "discipline": "跨会话闭环",
+      "title": "会话 A 暴露卡点 → 记忆抽取入 V6 → 今日补短板 T4 自动吸收卡点",
+      "scenario": "cross_session_memory_to_today_gaps"
+    }
+  ]
+}

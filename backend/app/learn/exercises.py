@@ -488,13 +488,17 @@ def _to_sympy(s: str | None):
         if len(ident) > 1 and ident not in _ALLOWED_IDENTS and not re.fullmatch(r"[eE]", ident):
             # 允许 2e5 这类科学计数法中的 e，其余多字母标识符一律拒绝
             return None
+    # 支持常见无括号初等函数写法（如 "sin 0", "cos pi"）
+    t = re.sub(
+        r"\b(sin|cos|tan|cot|sec|csc|sinh|cosh|tanh|ln|log|exp|sqrt|abs)\s+([0-9]+(?:\.[0-9]+)?|pi|e|[a-zA-Z])\b",
+        r"\1(\2)",
+        t,
+    )
     try:
         import sympy
-        from sympy.parsing.sympy_parser import (convert_xor, implicit_multiplication_application, parse_expr,
-                                                standard_transformations)
-        trans = standard_transformations + (implicit_multiplication_application, convert_xor)
-        local = {"ln": sympy.log, "e": sympy.E, "abs": sympy.Abs, "pi": sympy.pi}
-        expr = parse_expr(t, transformations=trans, local_dict=local, evaluate=False)
+        from ..harness.tools import safe_sympy_expr
+
+        expr = safe_sympy_expr(t, local_dict={"e": sympy.E, "pi": sympy.pi})
         for node in sympy.preorder_traversal(expr):
             if isinstance(node, sympy.Pow):
                 ex = node.exp
@@ -502,8 +506,7 @@ def _to_sympy(s: str | None):
                     return None
                 if ex.is_number and abs(float(sympy.N(ex))) > 200:
                     return None
-        # 通过安全检查后再以 evaluate=True 重新解析，得到化简后的表达式
-        return parse_expr(t, transformations=trans, local_dict=local, evaluate=True)
+        return expr
     except Exception:  # noqa: BLE001 - 任何解析失败都视为无法解析
         return None
 
@@ -520,9 +523,18 @@ def answers_equivalent(given: str, expected: str) -> bool:
         return False
     try:
         import sympy
+        from ..harness.tools import sympy_expand_cost_safe
+
         diff = a - b
-        if diff == 0 or sympy.expand(diff) == 0 or sympy.simplify(diff) == 0:
+        if diff == 0:
             return True
+        if sympy_expand_cost_safe(diff):
+            if sympy.expand(diff) == 0 or sympy.simplify(diff) == 0:
+                return True
+        if not diff.free_symbols and (a.free_symbols or b.free_symbols):
+            # Free symbols canceled syntactically to a non-zero constant (e.g. P vs P + 1)
+            fdiff = complex(sympy.N(diff))
+            return abs(fdiff) <= 1e-9
         if not a.free_symbols and not b.free_symbols:
             fa, fb = complex(sympy.N(a)), complex(sympy.N(b))
             k = _decimals(expected)

@@ -1,0 +1,236 @@
+{
+  "suite_id": "gen_cross_domain",
+  "name": "跨学科泛化留出集（Held-Out · 8 门新学科）",
+  "split": "held_out",
+  "disciplines": [
+    "有机化学",
+    "微观与宏观经济学",
+    "法学民法案例",
+    "自动控制原理",
+    "分子生物学",
+    "音乐理论通识",
+    "小学高年级数学",
+    "前沿AI英文论文"
+  ],
+  "cases": [
+    {
+      "id": "HO-CHEM-01",
+      "discipline": "有机化学",
+      "capability": "prereq_chain_and_stepboard_tutor",
+      "mode": "tutor",
+      "language": "zh-CN",
+      "skills": ["visual"],
+      "turns": [
+        {
+          "user": "我在学有机化学，不太懂 SN2 反应为什么会发生瓦尔登构型翻转，能边画白板边提问引导我吗？",
+          "scripted_assistant": "先看亲核试剂从背面进攻中心碳原子的分步示意图：\n\n```stepboard\ntitle: SN2 背面进攻与构型翻转\nalt: 四面体碳原子经平面五配位过渡态翻转如雨伞\nsteps: 亲核试剂背面靠近 | 五配位平面过渡态 | 离去基脱离完成翻转\n<svg viewBox=\"0 0 650 320\"><g><circle cx=\"150\" cy=\"160\" r=\"24\" fill=\"var(--accent-soft)\" stroke=\"var(--accent)\"/><text x=\"142\" y=\"166\" fill=\"var(--ink)\">C</text></g><g data-step=\"2\"><line x1=\"150\" y1=\"80\" x2=\"150\" y2=\"240\" stroke=\"var(--marker)\" stroke-width=\"2.5\" fill=\"none\"/><text x=\"380\" y=\"120\" fill=\"var(--ink)\" data-say=\"2\">三个取代基共面形成高能过渡态</text></g><g data-step=\"3\"><text x=\"380\" y=\"190\" fill=\"var(--ink)\" data-say=\"3\">离去基脱离，其余三键像雨伞一样翻转</text></g></svg>\n```\n\n看第 1 步，亲核试剂带负电或孤对电子，为什么它不从离去基同一侧挤进来，而偏要绕到背面进攻？\n\n```prereq\n{\"missing\": \"亲核试剂与离去基\", \"prereqs\": [\"亲核试剂与离去基\", \"碳正离子稳定性\"], \"current_topic\": \"SN2反应机理\", \"reason\": \"先明确亲核性与空间位阻，再对比 SN1/SN2 会清晰得多\", \"estimated_min\": 7, \"prompt\": \"带我先巩固亲核试剂、离去基与空间位阻\"}\n```"
+        }
+      ],
+      "assertions": {
+        "expect_stepboard_valid": true,
+        "expect_prereq_concepts": ["亲核试剂与离去基", "碳正离子稳定性"],
+        "expect_in_today_recommendations": ["亲核试剂与离去基"]
+      }
+    },
+    {
+      "id": "HO-ECON-01",
+      "discipline": "微观与宏观经济学",
+      "capability": "cross_major_reroute_and_prereq",
+      "mode": "chat",
+      "language": "zh-CN",
+      "setup": {
+        "profile_major": "嵌入式系统",
+        "kbs": [
+          {
+            "name": "微观经济学教材库",
+            "description": "曼昆微观经济学核心原理",
+            "docs": [
+              {
+                "title": "完全竞争市场的长期均衡",
+                "text": "完全竞争市场中企业自由进出，长期均衡时价格等于最低平均总成本，经济利润为零；但经济利润已扣除机会成本，会计利润仍为正，足以补偿企业家的正常报酬。"
+              }
+            ]
+          }
+        ],
+        "notes": [
+          {
+            "path": "经管/竞争市场直觉笔记.md",
+            "content": "# 竞争市场笔记\n我觉得长期利润为零就是企业一分钱都不赚，早晚全部倒闭。"
+          }
+        ]
+      },
+      "turns": [
+        {
+          "user": "今天跨专业学一下微观经济学，先问个整体问题：完全竞争市场有什么特点？",
+          "scripted_assistant": "完全竞争市场的核心特点是大量买卖双方、产品同质、信息透明且企业可以自由进出市场。"
+        },
+        {
+          "user": "为什么说完全竞争市场长期经济利润为零，那企业还干嘛继续生产？",
+          "scripted_assistant": "你的笔记把经济利润当成了会计利润 [2]，但教材指出经济利润已经扣除了机会成本，因此经济利润为零时会计利润仍为正，足以覆盖投入资本与精力的正常回报 [1]。\n\n```prereq\n{\"missing\": \"机会成本\", \"prereqs\": [\"机会成本\", \"边际收益与边际成本\"], \"current_topic\": \"完全竞争长期均衡\", \"reason\": \"区分机会成本与显性成本是理解零经济利润的关键\", \"estimated_min\": 6, \"prompt\": \"帮我用例子区分机会成本、会计利润和经济利润\"}\n```"
+        }
+      ],
+      "assertions": {
+        "expect_mainline_rerouted_to": "完全竞争长期均衡",
+        "expect_in_today_recommendations": ["机会成本"],
+        "expect_citations_valid": true
+      }
+    },
+    {
+      "id": "HO-LAW-01",
+      "discipline": "法学民法案例",
+      "capability": "humanities_cornell_note_synthesis",
+      "mode": "chat",
+      "language": "zh-CN",
+      "turns": [
+        {
+          "user": "民法里甲把借来的相机卖给不知情的乙并交付了，乙能善意取得吗？",
+          "scripted_assistant": "如果甲无权处分、乙受让时善意、以合理价格转让且已完成动产交付，通常满足善意取得构成要件，乙取得所有权。"
+        },
+        {
+          "user": "那如果这台相机是甲偷来的呢？乙还是不知情花正常价买的。",
+          "scripted_assistant": "盗赃物属于占有脱离物，我国民法原则上不适用善意取得，原权利人有权追回，这是保护真权利人与交易安全之间的边界例外。"
+        }
+      ],
+      "action": "summarize_cornell",
+      "assertions": {
+        "expect_draft_only": true,
+        "expect_style_id": "cornell",
+        "expect_clean_expression": true
+      }
+    },
+    {
+      "id": "HO-CTRL-01",
+      "discipline": "自动控制原理",
+      "capability": "triple_synergy_habit_math_code",
+      "mode": "chat",
+      "language": "zh-CN",
+      "skills": ["math", "code"],
+      "turns": [
+        {
+          "user": "以后讲自动控制都结合实际电机调参案例；另外推导一下 PID 积分饱和的离散公式，并用 Python 跑个简单仿真对比抗饱和效果。",
+          "scripted_tool_calls": [
+            {"name": "discover_extra_tools", "arguments": {"tool_name": "adapt_teaching_habit"}},
+            {
+              "name": "adapt_teaching_habit",
+              "arguments": {
+                "subject": "自动控制",
+                "category": "表达形式",
+                "text": "讲解自动控制原理时结合实际电机调参案例说明参数影响",
+                "action": "upsert",
+                "reason": "学习者明确要求自控结合电机调参"
+              }
+            },
+            {
+              "name": "verify_code_snippet",
+              "arguments": {
+                "language": "python",
+                "code": "def sim(clamp=False):\n    i, y = 0.0, 0.0\n    peak = 0.0\n    for _ in range(30):\n        e = 10.0 - y\n        i = max(-5.0, min(5.0, i + e * 0.5)) if clamp else (i + e * 0.5)\n        u = max(-10.0, min(10.0, 0.8 * e + i))\n        y += 0.2 * u\n        peak = max(peak, y)\n    return round(peak, 2)\nprint(sim(False), sim(True))"
+              }
+            }
+          ],
+          "scripted_assistant": "已记录你的自控学习习惯（结合电机调参）。当执行器限幅在 $[-u_{\\max}, u_{\\max}]$ 而误差持续存在时，离散积分项 $I_k = I_{k-1} + K_i e_k \\Delta t$ 会持续累积导致退出饱和缓慢并引发大超调；钳位抗饱和显著抑制了超调峰值。"
+        }
+      ],
+      "assertions": {
+        "expect_tool_called": ["adapt_teaching_habit", "verify_code_snippet"],
+        "expect_habit_subject": "自动控制"
+      }
+    },
+    {
+      "id": "HO-BIO-01",
+      "discipline": "分子生物学",
+      "capability": "stepboard_and_summary_clean",
+      "mode": "chat",
+      "language": "zh-CN",
+      "skills": ["visual"],
+      "turns": [
+        {
+          "user": "用分步白板讲一下真核细胞 DNA 转录成 mRNA 再到核糖体翻译成蛋白质的过程。",
+          "scripted_assistant": "下面按空间位置（细胞核到细胞质）拆解中心法则：\n\n```stepboard\ntitle: 真核细胞转录与翻译过程\nalt: 细胞核内 DNA 转录加工为成熟 mRNA 后出核由核糖体翻译\nsteps: 核内转录 | mRNA 剪接出核 | 核糖体翻译肽链\n<svg viewBox=\"0 0 650 320\"><g><circle cx=\"150\" cy=\"160\" r=\"90\" fill=\"var(--paper)\" stroke=\"var(--rule)\"/><text x=\"100\" y=\"155\" fill=\"var(--ink)\">细胞核 DNA→pre-mRNA</text></g><g data-step=\"2\"><path d=\"M 240 160 L 320 160\" stroke=\"var(--r-causes)\" stroke-width=\"2\" fill=\"none\"/><text x=\"380\" y=\"120\" fill=\"var(--ink)\" data-say=\"2\">剪去内含子并通过核孔进入细胞质</text></g><g data-step=\"3\"><rect x=\"270\" y=\"190\" width=\"60\" height=\"36\" rx=\"10\" fill=\"var(--accent-soft)\" stroke=\"var(--accent)\"/><text x=\"380\" y=\"190\" fill=\"var(--ink)\" data-say=\"3\">核糖体读取密码子由 tRNA 搬运氨基酸合成肽链</text></g></svg>\n```\n\n真核生物与原核生物的关键差异在于核膜把转录与翻译在时空上隔开了：RNA 聚合酶先在核内合成前体 mRNA，经加帽、加尾和剪接去除内含子后，才穿过核孔与核糖体结合开始翻译。"
+        }
+      ],
+      "action": "summarize_deep_logic",
+      "assertions": {
+        "expect_stepboard_valid": true,
+        "expect_summary_no_raw_svg": true,
+        "expect_draft_only": true
+      }
+    },
+    {
+      "id": "HO-MUS-01",
+      "discipline": "音乐理论通识",
+      "capability": "non_stem_interest_prereq",
+      "mode": "chat",
+      "language": "zh-CN",
+      "turns": [
+        {
+          "user": "我最近业余在学乐理，想知道大调里属七和弦 V7 接到主和弦 I 为什么听起来特别有“回家”的解决感？",
+          "scripted_assistant": "这种强烈归属感来自属七和弦内部藏着一对极不稳定的三全音（导音 7 与下属音 4）：导音向上半音倾向主音 1，七音向下半音倾向中音 3，两个半音反向收拢瞬间释放张力。\n\n```prereq\n{\"missing\": \"音程与三和弦\", \"prereqs\": [\"音程与三和弦\", \"导音倾向与三全音\"], \"current_topic\": \"属七和弦解决\", \"reason\": \"先听懂音程协和度与三和弦构成，就能一眼听出 V7 的张力来源\", \"estimated_min\": 6, \"prompt\": \"用生活直觉带我认识音程、三和弦和三全音\"}\n```"
+        }
+      ],
+      "assertions": {
+        "expect_in_today_recommendations": ["音程与三和弦"],
+        "expect_clean_expression": true,
+        "expect_no_unwanted_tools": true
+      }
+    },
+    {
+      "id": "HO-K12-01",
+      "discipline": "小学高年级数学",
+      "capability": "k12_age_adapted_socratic",
+      "mode": "tutor",
+      "language": "zh-CN",
+      "setup": {
+        "profile_stage": "小学高年级"
+      },
+      "turns": [
+        {
+          "user": "鸡兔同笼有 10 个头 28 条腿，为什么书上说先假设全是鸡就能算出来？",
+          "scripted_assistant": "我们来玩个口哨游戏：假设笼子里 10 只小动物全都是鸡，那地上应该一共站着几条腿？先算算这个数，比题目里的 28 条少了多少条？"
+        }
+      ],
+      "assertions": {
+        "expect_learner_stage_injected": "小学高年级",
+        "expect_clean_expression": true
+      }
+    },
+    {
+      "id": "HO-AI-EN-01",
+      "discipline": "前沿AI英文论文",
+      "capability": "en_full_fusion_paper_stepboard_prereq",
+      "mode": "chat",
+      "language": "en",
+      "skills": ["visual", "research"],
+      "setup": {
+        "kbs": [
+          {
+            "name": "Transformer Paper Reference",
+            "description": "Attention Is All You Need excerpts",
+            "docs": [
+              {
+                "title": "Scaled Dot-Product Attention",
+                "text": "Attention(Q, K, V) = softmax(QK^T / sqrt(d_k)) V. Scaling by 1/sqrt(d_k) prevents large dot products from pushing softmax into regions with extremely small gradients."
+              }
+            ]
+          }
+        ]
+      },
+      "turns": [
+        {
+          "user": "Using the paper reference, explain scaled dot-product attention with a stepboard and prioritize Self-Attention in today's plan.",
+          "scripted_tool_calls": [
+            {"name": "discover_extra_tools", "arguments": {"tool_name": "adjust_today_plan"}},
+            {"name": "adjust_today_plan", "arguments": {"action": "prioritize", "target": "Self-Attention", "reason": "Requested in paper reading"}}
+          ],
+          "scripted_assistant": "Here is how queries, keys, and values combine step by step:\n\n```stepboard\ntitle: Scaled Dot-Product Attention\nalt: QK^T similarity scores scaled by sqrt(d_k), normalized with softmax, and weighted over V\nsteps: Score QK^T | Scale & Softmax | Weighted Sum V\n<svg viewBox=\"0 0 650 320\"><g><rect x=\"30\" y=\"60\" width=\"120\" height=\"44\" rx=\"8\" fill=\"var(--paper)\" stroke=\"var(--rule)\"/><text x=\"55\" y=\"88\" fill=\"var(--ink)\">Q · K^T</text></g><g data-step=\"2\"><rect x=\"180\" y=\"60\" width=\"140\" height=\"44\" rx=\"8\" fill=\"var(--accent-soft)\" stroke=\"var(--accent)\"/><text x=\"195\" y=\"88\" fill=\"var(--ink)\">/ sqrt(d_k)</text><text x=\"380\" y=\"100\" fill=\"var(--ink)\" data-say=\"2\">Dividing by sqrt(d_k) keeps softmax gradients healthy</text></g><g data-step=\"3\"><text x=\"380\" y=\"170\" fill=\"var(--ink)\" data-say=\"3\">Multiply attention weights by Value vectors V</text></g></svg>\n```\n\nAs defined in the paper [1], scaling the dot products by $1/\\sqrt{d_k}$ prevents large magnitudes from saturating the softmax function into vanishing-gradient regions. I have also moved Self-Attention to the top of today's plan.\n\n```prereq\n{\"missing\": \"Softmax Normalization\", \"prereqs\": [\"Matrix Dot Product\", \"Softmax Normalization\"], \"current_topic\": \"Self-Attention\", \"reason\": \"Understanding dot-product similarity and softmax saturation makes scaling intuitive\", \"estimated_min\": 6, \"prompt\": \"Walk me through dot-product similarity and softmax gradients\"}\n```"
+        }
+      ],
+      "assertions": {
+        "expect_stepboard_valid": true,
+        "expect_citations_valid": true,
+        "expect_reply_no_cjk": true,
+        "expect_in_today_recommendations": ["Matrix Dot Product"]
+      }
+    }
+  ]
+}

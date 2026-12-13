@@ -24,6 +24,10 @@ _SENSITIVE_REDIRECT_HEADERS = frozenset({
     "api-key",
     "x-api-key",
     "x-auth-token",
+    "x-goog-api-key",
+    "x-device-token",
+    "x-sync-pin",
+    "mcp-session-id",
 })
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -197,7 +201,7 @@ def validate_outbound_url_detail(
             return True, "", {}
         return False, "ERR_SSRF_BLOCKED_HOST", {"host": host}
 
-    if not allow_lan and host.endswith((".local", ".lan")):
+    if not allow_lan and host.endswith((".local", ".lan", ".home", ".arpa")):
         return False, "ERR_SSRF_LAN_BLOCKED", {"host": host}
 
     # IP 字面量直接校验（禁止字面量 Fake-IP）
@@ -244,7 +248,7 @@ def validate_outbound_url(
     return ok, ("" if ok else code)
 
 
-def _url_origin(url: str) -> tuple[str, str, int]:
+def url_origin(url: str) -> tuple[str, str, int]:
     p = urlparse(str(url or "").strip())
     scheme = (p.scheme or "").lower()
     host = (p.hostname or "").strip().lower().rstrip(".")
@@ -254,6 +258,25 @@ def _url_origin(url: str) -> tuple[str, str, int]:
         port = None
     eff_port = int(port) if port is not None else (443 if scheme == "https" else (80 if scheme == "http" else 0))
     return scheme, host, eff_port
+
+
+_url_origin = url_origin
+
+
+def _is_loopback_url(url: str) -> bool:
+    p = urlparse(str(url or "").strip())
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in _LOOPBACK_HOSTNAMES or host.endswith(".localhost"):
+        return True
+    ip_cand = host.split("%", 1)[0]
+    ip = _try_parse_ip(ip_cand)
+    if ip is None:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback)
 
 
 def _strip_redirect_credentials(req_kwargs: dict[str, Any]) -> None:
@@ -279,34 +302,37 @@ async def safe_request(
     *,
     allow_lan: bool = False,
     allow_loopback: bool = False,
+    allow_tun_fake_ip: bool = True,
     max_redirects: int = 5,
     check_airgapped: bool = True,
     **kwargs: Any,
 ) -> httpx.Response:
     """带逐跳 Fail-Closed SSRF 校验的异步 HTTP 请求封装（禁用盲目自动重定向，跨源重定向剥离认证凭据）。"""
-    if check_airgapped and get_privacy_flags()["airgapped"]:
-        raise AirgappedBlockedError("ERR_AIRGAPPED_OFFLINE")
-
+    airgap_active = bool(check_airgapped and get_privacy_flags()["airgapped"])
     cur_url = str(url or "").strip()
-    orig_origin = _url_origin(cur_url)
+    orig_origin = url_origin(cur_url)
     cur_method = method.upper()
     req_kwargs = dict(kwargs)
     req_kwargs["follow_redirects"] = False
 
     for _hop in range(max_redirects + 1):
+        if airgap_active and not (allow_loopback and _is_loopback_url(cur_url)):
+            raise AirgappedBlockedError("ERR_AIRGAPPED_OFFLINE")
+
         ok, code, params = validate_outbound_url_detail(
             cur_url,
             allow_lan=allow_lan,
             allow_loopback=allow_loopback,
             resolve_dns=True,
+            allow_tun_fake_ip=allow_tun_fake_ip,
         )
         if not ok:
             raise UnsafeOutboundUrlError(code, params=params)
 
-        if hasattr(client, "request"):
-            resp = await client.request(cur_method, cur_url, **req_kwargs)
-        elif cur_method == "GET" and hasattr(client, "get"):
+        if cur_method == "GET" and hasattr(client, "get") and not any(k in req_kwargs for k in ("json", "content", "data", "files")):
             resp = await client.get(cur_url, **req_kwargs)
+        elif hasattr(client, "request"):
+            resp = await client.request(cur_method, cur_url, **req_kwargs)
         elif cur_method == "POST" and hasattr(client, "post"):
             resp = await client.post(cur_url, **req_kwargs)
         elif cur_method == "PUT" and hasattr(client, "put"):
@@ -319,8 +345,20 @@ async def safe_request(
         if getattr(resp, "status_code", 0) in _REDIRECT_CODES and loc:
             next_url = urljoin(cur_url, loc)
             next_origin = _url_origin(next_url)
-            if next_origin != _url_origin(cur_url) or next_origin != orig_origin:
+            cross_origin = next_origin != _url_origin(cur_url) or next_origin != orig_origin
+            if cross_origin:
                 _strip_redirect_credentials(req_kwargs)
+                jar = getattr(client, "cookies", None)
+                if jar is not None and hasattr(jar, "clear"):
+                    jar.clear()
+                if resp.status_code in (307, 308) and (
+                    cur_method not in ("GET", "HEAD")
+                    or any(req_kwargs.get(bk) is not None for bk in ("json", "content", "data", "files"))
+                ):
+                    raise UnsafeOutboundUrlError(
+                        "ERR_SSRF_REDIRECT_BLOCKED",
+                        params={"reason": f"cross_origin_{resp.status_code}_body_blocked"},
+                    )
             req_kwargs.pop("params", None)
             cur_url = next_url
             if resp.status_code in (301, 302, 303) and cur_method not in ("GET", "HEAD"):

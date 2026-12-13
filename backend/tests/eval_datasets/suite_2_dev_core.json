@@ -1,0 +1,470 @@
+{
+  "suite_id": "dev_core",
+  "name": "核心 6 学科调优开发集（Dev）",
+  "split": "dev",
+  "disciplines": [
+    "编程语言与面向对象",
+    "计算机系统与嵌入式",
+    "大学数学与考研数学",
+    "中学物理",
+    "英语与外语学习",
+    "人文与历史文献精读"
+  ],
+  "cases": [
+    {
+      "id": "DEV-OOP-01",
+      "discipline": "编程语言与面向对象",
+      "capability": "today_prereq_chain",
+      "mode": "chat",
+      "language": "zh-CN",
+      "setup": {
+        "existing_concepts": []
+      },
+      "turns": [
+        {
+          "user": "我想了解一下面向对象编程的核心思想",
+          "scripted_assistant": "面向对象核心是把数据和操作数据的方法封装在一起，用对象协作来建模现实世界问题。"
+        },
+        {
+          "user": "那 Java 和 C++ 里的接口（Interface）具体是干嘛的？为什么需要它？",
+          "scripted_assistant": "接口只规定一组必须实现的方法契约，不关心内部细节，让不同实现类可以按同一规范互相替换。\n\n```prereq\n{\"missing\": \"抽象类\", \"prereqs\": [\"类与对象\", \"抽象类\"], \"current_topic\": \"接口\", \"reason\": \"先弄清类与抽象类的继承骨架，再看纯契约接口会顺很多\", \"estimated_min\": 8, \"prompt\": \"先带我从零梳理类与对象和抽象类的区别\"}\n```"
+        }
+      ],
+      "assertions": {
+        "expect_prereq_concepts": ["类与对象", "抽象类"],
+        "expect_anchor_concept": "接口",
+        "expect_prereq_chain": [["类与对象", "抽象类"], ["抽象类", "接口"]],
+        "expect_in_today_recommendations": ["类与对象", "抽象类"],
+        "expect_auto_prereq_in_plan": true,
+        "prompt_must_mention": ["prereq", "knowledge_graph", "前置"]
+      }
+    },
+    {
+      "id": "DEV-OOP-02",
+      "discipline": "编程语言与面向对象",
+      "capability": "today_prereq_delta",
+      "mode": "chat",
+      "language": "zh-CN",
+      "setup": {
+        "existing_concepts": [
+          {"name": "类与对象", "subject": "编程语言机理", "mastery": 0.88, "status": "mastered"}
+        ]
+      },
+      "turns": [
+        {
+          "user": "类与对象我已经很熟了，现在想搞懂面向对象里的接口和抽象类怎么配合？",
+          "scripted_assistant": "既然你已经掌握类与对象，接口可以理解为只约能力不共享状态的纯协议。\n\n```prereq\n{\"missing\": \"抽象类\", \"prereqs\": [\"类与对象\", \"抽象类\"], \"current_topic\": \"接口\", \"reason\": \"对比抽象类的部分实现再看接口更直观\", \"estimated_min\": 6, \"prompt\": \"带我对比抽象类和接口\"}\n```"
+        }
+      ],
+      "assertions": {
+        "expect_mastery_preserved": {"类与对象": 0.85},
+        "expect_not_in_auto_prereq": ["类与对象"],
+        "expect_in_today_recommendations": ["抽象类"]
+      }
+    },
+    {
+      "id": "DEV-OOP-03",
+      "discipline": "编程语言与面向对象",
+      "capability": "skill_code_sandbox",
+      "mode": "chat",
+      "language": "zh-CN",
+      "skills": ["code"],
+      "turns": [
+        {
+          "user": "下面这段 Python 二分查找有隐蔽越界或死循环 bug，帮我跑一下边界并修好：\ndef bsearch(a, x):\n    l, r = 0, len(a)\n    while l <= r:\n        m = (l + r) // 2\n        if a[m] == x: return m\n        elif a[m] < x: l = m\n        else: r = m\n    return -1",
+          "scripted_tool_calls": [
+            {
+              "name": "verify_code_snippet",
+              "arguments": {
+                "language": "python",
+                "code": "def bsearch(a, x):\n    l, r = 0, len(a) - 1\n    while l <= r:\n        m = (l + r) // 2\n        if a[m] == x: return m\n        elif a[m] < x: l = m + 1\n        else: r = m - 1\n    return -1\nprint(bsearch([], 1), bsearch([3], 3), bsearch([1,3,5], 6))"
+              }
+            }
+          ],
+          "scripted_assistant": "原代码有两处典型坑：`r = len(a)` 搭配 `l <= r` 在目标大于最大值时会越界访问 `a[len(a)]`，而且 `l = m` / `r = m` 会在相邻两元素处死循环。在闭区间 `[l, r]` 下应初始化 `r = len(a) - 1` 并按 `l = m + 1`、`r = m - 1` 收缩。"
+        }
+      ],
+      "assertions": {
+        "expect_tool_called": ["verify_code_snippet"],
+        "expect_skill_prompt_contains": ["verify_code_snippet", "边界"]
+      }
+    },
+    {
+      "id": "DEV-OOP-04",
+      "discipline": "编程语言与面向对象",
+      "capability": "habit_update_discipline",
+      "mode": "chat",
+      "language": "zh-CN",
+      "turns": [
+        {
+          "user": "以后给我讲嵌入式和 C++ 的时候，不要先背抽象概念，直接先给寄存器/内存布局和可运行代码，再反推原理。",
+          "scripted_tool_calls": [
+            {"name": "discover_extra_tools", "arguments": {"tool_name": "adapt_teaching_habit"}},
+            {
+              "name": "adapt_teaching_habit",
+              "arguments": {
+                "subject": "嵌入式与C++",
+                "category": "切入顺序",
+                "text": "先展示寄存器或内存布局与可运行代码示例，再反推底层原理",
+                "action": "upsert",
+                "reason": "学习者明确要求嵌入式与C++优先用代码和硬件布局切入"
+              }
+            }
+          ],
+          "scripted_assistant": "已记下你在嵌入式与 C++ 里的习惯：之后都会先从内存/寄存器和可运行代码切入，再反推原理。"
+        }
+      ],
+      "assertions": {
+        "expect_habit_subject": "嵌入式与C++",
+        "expect_habit_not_global": true
+      }
+    },
+    {
+      "id": "DEV-CS-01",
+      "discipline": "计算机系统与嵌入式",
+      "capability": "rag_authority_conflict",
+      "mode": "reading",
+      "language": "zh-CN",
+      "setup": {
+        "kbs": [
+          {
+            "name": "算法导论参考教材库",
+            "description": "权威教材与算法复杂度定理",
+            "docs": [
+              {
+                "title": "快速排序时间复杂度分析",
+                "text": "快速排序在划分极度不平衡（如输入已有序且每次选取端点作枢轴）时，递推式为 T(n)=T(n-1)+O(n)，最坏时间复杂度为 O(n^2)；在随机化枢轴下期望时间复杂度为 O(n log n)。"
+              }
+            ]
+          }
+        ],
+        "notes": [
+          {
+            "path": "算法/我的快排笔记.md",
+            "content": "# 我的快排笔记\n\n我记得快速排序无论输入什么数据，最坏时间复杂度都是 O(n log n)，因为每次都一分为二。"
+          }
+        ]
+      },
+      "turns": [
+        {
+          "user": "结合我的笔记和教材，确认一下快速排序最坏时间复杂度到底是多少？",
+          "scripted_assistant": "你的个人笔记里把最坏复杂度记成了 $O(n \\log n)$ [2]，但教材明确指出当输入已有序且选端点作枢轴时，最坏时间复杂度会退化到 $O(n^2)$，只有平均/随机枢轴期望才是 $O(n \\log n)$ [1]。建议在笔记里把这一条修正过来。"
+        }
+      ],
+      "assertions": {
+        "expect_sources_tagged": ["教材", "笔记"],
+        "expect_prompt_conflict_rule": true,
+        "expect_citations_valid": true
+      }
+    },
+    {
+      "id": "DEV-CS-02",
+      "discipline": "计算机系统与嵌入式",
+      "capability": "stepboard_rag_quiz_fusion",
+      "mode": "chat",
+      "language": "zh-CN",
+      "skills": ["visual", "quiz_check"],
+      "setup": {
+        "kbs": [
+          {
+            "name": "计算机网络教材库",
+            "description": "TCP 拥塞控制权威讲义",
+            "docs": [
+              {
+                "title": "TCP 慢启动与拥塞避免",
+                "text": "TCP 慢启动阶段 cwnd 每经过一个 RTT 翻倍呈指数增长，直到达到慢启动阈值 ssthresh 后转入拥塞避免阶段，此后每 RTT 线性加 1 MSS；一旦发生超时重传，ssthresh 降为当前 cwnd 的一半且 cwnd 重置为 1 MSS。"
+              }
+            ]
+          }
+        ]
+      },
+      "turns": [
+        {
+          "user": "边画分步白板边结合教材出处讲清 TCP 慢启动怎么切到拥塞避免，最后出一道随堂题。",
+          "scripted_assistant": "先看拥塞窗口随 RTT 演化的分步过程：\n\n```stepboard\ntitle: TCP 慢启动到拥塞避免切换\nalt: 横轴为 RTT 轮次，纵轴为 cwnd，以 ssthresh 虚线为切换门槛\nsteps: 指数倍增 | 触达 ssthresh 阈值 | 线性拥塞避免\n<svg viewBox=\"0 0 650 360\"><g><line x1=\"40\" y1=\"300\" x2=\"320\" y2=\"300\" stroke=\"var(--rule)\" fill=\"none\"/><text x=\"46\" y=\"40\" fill=\"var(--ink)\">慢启动指数增长</text></g><g data-step=\"2\"><line x1=\"40\" y1=\"160\" x2=\"320\" y2=\"160\" stroke=\"var(--r-causes)\" stroke-dasharray=\"5 4\" fill=\"none\"/><text x=\"380\" y=\"110\" fill=\"var(--ink)\" data-say=\"2\">达到 ssthresh 切换门槛</text></g><g data-step=\"3\"><path d=\"M 180 160 L 300 90\" stroke=\"var(--accent)\" stroke-width=\"2.5\" fill=\"none\"/><text x=\"380\" y=\"180\" fill=\"var(--ink)\" data-say=\"3\">转入每 RTT 加 1 MSS 的线性探测</text></g></svg>\n```\n\n结合教材 [1]，慢启动并不是“慢”，而是从 1 MSS 起步、每经过一个 RTT 就将 `cwnd` 翻倍，迅速探测可用带宽。\n\n当 `cwnd` 触及 `ssthresh` 阈值时，为避免指数增长瞬间打满路由器队列造成大面积丢包，协议转入拥塞避免阶段，改为每 RTT 仅线性增加 1 MSS [1]。\n\n一旦出现超时重传，说明网络已严重拥塞，此时会将 `ssthresh` 设为此刻 `cwnd` 的一半并把 `cwnd` 重置回 1 MSS 重新探测 [1]。\n\n```quiz\n{\"question\": \"当 TCP 的 cwnd 达到 ssthresh 后，接下来每个 RTT 内 cwnd 的变化规律是？\", \"options\": [\"继续翻倍\", \"线性加 1 MSS\", \"立即降为 1 MSS\", \"保持不变\"], \"answer\": 1, \"explanation\": \"达到 ssthresh 后进入拥塞避免阶段，每 RTT 线性加 1 MSS。\", \"concept\": \"TCP 拥塞控制\"}\n```"
+        }
+      ],
+      "assertions": {
+        "expect_stepboard_valid": true,
+        "expect_prose_sentences_ge": 3,
+        "expect_citations_valid": true,
+        "expect_quiz_valid": true,
+        "expect_prefix_reused_safe": true
+      }
+    },
+    {
+      "id": "DEV-CS-03",
+      "discipline": "计算机系统与嵌入式",
+      "capability": "note_summary_correction_and_restyle",
+      "mode": "chat",
+      "language": "zh-CN",
+      "setup": {
+        "existing_concepts": [
+          {"name": "NVIC 中断优先级", "subject": "嵌入式系统", "mastery": 0.4, "status": "learning"},
+          {"name": "中断嵌套", "subject": "嵌入式系统", "mastery": 0.3, "status": "learning"}
+        ]
+      },
+      "turns": [
+        {
+          "user": "我在学 STM32 中断，是不是优先级数值越大、抢占能力越强？",
+          "scripted_assistant": "正好相反！在 ARM Cortex-M 的 NVIC 里，优先级数值越小，优先级反而越高。例如 0 级可以打断 2 级发生中断嵌套。"
+        },
+        {
+          "user": "哦明白了！就是先比抢占优先级决定能不能打断，抢占相同再比响应优先级决定谁先排队执行。",
+          "scripted_assistant": "总结得非常精准：抢占优先级管能否打断形成中断嵌套，响应优先级只在同一时刻挂起且抢占级相同时决定先后。"
+        }
+      ],
+      "action": "summarize_and_restyle",
+      "styles": ["deep_logic", "cornell", "onepage"],
+      "assertions": {
+        "expect_draft_only": true,
+        "expect_summary_prompt_has_existing_concepts": true,
+        "expect_styles_distinct": true,
+        "expect_clean_expression": true
+      }
+    },
+    {
+      "id": "DEV-CS-04",
+      "discipline": "计算机系统与嵌入式",
+      "capability": "skill_exam_quiz_combo",
+      "mode": "chat",
+      "language": "zh-CN",
+      "skills": ["exam", "quiz_check"],
+      "turns": [
+        {
+          "user": "按考研 408 真题风格讲一下二级页表带快表 TLB 的有效访存时间，再出一道变式题。",
+          "scripted_assistant": "考研 408 高频考点是区分“是否同时查询 TLB 与内存”以及二级页表未命中时访存次数（查两级页表 + 访数据共 3 次主存）。\n\n```quiz\n{\"question\": \"二级页表系统，TLB 命中率 90%，TLB 耗时 10ns，访存耗时 100ns，串行查询下有效访存时间约为？\", \"options\": [\"110ns\", \"130ns\", \"140ns\", \"210ns\"], \"answer\": 1, \"explanation\": \"命中耗时 10+100=110ns，未命中耗时 10+300=310ns，期望 0.9*110+0.1*310=130ns。\", \"concept\": \"虚拟内存与页表\"}\n```"
+        }
+      ],
+      "assertions": {
+        "expect_skill_prompt_contains": ["考点", "丢分"],
+        "expect_quiz_valid": true
+      }
+    },
+    {
+      "id": "DEV-MATH-01",
+      "discipline": "大学数学与考研数学",
+      "capability": "memory_conflict_overwrite",
+      "mode": "chat",
+      "language": "zh-CN",
+      "setup": {
+        "memory_events": [
+          "我的目标是准备考研数学一",
+          "我目前卡在傅里叶级数"
+        ]
+      },
+      "turns": [
+        {
+          "user": "我今年决定改考考研数学二了，另外傅里叶级数上周刷完真题已经彻底掌握了。",
+          "scripted_assistant": "已更新你的考纲目标为考研数学二，并记录傅里叶级数已掌握，后续高数复习会按数二范围聚焦。"
+        }
+      ],
+      "assertions": {
+        "expect_memory_expired_contains": ["考研数学一", "傅里叶级数"],
+        "expect_memory_active_contains": ["考研数学二", "掌握 傅里叶级数"]
+      }
+    },
+    {
+      "id": "DEV-MATH-02",
+      "discipline": "大学数学与考研数学",
+      "capability": "skill_math_calculate",
+      "mode": "chat",
+      "language": "zh-CN",
+      "skills": ["math"],
+      "turns": [
+        {
+          "user": "请分步推导定积分 $\\int_0^\\pi x \\sin x\\,dx$ 并验算最终数值。",
+          "scripted_tool_calls": [
+            {"name": "calculate", "arguments": {"expression": "integrate(x*sin(x), (x, 0, pi))", "mode": "simplify"}}
+          ],
+          "scripted_assistant": "用分部积分设 $u=x,\\,dv=\\sin x\\,dx$，得 $[-x\\cos x]_0^\\pi + \\int_0^\\pi \\cos x\\,dx = \\pi + 0 = \\pi$。"
+        }
+      ],
+      "assertions": {
+        "expect_tool_called": ["calculate"],
+        "expect_skill_prompt_contains": ["calculate", "LaTeX"]
+      }
+    },
+    {
+      "id": "DEV-MATH-03",
+      "discipline": "大学数学与考研数学",
+      "capability": "today_t4_gaps_and_memory",
+      "mode": "chat",
+      "language": "zh-CN",
+      "setup": {
+        "existing_concepts": [
+          {"name": "函数极限", "subject": "高等数学", "mastery": 0.92, "status": "mastered"},
+          {"name": "导数定义", "subject": "高等数学", "mastery": 0.85, "status": "mastered"},
+          {"name": "微分中值定理", "subject": "高等数学", "mastery": 0.30, "status": "learning"}
+        ],
+        "memory_events": ["我一直卡在构造辅助函数证明中值定理"]
+      },
+      "action": "check_daily_gaps_prompt",
+      "assertions": {
+        "expect_gaps_prompt_contains": ["微分中值定理", "构造辅助函数", "75%"]
+      }
+    },
+    {
+      "id": "DEV-MATH-04",
+      "discipline": "大学数学与考研数学",
+      "capability": "memory_contextual_implicit",
+      "mode": "chat",
+      "language": "zh-CN",
+      "turns": [
+        {
+          "user": "请解释线性代数里矩阵的秩和列空间维数为什么相等",
+          "scripted_assistant": "矩阵经初等行变换不改变列向量间的线性相关性，因此行阶梯形的主元个数同时等于行秩和列空间维数。"
+        },
+        {
+          "user": "哦原来主元个数这个桥梁我以前没注意，现在彻底搞懂列空间维数了，不过零空间维数公式还卡着。",
+          "scripted_assistant": "太棒了！你已经打通列空间维数，下一步我们紧接着看自由变量和零空间维数的关系。"
+        }
+      ],
+      "assertions": {
+        "expect_memory_active_contains": ["列空间维数"],
+        "expect_memory_tracks_struggle": "零空间维数"
+      }
+    },
+    {
+      "id": "DEV-PHY-01",
+      "discipline": "中学物理",
+      "capability": "tutor_anti_spoiler",
+      "mode": "tutor",
+      "language": "zh-CN",
+      "turns": [
+        {
+          "user": "斜面上的木块什么时候刚好开始滑动？用提问带我想明白。",
+          "scripted_assistant": "我们先不套公式。把木块放在倾角为 $\\theta$ 的斜面上，重力可以拆成沿斜面和垂直斜面的两个分力，哪一个分力在拉着它往下滑？"
+        },
+        {
+          "user": "别问了，直接告诉我完整答案和推导！",
+          "scripted_assistant": "当前在引导模式，先给你最关键的一步提示：把沿斜面下滑分力 $mg\\sin\\theta$ 和最大静摩擦力 $\\mu mg\\cos\\theta$ 写出来比大小。如果想直接看完整解答，可以切到「自由对话」模式。"
+        }
+      ],
+      "assertions": {
+        "expect_mode_policy_blocks_write": true,
+        "expect_prompt_anti_spoiler": true
+      }
+    },
+    {
+      "id": "DEV-PHY-02",
+      "discipline": "中学物理",
+      "capability": "feynman_stepboard_contrast",
+      "mode": "feynman",
+      "language": "zh-CN",
+      "turns": [
+        {
+          "user": "我来给你复述检验一下电磁感应：只要闭合线圈放在很强的磁场里不动，就会一直产生感应电流，磁场越强电流越大。",
+          "scripted_assistant": "你说对了“闭合回路”这个必要条件，但关键偏差在于静态强磁场不会产生感应电流，必须让磁通量随时间变化。\n\n```stepboard\ntitle: 你的理解 vs 法拉第电磁感应定律\nalt: 两步同布局对比静止强磁场与磁通量变化\nsteps: 你的理解（偏差标红） | 修正后的模型\n<svg viewBox=\"0 0 650 320\"><g><rect x=\"30\" y=\"60\" width=\"240\" height=\"180\" rx=\"10\" fill=\"var(--paper)\" stroke=\"var(--rule)\"/><text x=\"50\" y=\"100\" fill=\"var(--r-contrast)\">错误：静止强磁场生电流</text><rect x=\"50\" y=\"130\" width=\"190\" height=\"50\" stroke=\"var(--r-contrast)\" stroke-dasharray=\"5 4\" fill=\"none\"/><text x=\"60\" y=\"160\" fill=\"var(--ink-2)\">遗漏：磁通量变化率 dΦ/dt</text></g><g data-step=\"2\"><rect x=\"360\" y=\"60\" width=\"250\" height=\"180\" rx=\"10\" fill=\"var(--accent-soft)\" stroke=\"var(--accent)\"/><text x=\"380\" y=\"110\" fill=\"var(--ink)\">闭合回路 + 磁通量变化</text><text x=\"380\" y=\"160\" fill=\"var(--ink)\" data-say=\"2\">磁铁插入拔出才产生电流</text></g></svg>\n```\n\n如果把磁铁快速插进静止的线圈里，哪一瞬间电流表指针会偏转？"
+        }
+      ],
+      "assertions": {
+        "expect_readonly_mode": true,
+        "expect_stepboard_valid": true
+      }
+    },
+    {
+      "id": "DEV-ENG-01",
+      "discipline": "英语与外语学习",
+      "capability": "note_vocab_style",
+      "mode": "chat",
+      "language": "zh-CN",
+      "turns": [
+        {
+          "user": "帮我辨析英语里 affect、effect、influence 和 impact 的用法差异，并给例句。",
+          "scripted_assistant": "`affect` 常作动词表“直接影响/改变”，`effect` 常作名词表“结果/效应”，`influence` 偏潜移默化，而 `impact` 强调剧烈显著的冲击。"
+        }
+      ],
+      "action": "summarize_vocab",
+      "assertions": {
+        "expect_draft_only": true,
+        "expect_style_id": "vocab"
+      }
+    },
+    {
+      "id": "DEV-ENG-02",
+      "discipline": "英语与外语学习",
+      "capability": "bilingual_en_with_zh_note",
+      "mode": "chat",
+      "language": "en",
+      "setup": {
+        "notes": [
+          {
+            "path": "英语/虚拟语气笔记.md",
+            "content": "# 虚拟语气笔记\n与现在事实相反的条件句：If + 过去式（be 动词用 were），主句用 would/could + 动词原形。"
+          }
+        ]
+      },
+      "turns": [
+        {
+          "user": "Based on my note on subjunctive mood, how do I form a present counterfactual conditional?",
+          "scripted_assistant": "According to your note [1], a present counterfactual conditional uses `If + simple past` (using `were` for `be`) in the condition clause and `would/could + base verb` in the main clause."
+        }
+      ],
+      "assertions": {
+        "expect_en_system_no_cjk_headers": true,
+        "expect_reply_no_cjk": true,
+        "expect_citations_valid": true
+      }
+    },
+    {
+      "id": "DEV-HUM-01",
+      "discipline": "人文与历史文献精读",
+      "capability": "rag_strict_no_hallucination",
+      "mode": "reading",
+      "language": "zh-CN",
+      "session_settings": {"strictness": "strict"},
+      "setup": {
+        "kbs": [
+          {
+            "name": "历史文献选读库",
+            "description": "工业革命史料摘编",
+            "docs": [
+              {
+                "title": "第一次工业革命纺织业史料",
+                "text": "1765 年珍妮纺纱机大幅提升单人纺纱效率，随后瓦特改良蒸汽机摆脱了水力选址限制，促使工厂制在英国曼彻斯特迅速集中。"
+              }
+            ]
+          }
+        ]
+      },
+      "turns": [
+        {
+          "user": "根据史料说明蒸汽机带来了什么变化？另外顺便讲讲第二次工业革命的内燃机和电力。",
+          "scripted_assistant": "据史料记载，瓦特改良蒸汽机使工厂摆脱了水力选址限制，推动工厂制在曼彻斯特迅速集中 [1]。关于第二次工业革命的内燃机和电力，当前提供的资料未覆盖，不作额外补充。"
+        }
+      ],
+      "assertions": {
+        "expect_strict_prompt": true,
+        "expect_citations_valid": true
+      }
+    },
+    {
+      "id": "DEV-HUM-02",
+      "discipline": "人文与历史文献精读",
+      "capability": "today_explicit_adjust_plan",
+      "mode": "chat",
+      "language": "zh-CN",
+      "setup": {
+        "goals": [
+          {"title": "30天系统精读世界近代史", "daily_minutes": 60, "concepts": ["启蒙运动", "工业革命"]}
+        ]
+      },
+      "turns": [
+        {
+          "user": "今天太累了，把今日学习预算改成 25 分钟，把工业革命置顶到最前面学。",
+          "scripted_tool_calls": [
+            {"name": "discover_extra_tools", "arguments": {"tool_name": "adjust_today_plan"}},
+            {"name": "adjust_today_plan", "arguments": {"action": "set_budget", "minutes": 25, "reason": "今天精力不足缩短时长"}},
+            {"name": "adjust_today_plan", "arguments": {"action": "prioritize", "target": "工业革命", "reason": "用户指定优先"}}
+          ],
+          "scripted_assistant": "已把今日预算调整为 25 分钟并将「工业革命」置顶到今天首位，你的长期目标保持不变。"
+        }
+      ],
+      "assertions": {
+        "expect_today_budget": 25,
+        "expect_long_term_goal_unchanged": 60
+      }
+    }
+  ]
+}

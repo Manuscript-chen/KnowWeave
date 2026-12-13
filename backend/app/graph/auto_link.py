@@ -1,11 +1,14 @@
-"""笔记库（Vault）与知识库（RAG KB）自动生成知识脉络（Graph）及双向关联解析引擎。
+"""笔记库（Vault）Tag 驱动多对多构图、删改双向回收与知识脉络溯源引擎。
 
 职责：
-1. 当用户拥有或新建/保存笔记库中的 Markdown 笔记时，自动提取主题、章节概念与 [[双链]] 生成/更新知识脉络节点与连边。
-2. 当用户上传或安装参考知识库（KB）文档时，自动提取知识库主题与文档核心章节生成知识脉络节点与层级连边。
-3. 为前端「笔记库 ⇄ 知识脉络」双向叠览层提供：
-   - 按笔记路径提取局部脉络邻域 (`subgraph_for_note`)
-   - 按脉络节点反向溯源底层 Markdown 笔记或知识库原文 (`resolve_concept_source`)
+1. 以笔记的 `#Tag`（frontmatter `tags:` 与正文内联 `#标签`，兼容扁平与 `#学科/知识点` 层级标签）驱动知识网：
+   - 一篇笔记可挂载多个知识 Tag，一个知识 Tag 可聚合多篇笔记（写入 `concept_notes` 多对多映射表）；
+   - 不含有效知识 Tag 的随手测试笔记/杂记默认不入知识网，避免噪音污染；
+   - 不再盲目把任意 H2/H3 小标题抽成伪概念。
+2. 笔记删除、归档、重命名或移除 Tag 时自动执行反向清理（`reconcile_note_removal` / `reconcile_note_rename`）：
+   - 解绑 `concept_notes`；若概念已无剩余绑定笔记且无独立学习资产（对话/做题/手动标定/活跃目标），连同连边与事件一起彻底回收，杜绝幽灵节点。
+3. `sync_kb_to_graph(kb_id)` 仅供显式按需同步调用，所有生成节点标记 `source_origin='kb_catalog'`，与个人学习知识网解耦。
+4. 为「笔记库 ⇄ 知识脉络」双向叠览提供多笔记溯源（`resolve_concept_source`）与局部邻域提取（`subgraph_for_note`）。
 """
 from __future__ import annotations
 
@@ -27,6 +30,18 @@ _GENERIC_HEADINGS = {
     "线索栏（问题）", "笔记栏", "理解与修正记录",
 }
 
+#: 纯属性/流程状态标签：仅用于笔记筛选，不作为知识点概念入图
+_META_TAGS: set[str] = {
+    "待复习", "复习", "重要", "重点", "草稿", "测试", "待办", "笔记", "学习笔记",
+    "日常", "杂记", "归档", "置顶", "灵感", "摘录", "临时", "错题", "闪卡",
+    "todo", "draft", "inbox", "pinned", "wip", "test", "testing", "review",
+    "note", "notes", "temp", "tmp", "archive", "archived", "daily", "journal",
+}
+
+_NON_SUBJECT_FOLDERS: set[str] = {
+    "我的笔记", "未分类", "默认", "通用", "杂项", "草稿", "笔记", "学习笔记", "会话", "其他",
+}
+
 _HEADING_NUM_PREFIX = re.compile(r"^(?:[0-9一二三四五六七八九十]+[\.、．\)\s]+|第[0-9一二三四五六七八九十]+[章节部分条]\s*)")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#\n]+)(?:#[^\]|\n]+)?(?:\|([^\]\n]+))?\]\]")
 
@@ -39,6 +54,50 @@ def _clean_heading_concept(raw: str) -> str:
     if s in _GENERIC_HEADINGS:
         return ""
     return s
+
+
+def is_meta_tag(tag: str) -> bool:
+    """判断标签是否属于纯流程/状态元标签（不入知识网）。"""
+    clean = str(tag or "").strip().lstrip("#").strip("/")
+    if not clean:
+        return True
+    segs = [x.strip() for x in clean.split("/") if x.strip()]
+    if not segs:
+        return True
+    return all(seg.casefold() in _META_TAGS for seg in segs) or segs[-1].casefold() in _META_TAGS
+
+
+def parse_knowledge_tag(raw_tag: str, fallback_subject: str | None = None) -> dict[str, Any] | None:
+    """将单个笔记 `#Tag` 解析为知识节点规范：
+    - 扁平标签 `#傅里叶级数` -> `{name: '傅里叶级数', subject: fallback_subject, parents: []}`
+    - 二段层级 `#数学/傅里叶级数` -> `{name: '傅里叶级数', subject: '数学', parents: []}`
+    - 三段及以上 `#数学/微积分/泰勒展开` -> `{name: '泰勒展开', subject: '数学', parents: ['微积分']}`
+    过滤元标签、空段与过长段。
+    """
+    clean = str(raw_tag or "").strip().lstrip("#").strip("/")
+    if not clean or is_meta_tag(clean):
+        return None
+    segs = [re.sub(r"\s+", " ", s).strip() for s in clean.split("/") if s.strip()]
+    if not segs:
+        return None
+    leaf = segs[-1]
+    if len(leaf) < 1 or len(leaf) > 48:
+        return None
+    if len(segs) == 1:
+        subj = str(fallback_subject or "").strip()[:60] or None
+        parents: list[str] = []
+    elif len(segs) == 2:
+        subj = segs[0][:60]
+        parents = []
+    else:
+        subj = segs[0][:60]
+        parents = [p[:48] for p in segs[1:-1] if 1 <= len(p) <= 48 and not is_meta_tag(p)]
+    return {
+        "raw": clean,
+        "name": leaf,
+        "subject": subj,
+        "parents": parents,
+    }
 
 
 def _extract_first_summary(body: str, max_chars: int = 130) -> str:
@@ -65,7 +124,7 @@ def _extract_first_summary(body: str, max_chars: int = 130) -> str:
 
 
 def _extract_sections(body: str, limit: int = 5) -> list[tuple[str, str]]:
-    """提取 Markdown 二级/三级标题及紧随其后的一句话摘要。"""
+    """提取 Markdown 二级/三级标题及紧随其后的一句话摘要（供显式 KB 同步使用）。"""
     out: list[tuple[str, str]] = []
     lines = str(body or "").splitlines()
     i = 0
@@ -98,86 +157,262 @@ def _safe_add_link(src_id: str, dst_id: str, rel_type: str, reason: str, origin:
         return False
 
 
+def _invalidate_daily_plan_cache() -> None:
+    try:
+        from ..learn import planner
+        planner._invalidate_today_plan()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Failed to invalidate daily plan cache after graph reconcile: %s", exc)
+
+
+def _unbind_and_maybe_prune(concept_id: str, note_path: str) -> str:
+    """解除 concept_id 与 note_path 的绑定；若已无剩余笔记且无独立学习资产，彻底回收概念。
+
+    返回状态：'pruned' | 'rebound' | 'detached'。
+    """
+    g.unbind_concept_note(concept_id, note_path)
+    remaining = db.q("SELECT note_path FROM concept_notes WHERE concept_id=? ORDER BY created DESC LIMIT 1", (concept_id,))
+    if remaining:
+        return "rebound"
+    if g.has_independent_learning_assets(concept_id):
+        return "detached"
+    g.delete_concept(concept_id)
+    return "pruned"
+
+
+def reconcile_note_removal(note_path: str) -> dict[str, Any]:
+    """笔记被删除、归档或移除全部知识 Tag 时，反向解绑并自动回收纯笔记派生孤儿节点。"""
+    clean_p = str(note_path or "").strip().replace("\\", "/")
+    if not clean_p:
+        return {"removed_bindings": 0, "pruned_concepts": [], "detached_concepts": []}
+    if not clean_p.lower().endswith(".md"):
+        clean_p_md = clean_p + ".md"
+    else:
+        clean_p_md = clean_p
+    paths_to_check = list(dict.fromkeys([clean_p, clean_p_md]))
+
+    affected_ids: set[str] = set()
+    for p in paths_to_check:
+        for r in db.q("SELECT concept_id FROM concept_notes WHERE note_path=?", (p,)):
+            if r.get("concept_id"):
+                affected_ids.add(str(r["concept_id"]))
+        for r in db.q("SELECT id FROM concepts WHERE note_path=?", (p,)):
+            if r.get("id"):
+                affected_ids.add(str(r["id"]))
+
+    pruned: list[str] = []
+    detached: list[str] = []
+    for cid in sorted(affected_ids):
+        for p in paths_to_check:
+            db.exec("DELETE FROM concept_notes WHERE concept_id=? AND note_path=?", (cid, p))
+        cur = db.q1("SELECT note_path FROM concepts WHERE id=?", (cid,))
+        if cur is not None and str(cur.get("note_path") or "") in paths_to_check:
+            nxt = db.q1("SELECT note_path FROM concept_notes WHERE concept_id=? ORDER BY created DESC LIMIT 1", (cid,))
+            db.update("concepts", "id", cid, {"note_path": nxt["note_path"] if nxt else None, "updated": db.now()})
+        rem = db.q1("SELECT 1 AS hit FROM concept_notes WHERE concept_id=? LIMIT 1", (cid,))
+        if not rem:
+            if g.has_independent_learning_assets(cid):
+                detached.append(cid)
+            else:
+                g.delete_concept(cid)
+                pruned.append(cid)
+
+    if affected_ids:
+        _invalidate_daily_plan_cache()
+    return {
+        "removed_bindings": len(affected_ids),
+        "pruned_concepts": pruned,
+        "detached_concepts": detached,
+    }
+
+
+def reconcile_note_rename(old_path: str, new_path: str) -> dict[str, Any]:
+    """笔记重命名或移动目录时，原子更新 concept_notes 与 concepts.note_path，不留悬空路径。"""
+    old_p = str(old_path or "").strip().replace("\\", "/")
+    new_p = str(new_path or "").strip().replace("\\", "/")
+    if not old_p or not new_p or old_p == new_p:
+        return {"updated": 0}
+    if not old_p.lower().endswith(".md"):
+        old_p += ".md"
+    if not new_p.lower().endswith(".md"):
+        new_p += ".md"
+    updated = 0
+    with db.tx():
+        rows = db.q("SELECT concept_id, tag_name, created FROM concept_notes WHERE note_path=?", (old_p,))
+        for r in rows:
+            db.exec("DELETE FROM concept_notes WHERE concept_id=? AND note_path=?", (r["concept_id"], old_p))
+            db.exec(
+                "INSERT OR IGNORE INTO concept_notes (concept_id, note_path, tag_name, created) VALUES (?, ?, ?, ?)",
+                (r["concept_id"], new_p, r.get("tag_name") or "", r.get("created") or db.now()),
+            )
+            updated += 1
+        updated += db.exec(
+            "UPDATE concepts SET note_path=?, updated=? WHERE note_path=?",
+            (new_p, db.now(), old_p),
+        )
+    return {"updated": updated}
+
+
+def prune_dangling_note_bindings() -> dict[str, Any]:
+    """清理磁盘/索引中已不存在的悬空笔记绑定，顺带回收孤儿幽灵概念。"""
+    live_paths = {
+        str(r["path"])
+        for r in db.q("SELECT path FROM notes")
+        if r.get("path") and not store.is_isolated_path(str(r["path"]))
+    }
+    bound_paths = {
+        str(r["note_path"])
+        for r in db.q("SELECT DISTINCT note_path FROM concept_notes WHERE note_path IS NOT NULL AND trim(note_path) != ''")
+    } | {
+        str(r["note_path"])
+        for r in db.q("SELECT DISTINCT note_path FROM concepts WHERE note_path IS NOT NULL AND trim(note_path) != ''")
+    }
+    dangling = sorted(p for p in bound_paths if p not in live_paths)
+    pruned_total: list[str] = []
+    for p in dangling:
+        res = reconcile_note_removal(p)
+        pruned_total.extend(res.get("pruned_concepts") or [])
+    return {"dangling_paths": len(dangling), "pruned_concepts": pruned_total}
+
+
 async def sync_note_to_graph(note_path: str) -> dict[str, Any]:
-    """将单篇 Markdown 笔记自动映射为知识脉络节点与连边（自动排除私密文件夹）。"""
-    if not note_path or note_path.startswith(("_memories/", "_inbox/")) or ".conflict-" in note_path or store.is_private_path(note_path):
+    """Tag 驱动多对多同步：根据笔记的 `#Tag` 建立或更新概念节点与多对多映射，未打知识 Tag 的笔记不入图。"""
+    if not note_path or store.is_isolated_path(note_path):
         return {"concepts": 0, "links": 0}
     try:
         note = store.read_note(note_path)
-    except Exception:  # noqa: BLE001
-        return {"concepts": 0, "links": 0}
+    except Exception as exc:  # noqa: BLE001
+        log.debug("sync_note_to_graph failed to read %s: %s", note_path, exc)
+        return {"concepts": 0, "links": 0, "pruned": 0}
     if not note:
-        return {"concepts": 0, "links": 0}
+        rm = reconcile_note_removal(note_path)
+        return {"concepts": 0, "links": 0, "pruned": len(rm["pruned_concepts"])}
 
     rel_path = note["path"]
-    parts = rel_path.split("/")
     fm = note.get("frontmatter") or {}
-    subject = str(fm.get("subject") or (parts[0] if len(parts) > 1 else "笔记知识")).strip()[:60] or "笔记知识"
-    title = str(note.get("title") or parts[-1].replace(".md", "")).strip()
-    if not title:
-        return {"concepts": 0, "links": 0}
+    if fm.get("archived"):
+        rm = reconcile_note_removal(rel_path)
+        return {"concepts": 0, "links": 0, "pruned": len(rm["pruned_concepts"])}
 
+    parts = rel_path.split("/")
+    folder_subj = parts[0] if len(parts) > 1 and parts[0] not in _NON_SUBJECT_FOLDERS else ""
+    fallback_subj = str(fm.get("subject") or folder_subj or "").strip()[:60] or None
+    title = str(note.get("title") or parts[-1].replace(".md", "")).strip()
     body = str(note.get("body") or note.get("content") or "")
-    summary = _extract_first_summary(body) or f"源自笔记《{title}》"
+    summary = _extract_first_summary(body) or (f"关联笔记《{title}》" if title else "")
     raw_status = str(fm.get("status") or "").strip()
-    status = raw_status if raw_status in g.STATUSES else "learning"
+    default_status = raw_status if raw_status in g.STATUSES else "learning"
+
+    # 解析全部有效知识 Tag（frontmatter tags + 正文内联 #Tag）
+    parsed_tags: list[dict[str, Any]] = []
+    seen_tag_keys: set[str] = set()
+    for raw_tg in note.get("tags") or []:
+        spec = parse_knowledge_tag(str(raw_tg), fallback_subject=fallback_subj)
+        if not spec:
+            continue
+        k = (spec["name"].casefold(), str(spec["subject"] or "").casefold())
+        if k in seen_tag_keys:
+            continue
+        seen_tag_keys.add(k)
+        parsed_tags.append(spec)
+
+    prev_cids = {
+        str(r["concept_id"])
+        for r in db.q("SELECT concept_id FROM concept_notes WHERE note_path=?", (rel_path,))
+        if r.get("concept_id")
+    }
+
+    # 无有效知识 Tag：不往知识网创建概念，并回收此前残留的纯笔记派生绑定
+    if not parsed_tags:
+        rm = reconcile_note_removal(rel_path) if prev_cids else {"pruned_concepts": []}
+        return {
+            "concepts": 0,
+            "links": 0,
+            "pruned": len(rm.get("pruned_concepts") or []),
+            "skipped_untagged": True,
+        }
 
     c_count = 0
     l_count = 0
+    new_cids: set[str] = set()
+    leaf_concepts: list[dict] = []
 
-    main_c = await g.upsert_concept(
-        title,
-        subject=subject,
-        summary=summary,
-        note_path=rel_path,
-        status=status if not g.find_concept(title, subject) else None,
-    )
-    if not main_c.get("note_path"):
-        try:
-            main_c = g.update_concept(main_c["id"], {"note_path": rel_path})
-        except Exception:  # noqa: BLE001
-            log.debug("Failed to attach note_path %s to concept %s", rel_path, main_c["id"], exc_info=True)
-    if main_c.get("dedup") is None:
-        c_count += 1
+    for spec in parsed_tags:
+        parent_ids: list[str] = []
+        subj = spec["subject"] or fallback_subj
+        # 若为 3+ 层级标签（如 #数学/微积分/泰勒展开），先确保中间父概念存在并建立 part 链
+        # 中间前缀标记为 tag_group 且默认保持 new，避免宽泛章节名污染首页「在学原子路径」
+        for p_name in spec["parents"]:
+            existing_p = g.find_concept(p_name, subj)
+            p_c = await g.upsert_concept(
+                p_name,
+                subject=subj,
+                summary=f"层级标签 #{spec['raw']} 上位分组",
+                status=None if existing_p else "new",
+                source_origin="tag_group",
+            )
+            if p_c.get("dedup") is None:
+                c_count += 1
+            if parent_ids:
+                if _safe_add_link(p_c["id"], parent_ids[-1], "part", f"层级标签 #{spec['raw']}", origin="tag_hierarchy", confidence=0.92):
+                    l_count += 1
+            parent_ids.append(p_c["id"])
 
-    # 章节子概念
-    for sec_name, sec_sum in _extract_sections(body, limit=5):
-        if sec_name.casefold() == title.casefold():
-            continue
-        sub_c = await g.upsert_concept(
-            sec_name,
-            subject=subject,
-            summary=sec_sum or f"《{title}》核心章节概念",
+        existing_leaf = g.find_concept(spec["name"], subj)
+        leaf_c = await g.upsert_concept(
+            spec["name"],
+            subject=subj,
+            summary=summary or f"知识标签 #{spec['raw']}",
             note_path=rel_path,
+            status=None if existing_leaf else default_status,
+            source_origin="tag",
         )
-        if sub_c.get("dedup") is None:
+        if leaf_c.get("dedup") is None:
             c_count += 1
-        if _safe_add_link(sub_c["id"], main_c["id"], "part", f"笔记《{title}》章节结构", origin="note_auto"):
-            l_count += 1
+        g.bind_concept_note(leaf_c["id"], rel_path, spec["raw"])
+        new_cids.add(leaf_c["id"])
+        leaf_concepts.append(leaf_c)
 
-    # [[双链]] 概念连接
-    seen_wl: set[str] = set()
-    for m in _WIKILINK_RE.finditer(body):
-        target = str(m.group(1) or "").strip()
-        if len(target) < 2 or len(target) > 48:
-            continue
-        low = target.casefold()
-        if low in seen_wl or low == title.casefold():
-            continue
-        seen_wl.add(low)
-        wc = await g.upsert_concept(target, subject=subject)
-        if wc.get("dedup") is None:
-            c_count += 1
-        if _safe_add_link(main_c["id"], wc["id"], "extend", f"笔记《{title}》双链关联", origin="note_wikilink", confidence=0.92):
-            l_count += 1
-        if len(seen_wl) >= 8:
-            break
+        if parent_ids:
+            if _safe_add_link(leaf_c["id"], parent_ids[-1], "part", f"层级标签 #{spec['raw']}", origin="tag_hierarchy", confidence=0.92):
+                l_count += 1
 
-    return {"concepts": c_count, "links": l_count, "main_concept_id": main_c["id"]}
+    # 同笔记内 [[双链]] 若命中已有概念，为当前笔记主 Tag 概念补上 extend 关联（不因双链盲造新节点）
+    primary_c = leaf_concepts[0] if leaf_concepts else None
+    if primary_c:
+        seen_wl: set[str] = set()
+        for m in _WIKILINK_RE.finditer(body):
+            target = str(m.group(1) or "").strip()
+            if len(target) < 2 or len(target) > 48:
+                continue
+            low = target.casefold()
+            if low in seen_wl or low == primary_c["name"].casefold():
+                continue
+            seen_wl.add(low)
+            hit = g.find_concept(target, primary_c.get("subject")) or g.find_concept(target)
+            if hit and hit["id"] != primary_c["id"]:
+                if _safe_add_link(primary_c["id"], hit["id"], "extend", f"笔记《{title}》双链关联", origin="note_wikilink", confidence=0.9):
+                    l_count += 1
+            if len(seen_wl) >= 8:
+                break
+
+    # 反向清理本篇笔记刚移除的旧 Tag 绑定
+    pruned_count = 0
+    for dropped_cid in sorted(prev_cids - new_cids):
+        if _unbind_and_maybe_prune(dropped_cid, rel_path) == "pruned":
+            pruned_count += 1
+
+    return {
+        "concepts": c_count,
+        "links": l_count,
+        "pruned": pruned_count,
+        "main_concept_id": primary_c["id"] if primary_c else None,
+        "tags": [spec["raw"] for spec in parsed_tags],
+    }
 
 
 async def sync_kb_to_graph(kb_id: str) -> dict[str, Any]:
-    """将指定知识库及其文档自动生成到知识脉络图谱中。"""
+    """显式将指定知识库及其文档生成到知识脉络图谱（节点标记 source_origin='kb_catalog'，不自动触发）。"""
     kb_item = kb_mod.get_kb(kb_id)
     if not kb_item:
         return {"concepts": 0, "links": 0}
@@ -189,12 +424,15 @@ async def sync_kb_to_graph(kb_id: str) -> dict[str, Any]:
     if not docs:
         return {"concepts": 0, "links": 0}
 
+    allow_cloud = bool(kb_item.get("allow_cloud", True))
     c_count = 0
     l_count = 0
     hub_c = await g.upsert_concept(
         kb_name,
         subject=subject,
         summary=str(kb_item.get("description") or f"知识库《{kb_name}》主脉络"),
+        source_origin="kb_catalog",
+        allow_cloud=allow_cloud,
     )
     if hub_c.get("dedup") is None:
         c_count += 1
@@ -207,21 +445,34 @@ async def sync_kb_to_graph(kb_id: str) -> dict[str, Any]:
         if not d_title:
             continue
         m_ch = _chap_re.match(d_title)
-        cur_num = int(next(g for g in m_ch.groups() if g is not None)) if m_ch else None
+        cur_num = int(next(grp for grp in m_ch.groups() if grp is not None)) if m_ch else None
         chunk_rows = db.q("SELECT text FROM chunks WHERE doc_id=? ORDER BY ord LIMIT 4", (doc["id"],))
         joined_text = "\n\n".join(str(r.get("text") or "") for r in chunk_rows)
         d_sum = _extract_first_summary(joined_text) or f"收录于知识库《{kb_name}》"
         src_str = str(doc.get("source") or "")
-        vault_path = src_str[6:] if src_str.startswith("vault:") else None
+        raw_vault_path = src_str[6:] if src_str.startswith("vault:") else None
+        vault_path = raw_vault_path if (raw_vault_path and not store.is_isolated_path(raw_vault_path)) else None
         try:
-            doc_c = await g.upsert_concept(d_title, subject=subject, summary=d_sum, note_path=vault_path)
+            doc_c = await g.upsert_concept(
+                d_title,
+                subject=subject,
+                summary=d_sum,
+                note_path=vault_path,
+                source_origin="kb_catalog",
+                allow_cloud=allow_cloud,
+            )
         except ValueError:
-            doc_c = await g.upsert_concept(d_title, subject=subject, summary=d_sum)
+            doc_c = await g.upsert_concept(
+                d_title,
+                subject=subject,
+                summary=d_sum,
+                source_origin="kb_catalog",
+                allow_cloud=allow_cloud,
+            )
         if doc_c.get("dedup") is None:
             c_count += 1
         if _safe_add_link(doc_c["id"], hub_c["id"], "part", f"属于知识库《{kb_name}》", origin="kb_auto", confidence=0.92):
             l_count += 1
-        # 仅当文档标题带有明确递增章节编号时建立先修边，避免按入库顺序强行串联制造伪依赖
         if prev_doc_cid and prev_doc_cid != doc_c["id"] and prev_doc_num is not None and cur_num is not None and cur_num > prev_doc_num:
             _safe_add_link(prev_doc_cid, doc_c["id"], "prereq", f"《{kb_name}》章节进阶顺序", origin="kb_auto", confidence=0.78)
         prev_doc_cid = doc_c["id"]
@@ -235,6 +486,8 @@ async def sync_kb_to_graph(kb_id: str) -> dict[str, Any]:
                 subject=subject,
                 summary=sec_sum or f"源自《{d_title}》",
                 note_path=vault_path if vault_path else None,
+                source_origin="kb_catalog",
+                allow_cloud=allow_cloud,
             )
             if sub_c.get("dedup") is None:
                 c_count += 1
@@ -244,15 +497,13 @@ async def sync_kb_to_graph(kb_id: str) -> dict[str, Any]:
     return {"concepts": c_count, "links": l_count, "hub_concept_id": hub_c["id"]}
 
 
-async def sync_vault_and_kb_to_graph() -> dict[str, Any]:
-    """全量扫描笔记库与所有知识库，将尚未进入知识脉络的知识点自动生成节点与结构连边。"""
+async def sync_vault_and_kb_to_graph(*, include_kb: bool = False) -> dict[str, Any]:
+    """扫描笔记库全部带 Tag 笔记并清理悬空绑定；默认不向个人知识网灌入 KB 目录（仅 include_kb=True 时同步）。"""
+    pruned_res = prune_dangling_note_bindings()
     notes = [
         n for n in store.list_notes()
-        if not n["path"].startswith(("_memories/", "_inbox/"))
-        and ".conflict-" not in n["path"]
-        and not store.is_private_path(n["path"])
+        if not store.is_isolated_path(n["path"])
     ]
-    kbs = kb_mod.list_kbs()
     new_concepts = 0
     new_links = 0
 
@@ -261,29 +512,35 @@ async def sync_vault_and_kb_to_graph() -> dict[str, Any]:
         new_concepts += int(r.get("concepts") or 0)
         new_links += int(r.get("links") or 0)
 
-    for k in kbs:
-        r = await sync_kb_to_graph(k["id"])
-        new_concepts += int(r.get("concepts") or 0)
-        new_links += int(r.get("links") or 0)
+    kbs_scanned = 0
+    if include_kb:
+        kbs = kb_mod.list_kbs()
+        kbs_scanned = len(kbs)
+        for k in kbs:
+            r = await sync_kb_to_graph(k["id"])
+            new_concepts += int(r.get("concepts") or 0)
+            new_links += int(r.get("links") or 0)
 
     return {
         "notes_scanned": len(notes),
-        "kbs_scanned": len(kbs),
+        "kbs_scanned": kbs_scanned,
         "new_concepts": new_concepts,
         "new_links": new_links,
+        "pruned_concepts": len(pruned_res.get("pruned_concepts") or []),
         "total_concepts": db.q1("SELECT COUNT(*) AS n FROM concepts")["n"],
         "total_links": db.q1("SELECT COUNT(*) AS n FROM concept_links WHERE valid_to IS NULL")["n"],
     }
 
 
 async def subgraph_for_note(note_path: str) -> dict[str, Any]:
-    """为笔记库的「脉络叠览」图层返回当前笔记关联的概念节点与 1~2 跳局部知识网。"""
+    """为笔记库的「脉络叠览」图层返回当前笔记关联的全部 Tag 概念节点与 1 跳局部知识网。"""
     await sync_note_to_graph(note_path)
     all_graph = g.export_graph()
     nodes = all_graph.get("nodes") or []
     links = all_graph.get("links") or []
 
-    direct_ids = {n["id"] for n in nodes if n.get("note_path") == note_path}
+    bound_cids = {c["id"] for c in g.get_note_concepts(note_path)}
+    direct_ids = {n["id"] for n in nodes if n["id"] in bound_cids or n.get("note_path") == note_path}
     if not direct_ids:
         try:
             note = store.read_note(note_path)
@@ -300,7 +557,6 @@ async def subgraph_for_note(note_path: str) -> dict[str, Any]:
             keep_ids.add(l["src"])
             keep_ids.add(l["dst"])
 
-    # 若邻居较少，补充同学科相邻概念便于脉络叠览直观展示
     if len(keep_ids) < 8 and direct_ids:
         subj_set = {n.get("subject") for n in nodes if n["id"] in direct_ids and n.get("subject")}
         for n in nodes:
@@ -324,48 +580,76 @@ async def subgraph_for_note(note_path: str) -> dict[str, Any]:
 
 
 def resolve_concept_source(cid: str) -> dict[str, Any]:
-    """反向解析知识脉络节点对应的底层笔记库 Markdown 或知识库原文，供知识脉络「笔记叠览」直接阅读与编辑。"""
+    """反向解析知识脉络 Tag 节点关联的全部底层 Markdown 笔记或知识库原文（支持一 Tag 多笔记）。"""
     c = g.get_concept(cid)
     if not c:
-        return {"kind": "missing"}
+        return {"kind": "missing", "notes": []}
 
-    # 1. 已绑定 note_path 的 Markdown 笔记（严禁溯源私密目录）
-    if c.get("note_path") and not store.is_private_path(c["note_path"]):
+    # 1. 聚合 concept_notes 多对多绑定 + 兜底 note_path（严禁溯源私密与隔离目录）
+    candidate_paths: list[str] = []
+    for item in g.get_concept_notes(cid):
+        p = str(item.get("path") or "").strip()
+        if p and not store.is_isolated_path(p) and p not in candidate_paths:
+            candidate_paths.append(p)
+    if c.get("note_path") and not store.is_isolated_path(c["note_path"]):
+        np_main = str(c["note_path"]).strip()
+        if np_main not in candidate_paths:
+            candidate_paths.append(np_main)
+
+    resolved_notes: list[dict[str, Any]] = []
+    for p in candidate_paths:
         try:
-            note = store.read_note(c["note_path"])
-            if note:
-                return {
-                    "kind": "note",
+            note = store.read_note(p)
+            if note and not (note.get("frontmatter") or {}).get("archived"):
+                resolved_notes.append({
                     "path": note["path"],
                     "title": note.get("title") or c["name"],
                     "content": note.get("content") or "",
                     "body": note.get("body") or note.get("content") or "",
-                }
+                    "tags": note.get("tags") or [],
+                })
         except Exception:  # noqa: BLE001
-            log.debug("Failed to read concept linked note %s", c["note_path"], exc_info=True)
+            log.debug("Failed to read concept linked note %s", p, exc_info=True)
 
-    # 2. 按名称匹配笔记库已有同名笔记（跳过私密目录）
-    cname_low = c["name"].strip().casefold()
-    for n in store.list_notes():
-        if n["path"].startswith(("_memories/", "_inbox/")) or store.is_private_path(n["path"]):
-            continue
-        t_low = str(n.get("title") or "").strip().casefold()
-        stem_low = n["path"].split("/")[-1].replace(".md", "").strip().casefold()
-        if cname_low in (t_low, stem_low):
-            try:
-                note = store.read_note(n["path"])
-                if note:
-                    return {
-                        "kind": "note",
-                        "path": note["path"],
-                        "title": note.get("title") or c["name"],
-                        "content": note.get("content") or "",
-                        "body": note.get("body") or note.get("content") or "",
-                    }
-            except Exception:  # noqa: BLE001
-                log.debug("Failed to read candidate note %s for concept %s", n["path"], cid, exc_info=True)
+    # 2. 按 Tag 名称或标题补充匹配笔记库已有笔记（跳过私密与隔离目录）
+    if not resolved_notes:
+        cname_low = c["name"].strip().casefold()
+        for n in store.list_notes():
+            if store.is_isolated_path(n["path"]):
+                continue
+            ntags = [str(tg).strip().lstrip("#").split("/")[-1].casefold() for tg in (n.get("tags") or [])]
+            t_low = str(n.get("title") or "").strip().casefold()
+            stem_low = n["path"].split("/")[-1].replace(".md", "").strip().casefold()
+            if cname_low in ntags or cname_low in (t_low, stem_low):
+                try:
+                    note = store.read_note(n["path"])
+                    if note and not (note.get("frontmatter") or {}).get("archived"):
+                        resolved_notes.append({
+                            "path": note["path"],
+                            "title": note.get("title") or c["name"],
+                            "content": note.get("content") or "",
+                            "body": note.get("body") or note.get("content") or "",
+                            "tags": note.get("tags") or [],
+                        })
+                except Exception:  # noqa: BLE001
+                    log.debug("Failed to read candidate note %s for concept %s", n["path"], cid, exc_info=True)
+
+    if resolved_notes:
+        primary = resolved_notes[0]
+        return {
+            "kind": "note",
+            "path": primary["path"],
+            "title": primary["title"],
+            "content": primary["content"],
+            "body": primary["body"],
+            "notes": [
+                {"path": rn["path"], "title": rn["title"], "tags": rn.get("tags") or []}
+                for rn in resolved_notes
+            ],
+        }
 
     # 3. 匹配知识库（KB）文档或命中该概念标题的切块
+    cname_low = c["name"].strip().casefold()
     doc_row = db.q1(
         """SELECT d.id, d.kb_id, d.title, k.name AS kb_name
            FROM documents d JOIN knowledge_bases k ON k.id = d.kb_id
@@ -382,9 +666,9 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
             "doc_id": doc_row["id"],
             "title": doc_row["title"],
             "body": "\n\n".join(str(r.get("text") or "") for r in ch_rows),
+            "notes": [],
         }
 
-    # 3b. 知识库本身作为主题节点，或作为章节出现在切块中
     kb_row = db.q1("SELECT id, name, description FROM knowledge_bases WHERE lower(name)=? LIMIT 1", (cname_low,))
     if kb_row:
         docs = kb_mod.list_documents(kb_row["id"])
@@ -396,6 +680,7 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
             "doc_id": "",
             "title": kb_row["name"],
             "body": f"{kb_row.get('description') or ''}\n\n### 收录资料目录\n{doc_lines}",
+            "notes": [],
         }
 
     like_pat = f"%{c['name'].strip()}%"
@@ -417,6 +702,7 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
             "doc_id": first["doc_id"],
             "title": f"{first['doc_title']} · {c['name']}",
             "body": "\n\n---\n\n".join(str(r.get("text") or "") for r in chunk_hits),
+            "notes": [],
         }
 
     # 4. 尚未撰写笔记的骨架概念节点
@@ -425,4 +711,5 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
         "title": c["name"],
         "subject": c.get("subject") or "学习笔记",
         "summary": c.get("summary") or "",
+        "notes": [],
     }

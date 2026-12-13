@@ -887,6 +887,7 @@ def teaching_instruction(
     *,
     task_kind: str = "teach",
     mode: str | None = None,
+    lang: str = "zh-CN",
 ) -> str:
     """按任务类型（T1–T5）与 L1 场景模式生成精准裁剪的学习者画像指令。
 
@@ -899,6 +900,7 @@ def teaching_instruction(
     tk = str(task_kind or "teach").strip().lower()
     if tk == "tool":
         return ""
+    is_en = str(lang or "").strip().lower().startswith("en")
 
     prof = get_profile()
     prefs = prof["prefs"]
@@ -923,6 +925,37 @@ def teaching_instruction(
     identity_txt = " ".join(x for x in identity_parts if x).strip()
     learner_name = str(prof.get("name") or "").strip()
     name_tag = f" 称呼={learner_name[:20]}" if learner_name and learner_name != "同学" else ""
+
+    if is_en:
+        theta_en = {"低": "low", "中": "medium", "高": "high"}[_theta_label(theta)]
+        pace_en = {"slow": "slow", "normal": "normal", "fast": "fast"}.get(pace, "normal")
+        len_en = {"brief": "brief", "standard": "standard", "detailed": "detailed"}.get(str(prefs.get("length") or "standard"), "standard")
+        safe_subj = subj_txt if (subj_txt and not re.search(r"[\u4e00-\u9fff]", subj_txt)) else ""
+        subj_prefix = f"{safe_subj} " if safe_subj else ""
+        if tk == "quiz":
+            en_lines = [f"#Learner {subj_prefix}theta={theta_en} difficulty=calibrated"]
+            if identity_txt and not re.search(r"[\u4e00-\u9fff]", identity_txt):
+                en_lines.append(f"#Level {identity_txt}")
+            return truncate_tokens("\n".join(en_lines), 120)
+        if tk == "summary":
+            en_lines = [f"#ReaderLevel {subj_prefix}theta={theta_en} depth=level-matched"]
+            return truncate_tokens("\n".join(en_lines), 100)
+        if tk == "plan":
+            en_lines = [f"#Learner {subj_prefix}theta={theta_en} daily_minutes={int(prof.get('daily_minutes') or 60)}"]
+            return truncate_tokens("\n".join(en_lines), 140)
+        m = str(mode or "").strip().lower()
+        en_lines = [f"#Learner {subj_prefix}theta={theta_en} pace={pace_en} new_terms<={max(1, new_terms)}/turn length={len_en}"]
+        if identity_txt and not re.search(r"[\u4e00-\u9fff]", identity_txt):
+            en_lines.append(f"#Background {identity_txt}")
+        if m == "feynman":
+            en_lines.append("#ModeOverride Feynman role-reversal active; learner teaches while AI probes without lecturing")
+        elif m not in ("quiz", "reading"):
+            en_lines.append(
+                f"#Prefs order={prefs.get('order', 'inductive')} way={prefs.get('way', 'lecture')} form={prefs.get('form', 'text')}"
+            )
+        if prof["goal"] and not re.search(r"[\u4e00-\u9fff]", prof["goal"]):
+            en_lines.append(f"#Goal {prof['goal'][:40]}")
+        return truncate_tokens("\n".join(en_lines), MAX_INSTRUCTION_TOKENS - 2)
 
     if tk == "quiz":
         lines = [f"#学生 {subj_txt}θ={_theta_label(theta)} 难度适配=按能力校准"]

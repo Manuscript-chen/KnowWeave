@@ -330,13 +330,18 @@ def test_model_dedup_and_token_plan_tag_cleanup(client):
 
 
 def test_notes_and_kb_auto_generate_graph_and_overlay_sources(client):
-    # 新建含章节与双链的笔记时，知识脉络自动长出对应概念节点并支持双向叠览溯源
+    # Tag 驱动多对多入图：新建含知识 #Tag 与双链（指向已有概念）的笔记时，知识脉络自动长出对应概念节点并支持双向叠览溯源
+    client.post(
+        "/api/graph/concepts",
+        json={"name": "GPIO开漏模式", "subject": "嵌入式系统", "summary": "开漏输出需外接上拉电阻"},
+    )
     created = client.post(
         "/api/notes/create",
         json={
             "title": "I2C总线仲裁机制",
             "folder": "嵌入式系统",
             "body": "# I2C总线仲裁机制\n\nI2C 依靠开漏输出与上拉电阻实现线与逻辑。\n\n## 开漏线与原理\n\n任何节点拉低 SDA 即呈现低电平，关联 [[GPIO开漏模式]]。\n",
+            "frontmatter": {"tags": ["嵌入式系统/I2C总线仲裁机制", "嵌入式系统/开漏线与原理"]},
         },
     ).json()
     assert created["path"].endswith(".md")
@@ -378,7 +383,12 @@ def test_foundation_kb_catalog_install_and_hybrid_search(client):
     q_sql = client.post("/api/kb/search", json={"query": "SQL B+ 树复合索引最左前缀原则", "k": 4}).json()
     assert q_sql["results"] and any("最左前缀" in r["text"] for r in q_sql["results"])
 
-    # 验证知识脉络已自动生成知识库相关概念并支持叠览读取 KB 原文
+    # 验证知识库安装默认不污染个人知识网；显式同步 include_kb=1 后生成 KB 参考节点并支持叠览读取原文
+    g_default = client.get("/api/graph").json()
+    assert [n for n in g_default["nodes"] if n.get("source_kind") == "kb"] == []
+
+    sync_res = client.post("/api/graph/sync-sources", params={"include_kb": True})
+    assert sync_res.status_code == 200
     g_exp = client.get("/api/graph").json()
     kb_nodes = [n for n in g_exp["nodes"] if n.get("source_kind") == "kb"]
     assert len(kb_nodes) >= 4

@@ -224,11 +224,6 @@ async def create_kb_from_notes() -> dict:
             continue
         await kb.add_document(target_kb["id"], title=title, text=body_txt, source=f"vault:{n['path']}")
         imported += 1
-    try:
-        from ..graph.auto_link import sync_kb_to_graph
-        await sync_kb_to_graph(target_kb["id"])
-    except Exception:  # noqa: BLE001
-        log.warning("Failed to sync KB %s to graph after create_kb_from_notes", target_kb.get("id"), exc_info=True)
     return {"kb": kb.get_kb(target_kb["id"]), "imported": imported, "total_notes": len(notes)}
 
 
@@ -257,15 +252,8 @@ async def refresh_kbs() -> dict:
             await kb.add_document(note_kb["id"], title=title, text=body_txt, source=f"vault:{n['path']}")
             notes_synced += 1
 
-    # 补齐 FTS 索引并重连知识网
+    # 知识库与个人知识网解耦：刷新仅维护 RAG 文档切块与缓存，不再向个人知识网自动灌入未学目录节点
     graph_synced = 0
-    try:
-        from ..graph.auto_link import sync_kb_to_graph
-        for k_item in kb.list_kbs():
-            await sync_kb_to_graph(k_item["id"])
-            graph_synced += 1
-    except Exception:  # noqa: BLE001
-        log.warning("Failed to sync KBs to graph during refresh_kbs", exc_info=True)
 
     try:
         from ..harness import context as _ctx
@@ -388,17 +376,7 @@ async def add_document(kb_id: str, request: Request) -> dict:
                 err_code = str(errors[0].get("error_code") or "ERR_INVALID_REQUEST")
                 err_params = errors[0].get("params") if isinstance(errors[0].get("params"), dict) else {}
                 raise HTTPException(400, detail=error_payload(err_code, err_params))
-            try:
-                from ..graph.auto_link import sync_kb_to_graph
-                await sync_kb_to_graph(kb_id)
-            except Exception:  # noqa: BLE001
-                log.warning("Failed to sync KB %s to graph after single upload", kb_id, exc_info=True)
             return docs[0]
-        try:
-            from ..graph.auto_link import sync_kb_to_graph
-            await sync_kb_to_graph(kb_id)
-        except Exception:  # noqa: BLE001
-            log.warning("Failed to sync KB %s to graph after multi upload", kb_id, exc_info=True)
         return {"documents": docs, "errors": errors}
 
     try:
@@ -412,9 +390,4 @@ async def add_document(kb_id: str, request: Request) -> dict:
     if kb._is_isolated_vault_source(body.source):
         raise HTTPException(403, detail=error_payload("ERR_PRIVATE_VAULT_ISOLATED", {"path": body.source}))
     doc_res = await kb.add_document(kb_id, body.title, text=body.text, source=body.source)
-    try:
-        from ..graph.auto_link import sync_kb_to_graph
-        await sync_kb_to_graph(kb_id)
-    except Exception:  # noqa: BLE001
-        log.warning("Failed to sync KB %s to graph after JSON document add", kb_id, exc_info=True)
     return doc_res

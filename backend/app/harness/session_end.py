@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 from .. import config, db
@@ -10,22 +11,27 @@ from ..providers.registry import embed_texts, llm_for
 from ..util import cosine, from_blob, truncate_tokens
 from . import assembler, context as ctxeng, expression, prompts, sessions
 
+log = logging.getLogger("kw.session_end")
+
 SUMMARY_PROMPT = f"""你是擅长用第一性原理整理深度学习笔记的导师。请把下面的学习对话（含学习者上传的资料与个人理解）整理成一篇**有因果骨架、有自己理解、日后一看就能重新推导全貌**的高质量 Markdown 学习笔记，并提取干净的知识脉络概念与复习卡。
 
 笔记风格：{{style_name}}
 结构要求：{{structure}}
 语气定位：{{tone}}
 本风格强制排布规范：{{instructions}}
+知识网已有概念双链词表（正文中出现相关概念时优先复用这里的精确名称写 `[[概念名]]`，避免造断链）：{{existing_concepts}}
 
 高质量深度笔记硬性标准（对标顶级个人知识库笔记）：
-1. **绝不写成干瘪的要点罗列**：不要只写几行“定义：… / 关键要点：…”，必须把「为什么会遇到这个问题 → 底层数学/工程模型是什么 → 每一步怎么自然推出来 → 为什么这样设计比其他方案好」的因果链条讲透。
-2. **保留并升华学习者自己的理解**：如果对话或附件里有学习者自己的直觉、类比、困惑或独到表述，必须在开篇用 `> [!abstract] 核心洞察` 提炼出来并与背后的底层结构（用 `[[概念名]]` 双链）衔接，写得像“学习者真正想通之后自己写下的思想结晶”，而不是冷冰冰的百科复制粘贴。
-3. **推导、算例、对比齐全**（依据本次对话实际内容展开）：
-   - 数学公式用标准 LaTeX：行内 `$...$`，独立公式 `$$...$$`；
-   - 关键机制至少配 1 个具体数值或代码算例，用 `> [!example]` 块写清每一步验算；
-   - 遇到易混概念、历史弯路或并列方案时，用 Markdown 对比表或 `> [!info]` 严谨注记讲清本质差异；
-   - 结尾必须有「完整逻辑链」和 `> [!success] 一句话` 精辟收束，并自然嵌入相关 `[[双链]]` 与 2–4 个 `#标签`；
-   - 只要对话或附件有实质技术内容，正文应写透写实（通常 900–2500 字，除「一页纸速记」风格控制在 450–650 字外）；若对话只有寥寥数句寒暄，则如实精炼整理，绝不编造对话中没讲过的“学生原话”。
+1. **绝不写成干瘪的要点罗列**：不要只写几行“定义：… / 关键要点：…”，必须把「为什么会遇到这个问题 → 底层模型/核心机理是什么 → 每一步怎么自然推出来 → 为什么这样设计比其他方案好」的因果链条讲透。
+2. **多轮纠偏去伪存真 + 保留突破直觉**：
+   - 若对话中学习者早期有过误解或错解、后经讨论纠正，**绝不把早期错误当成正确结论写进正文**；应把最终准确机制写透在主干章节，把早期误区整理进「弯路/易混对比表」或 `> [!warning]` 纠偏提醒；
+   - 若对话或附件里有学习者自己想通后的直觉、类比或标黄重点，必须在开篇用 `> [!abstract] 核心洞察` 提炼并与已有 `[[概念名]]` 双链衔接，写得像“学习者真正想通之后自己写下的思想结晶”。
+3. **跨学科自适应与算例/反例齐全**（依据本次对话实际学科展开）：
+   - 理工/数理/编程类：数学公式用标准 LaTeX（`$...$` / `$$...$$`），配 `> [!example]` 数值或代码算例；
+   - 法学/人文/社科/外语/艺术类：无需生硬塞数学公式，围绕构成要件、核心论点、典型案例/语境例句与边界例外展开；
+   - 若对话含分步白板（`[白板图解：...]`），将其空间模型与比喻融入正文推导，**严禁**粘贴裸 `<svg>` 源码；
+   - 结尾用「完整逻辑链」和 `> [!success] 一句话` 精辟收束，自然嵌入已有 `[[双链]]` 与 2–4 个 `#标签`；
+   - 有实质内容时写透写实（通常 900–2500 字，除「一页纸速记」控制在 450–650 字外）；若对话只有寥寥数句寒暄，则如实精炼整理，绝不编造“学生原话”或虚假概念。
 4. **严格遵守当前所选风格**：当学习者切换风格重排（例如切到「康奈尔笔记」「原子卡片」「问答式」「教科书式」「一页纸速记」「深度推演」），正文的**版式结构必须发生实质性重构**，绝不能只改一句注释。
 5. **干净的标题与概念名（严禁把口语问句当概念）**：
    - `title` 必须是精炼的学科标题（如 `原码、反码与补码的来历`），绝不能用 `我现在想问你一些关于…` 之类的对话原句！
@@ -275,11 +281,25 @@ async def _build_summary_payload(session_id: str, style_id: str | None = None) -
         raise DomainValueError("ERR_CHAT_SESSION_EMPTY", params={"session_id": session_id})
     dialog = _build_dialog_with_attachments(msgs)
     sess_subj = str(s.get("topic") or s.get("title") or "").strip()
+    existing_vocab = "暂无"
+    try:
+        rows_c = db.q(
+            "SELECT name FROM concepts WHERE COALESCE(kind,'concept')!='idea' ORDER BY mastery DESC, updated DESC LIMIT 24"
+        )
+        valid_cnames = [
+            _clean_concept_name(r.get("name") or "")
+            for r in rows_c
+            if _is_valid_concept_name(r.get("name") or "")
+        ]
+        if valid_cnames:
+            existing_vocab = "、".join(f"[[{nm}]]" for nm in list(dict.fromkeys(valid_cnames))[:18])
+    except Exception:  # noqa: BLE001
+        log.debug("Failed loading existing concept vocabulary for session summary", exc_info=True)
     assembled = assembler.build_scenario_prompt(
         "session_summary",
         task_payload=SUMMARY_PROMPT.format(
             style_name=style.get("name"), structure="、".join(style.get("structure", [])), tone=style.get("tone", ""),
-            instructions=style.get("instructions", ""), dialog=dialog),
+            instructions=style.get("instructions", ""), existing_concepts=existing_vocab, dialog=dialog),
         session_settings=s.get("settings") or {},
         include_learner=True,
         subject=sess_subj,
@@ -915,6 +935,9 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
     }
     if p.get("source_message_id"):
         fm["source_message_id"] = str(p["source_message_id"])
+    draft_tags = [str(x).strip().lstrip("#") for x in (p.get("tags") or []) if str(x).strip()] if isinstance(p.get("tags"), list) else []
+    if draft_tags:
+        fm["tags"] = draft_tags
     note = store.create_note(
         p.get("title") or "未命名笔记",
         p.get("body", ""),
@@ -923,6 +946,25 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
         origin="ai",
     )
     result["note"] = note["path"]
+    # 网课随堂笔记草稿批准入库后，自动将正式笔记路径回写到 media_lessons.notes_path，打通双向跳转闭环
+    lesson_id = str(p.get("lesson_id") or "").strip()
+    if not lesson_id and str(d.get("source_ref") or "").startswith("media:"):
+        lesson_id = str(d.get("source_ref"))[6:].strip()
+    if lesson_id:
+        try:
+            db.exec(
+                "UPDATE media_lessons SET notes_path=?, updated=? WHERE id=?",
+                (note["path"], db.now(), lesson_id),
+            )
+            result["lesson_id"] = lesson_id
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Failed updating media_lessons.notes_path for %s: %s", lesson_id, exc)
+    if draft_tags:
+        try:
+            from ..graph import auto_link
+            await auto_link.sync_note_to_graph(note["path"])
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Failed syncing approved tagged draft note %s to graph: %s", note["path"], exc)
     try:
         from ..graph import graph
         name2id: dict[str, str] = {}

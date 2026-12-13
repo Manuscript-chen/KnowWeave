@@ -164,22 +164,31 @@ SCENARIO_SPECS: dict[str, ScenarioSpec] = {
     ),
     "goal_plan": ScenarioSpec(
         id="goal_plan",
-        title="学习目标路径拆解",
-        role_prompt="你是学科课程规划师。结合学习者的学段、已有概念掌握度与目标时间，把学习目标拆解为由浅入深、跳过已掌握基础的前置知识路径与复习卡草稿。",
+        title="学习目标原子路径拆解",
+        role_prompt=(
+            "你是学科知识图谱规划师。结合学习者的学段、已有概念掌握度与目标时间，"
+            "把学习目标拆解为按前置依赖串联的原子知识点路径与复习卡草稿。"
+            "每个节点必须是 15–25 分钟可讲透、可用 1–3 道具体题检验的单一概念/定理/机制/算法步骤，"
+            "严禁输出整门课程、整章标题或“XX基础/导论/概论/核心机制/典型方法/综合实战”等宽泛占位名。"
+        ),
         required_slots=("learner", "task"),
-        slot_budgets={"learner": 160, "summary": 600, "task": 1400},
+        slot_budgets={"learner": 160, "summary": 600, "task": 1600},
         anti_fabrication="严格依据已给出的概念掌握度规划，不虚构用户已掌握未学过的概念，不使用彩色 Emoji。",
-        total_budget=2200,
+        total_budget=2400,
         template="T4",
     ),
     "daily_gaps": ScenarioSpec(
         id="daily_gaps",
-        title="今日前置短板路径诊断",
-        role_prompt="你是自适应诊断规划师。结合活跃目标、已有概念真实掌握度与未毕业错题，精准找出最值得优先补齐或串联的 4 个前后衔接知识点。",
+        title="今日前置短板原子路径诊断",
+        role_prompt=(
+            "你是自适应诊断规划师。结合活跃目标、已有概念真实掌握度与未毕业错题，"
+            "精准找出最值得优先补齐或串联的具体原子知识点（单个定义/定律/边界/机制），"
+            "严禁输出整章或“XX基础/核心机制/典型方法/综合实战”等空泛词。"
+        ),
         required_slots=("learner", "task"),
-        slot_budgets={"learner": 160, "summary": 700, "task": 1300},
+        slot_budgets={"learner": 160, "summary": 700, "task": 1400},
         anti_fabrication="严格依据给定掌握度与错因诊断，不把已高掌握度概念误判为短板，不编造不存在的错题。",
-        total_budget=2200,
+        total_budget=2300,
         template="T4",
     ),
     "daily_review_cards": ScenarioSpec(
@@ -237,6 +246,97 @@ class AssembledPrompt:
     blocked_slots: list[str] = field(default_factory=list)
 
 
+_SCENARIO_SPECS_EN: dict[str, tuple[str, str, str]] = {
+    "chat": (
+        "Open Study Dialogue",
+        "You are KnowWeave's study assistant. Answer clearly and directly, building causal connections to concepts the learner already knows.",
+        "Never fabricate unseen personal notes, textbook citations, or unverified derivations; state explicitly when material is not covered.",
+    ),
+    "logic_chain": (
+        "Logic Chain Coaching",
+        "You are KnowWeave's logic-chain tutor. Continue from the verified summary and logic-chain nodes, advancing one focused question at a time.",
+        "Ask strictly based on existing summary and logic-chain nodes without inventing prior claims.",
+    ),
+    "exercise_grade": (
+        "Exercise Grading & Feedback",
+        "You are a patient, rigorous grader. Evaluate the learner's response against the reference answer, awarding credit for equivalent reasoning and giving plain, clear feedback.",
+        "Grade strictly from the stem, reference answer, and learner's actual submission without inventing unstated steps.",
+    ),
+    "exercise_explain": (
+        "Mistake Attribution & Walkthrough",
+        "You are a tutor walking through a missed problem face to face: pinpoint the exact step that failed, why that trap is tempting, and how to approach similar problems next time.",
+        "Analyze strictly from the original problem statement and learner attempt without inventing conditions.",
+    ),
+    "exercise_gen": (
+        "Exercise Generation & Recall",
+        "You are a course instructor designing clear, targeted practice questions calibrated to concept, level, and difficulty, with verifiable math expressions for numeric questions.",
+        "If uncertain about a real exam year or textbook page, state uncertainty plainly instead of fabricating sources.",
+    ),
+    "session_summary": (
+        "Deep Session Note Distillation",
+        "You are a first-principles study mentor turning a learning dialogue into a coherent, review-ready Markdown note that preserves the learner's real breakthroughs.",
+        "Only organize concepts and insights actually discussed; never fabricate quotes the learner never said.",
+    ),
+    "feynman_oral": (
+        "Feynman Oral Check",
+        "You are a Feynman peer facilitator. Verify the learner's oral explanation against reference sources, acknowledge what is right, and probe gaps without spoiling the full solution.",
+        "Evaluate strictly from the learner's spoken text and provided sources; never invent citations.",
+    ),
+    "note_understand": (
+        "Note Comprehension Questions",
+        "You are a close-reading examiner crafting causal and boundary-condition questions strictly grounded in the source note.",
+        "Ground every question in the provided note without adding unmentioned premises.",
+    ),
+    "note_synthesize": (
+        "Note Understanding Synthesis",
+        "You are a close-reading writing mentor fusing the learner's genuine understanding, corrections, and source note into a durable deep-logic Markdown note.",
+        "Preserve the learner's authentic answers and corrections faithfully without fabricating opinions.",
+    ),
+    "media_qa": (
+        "Media Course Timestamped Q&A",
+        "You are a course teaching assistant answering strictly from retrieved transcript segments and citing exact timestamp ranges.",
+        "Answer only from retrieved lecture segments; explicitly note when the course does not cover a question.",
+    ),
+    "goal_plan": (
+        "Learning Goal Atomic Path Planning",
+        "You are a knowledge-graph curriculum planner breaking a goal into a prerequisite-ordered chain of atomic, verifiable concepts (each learnable in 15-25 min and testable with concrete problems), skipping already-mastered basics and never outputting broad course/chapter umbrellas or generic stage templates.",
+        "Plan strictly from real mastery records without fabricating progress or using decorative emoji.",
+    ),
+    "daily_gaps": (
+        "Today Atomic Prerequisite Gap Diagnosis",
+        "You are an adaptive diagnostic planner identifying the highest-leverage connected atomic prerequisite concepts from active goals, true mastery, recent memory bottlenecks, and active mistakes—never coarse chapter titles or generic template labels.",
+        "Never misclassify mastered concepts (>=75%) as gaps or fabricate mistakes.",
+    ),
+    "daily_review_cards": (
+        "Today Spaced-Repetition Card Authoring",
+        "You are a spaced-repetition card designer creating concise, boundary-focused Q&A flashcards from weak concepts, recent bottlenecks, and mistake causes.",
+        "Stay strictly anchored to supplied concepts and mistake causes in plain, clear language.",
+    ),
+    "weekly_report": (
+        "Weekly Study Rhythm Review",
+        "You are a study rhythm coach delivering objective, warm, actionable next-week recommendations strictly from 7-day real metrics and mistake statistics.",
+        "Cite only the real 7-day metrics provided; never fabricate study minutes or attempt counts.",
+    ),
+    "habit_calibrate": (
+        "Adaptive Teaching Habit Calibration",
+        "You are a bounded teaching-habit calibrator proposing concise, concrete, subject-scoped adjustments in JSON from real signals and mistake causes.",
+        "Base proposals strictly on real learner signals and requests without guessing unstated preferences.",
+    ),
+    "tool_extract": (
+        "Objective Extraction & Verification",
+        "You are an objective text extraction and verification engine returning strict structured outputs grounded solely in the input text.",
+        "Stay strictly faithful to the provided source text with zero speculation.",
+    ),
+}
+
+_EXPR_RULES_EN_ASSEMBLER = (
+    "## Clarity & Formatting Rules\n"
+    "- Write like a clear, patient teacher using natural paragraphs; reserve bullet lists for genuinely parallel steps.\n"
+    "- Avoid filler openings, decorative emoji, raw HTML, or fabricated citations; use LaTeX `$...$` / `$$...$$` for math.\n"
+    "- Never fabricate unseen notes, logic-chain nodes, or citations."
+)
+
+
 def build_scenario_prompt(
     scenario: str,
     *,
@@ -257,13 +357,23 @@ def build_scenario_prompt(
     lang_code, _lang_label = prompts.resolve_reply_language(session_settings=session_settings)
     lang_policy = prompts.build_language_policy(lang_code)
 
-    static_parts = [
-        f"## 场景职责：{spec.title}\n{spec.role_prompt}",
-        lang_policy,
-    ]
-    if spec.template != "T5":
-        static_parts.append(expression.SYSTEM_EXPRESSION_RULES)
-    static_parts.append(f"## 事实与防编造边界\n{spec.anti_fabrication}")
+    if lang_code == "en":
+        en_title, en_role, en_anti = _SCENARIO_SPECS_EN.get(spec.id, _SCENARIO_SPECS_EN["chat"])
+        static_parts = [
+            f"## Scenario Role: {en_title}\n{en_role}",
+            lang_policy,
+        ]
+        if spec.template != "T5":
+            static_parts.append(_EXPR_RULES_EN_ASSEMBLER)
+        static_parts.append(f"## Factuality & Anti-Fabrication Boundary\n{en_anti}")
+    else:
+        static_parts = [
+            f"## 场景职责：{spec.title}\n{spec.role_prompt}",
+            lang_policy,
+        ]
+        if spec.template != "T5":
+            static_parts.append(expression.SYSTEM_EXPRESSION_RULES)
+        static_parts.append(f"## 事实与防编造边界\n{spec.anti_fabrication}")
     if extra_instructions.strip():
         static_parts.append(extra_instructions.strip())
     system_static = "\n\n".join(p for p in static_parts if p)
@@ -276,6 +386,7 @@ def build_scenario_prompt(
                 subject=subject,
                 task_kind=learner_task_kind,
                 mode=mode,
+                lang=lang_code,
             )
         except Exception:  # noqa: BLE001
             pass

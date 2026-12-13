@@ -25,6 +25,7 @@ PERMANENT_TABLES = {
     "chunks_fts",
     "concepts",
     "concept_links",
+    "concept_notes",
     "summaries",
     "learner",
     "bandit_arms",

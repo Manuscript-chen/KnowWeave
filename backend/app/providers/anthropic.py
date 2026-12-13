@@ -150,7 +150,7 @@ class AnthropicProvider(Provider):
         wire_to_internal = {_to_wire_tool_name(t.name): t.name for t in (req.tools or [])}
         async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0), follow_redirects=False) as client:
             async with client.stream("POST", f"{self._base()}/v1/messages", headers=headers, json=body) as r:
-                if r.status_code >= 400:
+                if not (200 <= r.status_code < 300):
                     txt = (await r.aread()).decode("utf-8", "ignore")
                     raise ProviderError(
                         "ERR_PROVIDER_HTTP_ERROR",

@@ -146,12 +146,11 @@ def _emit_note_viewed_event(path: str, title: str = "") -> None:
         if not clean_p or clean_p.startswith(("_memories/", "_inbox/")) or store.is_private_path(clean_p):
             return
         from ..graph import graph as g
-        matched = False
-        for c in g.list_concepts():
-            if c.get("note_path") == clean_p:
+        bound = g.get_note_concepts(clean_p)
+        if bound:
+            for c in bound:
                 g.record_concept_event(c["id"], "note_viewed", {"note_path": clean_p, "source": "note_read"})
-                matched = True
-        if not matched and title:
+        elif title:
             hit = g.find_concept(title)
             if hit:
                 g.record_concept_event(hit["id"], "note_viewed", {"note_path": clean_p, "source": "note_read"})
@@ -174,13 +173,15 @@ def _emit_note_written_event(path: str, title: str = "") -> None:
         clean_p = str(path or "").strip()
         if not clean_p or clean_p.startswith(("_memories/", "_inbox/")) or store.is_private_path(clean_p):
             return
-        matched = False
-        for c in g.list_concepts():
-            if c.get("note_path") == clean_p:
+        bound = g.get_note_concepts(clean_p)
+        if bound:
+            for c in bound:
                 g.record_concept_event(c["id"], "note_written", {"note_path": clean_p})
-                matched = True
-        if not matched and title:
-            g.record_event_by_name(title, "note_written", {"note_path": clean_p})
+        elif title:
+            # 仅对已存在同名概念回写 note_written，绝不为无 Tag 测试笔记凭空造点
+            hit = g.find_concept(title)
+            if hit:
+                g.record_concept_event(hit["id"], "note_written", {"note_path": clean_p})
     except Exception:  # noqa: BLE001
         log.warning("Failed to emit note_written event for %s", path, exc_info=True)
 
@@ -259,8 +260,16 @@ class PinNoteIn(BaseModel):
 
 
 @router.post("/archive")
-def post_archive_note(body: ArchiveNoteIn) -> dict:
+async def post_archive_note(body: ArchiveNoteIn) -> dict:
     note = _call(store.archive_note, body.path, body.archived)
+    try:
+        from ..graph.auto_link import reconcile_note_removal, sync_note_to_graph
+        if body.archived:
+            reconcile_note_removal(note["path"])
+        else:
+            await sync_note_to_graph(note["path"])
+    except Exception:  # noqa: BLE001
+        log.warning("Failed to reconcile graph on archive toggle for %s", body.path, exc_info=True)
     store._invalidate_ctx_cache()
     return {"ok": True, "archived": bool(body.archived), "note": note}
 
@@ -323,8 +332,16 @@ async def post_organize_apply(body: OrganizeApplyIn) -> dict:
 
 
 @router.patch("/frontmatter")
-def patch_frontmatter(body: FrontmatterIn) -> dict:
-    return _call(store.update_frontmatter, body.path, body.changes)
+async def patch_frontmatter(body: FrontmatterIn) -> dict:
+    res = _call(store.update_frontmatter, body.path, body.changes)
+    try:
+        from ..graph.auto_link import sync_note_to_graph
+        await sync_note_to_graph(res["path"])
+    except Exception:  # noqa: BLE001
+        log.warning("Failed to sync frontmatter/tag changes to graph for %s", res.get("path"), exc_info=True)
+    if isinstance(body.changes, dict) and ("tags" in body.changes or "tag" in body.changes):
+        _emit_note_written_event(res["path"], res.get("title") or "")
+    return res
 
 
 @router.get("/backlinks")

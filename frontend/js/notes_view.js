@@ -160,16 +160,25 @@ export class NotesController {
   } catch {}
  }
 
+ async _refreshGraphTags() {
+  try {
+   const res = await api.get('/api/graph/tags');
+   this.graphTagRegistry = Array.isArray(res?.tags) ? res.tags : [];
+  } catch {}
+ }
+
  async _refreshSidebarOnly() {
   try {
-   const [list, foldersRes, idxRes] = await Promise.all([
+   const [list, foldersRes, idxRes, tagRegRes] = await Promise.all([
     api.get('/api/notes/list'),
     api.get('/api/notes/folders').catch(() => ({ folders: [] })),
     api.get('/api/notes/index').catch(() => ({ tags: [], headings: {}, all_headings: [], heading_links: [] })),
+    api.get('/api/graph/tags').catch(() => ({ tags: [] })),
    ]);
    this.notes = list || [];
    this.folders = foldersRes?.folders || [];
    this.vaultIndex = idxRes || { tags: [], headings: {}, all_headings: [], heading_links: [] };
+   this.graphTagRegistry = Array.isArray(tagRegRes?.tags) ? tagRegRes.tags : [];
    // 仅在当前编辑器无焦点输入时安全重绘侧栏，避免打断正在输入的中文拼音/光标
    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
    const editingNow = Boolean(activeEl && activeEl.id === 'noteSourceArea');
@@ -341,17 +350,19 @@ export class NotesController {
   const openDraftId = target && typeof target === 'object' ? String(target.draftId || '') : '';
   const targetPath = typeof target === 'string' ? target : (target && typeof target === 'object' ? target.path || null : null);
   try {
-   const [list, drafts, foldersRes, idxRes] = await Promise.all([
+   const [list, drafts, foldersRes, idxRes, tagRegRes] = await Promise.all([
     api.get('/api/notes/list'),
     api.get('/api/chat/drafts?status=pending').catch(() => []),
     api.get('/api/notes/folders').catch(() => ({ folders: [] })),
     api.get('/api/notes/index').catch(() => ({ tags: [], headings: {}, all_headings: [], heading_links: [] })),
+    api.get('/api/graph/tags').catch(() => ({ tags: [] })),
    ]);
    this.offline = false;
    this.notes = list || [];
    this.drafts = drafts || [];
    this.folders = foldersRes?.folders || [];
    this.vaultIndex = idxRes || { tags: [], headings: {}, all_headings: [], heading_links: [] };
+   this.graphTagRegistry = Array.isArray(tagRegRes?.tags) ? tagRegRes.tags : [];
    this.ensureWatchStream();
   } catch {
    this.offline = true;
@@ -840,7 +851,36 @@ export class NotesController {
 
      ${
       note
-       ? `<div class="vault-editor-split mode-${this.mode}">
+       ? `<div class="kw-note-tagbar" id="noteTagBar">
+          <span class="tiny" style="flex:none">知识 #Tag：</span>
+          <div class="kw-note-tag-list">
+           ${(() => {
+            const rawFmTags = note?.frontmatter?.tags ?? note?.tags ?? [];
+            const tagsArr = Array.isArray(rawFmTags)
+             ? rawFmTags.map((x) => String(x || '').trim().replace(/^#+/, '')).filter(Boolean)
+             : String(rawFmTags || '').split(/[,\s]+/).map((x) => x.trim().replace(/^#+/, '')).filter(Boolean);
+            if (!tagsArr.length) {
+             return `<span class="tiny" style="color:var(--ink-3)">未打标签（不入知识网 · 添加或造新 #Tag 即自动织入）</span>`;
+            }
+            return tagsArr
+             .map(
+              (tg) => `<span class="kw-note-tag-chip" data-no-i18n="1">
+                <span>#${esc(tg)}</span>
+                <button type="button" class="kw-note-tag-rm" data-remove-note-tag="${esc(tg)}" title="移除标签 #${esc(tg)}" aria-label="移除标签 #${esc(tg)}">×</button>
+               </span>`
+             )
+             .join('');
+           })()}
+          </div>
+          <div class="kw-note-tag-add-wrap">
+           <input type="text" class="input kw-note-tag-input" id="noteTagInput" list="kwNoteTagDatalist" placeholder="+ 添加或造新 #Tag（回车）" autocomplete="off" aria-label="添加或新建知识点 Tag">
+           <datalist id="kwNoteTagDatalist">
+            ${(this.graphTagRegistry || []).slice(0, 60).map((t) => `<option value="${esc(t.subject ? `${t.subject}/${t.name}` : t.name)}"></option>`).join('')}
+           </datalist>
+           <button type="button" class="btn sm ghost" id="btnNoteSuggestTags" title="由 AI 在常量窗口内对比已有词表推荐复用或新造 Tag">AI 推荐 Tag</button>
+          </div>
+         </div>
+         <div class="vault-editor-split mode-${this.mode}">
          ${
           this.mode !== 'preview'
            ? `<textarea class="vault-source" id="noteSourceArea" spellcheck="false">${esc(note.content || '')}</textarea>`
@@ -1437,6 +1477,89 @@ export class NotesController {
     this.render();
    } catch (e) {
     toast(e?.message || '保存掌握度失败', '✕');
+   }
+  });
+
+  // 笔记多对多 #Tag 实时增删与 AI 推荐（写回 Markdown frontmatter 并同步知识网）
+  const commitNoteTags = async (nextTags) => {
+   if (!this.currentNote) return;
+   const clean = Array.from(new Set(nextTags.map((x) => String(x || '').trim().replace(/^#+/, '')).filter(Boolean)));
+   try {
+    const updated = await api.patch('/api/notes/frontmatter', {
+     path: this.currentNote.path,
+     changes: { tags: clean },
+    });
+    this.currentNote = { ...this.currentNote, ...updated, tags: updated?.tags || clean };
+    this._refreshGraphTags?.();
+    window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+    this.render();
+    toast(clean.length ? `已同步 ${clean.length} 个知识 #Tag 至知识网` : '已清空标签，该笔记不再挂载于知识网', '✓');
+   } catch (e) {
+    toast(e?.message || '更新标签失败', '✕');
+   }
+  };
+  const currentNoteTagsList = () => {
+   const rawFm = this.currentNote?.frontmatter?.tags ?? this.currentNote?.tags ?? [];
+   return Array.isArray(rawFm)
+    ? rawFm.map((x) => String(x || '').trim().replace(/^#+/, '')).filter(Boolean)
+    : String(rawFm || '').split(/[,\s]+/).map((x) => x.trim().replace(/^#+/, '')).filter(Boolean);
+  };
+  this.root.querySelectorAll('[data-remove-note-tag]').forEach((btn) => {
+   btn.onclick = () => {
+    const rmKey = String(btn.dataset.removeNoteTag || '').toLowerCase();
+    commitNoteTags(currentNoteTagsList().filter((tg) => tg.toLowerCase() !== rmKey));
+   };
+  });
+  const tagInp = this.root.querySelector('#noteTagInput');
+  tagInp?.addEventListener('keydown', (e) => {
+   if (e.key !== 'Enter' || e.isComposing) return;
+   e.preventDefault();
+   const raw = String(tagInp.value || '').trim().replace(/^#+/, '');
+   if (!raw) return;
+   tagInp.value = '';
+   commitNoteTags([...currentNoteTagsList(), raw]);
+  });
+  this.root.querySelector('#btnNoteSuggestTags')?.addEventListener('click', async () => {
+   if (!this.currentNote) return;
+   toast('正在比对已有 Tag 词表生成推荐…', '✓');
+   try {
+    const res = await api.post('/api/graph/suggest-tags', { path: this.currentNote.path });
+    const matched = res?.matched_tags || [];
+    const created = res?.new_tags || [];
+    const sugLinks = res?.suggested_links || [];
+    openModal({
+     title: 'AI 知识 #Tag 与关联推荐',
+     width: 520,
+     bodyHTML: `
+      <div style="display:grid;gap:12px">
+       <div class="tiny">基于 O(1) 局部词表召回（${Number(res?.window_size || 0)} 个近邻标签），优先复用已有 Tag 避免同义分裂：</div>
+       <div>
+        <div class="tiny" style="margin-bottom:6px">建议复用的已有 #Tag</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+         ${matched.length ? matched.map((tg) => `<label class="chip" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" data-sug-tag="${esc(tg)}" checked><span>#${esc(tg)}</span></label>`).join('') : '<span class="tiny">暂无直接命中的已有标签</span>'}
+        </div>
+       </div>
+       <div>
+        <div class="tiny" style="margin-bottom:6px">建议新造的知识点 #Tag</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+         ${created.length ? created.map((tg) => `<label class="chip accent" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" data-sug-tag="${esc(tg)}" checked><span>+${esc(tg)}</span></label>`).join('') : '<span class="tiny">无需新造标签</span>'}
+        </div>
+       </div>
+       ${sugLinks.length ? `<div><div class="tiny" style="margin-bottom:4px">建议补充的有向关联（仅作参考）</div>${sugLinks.map((l) => `<div class="tiny">· ${esc(l.from)} → ${esc(l.type)} → ${esc(l.to)}${l.reason ? `（${esc(l.reason)}）` : ''}</div>`).join('')}</div>` : ''}
+      </div>
+     `,
+     footHTML: `<button type="button" class="btn" id="btnCancelSugTags">取消</button><button type="button" class="btn primary" id="btnApplySugTags">写入选中 #Tag</button>`,
+     onMount: (mRoot, close) => {
+      mRoot.querySelector('#btnCancelSugTags').onclick = close;
+      mRoot.querySelector('#btnApplySugTags').onclick = async () => {
+       const picked = Array.from(mRoot.querySelectorAll('[data-sug-tag]:checked')).map((el) => el.dataset.sugTag);
+       close();
+       if (picked.length) await commitNoteTags([...currentNoteTagsList(), ...picked]);
+      };
+     },
+    });
+   } catch (e) {
+    toast(e?.message || '获取 Tag 推荐失败', '✕');
    }
   });
 

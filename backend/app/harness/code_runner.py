@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import difflib
 import glob
+import json
 import os
 import platform
 import posixpath
@@ -1189,11 +1190,24 @@ def run_code_sandbox(
         }
 
 
+_SQL_MAX_LENGTH = 65_536
+_SQL_MAX_COLUMNS = 32
+_SQL_MAX_SQL_LENGTH = 32_768
+_SQL_MAX_ROWS_BYTES = 196_608
+_SQL_MAX_LOCAL_STDOUT_BYTES = 65_536
+_SQL_MAX_REMOTE_STDOUT_CHARS = 4096
+
+
 def _harden_sql_sandbox_conn(conn: sqlite3.Connection) -> None:
-    """为内存 SQL 教学沙箱配置页数/长度配额上限并挂载 Authorizer，阻断 ATTACH/DETACH/PRAGMA/load_extension 与 OOM DoS。"""
+    """为内存 SQL 教学沙箱配置页数/长度/列数/语句长度配额上限并挂载 Authorizer，阻断 ATTACH/DETACH/PRAGMA/load_extension 与 OOM DoS。"""
     conn.execute("PRAGMA max_page_count = 4096")
-    if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
-        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
+    if hasattr(conn, "setlimit"):
+        if hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _SQL_MAX_LENGTH)
+        if hasattr(sqlite3, "SQLITE_LIMIT_COLUMN"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, _SQL_MAX_COLUMNS)
+        if hasattr(sqlite3, "SQLITE_LIMIT_SQL_LENGTH"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, _SQL_MAX_SQL_LENGTH)
 
     def _sql_authorizer(action: int, arg1: Any, arg2: Any, db_name: Any, trigger: Any) -> int:
         if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_PRAGMA):
@@ -1203,6 +1217,66 @@ def _harden_sql_sandbox_conn(conn: sqlite3.Connection) -> None:
         return sqlite3.SQLITE_OK
 
     conn.set_authorizer(_sql_authorizer)
+
+
+def _sanitize_sql_cell(val: Any, max_cell_bytes: int = 8192) -> Any:
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return f"<blob {len(val)} bytes>"
+    if isinstance(val, str):
+        raw = val.encode("utf-8")
+        if len(raw) > max_cell_bytes:
+            return raw[:max_cell_bytes].decode("utf-8", errors="ignore") + "...[truncated]"
+    return val
+
+
+def _collect_bounded_sql_rows(
+    cur: sqlite3.Cursor,
+    cols: list[str],
+    *,
+    max_rows: int = 50,
+    max_rows_bytes: int = _SQL_MAX_ROWS_BYTES,
+) -> tuple[list[dict[str, Any]], list[tuple[Any, ...]], bool]:
+    rows_dicts: list[dict[str, Any]] = []
+    rows_tuples: list[tuple[Any, ...]] = []
+    used_bytes = 2  # JSON array brackets "[]"
+    truncated = False
+    for raw_row in cur.fetchmany(max_rows):
+        clean_vals = tuple(_sanitize_sql_cell(v) for v in raw_row)
+        row_obj = dict(zip(cols, clean_vals))
+        row_bytes = len(json.dumps(row_obj, ensure_ascii=False).encode("utf-8")) + 2
+        if rows_dicts and (used_bytes + row_bytes) > max_rows_bytes:
+            truncated = True
+            break
+        if not rows_dicts and (used_bytes + row_bytes) > max_rows_bytes:
+            # Iteratively shrink individual cells (accounting for JSON escaping such as \u0001 and column keys)
+            per_cell = max(1, (max_rows_bytes - 256) // max(1, len(cols)))
+            truncated = True
+            while per_cell >= 0:
+                clean_vals = tuple(_sanitize_sql_cell(v, max_cell_bytes=per_cell) for v in raw_row)
+                row_obj = dict(zip(cols, clean_vals))
+                row_bytes = len(json.dumps(row_obj, ensure_ascii=False).encode("utf-8")) + 2
+                if (used_bytes + row_bytes) <= max_rows_bytes:
+                    break
+                if per_cell == 0:
+                    # Even empty strings exceed budget (e.g. enormous column aliases): replace with compact placeholder
+                    row_obj = {"_truncated": True}
+                    clean_vals = tuple("[truncated]" for _ in cols)
+                    row_bytes = len(json.dumps(row_obj, ensure_ascii=False).encode("utf-8")) + 2
+                    break
+                per_cell //= 2
+        rows_dicts.append(row_obj)
+        rows_tuples.append(clean_vals)
+        used_bytes += row_bytes
+    return rows_dicts, rows_tuples, truncated
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix = "\n...[output truncated]"
+    keep = max(0, max_bytes - len(suffix.encode("utf-8")))
+    return raw[:keep].decode("utf-8", errors="ignore") + suffix
 
 
 def _run_sql_sandbox(sql_code: str, setup_sql: str = "", t0: float = 0.0) -> dict[str, Any]:
@@ -1221,12 +1295,14 @@ def _run_sql_sandbox(sql_code: str, setup_sql: str = "", t0: float = 0.0) -> dic
             cur.execute(stmt)
             if cur.description:
                 cols = [d[0] for d in cur.description]
-                fetched = cur.fetchmany(50)
-                last_rows = [dict(zip(cols, r)) for r in fetched]
+                last_rows, fetched, truncated = _collect_bounded_sql_rows(cur, cols, max_rows=50)
                 header = " | ".join(cols)
                 sep = "-+-".join("-" * max(4, len(c)) for c in cols)
                 body = "\n".join(" | ".join(str(v) for v in r) for r in fetched)
-                out_blocks.append(f"{header}\n{sep}\n{body}" if fetched else f"{header}\n(查询成功，返回 0 行)")
+                block = f"{header}\n{sep}\n{body}" if fetched else f"{header}\n(查询成功，返回 0 行)"
+                if truncated:
+                    block += "\n(结果已按安全配额截断)"
+                out_blocks.append(block)
             else:
                 out_blocks.append(f"语句执行成功（影响行数: {max(0, cur.rowcount)}）")
         conn.commit()
@@ -1236,7 +1312,7 @@ def _run_sql_sandbox(sql_code: str, setup_sql: str = "", t0: float = 0.0) -> dic
             "language": "sql",
             "runtime_version": f"SQLite {sqlite3.sqlite_version}",
             "exit_code": 0,
-            "stdout": "\n\n".join(out_blocks),
+            "stdout": _truncate_utf8("\n\n".join(out_blocks), _SQL_MAX_LOCAL_STDOUT_BYTES),
             "stderr": "",
             "sql_rows": last_rows,
             "duration_ms": int((time.perf_counter() - t0) * 1000),
@@ -1309,19 +1385,44 @@ _REMOTE_FORBIDDEN_COMMON_RE = re.compile(
 _REMOTE_PY_ALLOWED_MODULES: frozenset[str] = frozenset({
     "math", "cmath", "decimal", "fractions", "statistics", "random",
     "itertools", "functools", "collections", "heapq", "bisect", "datetime",
-    "re", "json", "string", "typing", "dataclasses", "enum", "copy",
+    "re", "json", "string", "typing", "enum", "copy",
     "operator", "time", "array", "numbers", "abc", "unicodedata",
     "textwrap", "hashlib", "base64", "io", "sys",
 })
 
+_REMOTE_PY_PRELOAD_MODULES: tuple[str, ...] = tuple(
+    sorted(
+        (_REMOTE_PY_ALLOWED_MODULES - {"sys", "io", "operator"})
+        | {
+            "_strptime",
+            "collections.abc",
+            "re._compiler",
+            "re._parser",
+            "re._constants",
+            "re._casefix",
+        }
+    )
+)
+
+_REMOTE_PY_PURGE_MODULES: tuple[str, ...] = (
+    "_winapi", "nt", "posix", "os", "os.path", "ntpath", "posixpath", "genericpath",
+    "winreg", "msvcrt", "subprocess", "socket", "_socket", "ctypes", "_ctypes",
+    "shutil", "primp", "_tkinter", "tkinter", "ssl", "_ssl", "http", "urllib",
+    "ftplib", "smtplib", "webbrowser", "marshal", "pickle", "_pickle", "gc",
+    "pathlib", "tempfile", "glob", "sqlite3", "_sqlite3", "runpy",
+)
+
 _REMOTE_PY_STRIPPED_BUILTINS: tuple[str, ...] = (
     "eval", "exec", "compile", "getattr", "setattr", "delattr",
     "globals", "locals", "vars", "breakpoint",
+    "object", "type", "super", "property",
 )
 
 _REMOTE_PY_FORBIDDEN_ATTRS: frozenset[str] = frozenset({
     "__subclasses__", "__globals__", "__builtins__", "__loader__", "__spec__",
     "__import__", "__code__", "__closure__", "__mro__", "__bases__", "__dict__",
+    "__defaults__", "__kwdefaults__", "__getattribute__", "__setattr__", "__delattr__",
+    "__reduce__", "__reduce_ex__", "__subclasshook__",
     "__traceback__", "tb_frame", "tb_next", "f_back", "f_globals", "f_locals",
     "f_builtins", "f_code", "gi_frame", "cr_frame", "ag_frame", "__context__",
     "__cause__", "__self__", "__func__", "__class__", "_getframe", "addaudithook",
@@ -1335,7 +1436,7 @@ _REMOTE_PY_FORBIDDEN_CALLS: frozenset[str] = frozenset({
     "globals", "locals", "vars", "getattr", "setattr", "delattr",
 })
 
-_JS_WS_OR_COMMENT = r"(?:\s|/\*[\s\S]*?\*/)"
+_JS_WS_OR_COMMENT = r"(?:\s|/\*[\s\S]*?\*/|//[^\n]*)"
 _REMOTE_JS_FORBIDDEN_RE = re.compile(
     r"(?:"
     r"\b(?:child_process|worker_threads|cluster|inspector|v8|dgram|tls|net|dns|http|https|http2|vm|perf_hooks|repl|tty|trace_events|diagnostics_channel|async_hooks|wasi)\b"
@@ -1506,7 +1607,9 @@ def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
     user_file = Path(launcher_dir) / "main.py"
     user_file.write_text(src, encoding="utf-8")
     allowed_mods_repr = repr(sorted(_REMOTE_PY_ALLOWED_MODULES))
-    preload_mods_repr = repr(_collect_requested_py_imports(src))
+    preload_mods = sorted(set(_REMOTE_PY_PRELOAD_MODULES) | set(_collect_requested_py_imports(src)))
+    preload_mods_repr = repr(preload_mods)
+    purge_mods_repr = repr(list(_REMOTE_PY_PURGE_MODULES))
     stripped_bi_repr = repr(list(_REMOTE_PY_STRIPPED_BUILTINS))
     wrapper_code = f'''def _make_audit(
     compiled,
@@ -1528,21 +1631,13 @@ def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
 
     user_src_norm = _norm(user_src_real)
     stdlib_norms = tuple(_norm(sr) for sr in stdlib_roots if sr)
-    blocked_exact = frozenset({{
-        "sys.addaudithook", "sys._getframe", "sys.settrace", "sys.setprofile",
-        "sys.excepthook", "sys.unraisablehook", "compile", "code.__new__",
-        "marshal.loads", "pickle.find_class",
+    allowed_exact = frozenset({{
+        "builtins.id",
+        "builtins.input",
+        "builtins.input/result",
+        "array.__new__",
+        "cpython.PyInterpreterState_Clear",
     }})
-    blocked_prefixes = (
-        "subprocess.", "socket.", "urllib.", "http.client.", "ctypes.",
-        "winreg.", "shutil.", "webbrowser.", "gc.", "sqlite3.", "glob.",
-        "pathlib.", "tempfile.", "tkinter.", "_tkinter.", "os.system", "os.popen",
-        "os.spawn", "os.exec", "os.fork", "os.posix_spawn", "os.startfile",
-        "os.chdir", "os.chmod", "os.chown", "os.link", "os.symlink", "os.remove",
-        "os.unlink", "os.rename", "os.mkdir", "os.rmdir", "os.listdir",
-        "os.scandir", "os.open", "os.putenv", "os.unsetenv", "os.truncate",
-        "os.ftruncate", "os.utime", "os.kill",
-    )
 
     def _is_site_pkg(p_norm: str) -> bool:
         return (
@@ -1570,9 +1665,9 @@ def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
             if not (args and args[0] is compiled):
                 _deny("blocked dynamic exec")
             return
-        if event in blocked_exact or event.startswith(blocked_prefixes):
-            _deny(f"blocked event {{event}}")
-        if event == "import" and args:
+        if event == "import":
+            if not args:
+                _deny("blocked empty import")
             mod_name = str(args[0] or "")
             top = mod_name.split(".", 1)[0]
             mod_file = str(args[1] or "") if len(args) > 1 and args[1] else ""
@@ -1580,7 +1675,10 @@ def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
                 _deny(f"blocked site-packages import {{mod_name}}")
             if top not in allowed_mods and top != "_strptime":
                 _deny(f"blocked import {{top}}")
-        if event == "open" and args:
+            return
+        if event == "open":
+            if not args:
+                _deny("blocked empty open")
             target = args[0]
             mode = str(args[1] if len(args) > 1 and args[1] is not None else "r")
             flags = args[2] if len(args) > 2 else 0
@@ -1600,8 +1698,39 @@ def _write_remote_python_wrapper(launcher_dir: str, src: str) -> Path:
             if _norm(real_p) == user_src_norm or _is_under_stdlib(real_p):
                 return
             _deny("blocked file open outside stdlib")
+            return
+        if event == "sys.setrecursionlimit":
+            if args and isinstance(args[0], int) and 50 <= args[0] <= 500:
+                return
+            _deny("blocked recursion limit outside [50, 500]")
+            return
+        if event in allowed_exact:
+            return
+        _deny(f"blocked event {{event}}")
 
     return _kw_audit, _deny
+
+
+def _make_safe_shims(_real_setrec, _real_getrec, _real_exit, _deny_fn):
+    def _safe_setrec(limit):
+        lim = int(limit)
+        if lim < 50 or lim > 500:
+            _deny_fn("blocked recursion limit outside [50, 500]")
+        _real_setrec(lim)
+
+    def _safe_getrec():
+        return _real_getrec()
+
+    def _safe_exit(code=0):
+        _real_exit(code)
+
+    def _blocked_io_open(*_a, **_kw):
+        _deny_fn("blocked io.open / io.FileIO")
+
+    def _blocked_op_reflect(*_a, **_kw):
+        _deny_fn("blocked operator reflection helper")
+
+    return _safe_setrec, _safe_getrec, _safe_exit, _blocked_io_open, _blocked_op_reflect
 
 
 def _boot():
@@ -1614,6 +1743,7 @@ def _boot():
 
     allowed_mods = frozenset({allowed_mods_repr})
     preload_mods = {preload_mods_repr}
+    purge_mods = {purge_mods_repr}
     stripped_bi = {stripped_bi_repr}
     sep = _os.sep
     is_nt = _os.name == "nt"
@@ -1649,14 +1779,17 @@ def _boot():
     with open(user_src_real, "r", encoding="utf-8") as fh:
         code_str = fh.read()
     code_obj = compile(code_str, "main.py", "exec")
+    _stderr_write = _sys.stderr.write
+    _stderr_flush = _sys.stderr.flush
+    _sys_exit = _sys.exit
     audit_fn, deny_fn = _make_audit(
         code_obj,
         user_src_real,
         stdlib_roots,
         allowed_mods,
         {_SANDBOX_VIOLATION_MARKER!r},
-        _sys.stderr.write,
-        _sys.stderr.flush,
+        _stderr_write,
+        _stderr_flush,
         _os.path.realpath,
         _os.path.abspath,
         _os.fsdecode,
@@ -1673,11 +1806,12 @@ def _boot():
         except Exception:
             pass
 
-    def _safe_setrec(limit, _s=_sys, _d=deny_fn):
-        lim = int(limit)
-        if lim < 50 or lim > 500:
-            _d("blocked recursion limit outside [50, 500]")
-        _s.setrecursionlimit(lim)
+    _safe_setrec, _safe_getrec, _safe_exit, _blocked_io_open, _blocked_op_reflect = _make_safe_shims(
+        _sys.setrecursionlimit,
+        _sys.getrecursionlimit,
+        _sys.exit,
+        deny_fn,
+    )
 
     safe_sys = _types.SimpleNamespace(
         stdin=_sys.stdin,
@@ -1691,13 +1825,10 @@ def _boot():
         byteorder=_sys.byteorder,
         platform=_sys.platform,
         argv=["main.py"],
-        getrecursionlimit=_sys.getrecursionlimit,
+        getrecursionlimit=_safe_getrec,
         setrecursionlimit=_safe_setrec,
-        exit=_sys.exit,
+        exit=_safe_exit,
     )
-
-    def _blocked_io_open(*_a, _d=deny_fn, **_kw):
-        _d("blocked io.open / io.FileIO")
 
     safe_io = _types.SimpleNamespace(
         StringIO=_io.StringIO,
@@ -1707,9 +1838,6 @@ def _boot():
         FileIO=_blocked_io_open,
         open_code=_blocked_io_open,
     )
-
-    def _blocked_op_reflect(*_a, _d=deny_fn, **_kw):
-        _d("blocked operator reflection helper")
 
     _op_ns = {{
         k: v for k, v in vars(_operator).items()
@@ -1778,15 +1906,30 @@ def _boot():
     safe_bi["__import__"] = safe_import_fn
 
     exec_fn = _bi.exec
+    _type_fn = _bi.type
+    _str_fn = _bi.str
+    _isinstance_fn = _bi.isinstance
+    _SystemExit = _bi.SystemExit
     _sys.setrecursionlimit(500)
     if hasattr(_sys, "set_int_max_str_digits"):
         _sys.set_int_max_str_digits(4300)
+    for _pm in purge_mods:
+        _sys.modules.pop(_pm, None)
     _sys.meta_path.insert(0, meta_finder)
     _sys.addaudithook(audit_fn)
     ns = {{"__name__": "__main__", "__file__": "main.py", "__builtins__": safe_bi}}
-    del _bi, _io, _operator, _op_ns, _os, _sys, _types, fh, code_str, user_src_real, stdlib_roots, write_flags_mask, audit_fn, deny_fn, safe_bi, preloaded, preload_mods, stripped_bi, safe_import_fn, meta_finder, safe_sys, safe_io, safe_operator, real_import, allowed_mods
+    del _bi, _io, _operator, _op_ns, _os, _sys, _types, fh, code_str, user_src_real, stdlib_roots, write_flags_mask, audit_fn, deny_fn, safe_bi, preloaded, preload_mods, purge_mods, stripped_bi, safe_import_fn, meta_finder, safe_sys, safe_io, safe_operator, real_import, allowed_mods, _safe_setrec, _safe_getrec, _safe_exit, _blocked_io_open, _blocked_op_reflect
     globals().clear()
-    exec_fn(code_obj, ns, ns)
+    try:
+        exec_fn(code_obj, ns, ns)
+    except BaseException as _exc:
+        if _isinstance_fn(_exc, _SystemExit):
+            raise
+        _ename = _type_fn(_exc).__name__
+        _emsg = _str_fn(_exc)
+        _stderr_write(f"{{_ename}}: {{_emsg}}\\n" if _emsg else f"{{_ename}}\\n")
+        _stderr_flush()
+        _sys_exit(1)
 
 
 _boot()
@@ -1799,10 +1942,19 @@ _boot()
 def _write_remote_node_sandbox_files(launcher_dir: str, src: str, ext: str) -> tuple[Path, Path]:
     src_path = Path(launcher_dir) / f"main{ext}"
     src_path.write_text(src, encoding="utf-8")
+    exact_main_json = json.dumps(str(src_path.resolve()))
     guard_code = f'''"use strict";
 const Module = require("module");
 const realFs = require("fs");
+const realPath = require("path");
 const MARKER = {_SANDBOX_VIOLATION_MARKER!r};
+const EXACT_MAIN_PATH = realPath.resolve({exact_main_json});
+const IS_WIN = process.platform === "win32";
+const normPath = (p) => {{
+  const resolved = realPath.resolve(String(p || ""));
+  return IS_WIN ? resolved.toLowerCase() : resolved;
+}};
+const EXACT_MAIN_NORM = normPath(EXACT_MAIN_PATH);
 
 function deny(msg) {{
   process.stderr.write(MARKER + ": " + msg + "\\n");
@@ -1827,30 +1979,91 @@ const blockedModules = new Set([
   "trace_events", "wasi", "readline", "readline/promises",
 ]);
 
-for (const modName of ["net", "tls", "http", "https", "http2", "dgram", "dns"]) {{
+function patchProtoMethods(proto, label, methods) {{
+  if (!proto) return;
+  for (const fn of methods) {{
+    if (typeof proto[fn] === "function") {{
+      try {{
+        proto[fn] = () => deny("blocked " + label + "." + fn);
+      }} catch {{}}
+    }}
+  }}
+}}
+
+const netBlockedFns = [
+  "connect", "createConnection", "request", "get", "createSocket",
+  "lookup", "lookupService", "resolve", "resolve4", "resolve6",
+  "resolveAny", "resolveCaa", "resolveCname", "resolveMx", "resolveNaptr",
+  "resolveNs", "resolvePtr", "resolveSoa", "resolveSrv", "resolveTxt",
+  "reverse", "setServers", "createServer", "createSecureServer",
+];
+for (const modName of ["net", "tls", "http", "https", "http2", "dgram", "dns", "dns/promises"]) {{
   try {{
     const m = require(modName);
-    for (const fn of ["connect", "createConnection", "request", "get", "createSocket", "lookup", "resolve", "createServer"]) {{
+    for (const fn of netBlockedFns) {{
       if (typeof m[fn] === "function") {{
-        m[fn] = () => deny("blocked network API " + modName + "." + fn);
+        try {{
+          m[fn] = () => deny("blocked network API " + modName + "." + fn);
+        }} catch {{}}
       }}
     }}
-    if (m.Socket && m.Socket.prototype) {{
-      m.Socket.prototype.connect = () => deny("blocked net.Socket.connect");
+    if (modName === "net" && m.Socket && m.Socket.prototype) {{
+      patchProtoMethods(m.Socket.prototype, "net.Socket.prototype", ["connect"]);
+    }}
+    if (modName === "dgram" && m.Socket && m.Socket.prototype) {{
+      patchProtoMethods(m.Socket.prototype, "dgram.Socket.prototype", ["bind", "send", "connect"]);
+    }}
+    if (modName === "http" && m.ClientRequest && m.ClientRequest.prototype) {{
+      patchProtoMethods(m.ClientRequest.prototype, "http.ClientRequest.prototype", ["end", "write", "flushHeaders"]);
+    }}
+    if (modName === "tls" && m.TLSSocket && m.TLSSocket.prototype) {{
+      patchProtoMethods(m.TLSSocket.prototype, "tls.TLSSocket.prototype", ["connect", "renegotiate"]);
+    }}
+    if ((modName === "dns" || modName === "dns/promises") && m.Resolver && m.Resolver.prototype) {{
+      patchProtoMethods(m.Resolver.prototype, modName + ".Resolver.prototype", [
+        "resolve", "resolve4", "resolve6", "resolveAny", "resolveCname",
+        "resolveMx", "resolveNaptr", "resolveNs", "resolvePtr", "resolveSoa",
+        "resolveSrv", "resolveTxt", "reverse", "setServers",
+      ]);
+    }}
+  }} catch {{}}
+}}
+for (const modName of ["fs/promises", "os"]) {{
+  try {{
+    const m = require(modName);
+    for (const k of Object.keys(m)) {{
+      if (typeof m[k] === "function") {{
+        try {{
+          m[k] = () => deny("blocked API " + modName + "." + k);
+        }} catch {{}}
+      }}
     }}
   }} catch {{}}
 }}
 
 const origLoad = Module._load;
-Module._load = function kwGuardedLoad(request, parent, isMain) {{
-  if (isMain) return origLoad.apply(this, arguments);
+let mainLoaded = false;
+function kwGuardedLoad(request, parent, isMain) {{
+  if (isMain && !mainLoaded && parent == null && typeof request === "string") {{
+    let reqNorm = "";
+    try {{ reqNorm = normPath(request); }} catch {{ reqNorm = ""; }}
+    if (reqNorm === EXACT_MAIN_NORM) {{
+      mainLoaded = true;
+      return origLoad.apply(this, arguments);
+    }}
+  }}
   const norm = String(request || "").replace(/^node:/, "");
   if (norm === "fs") return safeFs;
   if (blockedModules.has(norm) || norm.startsWith("internal/") || !allowedModules.has(norm)) {{
     deny("blocked module " + norm);
   }}
   return origLoad.apply(this, arguments);
-}};
+}}
+Object.defineProperty(Module, "_load", {{
+  value: kwGuardedLoad,
+  writable: false,
+  configurable: false,
+}});
 
 const SAFE_FS_SYM = Symbol.for("__kw_safe_fs__");
 Object.defineProperty(globalThis, SAFE_FS_SYM, {{
@@ -1860,32 +2073,49 @@ Object.defineProperty(globalThis, SAFE_FS_SYM, {{
   configurable: false,
 }});
 
-if (typeof Module.registerHooks === "function") {{
-  try {{
-    Module.registerHooks({{
-      resolve(specifier, context, nextResolve) {{
-        if (!context || !context.parentURL) {{
-          return nextResolve(specifier, context);
-        }}
-        const norm = String(specifier || "").replace(/^node:/, "");
-        if (norm === "fs") {{
-          return {{ url: "kw-safe-fs:fs", format: "module", shortCircuit: true }};
-        }}
-        if (blockedModules.has(norm) || norm.startsWith("internal/") || !allowedModules.has(norm)) {{
-          deny("blocked ESM import " + norm);
-        }}
+if (typeof Module.registerHooks !== "function") {{
+  deny("Module.registerHooks unavailable; fail-closed");
+}}
+try {{
+  Module.registerHooks({{
+    resolve(specifier, context, nextResolve) {{
+      if (!context || !context.parentURL) {{
         return nextResolve(specifier, context);
-      }},
-      load(url, context, nextLoad) {{
-        if (url === "kw-safe-fs:fs") {{
-          return {{
-            format: "module",
-            shortCircuit: true,
-            source: "const _sfs = globalThis[Symbol.for('__kw_safe_fs__')]; export const readFileSync = _sfs.readFileSync; export default _sfs;",
-          }};
-        }}
-        return nextLoad(url, context);
-      }},
+      }}
+      const norm = String(specifier || "").replace(/^node:/, "");
+      if (norm === "fs") {{
+        return {{ url: "kw-safe-fs:fs", format: "module", shortCircuit: true }};
+      }}
+      if (blockedModules.has(norm) || norm.startsWith("internal/") || !allowedModules.has(norm)) {{
+        deny("blocked ESM import " + norm);
+      }}
+      return nextResolve(specifier, context);
+    }},
+    load(url, context, nextLoad) {{
+      if (url === "kw-safe-fs:fs") {{
+        return {{
+          format: "module",
+          shortCircuit: true,
+          source: "const _sfs = globalThis[Symbol.for('__kw_safe_fs__')]; export const readFileSync = _sfs.readFileSync; export default _sfs;",
+        }};
+      }}
+      return nextLoad(url, context);
+    }},
+  }});
+}} catch (err) {{
+  deny("Module.registerHooks failed: " + (err && err.message ? err.message : String(err)));
+}}
+Object.defineProperty(Module, "registerHooks", {{
+  value: () => deny("blocked Module.registerHooks"),
+  writable: false,
+  configurable: false,
+}});
+if ("register" in Module) {{
+  try {{
+    Object.defineProperty(Module, "register", {{
+      value: () => deny("blocked Module.register"),
+      writable: false,
+      configurable: false,
     }});
   }} catch {{}}
 }}
@@ -1979,12 +2209,14 @@ def _run_remote_sql_sandbox(sql_code: str, setup_sql: str = "", t0: float = 0.0)
             cur.execute(stmt)
             if cur.description:
                 cols = [d[0] for d in cur.description]
-                fetched = cur.fetchmany(50)
-                last_rows = [dict(zip(cols, r)) for r in fetched]
+                last_rows, fetched, truncated = _collect_bounded_sql_rows(cur, cols, max_rows=50)
                 header = " | ".join(cols)
                 sep = "-+-".join("-" * max(4, len(c)) for c in cols)
                 body = "\n".join(" | ".join(str(v) for v in r) for r in fetched)
-                out_blocks.append(f"{header}\n{sep}\n{body}" if fetched else f"{header}\n(查询成功，返回 0 行)")
+                block = f"{header}\n{sep}\n{body}" if fetched else f"{header}\n(查询成功，返回 0 行)"
+                if truncated:
+                    block += "\n(结果已按安全配额截断)"
+                out_blocks.append(block)
             else:
                 out_blocks.append(f"语句执行成功（影响行数: {max(0, cur.rowcount)}）")
         conn.commit()
@@ -1995,7 +2227,7 @@ def _run_remote_sql_sandbox(sql_code: str, setup_sql: str = "", t0: float = 0.0)
             "runtime_version": f"SQLite {sqlite3.sqlite_version}",
             "sandbox_mode": "remote_hardened",
             "exit_code": 0,
-            "stdout": "\n\n".join(out_blocks)[:4096],
+            "stdout": _truncate_utf8("\n\n".join(out_blocks)[:_SQL_MAX_REMOTE_STDOUT_CHARS], _SQL_MAX_REMOTE_STDOUT_CHARS),
             "stderr": "",
             "sql_rows": last_rows,
             "duration_ms": int((time.perf_counter() - t0) * 1000),

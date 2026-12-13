@@ -196,8 +196,8 @@ export class GraphController {
      <p class="muted" id="graphEmptyDesc" style="font-size:13px;margin:6px 0 14px;line-height:1.65">
       ${
        isMob
-        ? '开始学习知识点或写下带双链 [[...]] 的笔记后，这里会自动长出属于你的知识关联与脉络树。'
-        : '知识网默认只聚焦你已学过、正在学和自己写下的笔记关联；开始学习或创建笔记后，这里会自动生长。'
+        ? '给笔记添加 #Tag 或开始学习知识点后，这里会自动长出属于你的知识关联与脉络树。'
+        : '知识网以笔记 #Tag 与在学知识点为核心（未打 Tag 的测试/杂记不会污染图谱）；添加 #Tag 或开始学习后自动生长。'
       }
      </p>
      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
@@ -2682,6 +2682,47 @@ export class GraphController {
      }
     </div>
     <div class="divider"></div>
+    <div class="row-between" style="margin-bottom:6px">
+     <span class="tiny">挂载笔记 (${Array.isArray(node.linked_notes) ? node.linked_notes.length : node.note_path ? 1 : 0})</span>
+     <button type="button" class="btn sm ghost" id="btnNewTaggedNote" title="新建一篇自动附带此知识 #Tag 的笔记">+ 新建此 Tag 笔记</button>
+    </div>
+    <div class="kw-drawer-note-list">
+     ${(() => {
+      const list = Array.isArray(node.linked_notes) && node.linked_notes.length
+       ? node.linked_notes
+       : node.note_path
+       ? [{ path: node.note_path, title: node.note_path.split('/').pop().replace(/\.md$/i, '') }]
+       : [];
+      if (!list.length) return `<div class="tiny" style="margin-bottom:8px">尚未挂载笔记；在任意笔记顶部添加 #${esc(node.name)} 即可关联多篇笔记。</div>`;
+      return list
+       .map(
+        (ln) => `<button type="button" class="kw-drawer-note-row" data-open-linked-note="${esc(ln.path)}" title="${esc(ln.path)}">
+          <span class="kw-dn-title">${esc(ln.title || ln.path)}</span>
+          <span class="tiny mono">打开 →</span>
+         </button>`
+       )
+       .join('');
+     })()}
+    </div>
+    ${(() => {
+     const mls = Array.isArray(node.linked_lessons) ? node.linked_lessons : [];
+     if (!mls.length) return '';
+     return `<div class="divider"></div>
+      <div class="row-between" style="margin-bottom:6px">
+       <span class="tiny">关联网课 (${mls.length})</span>
+      </div>
+      <div class="kw-drawer-note-list">
+       ${mls
+        .map(
+         (ml) => `<button type="button" class="kw-drawer-note-row" data-open-linked-lesson="${esc(ml.id)}" title="${esc(ml.title)}">
+           <span class="kw-dn-title">${esc(ml.title)}${ml.progress_pct ? ` · ${ml.progress_pct}%` : ''}</span>
+           <span class="tiny">听课 →</span>
+          </button>`
+        )
+        .join('')}
+      </div>`;
+    })()}
+    <div class="divider"></div>
     <div class="tiny" style="margin-bottom:6px">关联脉络 (${rels.length})</div>
     ${
      rels.length
@@ -2747,6 +2788,34 @@ export class GraphController {
   };
   drawer.querySelector('#btnDrawerSourceNote')?.addEventListener('click', () => {
    if (node.note_path) this.app.openNoteByPath(node.note_path);
+  });
+  drawer.querySelectorAll('[data-open-linked-note]').forEach((btn) => {
+   btn.addEventListener('click', () => {
+    const p = btn.dataset.openLinkedNote;
+    if (p) this.app.openNoteByPath(p);
+   });
+  });
+  drawer.querySelectorAll('[data-open-linked-lesson]').forEach((btn) => {
+   btn.addEventListener('click', () => {
+    const lid = btn.dataset.openLinkedLesson;
+    if (lid) this.app?.switchView?.('media', lid);
+   });
+  });
+  drawer.querySelector('#btnNewTaggedNote')?.addEventListener('click', async () => {
+   const tagVal = node.subject && node.subject !== '通用' ? `${node.subject}/${node.name}` : node.name;
+   try {
+    const created = await api.post('/api/notes/create', {
+     title: `${node.name} 笔记`,
+     folder: node.subject && node.subject !== '通用' ? node.subject : '',
+     body: `# ${node.name}\n\n`,
+     frontmatter: { tags: [tagVal], subject: node.subject || '' },
+    });
+    toast(`已创建带 #${tagVal} 标签的笔记`, '✓');
+    await this.reloadData();
+    if (created?.path) this.app.openNoteByPath(created.path);
+   } catch (e) {
+    toast(e?.message || '新建标签笔记失败', '✕');
+   }
   });
   const applyManualOverride = async ({ mastery, status = null, source = 'graph_drawer_button', reason = '', labelText = '' }) => {
    const prevSt = node.status;
@@ -3312,7 +3381,9 @@ export class GraphController {
     [
      { value: 'refresh', icon: ICONS.refresh, label: '刷新知识网视图', sub: '重新载入最新概念节点与布局' },
      { value: 'pairs', icon: ICONS.modeFeynman, label: '易混概念成对辨析', sub: '挑出相近易混淆的知识点两两对比边界' },
-     { value: 'sync', icon: ICONS.refresh, label: '同步笔记与资料库', sub: '从现有笔记与参考资料自动抽取概念与关联' },
+     { value: 'curate', icon: ICONS.sparkles, label: 'AI 整理知识网（提案入草稿箱）', sub: '按脏社区常量窗口查重合并、补连边并经 DAG 护栏检验' },
+     { value: 'health', icon: ICONS.tune, label: '图谱健康体检', sub: '检查悬空笔记、孤立率、环路与近似重复 Tag' },
+     { value: 'sync', icon: ICONS.refresh, label: '同步带 Tag 笔记并清幽灵', sub: '同步全部 #Tag 笔记并回收已删笔记残留节点' },
      { value: 'pyramid', icon: ICONS.navLearn, label: '更新分层摘要', sub: '重新计算学科聚类与主题概括' },
      { value: 'fit', icon: ICONS.expandWin, label: '适应画布视野', sub: '缩放并居中显示当前全部节点' },
     ],
@@ -3323,6 +3394,8 @@ export class GraphController {
       this.fitCamera();
       toast(`已刷新知识网（${this.nodes.length} 个节点）`, '✓', 1800);
      } else if (act === 'pairs') this.openConfusablePairsModal();
+     else if (act === 'curate') await this.openCurateGraphModal();
+     else if (act === 'health') await this.openGraphHealthModal();
      else if (act === 'sync') this.root.querySelector('#btnSyncGraphSources')?.click();
      else if (act === 'pyramid') this.root.querySelector('#btnBuildPyramid')?.click();
      else if (act === 'fit') this.fitCamera();
@@ -3556,6 +3629,192 @@ export class GraphController {
        })
        .catch(() => {});
       toast('已加入待确认对比复习卡草稿箱', '✓');
+     };
+    });
+   },
+  });
+ }
+
+ async openCurateGraphModal() {
+  if (isMobileUnconfigured()) {
+   toast('手机离线模式暂不支持服务端 AI 知识网整理，请连接电脑端使用', '!');
+   return;
+  }
+  toast('AI 正在按脏社区常量窗口扫描知识网…', '✓');
+  let res;
+  try {
+   res = await api.post('/api/graph/curate', { stage_to_drafts: true });
+  } catch (e) {
+   toast(e?.message || '整理知识网失败', '✕');
+   return;
+  }
+  const ops = res?.ops || [];
+  const draft = res?.draft || null;
+  openModal({
+   title: 'AI 知识网局域整理提案',
+   width: 580,
+   bodyHTML: `
+    <div style="display:grid;gap:12px">
+     <div class="tiny">已扫描 ${Number(res?.communities_scanned || 0)} 个活跃社区（常量窗口 + DAG 无环与度数硬护栏），产出 <b>${ops.length}</b> 项整理建议${draft ? '（已暂存草稿箱）' : ''}：</div>
+     ${
+      ops.length
+       ? `<div style="display:grid;gap:8px;max-height:44vh;overflow-y:auto">
+          ${ops
+           .map(
+            (op) => `<div class="card" style="padding:10px 12px">
+             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="chip accent">${esc(op.op === 'merge_tags' ? '合并同义 Tag' : op.op === 'add_link' ? '补充有向关系' : op.op === 'retype_link' ? '修正边类型' : '修剪旧边')}</span>
+              <b style="font-size:13px">${esc(op.op === 'merge_tags' ? `${op.drop_name} → ${op.keep_name}` : op.op === 'add_link' ? `${op.src_name} → ${REL_LABEL[op.type] || op.type} → ${op.dst_name}` : op.link_id || '')}</b>
+             </div>
+             <div class="tiny" style="margin-top:4px">${esc(op.reason || '')}</div>
+            </div>`
+           )
+           .join('')}
+         </div>`
+       : `<div class="tiny" style="padding:14px;border:1px dashed var(--line);border-radius:var(--radius-sm)">当前知识网结构干净，暂未发现需要合并的同义 Tag 或缺失关键边。</div>`
+     }
+    </div>
+   `,
+   footHTML: `
+    <button type="button" class="btn" id="btnCloseCurateModal">稍后在草稿箱审阅</button>
+    ${draft ? `<button type="button" class="btn primary" id="btnApplyCurateNow">立即批准并执行全部 (${ops.length})</button>` : ''}
+   `,
+   onMount: (mRoot, close) => {
+    mRoot.querySelector('#btnCloseCurateModal').onclick = close;
+    mRoot.querySelector('#btnApplyCurateNow')?.addEventListener('click', async () => {
+     try {
+      const done = await api.post(`/api/learn/drafts/${encodeURIComponent(draft.id)}/commit`, {});
+      close();
+      await this.reloadData();
+      window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+      toast(`已应用 ${done?.committed?.applied_count ?? ops.length} 项知识网整理提案`, '✓');
+     } catch (e) {
+      toast(e?.message || '执行整理提案失败', '✕');
+     }
+    });
+   },
+  });
+ }
+
+ async openGraphHealthModal() {
+  if (isMobileUnconfigured()) {
+   toast('请连接电脑端查看图谱健康体检', '!');
+   return;
+  }
+  let h;
+  try {
+   h = await api.get('/api/graph/health');
+  } catch (e) {
+   toast(e?.message || '获取图谱体检失败', '✕');
+   return;
+  }
+  const dups = h?.duplicate_candidates || [];
+  const coarseList = h?.coarse_concepts || [];
+  openModal({
+   title: '知识网健康度体检',
+   width: 580,
+   bodyHTML: `
+    <div style="display:grid;gap:12px">
+     <div style="display:grid;grid-template-columns:repeat(4, 1fr);gap:8px">
+      <div class="card" style="padding:10px;text-align:center"><div class="tiny">健康评分</div><b class="mono kw-num" style="font-size:20px">${Number(h?.score ?? 100)}</b></div>
+      <div class="card" style="padding:10px;text-align:center"><div class="tiny">悬空笔记</div><b class="mono kw-num" style="font-size:20px">${Number(h?.dangling_count ?? 0)}</b></div>
+      <div class="card" style="padding:10px;text-align:center"><div class="tiny">先修环路</div><b class="mono kw-num" style="font-size:20px">${Number(h?.prereq_cycle_count ?? 0)}</b></div>
+      <div class="card" style="padding:10px;text-align:center"><div class="tiny">宽泛章节</div><b class="mono kw-num" style="font-size:20px">${Number(h?.coarse_count ?? 0)}</b></div>
+     </div>
+     <div class="tiny">概念总数 ${Number(h?.total_concepts ?? 0)} · 连边 ${Number(h?.total_links ?? 0)} · 笔记-Tag 绑定 ${Number(h?.total_note_bindings ?? 0)} · 孤立节点 ${Number(h?.isolated_count ?? 0)}（${Math.round(Number(h?.isolated_ratio ?? 0) * 100)}%）</div>
+     ${
+      coarseList.length
+       ? `<div>
+          <div class="tiny" style="margin-bottom:6px">偏宽泛章节/课程级节点（${coarseList.length} 个 · 建议拆细为原子知识点链）</div>
+          <div style="display:grid;gap:6px;max-height:22vh;overflow-y:auto">
+           ${coarseList
+            .map(
+             (c, idx) => `<div class="card" style="padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <div style="min-width:0">
+               <b style="font-size:12.5px">${esc(c.name)}</b>
+               <div class="tiny">${esc(c.reason || '')}</div>
+              </div>
+              <button type="button" class="btn sm" data-health-decompose="${idx}">拆细为小知识点</button>
+             </div>`
+            )
+            .join('')}
+          </div>
+         </div>`
+       : ''
+     }
+     ${
+      dups.length
+       ? `<div>
+          <div class="tiny" style="margin-bottom:6px">疑似同义分裂 Tag（${dups.length} 组）</div>
+          <div style="display:grid;gap:6px;max-height:24vh;overflow-y:auto">
+           ${dups
+            .map(
+             (d, idx) => `<div class="card" style="padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <div style="min-width:0">
+               <b style="font-size:12.5px">${esc(d.drop_name)} → ${esc(d.keep_name)}</b>
+               <div class="tiny">${esc(d.reason || '')}</div>
+              </div>
+              <button type="button" class="btn sm" data-health-merge="${idx}">合并</button>
+             </div>`
+            )
+            .join('')}
+          </div>
+         </div>`
+       : `<div class="tiny">未检测到同义分裂 Tag，整体结构健康。</div>`
+     }
+    </div>
+   `,
+   footHTML: `
+    ${h?.dangling_count ? `<button type="button" class="btn" id="btnHealthCleanDangling">一键清理悬空路径</button>` : ''}
+    <button type="button" class="btn primary" id="btnCloseHealthModal">关闭</button>
+   `,
+   onMount: (mRoot, close) => {
+    mRoot.querySelector('#btnCloseHealthModal').onclick = close;
+    mRoot.querySelector('#btnHealthCleanDangling')?.addEventListener('click', async () => {
+     await api.post('/api/graph/sync-sources', {});
+     close();
+     await this.reloadData();
+     toast('已清理悬空笔记并刷新知识网', '✓');
+    });
+    mRoot.querySelectorAll('[data-health-decompose]').forEach((b) => {
+     b.onclick = async () => {
+      const c = coarseList[Number(b.dataset.healthDecompose)];
+      if (!c) return;
+      b.disabled = true;
+      b.textContent = '拆细中…';
+      try {
+       const res = await api.post('/api/learn/learning-paths/customize', {
+        concept_id: c.id,
+        topic: c.name,
+        mode: 'decompose',
+        replace_coarse: true,
+        preview_only: false,
+       });
+       b.textContent = '已拆细 ✓';
+       await this.reloadData();
+       toast(`已将「${c.name}」拆细为 ${res?.path?.length || 0} 个原子知识点`, '✓');
+      } catch (e) {
+       b.disabled = false;
+       b.textContent = '拆细为小知识点';
+       toast(e?.message || '拆细失败', '✕');
+      }
+     };
+    });
+    mRoot.querySelectorAll('[data-health-merge]').forEach((b) => {
+     b.onclick = async () => {
+      const d = dups[Number(b.dataset.healthMerge)];
+      if (!d) return;
+      try {
+       await api.post('/api/graph/patches/apply', {
+        ops: [{ op: 'merge_tags', keep_id: d.keep_id, drop_id: d.drop_id, reason: d.reason }],
+       });
+       b.disabled = true;
+       b.textContent = '已合并 ✓';
+       await this.reloadData();
+       toast(`已合并「${d.drop_name}」至「${d.keep_name}」并同步笔记标签`, '✓');
+      } catch (e) {
+       toast(e?.message || '合并失败', '✕');
+      }
      };
     });
    },

@@ -48,9 +48,9 @@ BACKFILL_SETTING_KEY = "embed_backfill_queue"
 KB_FIELDS = ("name", "description", "allow_cloud", "contextual", "chunk_size", "meta")
 
 # ------------------------------------------------------------------ 提示词
-CONTEXT_SYSTEM = """你是文档检索助手。下面是一份完整文档，之后用户会给出其中的一个片段。
-请用一句简短的中文（不超过 60 字）说明该片段在全文中的上下文（属于哪一部分、讨论什么主题），
-以便提升该片段的检索效果。只输出这一句话，不要解释、不要复述片段。
+CONTEXT_SYSTEM = """你是文档检索上下文化助手（Anthropic Contextual Retrieval 范式）。下面是一份完整文档，之后用户会给出其中的一个片段。
+请用一句简短准确的中文（不超过 65 字）定位该片段在全文中的所属章节、核心概念、适用前提或对象，
+以便显著提升检索命中率。保留关键专业术语与符号名，只输出这一句话，不要复述片段原文。
 
 文档标题：{title}
 <document>
@@ -60,9 +60,14 @@ CONTEXT_SYSTEM = """你是文档检索助手。下面是一份完整文档，之
 CONTEXT_USER = """<chunk>
 {chunk}
 </chunk>
-请给出该片段的上下文说明（一句话）："""
+请给出该片段的上下文定位说明（一句话）："""
 
-RERANK_PROMPT = """你是检索结果重排器。请判断每个候选片段对回答问题的相关程度，打 0-10 分（10=直接回答问题，0=完全无关）。
+RERANK_PROMPT = """你是多源学习资料检索重排器。请评估每个候选片段对回答问题的实际证据价值，打 0–10 分：
+- 9–10：直接给出定义、定理、公式推导、边界前提或明确反例；
+- 6–8：提供直接相关的对比、例题或关键背景；
+- 3–5：仅弱相关或只提及概念名；
+- 0–2：与问题无关。
+注意：包含与问题冲突观点的片段同样具有高核查价值（应保留 ≥7 分以便指出偏差）。
 只输出 JSON：{{"scores": [{{"index": 片段编号, "score": 分数}}]}}
 
 问题：{query}
@@ -70,7 +75,15 @@ RERANK_PROMPT = """你是检索结果重排器。请判断每个候选片段对�
 候选片段：
 {passages}"""
 
-_QUESTION_WORDS = re.compile(r"什么是|是什么|为什么|怎么样|怎么|如何|请问|哪些|(?:吗|呢|吧)(?=$|[\s？?。！!，,])")
+_QUESTION_WORDS = re.compile(
+    r"什么是|是什么|为什么|怎么样|怎么|如何|请问|哪些|结合我的笔记和教材|结合教材|结合我的笔记|根据史料|根据论文库|根据教材|根据我的笔记|"
+    r"确认一下|说明|带来了|另外|顺便|讲讲|一下|到底|多少|有什么|干嘛|(?:吗|呢|吧|的|了|和|与|在|是)(?=$|[\s？?。！!，,、])"
+)
+_ZH_STOP_BIGRAMS = frozenset({
+    "什么", "怎么", "如何", "请问", "一下", "另外", "顺便", "讲讲", "结合", "根据",
+    "我的", "笔记", "教材", "资料", "到底", "多少", "带来", "说明", "确认", "关于",
+    "可以", "没有", "为什么", "是不是", "这个", "那个", "以及", "还是", "或者", "因为",
+})
 
 
 # ------------------------------------------------------------------ 离线模拟输出
@@ -114,13 +127,8 @@ register_mock("rerank", _mock_rerank)
 
 # ------------------------------------------------------------------ 内部工具
 def _is_cloud(model: dict | None) -> bool:
-    """模型是否为云端（非 mock 且非 localhost）。"""
-    if not model:
-        return False
-    if model.get("provider") == "mock":
-        return False
-    url = model.get("base_url") or ""
-    return not ("localhost" in url or "127.0.0.1" in url or "[::1]" in url)
+    """模型是否为云端（统一委托给 providers.registry.is_cloud_model 单一真值）。"""
+    return is_cloud_model(model)
 
 
 def _placeholders(n: int) -> str:
@@ -972,23 +980,38 @@ def local_rerank_score(query: str, text: str, *, title: str = "", context: str =
     meta_text = f"{title} {context}".strip()
     meta_cov = ingest.overlap_ratio(q, meta_text) if meta_text else 0.0
 
-    # 提取去虚词后的中英核心词，计算词级覆盖率（弥补纯 n-gram 对长句稀释放大的不足）
+    # 提取去虚词后的中英核心词（对无空格中文长句切分 2-3 字实词片段，避免整句当单一词导致零命中）
     q_clean = _QUESTION_WORDS.sub(" ", q).strip().lower()
-    terms = [t for t in re.findall(r"[a-z0-9_+#.-]{2,}|[\u4e00-\u9fff]{2,}", q_clean) if len(t) >= 2]
+    raw_en = [t for t in re.findall(r"[a-z0-9_+#.-]{2,}", q_clean) if len(t) >= 2]
+    raw_zh_segs = re.findall(r"[\u4e00-\u9fff]{2,}", q_clean)
+    zh_terms: list[str] = []
+    for seg in raw_zh_segs:
+        if len(seg) <= 4:
+            if seg not in _ZH_STOP_BIGRAMS:
+                zh_terms.append(seg)
+        if len(seg) >= 3:
+            for i in range(len(seg) - 1):
+                bg = seg[i:i + 2]
+                if bg not in _ZH_STOP_BIGRAMS:
+                    zh_terms.append(bg)
+    terms = list(dict.fromkeys([*raw_en, *zh_terms]))
     body_low = body.lower()
     meta_low = meta_text.lower()
     term_hit_ratio = 0.0
     exact_phrase_bonus = 0.0
     if terms:
         hits = sum(1.0 if t in body_low else (0.85 if t in meta_low else 0.0) for t in terms)
-        term_hit_ratio = hits / len(terms)
-        # 完整查询核心短语直击正文或标题给额外精确奖励
+        # 长问句中命中 >= 2 个核心实词即代表强相关，用有效分母防被冗余追问稀释
+        eff_denom = max(1, min(len(terms), 6))
+        term_hit_ratio = min(1.0, hits / eff_denom)
         if len(q_clean) >= 3 and (q_clean in body_low or q_clean in meta_low):
-            exact_phrase_bonus = 0.14
-        elif len(terms) >= 2 and all((t in body_low or t in meta_low) for t in terms[:3]):
-            exact_phrase_bonus = 0.08
+            exact_phrase_bonus = 0.16
+        elif hits >= 2.0:
+            exact_phrase_bonus = 0.12
+        elif hits >= 1.0 and any(len(t) >= 3 and (t in body_low or t in meta_low) for t in raw_en):
+            exact_phrase_bonus = 0.18
 
-    blended = 0.45 * base_cov + 0.30 * term_hit_ratio + 0.25 * meta_cov + exact_phrase_bonus
+    blended = 0.35 * base_cov + 0.42 * term_hit_ratio + 0.23 * meta_cov + exact_phrase_bonus
     return round(min(10.0, max(0.0, 10.0 * blended)), 2)
 
 

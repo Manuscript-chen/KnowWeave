@@ -1,0 +1,113 @@
+{
+  "suite_id": "core_contracts",
+  "name": "基础契约与工程底线集",
+  "split": "contract",
+  "description": "离线确定性工程底线校验：静态前缀 KV Cache 零漂移、T1-T5 槽位隔离、分步白板融合与色板一致性、中英提示词对等、前置链护栏与隐私隔离。",
+  "cases": [
+    {
+      "id": "CC-01",
+      "category": "kv_cache",
+      "discipline": "通用架构",
+      "title": "多轮开关技能/白板/更新计划时静态前缀 SHA-256 零漂移",
+      "check": "static_prefix_zero_drift"
+    },
+    {
+      "id": "CC-02",
+      "category": "template_isolation",
+      "discipline": "通用架构",
+      "title": "T1-T5 物理白名单槽位隔离与英文场景本地化无中文标题泄露",
+      "check": "assembler_t1_t5_and_en_parity"
+    },
+    {
+      "id": "CC-03",
+      "category": "stepboard_fusion",
+      "discipline": "分步白板融合",
+      "title": "BLOCK_SPEC 与 visual 技能语义色板变量对齐且无 4 句截断锁",
+      "check": "stepboard_palette_and_synergy_contract"
+    },
+    {
+      "id": "CC-04",
+      "category": "stepboard_fusion",
+      "discipline": "分步白板融合",
+      "title": "英文与日文提示词完整包含 stepboard 与 prereq 融合规范",
+      "check": "bilingual_stepboard_and_prereq_contract"
+    },
+    {
+      "id": "CC-05",
+      "category": "stepboard_fusion",
+      "discipline": "分步白板融合",
+      "title": "SVG 静态融合质检（闭合、合法变量、无禁用标签、断流保护后续正文与 quiz）",
+      "check": "stepboard_svg_static_validator"
+    },
+    {
+      "id": "CC-06",
+      "category": "memory_routing",
+      "discipline": "记忆与习惯",
+      "title": "静态提示词显式包含记忆/分学科习惯/今日计划三轨路由与临时要求区分",
+      "check": "memory_habit_plan_routing_guidance"
+    },
+    {
+      "id": "CC-07",
+      "category": "memory_extract",
+      "discipline": "记忆与习惯",
+      "title": "V6 记忆抽取提示词包含冲突覆盖、临时性过滤与上轮上下文锚定",
+      "check": "memory_triple_prompt_contract"
+    },
+    {
+      "id": "CC-08",
+      "category": "rag_authority",
+      "discipline": "多参考库 RAG",
+      "title": "多源 RAG 提示词明确来源权威层级与个人笔记-教材冲突温和裁决规范",
+      "check": "rag_source_authority_and_conflict_prompt"
+    },
+    {
+      "id": "CC-09",
+      "category": "rag_authority",
+      "discipline": "多参考库 RAG",
+      "title": "search_kb 支持按参考库名称/ID 定向过滤并向模型暴露已挂载参考库元信息",
+      "check": "rag_kb_scoped_search_and_metadata"
+    },
+    {
+      "id": "CC-10",
+      "category": "skill_catalog",
+      "discipline": "多 Skill 协同",
+      "title": "8 项内置 Skill 具备正/负触发边界、完整执行协议与多技能协同规范",
+      "check": "skills_depth_and_negative_boundaries"
+    },
+    {
+      "id": "CC-11",
+      "category": "prereq_chain",
+      "discipline": "今日推荐前置链",
+      "title": "前置链解析支持单字学科术语、多前置有序建链与优先挂载 current_topic",
+      "check": "prereq_chain_anchor_and_short_term"
+    },
+    {
+      "id": "CC-12",
+      "category": "prereq_chain",
+      "discipline": "今日推荐前置链",
+      "title": "高掌握度或手标学会的前置概念绝不被 prereq 误降级且不重复插队",
+      "check": "prereq_mastered_concept_protection"
+    },
+    {
+      "id": "CC-13",
+      "category": "note_synthesis",
+      "discipline": "笔记整理",
+      "title": "会话总结提示词锚定已有双链词表、纠偏去伪存真且不泄漏裸 SVG",
+      "check": "note_summary_wikilink_and_correction_contract"
+    },
+    {
+      "id": "CC-14",
+      "category": "today_planner",
+      "discipline": "今日推荐 T4",
+      "title": "T4 今日补短板与制卡提示词融合近期记忆卡点并跳过已掌握基础",
+      "check": "today_t4_memory_integration_contract"
+    },
+    {
+      "id": "CC-15",
+      "category": "privacy_security",
+      "discipline": "隐私与安全",
+      "title": "云端模型严格屏蔽 allow_cloud=False 本地库与 _private/ 私密目录且 AI 产物 100% 进草稿箱",
+      "check": "privacy_and_draft_gate_contract"
+    }
+  ]
+}

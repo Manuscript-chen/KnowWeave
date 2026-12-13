@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 import json
 import logging
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -417,6 +418,38 @@ class AIArrangeIn(BaseModel):
     focus: str = ""
 
 
+def _recent_memory_bottlenecks_text(limit: int = 5) -> str:
+    """零 LLM 成本提取 V6 长期记忆中近期活跃卡点与目标状态，用于滋养 T4 今日补短板与复习制卡。"""
+    try:
+        rows = db.q(
+            "SELECT kind, key, content FROM memory_items "
+            "WHERE strategy='v6' AND valid_to IS NULL AND kind IN ('triple', 'episode') "
+            "ORDER BY updated DESC, rowid DESC LIMIT 24"
+        )
+    except Exception:  # noqa: BLE001
+        log.debug("Failed loading V6 memory bottlenecks for T4 planner", exc_info=True)
+        return ""
+    lines: list[str] = []
+    seen: set[str] = set()
+    # 优先抽取「卡住/薄弱/目标」类有效三元组，再补少量含明确困惑词的近期情节
+    for r in rows:
+        content = str(r.get("content") or "").strip()
+        if not content or len(content) < 4:
+            continue
+        k = content.casefold()
+        if k in seen:
+            continue
+        if r.get("kind") == "triple" and any(w in content for w in ("卡住", "不会", "薄弱", "目标", "掌握")):
+            seen.add(k)
+            lines.append(f"- {content[:90]}")
+        elif r.get("kind") == "episode" and any(w in content for w in ("卡在", "卡住", "不懂", "混淆", "总是错", "记不住")):
+            seen.add(k)
+            lines.append(f"- {content[:90]}")
+        if len(lines) >= max(1, int(limit or 5)):
+            break
+    return "\n".join(lines)
+
+
 @router.post("/ai-arrange")
 async def post_ai_arrange(body: AIArrangeIn):
     """今日推荐中一键让 AI 智能生成到期记忆卡、梳理补短板路径、重排多任务计划或生成周度学习建议。"""
@@ -446,12 +479,14 @@ async def post_ai_arrange(body: AIArrangeIn):
             f"{w.get('cause') or '概念不清'}（{str((w.get('question') or {}).get('stem') or '')[:28]}）"
             for w in wrong_list
         ) or "暂无未毕业错题"
+        mem_bottlenecks = _recent_memory_bottlenecks_text(limit=4)
         assembled = assembler.build_scenario_prompt(
             "daily_review_cards",
             task_payload=(
-                f"请围绕以下薄弱概念与错因生成 3 张简明实用的复习问答记忆卡：\n{concept_briefs}\n"
+                f"请围绕以下薄弱概念、近期记忆卡点与错因生成 3 张简明实用的复习问答记忆卡：\n{concept_briefs}\n"
                 f"近期错因参考：{wrong_brief}\n"
-                "文字自然平实，不使用彩色 Emoji，不堆砌多余符号，公式用 $...$。\n"
+                + (f"近期学习记忆反映的具体卡点：\n{mem_bottlenecks}\n" if mem_bottlenecks else "")
+                + "要求：每张卡直击成立前提、核心区别或高频易错边界（严禁只问“什么是XX”式的泛泛背诵题）；文字自然平实，不使用彩色 Emoji，公式用 $...$。\n"
                 '严格输出 JSON：{"cards": [{"front": "正面核心提问", "back": "背面清晰解答与关键要点", "concept": "所属概念"}]}'
             ),
             include_learner=True,
@@ -517,17 +552,21 @@ async def post_ai_arrange(body: AIArrangeIn):
             f"- 概念 {','.join((w.get('question') or {}).get('concepts') or ['未标注'])} · 错因={w.get('cause') or '概念不清'} · 错 {w.get('count') or 1} 次"
             for w in wrong_list
         ]
+        mem_bottlenecks = _recent_memory_bottlenecks_text(limit=5)
         summary_slot = (
             "已有概念与真实掌握度：\n" + ("\n".join(mastery_lines) if mastery_lines else "暂无")
             + "\n未毕业错题概况：\n" + ("\n".join(wrong_lines) if wrong_lines else "暂无")
+            + ("\n近期对话记忆反映的真实卡点与目标：\n" + mem_bottlenecks if mem_bottlenecks else "")
         )
         assembled = assembler.build_scenario_prompt(
             "daily_gaps",
             task_payload=(
                 f"学习者正在推进：{goal_titles}。\n"
-                "请结合上述已有概念的真实掌握度与错题情况（跳过掌握度 ≥75% 的已稳基础），找出最值得优先补齐或串联的 4 个前后衔接知识点，打通短板路径。\n"
-                "文字自然好懂，不用 Emoji，不堆砌标点。\n"
-                '严格输出 JSON：{"subject": "方向简称", "steps": [{"name": "知识点名(2-10字)", "summary": "为何要先学它以及核心直觉(20-45字)"}], "advice": "一句温和清晰的学习顺序建议"}'
+                "请结合上述已有概念的真实掌握度、错题情况与近期记忆卡点：\n"
+                "1. 严格跳过掌握度 ≥75% 的已稳基础，不重复安排已掌握节点；\n"
+                "2. 精准找出最值得优先补齐或串联的具体原子知识点（按前置依赖从前到后排序，数量按实际短板决定，一般 3–8 个）；每个节点必须是 15–25 分钟可讲透、可出题检验的单一概念/定理/机制/边界，严禁使用整章/课程名（如“数字电路基础”“离散数学基础”）或“基础导论/核心机制/典型方法/综合实战”等空泛模板名；\n"
+                "3. 文字自然好懂，不用 Emoji，不堆砌标点。\n"
+                '严格输出 JSON：{"subject": "方向简称", "steps": [{"name": "具体原子知识点名(2-16字)", "summary": "为何要先学它以及核心直觉(20-50字)"}], "advice": "一句温和清晰的学习顺序建议"}'
             ),
             slots={"summary": summary_slot},
             include_learner=True,
@@ -545,7 +584,7 @@ async def post_ai_arrange(body: AIArrangeIn):
         subj = str((parsed or {}).get("subject") or prof.get("major") or "进阶路径")[:16]
         added_nodes = []
         prev_c = None
-        for idx, st in enumerate(steps[:5]):
+        for idx, st in enumerate(steps[:10]):
             if not isinstance(st, dict) or not str(st.get("name") or "").strip():
                 continue
             sum_clean, _ = expression.sanitize_learner_text(str(st.get("summary") or "").strip()[:160], user_text=goal_titles)
@@ -817,6 +856,566 @@ def get_prereq_diagnostics(anchor: str | None = None, max_hops: int = 2):
     return planner.prereq_diagnostics(anchor_ref=anchor, max_hops=max_hops)
 
 
+@router.get("/learning-paths")
+def get_learning_paths(limit: int = 16):
+    """返回全部可切换的在学学习路径入口（收口优先排序）与默认选中路径的完整不限长拓扑。"""
+    return planner.list_learning_path_tracks(limit=limit)
+
+
+@router.get("/learning-paths/{concept_id}")
+def get_learning_path_by_concept(concept_id: str):
+    """返回以指定在学知识点为锚点的完整不限长学习路径与真实有向边。"""
+    detail = planner.build_learning_path_detail(concept_id)
+    if detail is None:
+        raise AppError("ERR_GRAPH_CONCEPT_NOT_FOUND", status_code=404, params={"id": concept_id})
+    return detail
+
+
+class CustomizePathIn(BaseModel):
+    concept_id: str | None = None
+    session_id: str | None = None  # 可选：指定从某场具体对话内容提炼专属原子学习路径
+    topic: str = ""
+    goal_note: str = ""
+    mode: str = "auto"             # auto | prereq | decompose（粗粒度章节自动拆细为原子知识点链）
+    replace_coarse: bool = True    # decompose 模式下对无笔记、无独立资产的宽泛骨架占位节点就地替换
+    preview_only: bool = False
+    approved_steps: list[dict[str, Any]] | None = None
+
+
+def _would_create_prereq_cycle(src_id: str, dst_id: str) -> bool:
+    """DAG 无环护栏：检查添加 prereq 边 src_id -> dst_id 是否会形成有向环。"""
+    if src_id == dst_id:
+        return True
+    adj: dict[str, list[str]] = {}
+    for lk in db.q("SELECT src, dst FROM concept_links WHERE type='prereq' AND valid_to IS NULL"):
+        if lk.get("src") and lk.get("dst"):
+            adj.setdefault(str(lk["src"]), []).append(str(lk["dst"]))
+    stack = [dst_id]
+    seen = {dst_id}
+    while stack:
+        cur = stack.pop()
+        if cur == src_id:
+            return True
+        for nxt in adj.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return False
+
+
+def _can_replace_coarse_node(concept: dict[str, Any] | None) -> bool:
+    """判断一个粗粒度节点是否属于可安全就地替换的骨架占位（无绑定笔记、无高掌握度、无真实学习/测验/手标/闪卡记录；目标引用会自动迁移）。"""
+    from ..graph import curator, graph as g
+
+    if not concept or not curator.is_coarse_concept(concept):
+        return False
+    cid = str(concept.get("id") or "")
+    if not cid:
+        return False
+    if concept.get("note_path") or g.get_concept_notes(cid):
+        return False
+    if float(concept.get("mastery") or 0.0) >= 0.25:
+        return False
+    protected_events = ("dialogue_understood", "quiz_passed", "usable_verified", "user_manual_mastery", "wrong_debt")
+    ph = ",".join("?" for _ in protected_events)
+    if db.q1(
+        f"SELECT 1 AS hit FROM concept_behavior_events WHERE concept_id=? AND event_type IN ({ph}) LIMIT 1",
+        (cid, *protected_events),
+    ):
+        return False
+    if db.q1("SELECT 1 AS hit FROM review_cards WHERE kind='concept' AND ref_id=? LIMIT 1", (cid,)):
+        return False
+    return True
+
+
+def _migrate_goals_for_decomposed_concept(old_name: str, old_id: str, new_names: list[str]) -> None:
+    """把活跃学习目标中对粗粒度占位节点的引用替换为细化后的原子知识点列表。"""
+    if not new_names:
+        return
+    old_name_ci = str(old_name or "").strip().casefold()
+    old_id_s = str(old_id or "").strip()
+    for gl in planner.list_goals(active_only=False):
+        refs = [str(x).strip() for x in (gl.get("concepts") or []) if str(x).strip()]
+        if not refs:
+            continue
+        replaced = False
+        next_refs: list[str] = []
+        seen_ci: set[str] = set()
+        for r in refs:
+            if r == old_id_s or r.casefold() == old_name_ci:
+                replaced = True
+                for nm in new_names:
+                    k = nm.casefold()
+                    if k not in seen_ci:
+                        seen_ci.add(k)
+                        next_refs.append(nm)
+            else:
+                k = r.casefold()
+                if k not in seen_ci:
+                    seen_ci.add(k)
+                    next_refs.append(r)
+        if replaced:
+            planner.update_goal(gl["id"], {"concepts": next_refs})
+
+
+def _collect_chat_and_study_context(
+    *,
+    topic: str,
+    anchor_c: dict[str, Any] | None,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """零 LLM 收集与当前主题/对话直接相关的真实聊天片段、已绑定笔记摘要与未毕业错题，
+    让学习路径严格围绕「此刻具体在聊、在学、卡住的内容」生长，而非搬运整本教材目录。
+    """
+    from ..graph import graph as g
+    from ..vault import store as vstore
+
+    topic_low = str(topic or "").strip().casefold()
+    anchor_id = str((anchor_c or {}).get("id") or "")
+
+    # 1) 定位相关对话会话（显式 session_id > 关联概念/主题命中 > 最近 2 场活跃对话）
+    picked_sessions: list[dict[str, Any]] = []
+    seen_sids: set[str] = set()
+    if session_id:
+        sr = db.q1("SELECT id, title, topic, meta, updated FROM sessions WHERE id=? AND COALESCE(archived, 0)=0", (session_id,))
+        if sr:
+            picked_sessions.append(sr)
+            seen_sids.add(str(sr["id"]))
+
+    if len(picked_sessions) < 2:
+        recent_rows = db.q(
+            "SELECT id, title, topic, meta, updated FROM sessions WHERE COALESCE(archived, 0)=0 ORDER BY updated DESC LIMIT 16"
+        )
+        matched_rows: list[dict[str, Any]] = []
+        fallback_rows: list[dict[str, Any]] = []
+        for sr in recent_rows:
+            sid = str(sr["id"])
+            if sid in seen_sids:
+                continue
+            has_msg = db.q1(
+                "SELECT 1 AS hit FROM messages WHERE session_id=? AND role='user' AND COALESCE(hidden, 0)=0 LIMIT 1",
+                (sid,),
+            )
+            if not has_msg:
+                continue
+            smeta = config.loads(sr.get("meta"), {}) or {}
+            t_blob = f"{sr.get('topic') or ''} {sr.get('title') or ''}".casefold()
+            is_hit = bool(
+                (anchor_id and str(smeta.get("last_active_concept_id") or "") == anchor_id)
+                or (topic_low and len(topic_low) >= 2 and topic_low in t_blob)
+            )
+            if is_hit:
+                matched_rows.append(sr)
+            else:
+                fallback_rows.append(sr)
+        for sr in (matched_rows or fallback_rows[:1])[: 2 - len(picked_sessions)]:
+            picked_sessions.append(sr)
+            seen_sids.add(str(sr["id"]))
+
+    chat_lines: list[str] = []
+    grounded_sessions: list[dict[str, str]] = []
+    raw_chat_text_parts: list[str] = []
+    inferred_topic = ""
+    for sr in picked_sessions:
+        sid = str(sr["id"])
+        msgs = list(
+            reversed(
+                db.q(
+                    "SELECT role, content FROM messages "
+                    "WHERE session_id=? AND COALESCE(hidden, 0)=0 AND role IN ('user', 'assistant') "
+                    "AND content IS NOT NULL AND length(trim(content)) > 0 "
+                    "ORDER BY rowid DESC LIMIT 6",
+                    (sid,),
+                )
+            )
+        )
+        if not msgs:
+            continue
+        s_title = planner._clean_topic_label(sr.get("topic") or sr.get("title") or "") or "近期对话"
+        grounded_sessions.append({"id": sid, "title": s_title[:36]})
+        if not inferred_topic:
+            smeta = config.loads(sr.get("meta"), {}) or {}
+            lac = g.get_concept(str(smeta.get("last_active_concept_id") or "")) if smeta.get("last_active_concept_id") else None
+            if lac and lac.get("name"):
+                inferred_topic = str(lac["name"]).strip()
+            elif s_title and not planner._GENERIC_SESSION_RE.match(s_title):
+                inferred_topic = s_title
+            else:
+                first_u = next((str(m.get("content") or "").strip() for m in msgs if m.get("role") == "user"), "")
+                inferred_topic = planner.truncate_math_safe(" ".join(first_u.split()), 24)
+        chat_lines.append(f"【对话：{s_title}】")
+        for m in msgs:
+            role_lbl = "我问" if m["role"] == "user" else "导师答"
+            lim = 200 if m["role"] == "user" else 140
+            snippet = " ".join(str(m.get("content") or "").split())[:lim]
+            if snippet:
+                chat_lines.append(f"- {role_lbl}：{snippet}")
+                raw_chat_text_parts.append(snippet)
+
+    # 2) 当前概念已绑定的非私密笔记摘要
+    note_lines: list[str] = []
+    if anchor_id:
+        for bn in g.get_concept_notes(anchor_id)[:2]:
+            p = str(bn.get("path") or "")
+            if not p or vstore.is_isolated_path(p):
+                continue
+            try:
+                nt = vstore.read_note(p)
+                if nt and not (nt.get("frontmatter") or {}).get("archived"):
+                    body_s = " ".join(str(nt.get("body") or "").split())[:220]
+                    note_lines.append(f"- 笔记《{nt.get('title') or p}》：{body_s}")
+                    raw_chat_text_parts.append(body_s)
+            except Exception:  # noqa: BLE001
+                log.debug("Skip unreadable bound note %s for path context", p, exc_info=True)
+
+    # 3) 相关未毕业错题
+    wrong_lines: list[str] = []
+    for w in exercises.wrong_book(include_graduated=False)[:12]:
+        q = w.get("question") or {}
+        q_concepts = [str(x).casefold() for x in (q.get("concepts") or [])]
+        q_stem = " ".join(str(q.get("stem") or "").split())[:100]
+        if (not topic_low) or any(topic_low in qc or qc in topic_low for qc in q_concepts if qc) or (topic_low in q_stem.casefold()):
+            wrong_lines.append(f"- 错题（错因：{w.get('cause') or '概念不清'}）：{q_stem}")
+            raw_chat_text_parts.append(q_stem)
+        if len(wrong_lines) >= 3:
+            break
+
+    blocks: list[str] = []
+    if chat_lines:
+        blocks.append("近期具体聊天内容：\n" + "\n".join(chat_lines[:12]))
+    if note_lines:
+        blocks.append("当前在学笔记片段：\n" + "\n".join(note_lines))
+    if wrong_lines:
+        blocks.append("相关未过关错题：\n" + "\n".join(wrong_lines))
+
+    return {
+        "context_text": "\n\n".join(blocks),
+        "raw_text": " ".join(raw_chat_text_parts),
+        "grounded_sessions": grounded_sessions,
+        "inferred_topic": inferred_topic,
+    }
+
+
+def _select_focused_atomic_steps(
+    dom_steps: list[dict[str, str]],
+    *,
+    topic: str,
+    chat_text: str,
+    max_steps: int = 5,
+) -> list[dict[str, str]]:
+    """离线兜底时根据具体聊天关键词与目标主题，从原子链中挑出最紧扣当下学习的 3–5 步（保持原有逻辑顺序），绝不整本教材一股脑全倒出来。"""
+    if len(dom_steps) <= max_steps:
+        return [dict(s) for s in dom_steps]
+    blob = f"{topic} {chat_text}".casefold()
+    hit_scores: list[tuple[int, int]] = []
+    for idx, st in enumerate(dom_steps):
+        nm = str(st.get("name") or "")
+        sm = str(st.get("summary") or "")
+        tokens = [tok.casefold() for tok in re.split(r"[\s与和及的、·()（）/\-，。；：]+", nm) if len(tok) >= 2]
+        score = 0
+        for tok in tokens:
+            if tok in blob:
+                score += 4
+            elif len(tok) >= 4:
+                grams = {tok[i : i + 3] for i in range(len(tok) - 2)}
+                score += sum(2 for gr in grams if gr in blob)
+        if score == 0 and sm:
+            sm_tokens = [tok.casefold() for tok in re.split(r"[\s与和及的、·()（）/\-，。；：]+", sm) if len(tok) >= 3]
+            if any(tok in blob for tok in sm_tokens):
+                score += 1
+        if score > 0:
+            hit_scores.append((idx, score))
+    strong_hits = [idx for idx, sc in hit_scores if sc >= 2]
+    hit_indices = strong_hits or [idx for idx, _ in hit_scores]
+    if hit_indices:
+        # 以命中点为中心取前 1 个直接前置 + 命中点 + 最多 1 个紧邻延伸，总数控制在 max_steps 内
+        lo = max(0, min(hit_indices) - 1)
+        hi = min(len(dom_steps), max(hit_indices) + 2)
+        window = dom_steps[lo:hi]
+        if len(window) > max_steps:
+            # 优先保留命中点及其最近前置
+            focus_end = max(hit_indices) + 1
+            start_i = max(0, focus_end - max_steps)
+            window = dom_steps[start_i:focus_end]
+        return [dict(s) for s in window]
+    return [dict(s) for s in dom_steps[:max_steps]]
+
+
+@router.post("/learning-paths/customize")
+async def customize_learning_path(body: CustomizePathIn):
+    """围绕具体聊天内容与当前在学知识点按需定制克制、精准的原子知识点学习路径：
+    - 零 LLM 自动收集具体对话片段、已绑笔记与错题卡点 + 常量窗口召回已有原子 Tag 词表；
+    - 严格原子粒度（每个节点 15–25 分钟可讲透、可用 1–3 道具体题检验），聚焦当下真正在学/聊到的 3–5 步（长度不设硬上限，确有需要可自由延展）；
+    - 当目标本身是宽泛章节名（如「数字电路基础」「离散数学基础」）或显式 `mode='decompose'` 时，
+      自动进入「拆细为小知识点」模式，拆出具体原子知识点链，并在确认保存时按需替换无笔记的粗粒度骨架占位。
+    """
+    from ..graph import curator, graph as g
+    from ..harness import assembler
+    from ..providers.registry import llm_for
+
+    anchor_c = g.get_concept(body.concept_id) if body.concept_id else None
+    topic = str(body.topic or (anchor_c.get("name") if anchor_c else "") or "").strip()
+    if anchor_c is None and topic:
+        anchor_c = g.find_concept(topic)
+
+    study_ctx = _collect_chat_and_study_context(
+        topic=topic,
+        anchor_c=anchor_c,
+        session_id=body.session_id,
+    )
+    if not topic and study_ctx["inferred_topic"]:
+        topic = study_ctx["inferred_topic"]
+        if anchor_c is None:
+            anchor_c = g.find_concept(topic)
+    if not topic:
+        raise AppError("ERR_LEARN_PATH_TOPIC_EMPTY", status_code=400)
+
+    is_coarse_topic = curator.is_coarse_concept(anchor_c) if anchor_c else curator.is_coarse_concept_name(topic)
+    req_mode = str(body.mode or "auto").strip().lower()
+    if req_mode not in ("auto", "prereq", "decompose"):
+        req_mode = "auto"
+    resolved_mode = "decompose" if (req_mode == "decompose" or (req_mode == "auto" and is_coarse_topic)) else "prereq"
+    can_replace = _can_replace_coarse_node(anchor_c) if resolved_mode == "decompose" else False
+
+    prof = learner.get_profile()
+    stage = (prof.get("stage") or "").strip()
+    major = (prof.get("major") or "").strip()
+    subj_hint = str((anchor_c or {}).get("subject") or major or topic).strip()[:24]
+
+    tag_registry = [t for t in g.list_tag_registry() if not curator.is_coarse_concept_name(t["name"])][:20]
+    existing_by_norm = {t["name"].strip().casefold(): t for t in tag_registry}
+    tag_vocab_txt = "、".join(
+        f"#{t['name']}({int(round(t['mastery'] * 100))}%)" for t in tag_registry
+    ) or "暂无已有原子标签"
+
+    parsed_steps: list[dict[str, Any]] = []
+    resolved_subj = subj_hint
+    fallback_used = False
+    if isinstance(body.approved_steps, list) and body.approved_steps:
+        parsed_steps = [s for s in body.approved_steps if isinstance(s, dict) and str(s.get("name") or "").strip()]
+    else:
+        if resolved_mode == "decompose":
+            mode_instruction = (
+                f"当前待拆细主题「{topic}」属于偏宽泛的课程或章节级大类。请结合上面的具体聊天内容、错题卡点与当前在学笔记，只围绕学习者此刻真正在碰的内容，拆出一条精炼、精准的【原子知识点链】。\n"
+                "拆细要求：\n"
+                "1. 克制聚焦、不贪多铺大纲：紧扣当前聊天与在学焦点，通常给 3 至 5 个最直接前后因果衔接的小知识点即可（确有更深链路依赖再自然延展，绝不要把整本教材目录全搬进来）；\n"
+                "2. 每个节点必须是 15–25 分钟能讲透、能用 1–3 道具体题直接检验的最小知识单元（如「格雷码与补码」「德摩根定律」「卡诺图画圈化简」「建立时间与保持时间」「等价关系与等价类」）；\n"
+                "3. 严禁保留或输出整章/整门课名（如「数字电路基础」「离散数学基础」「数据结构」），严禁使用「基础导论/核心机制/典型方法/综合实战/前置直觉」等空泛占位词；\n"
+                "4. 若某原子知识点在已有标签词表里已存在，直接复用原标签名；缺失处新造精准清晰的短标签名。\n"
+            )
+        else:
+            mode_instruction = (
+                f"请严格结合上面的具体聊天内容、错题卡点与在学笔记，围绕目标知识点「{topic}」定制一条从关键前置小知识点到目标本身的学习路径（最后一步为「{topic}」）。\n"
+                "粒度与克制要求：\n"
+                "1. 只保留学习者此刻真正需要补齐的前置与衔接点（通常 3 至 5 步，不设硬上限，有真实必要再延展，绝不强行凑长或铺整本教材）；\n"
+                "2. 每一步必须是具体可验证的原子知识点（单一概念/公式/定律/算法步骤/硬件机制），严禁输出整章名（如「数字电路基础」「微积分基础」）或「基础导论/前置直觉/核心机制/典型方法/综合实战」等空泛模板名；\n"
+                "3. 优先复用已有原子知识标签词表里的名称，确实缺失的前置再造新标签名。\n"
+            )
+        summary_parts = [f"已有原子知识 Tag 词表（O(1) 局部）：{tag_vocab_txt}"]
+        if study_ctx["context_text"]:
+            summary_parts.append(study_ctx["context_text"])
+        assembled = assembler.build_scenario_prompt(
+            "goal_plan",
+            task_payload=(
+                f"目标主题：{topic}（所属方向：{subj_hint}）。\n"
+                f"学习者背景：{stage} {major}。补充要求：{body.goal_note or '严格结合具体聊天内容与在学记录，按原子知识点粒度只拆最必要的前后依赖'}。\n"
+                f"{mode_instruction}"
+                "文字简洁自然，严禁 Emoji。\n"
+                '严格输出 JSON：{"subject": "学科(2-8字)", "steps": [{"name": "具体原子知识点名(2-20字)", "summary": "为何要先学它以及核心检验点(15-50字)"}]}'
+            ),
+            slots={"summary": "\n\n".join(summary_parts)},
+            include_learner=True,
+            subject=subj_hint,
+        )
+        sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
+        parsed = None
+        try:
+            parsed = await llm_for("tutor").json(assembled.user_prompt, system=sys_full, default=None, purpose="extract")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("customize_learning_path LLM fallback for %s: %s", topic, exc)
+            parsed = None
+        if isinstance(parsed, dict):
+            resolved_subj = str(parsed.get("subject") or subj_hint).strip()[:24] or subj_hint
+            raw_steps = parsed.get("steps") or parsed.get("concepts") or []
+            if isinstance(raw_steps, list):
+                cleaned_llm = [
+                    s for s in raw_steps
+                    if isinstance(s, dict)
+                    and str(s.get("name") or "").strip()
+                    and not (resolved_mode == "decompose" and str(s.get("name") or "").strip().casefold() == topic.casefold())
+                ]
+                non_template = [
+                    s for s in cleaned_llm
+                    if not curator._COARSE_TEMPLATE_SUFFIX_RE.search(str(s.get("name") or "").strip())
+                ]
+                if len(non_template) >= 2:
+                    parsed_steps = non_template
+                elif cleaned_llm:
+                    parsed_steps = cleaned_llm
+
+    if not parsed_steps:
+        fallback_used = True
+        domain_match = curator.atomic_decomposition_for_topic(f"{topic} {study_ctx['raw_text'][:240]}", resolved_subj)
+        if domain_match:
+            dom_subj, dom_steps = domain_match
+            if not subj_hint or curator.is_coarse_concept_name(subj_hint):
+                resolved_subj = dom_subj
+            parsed_steps = _select_focused_atomic_steps(
+                dom_steps,
+                topic=topic,
+                chat_text=study_ctx["raw_text"],
+                max_steps=4,
+            )
+        else:
+            related_existing = [
+                {"name": t["name"], "summary": f"复用已有概念「{t['name']}」作为前置衔接（可自由增删改名）"}
+                for t in tag_registry
+                if t["name"].casefold() != topic.casefold()
+                and (not resolved_subj or str(t.get("subject") or "").casefold() == resolved_subj.casefold())
+            ][:2]
+            if related_existing:
+                parsed_steps = [*related_existing, {"name": topic, "summary": str((anchor_c or {}).get("summary") or f"目标知识点：{topic}")}]
+            else:
+                base = topic[:18]
+                parsed_steps = [
+                    {"name": f"{base}·前置定义", "summary": f"离线草案：建议改为当前聊天涉及的 1 个具体前置定义或定理（可编辑）。"},
+                    {"name": topic, "summary": str((anchor_c or {}).get("summary") or f"目标知识点：{topic}")},
+                ]
+
+    # 整理步骤：长度不设短截断（允许最多 30 步原子链），去重并附已有标签复用/粗粒度检查标识
+    norm_steps: list[dict[str, Any]] = []
+    seen_s: set[str] = set()
+    for st_item in parsed_steps[:30]:
+        nm = str(st_item.get("name") or "").strip()[:48]
+        if not nm:
+            continue
+        k = nm.casefold()
+        if k in seen_s:
+            continue
+        seen_s.add(k)
+        ex = existing_by_norm.get(k) or g.find_concept(nm)
+        norm_steps.append({
+            "name": nm,
+            "summary": str(st_item.get("summary") or (ex.get("summary") if ex else "") or "").strip()[:160],
+            "subject": str(st_item.get("subject") or (ex.get("subject") if ex else "") or resolved_subj).strip()[:24],
+            "is_new_tag": ex is None,
+            "is_coarse": curator.is_coarse_concept_name(nm),
+            "existing_id": ex["id"] if ex else None,
+            "mastery": round(float(ex.get("mastery") or 0.0), 3) if ex else 0.0,
+        })
+
+    # 仅在 prereq 模式保证目标知识点位于末尾；decompose 模式下不再把宽泛章节名重新塞回链尾
+    if resolved_mode == "prereq" and topic.casefold() not in seen_s:
+        norm_steps.append({
+            "name": topic,
+            "summary": str((anchor_c or {}).get("summary") or f"目标知识点：{topic}"),
+            "subject": str((anchor_c or {}).get("subject") or resolved_subj),
+            "is_new_tag": anchor_c is None,
+            "is_coarse": curator.is_coarse_concept_name(topic),
+            "existing_id": anchor_c["id"] if anchor_c else None,
+            "mastery": round(float(anchor_c.get("mastery") or 0.0), 3) if anchor_c else 0.0,
+        })
+
+    if body.preview_only:
+        return {
+            "preview": True,
+            "mode": resolved_mode,
+            "is_coarse_topic": is_coarse_topic,
+            "can_replace_coarse": can_replace,
+            "fallback_used": fallback_used,
+            "grounded_sessions": study_ctx["grounded_sessions"],
+            "topic": topic,
+            "subject": resolved_subj,
+            "steps": norm_steps,
+        }
+
+    # 确认落库：经 DAG 无环护栏写入原子节点与 prereq 有向边
+    saved_nodes: list[dict[str, Any]] = []
+    links_added = 0
+    cycles_blocked = 0
+    for idx, st_item in enumerate(norm_steps):
+        is_target = idx == len(norm_steps) - 1
+        ex = g.get_concept(st_item["existing_id"]) if st_item.get("existing_id") else g.find_concept(st_item["name"], st_item["subject"])
+        if ex:
+            c_row = ex
+        else:
+            c_row = await g.upsert_concept(
+                st_item["name"],
+                st_item["subject"] or resolved_subj,
+                st_item["summary"],
+                status="learning" if is_target else "new",
+                source_origin="chat" if body.session_id else "goal",
+            )
+        saved_nodes.append(c_row)
+        if idx > 0:
+            prev_c = saved_nodes[idx - 1]
+            if prev_c["id"] != c_row["id"]:
+                if _would_create_prereq_cycle(prev_c["id"], c_row["id"]):
+                    cycles_blocked += 1
+                else:
+                    g.add_link(
+                        prev_c["id"],
+                        c_row["id"],
+                        "prereq",
+                        f"原子学习路径：{prev_c['name']} → {c_row['name']}",
+                        confirmed=True,
+                        origin="custom_path",
+                        confidence=0.92,
+                    )
+                    links_added += 1
+
+    # 若是对已有粗粒度章节节点拆细：无笔记骨架占位直接迁移关系与目标后就地替换；有笔记/掌握资产则以 part 归组保留
+    replaced_coarse_id: str | None = None
+    if resolved_mode == "decompose" and anchor_c and saved_nodes:
+        saved_id_set = {n["id"] for n in saved_nodes}
+        if anchor_c["id"] not in saved_id_set:
+            if body.replace_coarse and can_replace:
+                head_id = saved_nodes[0]["id"]
+                tail_id = saved_nodes[-1]["id"]
+                old_links = g.list_links(concept_id=anchor_c["id"])
+                for lk in old_links:
+                    ltype = lk.get("type") or "prereq"
+                    if lk["src"] == anchor_c["id"] and lk["dst"] not in saved_id_set:
+                        if ltype != "prereq" or not _would_create_prereq_cycle(tail_id, lk["dst"]):
+                            g.add_link(tail_id, lk["dst"], ltype, lk.get("reason") or "", confirmed=lk.get("confirmed", True), origin=lk.get("origin") or "custom_path", confidence=float(lk.get("confidence") or 0.85))
+                    elif lk["dst"] == anchor_c["id"] and lk["src"] not in saved_id_set:
+                        if ltype != "prereq" or not _would_create_prereq_cycle(lk["src"], head_id):
+                            g.add_link(lk["src"], head_id, ltype, lk.get("reason") or "", confirmed=lk.get("confirmed", True), origin=lk.get("origin") or "custom_path", confidence=float(lk.get("confidence") or 0.85))
+                _migrate_goals_for_decomposed_concept(anchor_c["name"], anchor_c["id"], [n["name"] for n in saved_nodes])
+                g.delete_concept(anchor_c["id"])
+                replaced_coarse_id = anchor_c["id"]
+            else:
+                for sn in saved_nodes:
+                    if sn["id"] != anchor_c["id"]:
+                        g.add_link(sn["id"], anchor_c["id"], "part", f"拆细自「{anchor_c['name']}」", confirmed=True, origin="decompose", confidence=0.9)
+
+    final_anchor_id = saved_nodes[-1]["id"] if saved_nodes else (anchor_c["id"] if anchor_c else "")
+    # 若从具体会话定制，同步把最终原子焦点回写到 session.meta，让首页与该对话即时联动
+    if body.session_id and final_anchor_id:
+        try:
+            from ..harness import sessions as _sess_mod
+            s_row = _sess_mod.get_session(body.session_id)
+            if s_row:
+                _sess_mod.update_session(
+                    body.session_id,
+                    {"meta": {**(s_row.get("meta") or {}), "last_active_concept_id": final_anchor_id}},
+                )
+        except Exception:  # noqa: BLE001
+            log.debug("Failed binding customized path anchor to session %s", body.session_id, exc_info=True)
+    planner._invalidate_today_plan()
+    return {
+        "ok": True,
+        "mode": resolved_mode,
+        "anchor_id": final_anchor_id,
+        "replaced_coarse_id": replaced_coarse_id,
+        "grounded_sessions": study_ctx["grounded_sessions"],
+        "links_added": links_added,
+        "cycles_blocked": cycles_blocked,
+        "path": planner.build_learning_path_detail(final_anchor_id) if final_anchor_id else None,
+        "tracks": planner.list_learning_path_tracks()["tracks"],
+    }
+
+
 @router.get("/cross-insights")
 def get_cross_insights(limit: int = 4):
     return planner.cross_insights(limit=max(1, min(12, int(limit))))
@@ -900,8 +1499,10 @@ async def goals_preview_plan(body: AIGoalPlanIn):
         "goal_plan",
         task_payload=(
             f"学生身份：{student_desc}。\n学习目标：{title}。\n补充：{body.background or '贴合该学段与专业'}。\n"
-            "请草拟 5 个循序渐进的学习阶段节点（跳过已高掌握的基础），以及 2 张首轮复习卡草稿，不要使用 Emoji 或特殊装饰符号。\n"
-            '严格输出 JSON：{"subject": "学科(2-6字)", "concepts": [{"name": "节点名", "summary": "一句话说明"}], "cards": [{"front": "问题", "back": "答案"}]}'
+            "请将该目标拆解为按前置依赖串联的【具体原子知识点链】（长度按真实逻辑深度灵活决定，通常 5–10 个，跳过已高掌握的基础），以及 2 张首轮复习卡草稿。\n"
+            "严格粒度要求：每个节点必须是 15–25 分钟可讲透、可用 1–3 道具体题直接检验的小知识点（如「卡诺图画圈化简」「建立时间与保持时间」「等价关系与等价类」），"
+            "严禁输出整门课/整章标题（如「数字电路基础」「离散数学基础」）或「基础导论/核心机制/典型方法/综合实战」等空泛模板词，不要使用 Emoji。\n"
+            '严格输出 JSON：{"subject": "学科(2-6字)", "concepts": [{"name": "原子知识点名(2-20字)", "summary": "一句话核心检验点"}], "cards": [{"front": "问题", "back": "答案"}]}'
         ),
         slots={"summary": summary_slot},
         include_learner=True,
@@ -915,25 +1516,33 @@ async def goals_preview_plan(body: AIGoalPlanIn):
         parsed = None
 
     if not isinstance(parsed, dict) or not isinstance(parsed.get("concepts"), list) or not parsed.get("concepts"):
-        short_base = (major or title)[:16]
-        parsed = {
-            "subject": short_base,
-            "concepts": [
-                {"name": f"{short_base}基础导论", "summary": f"建立{title}的基础定义与直观认知"},
-                {"name": f"{short_base}核心机制", "summary": f"理解{title}的关键规律与推导逻辑"},
-                {"name": f"{short_base}典型方法", "summary": f"掌握{title}常见题型与解题步骤"},
-                {"name": f"{short_base}综合实战", "summary": f"结合综合案例完成{title}巩固应用"},
-            ],
-            "cards": [{"front": f"学习{title}最先要厘清的核心概念是什么？", "back": ""}],
-        }
+        from ..graph import curator
+        dom_match = curator.atomic_decomposition_for_topic(f"{title} {major}", stage)
+        if dom_match:
+            dom_subj, dom_steps = dom_match
+            picked_dom = _select_focused_atomic_steps(dom_steps, topic=title, chat_text=body.background or "", max_steps=4)
+            parsed = {
+                "subject": (major or dom_subj)[:16],
+                "concepts": picked_dom,
+                "cards": [{"front": f"请用一句话说出「{picked_dom[0]['name']}」的核心判定边界是什么？", "back": picked_dom[0]["summary"]}],
+            }
+        else:
+            short_base = (major or title)[:16]
+            parsed = {
+                "subject": short_base,
+                "concepts": [
+                    {"name": title[:24], "summary": f"围绕「{title}」的起步入口（连接 AI 模型或手动增补前置原子知识点即可细化路径）。"},
+                ],
+                "cards": [{"front": f"学习「{title}」前最关键的定义与前提条件是什么？", "back": ""}],
+            }
     return {
         "title": title,
         "subject": str(parsed.get("subject") or major or title)[:16],
         "concepts": [
-            {"name": str(c.get("name") or "").strip()[:32], "summary": str(c.get("summary") or "").strip()[:160]}
+            {"name": str(c.get("name") or "").strip()[:48], "summary": str(c.get("summary") or "").strip()[:160]}
             for c in (parsed.get("concepts") or [])
             if isinstance(c, dict) and str(c.get("name") or "").strip()
-        ][:8],
+        ][:16],
         "cards": [
             {"front": str(cd.get("front") or "").strip(), "back": str(cd.get("back") or "").strip()}
             for cd in (parsed.get("cards") or [])
@@ -992,11 +1601,12 @@ async def goals_ai_plan(body: AIGoalPlanIn):
                 f"学习目标：{title}。\n"
                 f"补充信息：{body.background or '请严格贴合该学段、年级与专业的课程标准和认知深度'}。\n"
                 f"每日学习时长：{daily_min} 分钟；目标日期：{body.target_date or '持续学习'}。\n\n"
-                "请严格匹配该学生的学段、年级与专业水平（跳过已高掌握的基础），将该目标拆解为 5 个由浅入深、具有前后依赖关系的核心知识点，并附上 3 张适合首轮复习的记忆卡。\n"
+                "请严格匹配该学生的学段、年级与专业水平（跳过已高掌握的基础），将该目标拆解为一条按前置依赖衔接的【具体原子知识点链】（长度按真实逻辑深度灵活决定，一般 5–10 个），并附上 3 张适合首轮复习的记忆卡。\n"
+                "严格粒度要求：每个知识点必须可在 15–25 分钟内讲透并出题检验（如「卡诺图画圈化简」「建立时间与保持时间」「等价关系与等价类」），严禁使用整章/课程大类名（如「数字电路基础」「离散数学基础」）或「基础导论/核心原理/典型方法/综合实战」等空泛模板词。\n"
                 "文字要求：表述简洁自然，严禁使用任何 Emoji 表情符号，不要使用方头括号、直角引号或弯引号等特殊标点。\n"
                 "严格输出 JSON 对象，格式如下：\n"
-                '{"subject": "学科简称(2-5字)", '
-                '"concepts": [{"name": "概念名称(2-10字)", "summary": "一句话核心直觉说明(20-50字)"}], '
+                '{"subject": "学科简称(2-8字)", '
+                '"concepts": [{"name": "原子知识点名称(2-20字)", "summary": "一句话核心直觉与检验点(20-55字)"}], '
                 '"cards": [{"front": "正面提问", "back": "背面简明答案"}]}'
             ),
             slots={"summary": summary_slot},
@@ -1010,28 +1620,38 @@ async def goals_ai_plan(body: AIGoalPlanIn):
             parsed = None
 
     if not isinstance(parsed, dict) or not isinstance(parsed.get("concepts"), list) or not parsed.get("concepts"):
-        short_base = (major or title)[:16]
-        parsed = {
-            "subject": short_base,
-            "concepts": [
-                {"name": f"{short_base}基础导论", "summary": f"结合{student_desc}认知水平建立{title}的基础概念框架。"},
-                {"name": f"{short_base}核心原理", "summary": f"理解{title}的关键规律与基本推导逻辑。"},
-                {"name": f"{short_base}典型方法", "summary": f"掌握解决{title}常见问题的标准思路与步骤。"},
-                {"name": f"{short_base}综合实战", "summary": f"结合典型例题与实际场景完成{title}的巩固应用。"},
-            ],
-            "cards": [
-                {"front": f"学习{title}最先需要掌握的核心基础是什么？", "back": "厘清基本定义、适用条件以及与前置知识的联系。"},
-            ],
-        }
+        from ..graph import curator
+        dom_match = curator.atomic_decomposition_for_topic(f"{title} {major}", stage)
+        if dom_match:
+            dom_subj, dom_steps = dom_match
+            picked_dom = _select_focused_atomic_steps(dom_steps, topic=title, chat_text=body.background or "", max_steps=4)
+            parsed = {
+                "subject": (major or dom_subj)[:16],
+                "concepts": picked_dom,
+                "cards": [
+                    {"front": f"请说明「{picked_dom[0]['name']}」最核心的判定条件或边界是什么？", "back": picked_dom[0]["summary"]},
+                ],
+            }
+        else:
+            short_base = (major or title)[:16]
+            parsed = {
+                "subject": short_base,
+                "concepts": [
+                    {"name": title[:24], "summary": f"围绕「{title}」的起步入口（可在学习路径点「拆细/定制」继续展开原子前置链）。"},
+                ],
+                "cards": [
+                    {"front": f"学习「{title}」最先需要厘清的核心定义与前提是什么？", "back": "明确定义边界、适用条件以及与已有知识的连接点。"},
+                ],
+            }
 
     subj = str(parsed.get("subject") or "核心主线").strip()[:16] or "核心主线"
-    raw_concepts = [c for c in (parsed.get("concepts") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()][:8]
+    raw_concepts = [c for c in (parsed.get("concepts") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()][:16]
     created_concepts: list[dict] = []
     for idx, item in enumerate(raw_concepts):
         cname = str(item["name"]).strip()[:32]
         csum = str(item.get("summary") or "").strip()[:160]
         st = "learning" if idx == 0 else "new"
-        c_row = await g.upsert_concept(cname, subj, csum, status=st)
+        c_row = await g.upsert_concept(cname, subj, csum, status=st, source_origin="goal")
         if idx == 0:
             g.set_mastery(c_row["id"], 0.1, "learning")
         created_concepts.append(c_row)
@@ -1114,6 +1734,7 @@ async def goals_create(body: GoalIn):
                 subj,
                 spec.get("summary") or "",
                 status="learning" if idx == 0 else "new",
+                source_origin="goal",
             )
             skeleton_concepts.append(c_row)
             if prev_c and prev_c["id"] != c_row["id"]:
@@ -1298,10 +1919,10 @@ def get_today_queue(limit: int = 40):
             "wrong": w,
         })
 
-    # 3. 薄弱图谱节点（先修依赖边 prereq 优先：先修节点薄弱时排在下游节点之前！）
+    # 3. 薄弱图谱节点（先修依赖边 prereq 优先；无逻辑依赖时按「最近在学 + 掌握度高但未满」收口优先；过滤未触碰 kb_catalog）
     concepts = g.list_concepts()
     links = g.list_links()
-    weak_ids = {c["id"] for c in concepts if float(c.get("mastery") or 0) < 0.72}
+    weak_ids = {c["id"] for c in concepts if float(c.get("mastery") or 0) < 0.8}
     prereq_children: dict[str, int] = {}
     for lk in links:
         if lk.get("type") in ("prereq", "part") and lk.get("dst") in weak_ids:
@@ -1313,20 +1934,31 @@ def get_today_queue(limit: int = 40):
             continue
         mastery_val = float(c.get("mastery") or 0)
         status = c.get("status") or "new"
-        if mastery_val >= 0.72 and status == "mastered":
+        if mastery_val >= 0.8 and status == "mastered":
+            continue
+        if str(c.get("source_origin") or "") == "kb_catalog" and status == "new" and mastery_val <= 0:
             continue
         if in_buffer and status == "new":
             continue
         node_count += 1
         dependents = prereq_children.get(c["id"], 0)
         pct = int(round(mastery_val * 100))
-        prio = 80 + min(15, dependents * 6) - int(pct * 0.25)
+        if dependents > 0:
+            prio = 84 + min(12, dependents * 4) + int(mastery_val * 4)
+            sub_prefix = f"先修前置优先（影响 {dependents} 个下游节点）· "
+        elif status in ("learning", "review") or mastery_val > 0:
+            # 无逻辑依赖时，掌握度高但未满的在学概念优先收口
+            prio = 74 + int(mastery_val * 14)
+            sub_prefix = "临门收口优先 · " if mastery_val >= 0.45 else "正在学习 · "
+        else:
+            prio = 58
+            sub_prefix = ""
         items.append({
             "id": f"node:{c['id']}",
             "kind": "node",
             "ref_id": c["id"],
             "title": c["name"],
-            "subtitle": (f"先修前置优先（影响 {dependents} 个下游节点）· " if dependents else "") + f"掌握度 {pct}% · {c.get('subject') or '综合'}",
+            "subtitle": f"{sub_prefix}掌握度 {pct}% · {c.get('subject') or '综合'}",
             "mastery": pct,
             "prereq_dependents": dependents,
             "priority": prio,
@@ -1546,6 +2178,16 @@ async def _commit_one_draft(draft: dict[str, Any]) -> dict[str, Any]:
             status="committed",
         )
         return {"id": draft["id"], "kind": "card", "committed": committed}
+    if kind == "graph_patch":
+        from ..graph import curator
+        ops = pl.get("ops") if isinstance(pl.get("ops"), list) else []
+        committed = curator.apply_graph_patch_ops(ops)
+        draft_store.update_draft_row(
+            draft["id"],
+            payload={**pl, "result": committed},
+            status="committed",
+        )
+        return {"id": draft["id"], "kind": "graph_patch", "committed": committed}
 
     set_id = pl.get("set_id")
     if set_id and not exercises.get_set(str(set_id)):

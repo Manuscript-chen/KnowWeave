@@ -541,12 +541,6 @@ async def install_catalog_kb(catalog_id: str = "all") -> dict[str, Any]:
             )
             docs_added += 1
 
-        try:
-            from ..graph.auto_link import sync_kb_to_graph
-            await sync_kb_to_graph(target_kb["id"])
-        except Exception:  # noqa: BLE001
-            log.warning("Failed to auto-sync installed catalog KB %s to graph", target_kb["id"], exc_info=True)
-
         installed_kbs.append(kb.get_kb(target_kb["id"]))
 
     return {

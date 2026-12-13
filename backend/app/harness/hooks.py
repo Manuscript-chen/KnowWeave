@@ -6,6 +6,7 @@ before_tool 动作可设置 ctx.veto = "原因" 阻止工具执行。
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
@@ -15,6 +16,8 @@ import httpx
 from .. import config as cfg, db
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
+
+log = logging.getLogger("kw.hooks")
 
 EVENTS = {
     "session_start": "会话第一轮开始前",
@@ -126,7 +129,28 @@ async def _memory_ingest(ctx: HookContext, conf: dict):
     strat = strategies.get_strategy(sid)
     try:
         if ctx.user_text:
-            await strat.ingest(LearningEvent("message", session_id=ctx.session["id"], role="user", content=ctx.user_text))
+            prev_ctx = ""
+            try:
+                prev_rows = db.q(
+                    "SELECT role, content FROM messages WHERE session_id=? AND COALESCE(hidden, 0)=0 "
+                    "AND role='assistant' ORDER BY created DESC, rowid DESC LIMIT 2",
+                    (ctx.session["id"],),
+                )
+                # 取本轮之前的上一条助手回复摘要作为指代消歧上下文（避免把本轮回答当成上轮）
+                prev_asst = ""
+                for pr in prev_rows:
+                    c_txt = str(pr.get("content") or "").strip()
+                    if c_txt and c_txt[:120] != str(ctx.answer or "").strip()[:120]:
+                        prev_asst = c_txt[:180]
+                        break
+                sess_topic = str(ctx.session.get("topic") or ctx.session.get("title") or "").strip()
+                parts_ctx = [p for p in (f"主题：{sess_topic}" if sess_topic else "", f"上轮讲解：{prev_asst}" if prev_asst else "") if p]
+                prev_ctx = "；".join(parts_ctx)
+            except Exception:  # noqa: BLE001
+                log.debug("Failed loading previous assistant context for memory_ingest", exc_info=True)
+                prev_ctx = ""
+            ev_data = {"context": prev_ctx} if prev_ctx else {}
+            await strat.ingest(LearningEvent("message", session_id=ctx.session["id"], role="user", content=ctx.user_text, data=ev_data))
         if ctx.answer:
             await strat.ingest(LearningEvent("message", session_id=ctx.session["id"], role="assistant", content=ctx.answer[:2000]))
         # 记忆写入后失效该会话本地上下文缓存，避免下轮继续读到旧记忆

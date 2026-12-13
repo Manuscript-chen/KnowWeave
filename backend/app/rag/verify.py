@@ -24,7 +24,7 @@ MAX_CLAIMS = 40             # 单次核查断言上限
 SOURCE_TOKENS = 500         # 每条来源送给模型的 token 上限
 SUPPORT_THRESHOLD = 0.5     # 启发式：断言特征被来源覆盖的比例阈值
 
-VERIFY_PROMPT = """你是严谨的事实核查员。请把下方 answer 标签中的回答拆分为若干条独立的事实性断言（忽略寒暄、过渡语、提问），
+VERIFY_PROMPT = """你是严谨的多源事实核查员。请把下方 answer 标签中的回答拆分为若干条独立的事实性断言（忽略寒暄、过渡语、提问与明确标注为“（通用知识）”的补充），
 并逐条判断能否被 sources 标签中的某个来源直接支持。
 
 <sources>
@@ -35,10 +35,11 @@ VERIFY_PROMPT = """你是严谨的事实核查员。请把下方 answer 标签�
 {answer}
 </answer>
 
-要求：
-- supported 只有在来源明确包含该信息时才为 true；推断、常识补充或来源未提及时为 false。
-- source 填支持该断言的来源编号（1 起）；无依据时为 null。
-- note 用一句中文说明依据或问题。
+核查准则：
+- supported 只有在对应来源明确包含该事实、公式或前提时才为 true；无依据的推断或来源未提及处为 false；
+- 若某断言旨在指出「个人笔记」与「教材/参考库」之间的矛盾，只要双方来源均支持对应引述即判 supported=true；
+- source 填支持该断言的来源编号（1 起）；无依据时为 null；
+- note 用一句平实中文说明核查依据或缺失点。
 只输出 JSON：{{"claims": [{{"text": "断言", "supported": true, "source": 1, "note": "说明"}}]}}"""
 
 _FENCE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")

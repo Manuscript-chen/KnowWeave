@@ -457,37 +457,21 @@ def _daily_minutes() -> int:
 
 
 def starter_concepts_for_identity(stage: str = "", major: str = "", title: str = "") -> tuple[str, list[dict[str, str]]]:
-    """根据学段、专业或目标名称，生成知识树预骨架节点（空节点待学）。"""
-    text = f"{title} {major} {stage}".lower()
-    if any(k in text for k in ("电子", "嵌入式", "数字电路", "单片机", "stm32", "自动化", "通信", "电气")):
-        subj = (major or "电子与嵌入式")[:16]
-        return subj, [
-            {"name": "数字电路基础", "summary": "数制编码（Gray码）、逻辑门与组合/时序逻辑（SR锁存器）。"},
-            {"name": "C语言与指针内存", "summary": "位运算、指针、结构体与寄存器映射基础。"},
-            {"name": "数据结构与算法", "summary": "队列、栈、链表与邻接表图遍历（BFS/DFS）。"},
-            {"name": "微控制器与外设", "summary": "GPIO、定时器、中断与 I2C/SPI/UART 通信。"},
-        ]
-    if any(k in text for k in ("计算机", "软件", "编程", "算法", "人工智能", "ai", "数据")):
-        subj = (major or "计算机科学")[:16]
-        return subj, [
-            {"name": "离散数学基础", "summary": "集合、逻辑、图论与递推关系。"},
-            {"name": "数据结构", "summary": "线性表、树、哈希表与邻接表图结构。"},
-            {"name": "核心算法", "summary": "二分查找、BFS/DFS、动态规划与贪心。"},
-            {"name": "计算机系统基础", "summary": "内存模型、进程线程与网络基础。"},
-        ]
-    if any(k in text for k in ("物理", "力学", "电磁")):
-        subj = (major or "物理")[:16]
-        return subj, [
-            {"name": "运动学与牛顿定律", "summary": "质点运动描述与受力分析。"},
-            {"name": "功、能与动量守恒", "summary": "守恒律在多体问题中的直接应用。"},
-            {"name": "振动与波动", "summary": "简谐振动、波的干涉与傅里叶分解直觉。"},
-        ]
+    """根据学段、专业或目标名称，生成克制的 3 步原子起步入口（不一次性铺一地教材章节，随聊天与笔记按需生长）。"""
+    from ..graph import curator
+
+    matched = curator.atomic_decomposition_for_topic(f"{title} {major}", stage)
+    if matched:
+        dom_subj, atomic_steps = matched
+        subj = (major or dom_subj or title or "核心主线")[:16]
+        return subj, atomic_steps[:3]
     subj = (major or title or stage or "核心主线")[:16]
-    clean_title = (title or major or "核心主题").strip()[:16]
+    clean_title = (title or major or "核心主题").strip()[:24]
     return subj, [
-        {"name": f"{clean_title}基础概念", "summary": f"建立 {clean_title} 的核心术语与前置直觉。"},
-        {"name": f"{clean_title}关键机制", "summary": f"理解 {clean_title} 的内在原理与典型推导。"},
-        {"name": f"{clean_title}实战应用", "summary": f"通过典型例题与变式巩固 {clean_title}。"},
+        {
+            "name": clean_title,
+            "summary": f"围绕「{clean_title}」的具体学习起点（开始聊天或打 #Tag 后将按实际内容自动长出原子路径）。",
+        },
     ]
 
 
@@ -553,10 +537,34 @@ def _new_concepts() -> list[dict]:
                         "status": "new",
                         "mastery": 0.0,
                     })
-    for st in ("learning", "new"):
-        rows = _gcall("list_concepts", status=st, default=[]) or []
-        for c in sorted(rows, key=lambda c: (-float(c.get("importance") or 0), str(c.get("name")))):
-            _push(c)
+    # 无显式活跃目标前置时，按「活跃在学且掌握度高但未满（收口优先）→ 最近更新 → 重要度」排序，并跳过未触碰的 kb_catalog 目录项
+    active_rows = (
+        (_gcall("list_concepts", status="learning", default=[]) or [])
+        + (_gcall("list_concepts", status="review", default=[]) or [])
+    )
+    active_rows.sort(
+        key=lambda c: (
+            -float(c.get("mastery") or 0.0),
+            str(c.get("updated") or ""),
+            -float(c.get("importance") or 0.0),
+            str(c.get("name") or ""),
+        ),
+        reverse=False,
+    )
+    # 精确控制降序：mastery DESC -> updated DESC -> importance DESC -> name ASC
+    active_rows.sort(key=lambda c: str(c.get("name") or ""))
+    active_rows.sort(key=lambda c: float(c.get("importance") or 0.0), reverse=True)
+    active_rows.sort(key=lambda c: str(c.get("updated") or ""), reverse=True)
+    active_rows.sort(key=lambda c: float(c.get("mastery") or 0.0), reverse=True)
+    for c in active_rows:
+        _push(c)
+
+    new_rows = [
+        c for c in (_gcall("list_concepts", status="new", default=[]) or [])
+        if not (str(c.get("source_origin") or "") == "kb_catalog" and float(c.get("mastery") or 0.0) <= 0.0)
+    ]
+    for c in sorted(new_rows, key=lambda c: (-float(c.get("importance") or 0), str(c.get("name")))):
+        _push(c)
     return out
 
 
@@ -837,10 +845,15 @@ def _detect_today_live_focus(
             note_p = str(pl.get("note_path") or main_c.get("note_path") or "").strip()
             if _is_isolated_note_path(note_p) or _is_isolated_note_path(main_c.get("note_path")):
                 continue
-            # 若同一篇笔记同时触发主概念与章节子概念的 note_written，自动归并提升到该笔记的主概念
+            # 若该事件源自 note_written，必须确认对应笔记文件仍存在于 notes 索引（已删/已归档笔记绝不抢占今日主线）
             if er.get("event_type") == "note_written" and note_p:
-                nrow = db.q1("SELECT title FROM notes WHERE path=?", (note_p,))
-                note_title = str((nrow or {}).get("title") or "").strip()
+                nrow = db.q1("SELECT title, frontmatter FROM notes WHERE path=?", (note_p,))
+                if nrow is None:
+                    continue
+                n_fm = config.loads(nrow.get("frontmatter"), {}) or {}
+                if n_fm.get("archived"):
+                    continue
+                note_title = str(nrow.get("title") or "").strip()
                 if note_title:
                     parent_c = db.q1(
                         "SELECT * FROM concepts WHERE note_path=? AND lower(name)=lower(?) AND COALESCE(kind,'concept')!='idea' LIMIT 1",
@@ -1136,6 +1149,420 @@ def prereq_diagnostics(
         "red_nodes": [n for n in nodes_out if n["zone"] == "red"],
         "yellow_nodes": [n for n in nodes_out if n["zone"] == "yellow"],
         "green_nodes": [n for n in nodes_out if n["zone"] == "green"],
+    }
+
+
+def _concept_note_count_map() -> dict[str, int]:
+    return {
+        str(r["concept_id"]): int(r["cnt"] or 0)
+        for r in db.q("SELECT concept_id, COUNT(*) AS cnt FROM concept_notes GROUP BY concept_id")
+        if r.get("concept_id")
+    }
+
+
+def _last_activity_ts_map() -> dict[str, str]:
+    """每个概念最近一次实质学习事件时间戳（回退 concepts.updated）。"""
+    out: dict[str, str] = {}
+    for r in db.q(
+        "SELECT concept_id, MAX(created) AS last_ts FROM concept_behavior_events "
+        "WHERE event_type != 'touched' GROUP BY concept_id"
+    ):
+        if r.get("concept_id") and r.get("last_ts"):
+            out[str(r["concept_id"])] = str(r["last_ts"])
+    return out
+
+
+def build_learning_path_detail(target_id: str) -> dict[str, Any] | None:
+    """为任意指定在学知识点构建不限长度的真实学习路径（零硬截断、零伪造连边）：
+    - `nodes`：沿 `prereq / extend` 反向拓扑排出的完整前置序列 + 目标节点本身；
+    - `edges`：严格来自 `concept_links` 的真实有效有向边（前端仅依真实边绘制箭头）；
+    - `next_steps`：从目标节点出发 1 跳下游可解锁进阶节点；
+    - `diagnostics`：针对该锚点的 1–3 跳红/黄/绿前置体检结果。
+    """
+    anchor = _resolve(target_id)
+    if not anchor:
+        return None
+    aid = str(anchor["id"])
+    path_ids: list[str] = _gcall("learning_path", aid, default=[aid]) or [aid]
+    if aid not in path_ids:
+        path_ids.append(aid)
+
+    path_concepts = [c for cid in path_ids if (c := _gcall("get_concept", cid))]
+    if not path_concepts:
+        path_concepts = [anchor]
+    id_set = {str(c["id"]) for c in path_concepts}
+
+    from ..graph import curator
+
+    ret_map = _concept_retrievability_map(path_concepts)
+    wrong_set = _concept_wrong_set()
+    note_counts = _concept_note_count_map()
+
+    nodes_out: list[dict[str, Any]] = []
+    for idx, c in enumerate(path_concepts):
+        cid = str(c["id"])
+        cname = str(c.get("name") or "")
+        m = round(float(c.get("mastery") or 0.0), 3)
+        r_val = round(float(ret_map.get(cid, 0.0)), 3)
+        has_wrong = (cid.lower() in wrong_set) or (cname.lower() in wrong_set)
+        risk = round(0.5 * (1.0 - m) + 0.3 * (1.0 - r_val) + (0.2 if has_wrong else 0.0), 3)
+        is_coarse_node = curator.is_coarse_concept(c)
+        if cid == aid:
+            zone = "anchor"
+            reason = f"当前学习目标 · 掌握度 {int(round(m * 100))}%"
+        elif m >= 0.8 or c.get("status") == "mastered":
+            zone = "green"
+            reason = f"前置已稳 · 掌握度 {int(round(m * 100))}%"
+        elif m < PREREQ_RED_MASTERY or risk >= PREREQ_RED_RISK:
+            zone = "red"
+            reason = f"建议先补 · 掌握度 {int(round(m * 100))}%" + (" · 有未过关错题" if has_wrong else "")
+        elif m < PREREQ_YELLOW_MASTERY or risk >= PREREQ_YELLOW_RISK:
+            zone = "yellow"
+            reason = f"待巩固前置 · 掌握度 {int(round(m * 100))}%"
+        else:
+            zone = "green"
+            reason = f"基础较稳 · 掌握度 {int(round(m * 100))}%"
+
+        nodes_out.append({
+            "id": cid,
+            "order": idx,
+            "name": _concise_concept_label(cname),
+            "full_name": cname,
+            "subject": str(c.get("subject") or ""),
+            "summary": str(c.get("summary") or ""),
+            "status": str(c.get("status") or "new"),
+            "mastery": m,
+            "retrievability": r_val,
+            "has_wrong": has_wrong,
+            "risk": risk,
+            "zone": zone,
+            "reason": reason,
+            "note_count": note_counts.get(cid, 1 if c.get("note_path") else 0),
+            "is_coarse": is_coarse_node,
+        })
+
+    # 严格查询路径节点之间的真实有效有向边
+    edges_out: list[dict[str, Any]] = []
+    if len(id_set) >= 2:
+        all_links = _gcall("list_links", default=[]) or []
+        for lk in all_links:
+            s_id = str(lk.get("src") or "")
+            d_id = str(lk.get("dst") or "")
+            ltype = str(lk.get("type") or "")
+            if s_id in id_set and d_id in id_set and s_id != d_id and ltype in ("prereq", "extend", "part", "apply"):
+                edges_out.append({
+                    "id": str(lk.get("id") or f"{s_id}->{d_id}"),
+                    "src": s_id,
+                    "dst": d_id,
+                    "type": ltype,
+                    "reason": str(lk.get("reason") or ""),
+                })
+
+    # 1 跳下游可解锁进阶概念
+    next_steps: list[dict[str, Any]] = []
+    seen_next: set[str] = set()
+    for lk in db.q(
+        "SELECT dst, type, reason FROM concept_links "
+        "WHERE src=? AND type IN ('prereq', 'extend', 'apply') AND valid_to IS NULL",
+        (aid,),
+    ):
+        nid = str(lk.get("dst") or "")
+        if not nid or nid in id_set or nid in seen_next:
+            continue
+        nc = _gcall("get_concept", nid)
+        if not nc or nc.get("kind") == "idea":
+            continue
+        if nc.get("status") == "mastered" or float(nc.get("mastery") or 0.0) >= 0.8:
+            continue
+        seen_next.add(nid)
+        next_steps.append({
+            "id": nid,
+            "name": _concise_concept_label(nc.get("name") or ""),
+            "full_name": str(nc.get("name") or ""),
+            "subject": str(nc.get("subject") or ""),
+            "mastery": round(float(nc.get("mastery") or 0.0), 3),
+            "status": str(nc.get("status") or "new"),
+            "relation": str(lk.get("type") or "extend"),
+            "reason": str(lk.get("reason") or nc.get("summary") or ""),
+        })
+        if len(next_steps) >= 4:
+            break
+
+    # 查找与该路径中任意知识点 #Tag 绑定的网课课程，方便从首页路径一键直达对应网课
+    path_names_ci = {
+        str(nd.get("full_name") or nd.get("name") or "").strip().casefold()
+        for nd in nodes_out
+        if str(nd.get("full_name") or nd.get("name") or "").strip()
+    }
+    related_lessons: list[dict[str, Any]] = []
+    if path_names_ci:
+        try:
+            for ml in db.q(
+                "SELECT id, title, tags_json, duration_sec, playback_sec, chapters_json, completed_chapters_json, notes_path "
+                "FROM media_lessons ORDER BY updated DESC LIMIT 40"
+            ):
+                mtags = config.loads(ml.get("tags_json"), []) or []
+                matched_tags: list[str] = []
+                for tg in mtags:
+                    tg_clean = str(tg or "").strip().lstrip("#")
+                    leaf = tg_clean.rsplit("/", 1)[-1].strip().casefold()
+                    if tg_clean.casefold() in path_names_ci or (leaf and leaf in path_names_ci):
+                        matched_tags.append(tg_clean)
+                if not matched_tags:
+                    continue
+                chs = config.loads(ml.get("chapters_json"), []) or []
+                done_chs = config.loads(ml.get("completed_chapters_json"), []) or []
+                dur = float(ml.get("duration_sec") or 0)
+                psec = float(ml.get("playback_sec") or 0)
+                if chs:
+                    prog_pct = min(100, round(100.0 * len([x for x in done_chs if isinstance(x, int) and 0 <= x < len(chs)]) / max(1, len(chs))))
+                elif dur > 0:
+                    prog_pct = min(100, round(100.0 * psec / dur))
+                else:
+                    prog_pct = 0
+                related_lessons.append({
+                    "id": ml["id"],
+                    "title": ml["title"],
+                    "matched_tags": matched_tags,
+                    "progress_pct": int(prog_pct),
+                    "playback_sec": round(psec, 1),
+                    "notes_path": ml.get("notes_path") or "",
+                })
+                if len(related_lessons) >= 4:
+                    break
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Failed loading related media lessons for path %s: %s", aid, exc)
+
+    diag = prereq_diagnostics(anchor_ref=aid, max_hops=3, plan_blocks=[])
+    anchor_payload = dict(
+        diag.get("anchor")
+        or {
+            "id": aid,
+            "name": _concise_concept_label(anchor.get("name") or ""),
+            "full_name": anchor.get("name") or "",
+            "subject": anchor.get("subject") or "",
+            "mastery": round(float(anchor.get("mastery") or 0.0), 3),
+            "status": anchor.get("status") or "new",
+        }
+    )
+    anchor_payload["is_coarse"] = curator.is_coarse_concept(anchor)
+    coarse_ids = [n["id"] for n in nodes_out if n.get("is_coarse")]
+    return {
+        "anchor": anchor_payload,
+        "nodes": nodes_out,
+        "edges": edges_out,
+        "next_steps": next_steps,
+        "related_lessons": related_lessons,
+        "has_prereqs": len(nodes_out) > 1 and len(edges_out) > 0,
+        "has_coarse_nodes": bool(coarse_ids),
+        "coarse_node_ids": coarse_ids,
+        "length": len(nodes_out),
+        "diagnostics": diag,
+    }
+
+
+def _recent_study_sessions(limit: int = 8) -> list[dict[str, Any]]:
+    """读取近期有真实用户提问的非归档对话会话，供首页路径与聊天定制按实际对话内容精准聚焦。"""
+    rows = db.q(
+        "SELECT s.id, s.title, s.topic, s.meta, s.updated, "
+        "(SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.role='user' AND COALESCE(m.hidden, 0)=0) AS user_turns, "
+        "(SELECT m2.content FROM messages m2 WHERE m2.session_id = s.id AND m2.role='user' AND COALESCE(m2.hidden, 0)=0 "
+        " ORDER BY m2.rowid DESC LIMIT 1) AS last_q "
+        "FROM sessions s WHERE COALESCE(s.archived, 0)=0 ORDER BY s.updated DESC LIMIT ?",
+        (max(1, int(limit) * 2),),
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        turns = int(r.get("user_turns") or 0)
+        if turns <= 0:
+            continue
+        raw_t = _clean_topic_label(r.get("topic") or r.get("title") or "")
+        last_q = " ".join(str(r.get("last_q") or "").split()).strip()
+        disp = raw_t if (raw_t and not _GENERIC_SESSION_RE.match(raw_t)) else truncate_math_safe(last_q, 24)
+        if not disp:
+            continue
+        meta = config.loads(r.get("meta"), {}) or {}
+        out.append({
+            "id": str(r["id"]),
+            "title": disp[:36],
+            "topic": raw_t[:36],
+            "last_question": truncate_math_safe(last_q, 60),
+            "concept_id": str(meta.get("last_active_concept_id") or ""),
+            "user_turns": turns,
+            "updated": str(r.get("updated") or ""),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def list_learning_path_tracks(limit: int = 16) -> dict[str, Any]:
+    """列出克制、聚焦真实聊天与在学内容的可切换学习路径入口：
+    1) 优先仅展示真实在学/聊过/写过笔记/有行为记录的原子概念（不再把一堆未碰过的目标骨架全摊成一排）；
+    2) 同一条前置链上已有下游终点在学时，折叠其纯前置上游节点（它们已完整呈现在终点路径图里，不重复占 Tab）；
+    3) 无逻辑关系时按「最近在学 + 掌握度较高但未满（收口优先）」排序，同时附带近期真实对话列表供一键按聊天定制路径。
+    """
+    from ..graph import curator
+
+    mainline_anchor = _resolve_today_anchor()
+    mainline_id = str(mainline_anchor["id"]) if mainline_anchor else ""
+    note_counts = _concept_note_count_map()
+    last_act = _last_activity_ts_map()
+    engaged_ids = _real_engaged_concept_ids()
+    recent_chats = _recent_study_sessions(limit=6)
+    chat_concept_map: dict[str, dict[str, Any]] = {}
+    for rc in recent_chats:
+        if rc.get("concept_id") and rc["concept_id"] not in chat_concept_map:
+            chat_concept_map[rc["concept_id"]] = rc
+
+    all_concepts = _gcall("list_concepts", default=[]) or []
+    by_id = {str(c["id"]): c for c in all_concepts if c.get("id")}
+
+    # 统计每个概念是否存在前置边（has_prereqs）及有向边集合
+    prereq_in: dict[str, int] = {}
+    for lk in db.q("SELECT dst FROM concept_links WHERE type IN ('prereq', 'extend') AND valid_to IS NULL"):
+        if lk.get("dst"):
+            d_id = str(lk["dst"])
+            prereq_in[d_id] = prereq_in.get(d_id, 0) + 1
+
+    goal_ids: set[str] = set()
+    goal_entry_ids: list[str] = []
+    for gl in reversed(list_goals(active_only=True)):
+        for ref in gl.get("concepts") or []:
+            hit = _resolve(str(ref))
+            if hit and hit.get("kind") != "idea" and hit.get("status") != "mastered" and float(hit.get("mastery") or 0.0) < 0.8:
+                cid = str(hit["id"])
+                goal_ids.add(cid)
+                if cid not in goal_entry_ids:
+                    goal_entry_ids.append(cid)
+
+    # 1) 先收集「真实在学 / 聊过 / 写过 Tag 笔记 / 手标过」的高信号概念（绝不把几十个未动过的预设/目标占位堆满屏幕）
+    active_cand_ids: set[str] = set()
+    for c in all_concepts:
+        if c.get("kind") == "idea":
+            continue
+        cid = str(c["id"])
+        m = float(c.get("mastery") or 0.0)
+        st = str(c.get("status") or "new")
+        if st == "mastered" or m >= 0.8:
+            continue
+        origin = str(c.get("source_origin") or "")
+        if origin in ("kb_catalog", "tag_group") and st == "new" and m <= 0.0:
+            continue
+        nc = note_counts.get(cid, 1 if c.get("note_path") else 0)
+        is_engaged = (cid in engaged_ids) or (cid in chat_concept_map) or (nc > 0) or (m > 0.0)
+        is_user_active = st in ("learning", "review") and origin not in ("kb_catalog", "tag_group")
+        if is_engaged or is_user_active:
+            active_cand_ids.add(cid)
+
+    # 2) 仅在完全没有真实在学/聊过概念（冷启动）时，温和回退展示活跃目标的前 2 个起点，避免铺满一排未学规划
+    cand_ids: set[str] = set(active_cand_ids)
+    if not cand_ids:
+        for cid in goal_entry_ids[:2]:
+            cand_ids.add(cid)
+    if mainline_id and mainline_id in by_id and not cand_ids:
+        mc = by_id[mainline_id]
+        if mc.get("kind") != "idea" and mc.get("status") != "mastered" and float(mc.get("mastery") or 0.0) < 0.8:
+            cand_ids.add(mainline_id)
+
+    # 预先计算每条候选的完整路径，用于「同链上游折叠去重」：
+    # 若节点 A 是另一条在学候选 B 的前置祖先，且 A 只是低进度前置（并非独立更高掌握度的收口项），折叠进 B 避免重复占 Tab
+    path_cache: dict[str, list[str]] = {}
+    for cid in cand_ids:
+        path_cache[cid] = _gcall("learning_path", cid, default=[cid]) or [cid]
+
+    covered_as_upstream: set[str] = set()
+    for cid, pids in path_cache.items():
+        if len(pids) <= 1:
+            continue
+        c_end = by_id.get(cid)
+        if not c_end:
+            continue
+        end_m = float(c_end.get("mastery") or 0.0)
+        for anc_id in pids[:-1]:
+            if anc_id in cand_ids and anc_id != cid:
+                anc_c = by_id.get(anc_id)
+                if not anc_c:
+                    continue
+                anc_m = float(anc_c.get("mastery") or 0.0)
+                anc_has_notes = note_counts.get(anc_id, 1 if anc_c.get("note_path") else 0) > 0
+                # 仅折叠没有更高独立掌握度、且不是近期直接对话焦点的上游节点
+                if anc_m <= end_m and not anc_has_notes and anc_id not in chat_concept_map:
+                    covered_as_upstream.add(anc_id)
+
+    final_cand_ids = cand_ids - covered_as_upstream
+    if not final_cand_ids:
+        final_cand_ids = cand_ids
+
+    tracks: list[dict[str, Any]] = []
+    for cid in final_cand_ids:
+        c = by_id.get(cid)
+        if not c:
+            continue
+        m = round(float(c.get("mastery") or 0.0), 3)
+        st = str(c.get("status") or "new")
+        nc = note_counts.get(cid, 1 if c.get("note_path") else 0)
+        chat_info = chat_concept_map.get(cid)
+        is_engaged = (cid in engaged_ids) or bool(chat_info) or (nc > 0) or (m > 0.0)
+        is_active_study = is_engaged or st in ("learning", "review")
+        act_ts = (chat_info["updated"] if chat_info else "") or last_act.get(cid) or str(c.get("updated") or c.get("created") or "")
+        path_ids = path_cache.get(cid) or [cid]
+        coarse_flag = curator.is_coarse_concept(c)
+        origin = str(c.get("source_origin") or "")
+        if chat_info or origin == "chat":
+            source_tag = "chat"
+        elif nc > 0 or origin == "tag":
+            source_tag = "note"
+        elif cid in goal_ids or origin in ("goal", "skeleton"):
+            source_tag = "goal"
+        else:
+            source_tag = "study"
+        tracks.append({
+            "id": cid,
+            "name": _concise_concept_label(c.get("name") or ""),
+            "full_name": str(c.get("name") or ""),
+            "subject": str(c.get("subject") or ""),
+            "status": st,
+            "mastery": m,
+            "updated": act_ts,
+            "note_count": nc,
+            "path_length": len(path_ids),
+            "has_prereqs": len(path_ids) > 1 or prereq_in.get(cid, 0) > 0,
+            "is_coarse": coarse_flag,
+            "is_mainline": cid == mainline_id,
+            "is_goal": cid in goal_ids,
+            "source_tag": source_tag,
+            "session_id": chat_info["id"] if chat_info else "",
+            "session_title": chat_info["title"] if chat_info else "",
+            "_active": is_active_study,
+            "_engaged": is_engaged,
+            "_coarse_placeholder": bool(coarse_flag and nc == 0 and m <= 0.15),
+        })
+
+    # 排序规则（真实聊过/在学优先 + 无逻辑关系时收口优先 + 原子知识点优先于未动过的宽泛章节占位）：
+    tracks.sort(key=lambda t: t["name"])
+    tracks.sort(key=lambda t: t["updated"], reverse=True)
+    tracks.sort(key=lambda t: t["mastery"] if t["mastery"] < 0.8 else -1.0, reverse=True)
+    tracks.sort(key=lambda t: 0 if t["_coarse_placeholder"] else 1, reverse=True)
+    tracks.sort(key=lambda t: 1 if t["_engaged"] else 0, reverse=True)
+    tracks.sort(key=lambda t: 1 if t["_active"] else 0, reverse=True)
+    tracks.sort(key=lambda t: 1 if (t["is_mainline"] and t["_engaged"] and not t["_coarse_placeholder"]) else 0, reverse=True)
+
+    total_tracks = len(tracks)
+    tracks = tracks[: max(1, min(30, int(limit)))]
+    for t in tracks:
+        t.pop("_active", None)
+        t.pop("_engaged", None)
+        t.pop("_coarse_placeholder", None)
+
+    active_id = tracks[0]["id"] if tracks else ""
+    active_path = build_learning_path_detail(active_id) if active_id else None
+    return {
+        "tracks": tracks,
+        "total_tracks": total_tracks,
+        "recent_sessions": recent_chats,
+        "active_id": active_id,
+        "active_path": active_path,
     }
 
 

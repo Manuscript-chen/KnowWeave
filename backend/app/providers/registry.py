@@ -87,8 +87,12 @@ def _clean_model_display_name(name: str, fallback_model: str = "") -> str:
     return s or fallback_model or "自定义模型"
 
 
-def cleanup_and_normalize_models() -> None:
+def cleanup_and_normalize_models(
+    *,
+    _defer_key_writes: list[tuple[str, str | None]] | None = None,
+) -> None:
     """自动清理历史重复注册项、移除冗余 Token Plan / 主力 / 极速 / 轻量标签，并安全合并相同 (provider, base_url, model) 的重复模型。"""
+    local_deferred: list[tuple[str, str | None]] = []
     with db.tx():
         rows = db.q("SELECT * FROM models ORDER BY created")
         if not rows:
@@ -139,7 +143,10 @@ def cleanup_and_normalize_models() -> None:
                 for d in ordered[1:]:
                     dk = get_api_key(d["id"])
                     if dk:
-                        set_api_key(keeper["id"], dk)
+                        if _defer_key_writes is not None:
+                            _defer_key_writes.append((keeper["id"], dk))
+                        else:
+                            local_deferred.append((keeper["id"], dk))
                         break
             # 若重复项里有用户改过的不含默认前缀的名字，也保留更干净的名称
             for d in ordered[1:]:
@@ -147,6 +154,8 @@ def cleanup_and_normalize_models() -> None:
                 db.exec("UPDATE task_routes SET model_id=? WHERE model_id=?", (keeper["id"], did))
                 db.exec("UPDATE sessions SET model_id=? WHERE model_id=?", (keeper["id"], did))
                 db.exec("DELETE FROM models WHERE id=?", (did,))
+    for kid, kval in local_deferred:
+        set_api_key(kid, kval)
 
 
 # ------------------------------------------------------------------ 默认数据
@@ -767,6 +776,33 @@ def _check_discover_ip_block_reason(ip_obj, *, allow_lan: bool) -> str | None:
     return _DISCOVER_WARNING_TEXT.get(code) if code else None
 
 
+def _sanitize_error_params(val: Any, *, extra_secrets: list[str] | None = None) -> Any:
+    if isinstance(val, str):
+        return _sanitize_discover_error(val, extra_secrets=extra_secrets)
+    if isinstance(val, dict):
+        return {k: _sanitize_error_params(v, extra_secrets=extra_secrets) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_error_params(v, extra_secrets=extra_secrets) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_sanitize_error_params(v, extra_secrets=extra_secrets) for v in val)
+    return val
+
+
+def _effective_base_url(base_url: str | None, provider: str | None = "openai") -> str:
+    """Resolve provider default base_url when base_url is empty so origin checks stay accurate."""
+    raw = str(base_url or "").strip()
+    if raw:
+        return raw
+    prov_low = str(provider or "openai").strip().lower()
+    if prov_low == "mock":
+        return ""
+    if prov_low == "anthropic":
+        return "https://api.anthropic.com"
+    if prov_low == "ollama":
+        return "http://127.0.0.1:11434/v1"
+    return "https://api.openai.com/v1"
+
+
 def _is_lan_or_local_url(clean_base: str) -> bool:
     import ipaddress
     from urllib.parse import urlsplit
@@ -775,9 +811,9 @@ def _is_lan_or_local_url(clean_base: str) -> bool:
     try:
         sp = urlsplit(clean_base)
         host = (sp.hostname or "").strip().lower().rstrip(".")
-        if not host:
+        if not host or host.endswith(".internal"):
             return False
-        if host.endswith((".local", ".internal", ".lan", ".home")):
+        if host.endswith((".local", ".lan", ".home")):
             return True
         ip = ipaddress.ip_address(host)
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
@@ -788,62 +824,33 @@ def _is_lan_or_local_url(clean_base: str) -> bool:
 
 
 def _validate_discover_url_code(clean_base: str, *, allow_lan: bool | None = None) -> tuple[str | None, dict]:
-    """校验模型发现与重排上游地址：Fail-Closed DNS 解析 + 禁止内网/回环/CGNAT/ULA/云元数据 SSRF，返回结构化英文错误码。"""
+    """统一委托 net_guard.validate_outbound_url_detail 执行 Fail-Closed SSRF 校验（无条件阻断 *.internal/元数据/CGNAT）。"""
     import ipaddress
-    import socket
-    from urllib.parse import urlsplit
 
     if allow_lan is None:
         allow_lan = is_allow_lan_services()
-
-    try:
-        sp = urlsplit(clean_base)
-    except Exception:  # noqa: BLE001
-        return "ERR_PROVIDER_URL_INVALID", {}
-    if sp.scheme not in ("http", "https") or not sp.hostname:
-        return "ERR_PROVIDER_URL_SCHEME_INVALID", {}
-    host = (sp.hostname or "").strip().lower().rstrip(".")
-    if not host or "%" in host or any(c.isspace() for c in host):
-        return "ERR_PROVIDER_URL_HOST_INVALID", {}
-    if host in _METADATA_HOSTNAMES:
-        return "ERR_PROVIDER_SSRF_METADATA", {"host": host}
-
-    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
-        if not allow_lan:
-            return "ERR_PROVIDER_SSRF_LOOPBACK", {"host": host}
+    ok, code, params = net_guard.validate_outbound_url_detail(
+        clean_base,
+        allow_lan=bool(allow_lan),
+        allow_loopback=bool(allow_lan),
+        resolve_dns=True,
+        allow_tun_fake_ip=False,
+    )
+    if ok:
         return None, {}
-
-    if host.endswith((".local", ".internal", ".lan", ".home", ".arpa")) and not allow_lan:
-        return "ERR_PROVIDER_SSRF_LAN_DOMAIN", {"host": host}
-
-    literal_ip = _try_parse_discover_ip(host)
-    if literal_ip is not None:
-        return _check_discover_ip_block_code(literal_ip, allow_lan=bool(allow_lan))
-
-    try:
-        port = sp.port or (443 if sp.scheme == "https" else 80)
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return "ERR_SSRF_DNS_FAILED", {"host": host}
-
-    ips: list[str] = []
-    for info in infos or ():
-        if info and len(info) >= 5 and info[4]:
-            addr_str = str(info[4][0]).split("%", 1)[0]
-            if addr_str:
-                ips.append(addr_str)
-    if not ips:
-        return "ERR_SSRF_DNS_EMPTY", {"host": host}
-
-    for addr_str in ips:
+    host = str(params.get("host") or "").strip().lower()
+    if code in ("ERR_SSRF_BLOCKED_IP", "ERR_SSRF_BLOCKED_HOST") and host:
+        if host in _METADATA_HOSTNAMES:
+            return "ERR_PROVIDER_SSRF_METADATA", params
         try:
-            ip = ipaddress.ip_address(addr_str)
+            ip = ipaddress.ip_address(host.split("%", 1)[0])
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if ip.is_link_local or str(ip) == "100.100.100.200":
+                return "ERR_PROVIDER_SSRF_METADATA", params
         except ValueError:
-            return "ERR_SSRF_BLOCKED_IP", {"host": host}
-        block_code, block_params = _check_discover_ip_block_code(ip, allow_lan=bool(allow_lan))
-        if block_code:
-            return block_code, block_params
-    return None, {}
+            pass
+    return code or "ERR_SSRF_BLOCKED", params
 
 
 def _validate_discover_url(clean_base: str, *, allow_lan: bool | None = None) -> str | None:
@@ -861,44 +868,26 @@ async def _safe_discover_get(
     allow_lan: bool | None = None,
     max_hops: int = 4,
 ):
-    """逐跳校验 SSRF 与纯断网策略的受控 GET 请求（拦截 301/302/303/307/308 跳转内网并防跨域名泄露密钥）。"""
-    from urllib.parse import urljoin
-
-    origin_hp = _url_host_port(url)
-    cur_url = url
-    cur_headers = dict(headers or {})
-    cur_params = params
-    for hop in range(max_hops + 1):
-        if is_local_only_mode() and not _is_local_url(cur_url):
-            raise _SSRFBlockedError("ERR_AIRGAPPED_OFFLINE", status_code=403)
-        err_code, err_params = _validate_discover_url_code(cur_url, allow_lan=allow_lan)
-        if err_code:
-            raise _SSRFBlockedError(err_code, status_code=400, params=err_params)
-        req_headers = dict(cur_headers)
-        if hop > 0 and _url_host_port(cur_url) != origin_hp:
-            for sensitive_hdr in ("Authorization", "authorization", "x-api-key", "X-Api-Key", "api-key", "Api-Key"):
-                req_headers.pop(sensitive_hdr, None)
-        resp = await client.get(cur_url, headers=req_headers, params=cur_params if hop == 0 else None)
-        if resp.status_code in (301, 302, 303, 307, 308):
-            loc = resp.headers.get("location")
-            if not loc:
-                raise _SSRFBlockedError(
-                    "ERR_SSRF_REDIRECT_NO_LOCATION",
-                    status_code=400,
-                    params={"status": resp.status_code},
-                )
-            next_url = urljoin(cur_url, loc)
-            hop_code, hop_params = _validate_discover_url_code(next_url, allow_lan=allow_lan)
-            if hop_code:
-                raise _SSRFBlockedError(
-                    "ERR_SSRF_REDIRECT_BLOCKED",
-                    status_code=400,
-                    params={"reason": hop_code, **hop_params},
-                )
-            cur_url = next_url
-            continue
-        return resp
-    raise _SSRFBlockedError("ERR_SSRF_TOO_MANY_REDIRECTS", status_code=400)
+    """统一委托 net_guard.safe_request 执行逐跳 SSRF、纯断网与跨源凭据剥离校验。"""
+    eff_allow_lan = is_allow_lan_services() if allow_lan is None else bool(allow_lan)
+    airgap_active = is_local_only_mode()
+    if airgap_active and not _is_local_url(url):
+        raise _SSRFBlockedError("ERR_AIRGAPPED_OFFLINE", status_code=403)
+    try:
+        return await net_guard.safe_request(
+            client,
+            "GET",
+            url,
+            allow_lan=eff_allow_lan,
+            allow_loopback=eff_allow_lan,
+            allow_tun_fake_ip=False,
+            max_redirects=max_hops,
+            check_airgapped=True,
+            headers=dict(headers or {}),
+            params=params,
+        )
+    except (net_guard.UnsafeOutboundUrlError, net_guard.AirgappedBlockedError) as exc:
+        raise _SSRFBlockedError(exc.error_code, status_code=exc.status_code, params=exc.params) from None
 
 
 def find_stored_api_key(
@@ -906,39 +895,47 @@ def find_stored_api_key(
     inherit_from_model_id: str = "",
     provider_id: str = "",
     base_url: str = "",
+    provider: str = "",
+    exclude_model_ids: set[str] | frozenset[str] | None = None,
 ) -> str | None:
     """按指定模型 ID、provider_id 或相同 API Base URL 查找已存储的 API Key。
 
-    安全约束：当传入目标 base_url 时，仅允许从相同源（(scheme, host, port)）的已存模型继承密钥，
-    严禁跨主机或从 HTTPS 降级至 HTTP 继承存量密钥（防 SSRF / 协议降级窃密）。
+    安全约束：仅允许从相同有效源（(scheme, host, port)，含空 base_url 解析后的默认供应商端点）
+    的已存模型继承密钥，严禁跨主机、跨默认供应商端点或从 HTTPS 降级至 HTTP 继承存量密钥。
     """
+    excluded = set(exclude_model_ids or ())
     has_base_url = bool(str(base_url or "").strip())
-    target_origin = _url_origin_tuple(base_url)
+    has_provider = bool(str(provider or "").strip())
+    has_scope = has_base_url or has_provider
+    eff_target_url = _effective_base_url(base_url, provider or "openai") if has_scope else ""
+    target_origin = _url_origin_tuple(eff_target_url) if eff_target_url else ("", "", 0)
     has_target_origin = bool(target_origin[0] and target_origin[1])
-    if inherit_from_model_id:
+    if inherit_from_model_id and inherit_from_model_id not in excluded:
         src_row = get_model(inherit_from_model_id)
         if src_row:
-            src_origin = _url_origin_tuple(src_row.get("base_url") or "")
+            src_eff_url = _effective_base_url(src_row.get("base_url") or "", src_row.get("provider") or "openai")
+            src_origin = _url_origin_tuple(src_eff_url)
             has_src_origin = bool(src_origin[0] and src_origin[1])
-            if not has_base_url or (has_target_origin and has_src_origin and src_origin == target_origin):
+            if not has_scope or (has_target_origin and has_src_origin and src_origin == target_origin):
                 k = get_api_key(inherit_from_model_id)
                 if k:
                     return k
-    target_url = _norm_api_url_key(base_url)
+    target_url = _norm_api_url_key(eff_target_url if has_base_url else "")
     target_pid = str(provider_id or "").strip().lower()
     if not target_url and not target_pid:
         return None
     for row in db.q("SELECT * FROM models ORDER BY created DESC"):
-        if row["id"] == "mock":
+        if row["id"] == "mock" or row["id"] in excluded:
             continue
         ex = config.loads(row.get("extra"), {}) or {}
         row_pid = str(ex.get("provider_id") or "").strip().lower() if isinstance(ex, dict) else ""
-        row_url = _norm_api_url_key(row.get("base_url") or "")
-        row_origin = _url_origin_tuple(row.get("base_url") or "")
+        row_eff_url = _effective_base_url(row.get("base_url") or "", row.get("provider") or "openai")
+        row_url = _norm_api_url_key(row_eff_url)
+        row_origin = _url_origin_tuple(row_eff_url)
         has_row_origin = bool(row_origin[0] and row_origin[1])
         same_origin = bool(has_target_origin and has_row_origin and row_origin == target_origin)
         same_url = bool(target_url and row_url == target_url and same_origin)
-        same_pid = bool(target_pid and row_pid == target_pid and (not has_base_url or same_origin))
+        same_pid = bool(target_pid and row_pid == target_pid and (not has_scope or same_origin))
         if same_url or same_pid:
             k = get_api_key(row["id"])
             if k:
@@ -1063,7 +1060,12 @@ def validate_runtime_provider_url(model: dict | None, *, resolve_dns: bool = Tru
     )
 
 
-def save_model(data: dict, model_id: str | None = None) -> dict:
+def save_model(
+    data: dict,
+    model_id: str | None = None,
+    *,
+    _defer_key_writes: list[tuple[str, str | None]] | None = None,
+) -> dict:
     raw_extra = data.get("extra") if isinstance(data.get("extra"), dict) else config.loads(data.get("extra"), {}) or {}
     fields = {k: data[k] for k in MODEL_FIELDS if k in data}
     if "name" in fields:
@@ -1081,12 +1083,13 @@ def save_model(data: dict, model_id: str | None = None) -> dict:
         _validate_model_base_url(eff_base_url, provider=eff_provider, extra=eff_extra, runtime=False)
 
     origin_changed = False
-    if prev_row is not None and "base_url" in fields:
-        old_origin = _url_origin_tuple(prev_row.get("base_url") or "")
-        new_origin = _url_origin_tuple(fields.get("base_url") or "")
+    if prev_row is not None and ("base_url" in fields or "provider" in fields):
+        old_origin = _url_origin_tuple(_effective_base_url(prev_row.get("base_url") or "", prev_row.get("provider") or "openai"))
+        new_origin = _url_origin_tuple(_effective_base_url(eff_base_url, eff_provider))
         if old_origin != new_origin:
             origin_changed = True
 
+    pending_keys: list[tuple[str, str | None]] = _defer_key_writes if _defer_key_writes is not None else []
     with db.tx():
         if model_id and prev_row is not None:
             db.update("models", "id", model_id, fields)
@@ -1116,23 +1119,27 @@ def save_model(data: dict, model_id: str | None = None) -> dict:
 
         explicit_key = (data.get("api_key") or "").strip()
         if explicit_key:
-            set_api_key(model_id, explicit_key)
+            pending_keys.append((model_id, explicit_key))
             _clear_health_entry(model_id)
         elif origin_changed:
-            set_api_key(model_id, None)
+            pending_keys.append((model_id, None))
             _clear_health_entry(model_id)
-        elif "base_url" in fields:
+        elif "base_url" in fields or "provider" in fields:
             _clear_health_entry(model_id)
 
         if not explicit_key and not origin_changed and not get_api_key(model_id) and not _is_local(fields):
+            pending_map = dict(pending_keys)
+            cleared_ids = {kid for kid, kval in pending_map.items() if kval is None}
             inherited = find_stored_api_key(
                 inherit_from_model_id=str(data.get("inherit_key_from") or ""),
                 provider_id=str(raw_extra.get("provider_id") or "") if isinstance(raw_extra, dict) else "",
-                base_url=str(fields.get("base_url") or ""),
+                base_url=eff_base_url,
+                provider=eff_provider,
+                exclude_model_ids=cleared_ids,
             )
             if inherited:
-                set_api_key(model_id, inherited)
-        cleanup_and_normalize_models()
+                pending_keys.append((model_id, inherited))
+        cleanup_and_normalize_models(_defer_key_writes=pending_keys)
         out = get_model(model_id) or (db.q1("SELECT * FROM models WHERE model=?", (fields.get("model"),)) or {})
         # 若用户在模型编辑器中显式修改了 price_in / price_out，同步覆盖价目表中同 model_id / model 名旧条目，防止旧价目表暗中遮蔽
         if out and ("price_in" in fields or "price_out" in fields):
@@ -1153,6 +1160,9 @@ def save_model(data: dict, model_id: str | None = None) -> dict:
                         changed = True
                 if changed:
                     db.set_setting("dual_track_budget", {**saved_dt, "price_table": pt})
+    if _defer_key_writes is None:
+        for kid, kval in pending_keys:
+            set_api_key(kid, kval)
     if out:
         out["has_key"] = out.get("provider") == "mock" or bool(get_api_key(out["id"])) or _is_local(out)
         out["extra"] = config.loads(out.get("extra"), {})
@@ -1187,6 +1197,7 @@ def batch_update_group(
         _validate_model_base_url(clean_base, provider=provider or "openai", runtime=False)
     explicit_key = (api_key or "").strip()
     updated = 0
+    pending_keys: list[tuple[str, str | None]] = []
     with db.tx():
         for mid in model_ids or []:
             if not mid or mid == "mock":
@@ -1196,12 +1207,17 @@ def batch_update_group(
                 continue
             fields: dict = {}
             origin_changed = False
+            eff_new_base = clean_base if clean_base is not None else (row.get("base_url") or "")
+            eff_new_prov = provider or (row.get("provider") or "openai")
             if clean_base is not None:
                 fields["base_url"] = clean_base
-                if _url_origin_tuple(row.get("base_url") or "") != _url_origin_tuple(clean_base):
-                    origin_changed = True
             if provider:
                 fields["provider"] = provider
+            if clean_base is not None or provider:
+                old_origin = _url_origin_tuple(_effective_base_url(row.get("base_url") or "", row.get("provider") or "openai"))
+                new_origin = _url_origin_tuple(_effective_base_url(eff_new_base, eff_new_prov))
+                if old_origin != new_origin:
+                    origin_changed = True
             if group_label is not None or source_kind is not None:
                 ex = config.loads(row.get("extra"), {}) or {}
                 if not isinstance(ex, dict):
@@ -1214,15 +1230,17 @@ def batch_update_group(
             if fields:
                 db.update("models", "id", mid, fields)
             if explicit_key:
-                set_api_key(mid, explicit_key)
+                pending_keys.append((mid, explicit_key))
                 _clear_health_entry(mid)
             elif origin_changed:
-                set_api_key(mid, None)
+                pending_keys.append((mid, None))
                 _clear_health_entry(mid)
-            elif clean_base is not None:
+            elif clean_base is not None or provider:
                 _clear_health_entry(mid)
             updated += 1
-        cleanup_and_normalize_models()
+        cleanup_and_normalize_models(_defer_key_writes=pending_keys)
+    for kid, kval in pending_keys:
+        set_api_key(kid, kval)
     return {"ok": True, "updated": updated, "models": list_models(), "routes": get_routes()}
 
 
@@ -1256,16 +1274,18 @@ def sync_provider_models(
         norm_url = norm_url.rstrip("/") + "/openai"
     if norm_url:
         _validate_model_base_url(norm_url, provider=prov, runtime=False)
+    eff_norm_url = _effective_base_url(norm_url, prov)
     norm_url_key = _norm_api_url_key(norm_url)
-    new_origin = _url_origin_tuple(norm_url)
+    new_origin = _url_origin_tuple(eff_norm_url)
     kind = "custom" if source_kind == "custom" else "third_party"
     clean_label = str(provider_label or provider_id or "").strip()[:60]
     explicit_key = (api_key or "").strip()
 
     saved_ids: list[str] = []
+    pending_keys: list[tuple[str, str | None]] = []
     with db.tx():
-        # 查找同分组已有密钥（仅从相同 (scheme, host, port) 继承，绝不跨主机或协议降级窃密）
-        inherited_key = explicit_key or find_stored_api_key(provider_id=provider_id, base_url=norm_url)
+        # 查找同分组已有密钥（仅从相同有效 (scheme, host, port) 继承，绝不跨主机/跨默认供应商或协议降级窃密）
+        inherited_key = explicit_key or find_stored_api_key(provider_id=provider_id, base_url=norm_url, provider=prov)
         existing_group_ids: list[str] = []
         for r in db.q("SELECT * FROM models"):
             if r["id"] == "mock":
@@ -1275,7 +1295,8 @@ def sync_provider_models(
             same_pid = provider_id and isinstance(ex, dict) and ex.get("provider_id") == provider_id
             if same_url or same_pid:
                 existing_group_ids.append(r["id"])
-                if not inherited_key and (not norm_url or _url_origin_tuple(r.get("base_url") or "") == new_origin):
+                row_origin = _url_origin_tuple(_effective_base_url(r.get("base_url") or "", r.get("provider") or "openai"))
+                if not inherited_key and row_origin == new_origin:
                     k = get_api_key(r["id"])
                     if k:
                         inherited_key = k
@@ -1296,16 +1317,17 @@ def sync_provider_models(
                 ex["source_kind"] = kind
                 upd: dict = {"extra": config.dumps(ex)}
                 origin_changed = False
+                row_origin = _url_origin_tuple(_effective_base_url(row.get("base_url") or "", row.get("provider") or "openai"))
                 if norm_url:
                     upd["base_url"] = norm_url
-                    if _url_origin_tuple(row.get("base_url") or "") != new_origin:
-                        origin_changed = True
+                if row_origin != new_origin:
+                    origin_changed = True
                 db.update("models", "id", eid, upd)
                 if explicit_key:
-                    set_api_key(eid, explicit_key)
+                    pending_keys.append((eid, explicit_key))
                     _clear_health_entry(eid)
                 elif origin_changed:
-                    set_api_key(eid, None)
+                    pending_keys.append((eid, None))
                     _clear_health_entry(eid)
 
         for item in models_list or []:
@@ -1330,10 +1352,12 @@ def sync_provider_models(
             }
             if inherited_key:
                 payload["api_key"] = inherited_key
-            saved = save_model(payload)
+            saved = save_model(payload, _defer_key_writes=pending_keys)
             if saved and saved.get("id"):
                 saved_ids.append(saved["id"])
 
+    for kid, kval in pending_keys:
+        set_api_key(kid, kval)
     return {"ok": True, "synced": len(saved_ids), "model_ids": saved_ids, "models": list_models(), "routes": get_routes()}
 
 
@@ -1468,9 +1492,9 @@ async def discover_available_models(
                         headers={**hdrs, "Authorization": f"Bearer {resolved_key}"},
                         allow_lan=allow_lan,
                     )
-                    if r2.status_code < 400:
+                    if 200 <= r2.status_code < 300:
                         r = r2
-                if r.status_code >= 400:
+                if not (200 <= r.status_code < 300):
                     raise DomainRuntimeError(
                         "ERR_PROVIDER_HTTP_ERROR",
                         status_code=502,
@@ -1487,7 +1511,7 @@ async def discover_available_models(
                     headers={"Accept": "application/json"},
                     allow_lan=allow_lan,
                 )
-                if r.status_code >= 400:
+                if not (200 <= r.status_code < 300):
                     raise DomainRuntimeError(
                         "ERR_PROVIDER_HTTP_ERROR",
                         status_code=502,
@@ -1513,7 +1537,7 @@ async def discover_available_models(
                 for u in candidate_urls:
                     try:
                         r = await _safe_discover_get(client, u, headers=hdrs, allow_lan=allow_lan)
-                        if r.status_code >= 400:
+                        if not (200 <= r.status_code < 300):
                             last_err = f"HTTP {r.status_code}: {r.text[:180]}"
                             continue
                         parsed = _extract_ids(r.json())
@@ -1534,7 +1558,7 @@ async def discover_available_models(
                         headers={"Accept": "application/json"},
                         allow_lan=allow_lan,
                     )
-                    if r_ol.status_code < 400:
+                    if 200 <= r_ol.status_code < 300:
                         ids = _extract_ids(r_ol.json())
 
         if not ids and last_err:
@@ -1545,9 +1569,14 @@ async def discover_available_models(
                 detail=last_err,
             )
     except Exception as e:  # noqa: BLE001
-        clean_err = _sanitize_discover_error(str(e), extra_secrets=[resolved_key] if resolved_key else None)
+        extra_sec = [resolved_key] if resolved_key else None
+        clean_err = _sanitize_discover_error(str(e), extra_secrets=extra_sec)
         err_code = e.error_code if isinstance(e, AppError) else "ERR_PROVIDER_DISCOVER_FAILED"
-        err_params = dict(e.params) if isinstance(e, AppError) else {"reason": clean_err}
+        err_params = (
+            _sanitize_error_params(dict(e.params), extra_secrets=extra_sec)
+            if isinstance(e, AppError)
+            else {"reason": clean_err}
+        )
         return {
             "ok": False,
             "models": [],
@@ -2400,7 +2429,7 @@ class LLM:
                         status_code=400,
                         params={"status": r.status_code},
                     )
-                if r.status_code >= 400:
+                if not (200 <= r.status_code < 300):
                     raise ProviderError(
                         "ERR_PROVIDER_RERANK_HTTP_ERROR",
                         status_code=502,

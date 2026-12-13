@@ -183,10 +183,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
       const nNote = drafts.filter((x) => x.kind === 'note').length;
       const nCard = drafts.filter((x) => x.kind === 'card').length;
       const nQ = drafts.filter((x) => x.kind === 'question').length;
+      const nPatch = drafts.filter((x) => x.kind === 'graph_patch').length;
       const parts = [
        nNote ? `笔记 ${nNote}` : '',
        nCard ? `闪卡 ${nCard}` : '',
        nQ ? `题目 ${nQ}` : '',
+       nPatch ? `图谱提案 ${nPatch}` : '',
       ].filter(Boolean);
       return `<div class="kw-draft-strip">
        <span>有 <b>${drafts.length}</b> 条 AI 生成草稿待审阅入库${parts.length ? `（${parts.join(' · ')}）` : ''}</span>
@@ -216,12 +218,13 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   const nNote = drafts.filter((d) => d.kind === 'note').length;
   const nCard = drafts.filter((d) => d.kind === 'card').length;
   const nQ = drafts.filter((d) => d.kind === 'question').length;
+  const nPatch = drafts.filter((d) => d.kind === 'graph_patch').length;
   const filter = this._draftKindFilter || 'all';
   const visible = filter === 'all' ? drafts : drafts.filter((d) => d.kind === filter);
   const selectedInVisible = visible.filter((d) => this._selectedDraftIds.has(String(d.id)));
   const allVisChecked = visible.length > 0 && selectedInVisible.length === visible.length;
   const QTYPE_LBL = { choice: '单选', multi: '多选', judge: '判断', blank: '填空', numeric: '数值', short: '简答', proof: '证明', programming: '编程' };
-  const SRC_LBL = { chat_summary: '对话总结', chat_message: '单条回答', ai_review: 'AI 闪卡', ai_generate: 'AI 自动出题', classic_web: '经典题抽取', classic_recall: '经典题回忆', goal: '目标拆解', note: '笔记提取', graph: '知识网', media: '网课伴学', pack: '学习包', tool_outline: '提纲工具' };
+  const SRC_LBL = { chat_summary: '对话总结', chat_message: '单条回答', ai_review: 'AI 闪卡', ai_generate: 'AI 自动出题', classic_web: '经典题抽取', classic_recall: '经典题回忆', goal: '目标拆解', note: '笔记提取', graph: '知识网', graph_curator: 'AI 图谱整理', media: '网课伴学', pack: '学习包', tool_outline: '提纲工具' };
 
   return `
    <div class="card" style="padding:16px">
@@ -253,6 +256,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
      <button type="button" class="btn sm ${filter === 'note' ? 'primary' : 'ghost'}" data-draft-filter="note">笔记 (${nNote})</button>
      <button type="button" class="btn sm ${filter === 'card' ? 'primary' : 'ghost'}" data-draft-filter="card">闪卡 (${nCard})</button>
      <button type="button" class="btn sm ${filter === 'question' ? 'primary' : 'ghost'}" data-draft-filter="question">题目 (${nQ})</button>
+     ${nPatch > 0 || filter === 'graph_patch' ? `<button type="button" class="btn sm ${filter === 'graph_patch' ? 'primary' : 'ghost'}" data-draft-filter="graph_patch">图谱提案 (${nPatch})</button>` : ''}
     </div>
     ${
      visible.length
@@ -267,6 +271,50 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
             d.source_ref || srcTag
              ? `<button type="button" class="chip" style="cursor:pointer" data-draft-src-type="${esc(d.source_type || '')}" data-draft-src-ref="${esc(d.source_ref || '')}">来源：${esc(srcTag ? `${srcTag}${d.source_ref ? ` · ${String(d.source_ref).slice(0, 22)}` : ''}` : String(d.source_ref).slice(0, 28))} →</button>`
              : '';
+
+           if (d.kind === 'graph_patch') {
+            const ops = Array.isArray(pl.ops) ? pl.ops : [];
+            const OP_LBL = {
+             merge_concept: '合并重复标签',
+             add_edge: '建立逻辑连边',
+             delete_edge: '移除冗余连边',
+             rename_concept: '规范概念命名',
+             update_summary: '补全概念摘要',
+            };
+            const opsHtml = ops.length
+             ? ops
+                .map((op) => {
+                 const lbl = OP_LBL[op.op] || op.op || '变更';
+                 const detail =
+                  op.op === 'merge_concept'
+                   ? `${op.source_name || op.source_id || ''} → ${op.target_name || op.target_id || ''}`
+                   : op.op === 'add_edge' || op.op === 'delete_edge'
+                    ? `${op.from_name || op.from_id || ''} → ${op.to_name || op.to_id || ''}${op.relation ? ` (${op.relation})` : ''}`
+                    : op.op === 'rename_concept'
+                     ? `${op.old_name || op.concept_id || ''} → ${op.new_name || ''}`
+                     : `${op.name || op.concept_id || ''}`;
+                 const reason = op.reason ? ` · ${op.reason}` : '';
+                 return `<div class="tiny" style="padding:5px 8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-soft)"><b>${esc(lbl)}</b>：${esc(detail)}${esc(reason)}</div>`;
+                })
+                .join('')
+             : '<div class="tiny">此提案无可执行变更。</div>';
+            return `<div class="card kw-draft-card is-graph-patch" data-draft-card="${esc(idStr)}" data-draft-kind="graph_patch">
+             <div class="row-between" style="flex-wrap:wrap;gap:8px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+               <input type="checkbox" data-draft-sel="${esc(idStr)}" ${checked ? 'checked' : ''} aria-label="选择此草稿">
+               <span class="chip accent">图谱整理提案</span>
+               <span class="chip">${ops.length} 项变更</span>
+               ${srcBtn}
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+               <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">✓ 批准并应用到图谱</button>
+               <button type="button" class="btn sm ghost danger" data-draft-del="${esc(idStr)}">丢弃</button>
+              </div>
+             </div>
+             <div style="font-weight:600;margin-top:6px">${esc(d.title || pl.summary || '知识网局域整理提案')}</div>
+             <div style="display:grid;gap:6px;margin-top:6px">${opsHtml}</div>
+            </div>`;
+           }
 
            if (d.kind === 'note') {
             const rawStyle = String(pl.style_id || pl.style || 'deep_logic').replace(/^style:/, '');
@@ -737,6 +785,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   const collectDraftEdits = (id, target) => {
    const selId = CSS.escape(String(id));
    if (!this.root.querySelector(`[data-draft-card="${selId}"]`)) return null;
+   if (target.kind === 'graph_patch') return null;
    if (target.kind === 'note') {
     const titleEl = this.root.querySelector(`[data-draft-edit-title="${selId}"]`);
     const folderEl = this.root.querySelector(`[data-draft-edit-folder="${selId}"]`);
@@ -1005,7 +1054,8 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     } else {
      if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
      const committed = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/commit`, {});
-     if (target.kind === 'note') {
+     if (target.kind === 'graph_patch') return null;
+   if (target.kind === 'note') {
       const noteName = edits?.title || target.payload?.title || target.title || '';
       const notePath = committed?.result?.path || committed?.path || '';
       if (noteName || notePath) {
@@ -1014,7 +1064,16 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
      }
     }
     this._selectedDraftIds.delete(String(id));
-    toast(target.kind === 'note' ? '笔记草稿已批准写入正式笔记库 ✓' : target.kind === 'card' ? '复习闪卡已批准入库 ✓' : '练习题已批准入正式题库 ✓', '✓');
+    toast(
+     target.kind === 'note'
+      ? '笔记草稿已批准写入正式笔记库 ✓'
+      : target.kind === 'card'
+       ? '复习闪卡已批准入库 ✓'
+       : target.kind === 'graph_patch'
+        ? '图谱整理提案已批准并应用到知识网 ✓'
+        : '练习题已批准入正式题库 ✓',
+     '✓'
+    );
     await this.show();
    };
   });

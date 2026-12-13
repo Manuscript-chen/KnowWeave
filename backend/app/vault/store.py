@@ -720,6 +720,11 @@ def delete_note(path: str) -> None:
         _notify_self_delete(rel)
     _remove_index(rel)
     _relink()
+    try:
+        from ..graph.auto_link import reconcile_note_removal
+        reconcile_note_removal(rel)
+    except Exception:  # noqa: BLE001
+        log.warning("Failed to reconcile graph concepts after deleting note %s", rel, exc_info=True)
 
 
 def _new_link_target(orig_target: str, new_rel: str, after: _Resolver, from_path: str) -> str:
@@ -799,9 +804,10 @@ def rename_note(old: str, new: str) -> dict:
             _notify_self_write(cur, rewritten)
             _index_file(cur, data=rewritten)
     _relink()
-    try:  # 同步知识网中引用该笔记的概念（表由 db.SCHEMA 定义）
-        db.exec("UPDATE concepts SET note_path=? WHERE note_path=?", (new_rel, old_rel))
-    except sqlite3.Error:
+    try:  # 同步知识网中引用该笔记的概念与 concept_notes 多对多绑定
+        from ..graph.auto_link import reconcile_note_rename
+        reconcile_note_rename(old_rel, new_rel)
+    except Exception:  # noqa: BLE001
         log.warning("Failed to sync concept note_path after rename %s -> %s", old_rel, new_rel, exc_info=True)
     note = read_note(new_rel)
     assert note is not None

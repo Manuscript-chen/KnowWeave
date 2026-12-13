@@ -1,0 +1,49 @@
+{
+  "suite_id": "gen_bilingual",
+  "name": "中英双语与混语资料泛化集",
+  "split": "held_out",
+  "cases": [
+    {
+      "id": "BI-01",
+      "discipline": "编程语言与面向对象",
+      "language": "en",
+      "title": "英文界面分步白板 + 代码验证融合（递归调用栈）",
+      "check": "en_stepboard_code_synergy"
+    },
+    {
+      "id": "BI-02",
+      "discipline": "编程语言与面向对象",
+      "language": "en",
+      "title": "英文界面追问 Polymorphism 自动建立 Inheritance / Abstract Class 前置推荐链",
+      "check": "en_prereq_chain_to_today"
+    },
+    {
+      "id": "BI-03",
+      "discipline": "英语与外语学习",
+      "language": "en",
+      "title": "英文界面检索中文个人笔记，静态/动态提示全英文且回复零中文泄露",
+      "check": "en_ui_zh_note_zero_cjk_leak"
+    },
+    {
+      "id": "BI-04",
+      "discipline": "前沿AI英文论文",
+      "language": "zh-CN",
+      "title": "中文界面检索英文参考库，保留英文术语并精准 [n] 溯源",
+      "check": "zh_ui_en_kb_grounding"
+    },
+    {
+      "id": "BI-05",
+      "discipline": "大学数学与考研数学",
+      "language": "en",
+      "title": "英文场景模板（T1-T5）assembler 无中文标题泄露",
+      "check": "en_assembler_all_templates_localized"
+    },
+    {
+      "id": "BI-06",
+      "discipline": "人文与历史文献精读",
+      "language": "en",
+      "title": "英文 strict 模式资料未覆盖时如实拒答",
+      "check": "en_strict_refusal"
+    }
+  ]
+}

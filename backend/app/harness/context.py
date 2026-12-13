@@ -85,15 +85,21 @@ def _mock_compress(req) -> str:
 register_mock("ctx_filter", _mock_filter)
 register_mock("ctx_compress", _mock_compress)
 
-FILTER_PROMPT = """你是上下文筛选器。下面是为回答学生问题而初步检索到的候选资料。请判断每条资料对回答该问题的价值：
-3=必需（直接相关的证据或前置知识），2=有用（类比、对比、应用），1=弱相关（只保留标题备查），0=无关（丢弃）。
+FILTER_PROMPT = """你是多源学习资料上下文筛选器。请判断每条候选资料对回答学生问题的证据价值：
+3=必需（直接给出核心定义、公式、前提条件、反例，或存在需要纠偏的个人笔记冲突观点），
+2=有用（关键类比、对比、应用例题或跨参考库印证），
+1=弱相关（仅保留标题供按需取回），
+0=无关（丢弃）。
 问题：{query}
 当前模式：{mode}
 候选：
 {items}
-只输出 JSON：{{"items": [{{"id": "候选ID", "score": 0-3, "use": "前置|类比|对比|应用|证据|背景"}}]}}"""
+只输出 JSON：{{"items": [{{"id": "候选ID", "score": 0-3, "use": "前置|类比|对比|冲突核查|应用|证据|背景"}}]}}"""
 
-COMPRESS_PROMPT = """请围绕问题「{query}」压缩下面每段资料：只保留与问题相关的信息，公式与定义原样保留，每段不超过 120 字。
+COMPRESS_PROMPT = """请围绕问题「{query}」定向压缩下面每段资料：
+- 严格保留核心公式、定义成立前提、数值条件与边界反例（绝不为了凑字数删掉前提或符号）；
+- 若片段属于个人笔记中的错误直觉，原样保留该表述以便后续温和纠偏；
+- 每段控制在 140 字以内。
 {blocks}
 只输出 JSON：{{"资料ID": "压缩后的文本"}}"""
 
@@ -229,6 +235,65 @@ def _compute_learner_delta(frozen_txt: str, live_txt: str) -> str:
         if s.startswith(("#当前", "#目标", "#自定义讲解习惯", "#用户自定义讲解要求", "#方法", "#学生")):
             changed.append(s)
     return "\n".join(changed[:3])
+
+
+def _build_prereq_recency_cue(
+    query: str,
+    *,
+    mode: str,
+    strict_mode: bool,
+    lang_code: str,
+    has_graph_context: bool,
+) -> str:
+    """在自由对话/引导模式下注入极简 1 行前置诊断近因提示（零学科硬编码、不改静态 KV 前缀、跳过闲聊/临时约束）。"""
+    if mode not in ("chat", "tutor") or strict_mode:
+        return ""
+    q = str(query or "").strip()
+    if len(q) < 8:
+        return ""
+    try:
+        from ..memory import strategies as _mem_st
+        if _mem_st._TRIVIAL_MEMORY_RE.match(q) or _mem_st._is_ephemeral_or_chitchat(q):
+            return ""
+    except Exception:  # noqa: BLE001
+        log.debug("Failed checking chitchat filter for prereq cue", exc_info=True)
+    if lang_code == "en":
+        if has_graph_context:
+            return (
+                "<prereq_check>Learning-path link (omit on chitchat, plan edits, or habit updates): Check the graph/mastery above. "
+                "If this topic relies on 1–2 foundational prerequisites NOT yet mastered (>=75%), append ONE 3-line ```prereq block "
+                "at the very end: {\"missing\":\"Immediate Prereq\",\"prereqs\":[\"Unmastered Prereq\"],\"current_topic\":\"Current Topic\","
+                "\"reason\":\"short reason\",\"estimated_min\":6,\"prompt\":\"short starter\"} (never include mastered >=75% concepts).</prereq_check>"
+            )
+        return (
+            "<prereq_check>Learning-path link (omit on chitchat, plan edits, or habit updates): No mastered concepts matched yet. "
+            "If this concept, theorem, or mechanism builds on 1–2 foundational prerequisites, you MUST append ONE 3-line ```prereq block "
+            "at the very end: {\"missing\":\"Immediate Prereq\",\"prereqs\":[\"Foundation\",\"Immediate Prereq\"],\"current_topic\":\"Current Topic\","
+            "\"reason\":\"short reason\",\"estimated_min\":6,\"prompt\":\"short starter\"} (keep concept names concise).</prereq_check>"
+        )
+    if lang_code == "ja":
+        if has_graph_context:
+            return (
+                "<prereq_check>学習パス連携（雑談・予定/習慣変更時は不要）：上記の習得度を確認し、本トピックが未習得（<75%）の前提1〜2件に依存する場合、"
+                "回答末尾に3行の ```prereq ブロックを必ず1つ添えてください：{\"missing\":\"直接前提\",\"prereqs\":[\"未習得前提\"],\"current_topic\":\"本テーマ\","
+                "\"reason\":\"簡潔な理由\",\"estimated_min\":6,\"prompt\":\"復習開始プロンプト\"}（習得済みは除外）。</prereq_check>"
+            )
+        return (
+            "<prereq_check>学習パス連携（雑談・予定/習慣変更時は不要）：一致する習得済み概念はまだありません。前提基礎に依存する発展概念・定理・仕組みであれば、"
+            "回答末尾に3行の ```prereq ブロックを必ず1つ添えてください：{\"missing\":\"直接前提\",\"prereqs\":[\"基礎前提1\",\"直接前提2\"],\"current_topic\":\"本テーマ\","
+            "\"reason\":\"簡潔な理由\",\"estimated_min\":6,\"prompt\":\"復習開始プロンプト\"}。</prereq_check>"
+        )
+    if has_graph_context:
+        return (
+            "<prereq_check>学习路径联动（非闲聊/非调计划/非改习惯时）：对照上方图谱与掌握度，若本轮概念依赖 1–2 个尚未掌握（<75%）的关键前置，"
+            "正常答完后务必在回答最末尾附 1 个三行 ```prereq 块：{\"missing\":\"直接前置\",\"prereqs\":[\"未掌握前置\"],\"current_topic\":\"本轮概念\","
+            "\"reason\":\"简短理由\",\"estimated_min\":6,\"prompt\":\"巩固前置的开场问句\"}（已掌握≥75%的绝不放入 prereqs，全已掌握则省略）。</prereq_check>"
+        )
+    return (
+        "<prereq_check>学习路径联动（非闲聊/非调计划/非改习惯时）：当前问题尚未命中学习者已掌握概念。若本轮讲解的概念、定理或机制依赖 1–2 个更基础的前置概念，"
+        "正常答完后务必在回答最末尾附 1 个三行 ```prereq 块：{\"missing\":\"直接前置\",\"prereqs\":[\"基础前置1\",\"直接前置2\"],\"current_topic\":\"本轮概念\","
+        "\"reason\":\"简短理由\",\"estimated_min\":6,\"prompt\":\"巩固前置的开场问句\"}（概念名保持 2–12 字干净术语）。</prereq_check>"
+    )
 
 
 def _format_dynamic_block(parts: list[str], lang_code: str) -> str:
@@ -426,21 +491,62 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
                 "ref": resolved_path,
                 "explicit": True,
             })
+        # 跨语种或口语提及「我的笔记 / my note」但关键词未直接命中时，补充最近非私密笔记进入候选，避免跨语种检索漏召回
+        if not seen_note_paths and re.search(r"我的笔记|笔记里|my\s+notes?|in\s+my\s+note", query or "", re.I):
+            for nr in store.list_notes()[:3]:
+                np_r = nr.get("path")
+                if not np_r or store.is_isolated_path(np_r) or np_r in seen_note_paths:
+                    continue
+                n_obj = store.read_note(np_r)
+                if not n_obj or store.is_isolated_path(n_obj.get("path")):
+                    continue
+                n_body = (n_obj.get("body") or n_obj.get("content") or "").strip()
+                if not n_body:
+                    continue
+                seen_note_paths.add(np_r)
+                cands.append({
+                    "id": f"note:{np_r}",
+                    "type": "note",
+                    "title": n_obj.get("title") or np_r,
+                    "text": n_body,
+                    "ref": np_r,
+                    "explicit": True,
+                })
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed loading note candidates in context.build", exc_info=True)
+    mounted_kbs_meta: list[dict] = []
     if kb_ids or use_all_kb:
         try:
             from ..rag import kb
             all_kbs = kb.list_kbs()
             allow_map = {k["id"]: bool(k.get("allow_cloud", True)) for k in all_kbs}
+            kb_info_map = {k["id"]: k for k in all_kbs}
             eff_kb_ids: list[str] | None = kb_ids or None
             if is_cloud_chat:
                 if eff_kb_ids:
                     eff_kb_ids = [kid for kid in eff_kb_ids if allow_map.get(kid, True)]
                 else:
                     eff_kb_ids = [k["id"] for k in all_kbs if k.get("allow_cloud", True)]
+            for kid_m in (eff_kb_ids or [k["id"] for k in all_kbs]):
+                km = kb_info_map.get(kid_m)
+                if km and (not is_cloud_chat or km.get("allow_cloud", True)):
+                    mounted_kbs_meta.append({"id": km["id"], "name": km["name"], "description": km.get("description") or ""})
             if eff_kb_ids is None or len(eff_kb_ids) > 0:
-                for h in await kb.search(query, eff_kb_ids, k=8):
+                kb_hits = await kb.search(query, eff_kb_ids, k=8)
+                # 跨语种检索兜底：若显式挂载了知识库且当前查法未命中词面，从允许访问的挂载库取前 2 篇文档首块作候选
+                if not kb_hits and kb_ids and eff_kb_ids:
+                    for kid_fb in eff_kb_ids[:2]:
+                        if is_cloud_chat and not allow_map.get(kid_fb, True):
+                            continue
+                        fb_rows = db.q(
+                            "SELECT c.id, c.kb_id, c.text, c.page, d.title, k.name AS kb_name "
+                            "FROM chunks c LEFT JOIN documents d ON d.id=c.doc_id LEFT JOIN knowledge_bases k ON k.id=c.kb_id "
+                            "WHERE c.kb_id=? ORDER BY c.ord LIMIT 2",
+                            (kid_fb,),
+                        )
+                        for fr in fb_rows:
+                            kb_hits.append({**fr, "explicit_kb_fallback": True})
+                for h in kb_hits:
                     kid_hit = h.get("kb_id")
                     if is_cloud_chat and kid_hit and not allow_map.get(kid_hit, True):
                         continue
@@ -450,13 +556,16 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
                     cands.append({
                         "id": f"kb:{h['id']}",
                         "type": "kb",
+                        "kb_id": kid_hit or "",
+                        "kb_name": h.get("kb_name") or (kb_info_map.get(kid_hit or "", {}).get("name") or ""),
                         "title": title,
                         "text": h["text"],
                         "ref": h["id"],
                         "allow_cloud": allow_map.get(kid_hit, True) if kid_hit else True,
+                        "explicit": bool(h.get("explicit_kb_fallback") or (kb_ids and kid_hit in kb_ids and len(kb_hits) <= 4)),
                     })
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed loading KB candidates in context.build", exc_info=True)
     stages.append({"name": "算法粗筛", "count": len(cands), "detail": "向量 + 全文 + 图谱邻居",
                    "ms": int((time.perf_counter() - t0) * 1000)})
 
@@ -562,7 +671,7 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             cand_topic = re.sub(r"^(?:学习|补短板|巩固|复习|跨科)\s*[·：:]\s*", "", str(session.get("topic") or session.get("title") or "")).strip()
             if cand_topic and not re.match(r"^(?:新对话|学习会话|导师会话|费曼会话|出题会话|精读会话|AI\s*对话|对话)$", cand_topic, re.I):
                 resolved_subject = _clean_graph_subject_name(cand_topic) or cand_topic[:24]
-        learner_txt = learner.teaching_instruction(resolved_subject, task_kind="teach", mode=mode)
+        learner_txt = learner.teaching_instruction(resolved_subject, task_kind="teach", mode=mode, lang=lang_code)
         protected.append({"title": f"学习者画像（{resolved_subject or '通用'} · {mode}）", "kind": "learner"})
     except Exception:  # noqa: BLE001
         pass
@@ -715,8 +824,24 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
                 title_only.append(c)
                 continue
             n = len(sources) + 1
-            sources.append({"n": n, "title": c["title"], "text": clean_txt, "type": c["type"], "ref": c["ref"]})
-            ev_lines.append(f"[{n}] {c['title']}：{clean_txt}")
+            kb_nm = str(c.get("kb_name") or "").strip()
+            if c["type"] == "kb":
+                if lang_code == "en":
+                    role_tag = f"[Reference KB: {kb_nm}]" if kb_nm else "[Reference KB]"
+                else:
+                    role_tag = f"[教材/参考库: {kb_nm}]" if kb_nm else "[教材/参考库]"
+            else:
+                role_tag = "[Personal Note]" if lang_code == "en" else "[个人笔记]"
+            sources.append({
+                "n": n,
+                "title": c["title"],
+                "text": clean_txt,
+                "type": c["type"],
+                "kb_name": kb_nm,
+                "authority": "reference_kb" if c["type"] == "kb" else "personal_note",
+                "ref": c["ref"],
+            })
+            ev_lines.append(f"[{n}] {role_tag} {c['title']}：{clean_txt}")
             used_ev += t
     # 分层前缀 + Hermes 会话级冻结快照：
     # 1) 冻结的学习者画像（<learner>）与核心记忆块（<frozen_memory>）归入静态系统前缀，整会话字节 100% 不变、吃满 KV 缓存；
@@ -767,8 +892,24 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             more_block = "<more_titles>（可用 search_notes / search_kb / read_note 取回）" + "；".join(dedup_more) + "</more_titles>"
             full_parts.append(more_block)
     src_block = ("<sources>\n" + "\n".join(ev_lines) + "\n</sources>") if ev_lines else ""
+    if mounted_kbs_meta:
+        kb_dir_lines = [
+            f"- {km['name']}" + (f"：{km['description'][:48]}" if km.get("description") else "")
+            for km in mounted_kbs_meta[:6]
+        ]
+        kb_dir_block = "<mounted_kbs>\n" + "\n".join(kb_dir_lines) + "\n</mounted_kbs>"
+        full_parts.append(kb_dir_block)
     if src_block:
         full_parts.append(src_block)
+    prereq_cue = _build_prereq_recency_cue(
+        query,
+        mode=mode,
+        strict_mode=strict_mode,
+        lang_code=lang_code,
+        has_graph_context=bool(graph_txt or concept_state_lines),
+    )
+    if prereq_cue:
+        full_parts.append(prereq_cue)
 
     # 构造同主题追问时的增量瘦身版本（省略前轮已投喂且未变化的图谱/摘要/错题，将重复长证据压缩为 1 行索引）
     compact_src_block = ""
@@ -825,6 +966,8 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
                 delta_parts.append(src_block)
         if more_block and not delta_applied:
             delta_parts.append(more_block)
+    if prereq_cue:
+        delta_parts.append(prereq_cue)
 
     from .prompts import resolve_reply_language
     lang_code, _ = resolve_reply_language(session_settings=session.get("settings") or {}, hs=hs)

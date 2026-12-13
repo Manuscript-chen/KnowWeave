@@ -165,15 +165,86 @@ def parse_subtitle_text(text: str) -> list[dict[str, Any]]:
     return segs
 
 
+def _clean_lesson_tags(raw_tags: Any) -> list[str]:
+    """规范化课程关联的知识 #Tag 列表（去重、去前导 #、跳过元标签）。"""
+    from ..graph import auto_link
+
+    items: list[str] = []
+    if isinstance(raw_tags, str):
+        items = [x.strip() for x in re.split(r"[,，;\n\s]+", raw_tags) if x.strip()]
+    elif isinstance(raw_tags, (list, tuple, set)):
+        items = [str(x or "").strip() for x in raw_tags if str(x or "").strip()]
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        clean = raw.lstrip("#").strip()[:60]
+        if not clean or auto_link.is_meta_tag(clean):
+            continue
+        low = clean.casefold()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(clean)
+    return out[:12]
+
+
+def _infer_default_lesson_tags(title: str) -> list[str]:
+    """当课程尚未显式绑定 #Tag 时，从标题提炼一个干净的知识标签供随堂笔记接入知识网。"""
+    clean = str(title or "").strip()
+    clean = re.sub(r"^(?:示例微课\s*[·:：\-]\s*|网课笔记\s*[-·:：]\s*|公开课\s*[·:：\-]\s*)", "", clean).strip()
+    if len(clean) > 32:
+        clean = re.split(r"[·:：|\-—/]+", clean)[0].strip()[:32]
+    return _clean_lesson_tags([clean]) if clean else []
+
+
+async def _ensure_lesson_tag_concepts(tags: list[str]) -> list[dict[str, Any]]:
+    """为课程绑定的知识 #Tag 确保对应概念节点存在（不覆写已有状态与掌握度）。"""
+    from ..graph import auto_link
+    from ..graph import graph as g
+
+    concepts: list[dict[str, Any]] = []
+    for raw_tg in _clean_lesson_tags(tags):
+        spec = auto_link.parse_knowledge_tag(raw_tg)
+        if not spec:
+            continue
+        subj = spec["subject"]
+        existing = g.find_concept(spec["name"], subj) or g.find_concept(spec["name"])
+        if existing:
+            concepts.append(existing)
+        else:
+            c = await g.upsert_concept(
+                spec["name"],
+                subject=subj,
+                summary=f"网课知识标签 #{spec['raw']}",
+                status="learning",
+                source_origin="media",
+            )
+            concepts.append(c)
+    return concepts
+
+
 def _hydrate_lesson(row: dict[str, Any] | None) -> dict[str, Any] | None:
     if not row:
         return None
     def _j(field: str, default: Any):
         try:
-            return json.loads(row.get(field) or "")
+            val = json.loads(row.get(field) or "")
+            return val if isinstance(val, type(default)) else default
         except Exception:  # noqa: BLE001
             return default
     safe_fp = _resolve_safe_media_path(row.get("media_filename") or "")
+    chapters = _j("chapters_json", [])
+    completed_raw = _j("completed_chapters_json", [])
+    completed_chapters = sorted({int(x) for x in completed_raw if isinstance(x, int) or (isinstance(x, str) and x.isdigit())})
+    duration_sec = float(row.get("duration_sec") or 0)
+    playback_sec = max(0.0, float(row.get("playback_sec") or 0))
+    if chapters:
+        valid_done = [idx for idx in completed_chapters if 0 <= idx < len(chapters)]
+        progress_pct = min(100, round(100.0 * len(valid_done) / max(1, len(chapters))))
+    elif duration_sec > 0:
+        progress_pct = min(100, round(100.0 * playback_sec / duration_sec))
+    else:
+        progress_pct = 0
     return {
         "id": row["id"],
         "title": row["title"],
@@ -182,13 +253,18 @@ def _hydrate_lesson(row: dict[str, Any] | None) -> dict[str, Any] | None:
         "has_media_file": bool(safe_fp and safe_fp.exists()),
         "mime_type": row.get("mime_type") or "",
         "source_url": row.get("source_url") or "",
-        "duration_sec": float(row.get("duration_sec") or 0),
+        "duration_sec": duration_sec,
+        "playback_sec": round(playback_sec, 2),
+        "progress_pct": int(progress_pct),
         "transcript": _j("transcript_json", []),
-        "chapters": _j("chapters_json", []),
+        "chapters": chapters,
+        "completed_chapters": completed_chapters,
         "notes_markdown": row.get("notes_markdown") or "",
         "notes_path": row.get("notes_path") or "",
         "mindmap_mermaid": row.get("mindmap_mermaid") or "",
         "slides": _j("slides_json", []),
+        "qa_history": _j("qa_history_json", []),
+        "tags": _j("tags_json", []),
         "created": row["created"],
         "updated": row["updated"],
     }
@@ -203,10 +279,12 @@ def _insert_media_lesson(
     media_filename: str = "",
     mime_type: str = "",
     source_url: str = "",
+    tags: list[str] | None = None,
     now: str | None = None,
 ) -> dict[str, Any] | None:
     ts_now = now or db.now()
     duration_sec = max((float(s.get("end") or 0) for s in segments), default=0.0)
+    clean_tags = _clean_lesson_tags(tags or [])
     db.insert(
         "media_lessons",
         {
@@ -223,6 +301,10 @@ def _insert_media_lesson(
             "notes_path": "",
             "mindmap_mermaid": "",
             "slides_json": "[]",
+            "qa_history_json": "[]",
+            "tags_json": json.dumps(clean_tags, ensure_ascii=False),
+            "playback_sec": 0.0,
+            "completed_chapters_json": "[]",
             "created": ts_now,
             "updated": ts_now,
         },
@@ -242,6 +324,7 @@ def media_capabilities() -> dict[str, Any]:
         "ffmpeg": has_ffmpeg,
         "whisper": has_whisper,
         "local_asr": has_whisper,
+        "auto_transcribe_ready": has_whisper,
         "yt_dlp": False,
         "local_upload_ready": True,
         "desktop_processing_ready": True,
@@ -255,7 +338,7 @@ def media_capabilities() -> dict[str, Any]:
         "note": (
             "本机已就绪本地音视频 Range 流式播放、字幕时间轴跳转、分屏伴学实时听写与卡点 AI 辅导；"
             + ("已开启纯断网模式，公开网页字幕提取已暂停；" if airgapped else "公开带字幕课程链接支持合规提取时间轴字幕；")
-            + ("本机 whisper CLI 可用；" if has_whisper else "未检测到 whisper CLI（可使用浏览器实时听写或手动时间戳速记）；")
+            + ("本机 whisper CLI 可用（支持本地音视频一键生成时间轴字幕）；" if has_whisper else "未检测到 whisper CLI（可使用浏览器实时听写、导入字幕或手动时间戳速记）；")
             + ("检测到系统 ffmpeg。" if has_ffmpeg else "未检测到 ffmpeg。")
             + "遵循合规原则，未集成任何登录绕过、付费墙或防盗链视频抓取工具。"
         ),
@@ -295,6 +378,7 @@ async def upload_media_lesson(
     title: str = Form(""),
     source_url: str = Form(""),
     transcript_text: str = Form(""),
+    tags: str = Form(""),
     media_file: UploadFile | None = File(default=None),
     subtitle_file: UploadFile | None = File(default=None),
 ) -> dict[str, Any]:
@@ -356,6 +440,7 @@ async def upload_media_lesson(
 
         segments = parse_subtitle_text(sub_raw)
         final_title = (title or source_url or "Untitled Lesson").strip()[:100]
+        clean_tags = _clean_lesson_tags(tags)
         lesson = _insert_media_lesson(
             lid=lid,
             title=final_title,
@@ -364,8 +449,11 @@ async def upload_media_lesson(
             media_filename=saved_filename,
             mime_type=mime_type,
             source_url=source_url,
+            tags=clean_tags,
             now=now,
         )
+        if clean_tags:
+            await _ensure_lesson_tag_concepts(clean_tags)
         return {"ok": True, "lesson": lesson, "notice": notice, "notice_code": notice_code, "params": notice_params}
     except Exception:
         if saved_dst is not None:
@@ -388,6 +476,7 @@ class ImportCourseUrlIn(BaseModel):
     url: str
     title: str = ""
     mode: str = "auto"  # auto | public_subtitle | split_companion
+    tags: list[str] = Field(default_factory=list)
 
 
 @router.post("/import-url")
@@ -436,13 +525,17 @@ async def import_course_url(body: ImportCourseUrlIn) -> dict[str, Any]:
     source_type = "public_url" if companion_mode == "public_subtitle" else "split_companion"
     final_title = (body.title or extracted.get("title") or clean_url or "Online Course").strip()[:100]
     lid = f"ml_{db.new_id()[:10]}"
+    clean_tags = _clean_lesson_tags(body.tags)
     lesson = _insert_media_lesson(
         lid=lid,
         title=final_title,
         source_type=source_type,
         segments=segments,
         source_url=clean_url,
+        tags=clean_tags,
     )
+    if clean_tags:
+        await _ensure_lesson_tag_concepts(clean_tags)
     return {
         "ok": True,
         "lesson": lesson,
@@ -610,6 +703,7 @@ async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | 
         want_quiz_drafts = bool(body.push_draft_quizzes)
 
     note_draft: dict[str, Any] | None = None
+    lesson_tags = _clean_lesson_tags(lesson.get("tags") or []) or _infer_default_lesson_tags(lesson["title"])
     if want_note_draft:
         note_body = notes_md
         if mindmap.strip():
@@ -623,6 +717,7 @@ async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | 
                 "body": note_body,
                 "folder": "网课学习",
                 "subject": str(lesson["title"])[:40],
+                "tags": lesson_tags,
                 "style": "style:deep_logic",
                 "style_id": "deep_logic",
                 "lesson_id": lesson_id,
@@ -685,11 +780,13 @@ class LessonAskIn(BaseModel):
     current_sec: float = 0.0
     stuck_point: bool = False
     window_sec: float = 45.0
+    slide_id: str = ""
+    include_slide_images: bool = True
 
 
 @router.post("/lessons/{lesson_id}/ask")
 async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, Any]:
-    """基于播放进度 [mm:ss] 前后讲稿窗的课内问答 / 卡点提问（受控上下文模板 T1 · media_qa）。"""
+    """基于播放进度 [mm:ss] 前后讲稿窗 + 课件视觉截帧的课内问答 / 卡点提问（受控模板 T1 · media_qa，问答自动持久化）。"""
     lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,)))
     if not lesson:
         raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
@@ -750,12 +847,36 @@ async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, An
         for s in chosen_segs[:6]
     ]
 
-    # 携带卡点前后截取的课件画面摘录标题/时间点，补全视觉上下文
-    nearby_slides = [
-        sl
-        for sl in (lesson.get("slides") or [])
-        if isinstance(sl, dict) and abs(float(sl.get("sec") or 0) - anchor_sec) <= ctx_window["window_sec"]
-    ][:3]
+    # 携带卡点前后截取的课件画面摘录标题与多模态原图（支持显式指定 slide_id 优先）
+    all_slides = [sl for sl in (lesson.get("slides") or []) if isinstance(sl, dict)]
+    nearby_slides: list[dict[str, Any]] = []
+    seen_slide_ids: set[str] = set()
+    req_slide_id = (body.slide_id or "").strip()
+    if req_slide_id:
+        for sl in all_slides:
+            if str(sl.get("id") or "") == req_slide_id:
+                nearby_slides.append(sl)
+                seen_slide_ids.add(req_slide_id)
+                break
+    for sl in all_slides:
+        sid_s = str(sl.get("id") or "")
+        if sid_s and sid_s in seen_slide_ids:
+            continue
+        if abs(float(sl.get("sec") or 0) - anchor_sec) <= ctx_window["window_sec"]:
+            nearby_slides.append(sl)
+            if sid_s:
+                seen_slide_ids.add(sid_s)
+        if len(nearby_slides) >= 3:
+            break
+
+    slide_images: list[str] = []
+    if body.include_slide_images:
+        for sl in nearby_slides:
+            img_url = str(sl.get("image_data_url") or "").strip()
+            if img_url.startswith("data:image/"):
+                slide_images.append(img_url)
+            if len(slide_images) >= 2:
+                break
 
     from ..harness import assembler, expression
 
@@ -772,6 +893,8 @@ async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, An
     for sl in nearby_slides:
         sl_ts = str(sl.get("ts") or _fmt_ts(sl.get("sec") or 0))
         evidence_lines.append(f"[课件画面摘录 {sl_ts}] {str(sl.get('caption') or '').strip()}")
+    if slide_images:
+        evidence_lines.append(f"[多模态视觉附件] 本轮已附带 {len(slide_images)} 张课件/板书截图，请直接识别画面中的公式、图示与关键推导。")
     if not window_segs and not extra_matched_segs and not nearby_slides:
         evidence_lines.append(f"当前课程在 [{anchor_ts}] 附近暂无已导入字幕。")
     context_txt = "\n".join(evidence_lines)
@@ -782,7 +905,7 @@ async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, An
             f"课程：《{lesson['title']}》\n"
             f"播放进度锚点：[{anchor_ts}]（{'卡点精讲模式' if body.stuck_point else '课内问答模式'}）\n"
             f"学生提问：{q}\n"
-            "请围绕锚点前后的讲稿片段做针对性拆解：先点明前置铺垫与核心因果，再讲清当前卡点，最后衔接后文应用；提到课程内容时保留 [mm:ss] 时间戳标记方便回跳。"
+            "请围绕锚点前后的讲稿片段做针对性拆解：先点明前置铺垫与核心因果，再讲清当前卡点，最后衔接后文应用；若附带课件板书截图，请结合图中的公式与图示一并讲解；提到课程内容时保留 [mm:ss] 时间戳标记方便回跳。"
         ),
         slots={"evidence": context_txt},
         include_learner=True,
@@ -790,12 +913,23 @@ async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, An
         mode="chat",
     )
     answer = ""
+    used_vision_slides = 0
     try:
         sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
-        answer = (await llm_for("tutor").text(assembled.user_prompt, system=sys_full, purpose="media_qa") or "").strip()
+        tutor_llm = llm_for("tutor")
+        if slide_images:
+            from ..providers.base import Message
+            try:
+                answer = (await tutor_llm.text([Message("user", assembled.user_prompt, images=slide_images)], system=sys_full, purpose="media_qa") or "").strip()
+                used_vision_slides = len(slide_images)
+            except TypeError:
+                answer = (await tutor_llm.text(assembled.user_prompt, system=sys_full, purpose="media_qa") or "").strip()
+        else:
+            answer = (await tutor_llm.text(assembled.user_prompt, system=sys_full, purpose="media_qa") or "").strip()
         if answer:
             answer, _ = expression.sanitize_learner_text(answer, user_text=q)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.debug("media_qa llm call fell back to local window explanation: %s", exc)
         answer = ""
 
     if not answer:
@@ -815,6 +949,27 @@ async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, An
         else:
             answer = f"当前课程在 [{anchor_ts}] 附近暂无匹配字幕，建议导入 .srt/.vtt 字幕，或在分屏伴学面板通过实时听写/手动速记补充时间戳讲稿。"
 
+    # 持久化本轮课内问答，刷新或切课不丢失
+    win_count = len(ctx_window.get("segments") or [])
+    vision_tag = f" · 识图 {used_vision_slides} 帧" if used_vision_slides else ""
+    qa_item = {
+        "id": f"mqa_{db.new_id()[:8]}",
+        "q": q,
+        "a": answer,
+        "anchor_sec": ctx_window["anchor_sec"],
+        "anchor_ts": anchor_ts,
+        "meta": f"锚点 [{anchor_ts}] · 携带前后 {win_count} 段{vision_tag} · 模板 {assembled.template}",
+        "citations": citations,
+        "used_vision_slides": used_vision_slides,
+        "created": db.now(),
+    }
+    prev_qa = lesson.get("qa_history") or []
+    next_qa = [qa_item, *[x for x in prev_qa if isinstance(x, dict)]][:40]
+    db.exec(
+        "UPDATE media_lessons SET qa_history_json=?, playback_sec=?, updated=? WHERE id=?",
+        (json.dumps(next_qa, ensure_ascii=False), max(float(lesson.get("playback_sec") or 0), anchor_sec), db.now(), lesson_id),
+    )
+
     return {
         "ok": True,
         "answer": answer,
@@ -824,7 +979,274 @@ async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, An
         "scenario_id": assembled.scenario,
         "template_id": assembled.template,
         "context_window": ctx_window,
+        "used_vision_slides": used_vision_slides,
+        "qa_item": qa_item,
+        "qa_history": next_qa,
     }
+
+
+@router.delete("/lessons/{lesson_id}/qa")
+def clear_lesson_qa_history(lesson_id: str) -> dict[str, Any]:
+    row = db.q1("SELECT id FROM media_lessons WHERE id=?", (lesson_id,))
+    if not row:
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
+    db.exec("UPDATE media_lessons SET qa_history_json='[]', updated=? WHERE id=?", (db.now(), lesson_id))
+    return {"ok": True}
+
+
+class AutoTranscribeIn(BaseModel):
+    language: str = ""
+    model: str = ""
+    hotwords: str = ""
+
+
+@router.post("/lessons/{lesson_id}/auto-transcribe")
+async def auto_transcribe_lesson_media(lesson_id: str, body: AutoTranscribeIn | None = None) -> dict[str, Any]:
+    """针对已上传的本地音视频调用本机 ffmpeg + whisper CLI 一键生成带时间戳的 .srt 字幕并持久化。"""
+    row = db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,))
+    if not row:
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
+    media_fn = str(row.get("media_filename") or "").strip()
+    if not media_fn:
+        raise AppError("ERR_MEDIA_LOCAL_FILE_MISSING", status_code=404, params={"lesson_id": lesson_id})
+    media_fp = _resolve_safe_media_path(media_fn)
+    if media_fp is None:
+        raise AppError("ERR_MEDIA_PATH_BLOCKED", status_code=403)
+    if not media_fp.exists() or not media_fp.is_file():
+        raise AppError("ERR_MEDIA_LOCAL_FILE_REMOVED", status_code=404, params={"lesson_id": lesson_id})
+
+    whisper_bin = shutil.which("whisper")
+    if not whisper_bin:
+        raise AppError("ERR_MEDIA_WHISPER_MISSING", status_code=400)
+
+    req = body or AutoTranscribeIn()
+    ffmpeg_bin = shutil.which("ffmpeg")
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        target_audio = media_fp
+        if ffmpeg_bin and media_fp.suffix.lower() in {".mp4", ".webm", ".mov"}:
+            wav_path = td_path / f"{media_fp.stem}.wav"
+            ff_proc: asyncio.subprocess.Process | None = None
+            try:
+                ff_proc = await asyncio.create_subprocess_exec(
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(media_fp),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    str(wav_path),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.wait_for(ff_proc.communicate(), timeout=180.0)
+                if ff_proc.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 0:
+                    target_audio = wav_path
+            except Exception as exc:  # noqa: BLE001
+                log.debug("ffmpeg audio extraction fallback to direct whisper input: %s", exc)
+            finally:
+                if ff_proc is not None and ff_proc.returncode is None:
+                    try:
+                        ff_proc.kill()
+                    except ProcessLookupError:
+                        log.debug("ffmpeg subprocess already exited")
+                    try:
+                        await ff_proc.wait()
+                    except Exception as wait_exc:  # noqa: BLE001
+                        log.debug("Failed waiting ffmpeg subprocess: %s", wait_exc)
+
+        cmd = [whisper_bin, str(target_audio), "--output_format", "srt", "--output_dir", str(td_path)]
+        req_lang = (req.language or "").strip().lower()
+        if req_lang and req_lang != "auto":
+            whisper_lang = {
+                "en": "English", "en-us": "English", "en-gb": "English",
+                "ja": "Japanese", "ja-jp": "Japanese",
+                "zh": "Chinese", "zh-cn": "Chinese", "zh-tw": "Chinese",
+            }.get(req_lang, req_lang)
+            cmd.extend(["--language", whisper_lang])
+        elif not req_lang:
+            from ..harness import prompts as _prompts
+            lang_code, _ = _prompts.resolve_reply_language()
+            whisper_lang = {"en": "English", "ja": "Japanese"}.get(lang_code, "Chinese")
+            cmd.extend(["--language", whisper_lang])
+
+        req_model = (req.model or "").strip()
+        if req_model and re.fullmatch(r"[A-Za-z0-9._-]{1,32}", req_model):
+            cmd.extend(["--model", req_model])
+        if (req.hotwords or "").strip():
+            cmd.extend(["--initial_prompt", req.hotwords.strip()[:180]])
+
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=600.0)
+            if proc.returncode != 0:
+                raise RuntimeError(f"whisper_exit_{proc.returncode}")
+            srt_file = td_path / f"{target_audio.stem}.srt"
+            if not srt_file.exists():
+                cands = list(td_path.glob("*.srt"))
+                srt_file = cands[0] if cands else srt_file
+            if not srt_file.exists():
+                raise RuntimeError("srt_missing")
+            raw_srt = srt_file.read_text(encoding="utf-8", errors="replace")
+            segs = parse_subtitle_text(raw_srt)
+            if not segs:
+                raise RuntimeError("srt_empty")
+            for seg in segs:
+                seg["source"] = "whisper"
+        except Exception as exc:  # noqa: BLE001
+            raise AppError(
+                "ERR_MEDIA_WHISPER_FAILED",
+                status_code=500,
+                params={"error_type": type(exc).__name__},
+            ) from exc
+        finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    log.debug("Whisper auto-transcribe subprocess already exited")
+                try:
+                    await proc.wait()
+                except Exception as wait_exc:  # noqa: BLE001
+                    log.debug("Failed waiting whisper subprocess: %s", wait_exc)
+
+    duration_sec = max(float(row.get("duration_sec") or 0), max((float(s.get("end") or 0) for s in segs), default=0.0))
+    db.exec(
+        "UPDATE media_lessons SET transcript_json=?, duration_sec=?, updated=? WHERE id=?",
+        (json.dumps(segs, ensure_ascii=False), duration_sec, db.now(), lesson_id),
+    )
+    updated_lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,)))
+    return {
+        "ok": True,
+        "engine": "local_whisper",
+        "cues_count": len(segs),
+        "transcript": segs,
+        "lesson": updated_lesson,
+    }
+
+
+@router.post("/lessons/{lesson_id}/subtitle")
+async def attach_lesson_subtitle(
+    lesson_id: str,
+    transcript_text: str = Form(""),
+    merge: bool = Form(False),
+    subtitle_file: UploadFile | None = File(default=None),
+) -> dict[str, Any]:
+    """为已有课程补传或替换 .srt/.vtt 字幕文件或带时间戳讲稿，无需重新上传大体积音视频。"""
+    row = db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,))
+    if not row:
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
+    sub_raw = (transcript_text or "").strip()
+    try:
+        if subtitle_file and subtitle_file.filename:
+            raw_bytes = await subtitle_file.read(5 * 1024 * 1024 + 1)
+            if len(raw_bytes) > 5 * 1024 * 1024:
+                raise AppError("ERR_MEDIA_SUBTITLE_TOO_LARGE", status_code=413, params={"max_mb": 5})
+            try:
+                sub_raw = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                sub_raw = raw_bytes.decode("gb18030", errors="replace")
+    finally:
+        if subtitle_file is not None:
+            try:
+                await subtitle_file.close()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Failed to close subtitle_file handle: %s", exc)
+
+    new_segs = parse_subtitle_text(sub_raw)
+    if not new_segs:
+        raise AppError("ERR_MEDIA_TRANSCRIPT_EMPTY", status_code=400)
+
+    if merge:
+        prev = _hydrate_lesson(row).get("transcript") or []
+        segs = sorted([*prev, *new_segs], key=lambda s: float(s.get("start") or 0.0))
+    else:
+        segs = new_segs
+
+    duration_sec = max(float(row.get("duration_sec") or 0), max((float(s.get("end") or 0) for s in segs), default=0.0))
+    db.exec(
+        "UPDATE media_lessons SET transcript_json=?, duration_sec=?, updated=? WHERE id=?",
+        (json.dumps(segs, ensure_ascii=False), duration_sec, db.now(), lesson_id),
+    )
+    updated_lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,)))
+    return {"ok": True, "cues_count": len(segs), "lesson": updated_lesson}
+
+
+class LessonMetaPatchIn(BaseModel):
+    title: str | None = None
+    tags: list[str] | None = None
+    playback_sec: float | None = None
+    completed_chapters: list[int] | None = None
+
+
+@router.patch("/lessons/{lesson_id}/meta")
+async def patch_lesson_meta(lesson_id: str, body: LessonMetaPatchIn) -> dict[str, Any]:
+    """更新网课知识 #Tag 绑定、播放进度与章节完成状态，并按双轨掌握度规则记录被动学习信号（严格封顶 <= 0.72）。"""
+    row = db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,))
+    lesson = _hydrate_lesson(row)
+    if not lesson:
+        raise AppError("ERR_MEDIA_LESSON_NOT_FOUND", status_code=404, params={"lesson_id": lesson_id})
+
+    fields: dict[str, Any] = {"updated": db.now()}
+    prev_done = set(lesson.get("completed_chapters") or [])
+    next_tags = list(lesson.get("tags") or [])
+    tags_changed = False
+    progress_advanced = False
+
+    if body.title is not None and body.title.strip():
+        fields["title"] = body.title.strip()[:100]
+    if body.tags is not None:
+        next_tags = _clean_lesson_tags(body.tags)
+        fields["tags_json"] = json.dumps(next_tags, ensure_ascii=False)
+        tags_changed = True
+    if body.playback_sec is not None:
+        psec = max(0.0, float(body.playback_sec))
+        fields["playback_sec"] = round(psec, 2)
+        if psec > float(lesson.get("playback_sec") or 0) + 30.0:
+            progress_advanced = True
+    if body.completed_chapters is not None:
+        clean_done = sorted({int(i) for i in body.completed_chapters if isinstance(i, int) and i >= 0})
+        fields["completed_chapters_json"] = json.dumps(clean_done, ensure_ascii=False)
+        if set(clean_done) - prev_done:
+            progress_advanced = True
+
+    db.update("media_lessons", "id", lesson_id, fields)
+
+    linked_concepts: list[dict[str, Any]] = []
+    if tags_changed and next_tags:
+        linked_concepts = await _ensure_lesson_tag_concepts(next_tags)
+    elif progress_advanced and next_tags:
+        linked_concepts = await _ensure_lesson_tag_concepts(next_tags)
+
+    if progress_advanced and linked_concepts:
+        from ..graph import graph as g
+        for c in linked_concepts[:6]:
+            try:
+                g.record_concept_event(
+                    c["id"],
+                    "touched",
+                    payload={"source": "media_chapter_progress", "lesson_id": lesson_id},
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Failed recording media passive progress for %s: %s", c.get("id"), exc)
+
+    if tags_changed or progress_advanced:
+        try:
+            from ..learn import planner
+            planner._invalidate_today_plan()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Failed invalidating daily plan after media meta patch: %s", exc)
+
+    updated_lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,)))
+    return {"ok": True, "lesson": updated_lesson}
 
 
 class LessonNoteIn(BaseModel):
@@ -991,13 +1413,7 @@ async def transcribe_audio(
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                try:
-                    await asyncio.wait_for(proc.communicate(), timeout=60.0)
-                except asyncio.TimeoutError:
-                    if proc.returncode is None:
-                        proc.kill()
-                        await proc.wait()
-                    raise
+                await asyncio.wait_for(proc.communicate(), timeout=60.0)
                 if proc.returncode != 0:
                     raise RuntimeError(f"whisper exited with code {proc.returncode}")
                 txt_file = in_path.with_suffix(".txt")
@@ -1012,6 +1428,16 @@ async def transcribe_audio(
                     "params": {"error_type": type(e).__name__},
                     "detail": "ERR_MEDIA_WHISPER_FAILED",
                 }
+            finally:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        log.debug("Whisper subprocess already exited before kill")
+                    try:
+                        await proc.wait()
+                    except Exception:  # noqa: BLE001
+                        log.debug("Failed waiting for terminated whisper subprocess", exc_info=True)
     return {
         "ok": False,
         "engine": "none",
@@ -1026,6 +1452,8 @@ class FeynmanEvaluateIn(BaseModel):
     topic: str
     reference_text: str = ""
     user_speech: str
+    lesson_id: str = ""
+    concept_tags: list[str] = Field(default_factory=list)
 
 
 @router.post("/feynman-evaluate")
@@ -1116,11 +1544,71 @@ async def evaluate_feynman_oral_recall(body: FeynmanEvaluateIn) -> dict[str, Any
             ],
         }
 
+    covered_list = parsed.get("covered") or []
+    missed_list = parsed.get("missed") or []
+    misconceptions_list = parsed.get("misconceptions") or []
+
+    # 费曼复述通过时，为课程关联知识 #Tag 概念记入主动验证证据（dialogue_understood），打通双轨掌握度
+    mastery_updates: list[dict[str, Any]] = []
+    recall_passed = (
+        len(speech) >= 20
+        and len(covered_list) >= 1
+        and (len(missed_list) == 0 or len(covered_list) >= max(2, len(missed_list)))
+    )
+    if recall_passed:
+        from ..graph import auto_link
+        from ..graph import graph as g
+
+        target_tags = _clean_lesson_tags(body.concept_tags)
+        if body.lesson_id:
+            lrow = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (body.lesson_id,)))
+            if lrow:
+                target_tags = _clean_lesson_tags([*target_tags, *(lrow.get("tags") or [])])
+
+        matched_ids: list[str] = []
+        seen_cids: set[str] = set()
+        for raw_tg in target_tags:
+            spec = auto_link.parse_knowledge_tag(raw_tg)
+            if not spec:
+                continue
+            hit = g.find_concept(spec["name"], spec["subject"]) or g.find_concept(spec["name"])
+            if hit and hit["id"] not in seen_cids:
+                seen_cids.add(hit["id"])
+                matched_ids.append(hit["id"])
+        if not matched_ids:
+            hit_topic = g.find_concept(topic)
+            if hit_topic:
+                matched_ids.append(hit_topic["id"])
+
+        for cid in matched_ids[:6]:
+            try:
+                ev_res = g.record_concept_event(
+                    cid,
+                    "dialogue_understood",
+                    payload={
+                        "source": "media_feynman",
+                        "lesson_id": body.lesson_id,
+                        "topic": topic,
+                        "covered_count": len(covered_list),
+                    },
+                )
+                if ev_res:
+                    mastery_updates.append({
+                        "id": ev_res.get("id") or cid,
+                        "name": ev_res.get("name") or "",
+                        "mastery": round(float(ev_res.get("mastery") or 0), 3),
+                        "status": ev_res.get("status") or "learning",
+                        "can_master": bool((ev_res.get("mastery_requirements") or {}).get("can_master")),
+                    })
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Failed recording feynman mastery evidence for %s: %s", cid, exc)
+
     return {
         "ok": True,
         "topic": topic,
         "score_hint": str(parsed.get("score_hint") or ""),
-        "covered": parsed.get("covered") or [],
-        "missed": parsed.get("missed") or [],
-        "misconceptions": parsed.get("misconceptions") or [],
+        "covered": covered_list,
+        "missed": missed_list,
+        "misconceptions": misconceptions_list,
+        "mastery_updates": mastery_updates,
     }

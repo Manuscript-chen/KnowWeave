@@ -297,7 +297,12 @@ def test_graph_includes_note_nodes_and_wikilink_order(client):
     assert n_a.status_code == 200 and n_b.status_code == 200 and n_c.status_code == 200
     p_a, p_b, p_c = n_a.json()["path"], n_b.json()["path"], n_c.json()["path"]
 
-    res = client.get("/api/graph")
+    # 默认 Tag 驱动模式下未打 Tag 的笔记不污染图谱；显式传 include_untagged_notes=1 时并入合成笔记节点与双链次序
+    res_clean = client.get("/api/graph")
+    assert res_clean.status_code == 200
+    assert not any(n.get("note_path") in (p_a, p_b, p_c) for n in res_clean.json()["nodes"])
+
+    res = client.get("/api/graph", params={"include_untagged_notes": True})
     assert res.status_code == 200
     gdata = res.json()
     nodes_by_path = {n.get("note_path"): n for n in gdata["nodes"] if n.get("note_path")}

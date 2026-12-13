@@ -84,6 +84,7 @@ def test_cross_subject_mainline_switches_from_notes_and_chat_preserving_done_wit
             "title": "拉普拉斯变换",
             "folder": "数学",
             "body": "# 拉普拉斯变换\n\n将时域微分方程转化为复频域代数方程的核心积分变换。\n\n## 收敛域与极点\n\n收敛域决定变换是否存在。\n",
+            "frontmatter": {"tags": ["数学/拉普拉斯变换"]},
         },
     )
     assert r_note.status_code == 200
@@ -165,6 +166,7 @@ def test_pin_lock_freezes_remaining_blocks_while_recording_study_time_and_events
             "title": "有机化学亲核取代",
             "folder": "化学",
             "body": "# 有机化学亲核取代\n\nSN1 与 SN2 反应机理的动力学与立体化学特征对比。\n",
+            "frontmatter": {"tags": ["化学/有机化学亲核取代"]},
         },
     )
     assert r_note.status_code == 200
@@ -197,6 +199,7 @@ def test_pin_lock_freezes_remaining_blocks_while_recording_study_time_and_events
             "title": "线性代数特征值分解",
             "folder": "数学",
             "body": "# 线性代数特征值分解\n\n相似对角化与谱分解定理。\n",
+            "frontmatter": {"tags": ["数学/线性代数特征值分解"]},
         },
     )
     assert r_note2.status_code == 200
@@ -410,7 +413,12 @@ def test_completed_block_followup_chat_preserves_unfinished_blocks_and_same_seco
     # 2) In the SAME second, add a covered chat message AND a new cross-subject note event
     r_note = client.post(
         "/api/notes/create",
-        json={"title": "西班牙语动词变位", "folder": "外语", "body": "# 西班牙语动词变位\n\n-ar/-er/-ir 陈述式现在时变位规则。\n"},
+        json={
+            "title": "西班牙语动词变位",
+            "folder": "外语",
+            "body": "# 西班牙语动词变位\n\n-ar/-er/-ir 陈述式现在时变位规则。\n",
+            "frontmatter": {"tags": ["外语/西班牙语动词变位"]},
+        },
     )
     assert r_note.status_code == 200
     sessions.add_message(s_done["id"], "user", "顺便再看一眼数据结构链表反转")

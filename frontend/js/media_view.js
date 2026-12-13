@@ -212,7 +212,7 @@ export function toggleLiveVoiceDictation({ buttonEl, targetInputEl, hotwords = '
 }
 
 /* ==================== P2-2 费曼口语复述自测工作台弹窗 ==================== */
-export function openFeynmanOralRecallModal({ app, topic = '当前知识点', referenceText = '', hotwords = '' } = {}) {
+export function openFeynmanOralRecallModal({ app, topic = '当前知识点', referenceText = '', hotwords = '', lessonId = '', conceptTags = [] } = {}) {
   openModal({
     title: `费曼口语复述校验 · ${esc(topic)}`,
     width: 660,
@@ -261,6 +261,8 @@ export function openFeynmanOralRecallModal({ app, topic = '当前知识点', ref
               topic,
               reference_text: referenceText || '',
               user_speech: userSpeech,
+              lesson_id: lessonId || '',
+              concept_tags: Array.isArray(conceptTags) ? conceptTags : [],
             });
           }
         } catch {}
@@ -300,7 +302,14 @@ export function openFeynmanOralRecallModal({ app, topic = '当前知识点', ref
         outEl.classList.remove('hidden');
         outEl.style.gap = '10px';
         outEl.innerHTML = `
-          ${res.score_hint ? `<div class="tiny" style="color:var(--accent);font-weight:500">${esc(res.score_hint)}</div>` : ''}
+          ${res.score_hint ? `<div class="tiny" style="color:var(--accent-text);font-weight:500">${esc(res.score_hint)}</div>` : ''}
+          ${
+            Array.isArray(res.mastery_updates) && res.mastery_updates.length
+              ? `<div class="media-feynman-mastery-banner">已记入主动复述验证证据：${res.mastery_updates
+                  .map((u) => `#${esc(u.name)} (${Math.round(Number(u.mastery || 0) * 100)}%)`)
+                  .join(' · ')}</div>`
+              : ''
+          }
           <div class="feynman-grid">
             <div class="card" style="padding:10px 12px;background:var(--bg-subtle)">
               <div style="font-size:12.5px;font-weight:600;color:var(--ok);margin-bottom:6px">✓ 已讲清 (${(res.covered || []).length})</div>
@@ -397,10 +406,14 @@ export class MediaController {
     this.activeSec = 0;
     this.splitCompanionOpen = false;
     this._splitRunning = false;
+    this._splitRate = 1.0;
     this._splitTimer = null;
     this._splitCustomUrl = '';
+    this._captureAudioController = null;
     this._lastStagedSummary = null;
     this._keyHandler = null;
+    this._tagRegistry = [];
+    this._lastSavedPlaybackSec = -1;
   }
 
   isDesktopProcessingUnavailable() {
@@ -459,26 +472,49 @@ export class MediaController {
     this._splitRunning = false;
   }
 
+  _stopTabAudioCapture() {
+    if (this._captureAudioController) {
+      try {
+        this._captureAudioController.stop();
+      } catch {}
+      this._captureAudioController = null;
+    }
+  }
+
+  _persistPlaybackProgress(force = false) {
+    const L = this.activeLesson;
+    if (!L || this.offline || this.isDesktopProcessingUnavailable()) return;
+    const sec = Math.max(0, Math.round(Number(this.activeSec || 0)));
+    if (!force && Math.abs(sec - (this._lastSavedPlaybackSec || 0)) < 15) return;
+    this._lastSavedPlaybackSec = sec;
+    L.playback_sec = sec;
+    api.patch(`/api/media/lessons/${encodeURIComponent(L.id)}/meta`, { playback_sec: sec }).catch(() => {});
+  }
+
   hide() {
     if (this._keyHandler) {
       window.removeEventListener('keydown', this._keyHandler);
       this._keyHandler = null;
     }
+    this._persistPlaybackProgress(true);
     this._stopSplitStopwatch();
+    this._stopTabAudioCapture();
   }
 
   async show(focusLessonId = null) {
     const seq = (this._showSeq = (this._showSeq || 0) + 1);
     this.hide();
     try {
-      const [caps, list] = await Promise.all([
+      const [caps, list, tagReg] = await Promise.all([
         api.get('/api/media/capabilities').catch(() => null),
         api.get('/api/media/lessons'),
+        api.get('/api/graph/tags').catch(() => ({ tags: [] })),
       ]);
       if (seq !== this._showSeq) return;
       this.offline = false;
       this.caps = caps;
       this.lessons = Array.isArray(list) ? list : [];
+      this._tagRegistry = Array.isArray(tagReg?.tags) ? tagReg.tags : [];
     } catch {
       this.offline = true;
       const bundle = await getSyncedBundle().catch(() => null);
@@ -510,13 +546,18 @@ export class MediaController {
         this.activeLesson = fetched;
       }
       if (changed) {
-        this.activeSec = 0;
+        this.activeSec = Math.max(0, Number(this.activeLesson?.playback_sec || 0));
+        this._lastSavedPlaybackSec = Math.round(this.activeSec);
+        this.qaHistory = Array.isArray(this.activeLesson?.qa_history) ? [...this.activeLesson.qa_history] : [];
         this._lastStagedSummary = null;
         this._splitCustomUrl = '';
         this.splitCompanionOpen = this.activeLesson?.source_type === 'split_companion';
+      } else if (Array.isArray(this.activeLesson?.qa_history)) {
+        this.qaHistory = [...this.activeLesson.qa_history];
       }
     } else {
       this.activeLesson = null;
+      this.qaHistory = [];
       this.splitCompanionOpen = false;
     }
     if (seq !== this._showSeq) return;
@@ -604,11 +645,21 @@ export class MediaController {
   }
 
   _buildRightPanelHTML(L, desktopUnavailable) {
+    const rightActionHTML =
+      this.panelTab === 'transcript'
+        ? `<button type="button" class="btn sm ghost" id="btnUploadSubtitle" ${this._desktopBtnAttrs(desktopUnavailable, '为本课补传或替换 .srt/.vtt 字幕')}>+ 补传字幕</button>`
+        : this.panelTab === 'qa' && this.qaHistory.length
+        ? `<button type="button" class="btn sm ghost danger" id="btnClearMediaQa" ${this._desktopBtnAttrs(desktopUnavailable)}>清空问答</button>`
+        : '';
+
     return `
-      <div class="kw-underline-tabs" id="mediaWorkTabSeg" style="margin-bottom:12px;border-bottom:1px solid var(--line)">
-        <button type="button" class="kw-utab ${this.panelTab === 'transcript' ? 'on' : ''}" data-mtab="transcript">逐字字幕 <span class="kw-utab-cnt">${(L.transcript || []).length}</span></button>
-        <button type="button" class="kw-utab ${this.panelTab === 'notes' ? 'on' : ''}" data-mtab="notes">随堂笔记与脑图</button>
-        <button type="button" class="kw-utab ${this.panelTab === 'qa' ? 'on' : ''}" data-mtab="qa">卡点问答 <span class="kw-utab-cnt">${this.qaHistory.length}</span></button>
+      <div class="media-work-head">
+        <div class="kw-underline-tabs" id="mediaWorkTabSeg">
+          <button type="button" class="kw-utab ${this.panelTab === 'transcript' ? 'on' : ''}" data-mtab="transcript">逐字字幕 <span class="kw-utab-cnt">${(L.transcript || []).length}</span></button>
+          <button type="button" class="kw-utab ${this.panelTab === 'notes' ? 'on' : ''}" data-mtab="notes">随堂笔记与脑图</button>
+          <button type="button" class="kw-utab ${this.panelTab === 'qa' ? 'on' : ''}" data-mtab="qa">卡点问答 <span class="kw-utab-cnt">${this.qaHistory.length}</span></button>
+        </div>
+        ${rightActionHTML ? `<div class="media-work-head-acts">${rightActionHTML}</div>` : ''}
       </div>
 
       ${
@@ -625,7 +676,7 @@ export class MediaController {
                         </div>`
                       )
                       .join('')
-                  : `<div class="tiny" style="padding:18px;text-align:center">暂无字幕；可点击右上角导入 .srt/.vtt，或打开「分屏伴学 / 听写」实时记录带时间戳讲稿。</div>`
+                  : `<div class="tiny" style="padding:18px;text-align:center">暂无字幕；可点击右上「+ 补传字幕」、使用「自动生成字幕」（需本机 Whisper），或打开「分屏伴学 / 听写」实时记录带时间戳讲稿。</div>`
               }
             </div>`
           : this.panelTab === 'notes'
@@ -641,11 +692,11 @@ export class MediaController {
               }
             </div>`
           : `<div style="display:grid;gap:10px">
-              <div class="tiny">当前锚点 <span class="media-ts-chip mono">[${esc(fmtTs(this.activeSec))}]</span>：直接点「卡点精讲」或补充你的卡壳问题，导师将通过受控上下文模板自动携带前后讲稿拆解。</div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <div class="tiny">当前锚点 <span class="media-ts-chip mono">[${esc(fmtTs(this.activeSec))}]</span>：直接点「卡点精讲」或补充你的卡壳问题，自动携带前后讲稿与附近板书截帧（问答自动持久化保存）。</div>
+              <div class="media-qa-input-row">
                 <input class="input" id="mediaQaInp" placeholder="补充你的卡点疑惑（留空直接点卡点精讲也可）…" style="flex:1;min-width:160px">
-                <button type="button" class="btn sm ghost voice-btn" id="btnMediaQaVoice" title="语音提问">语音</button>
-                <button type="button" class="btn sm primary" id="btnMediaQaSend" ${this._desktopBtnAttrs(desktopUnavailable)}>卡点精讲</button>
+                <button type="button" class="btn sm voice-btn" id="btnMediaQaVoice" title="语音提问">语音</button>
+                <button type="button" class="btn sm accent" id="btnMediaQaSend" ${this._desktopBtnAttrs(desktopUnavailable)}>卡点精讲</button>
               </div>
               <div id="mediaQaList" style="display:grid;gap:8px;max-height:460px;overflow:auto">
                 ${this.qaHistory
@@ -662,7 +713,7 @@ export class MediaController {
                       <div class="prose" data-linkify-ts="1" style="font-size:13px">${renderMarkdown(qa.a || '')}</div>
                     </div>`
                   )
-                  .join('') || `<div class="tiny" style="padding:12px">在任意播放进度点击「卡点提问」或每条字幕右侧的「卡点」，即可获得围绕该时段前后讲稿的针对性讲解。</div>`}
+                  .join('') || `<div class="tiny" style="padding:12px">在任意播放进度点击「卡点提问」、每条字幕右侧的「卡点」，或课件截帧上的「AI 看图精讲」，即可获得针对性拆解并持久保存。</div>`}
               </div>
             </div>`
       }
@@ -709,6 +760,22 @@ export class MediaController {
       });
     });
 
+    scopeEl.querySelector('#btnUploadSubtitle')?.addEventListener('click', () => {
+      if (!this._requireDesktopPaired()) return;
+      this.openSubtitleAttachModal(L);
+    });
+    scopeEl.querySelector('#btnClearMediaQa')?.addEventListener('click', async () => {
+      if (!this._requireDesktopPaired()) return;
+      try {
+        await api.del(`/api/media/lessons/${encodeURIComponent(L.id)}/qa`);
+        this.qaHistory = [];
+        L.qa_history = [];
+        toast('已清空本课问答记录', '×');
+        this._renderRightPanel();
+      } catch (e) {
+        toast(e.message || '清空失败', '✕');
+      }
+    });
     const qaInp = scopeEl.querySelector('#mediaQaInp');
     const qaVoiceBtn = scopeEl.querySelector('#btnMediaQaVoice');
     qaVoiceBtn?.addEventListener('click', () => {
@@ -757,7 +824,7 @@ export class MediaController {
             }
           </div>
           <div class="kw-page-topbar-right">
-            <button type="button" class="btn sm ${L ? '' : 'primary'}" id="btnMediaImportModal" ${this._desktopBtnAttrs(desktopUnavailable)}>${ICONS.plus}<span>${isMob ? (desktopUnavailable ? '需配对电脑导入' : '导入课程') : '导入音视频 / 链接'}</span></button>
+            <button type="button" class="btn sm" id="btnMediaImportModal" ${this._desktopBtnAttrs(desktopUnavailable)}>${ICONS.plus}<span>${isMob ? (desktopUnavailable ? '需配对电脑导入' : '导入课程') : '导入音视频 / 链接'}</span></button>
           </div>
         </div>
 
@@ -787,35 +854,51 @@ export class MediaController {
                   </div>
                 </div>`
               : `<div class="media-layout">
-                  <!-- 左：播放器 / 分屏伴学 + 卡点提问与快捷操作条 + 章节/截帧 -->
+                  <!-- 左：播放器 / 分屏伴学 + 对称操作栅格 + 章节/截帧 -->
                   <div class="media-player-col">
                     <div class="card media-player-card">
-                      <div class="row-between" style="margin-bottom:10px;gap:8px;flex-wrap:wrap">
-                        <b style="font-size:14.5px">${esc(L.title)}</b>
-                        <div style="display:flex;gap:6px;flex-wrap:wrap">
-                          <button type="button" class="btn sm primary" id="btnGenLessonPack" ${this._desktopBtnAttrs(desktopUnavailable)}>提炼笔记与随堂题 → 草稿箱</button>
+                      <div class="media-card-head">
+                        <div class="media-card-title-wrap">
+                          <b class="media-card-title">${esc(L.title)}</b>
+                          ${L.progress_pct > 0 ? `<span class="chip mono">${L.progress_pct}%</span>` : ''}
+                        </div>
+                        <div class="media-card-head-acts">
+                          ${L.notes_path ? `<button type="button" class="btn sm" id="btnOpenLessonVaultNote" title="打开已批准入库的正式课程笔记">打开笔记</button>` : ''}
+                          <button type="button" class="btn sm accent" id="btnGenLessonPack" ${this._desktopBtnAttrs(desktopUnavailable)}>提炼入草稿箱</button>
                           <button type="button" class="btn sm ghost danger" id="btnDelLesson" ${this._desktopBtnAttrs(desktopUnavailable)}>删除</button>
                         </div>
+                      </div>
+                      <div class="media-tag-bar" id="mediaTagBar">
+                        <span class="tiny" style="flex:none">知识 #Tag：</span>
+                        ${(L.tags || [])
+                          .map(
+                            (tg) => `<span class="kw-note-tag-chip"><span>#${esc(tg)}</span><button type="button" class="kw-note-tag-rm" data-remove-lesson-tag="${esc(tg)}" title="移除标签 #${esc(tg)}" aria-label="移除标签 #${esc(tg)}">×</button></span>`
+                          )
+                          .join('')}
+                        <input type="text" class="input kw-note-tag-input" id="mediaTagInput" list="kwMediaTagDatalist" placeholder="+ 绑定或造新 #Tag（回车）" autocomplete="off" aria-label="绑定课程知识点 Tag" ${this._desktopBtnAttrs(desktopUnavailable)}>
+                        <datalist id="kwMediaTagDatalist">
+                          ${(this._tagRegistry || []).slice(0, 60).map((t) => `<option value="${esc(t.tag || t.name || '')}"></option>`).join('')}
+                        </datalist>
                       </div>
                       ${
                         this._lastStagedSummary
                           ? `<div class="media-draft-banner" id="mediaDraftStagedBanner">
                               <span>已将 <b>${this._lastStagedSummary.notes}</b> 篇随堂笔记与 <b>${this._lastStagedSummary.questions}</b> 道随堂题送入草稿箱待本人审核（批准前不会写入正式笔记库或题库）。</span>
-                              <button type="button" class="btn sm" id="btnOpenMediaDraftsBox">前往草稿箱审核 →</button>
+                              <button type="button" class="btn sm accent" id="btnOpenMediaDraftsBox">前往草稿箱审核 →</button>
                             </div>`
                           : ''
                       }
                       ${
                         streamSrc && !this.splitCompanionOpen
                           ? L.source_type === 'local_audio'
-                            ? `<audio id="mediaPlayerEl" controls src="${esc(streamSrc)}" style="width:100%"></audio>`
-                            : `<video id="mediaPlayerEl" controls playsinline src="${esc(streamSrc)}" style="width:100%;max-height:360px;border-radius:10px;background:#000"></video>`
+                            ? `<audio id="mediaPlayerEl" class="media-audio-el" controls src="${esc(streamSrc)}"></audio>`
+                            : `<video id="mediaPlayerEl" class="media-video-el" controls playsinline src="${esc(streamSrc)}"></video>`
                           : this.splitCompanionOpen
                           ? `<div class="media-split-box" id="mediaSplitCompanionBox">
                               <div class="media-split-head">
                                 <span class="tiny" style="font-weight:600">合规分屏伴学工作台</span>
                                 <div class="media-split-url-row">
-                                  <input class="input" id="splitCompanionUrlInp" placeholder="输入受保护课程原网页 https://..." value="${esc(effectiveUrl)}" style="flex:1;min-width:140px;height:30px;font-size:12.5px">
+                                  <input class="input" id="splitCompanionUrlInp" placeholder="输入受保护课程原网页 https://..." value="${esc(effectiveUrl)}" style="flex:1;min-width:140px;font-size:12.5px">
                                   <button type="button" class="btn sm" id="btnSplitLoadUrl">载入分屏</button>
                                   ${hasSafeUrl ? `<a class="btn sm ghost" id="btnSplitOpenExternal" href="${esc(effectiveUrl)}" target="_blank" rel="noopener noreferrer">新窗口打开 ↗</a>` : ''}
                                 </div>
@@ -824,7 +907,7 @@ export class MediaController {
                                 hasSafeUrl
                                   ? isNativeShell
                                     ? `<div class="media-split-frame-wrap" id="mediaSplitNativeExternalCard">
-                                        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--bg-subtle)">
+                                        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--bg-elev)">
                                           <div style="min-width:0;flex:1">
                                             <div style="font-size:13px;font-weight:600">${getUiLang() === 'en' ? 'Isolated Mode: Open Course in System Browser' : '安全隔离：请在系统浏览器打开课程网页'}</div>
                                             <div class="tiny" style="margin-top:3px">${getUiLang() === 'en' ? 'Third-party web embeds are disabled in the native mobile shell to isolate device credentials; open externally while keeping live dictation and timestamp notes here.' : '移动端原生壳禁用页内第三方网页嵌入以隔离本机密钥桥接；点右侧按钮可在系统浏览器并排观看，同时在此继续实时听写与时间戳记笔记。'}</div>
@@ -834,65 +917,98 @@ export class MediaController {
                                       </div>`
                                     : `<div class="media-split-frame-wrap">
                                         <iframe id="mediaSplitWebFrame" class="media-split-iframe" src="${esc(effectiveUrl)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer" title="原网页分屏伴学"></iframe>
-                                        <div class="tiny media-split-hint">若原商业网课通过 X-Frame-Options 禁止页内嵌入，请点右上「新窗口打开 ↗」并排播放，同时直接在下方持续听写或记录时间戳讲稿（零破解、零盗源）。</div>
+                                        <div class="tiny media-split-hint">若原商业网课通过 X-Frame-Options 禁止页内嵌入，请点右上「新窗口打开 ↗」并排播放，并同步下方倍速与时间戳（零破解、零盗源）。</div>
                                       </div>`
                                   : `<div class="tiny media-split-placeholder">${
                                       isNativeShell
                                         ? getUiLang() === 'en'
                                           ? 'Enter a course webpage URL to open safely in your system browser while taking live dictation and timestamped notes here.'
-                                          : '填入商业或公开课程网页地址后可通过系统浏览器安全并排观看；同时可使用下方计时器与实时听写/手动速记，持续积累带时间戳讲稿。'
-                                        : '填入商业或公开课程网页地址即可在内置分屏中对照观看；同时可使用下方计时器与实时听写/手动速记，持续积累带时间戳讲稿。'
+                                          : '填入商业或公开课程网页地址后可通过系统浏览器安全并排观看；同时可使用下方倍速计时器与实时听写/手动速记，持续积累带时间戳讲稿。'
+                                        : '填入商业或公开课程网页地址即可在内置分屏中对照观看；同时可使用下方倍速计时器、标签页音频捕获或实时听写，持续积累带时间戳讲稿。'
                                     }</div>`
                               }
                               <div class="media-live-dictation" id="mediaLiveDictationPanel">
                                 <div class="media-live-dictation-bar">
-                                  <button type="button" class="btn sm ${this._splitRunning ? 'primary' : ''}" id="btnSplitTimerToggle">${this._splitRunning ? '暂停计时' : '开始伴学计时'}</button>
-                                  <input class="input mono" id="splitCueTsInp" value="${esc(fmtTs(this.activeSec))}" aria-label="当前时间戳" style="width:82px;height:30px;text-align:center">
-                                  <button type="button" class="btn sm voice-btn" id="btnSplitLiveVoice" title="使用浏览器 Web Speech API 实时语音听写">实时听写</button>
+                                  <button type="button" class="btn sm ${this._splitRunning ? 'accent' : ''}" id="btnSplitTimerToggle">${this._splitRunning ? '暂停计时' : '开始伴学计时'}</button>
+                                  <button type="button" class="btn sm ghost mono" id="btnSplitBack15" title="时间戳回退 15 秒">-15s</button>
+                                  <input class="input mono" id="splitCueTsInp" value="${esc(fmtTs(this.activeSec))}" aria-label="当前时间戳" style="width:78px;text-align:center">
+                                  <button type="button" class="btn sm ghost mono" id="btnSplitFwd15" title="时间戳前进 15 秒">+15s</button>
+                                  <select class="input mono" id="splitRateSel" aria-label="伴学计时倍速" style="width:78px;padding:0 6px">
+                                    ${[0.75, 1.0, 1.25, 1.5, 2.0]
+                                      .map((r) => `<option value="${r}" ${Math.abs((this._splitRate || 1.0) - r) < 0.01 ? 'selected' : ''}>${r}×</option>`)
+                                      .join('')}
+                                  </select>
+                                </div>
+                                <div class="media-split-capture-row">
+                                  <button type="button" class="btn sm voice-btn" id="btnSplitLiveVoice" title="使用浏览器 Web Speech API 麦克风实时听写">麦克风实时听写</button>
+                                  ${
+                                    !isNativeShell && typeof navigator !== 'undefined' && navigator.mediaDevices?.getDisplayMedia
+                                      ? `<button type="button" class="btn sm voice-btn" id="btnSplitCaptureAudio" ${this._desktopBtnAttrs(desktopUnavailable, '合规共享网课标签页音频，停止后送本机 Whisper 转写为文字')}>捕获课程音频</button>`
+                                      : `<button type="button" class="btn sm" id="btnSplitUploadSub" ${this._desktopBtnAttrs(desktopUnavailable)}>导入外部字幕</button>`
+                                  }
                                 </div>
                                 <div class="media-live-dictation-input">
-                                  <textarea class="textarea" id="splitTranscriptInp" rows="2" placeholder="听写识别文字会实时落在这里，也可直接手动速记讲师要点后追加至讲稿时间轴…"></textarea>
-                                  <button type="button" class="btn sm primary" id="btnAppendTranscriptCue" ${this._desktopBtnAttrs(desktopUnavailable)}>追加时间戳讲稿</button>
+                                  <textarea class="textarea" id="splitTranscriptInp" rows="2" placeholder="听写或音频转写文字会落在这里，也可直接手动速记讲师要点后追加至时间轴…"></textarea>
+                                  <div class="media-live-dictation-foot">
+                                    <button type="button" class="btn sm accent" id="btnAppendTranscriptCue" ${this._desktopBtnAttrs(desktopUnavailable)}>追加时间戳讲稿</button>
+                                  </div>
                                 </div>
                               </div>
                             </div>`
-                          : `<div class="card" style="padding:18px;text-align:center;background:var(--bg-subtle)">
-                              <div style="font-size:13px;font-weight:500">${L.source_url ? `在线课程：${esc(L.source_url)}` : '字幕与讲稿精学模式'}</div>
-                              <div class="tiny" style="margin-top:4px">${this.offline ? '已从电脑同步字幕、章节与时间戳笔记。' : '点击右侧字幕行定位进度，随时点击「卡点提问」围绕前后讲稿深度拆解，或切换「分屏伴学」配合实时听写。'}</div>
+                          : `<div class="media-mode-banner">
+                              <div style="font-size:13.5px;font-weight:600;color:var(--ink)">${L.source_url ? `在线课程：${esc(L.source_url)}` : '字幕与讲稿精学模式'}</div>
+                              <div class="tiny" style="margin-top:4px">${this.offline ? '已从电脑同步字幕、章节与时间戳笔记。' : '点击右侧字幕行定位进度，随时发起「卡点提问」，或开启「分屏伴学 / 听写」边看边记。'}</div>
                             </div>`
                       }
 
-                      <div class="media-action-row">
-                        <button type="button" class="btn sm primary" id="btnStuckPointAsk" ${this._desktopBtnAttrs(desktopUnavailable)}>卡点提问 [<span id="mediaActiveTsLbl" class="mono">${esc(fmtTs(this.activeSec))}</span>]</button>
-                        <button type="button" class="btn sm ${this.splitCompanionOpen ? 'accent-outline' : ''}" id="btnToggleSplitCompanion">${this.splitCompanionOpen ? '收起分屏伴学' : '分屏伴学 / 听写'}</button>
-                        <button type="button" class="btn sm" id="btnPressNNote" ${this._desktopBtnAttrs(desktopUnavailable, isMob ? '记下当前时间点笔记' : '快捷键 N：插入当前时间戳笔记')}>${isMob ? '记时间点' : '时间戳笔记 (N)'}</button>
-                        ${streamSrc && L.source_type !== 'local_audio' && !this.splitCompanionOpen ? `<button type="button" class="btn sm" id="btnCaptureSlide">截取课件帧</button>` : ''}
-                        <button type="button" class="btn sm" id="btnLessonFeynman">费曼口语复述</button>
-                        ${L.notes_path ? `<button type="button" class="btn sm ghost" id="btnOpenLessonVaultNote">打开笔记库文档</button>` : ''}
-                      </div>
+                      ${(() => {
+                        const showLocalVideoPair = Boolean(streamSrc && L.source_type !== 'local_audio' && !this.splitCompanionOpen);
+                        const showLocalAudioPair = Boolean(streamSrc && L.source_type === 'local_audio' && !this.splitCompanionOpen);
+                        const isThreeCols = showLocalVideoPair || showLocalAudioPair;
+                        const whisperReady = Boolean(this.caps?.whisper);
+                        const autoTip = whisperReady
+                          ? '调用本机 ffmpeg + Whisper CLI 为本地音视频自动生成带时间戳字幕'
+                          : '本机未检测到 Whisper CLI（安装 whisper 后即可一键生成时间轴字幕）';
+                        return `<div class="media-action-grid ${isThreeCols ? 'is-cols-3' : 'is-cols-2'}">
+                          <button type="button" class="btn primary" id="btnStuckPointAsk" ${this._desktopBtnAttrs(desktopUnavailable)}>卡点提问 [<span id="mediaActiveTsLbl" class="mono">${esc(fmtTs(this.activeSec))}</span>]</button>
+                          <button type="button" class="btn" id="btnPressNNote" ${this._desktopBtnAttrs(desktopUnavailable, isMob ? '记下当前时间点笔记' : '快捷键 N：插入当前时间戳笔记')}>${isMob ? '记时间点' : '时间戳笔记 (N)'}</button>
+                          <button type="button" class="btn ${this.splitCompanionOpen ? 'accent' : ''}" id="btnToggleSplitCompanion">${this.splitCompanionOpen ? '收起分屏伴学' : '分屏伴学 / 听写'}</button>
+                          <button type="button" class="btn" id="btnLessonFeynman">费曼口语复述</button>
+                          ${showLocalVideoPair ? `<button type="button" class="btn" id="btnCaptureSlide">截取课件帧</button>` : ''}
+                          ${showLocalAudioPair ? `<button type="button" class="btn" id="btnUploadSubtitleAction" ${this._desktopBtnAttrs(desktopUnavailable)}>补传字幕</button>` : ''}
+                          ${isThreeCols ? `<button type="button" class="btn" id="btnAutoTranscribe" ${this._desktopBtnAttrs(desktopUnavailable || !whisperReady, autoTip)}>自动生成字幕</button>` : ''}
+                        </div>`;
+                      })()}
 
-                      <div id="quickTsNoteBar" class="kw-u-flex hidden" style="margin-top:10px;gap:6px;align-items:center">
+                      <div id="quickTsNoteBar" class="kw-u-flex media-quick-note-bar hidden">
                         <span class="chip accent mono" id="quickTsNoteLbl">[${esc(fmtTs(this.activeSec))}]</span>
-                        <input class="input" id="quickTsNoteInp" placeholder="记下这一秒的关键理解（回车保存）…" style="flex:1;height:32px">
-                        <button type="button" class="btn sm" id="btnSaveQuickTsNote">保存</button>
+                        <input class="input" id="quickTsNoteInp" placeholder="记下这一秒的关键理解（回车保存）…" style="flex:1">
+                        <button type="button" class="btn sm accent" id="btnSaveQuickTsNote">保存</button>
                       </div>
                     </div>
 
                     ${
                       (L.chapters || []).length
-                        ? `<div class="card" style="padding:12px 14px">
-                            <b style="font-size:13px;display:block;margin-bottom:8px">章节概览</b>
+                        ? `<div class="card" style="padding:14px 16px">
+                            <div class="row-between" style="margin-bottom:8px">
+                              <b style="font-size:13.5px">章节概览</b>
+                              <span class="tiny mono">${(L.completed_chapters || []).length}/${L.chapters.length} 已完成</span>
+                            </div>
                             <div style="display:grid;gap:6px">
                               ${L.chapters
-                                .map(
-                                  (ch) => `<div class="media-seg-row" data-jump-sec="${Number(ch.start || 0)}">
-                                    <span class="media-ts-chip mono">${esc(ch.ts || fmtTs(ch.start))}</span>
-                                    <div style="min-width:0;flex:1">
-                                      <div style="font-size:13px;font-weight:600">${esc(ch.title || '')}</div>
-                                      <div class="tiny">${esc(ch.summary || '')}</div>
+                                .map((ch, idx) => {
+                                  const isDone = (L.completed_chapters || []).includes(idx);
+                                  return `<div class="media-chapter-row ${isDone ? 'is-done' : ''}">
+                                    <input type="checkbox" class="media-chapter-chk" data-toggle-chapter="${idx}" ${isDone ? 'checked' : ''} aria-label="标记章节完成">
+                                    <div class="media-chapter-main" data-jump-sec="${Number(ch.start || 0)}">
+                                      <span class="media-ts-chip mono">${esc(ch.ts || fmtTs(ch.start))}</span>
+                                      <div style="min-width:0;flex:1">
+                                        <div style="font-size:13px;font-weight:600">${esc(ch.title || '')}</div>
+                                        <div class="tiny">${esc(ch.summary || '')}</div>
+                                      </div>
                                     </div>
-                                  </div>`
-                                )
+                                  </div>`;
+                                })
                                 .join('')}
                             </div>
                           </div>`
@@ -901,14 +1017,18 @@ export class MediaController {
 
                     ${
                       (L.slides || []).length
-                        ? `<div class="card" style="padding:12px 14px">
-                            <b style="font-size:13px;display:block;margin-bottom:8px">课件截帧 (${L.slides.length})</b>
-                            <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px">
+                        ? `<div class="card" style="padding:14px 16px">
+                            <b style="font-size:13.5px;display:block;margin-bottom:8px">课件截帧 (${L.slides.length})</b>
+                            <div class="media-slide-grid">
                               ${L.slides
                                 .map(
-                                  (sl) => `<div class="card" style="padding:6px;cursor:pointer;background:var(--bg-subtle)" data-jump-sec="${Number(sl.sec || 0)}">
-                                    ${sl.image_data_url ? `<img src="${esc(sl.image_data_url)}" alt="${esc(sl.caption)}" style="width:100%;border-radius:6px;display:block;margin-bottom:4px">` : ''}
-                                    <div class="tiny mono">${esc(sl.ts)} ${esc(sl.caption || '')}</div>
+                                  (sl) => `<div class="media-slide-card">
+                                    ${sl.image_data_url ? `<img class="media-slide-thumb" src="${esc(sl.image_data_url)}" alt="${esc(sl.caption)}" data-jump-sec="${Number(sl.sec || 0)}">` : ''}
+                                    <div class="media-slide-foot">
+                                      <span class="tiny mono" data-jump-sec="${Number(sl.sec || 0)}" style="cursor:pointer">${esc(sl.ts)}</span>
+                                      <button type="button" class="btn sm ghost" data-ask-slide="${esc(sl.id || '')}" data-ask-slide-sec="${Number(sl.sec || 0)}" ${this._desktopBtnAttrs(desktopUnavailable, '将此板书截图与前后讲稿一并发送给多模态导师精讲')}>AI 看图精讲</button>
+                                    </div>
+                                    <div class="tiny" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(sl.caption || '')}">${esc(sl.caption || '')}</div>
                                   </div>`
                                 )
                                 .join('')}
@@ -919,7 +1039,7 @@ export class MediaController {
                   </div>
 
                   <!-- 右：逐字字幕 / 随堂笔记与脑图 / 卡点与课内问答 -->
-                  <div class="card media-work-col" id="mediaWorkCol" style="padding:14px">
+                  <div class="card media-work-col" id="mediaWorkCol">
                     ${this._buildRightPanelHTML(L, desktopUnavailable)}
                   </div>
                 </div>`
@@ -935,7 +1055,7 @@ export class MediaController {
     }
   }
 
-  async _runStuckPointAsk({ sec = null, question = '', stuckPoint = true } = {}) {
+  async _runStuckPointAsk({ sec = null, question = '', stuckPoint = true, slideId = '' } = {}) {
     const L = this.activeLesson;
     if (!L || !this._requireDesktopPaired()) return;
     const player = this.root?.querySelector('#mediaPlayerEl');
@@ -951,14 +1071,163 @@ export class MediaController {
         current_sec: targetSec,
         stuck_point: Boolean(stuckPoint),
         window_sec: 45,
+        slide_id: String(slideId || ''),
+        include_slide_images: true,
       });
-      const winSegs = res.context_window?.segments?.length || 0;
-      const meta = `锚点 [${res.anchor_ts || fmtTs(targetSec)}] · 携带前后 ${winSegs} 段 · 模板 ${res.template_id || 'T1'}`;
-      this.qaHistory.unshift({ q: displayQ, a: res.answer || '', meta });
+      if (Array.isArray(res.qa_history)) {
+        this.qaHistory = res.qa_history;
+        L.qa_history = res.qa_history;
+      } else {
+        const winSegs = res.context_window?.segments?.length || 0;
+        const visTxt = res.used_vision_slides ? ` · 识图 ${res.used_vision_slides} 帧` : '';
+        const meta = `锚点 [${res.anchor_ts || fmtTs(targetSec)}] · 携带前后 ${winSegs} 段${visTxt} · 模板 ${res.template_id || 'T1'}`;
+        this.qaHistory.unshift({ q: displayQ, a: res.answer || '', meta });
+      }
       this.panelTab = 'qa';
       this._renderRightPanel();
     } catch (e) {
       toast(e.message || '卡点提问失败', '✕');
+    }
+  }
+
+  openSubtitleAttachModal(L) {
+    if (!L) return;
+    openModal({
+      title: `为《${esc(L.title)}》补传或替换字幕`,
+      width: 520,
+      bodyHTML: `
+        <div style="display:grid;gap:12px">
+          <div class="tiny">选择 <code class="mono">.srt / .vtt</code> 字幕文件，或直接粘贴带 <code class="mono">[mm:ss]</code> 时间戳的讲稿，无需重新上传大体积音视频。</div>
+          <div>
+            <div class="tiny" style="margin-bottom:4px">字幕文件 .srt / .vtt（选填）</div>
+            <input type="file" class="input" id="subAttachFile" accept=".srt,.vtt,.txt">
+          </div>
+          <div>
+            <div class="tiny" style="margin-bottom:4px">或粘贴带时间戳讲稿</div>
+            <textarea class="textarea mono" id="subAttachText" rows="5" placeholder="[00:00] 讲稿内容…&#10;[00:45] 下一段讲解…"></textarea>
+          </div>
+          <label class="tiny" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="subAttachMerge">
+            <span>合并到现有字幕时间轴（不勾选则覆盖原字幕）</span>
+          </label>
+        </div>
+      `,
+      footHTML: `<button type="button" class="btn primary" id="btnDoAttachSub">保存字幕 →</button>`,
+      onMount: (mRoot, close) => {
+        mRoot.querySelector('#btnDoAttachSub')?.addEventListener('click', async (ev) => {
+          const btn = ev.currentTarget;
+          const sf = mRoot.querySelector('#subAttachFile')?.files?.[0];
+          const txt = mRoot.querySelector('#subAttachText')?.value?.trim() || '';
+          if (!sf && !txt) {
+            toast('请选择字幕文件或粘贴讲稿文本', '△');
+            return;
+          }
+          btn.disabled = true;
+          btn.textContent = '导入字幕中…';
+          try {
+            const fd = new FormData();
+            if (sf) fd.append('subtitle_file', sf);
+            if (txt) fd.append('transcript_text', txt);
+            fd.append('merge', mRoot.querySelector('#subAttachMerge')?.checked ? 'true' : 'false');
+            const base = getApiBase() || '';
+            const res = await fetch(`${base}/api/media/lessons/${encodeURIComponent(L.id)}/subtitle`, { method: 'POST', body: fd });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(formatApiError(data, getUiLang()) || '补传字幕失败');
+            close();
+            toast(`已导入 ${data.cues_count || 0} 条时间轴字幕`, '✓');
+            this.panelTab = 'transcript';
+            await this.show(L.id);
+          } catch (err) {
+            toast(err.message || '补传字幕失败', '✕');
+            btn.disabled = false;
+            btn.textContent = '保存字幕 →';
+          }
+        });
+      },
+    });
+  }
+
+  async _toggleTabAudioCapture(buttonEl, targetInputEl, hotwords = '') {
+    if (this._captureAudioController) {
+      this._captureAudioController.stop();
+      this._captureAudioController = null;
+      return;
+    }
+    if (!this._requireDesktopPaired()) return;
+    if (!navigator.mediaDevices?.getDisplayMedia || typeof MediaRecorder === 'undefined') {
+      toast('当前浏览器不支持标签页音频共享捕获，请改用麦克风实时听写', '△', 3600);
+      return;
+    }
+    try {
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      const audioTracks = displayStream.getAudioTracks();
+      displayStream.getVideoTracks().forEach((t) => t.stop());
+      if (!audioTracks.length) {
+        toast('未检测到共享音频轨：请在浏览器共享弹窗中勾选「共享标签页音频」', '△', 4200);
+        return;
+      }
+      const audioStream = new MediaStream(audioTracks);
+      const mr = new MediaRecorder(audioStream);
+      const chunks = [];
+      mr.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      };
+      const setUI = (on) => {
+        if (buttonEl) {
+          buttonEl.classList.toggle('is-listening', on);
+          buttonEl.textContent = on ? '停止并转写音频' : '捕获课程音频';
+        }
+      };
+      mr.onstop = async () => {
+        audioTracks.forEach((t) => t.stop());
+        setUI(false);
+        this._captureAudioController = null;
+        const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
+        if (!blob.size) return;
+        try {
+          const fd = new FormData();
+          fd.append('audio', blob, 'tab_audio.webm');
+          fd.append('hotwords', String(hotwords || '').slice(0, 180));
+          fd.append('language', getUiLang() || 'auto');
+          const base = getApiBase() || '';
+          const r = await fetch(`${base}/api/media/asr`, { method: 'POST', body: fd });
+          const data = await r.json().catch(() => ({}));
+          if (data.ok && data.text) {
+            const prev = targetInputEl ? targetInputEl.value : '';
+            const next = `${prev}${prev ? ' ' : ''}${data.text}`.trim();
+            if (targetInputEl) {
+              targetInputEl.value = next;
+              targetInputEl.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            toast('课程音频转写完成，请核对后追加至时间轴', '✓', 3200);
+          } else {
+            toast(formatApiError(data, getUiLang()) || '未识别到有效课程音频内容', '△', 4200);
+          }
+        } catch (err) {
+          toast(`音频转写失败：${err.message}`, '✕');
+        }
+      };
+      audioTracks[0].onended = () => {
+        if (mr.state !== 'inactive') {
+          try {
+            mr.stop();
+          } catch {}
+        }
+      };
+      mr.start();
+      setUI(true);
+      toast('正在捕获所选标签页音频（再次点击停止并送本机 Whisper 转写）…', '✓', 3200);
+      this._captureAudioController = {
+        stop: () => {
+          if (mr.state !== 'inactive') {
+            try {
+              mr.stop();
+            } catch {}
+          }
+        },
+      };
+    } catch {
+      toast('已取消或未授权标签页音频捕获', '△');
     }
   }
 
@@ -1192,7 +1461,7 @@ export class MediaController {
 
     this.root.querySelectorAll('[data-pick-lesson]').forEach((b) => {
       b.onclick = () => {
-        this.qaHistory = [];
+        this._persistPlaybackProgress(true);
         this.show(b.dataset.pickLesson);
       };
     });
@@ -1204,12 +1473,99 @@ export class MediaController {
     this.root.querySelectorAll('.media-player-col [data-jump-sec]').forEach((el) => {
       el.addEventListener('click', () => this._seekPlayer(Number(el.dataset.jumpSec || 0)));
     });
+    this.root.querySelectorAll('[data-ask-slide]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const sid = btn.dataset.askSlide || '';
+        const sec = Number(btn.dataset.askSlideSec || 0);
+        this._runStuckPointAsk({
+          sec,
+          slideId: sid,
+          stuckPoint: true,
+          question: `请结合 [${fmtTs(sec)}] 这张课件/板书截图与前后讲稿，把画面里的公式、图示和核心推导逻辑讲透。`,
+        });
+      });
+    });
+    this.root.querySelectorAll('[data-toggle-chapter]').forEach((cb) => {
+      cb.addEventListener('change', async () => {
+        if (!this._requireDesktopPaired()) {
+          cb.checked = !cb.checked;
+          return;
+        }
+        const idx = Number(cb.dataset.toggleChapter);
+        const cur = new Set(Array.isArray(L.completed_chapters) ? L.completed_chapters : []);
+        if (cb.checked) cur.add(idx);
+        else cur.delete(idx);
+        const nextArr = Array.from(cur).sort((a, b) => a - b);
+        try {
+          const res = await api.patch(`/api/media/lessons/${encodeURIComponent(L.id)}/meta`, {
+            completed_chapters: nextArr,
+          });
+          if (res?.lesson) this.activeLesson = res.lesson;
+          else L.completed_chapters = nextArr;
+          this.render();
+        } catch (e) {
+          cb.checked = !cb.checked;
+          toast(e.message || '更新章节进度失败', '✕');
+        }
+      });
+    });
+
+    // 课程知识 #Tag 绑定与移除
+    const updateLessonTags = async (nextTags) => {
+      if (!this._requireDesktopPaired()) return;
+      try {
+        const res = await api.patch(`/api/media/lessons/${encodeURIComponent(L.id)}/meta`, { tags: nextTags });
+        if (res?.lesson) this.activeLesson = res.lesson;
+        else L.tags = nextTags;
+        toast('课程知识 #Tag 已同步至知识网', '✓');
+        this.render();
+      } catch (e) {
+        toast(e.message || '更新课程标签失败', '✕');
+      }
+    };
+    this.root.querySelector('#mediaTagInput')?.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const raw = (e.currentTarget.value || '').trim().replace(/^#+/, '').trim();
+      if (!raw) return;
+      const prev = Array.isArray(L.tags) ? L.tags : [];
+      if (prev.some((x) => String(x).toLowerCase() === raw.toLowerCase())) {
+        e.currentTarget.value = '';
+        return;
+      }
+      e.currentTarget.value = '';
+      updateLessonTags([...prev, raw]);
+    });
+    this.root.querySelectorAll('[data-remove-lesson-tag]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const drop = String(btn.dataset.removeLessonTag || '');
+        const next = (L.tags || []).filter((x) => String(x) !== drop);
+        updateLessonTags(next);
+      });
+    });
+
     const workCol = this.root.querySelector('#mediaWorkCol');
     if (workCol) this._bindRightPanelEvents(workCol, L);
 
     const playerEl = this.root.querySelector('#mediaPlayerEl');
+    if (playerEl && Number(this.activeSec || 0) > 1) {
+      const restorePos = () => {
+        try {
+          if (playerEl.duration && this.activeSec < playerEl.duration - 2) {
+            playerEl.currentTime = this.activeSec;
+          }
+        } catch {}
+      };
+      if (playerEl.readyState >= 1) restorePos();
+      else playerEl.addEventListener('loadedmetadata', restorePos, { once: true });
+    }
     playerEl?.addEventListener('timeupdate', () => {
       this._updateActiveTimestampUI(playerEl.currentTime || 0);
+      this._persistPlaybackProgress(false);
+    });
+    playerEl?.addEventListener('pause', () => {
+      this._persistPlaybackProgress(true);
     });
 
     this.root.querySelector('#btnStuckPointAsk')?.addEventListener('click', () => {
@@ -1222,7 +1578,10 @@ export class MediaController {
 
     this.root.querySelector('#btnToggleSplitCompanion')?.addEventListener('click', () => {
       this.splitCompanionOpen = !this.splitCompanionOpen;
-      if (!this.splitCompanionOpen) this._stopSplitStopwatch();
+      if (!this.splitCompanionOpen) {
+        this._stopSplitStopwatch();
+        this._stopTabAudioCapture();
+      }
       this.render();
     });
 
@@ -1236,30 +1595,79 @@ export class MediaController {
       this.render();
     });
 
+    this.root.querySelector('#splitRateSel')?.addEventListener('change', (e) => {
+      const rate = Number(e.currentTarget.value || 1.0);
+      this._splitRate = Number.isFinite(rate) && rate > 0 ? rate : 1.0;
+    });
+    this.root.querySelector('#btnSplitBack15')?.addEventListener('click', () => {
+      this._updateActiveTimestampUI(Math.max(0, (this.activeSec || 0) - 15));
+      this._persistPlaybackProgress(true);
+    });
+    this.root.querySelector('#btnSplitFwd15')?.addEventListener('click', () => {
+      this._updateActiveTimestampUI((this.activeSec || 0) + 15);
+      this._persistPlaybackProgress(true);
+    });
+
     this.root.querySelector('#btnSplitTimerToggle')?.addEventListener('click', (ev) => {
       const btn = ev.currentTarget;
       if (this._splitRunning) {
         this._stopSplitStopwatch();
+        this._persistPlaybackProgress(true);
       } else {
         const tsRaw = this.root.querySelector('#splitCueTsInp')?.value || '';
         this.activeSec = parseTsToSec(tsRaw);
         this._splitRunning = true;
         this._splitTimer = setInterval(() => {
-          this._updateActiveTimestampUI((this.activeSec || 0) + 1);
+          const step = Number(this._splitRate || 1.0);
+          this._updateActiveTimestampUI((this.activeSec || 0) + step);
+          this._persistPlaybackProgress(false);
         }, 1000);
       }
-      btn.classList.toggle('primary', this._splitRunning);
+      btn.classList.toggle('accent', this._splitRunning);
       btn.textContent = this._splitRunning ? '暂停计时' : '开始伴学计时';
     });
 
     this.root.querySelector('#splitCueTsInp')?.addEventListener('change', (e) => {
       this._updateActiveTimestampUI(parseTsToSec(e.target.value));
+      this._persistPlaybackProgress(true);
     });
 
     const splitVoiceBtn = this.root.querySelector('#btnSplitLiveVoice');
     const splitInp = this.root.querySelector('#splitTranscriptInp');
     splitVoiceBtn?.addEventListener('click', () => {
       toggleLiveVoiceDictation({ buttonEl: splitVoiceBtn, targetInputEl: splitInp, hotwords: L.title });
+    });
+    const splitCapBtn = this.root.querySelector('#btnSplitCaptureAudio');
+    splitCapBtn?.addEventListener('click', () => {
+      this._toggleTabAudioCapture(splitCapBtn, splitInp, L.title);
+    });
+    this.root.querySelector('#btnSplitUploadSub')?.addEventListener('click', () => {
+      if (!this._requireDesktopPaired()) return;
+      this.openSubtitleAttachModal(L);
+    });
+    this.root.querySelector('#btnUploadSubtitleAction')?.addEventListener('click', () => {
+      if (!this._requireDesktopPaired()) return;
+      this.openSubtitleAttachModal(L);
+    });
+
+    this.root.querySelector('#btnAutoTranscribe')?.addEventListener('click', async (ev) => {
+      if (!this._requireDesktopPaired()) return;
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = '正在转写字幕…';
+      try {
+        const res = await api.post(`/api/media/lessons/${encodeURIComponent(L.id)}/auto-transcribe`, {
+          language: getUiLang() || 'auto',
+          hotwords: [L.title, ...(L.tags || [])].join(' ').slice(0, 180),
+        });
+        toast(`本地 Whisper 已生成 ${res.cues_count || 0} 条时间轴字幕`, '✓', 4200);
+        this.panelTab = 'transcript';
+        await this.show(L.id);
+      } catch (e) {
+        toast(e.message || '自动生成字幕失败', '✕', 4600);
+        btn.disabled = false;
+        btn.textContent = '自动生成字幕';
+      }
     });
 
     this.root.querySelector('#btnAppendTranscriptCue')?.addEventListener('click', async () => {
@@ -1368,7 +1776,7 @@ export class MediaController {
     this.root.querySelector('#btnGenLessonPack')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
       btn.disabled = true;
-      btn.textContent = '正在提炼入草稿箱…';
+      btn.textContent = '正在提炼…';
       try {
         const res = await api.post(`/api/media/lessons/${encodeURIComponent(L.id)}/generate`, {
           stage_note_draft: true,
@@ -1389,7 +1797,7 @@ export class MediaController {
       } catch (e) {
         toast(e.message || '提炼失败', '✕');
         btn.disabled = false;
-        btn.textContent = '提炼笔记与随堂题 → 草稿箱';
+        btn.textContent = '提炼入草稿箱';
       }
     });
 
@@ -1397,6 +1805,7 @@ export class MediaController {
       await api.del(`/api/media/lessons/${encodeURIComponent(L.id)}`).catch(() => {});
       this.activeId = '';
       this.activeLesson = null;
+      this.qaHistory = [];
       this._lastStagedSummary = null;
       toast('已删除该课程', '×');
       await this.show();
@@ -1412,7 +1821,9 @@ export class MediaController {
         app: this.app,
         topic: L.title,
         referenceText: refTxt,
-        hotwords: L.title,
+        hotwords: [L.title, ...(L.tags || [])].join(' '),
+        lessonId: L.id,
+        conceptTags: L.tags || [],
       });
     });
   }

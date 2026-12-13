@@ -1352,29 +1352,68 @@ def _format_learning_sandbox_feedback(sb_res: dict, *, attempt: int, max_retries
     return f"[代码沙箱自动复检未通过 · 第 {attempt}/{max_retries} 次反思 · {stage_lbl}]\n{diag}\n{guidance}"
 
 
-_PREREQ_FENCE_RE = re.compile(r"```prereq[ \t]*\r?\n([\s\S]*?)```", re.I)
+_PREREQ_FENCE_RE = re.compile(r"```prereq[ \t]*(?:\r?\n|[ \t]+)([\s\S]*?)(?:```|$)", re.I)
 _GENERIC_SESS_TITLE_RE = re.compile(
     r"^(?:新对话|学习会话|导师会话|费曼会话|出题会话|精读会话|对照推演会话|AI\s*对话|对话|默认会话)$",
     re.I,
 )
 
 
-def _extract_prereq_blocks(answer_text: str) -> list[dict[str, str]]:
-    """从主对话回复中解析 ```prereq 结构化 JSON 块（零额外模型调用）。"""
-    out: list[dict[str, str]] = []
+_SHORT_CANONICAL_CONCEPTS = frozenset({
+    "类", "栈", "队", "树", "图", "堆", "锁", "群", "环", "域", "熵", "力", "波", "功", "场", "税", "债", "权", "音",
+})
+
+
+def _clean_prereq_concept_name(name: str, se_mod) -> str:
+    raw = str(name or "").strip()
+    # 先剥离末尾中英双语括号注记（如 "接口（Interface）" / "熵 (Entropy)"），避免尾部清理只削掉右括号
+    stripped = re.sub(r"\s*[（(][^()（）]{2,40}[)）]\s*$", "", raw).strip()
+    s = se_mod._clean_concept_name(stripped or raw)
+    return s
+
+
+def _is_valid_prereq_name(name: str, se_mod) -> bool:
+    s = _clean_prereq_concept_name(name, se_mod)
+    if not s:
+        return False
+    if s in _SHORT_CANONICAL_CONCEPTS:
+        return True
+    if se_mod._is_valid_concept_name(s):
+        return True
+    # 兼容英文/多词学科术语（如 "Object-Oriented Inheritance" / "Supply and Demand"），允许至 44 字符
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", s))
+    if not has_cjk and 2 <= len(s) <= 44 and not se_mod._BAD_CONCEPT_RE.search(s) and not any(ch in s for ch in ("?", "!", "\n")):
+        return True
+    return False
+
+
+def _extract_prereq_blocks(answer_text: str) -> list[dict[str, Any]]:
+    """从主对话回复中解析 ```prereq 结构化 JSON 块（零额外模型调用），支持单前置、有序前置链 `prereqs`、行内围栏与 JSON 容错。"""
+    out: list[dict[str, Any]] = []
     if not answer_text or "prereq" not in answer_text.lower():
         return out
-    from ..util import parse_json
+    from . import session_end as _se
     for m in _PREREQ_FENCE_RE.finditer(answer_text):
-        obj = parse_json(m.group(1).strip(), None)
+        obj = _se._repair_and_parse_json(m.group(1).strip())
         if not isinstance(obj, dict):
             continue
-        missing = str(obj.get("missing") or "").strip()
-        if len(missing) < 2 or len(missing) > 28:
+        raw_list: list[str] = []
+        raw_prereqs = obj.get("prereqs") or obj.get("prerequisites") or obj.get("missing_prereqs")
+        if isinstance(raw_prereqs, list):
+            for it in raw_prereqs[:4]:
+                raw_val = it.get("name") if isinstance(it, dict) else it
+                s = str(raw_val or "").strip()
+                if 1 <= len(s) <= 48 and s not in raw_list:
+                    raw_list.append(s)
+        missing = str(obj.get("missing") or obj.get("concept") or "").strip()
+        if 1 <= len(missing) <= 48 and missing not in raw_list:
+            raw_list.append(missing)
+        if not raw_list:
             continue
         out.append({
-            "missing": missing,
-            "current_topic": str(obj.get("current_topic") or "").strip(),
+            "missing": missing or raw_list[-1],
+            "prereqs": raw_list[:3],
+            "current_topic": str(obj.get("current_topic") or obj.get("topic") or "").strip(),
             "reason": str(obj.get("reason") or "").strip()[:160],
         })
     return out
@@ -1390,12 +1429,12 @@ async def _sync_chat_to_daily_and_graph(
     plan_adjusted_msg: str = "",
 ) -> dict[str, Any]:
     """零额外小模型聊天动态联动：
-    1) 解析主模型回复中的 ```prereq 块 → 自动建前置缺口节点与 prereq 边；
+    1) 解析主模型回复中的 ```prereq 块 → 优先锚定本轮 current_topic，构建有序前置链并保护已掌握/手标概念零降级；
     2) 命中已有概念（seeds / 工具调用 / 会话 topic）→ 记录 dialogue_learning 并更新活跃锚点；
-    3) 全新话题真实互动 ≥2 轮且未命中已有节点 → 复用干净会话标题自动落初步 learning(0.15) 节点；
+    3) 全新话题真实互动 ≥2 轮且未命中已有节点 → 复用干净会话标题自动落初步 learning 节点；
     4) 调用 planner.record_chat_activity → 更新今日计划进行中/今日实学/红区前置自动插队。
     """
-    from ..graph import graph as _g
+    from ..graph import curator as _curator, graph as _g
     from ..learn import planner as _planner
     from . import session_end as _se
 
@@ -1406,15 +1445,24 @@ async def _sync_chat_to_daily_and_graph(
     matched_ids: list[str] = []
     matched_names: list[str] = []
 
-    def _add_match(c_row: dict | None) -> None:
+    def _add_match(c_row: dict | None, *, front: bool = False) -> None:
         if not c_row or not c_row.get("id"):
             return
         cid = str(c_row["id"])
         cname = str(c_row.get("name") or "").strip()
-        if cid not in matched_ids:
-            matched_ids.append(cid)
-        if cname and cname not in matched_names:
-            matched_names.append(cname)
+        if cid in matched_ids:
+            if front:
+                matched_ids.remove(cid)
+                matched_ids.insert(0, cid)
+        else:
+            matched_ids.insert(0, cid) if front else matched_ids.append(cid)
+        if cname:
+            if cname in matched_names:
+                if front:
+                    matched_names.remove(cname)
+                    matched_names.insert(0, cname)
+            else:
+                matched_names.insert(0, cname) if front else matched_names.append(cname)
 
     for sid_c in seed_ids or []:
         _add_match(_g.get_concept(str(sid_c)))
@@ -1434,51 +1482,109 @@ async def _sync_chat_to_daily_and_graph(
             try:
                 _g.record_concept_event(matched_ids[0], "dialogue_learning", {"session_id": session_id, "turns": u_turns})
             except Exception:  # noqa: BLE001
-                pass
+                log.debug("Failed recording dialogue_learning on matched concept", exc_info=True)
         elif raw_topic and not _GENERIC_SESS_TITLE_RE.match(raw_topic):
             clean_name = _se._clean_concept_name(raw_topic)
-            if _se._is_valid_concept_name(clean_name):
+            if _se._is_valid_concept_name(clean_name) and not _curator.is_coarse_concept_name(clean_name):
                 try:
                     subj = _planner._infer_discipline(clean_name, "") or None
-                    c_new = await _g.upsert_concept(clean_name, subj, f"对话进行中初步建立的学习主题：{clean_name}", status="learning")
+                    c_new = await _g.upsert_concept(clean_name, subj, f"对话进行中初步建立的学习主题：{clean_name}", status="learning", source_origin="chat")
                     _g.record_concept_event(c_new["id"], "dialogue_learning", {"session_id": session_id, "turns": u_turns, "auto_draft": True})
                     _add_match(c_new)
                     created_draft_node = c_new.get("name") or clean_name
                 except Exception:  # noqa: BLE001
-                    pass
+                    log.debug("Failed creating draft chat concept node", exc_info=True)
 
-    # 2) 解析主模型回复中的 ```prereq 块 → 自动建前置缺口与 prereq 边
+    # 2) 解析主模型回复中的 ```prereq 块 → 优先锚定本轮 current_topic，建立有序前置链并保护已掌握/手标掌握概念零降级
     prereq_linked: list[str] = []
+    prereq_anchor_name = ""
     for pq in _extract_prereq_blocks(answer):
-        miss_name = _se._clean_concept_name(pq["missing"])
-        if not _se._is_valid_concept_name(miss_name):
+        raw_chain = [
+            _clean_prereq_concept_name(x, _se)
+            for x in (pq.get("prereqs") or [pq.get("missing") or ""])
+            if _is_valid_prereq_name(x, _se)
+        ]
+        # 去重保序并拦截宽泛章节/课程占位名（保持原子知识点粒度）
+        chain_names = [
+            x for x in dict.fromkeys(x for x in raw_chain if x)
+            if not _curator.is_coarse_concept_name(x)
+        ]
+        if not chain_names:
             continue
         try:
-            anchor_c = _g.get_concept(matched_ids[0]) if matched_ids else None
-            if not anchor_c and pq.get("current_topic"):
-                ct = _se._clean_concept_name(pq["current_topic"])
-                anchor_c = _g.find_concept(ct)
-                if not anchor_c and _se._is_valid_concept_name(ct):
-                    subj_ct = _planner._infer_discipline(ct, "") or None
-                    anchor_c = await _g.upsert_concept(ct, subj_ct, status="learning")
-                    _add_match(anchor_c)
-            subj_m = (anchor_c or {}).get("subject") or _planner._infer_discipline(miss_name, "") or None
-            miss_c = await _g.upsert_concept(miss_name, subj_m, pq.get("reason") or f"对话中识别出的前置薄弱基础", status="review")
-            if float(miss_c.get("mastery") or 0) > 0.35:
-                _g.set_mastery(miss_c["id"], 0.3, "review")
-            if anchor_c and anchor_c["id"] != miss_c["id"]:
-                _g.add_link(
-                    miss_c["id"],
-                    anchor_c["id"],
-                    "prereq",
-                    pq.get("reason") or f"学习「{anchor_c['name']}」所需前置基础",
-                    confirmed=True,
-                    origin="chat_prereq",
-                    confidence=0.9,
-                )
-            prereq_linked.append(miss_c.get("name") or miss_name)
+            anchor_c = None
+            ct_raw = str(pq.get("current_topic") or "").strip()
+            if ct_raw:
+                ct = _clean_prereq_concept_name(ct_raw, _se)
+                if _is_valid_prereq_name(ct, _se) and not _curator.is_coarse_concept_name(ct):
+                    anchor_c = _g.find_concept(ct)
+                    if not anchor_c:
+                        subj_ct = _planner._infer_discipline(ct, "") or None
+                        anchor_c = await _g.upsert_concept(ct, subj_ct, f"对话在学主题：{ct}", status="learning", source_origin="chat")
+                    _g.record_concept_event(anchor_c["id"], "dialogue_learning", {"session_id": session_id, "turns": max(1, u_turns)})
+                    _add_match(anchor_c, front=True)
+                    prereq_anchor_name = anchor_c.get("name") or ct
+            if not anchor_c and matched_ids:
+                anchor_c = _g.get_concept(matched_ids[0])
+            subj_anchor = (anchor_c or {}).get("subject") or None
+
+            chain_nodes: list[dict[str, Any]] = []
+            for miss_name in chain_names:
+                if anchor_c and miss_name.casefold() == str(anchor_c.get("name") or "").casefold():
+                    continue
+                existing_m = _g.find_concept(miss_name)
+                is_protected_mastered = False
+                if existing_m:
+                    cur_m_val = float(existing_m.get("mastery") or 0.0)
+                    cur_st = str(existing_m.get("status") or "new")
+                    req_m = _g.compute_mastery_requirements(existing_m["id"], existing_m)
+                    man_active = bool(req_m.get("manual_override_active"))
+                    if cur_st == "mastered" or cur_m_val >= 0.75 or (man_active and cur_m_val >= 0.65):
+                        is_protected_mastered = True
+                    miss_c = existing_m
+                else:
+                    subj_m = subj_anchor or _planner._infer_discipline(miss_name, "") or None
+                    miss_c = await _g.upsert_concept(
+                        miss_name,
+                        subj_m,
+                        pq.get("reason") or "对话中识别出的前置薄弱基础",
+                        status="review",
+                        source_origin="chat",
+                    )
+                    if float(miss_c.get("mastery") or 0.0) <= 0.0:
+                        _g.set_mastery(miss_c["id"], 0.2, "review")
+                chain_nodes.append(miss_c)
+                if not is_protected_mastered:
+                    prereq_linked.append(miss_c.get("name") or miss_name)
+
+            # 按有序链连边：prereq_1 -> prereq_2 -> ... -> anchor_c（严防自环）
+            for idx_n, cur_n in enumerate(chain_nodes):
+                if idx_n + 1 < len(chain_nodes):
+                    nxt_n = chain_nodes[idx_n + 1]
+                    if cur_n["id"] != nxt_n["id"]:
+                        _g.add_link(
+                            cur_n["id"],
+                            nxt_n["id"],
+                            "prereq",
+                            pq.get("reason") or f"学习「{nxt_n['name']}」所需前置基础",
+                            confirmed=True,
+                            origin="chat_prereq",
+                            confidence=0.9,
+                        )
+            if chain_nodes and anchor_c:
+                last_n = chain_nodes[-1]
+                if last_n["id"] != anchor_c["id"]:
+                    _g.add_link(
+                        last_n["id"],
+                        anchor_c["id"],
+                        "prereq",
+                        pq.get("reason") or f"学习「{anchor_c['name']}」所需前置基础",
+                        confirmed=True,
+                        origin="chat_prereq",
+                        confidence=0.9,
+                    )
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed wiring prereq chain from chat reply", exc_info=True)
 
     # 3) 记录本会话最近活跃概念 ID 到 session.meta（供学习路径锚点精准切换）
     if matched_ids and cur_sess:
@@ -1486,12 +1592,13 @@ async def _sync_chat_to_daily_and_graph(
             s_meta = {**(cur_sess.get("meta") or {}), "last_active_concept_id": matched_ids[0]}
             sessions.update_session(session_id, {"meta": s_meta})
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed updating session last_active_concept_id", exc_info=True)
 
-    # 4) 同步到今日计划（计划内标进行中 / 计划外记入今日实学 / 红区前置自动插队）
+    # 4) 同步到今日计划（优先使用本轮精准聚焦概念，计划内标进行中 / 计划外记入今日实学 / 红区前置自动插队）
+    effective_topic = prereq_anchor_name or (matched_names[0] if matched_names else raw_topic)
     act_res = _planner.record_chat_activity(
         session_id,
-        topic=raw_topic or (matched_names[0] if matched_names else ""),
+        topic=effective_topic,
         concept_ids=matched_ids,
         concept_names=matched_names,
     )
