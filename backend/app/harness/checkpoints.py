@@ -6,10 +6,13 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 
 from .. import db
+
+_RAW_BYTES_PREFIX = "__kw_b64__:"
 
 
 def ensure_table() -> None:
@@ -118,7 +121,7 @@ def record_project_file_before(
         return
     fp = Path(abs_path)
     existed = 1 if fp.exists() and fp.is_file() else 0
-    before_content = fp.read_text(encoding="utf-8", errors="replace") if existed else None
+    before_content = (_RAW_BYTES_PREFIX + base64.b64encode(fp.read_bytes()).decode("ascii")) if existed else None
     db.insert(
         "run_checkpoints",
         {
@@ -188,6 +191,26 @@ def get_latest_plan_checkpoint(session_id: str | None) -> dict[str, Any] | None:
         return None
 
 
+def _format_checkpoint_row(r: dict[str, Any]) -> dict[str, Any]:
+    raw_path = str(r["path"] or "")
+    disp_path = raw_path
+    if r["kind"] == "project_file" and "||" in raw_path:
+        _, _, rel_part = raw_path.partition("||")
+        disp_path = rel_part or raw_path
+    return {
+        "id": r["id"],
+        "run_id": r["run_id"],
+        "kind": r["kind"],
+        "path": raw_path,
+        "display_path": disp_path,
+        "existed": bool(r["existed"]),
+        "action": "updated" if r["existed"] else "created",
+        "tool_name": r["tool_name"] or "",
+        "reverted": bool(r["reverted"]),
+        "created": r["created"],
+    }
+
+
 def list_run_checkpoints(run_id: str) -> list[dict[str, Any]]:
     if not run_id:
         return []
@@ -196,20 +219,22 @@ def list_run_checkpoints(run_id: str) -> list[dict[str, Any]]:
         "FROM run_checkpoints WHERE run_id=? AND kind != 'plan_state' ORDER BY created ASC",
         (run_id,),
     )
-    return [
-        {
-            "id": r["id"],
-            "run_id": r["run_id"],
-            "kind": r["kind"],
-            "path": r["path"],
-            "existed": bool(r["existed"]),
-            "action": "updated" if r["existed"] else "created",
-            "tool_name": r["tool_name"] or "",
-            "reverted": bool(r["reverted"]),
-            "created": r["created"],
-        }
-        for r in rows
-    ]
+    return [_format_checkpoint_row(r) for r in rows]
+
+
+def list_session_checkpoints(session_id: str) -> dict[str, list[dict[str, Any]]]:
+    """按 run_id 分组返回指定会话的全部文件/笔记可撤回检查点，保障页面刷新后一键撤回按钮持续可用。"""
+    if not session_id:
+        return {}
+    rows = db.q(
+        "SELECT id, run_id, session_id, kind, path, existed, tool_name, reverted, created "
+        "FROM run_checkpoints WHERE session_id=? AND kind != 'plan_state' ORDER BY created ASC",
+        (session_id,),
+    )
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_run.setdefault(r["run_id"], []).append(_format_checkpoint_row(r))
+    return by_run
 
 
 def revert_run(run_id: str) -> dict[str, Any]:
@@ -253,12 +278,27 @@ def revert_run(run_id: str) -> dict[str, Any]:
                     deleted.append(path)
             elif kind == "project_file":
                 from pathlib import Path
+                from . import permissions, project_workspace
                 abs_str, _, disp_rel = path.partition("||")
-                fp = Path(abs_str).resolve()
+                raw_fp = Path(abs_str)
+                fp = raw_fp.resolve()
                 label = disp_rel or fp.name
+                sens_err = (
+                    permissions.check_sensitive_path(disp_rel)
+                    or permissions.check_sensitive_path(str(raw_fp))
+                    or permissions.check_sensitive_path(str(fp))
+                )
+                if sens_err:
+                    raise PermissionError(sens_err)
+                if project_workspace._is_reparse_or_link(raw_fp):
+                    raise PermissionError(f"安全护栏拦截：撤回目标 `{label}` 为符号链接，已拒绝覆盖。")
                 if existed:
                     fp.parent.mkdir(parents=True, exist_ok=True)
-                    fp.write_text(before, encoding="utf-8")
+                    if isinstance(before, str) and before.startswith(_RAW_BYTES_PREFIX):
+                        raw_bytes = base64.b64decode(before[len(_RAW_BYTES_PREFIX):].encode("ascii"))
+                        fp.write_bytes(raw_bytes)
+                    else:
+                        fp.write_bytes(before.encode("utf-8"))
                     restored.append(label)
                 else:
                     if fp.exists() and fp.is_file():

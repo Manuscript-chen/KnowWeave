@@ -975,7 +975,7 @@ def test_sync_v4_roundtrip_preferences_plan_graph_and_chats(client):
 
 
 def test_project_workspace_cobuild_tools_and_checkpoints(client, tmp_path):
-    """验证本地项目工作区绑定、安全边界、检索/阅读/局部修改、检查点撤回、只读教学模式与受控校验命令。"""
+    """验证单会话工程项目模式绑定、安全边界、检索/阅读/局部修改、检查点撤回、只读教学模式与受控校验命令。"""
     import os
     from app.harness import checkpoints, project_workspace
 
@@ -990,37 +990,43 @@ def test_project_workspace_cobuild_tools_and_checkpoints(client, tmp_path):
     )
     (proj_dir / "README.md").write_text("# Demo Project\n", encoding="utf-8")
 
-    # 1) 拒绝绑定系统根目录 / 盘符根
+    # 创建单会话工程项目模式对话（取消全局共享绑定）
+    proj_sess = client.post("/api/chat/sessions", json={"title": "STM32 协作", "mode": "project"}).json()
+    sid = proj_sess["id"]
+
+    # 1) 拒绝无 session_id 全局绑定，以及拒绝绑定系统根目录 / 盘符根
+    assert client.put("/api/harness/project", json={"root_path": str(proj_dir), "teach_mode": "co_build"}).status_code == 400
     bad_root = "C:\\" if os.name == "nt" else "/"
-    r_bad = client.put("/api/harness/project", json={"root_path": bad_root, "teach_mode": "co_build"})
+    r_bad = client.put("/api/harness/project", json={"session_id": sid, "root_path": bad_root, "teach_mode": "co_build"})
     assert r_bad.status_code == 400
 
-    # 2) 绑定项目并验证目录树过滤 node_modules
-    r_bind = client.put("/api/harness/project", json={"root_path": str(proj_dir), "teach_mode": "co_build"})
+    # 2) 绑定项目到指定工程会话并验证目录树过滤 node_modules
+    r_bind = client.put("/api/harness/project", json={"session_id": sid, "root_path": str(proj_dir), "teach_mode": "co_build"})
     assert r_bind.status_code == 200
     st = r_bind.json()
     assert st["bound"] is True
     assert st["project"]["name"] == "demo_stm32_proj"
     assert st["project"]["teach_mode"] == "co_build"
 
-    tree = client.get("/api/harness/project/tree").json()
+    tree = client.get(f"/api/harness/project/tree?session_id={sid}").json()
     paths = [f["path"] for f in tree["files"]]
     assert "src/main.py" in paths
     assert not any("node_modules" in p for p in paths)
 
     # 3) 搜索、按行读取与防越界
-    s_res = client.get("/api/harness/project/search?q=intentional+bug").json()
+    s_res = client.get(f"/api/harness/project/search?session_id={sid}&q=intentional+bug").json()
     assert len(s_res["matches"]) == 1
     assert s_res["matches"][0]["path"] == "src/main.py"
     assert s_res["matches"][0]["line"] == 2
 
-    f_res = client.get("/api/harness/project/file?path=src/main.py&start_line=1&end_line=3").json()
+    f_res = client.get(f"/api/harness/project/file?session_id={sid}&path=src/main.py&start_line=1&end_line=3").json()
     assert "return a - b" in f_res["content"]
-    assert client.get("/api/harness/project/file?path=../secret.txt").status_code == 400
+    assert client.get(f"/api/harness/project/file?session_id={sid}&path=../secret.txt").status_code == 400
 
-    # 4) 边做边教上下文块注入
-    ctx_blk = project_workspace.build_project_context_block()
+    # 4) 边做边教上下文块注入（仅限该工程会话）
+    ctx_blk = project_workspace.build_project_context_block(sid)
     assert "<active_project>" in ctx_blk and "边做边教" in ctx_blk and "src/main.py" in ctx_blk
+    assert project_workspace.build_project_context_block(None) == ""
 
     # 5) 精准修改 + 运行验证 + 检查点一键撤回
     run_id = "run_proj_test_1"
@@ -1029,12 +1035,12 @@ def test_project_workspace_cobuild_tools_and_checkpoints(client, tmp_path):
         target="    return a - b  # intentional bug",
         replacement="    return a + b",
         run_id=run_id,
-        session_id="sess_proj_1",
+        session_id=sid,
     )
     assert "-    return a - b" in edit_res["diff"]
     assert "+    return a + b" in edit_res["diff"]
 
-    chk = project_workspace.run_project_check("python src/main.py")
+    chk = project_workspace.run_project_check("python src/main.py", session_id=sid)
     assert chk["ok"] is True
     assert "5" in chk["stdout"]
 
@@ -1044,15 +1050,15 @@ def test_project_workspace_cobuild_tools_and_checkpoints(client, tmp_path):
     assert "return a - b" in (proj_dir / "src" / "main.py").read_text(encoding="utf-8")
 
     # 6) 切换为只看只教模式 -> 禁止直接改文件
-    client.put("/api/harness/project", json={"teach_mode": "explain_only"})
+    client.put("/api/harness/project", json={"session_id": sid, "teach_mode": "explain_only"})
     try:
-        project_workspace.edit_project_file("src/main.py", content="blocked")
+        project_workspace.edit_project_file("src/main.py", content="blocked", session_id=sid)
         assert False, "explain_only should block edit_project_file"
     except PermissionError:
         pass
 
     # 7) 断开绑定
-    r_unbind = client.delete("/api/harness/project")
+    r_unbind = client.delete(f"/api/harness/project?session_id={sid}")
     assert r_unbind.status_code == 200 and r_unbind.json()["bound"] is False
 
 

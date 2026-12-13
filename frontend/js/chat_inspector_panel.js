@@ -16,7 +16,10 @@ export const MEM_PLAIN_LABELS = {
  v6: '混合记忆（画像+图谱+错题，推荐）',
 };
 
-const MODE_MAP = Object.fromEntries(MATH_META.modes.map((m) => [m.value, m]));
+const MODE_MAP = {
+ ...Object.fromEntries(MATH_META.modes.map((m) => [m.value, m])),
+ project: { value: 'project', label: '工程项目模式' },
+};
 const STRICT_MAP = Object.fromEntries(MATH_META.strictness.map((s) => [s.value, s]));
 const VIS_MAP = Object.fromEntries(MATH_META.visual.map((v) => [v.value, v]));
 

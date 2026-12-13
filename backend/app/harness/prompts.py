@@ -156,6 +156,12 @@ MODE_RULES = {
         "- 提问边界：遇到关键条件或易混推论时，可先抛一句简短反问帮学习者看清前提。\n"
         "- 工具与事实边界：只读研读模式，先调 `search_kb` / `search_notes` / `read_note` 读取真实片段，禁止直接覆写练习代码工作区；原文未覆盖处如实说明，绝不补编。"
     ),
+    "project": (
+        "## 角色定位：工程项目模式（单会话隔离边做边教）\n"
+        "- 目标：围绕当前会话显式绑定的本地代码目录，边查真实源码边讲清原理并协同完成最小必要改动。\n"
+        "- 审批边界：调用 `edit_project_file` 时务必在 `reason` 中讲清修改理由，经红绿差异预览确认后再写入磁盘。\n"
+        "- 安全硬墙：永久禁止读写 `.env` / `.env.*` / `secrets.json` / 私钥证书 / `.git/**` 敏感目录。"
+    ),
 }
 
 STRICTNESS = {
@@ -241,6 +247,11 @@ _MODE_RULES_EN = {
         "## Role: Deep Reading & Grounded Citations (Read-Only)\n"
         "- Break down source materials paragraph by paragraph, citing facts with [n]. Clearly state when the source does not cover a point, and do not overwrite workspace code files."
     ),
+    "project": (
+        "## Role: Project Mode (Per-Session Isolated Co-Build)\n"
+        "- Inspect real files inside this session's explicitly mounted project directory, explain the engineering rationale before each change, and supply a clear `reason` on `edit_project_file` for red-green diff approval.\n"
+        "- Immutable hard wall: never attempt to read or modify `.env`, `.env.*`, `secrets.json`, private keys (`*.pem`/`*.key`), or `.git/**`."
+    ),
 }
 _MODE_RULES_JA = {
     "chat": (
@@ -266,6 +277,11 @@ _MODE_RULES_JA = {
     "reading": (
         "## 役割：精読・出典確認（読み取り専用）\n"
         "- 資料の原文に沿って段落ごとに解説し、根拠を [n] で明示する。資料にない内容は推測で補わず、練習コードの直接上書きは行わない。"
+    ),
+    "project": (
+        "## 役割：プロジェクトモード（単一セッション隔離共同開発）\n"
+        "- 本セッションに明示バインドされたローカルコードのみを参照・編集し、`edit_project_file` 呼び出し時は変更理由（`reason`）を明記して赤緑差分承認を得る。\n"
+        "- `.env` / `secrets.json` / 秘密鍵 / `.git/**` には絶対アクセスしない。"
     ),
 }
 
@@ -383,6 +399,26 @@ MODE_PRESETS: dict[str, dict] = {
             "ja": "「精読・出典確認」モードに入りました。参照資料に基づき [n] で出典を明示して解説してください。",
         },
     },
+    "project": {
+        "id": "project",
+        "label": {"zh-CN": "工程项目模式", "en": "Project Mode", "ja": "プロジェクトモード"},
+        "read_only": False,
+        "tool_policies": {
+            "edit_project_file": "ask",
+            "run_project_check": "ask",
+        },
+        "denied_subagent_roles": [],
+        "exit_hint": {
+            "zh-CN": "已退出「工程项目模式」，本地项目目录读写工具现已按单会话隔离规则物理关闭。",
+            "en": "Exited Project Mode; local project directory tools are now physically locked for this session.",
+            "ja": "プロジェクトモードを終了しました。ローカルプロジェクトツールは隔離ロックされました。",
+        },
+        "enter_hint": {
+            "zh-CN": "当前进入「工程项目模式」：仅在本会话显式挂载的项目目录内协同读写，写盘前须通过红绿差异审批。",
+            "en": "Entered Project Mode: collaborate strictly inside this session's bound project directory with red-green diff approval.",
+            "ja": "プロジェクトモードに入りました。本セッションに紐付いたディレクトリ内でのみ差分承認付きで協業します。",
+        },
+    },
 }
 
 
@@ -391,11 +427,13 @@ def get_mode_preset(mode: str | None) -> dict:
     return MODE_PRESETS.get(m, MODE_PRESETS["chat"])
 
 
-def list_mode_presets(lang: str = "zh-CN") -> list[dict]:
+def list_mode_presets(lang: str = "zh-CN", *, include_project: bool = False) -> list[dict]:
     code = normalize_language(lang)
     rule_map = _MODE_RULES_EN if code == "en" else (_MODE_RULES_JA if code == "ja" else MODE_RULES)
     out = []
     for mid, p in MODE_PRESETS.items():
+        if mid == "project" and not include_project:
+            continue
         out.append({
             "id": mid,
             "label": (p.get("label") or {}).get(code) or (p.get("label") or {}).get("zh-CN", mid),

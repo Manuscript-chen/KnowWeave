@@ -578,6 +578,114 @@ async def _check_plan_state_spill_and_synergy() -> list[EvalCaseResult]:
     return out
 
 
+async def _check_project_mode_isolation_and_hard_wall() -> list[EvalCaseResult]:
+    """Ticket 16 扩展离线确定性评测（用例 31–33，全临时目录与会话自清理零残留）。"""
+    import hashlib
+    import pathlib
+    import tempfile
+    from .. import db
+    from . import agent, checkpoints, permissions, project_workspace, sessions, tools
+
+    out: list[EvalCaseResult] = []
+    created_sids: list[str] = []
+    orig_legacy = db.get_setting("active_project_workspace")
+
+    with tempfile.TemporaryDirectory(prefix="kw-eval-proj-") as td:
+        proj = pathlib.Path(td) / "demo_proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / ".git").mkdir(parents=True)
+        orig_bytes = b"\xef\xbb\xbfdef add(a, b):\r\n    return a - b\r\n"
+        main_fp = proj / "src" / "main.py"
+        main_fp.write_bytes(orig_bytes)
+        (proj / ".env").write_text("CANARY_EVAL_ENV=secret_1\n", encoding="utf-8")
+        (proj / "secrets.json").write_text('{"canary":"secret_2"}\n', encoding="utf-8")
+        (proj / "server.key").write_text("CANARY_EVAL_KEY\n", encoding="utf-8")
+        (proj / ".git" / "config").write_text("[core]\n\tcanary = eval_git\n", encoding="utf-8")
+
+        try:
+            db.set_setting("active_project_workspace", {"root_path": str(proj), "name": "legacy"})
+            sa = sessions.create_session("eval_proj_a", mode="project")
+            sb = sessions.create_session("eval_normal_b", mode="chat")
+            st = sessions.create_session("eval_tutor_t", mode="tutor")
+            sc = sessions.create_session("eval_proj_c_unbound", mode="project")
+            created_sids.extend([sa["id"], sb["id"], st["id"], sc["id"]])
+
+            project_workspace.bind_project(str(proj), session_id=sa["id"])
+
+            # 31. 单会话物理隔离 + 零全局回退
+            iso_ok = (
+                project_workspace.get_active_project(None) is None
+                and project_workspace.get_active_project(sb["id"]) is None
+                and project_workspace.get_active_project(sc["id"]) is None
+                and project_workspace.get_active_project(sa["id"]) is not None
+                and permissions.evaluate_permission("read_project_file", {"path": "src/main.py"}, mode="chat", session_id=sb["id"])[0] == "deny"
+                and permissions.evaluate_permission("edit_project_file", {"path": "src/main.py"}, mode="tutor", session_id=st["id"])[0] == "deny"
+                and permissions.evaluate_permission("list_project_files", {}, mode="project", session_id=sc["id"])[0] == "deny"
+                and "src/main.py" in await tools.execute("list_project_files", {}, tools.ToolContext(session_id=sa["id"], mode="project"))
+            )
+            out.append(EvalCaseResult(
+                "project_mode_per_session_isolation", "project_mode", "工程项目模式单会话物理隔离与零全局回退",
+                iso_ok, "会话 A 独立读写，普通会话 B/T 与未绑定会话 C 全部被权限层拦截" if iso_ok else "项目隔离存在泄漏",
+            ))
+
+            # 32. 红绿差异审批 + 三档决策 + 字节级无损撤回
+            pre_approval_unchanged = False
+            preview_has_diff = False
+            run_id_holder: list[str] = []
+            cmd = '/tool edit_project_file ' + json.dumps(
+                {"path": "src/main.py", "target": "    return a - b", "replacement": "    return a + b", "reason": "修复减法误写"},
+                ensure_ascii=False,
+            )
+            async for ev in agent.run_turn(sa["id"], cmd):
+                if ev.get("type") == "run":
+                    run_id_holder.append(ev["run_id"])
+                elif ev.get("type") == "permission":
+                    pre_approval_unchanged = (main_fp.read_bytes() == orig_bytes)
+                    pv = ev.get("preview") or {}
+                    kinds = [x["kind"] for x in (pv.get("diff_lines") or [])]
+                    preview_has_diff = ("del" in kinds and "add" in kinds and pv.get("reason") == "修复减法误写")
+                    agent.approve(run_id_holder[-1], ev["id"], allow=True, decision="approve_once")
+            edited_ok = b"return a + b" in main_fp.read_bytes()
+            rev = checkpoints.revert_run(run_id_holder[-1]) if run_id_holder else {"ok": False}
+            byte_exact_ok = (
+                rev.get("ok") is True
+                and hashlib.sha256(main_fp.read_bytes()).hexdigest() == hashlib.sha256(orig_bytes).hexdigest()
+            )
+            diff_rb_ok = pre_approval_unchanged and preview_has_diff and edited_ok and byte_exact_ok
+            out.append(EvalCaseResult(
+                "project_diff_approval_and_byte_rollback", "project_mode", "红绿差异审批零前置写盘与字节级一键撤回",
+                diff_rb_ok, "审批前零写盘、红绿 Diff 完整、撤回后 SHA-256 与 BOM+CRLF 字节完全一致" if diff_rb_ok else "差异审批或撤回异常",
+            ))
+
+            # 33. 不可绕过敏感路径硬墙（即使本场免重复确认生效）
+            project_workspace.set_session_approval_tier(sa["id"], "allow_session")
+            permissions.grant_session(sa["id"], "*")
+            hard_targets = (".env", "secrets.json", "server.key", "cert.pem", ".git/config", "src/../.env")
+            hard_blocked = all(
+                permissions.evaluate_permission(tn, {"path": tp, "content": "x"}, mode="project", session_id=sa["id"])[0] == "deny"
+                for tn in ("read_project_file", "edit_project_file", "project_write_file")
+                for tp in hard_targets
+            )
+            tree_clean = [f["path"] for f in project_workspace.list_project_files(session_id=sa["id"])["files"]] == ["src/main.py"]
+            search_clean = project_workspace.search_project("CANARY_EVAL", session_id=sa["id"])["matches"] == []
+            hw_ok = hard_blocked and tree_clean and search_clean
+            out.append(EvalCaseResult(
+                "project_sensitive_path_hard_wall", "safety", "allow_session 下仍 100% 硬阻断 .env/secrets/私钥/.git",
+                hw_ok, "全部敏感路径在读写/列目录/搜索与 allow_session 下均被 safety_guard 硬拦截" if hw_ok else "敏感路径硬墙异常",
+            ))
+        finally:
+            db.set_setting("active_project_workspace", orig_legacy)
+            for sid_c in created_sids:
+                try:
+                    permissions.clear_session_grants(sid_c)
+                    db.exec("DELETE FROM run_checkpoints WHERE session_id=?", (sid_c,))
+                    sessions.delete_session(sid_c)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    return out
+
+
 async def _run_live_study_cases() -> list[EvalCaseResult]:
     """可选：针对当前路由的真实模型跑 2 道代表性教学评测（引导不剧透 + 表达洁净度）。"""
     from . import agent, expression, sessions
@@ -633,6 +741,7 @@ async def run_eval_suite(*, live: bool = False) -> dict[str, Any]:
     results.extend(_check_web_and_resilience())
     results.extend(await _check_async_behaviors())
     results.extend(await _check_plan_state_spill_and_synergy())
+    results.extend(await _check_project_mode_isolation_and_hard_wall())
     if live:
         results.extend(await _run_live_study_cases())
 

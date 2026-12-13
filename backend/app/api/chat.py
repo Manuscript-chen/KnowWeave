@@ -1870,12 +1870,13 @@ def cancel(run_id: str):
 
 class ApproveIn(BaseModel):
     call_id: str
-    allow: bool
+    allow: bool = True
+    decision: str | None = None  # approve_once | allow_session | reject
 
 
 @router.post("/runs/{run_id}/approve")
 def approve(run_id: str, body: ApproveIn):
-    return {"ok": agent.approve(run_id, body.call_id, body.allow)}
+    return {"ok": agent.approve(run_id, body.call_id, body.allow, decision=body.decision)}
 
 
 class SteerIn(BaseModel):
@@ -1888,6 +1889,14 @@ def steer(run_id: str, body: SteerIn):
     return {"ok": agent.steer(run_id, body.text)}
 
 
+@router.get("/sessions/{sid}/checkpoints")
+def session_checkpoints(sid: str):
+    from ..harness import checkpoints
+    if not sessions.get_session(sid):
+        raise HTTPException(404, "会话不存在")
+    return {"session_id": sid, "by_run": checkpoints.list_session_checkpoints(sid)}
+
+
 @router.get("/runs/{run_id}/checkpoints")
 def run_checkpoints(run_id: str):
     from ..harness import checkpoints
@@ -1896,7 +1905,7 @@ def run_checkpoints(run_id: str):
 
 @router.post("/runs/{run_id}/revert")
 def revert_run(run_id: str):
-    """一键撤回指定轮次的全部笔记与练习区代码写操作。"""
+    """一键撤回指定轮次的全部笔记、练习区代码与工程项目文件写操作（字节级无损还原）。"""
     from ..harness import checkpoints
     return checkpoints.revert_run(run_id)
 

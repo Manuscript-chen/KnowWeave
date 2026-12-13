@@ -391,7 +391,7 @@ async def execute(name: str, args: dict, ctx: ToolContext, *, timeout: float | N
     from . import permissions
 
     eff_mode = ctx.mode or (ctx.extra.get("mode") if isinstance(ctx.extra, dict) else None)
-    if not eff_mode and ctx.session_id and permissions.is_write_disk_tool(name, args):
+    if not eff_mode and ctx.session_id and (permissions.is_write_disk_tool(name, args) or permissions.is_project_tool(name)):
         try:
             row = db.q1("SELECT mode FROM sessions WHERE id=?", (ctx.session_id,))
             eff_mode = (row or {}).get("mode")
@@ -1127,6 +1127,9 @@ async def _write_note_outline(args, ctx):
 )
 async def _discover_extra_tools(args, ctx):
     tname = (args.get("tool_name") or "").strip()
+    eff_pol, deny_reason = get_effective_policy(tname, mode=ctx.mode, session_id=ctx.session_id)
+    if eff_pol == "deny":
+        return f"[权限拦截] {deny_reason or f'工具 `{tname}` 在当前会话策略下已被禁止解锁。'}"
     found = next((s for s in specs([tname]) if s.name == tname), None)
     if not found:
         return f"未找到扩展工具「{tname}」，可能已被禁用或不存在。"
@@ -1364,6 +1367,7 @@ async def _list_project_files(args, ctx):
         subdir=str(args.get("subdir") or ""),
         query=str(args.get("query") or ""),
         max_files=int(args.get("max_files") or 120),
+        session_id=ctx.session_id,
     )
     proj = res["project"]
     stack_s = " / ".join(res.get("stack") or []) or "通用项目"
@@ -1394,6 +1398,7 @@ async def _search_project(args, ctx):
         query=str(args.get("query") or ""),
         subdir=str(args.get("subdir") or ""),
         is_regex=bool(args.get("is_regex")),
+        session_id=ctx.session_id,
     )
     matches = res.get("matches") or []
     if not matches:
@@ -1422,6 +1427,7 @@ async def _read_project_file(args, ctx):
         start_line=int(args.get("start_line") or 1),
         end_line=int(args["end_line"]) if args.get("end_line") else None,
         with_line_numbers=True,
+        session_id=ctx.session_id,
     )
     n = ctx.add_source(f"{info['project']}/{info['path']}", info["content"][:700], "project", info["path"])
     return (
@@ -1432,12 +1438,13 @@ async def _read_project_file(args, ctx):
 
 @tool(
     "edit_project_file",
-    "在当前已关联本地项目中精准局部修改（传入 target 与 replacement）或新建/覆写文件（传入 content），自动保存可一键撤回的检查点并返回 Diff。修改前请先用 read_project_file 看清原文，修改后结合原理逐步给学习者讲清楚。",
+    "在当前已关联本地项目中精准局部修改（传入 target 与 replacement）或新建/覆写文件（传入 content），自动保存可一键撤回的检查点并返回 Diff。修改前请先用 read_project_file 看清原文，务必通过 reason 讲清修改理由。",
     {
         "path": {"type": "string", "description": "项目内相对路径"},
         "target": {"type": "string", "description": "推荐：要替换的原文件精确代码片段（需在文件中唯一出现，保留缩进）"},
         "replacement": {"type": "string", "description": "替换后的新代码片段"},
         "content": {"type": "string", "description": "新建文件或整文件覆写时的完整文件内容（与 target/replacement 二选一）"},
+        "reason": {"type": "string", "description": "简明说明本次修改的原因与原理（展示在红绿差异审批卡片上）"},
     },
     ["path"],
     "project",
@@ -1445,14 +1452,18 @@ async def _read_project_file(args, ctx):
 )
 async def _edit_project_file(args, ctx):
     from . import project_workspace
+    exp = ctx.extra.pop("expected_project_edit", None) if isinstance(ctx.extra, dict) else None
     res = project_workspace.edit_project_file(
         str(args.get("path") or ""),
         content=args.get("content"),
         target=args.get("target"),
         replacement=args.get("replacement"),
+        reason=str(args.get("reason") or ""),
         run_id=ctx.run_id,
         session_id=ctx.session_id,
         tool_name="edit_project_file",
+        expected_before_sha256=exp.get("before_sha256") if isinstance(exp, dict) else None,
+        expected_created=exp.get("created") if isinstance(exp, dict) else None,
     )
     action = "新建" if res["created"] else "修改"
     out = f"已{action}项目文件：{res['path']}（项目：{res['project']} · 共 {res['lines']} 行 · 已自动保存可一键撤回快照）"
@@ -1479,6 +1490,7 @@ async def _run_project_check(args, ctx):
         project_workspace.run_project_check,
         str(args.get("command") or ""),
         float(args.get("timeout_s") or 20.0),
+        session_id=ctx.session_id,
     )
     status = "通过 ✓" if res["ok"] else f"退出码 {res['exit_code']} ✕"
     parts = [f"项目命令检验 `{res['command']}`：{status} · 耗时 {res['duration_ms']} ms"]

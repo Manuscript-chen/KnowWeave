@@ -19,10 +19,20 @@ import { mountVSCodeIDE } from './code_ide.js?v=84';
 import { openReasoningAndContextPopover, getRememberedModelEffort } from './reasoning_context_panel.js?v=84';
 import { MEM_PLAIN_LABELS, attachChatInspectorPanel } from './chat_inspector_panel.js?v=84';
 import { attachChatSummaryKbPanel } from './chat_summary_kb_panel.js?v=84';
-import { fetchActiveProjectStatus, getTeachModeLabel, openProjectWorkspaceModal } from './project_panel.js?v=84';
+import { fetchActiveProjectStatus, getApprovalTierLabel, getTeachModeLabel, openProjectWorkspaceModal } from './project_panel.js?v=84';
 
 export { MEM_PLAIN_LABELS };
 
+const PROJECT_MODE_META = {
+ value: 'project',
+ sym: '⊞',
+ icon: ICONS.folder,
+ label: '工程项目模式',
+ sub: '单会话隔离挂载本地项目目录，红绿差异审批并支持一键撤回',
+};
+if (Array.isArray(MATH_META.modes) && !MATH_META.modes.some((m) => m.value === 'project')) {
+ MATH_META.modes.push(PROJECT_MODE_META);
+}
 const MODE_MAP = Object.fromEntries(MATH_META.modes.map((m) => [m.value, m]));
 const STRICT_MAP = Object.fromEntries(MATH_META.strictness.map((s) => [s.value, s]));
 const VIS_MAP = Object.fromEntries(MATH_META.visual.map((v) => [v.value, v]));
@@ -241,16 +251,14 @@ export class ChatController {
  async refreshMeta() {
   const directModels = listDirectModels();
   if (isMobileUnconfigured()) {
-   const [kbs, pluginsRes, personas, skills, lp, projSt] = await Promise.all([
+   const [kbs, pluginsRes, personas, skills, lp] = await Promise.all([
     api.get('/api/kb').catch(() => []),
     api.get('/api/harness/plugins').catch(() => []),
     api.get('/api/harness/personas').catch(() => []),
     api.get('/api/harness/skills').catch(() => []),
     api.get('/api/learn/profile').catch(() => null),
-    fetchActiveProjectStatus().catch(() => ({ bound: false, project: null })),
    ]);
    if (lp) this.learnerProfile = lp;
-   this.activeProject = projSt || { bound: false, project: null };
    const activeDirect = getActiveDirectModel();
    this.meta = {
     models: [
@@ -265,11 +273,10 @@ export class ChatController {
     skills: skills || [],
     styles: [],
     plugins: pluginsRes || [],
-    project: this.activeProject,
    };
    return;
   }
-  const [mRes, personas, strategies, kbs, commands, skills, styles, lp, pluginsRes, projSt] = await Promise.all([
+  const [mRes, personas, strategies, kbs, commands, skills, styles, lp, pluginsRes] = await Promise.all([
    api.get('/api/system/models').catch(() => ({ models: [], routes: {} })),
    api.get('/api/harness/personas').catch(() => []),
    api.get('/api/memory/strategies').catch(() => []),
@@ -279,10 +286,8 @@ export class ChatController {
    api.get('/api/harness/templates?kind=note_style').catch(() => []),
    api.get('/api/learn/profile').catch(() => null),
    api.get('/api/harness/plugins').catch(() => []),
-   fetchActiveProjectStatus().catch(() => ({ bound: false, project: null })),
   ]);
   if (lp) this.learnerProfile = lp;
-  this.activeProject = projSt || { bound: false, project: null };
   this.meta = {
    models: [...directModels, ...(mRes.models || [])],
    routes: mRes.routes || {},
@@ -293,7 +298,6 @@ export class ChatController {
    skills: skills || [],
    styles: styles || [],
    plugins: pluginsRes || [],
-   project: this.activeProject,
   };
  }
 
@@ -607,6 +611,43 @@ export class ChatController {
   });
  }
 
+ isProjectModeSession(sOrSid) {
+  const s = typeof sOrSid === 'string' ? this.getSession(sOrSid) : sOrSid;
+  if (!s) return false;
+  return String(s.mode || 'chat').toLowerCase() === 'project';
+ }
+
+ getSessionProjectStatus(sid) {
+  const s = this.getSession(sid);
+  if (!s || !this.isProjectModeSession(s)) {
+   return { session_id: sid || null, project_mode: false, bound: false, project: null, approval_tier: 'ask' };
+  }
+  const st = this.slotState(sid);
+  if (st.projectStatus && st.projectStatus.session_id === sid) {
+   return st.projectStatus;
+  }
+  const pw = s.settings?.project_workspace;
+  const rootPath = pw?.root_path || s.settings?.project_root || '';
+  const tier = s.settings?.project_approval_tier || pw?.approval_tier || 'ask';
+  if (rootPath) {
+   return {
+    session_id: sid,
+    project_mode: true,
+    bound: true,
+    approval_tier: tier,
+    project: {
+     session_id: sid,
+     root_path: rootPath,
+     name: pw?.name || String(rootPath).split(/[\\/]/).filter(Boolean).pop() || '项目',
+     teach_mode: pw?.teach_mode || 'co_build',
+     source: pw?.source || 'local',
+     approval_tier: tier,
+    },
+   };
+  }
+  return { session_id: sid, project_mode: true, bound: false, project: null, approval_tier: tier };
+ }
+
  slotState(sid) {
   if (!this.cache.has(sid)) {
    this.cache.set(sid, {
@@ -621,6 +662,8 @@ export class ChatController {
     traces: [],
     streaming: null,
     planState: null,
+    projectStatus: null,
+    runCheckpoints: {},
     pinnedSkills: [],
     activeSkills: [],
     userScrolledUp: false,
@@ -694,12 +737,16 @@ export class ChatController {
    st._loaded = true;
    return;
   }
-  const [msgs, ctx, subs, logic, planRes] = await Promise.all([
+  const sCurLoad = this.getSession(sid);
+  const wantProjStatus = this.isProjectModeSession(sCurLoad);
+  const [msgs, ctx, subs, logic, planRes, cpsRes, projRes] = await Promise.all([
    api.get(`/api/chat/sessions/${sid}/messages`).catch(() => null),
    api.get(`/api/chat/sessions/${sid}/context`).catch(() => ({})),
    api.get(`/api/chat/sessions/${sid}/subsessions`).catch(() => []),
    api.get(`/api/chat/sessions/${sid}/logic-chain`).catch(() => null),
    api.get(`/api/chat/sessions/${sid}/plan`).catch(() => null),
+   api.get(`/api/chat/sessions/${sid}/checkpoints`).catch(() => null),
+   wantProjStatus ? fetchActiveProjectStatus(sid).catch(() => null) : Promise.resolve(null),
   ]);
   if (Array.isArray(msgs)) {
    st.messages = msgs;
@@ -712,6 +759,23 @@ export class ChatController {
   if (logic) {
    st.logicChain = logic;
    if (logic.context_usage) st.contextUsage = logic.context_usage;
+  }
+  if (cpsRes && typeof cpsRes.by_run === 'object' && cpsRes.by_run) {
+   st.runCheckpoints = { ...(st.runCheckpoints || {}), ...cpsRes.by_run };
+  }
+  if (projRes && typeof projRes === 'object') {
+   st.projectStatus = projRes;
+   const sProjSync = this.getSession(sid);
+   if (sProjSync) {
+    sProjSync.settings = {
+     ...(sProjSync.settings || {}),
+     project_mode: Boolean(projRes.project_mode),
+     project_approval_tier: projRes.approval_tier || 'ask',
+     ...(projRes.bound && projRes.project
+      ? { project_workspace: projRes.project, project_root: projRes.project.root_path }
+      : {}),
+    };
+   }
   }
   if (planRes && typeof planRes === 'object') {
    st.planState = planRes.active && Array.isArray(planRes.steps) && planRes.steps.length >= 3 ? planRes : null;
@@ -1064,7 +1128,7 @@ export class ChatController {
    closePopover();
    document.getElementById('sidebar')?.classList.remove('mobile-open');
 
-   const fallbackTitle = title || (mode === 'chat' ? '新对话' : `${MODE_MAP[mode]?.label || '学习'}会话`);
+   const fallbackTitle = title || (mode === 'project' ? '工程项目对话' : mode === 'chat' ? '新对话' : `${MODE_MAP[mode]?.label || '学习'}会话`);
    const unpinnedOrders = (this.sessions || [])
     .filter((x) => !x?.pinned)
     .map((x) => Number(x?.meta?.sort_order ?? 0) || 0);
@@ -1082,7 +1146,7 @@ export class ChatController {
     title: fallbackTitle,
     pinned: 0,
     kb_ids: [],
-    settings: {},
+    settings: mode === 'project' ? { project_mode: true, project_approval_tier: 'ask' } : {},
     meta: { sort_order: nextSortOrder, _createdSeq: seq },
     created: isoNow,
     updated: isoNow,
@@ -1179,6 +1243,18 @@ export class ChatController {
       });
       this.root.querySelectorAll(`[data-ctx-ring="${oldId}"]`).forEach((el) => {
        el.dataset.ctxRing = created.id;
+      });
+      this.root.querySelectorAll(`[data-project-mode-banner="${oldId}"]`).forEach((el) => {
+       el.dataset.projectModeBanner = created.id;
+      });
+      this.root.querySelectorAll(`[data-project-mode-toolbar="${oldId}"]`).forEach((el) => {
+       el.dataset.projectModeToolbar = created.id;
+      });
+      this.root.querySelectorAll(`[data-proj-tier-badge="${oldId}"]`).forEach((el) => {
+       el.dataset.projTierBadge = created.id;
+      });
+      this.root.querySelectorAll(`[data-reset-proj-tier="${oldId}"]`).forEach((el) => {
+       el.dataset.resetProjTier = created.id;
       });
      }
     } catch {}
@@ -2053,6 +2129,41 @@ export class ChatController {
        <div class="chat-handoff-body">${esc(hDigest)}</div>
       </details>`;
     })()}
+    ${(() => {
+     if (!this.isProjectModeSession(s)) return '';
+     const pSt = this.getSessionProjectStatus(sid);
+     const pj = pSt?.bound ? pSt.project : null;
+     const tier = pSt?.approval_tier || pj?.approval_tier || 'ask';
+     const safeSid = esc(sid);
+     const isNarrow = typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860;
+     const compactBarStyle = isNarrow
+      ? 'flex-wrap:nowrap;gap:6px;padding:5px 10px;min-width:0;max-width:100%;overflow:hidden'
+      : 'flex-wrap:wrap;gap:6px 8px;min-width:0;max-width:100%';
+     const infoTitle = pj ? `${pj.name} (${getTeachModeLabel(pj.teach_mode)}) · ${pj.root_path}` : '单会话隔离：尚未挂载本地项目目录';
+     const infoHtml = pj
+      ? isNarrow
+       ? `<b>${esc(pj.name)}</b>（${esc(getTeachModeLabel(pj.teach_mode))}）`
+       : `已隔离绑定：<b>${esc(pj.name)}</b>（${esc(getTeachModeLabel(pj.teach_mode))}） · <span class="mono tiny">${esc(pj.root_path)}</span>`
+      : isNarrow
+      ? '尚未绑定项目目录'
+      : '单会话隔离：尚未挂载本地项目目录（.env / 私钥 / .git 永久物理屏蔽）';
+     return `<div class="chat-prereq-bar" data-project-mode-banner="${safeSid}" style="${compactBarStyle}">
+       <span class="chip accent" style="display:inline-flex;align-items:center;gap:4px;flex:none">${ICONS.folder}<span>工程项目模式</span></span>
+       <span class="chat-clarify-txt" title="${esc(infoTitle)}" style="${
+        isNarrow
+         ? 'min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
+         : 'min-width:0;word-break:break-word'
+       }">${infoHtml}</span>
+       <span class="chip ${tier === 'allow_session' ? 'accent' : ''}" data-proj-tier-badge="${safeSid}" style="flex:none">${esc(getApprovalTierLabel(tier))}</span>
+       ${
+        tier === 'allow_session'
+         ? `<button type="button" class="btn sm ghost" data-reset-proj-tier="${safeSid}" style="flex:none" title="恢复为每次写盘前都需要红绿差异确认">恢复每次确认</button>`
+         : ''
+       }
+       <button type="button" class="btn sm" data-open-project-ws="${slotIdx}" style="flex:none">${pj ? (isNarrow ? '管理' : '管理项目目录') : '选择 / 绑定项目目录'}</button>
+      </div>`;
+    })()}
+
     ${this.renderPlanStateBarHTML(sid)}
     <div class="messages-scroll" id="scroll-${slotIdx}">
      <div class="messages-inner" id="msgs-${slotIdx}"></div>
@@ -2088,8 +2199,10 @@ export class ChatController {
         }
 
         ${(() => {
-         const pj = this.activeProject?.bound ? this.activeProject.project : null;
-         return `<button type="button" class="pill-select ${pj ? 'is-skill-on' : ''}" id="btnProjWs-${slotIdx}" data-open-project-ws="${slotIdx}" title="${pj ? `当前项目：${esc(pj.name)}（${esc(getTeachModeLabel(pj.teach_mode))}）· 点击浏览文件或切换教学模式` : '关联本地项目文件夹，让 AI 直接读源码、边做边教'}"><span class="sym">${ICONS.folder}</span><span class="pill-lbl">${pj ? `${esc(pj.name)} · ${esc(getTeachModeLabel(pj.teach_mode))}` : '项目'}</span></button>`;
+         if (!this.isProjectModeSession(s)) return '';
+         const pSt = this.getSessionProjectStatus(sid);
+         const pj = pSt?.bound ? pSt.project : null;
+         return `<button type="button" class="pill-select ${pj ? 'is-skill-on' : ''}" id="btnProjWs-${slotIdx}" data-open-project-ws="${slotIdx}" data-project-mode-toolbar="${esc(sid)}" title="${pj ? `本会话项目：${esc(pj.name)}（${esc(getTeachModeLabel(pj.teach_mode))}）· 点击浏览文件或切换审批档位` : '为当前工程项目模式会话绑定本地项目目录'}"><span class="sym">${ICONS.folder}</span><span class="pill-lbl">${pj ? `${esc(pj.name)} · ${esc(getTeachModeLabel(pj.teach_mode))}` : '项目目录'}</span></button>`;
         })()}
 
         <button type="button" class="pill-select composer-skill-toggle ${visualOn ? 'is-skill-on' : ''}" id="btnVisualSkill-${slotIdx}" data-toggle-skill="visual" data-skill-slot="${slotIdx}" aria-pressed="${visualOn ? 'true' : 'false'}" title="开启后 AI 边讲边画可翻页白板图解；关闭时零额外上下文开销">
@@ -2819,9 +2932,9 @@ export class ChatController {
    const runCps = turnRunId && st.runCheckpoints ? st.runCheckpoints[turnRunId] : null;
    const activeCps = Array.isArray(runCps) ? runCps.filter((c) => !c.reverted) : [];
    const undoRunHTML = activeCps.length
-    ? `<button type="button" class="msg-draft-ref-pill" data-revert-run="${esc(turnRunId)}" title="撤回本轮 AI 对笔记或练习区代码的修改（${esc(activeCps.map((x) => x.path).join('、'))}）">↶ 撤回本轮修改 (${activeCps.length} 项)</button>`
+    ? `<button type="button" class="msg-draft-ref-pill" data-revert-run="${esc(turnRunId)}" title="一键撤回本轮修改并字节级还原（${esc(activeCps.map((x) => x.display_path || x.path).join('、'))}）">↶ 一键撤回 (${activeCps.length} 项：${esc(activeCps.map((x) => x.display_path || x.path).slice(0, 2).join('、'))}${activeCps.length > 2 ? '…' : ''})</button>`
     : Array.isArray(runCps) && runCps.length
-    ? `<span class="tiny" style="color:var(--ink-3);margin-left:4px">已撤回本轮文件修改</span>`
+    ? `<span class="tiny" data-reverted-run="${esc(turnRunId)}" style="color:var(--ink-3);margin-left:4px">✓ 已一键撤回本轮文件修改</span>`
     : '';
    const sCurForTurn = this.getSession(sid);
    const turnDraftRefs = (sCurForTurn?.meta?.draft_refs || []).filter(
@@ -4404,25 +4517,97 @@ export class ChatController {
       if (permEl) {
        const pDiv = document.createElement('div');
        pDiv.className = 'perm-card';
-       pDiv.innerHTML = `<div style="font-weight:600;margin-bottom:4px">工具权限确认：${esc(ev.name)}</div>
-        <div class="tiny mono" style="margin-bottom:8px">${esc(JSON.stringify(ev.args || {}))}</div>
-        <div style="display:flex;gap:8px">
-         <button type="button" class="btn sm primary" data-allow="1">允许执行</button>
-         <button type="button" class="btn sm" data-allow="0">拒绝</button>
-        </div>`;
-       pDiv.querySelectorAll('[data-allow]').forEach((b) => {
+       pDiv.dataset.callId = String(ev.id || '');
+       const pv = ev.preview && typeof ev.preview === 'object' ? ev.preview : null;
+       const hasDiffPreview = Boolean(pv && Array.isArray(pv.diff_lines));
+       if (hasDiffPreview) {
+        pDiv.dataset.diffApprovalCard = '1';
+        const diffRowsHTML = (pv.diff_lines || [])
+         .filter((ln) => ln.kind !== 'meta')
+         .map((ln) => {
+          const isDel = ln.kind === 'del';
+          const isAdd = ln.kind === 'add';
+          const isHunk = ln.kind === 'hunk';
+          const rowStyle = isDel
+           ? 'background:color-mix(in srgb,var(--danger) 14%,transparent);color:var(--danger);'
+           : isAdd
+           ? 'background:color-mix(in srgb,var(--ok) 15%,transparent);color:var(--ok);'
+           : isHunk
+           ? 'background:var(--bg-subtle);color:var(--accent);font-weight:600;'
+           : 'color:var(--ink-2);';
+          const sign = isDel ? '-' : isAdd ? '+' : isHunk ? '@' : ' ';
+          const oldNum = ln.old_line != null ? String(ln.old_line) : '';
+          const newNum = ln.new_line != null ? String(ln.new_line) : '';
+          return `<div class="kw-diff-line is-${esc(ln.kind)}" data-diff-kind="${esc(ln.kind)}" style="display:grid;grid-template-columns:34px 34px 16px minmax(0,1fr);gap:4px;padding:1px 8px;font-family:var(--font-mono);font-size:12px;line-height:1.55;white-space:pre;font-variant-numeric:tabular-nums;${rowStyle}"><span style="opacity:0.65;text-align:right;user-select:none">${esc(oldNum)}</span><span style="opacity:0.65;text-align:right;user-select:none">${esc(newNum)}</span><span style="text-align:center;font-weight:700;user-select:none">${esc(sign)}</span><span>${esc(ln.text || '')}</span></div>`;
+         })
+         .join('');
+        pDiv.innerHTML = `
+         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
+           <span class="chip accent">${pv.created ? '新建文件审批' : '红绿差异审批'}</span>
+           <b class="mono kw-break-anywhere" style="font-size:12.5px">${esc(pv.path || ev.args?.path || '')}</b>
+          </div>
+          <div class="mono tiny" style="display:flex;gap:8px;flex:none;font-variant-numeric:tabular-nums">
+           <span style="color:var(--ok);font-weight:600">+${Number(pv.added_lines || 0)}</span>
+           <span style="color:var(--danger);font-weight:600">-${Number(pv.removed_lines || 0)}</span>
+          </div>
+         </div>
+         <div data-diff-reason="1" style="margin-bottom:8px;padding:6px 10px;border-radius:6px;background:var(--bg-subtle);font-size:12.5px;line-height:1.55;color:var(--ink)">
+          <span style="font-weight:600;color:var(--ink-2)">修改理由：</span>${esc(pv.reason || ev.reason || '按当前工程对话需求精准修改源码')}
+         </div>
+         <div data-diff-preview="1" style="max-height:260px;max-width:100%;overflow:auto;border-radius:6px;background:var(--bg-elev);margin-bottom:8px;padding:4px 0">
+          ${diffRowsHTML || `<div class="tiny" style="padding:8px 10px">（内容无文本行差异）</div>`}
+         </div>
+         <div class="tiny" style="margin-bottom:8px;color:var(--ink-2)">
+          未经批准前，硬盘目标文件保持零改动；批准后系统将自动保存字节级快照，支持一键撤回。
+         </div>
+         <div class="perm-actions-row" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <button type="button" class="btn sm primary" data-decision="approve_once" data-allow="1">批准本次</button>
+          <button type="button" class="btn sm" data-decision="allow_session" data-allow="1" title="仅对当前工程会话免重复确认（绝不影响其他会话，.env / 私钥 / .git 仍永久拦截）">本场免重复确认</button>
+          <button type="button" class="btn sm ghost danger" data-decision="reject" data-allow="0">拒绝</button>
+         </div>`;
+       } else {
+        pDiv.innerHTML = `<div style="font-weight:600;margin-bottom:4px">工具权限确认：${esc(ev.name)}</div>
+         <div class="tiny mono kw-break-anywhere" style="margin-bottom:8px">${esc(JSON.stringify(ev.args || {}))}</div>
+         <div class="perm-actions-row" style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn sm primary" data-decision="approve_once" data-allow="1">批准本次</button>
+          <button type="button" class="btn sm" data-decision="allow_session" data-allow="1">本场免重复确认</button>
+          <button type="button" class="btn sm ghost danger" data-decision="reject" data-allow="0">拒绝</button>
+         </div>`;
+       }
+       pDiv.querySelectorAll('[data-decision]').forEach((b) => {
         b.onclick = async () => {
-         const allow = b.dataset.allow === '1';
-         const btns = pDiv.querySelectorAll('[data-allow]');
+         const decision = b.dataset.decision || (b.dataset.allow === '1' ? 'approve_once' : 'reject');
+         const allow = decision !== 'reject';
+         const btns = pDiv.querySelectorAll('[data-decision]');
          btns.forEach((x) => { x.disabled = true; });
          try {
-          const res = await api.post(`/api/chat/runs/${st.streaming.runId}/approve`, { call_id: ev.id, allow });
+          const res = await api.post(`/api/chat/runs/${st.streaming.runId}/approve`, {
+           call_id: ev.id,
+           allow,
+           decision,
+          });
           if (res && res.ok === false) {
            btns.forEach((x) => { x.disabled = false; });
            toast(res.error || '权限确认已过期或失败，请重试', '△');
            return;
           }
-          pDiv.innerHTML = `<span class="tiny">${allow ? '✓ 已允许执行' : '✕ 已拒绝执行'}</span>`;
+          const statusMsg =
+           decision === 'allow_session'
+            ? '✓ 已批准并开启本场免重复确认（仅限当前会话）'
+            : decision === 'approve_once'
+            ? hasDiffPreview
+              ? '✓ 已批准本次修改并写入磁盘（已留存字节级撤回快照）'
+              : '✓ 已批准本次工具执行'
+            : hasDiffPreview
+            ? '✕ 已拒绝本次修改，硬盘目标文件保持零改动'
+            : '✕ 已拒绝本次工具执行';
+          const actRow = pDiv.querySelector('.perm-actions-row');
+          if (actRow) {
+           actRow.innerHTML = `<span class="tiny" data-diff-decision-result="${esc(decision)}" style="font-weight:600;color:${allow ? 'var(--ok)' : 'var(--danger)'}">${statusMsg}</span>`;
+          } else {
+           pDiv.innerHTML = `<span class="tiny">${statusMsg}</span>`;
+          }
          } catch (err) {
           btns.forEach((x) => { x.disabled = false; });
           toast(err.message || '提交权限确认失败，请重试', '△');
@@ -4430,6 +4615,24 @@ export class ChatController {
         };
        });
        permEl.appendChild(pDiv);
+       const stgP = document.getElementById(`stream-stage-${slotIdx}`);
+       if (stgP) stgP.textContent = hasDiffPreview ? '等待红绿差异审批确认…' : `等待确认工具 ${ev.name}…`;
+       this.scrollToBottomIfPinned(document.getElementById(`scroll-${slotIdx}`), st, slotIdx, false);
+      }
+     } else if (type === 'project_approval_tier') {
+      const sTier = this.getSession(sid);
+      const nextTier = ev.tier || 'ask';
+      if (sTier) {
+       sTier.settings = { ...(sTier.settings || {}), project_approval_tier: nextTier };
+      }
+      if (st.projectStatus) {
+       st.projectStatus = { ...st.projectStatus, approval_tier: nextTier };
+      }
+      const escAttrSid = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(String(sid)) : String(sid).replace(/"/g, '\\"');
+      const badge = this.root?.querySelector(`[data-proj-tier-badge="${escAttrSid}"]`);
+      if (badge) {
+       badge.textContent = getApprovalTierLabel(nextTier);
+       badge.classList.toggle('accent', nextTier === 'allow_session');
       }
      } else if (type === 'tool_result') {
       const hit = [...st.streaming.timeline].reverse().find((x) => x.kind === 'tool' && (x.id === ev.id || x.result === null));
@@ -4664,6 +4867,9 @@ export class ChatController {
 
  maybeAutoOpenInspector(sid, { prevLastAiId = null, prevLogicNodeCount = 0 } = {}) {
   if (this.app?.interactionPrefs?.auto_open_inspector === false) return false;
+  if (this.isProjectModeSession(sid) && typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860) {
+   return false;
+  }
   const st = this.slotState(sid);
   if (!st || !Array.isArray(st.messages) || !st.messages.length) return false;
   const lastAi = [...st.messages].reverse().find((m) => m.role === 'assistant' && String(m.content || '').trim());
@@ -5359,6 +5565,12 @@ export class ChatController {
      async (nextMode) => {
       s.mode = nextMode;
       const curSid = s.id || sid;
+      s.settings = {
+       ...(s.settings || {}),
+       project_mode: nextMode === 'project',
+       ...(nextMode !== 'project' ? { project_approval_tier: 'ask' } : {}),
+      };
+      this.slotState(curSid).projectStatus = null;
       if (!String(curSid).startsWith('local-') && !isMobileUnconfigured()) {
        const u = await api.put(`/api/chat/sessions/${curSid}`, { mode: nextMode }).catch(() => null);
        if (u) Object.assign(s, u);
@@ -5374,20 +5586,33 @@ export class ChatController {
     this.openKbMountPopover(anchor, s?.id || sid, slot);
    };
 
-   const openProjectModal = () => {
+   const openProjectModal = async (targetSess = null) => {
+    const sessObj = targetSess || this.getSession(s?.id || sid) || s;
+    if (!sessObj) return;
+    if (sessObj._syncPromise) {
+     await sessObj._syncPromise.catch(() => {});
+    }
+    const curSid = sessObj.id;
     openProjectWorkspaceModal({
+     sessionId: curSid,
+     sessionTitle: sessObj.title || '工程项目对话',
      onChanged: (nextStatus) => {
-      this.activeProject = nextStatus || { bound: false, project: null };
-      if (this.meta) this.meta.project = this.activeProject;
-      const pj = this.activeProject?.bound ? this.activeProject.project : null;
-      this.root?.querySelectorAll('[data-open-project-ws]').forEach((b) => {
-       b.classList.toggle('is-skill-on', Boolean(pj));
-       const lbl = b.querySelector('.pill-lbl');
-       if (lbl) lbl.textContent = pj ? `${pj.name} · ${getTeachModeLabel(pj.teach_mode)}` : '项目';
-      });
+      const targetSt = this.slotState(curSid);
+      targetSt.projectStatus = nextStatus || { session_id: curSid, project_mode: true, bound: false, project: null, approval_tier: 'ask' };
+      const liveS = this.getSession(curSid);
+      if (liveS) {
+       liveS.settings = {
+        ...(liveS.settings || {}),
+        project_mode: Boolean(targetSt.projectStatus.project_mode),
+        project_approval_tier: targetSt.projectStatus.approval_tier || 'ask',
+        project_workspace: targetSt.projectStatus.bound ? targetSt.projectStatus.project : undefined,
+        project_root: targetSt.projectStatus.bound ? targetSt.projectStatus.project?.root_path : undefined,
+       };
+      }
+      this.render();
      },
      onInsertReference: (relPath, inlineSnippet = '') => {
-      const inp = pane.querySelector(`#input-${slot}`);
+      const inp = this.root.querySelector(`#input-${slot}`) || this.root.querySelector('#input-0');
       if (!inp) return;
       const prefix = inp.value.trim() ? `${inp.value.trim()}\n` : '';
       inp.value = `${prefix}请查看项目文件 \`${relPath}\`${inlineSnippet}，`;
@@ -5396,7 +5621,7 @@ export class ChatController {
      },
      onSendPrompt: (promptTxt) => {
       if (!promptTxt) return;
-      this.sendMessage(s?.id || sid, promptTxt);
+      this.sendMessage(curSid, promptTxt);
      },
     });
    };
@@ -5410,27 +5635,59 @@ export class ChatController {
    pane.querySelectorAll(`[data-open-project-ws="${slot}"]`).forEach((btn) => {
     btn.addEventListener('click', () => openProjectModal());
    });
+   pane.querySelectorAll('[data-reset-proj-tier]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+     const tSid = btn.dataset.resetProjTier;
+     if (!tSid) return;
+     try {
+      const nextSt = await api.put('/api/harness/project', { session_id: tSid, approval_tier: 'ask' });
+      const liveS = this.getSession(tSid);
+      if (liveS) liveS.settings = { ...(liveS.settings || {}), project_approval_tier: 'ask' };
+      this.slotState(tSid).projectStatus = nextSt;
+      toast('已恢复本会话为每次红绿差异确认', '✓', 2200);
+      this.render();
+     } catch (e) {
+      toast(e?.message || '切换审批档位失败', '✕');
+     }
+    });
+   });
    this._bindComposerToolbarScroll(pane, slot);
 
-   // 输入区左下角「+」统一菜单：去重（思考深度已常驻输入脚上下文圆环、语音已常驻麦克风键，不再重复放进菜单）
+   // 输入区左下角「+」统一菜单：普通会话不暴露全局工程挂载，只提供「新开独立工程项目模式对话」保持物理隔离
    pane.querySelectorAll(`[data-composer-plus="${slot}"]`).forEach((plusBtn) => {
     plusBtn.addEventListener('click', (ev) => {
      const anchor = ev.currentTarget;
      const curModeObj = MODE_MAP[s.mode] || MODE_MAP.chat;
      const kbCnt = (s.kb_ids || []).length;
+     const isProjSess = this.isProjectModeSession(s);
+     const sessProj = isProjSess ? this.getSessionProjectStatus(s?.id || sid) : null;
      openPopover(
       anchor,
       [
        { value: 'file', icon: ICONS.attachment, label: '上传文档 / 代码文件', sub: 'Markdown、PDF、Word 或源码' },
-       { value: 'project', icon: ICONS.folder, label: '关联项目 · 边做边教', sub: this.activeProject?.bound ? `当前：${this.activeProject.project?.name || '已绑定'}（${getTeachModeLabel(this.activeProject.project?.teach_mode)}）` : '打开本地项目目录，让 AI 读源码边改边教' },
+       isProjSess
+        ? {
+           value: 'project',
+           icon: ICONS.folder,
+           label: '管理本会话项目目录',
+           sub: sessProj?.bound
+            ? `已绑定：${sessProj.project?.name || '本地目录'}（${getTeachModeLabel(sessProj.project?.teach_mode)}）`
+            : '为当前工程项目模式对话选择本地目录',
+          }
+        : {
+           value: 'new_project_session',
+           icon: ICONS.folder,
+           label: '新开工程项目模式对话',
+           sub: '单会话物理隔离挂载本地代码目录，红绿差异审批并可一键撤回',
+          },
        { value: 'photo', icon: ICONS.camera, label: '拍照 / 上传图片', sub: '拍题识图与公式解析' },
-       { value: 'mode', icon: curModeObj.icon || ICONS.modeChat, label: '切换对话模式', sub: `当前：${curModeObj.label}（自由/辅导/费曼/刷题/伴读）` },
+       { value: 'mode', icon: curModeObj.icon || ICONS.modeChat, label: '切换对话模式', sub: `当前：${curModeObj.label}（自由/辅导/费曼/刷题/伴读/工程）` },
        { value: 'kb', icon: ICONS.kb, label: '挂载参考知识库', sub: kbCnt ? `已挂载 ${kbCnt} 个资料库` : '选择教材或个人资料库' },
        { value: 'tune', icon: ICONS.tune, label: '教学调节与风格', sub: '讲解习惯、图解配比与资料严格度' },
        { value: 'feynman_oral', icon: ICONS.oralRecall, label: '费曼口语复述体检', sub: '三栏检验已讲清、遗漏卡与引导追问' },
       ],
       null,
-      (act) => {
+      async (act) => {
        if (act === 'mode') {
         openModePicker(anchor);
        } else if (act === 'kb') {
@@ -5443,6 +5700,11 @@ export class ChatController {
         fileInp?.click();
        } else if (act === 'project') {
         openProjectModal();
+       } else if (act === 'new_project_session') {
+        const createdProjSess = await this.createNewSession('project', '', '工程项目对话');
+        if (createdProjSess) {
+         await openProjectModal(createdProjSess);
+        }
        } else if (act === 'feynman_oral') {
         const refTxt = (st.messages || []).map((m) => m.content || '').join('\n').slice(-2600);
         openFeynmanOralRecallModal({ app: this.app, topic: s?.title || '当前对话主题', referenceText: refTxt });

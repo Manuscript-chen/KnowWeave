@@ -1,15 +1,15 @@
-"""本地项目工作区引擎（Project Workspace & Co-Build Mentor）。
+"""单会话隔离的本地项目工作区引擎（Per-Session Project Mode Workspace）。
 
-让知络 AI 像现代 AI 编程助手一样真实阅读、搜索、修改并验证用户的本地代码项目，
-同时结合教学策略实现「项目中边做边教」：
-- 严格路径边界校验（禁止绑定系统核心目录或路径越界逃逸）。
-- 智能目录树与正则全文检索（自动跳过 .git / node_modules / __pycache__ / .venv / build / dist 等噪声目录）。
-- 带行号的分段文件读取与精准目标替换 / 写入（自动生成 Unified Diff 并配合 checkpoints 一键撤回）。
-- 受控项目检查命令执行（编译 / 测试 / 静态检查，受用户确认策略与超时保护）。
+设计边界（ADR 0003）：
+- 彻底取消全局共享工程目录绑定，所有项目挂载严格收敛至单次「工程项目模式对话（Project Mode Session）」的 `sessions.settings`；
+- 普通教学/刷题/精读/费曼/自由会话默认隐藏工程控件且权限层 100% 拒绝任何工程目录读写；
+- 不可绕过的敏感路径硬墙（`.env` / `.env.*` / `secrets.json` / `secrets.dpapi` / 私钥证书 / `.git/**` / `.ssh/**`），涵盖直接访问、目录枚举、全文搜索、路径穿越与符号链接解析；
+- 带行号分段文件读取、精准局部修改（带统一 Diff 与字节级一键撤回检查点）与受控项目校验命令执行。
 """
 from __future__ import annotations
 
 import difflib
+import hashlib
 import os
 import posixpath
 import re
@@ -20,15 +20,18 @@ from pathlib import Path
 from typing import Any
 
 from .. import config, db
-from . import code_runner
+from . import code_runner, permissions, sessions
 
-SETTING_KEY = "active_project_workspace"
 RECENT_KEY = "recent_project_workspaces"
 
 TEACH_MODES = ("co_build", "explain_only", "direct")
+APPROVAL_TIERS = ("ask", "allow_session")
+NON_PROJECT_STUDY_MODES: frozenset[str] = frozenset({
+    "tutor", "feynman", "quiz", "reading", "exam", "quiz_readonly",
+})
 
 IGNORED_DIRS: frozenset[str] = frozenset({
-    ".git", ".svn", ".hg", ".idea", ".vscode", ".vs",
+    ".git", ".svn", ".hg", ".ssh", ".idea", ".vscode", ".vs",
     "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ".venv", "venv", "env", ".tox", "site-packages",
     "dist", "build", "out", "target", "bin", "obj", ".gradle", ".next", ".nuxt",
@@ -40,6 +43,7 @@ IGNORED_FILE_EXTS: frozenset[str] = frozenset({
     ".class", ".jar", ".war", ".apk", ".aab", ".ipa", ".dmg", ".iso", ".bin", ".elf", ".hex",
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".mp3", ".mp4", ".wav", ".avi", ".mov",
     ".zip", ".tar", ".gz", ".7z", ".rar", ".pdf", ".woff", ".woff2", ".ttf", ".eot", ".db", ".sqlite", ".sqlite3",
+    ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".dpapi",
 })
 
 MAX_READ_FILE_BYTES = 512 * 1024  # 512 KB
@@ -56,12 +60,10 @@ _BLOCKED_POSIX_DIRS = {"/", "/etc", "/usr", "/bin", "/sbin", "/var", "/proc", "/
 def _is_forbidden_root(p: Path) -> str | None:
     resolved = p.resolve()
     raw = str(resolved)
-    # 拒绝直接绑定盘符根目录（如 C:\）或 POSIX 根目录 /
     if resolved == resolved.parent:
         return "出于安全保护，禁止直接绑定整个磁盘根目录，请选择具体的项目子文件夹。"
     if os.name == "nt":
         parts = [x.lower() for x in resolved.parts]
-        # parts[0] 是 'c:\\'
         if len(parts) == 2 and parts[1] in _BLOCKED_WINDOWS_DIRS:
             return f"出于安全保护，禁止绑定系统目录：{raw}"
         if len(parts) >= 2 and parts[1] == "windows":
@@ -78,26 +80,120 @@ def _normalize_teach_mode(mode: str | None) -> str:
     return m if m in TEACH_MODES else "co_build"
 
 
-def get_active_project() -> dict[str, Any] | None:
-    raw = db.get_setting(SETTING_KEY)
-    if not isinstance(raw, dict):
+def _normalize_approval_tier(tier: str | None) -> str:
+    t = str(tier or "ask").strip().lower()
+    return t if t in APPROVAL_TIERS else "ask"
+
+
+def _normalize_mounted_files(files: list[str] | None) -> list[str]:
+    if not isinstance(files, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in files[:200]:
+        raw = str(item or "").strip().replace("\\", "/").lstrip("/")
+        if not raw or permissions.check_sensitive_path(raw):
+            continue
+        norm = posixpath.normpath(raw)
+        if norm in ("", ".") or norm.startswith("..") or "/../" in f"/{norm}/":
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def is_project_mode_session(session: dict[str, Any] | None, *, mode_override: str | None = None) -> bool:
+    """判定指定会话是否显式开启了单会话工程项目模式（以 mode == 'project' 为唯一权威真源）。"""
+    if not isinstance(session, dict):
+        return False
+    m = str(mode_override or session.get("mode") or "chat").strip().lower()
+    return m == "project"
+
+
+def get_session_project_guard(session_id: str | None, *, mode: str | None = None) -> dict[str, Any]:
+    """供权限层与工具层统一调用的单会话工程模式守卫（绝不回退任何全局共享工作区）。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return {
+            "allowed": False,
+            "source": "project_mode_isolation",
+            "reason": "工程项目工具仅允许在已绑定本地目录的「工程项目模式」单次会话中调用（禁止全局或无会话访问）。",
+        }
+    sess = sessions.get_session(sid)
+    if not sess:
+        return {
+            "allowed": False,
+            "source": "project_mode_isolation",
+            "reason": f"会话 `{sid}` 不存在，已拒绝访问工程项目工具。",
+        }
+    eff_mode = str(mode or sess.get("mode") or "chat").strip().lower()
+    if not is_project_mode_session(sess, mode_override=eff_mode):
+        return {
+            "allowed": False,
+            "source": "project_mode_isolation",
+            "reason": (
+                f"当前会话处于普通模式（{eff_mode}），未开启「工程项目模式」；"
+                "按单会话物理隔离规则，已拒绝访问本地工程项目目录。"
+            ),
+        }
+    proj = get_active_project(sid)
+    if not proj:
+        return {
+            "allowed": False,
+            "source": "project_unbound",
+            "reason": "当前工程项目模式会话尚未绑定有效的本地项目目录，请先在当前会话的项目面板中选择本地目录。",
+        }
+    return {
+        "allowed": True,
+        "source": "project_mode_session",
+        "reason": None,
+        "project": proj,
+        "teach_mode": proj["teach_mode"],
+        "approval_tier": proj["approval_tier"],
+    }
+
+
+def get_active_project(session_id: str | None = None) -> dict[str, Any] | None:
+    """获取指定工程项目模式会话绑定的本地目录；绝不读取或回退任何旧全局共享配置。"""
+    sid = str(session_id or "").strip()
+    if not sid:
         return None
-    root_str = str(raw.get("root_path") or "").strip()
+    sess = sessions.get_session(sid)
+    if not sess or not is_project_mode_session(sess):
+        return None
+    s_settings = sess.get("settings") or {}
+    if not isinstance(s_settings, dict):
+        return None
+    raw = s_settings.get("project_workspace")
+    root_str = ""
+    if isinstance(raw, dict):
+        root_str = str(raw.get("root_path") or "").strip()
+    if not root_str:
+        root_str = str(s_settings.get("project_root") or "").strip()
     if not root_str:
         return None
     p = Path(root_str)
     if not p.exists() or not p.is_dir():
         return None
+    if _is_forbidden_root(p):
+        return None
+    raw_dict = raw if isinstance(raw, dict) else {}
+    tier = _normalize_approval_tier(s_settings.get("project_approval_tier") or raw_dict.get("approval_tier"))
     return {
+        "session_id": sid,
         "root_path": str(p.resolve()),
-        "name": str(raw.get("name") or p.resolve().name or "我的项目"),
-        "teach_mode": _normalize_teach_mode(raw.get("teach_mode")),
-        "source": str(raw.get("source") or "local"),
-        "bound_at": str(raw.get("bound_at") or ""),
+        "name": str(raw_dict.get("name") or p.resolve().name or "我的项目"),
+        "teach_mode": _normalize_teach_mode(raw_dict.get("teach_mode")),
+        "source": str(raw_dict.get("source") or "local"),
+        "bound_at": str(raw_dict.get("bound_at") or ""),
+        "mounted_files": _normalize_mounted_files(raw_dict.get("mounted_files") or s_settings.get("project_mounted_files")),
+        "approval_tier": tier,
     }
 
 
 def list_recent_projects() -> list[dict[str, Any]]:
+    """仅供 UI 快速选目录的最近路径历史清单（不构成任何活动项目绑定或默认回退）。"""
     raw = db.get_setting(RECENT_KEY, [])
     if not isinstance(raw, list):
         return []
@@ -110,7 +206,7 @@ def list_recent_projects() -> list[dict[str, Any]]:
         if not rp or rp in seen:
             continue
         p = Path(rp)
-        if p.exists() and p.is_dir():
+        if p.exists() and p.is_dir() and not _is_forbidden_root(p):
             seen.add(rp)
             out.append({
                 "root_path": str(p.resolve()),
@@ -123,7 +219,33 @@ def list_recent_projects() -> list[dict[str, Any]]:
     return out
 
 
-def bind_project(root_path: str, teach_mode: str = "co_build", name: str = "", source: str = "local") -> dict[str, Any]:
+def bind_project(
+    root_path: str,
+    teach_mode: str = "co_build",
+    name: str = "",
+    source: str = "local",
+    *,
+    session_id: str | None = None,
+    enable_project_mode: bool = False,
+    mounted_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """将本地项目目录严格绑定至指定单次工程项目模式会话（禁止全局绑定）。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise ValueError("项目目录绑定必须指定单次工程项目模式会话 session_id，禁止全局共享绑定。")
+    sess = sessions.get_session(sid)
+    if not sess:
+        raise ValueError(f"会话不存在：{sid}")
+
+    cur_mode = str(sess.get("mode") or "chat").strip().lower()
+    if cur_mode in NON_PROJECT_STUDY_MODES:
+        raise PermissionError(
+            f"当前会话处于学习模式（{cur_mode}），按单会话隔离规范禁止挂载本地项目目录；请新开一场「工程项目模式」对话。"
+        )
+    if not is_project_mode_session(sess):
+        if not enable_project_mode:
+            raise PermissionError("当前会话未开启「工程项目模式」，请先新建或切换至工程项目模式后再绑定本地目录。")
+
     raw = str(root_path or "").strip().strip('"').strip("'")
     if not raw:
         raise ValueError("项目目录路径不能为空")
@@ -135,59 +257,230 @@ def bind_project(root_path: str, teach_mode: str = "co_build", name: str = "", s
     err = _is_forbidden_root(p)
     if err:
         raise ValueError(err)
+
     resolved = p.resolve()
     tmode = _normalize_teach_mode(teach_mode)
     proj_name = (name or "").strip() or resolved.name or "我的项目"
     now = db.now()
+    clean_mounted = _normalize_mounted_files(mounted_files)
+    prev_settings = dict(sess.get("settings") or {})
+    tier = _normalize_approval_tier(prev_settings.get("project_approval_tier"))
     rec = {
         "root_path": str(resolved),
         "name": proj_name,
         "teach_mode": tmode,
         "source": source or "local",
         "bound_at": now,
+        "mounted_files": clean_mounted,
     }
-    db.set_setting(SETTING_KEY, rec)
+    next_settings = {
+        **prev_settings,
+        "project_mode": True,
+        "project_root": str(resolved),
+        "project_workspace": rec,
+        "project_mounted_files": clean_mounted,
+        "project_approval_tier": tier,
+    }
+    patch: dict[str, Any] = {"settings": next_settings}
+    if cur_mode != "project" and enable_project_mode:
+        patch["mode"] = "project"
+    sessions.update_session(sid, patch)
+
     recents = [r for r in list_recent_projects() if r["root_path"] != rec["root_path"]]
-    recents.insert(0, rec)
+    recents.insert(0, {
+        "root_path": rec["root_path"],
+        "name": rec["name"],
+        "teach_mode": rec["teach_mode"],
+        "bound_at": rec["bound_at"],
+    })
     db.set_setting(RECENT_KEY, recents[:8])
-    return get_project_status()
+    return get_project_status(sid)
 
 
-def update_teach_mode(teach_mode: str) -> dict[str, Any]:
-    cur = get_active_project()
+def update_session_project(
+    session_id: str | None,
+    *,
+    teach_mode: str | None = None,
+    mounted_files: list[str] | None = None,
+    approval_tier: str | None = None,
+) -> dict[str, Any]:
+    """更新指定工程项目会话的协作教学方式、挂载文件子集或本会话审批档位。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise ValueError("更新项目设置必须指定 session_id。")
+    sess = sessions.get_session(sid)
+    if not sess or not is_project_mode_session(sess):
+        raise PermissionError("当前会话未开启工程项目模式，无法修改工程设置。")
+    cur = get_active_project(sid)
     if not cur:
-        raise ValueError("尚未关联项目文件夹")
-    cur["teach_mode"] = _normalize_teach_mode(teach_mode)
-    db.set_setting(SETTING_KEY, cur)
-    return get_project_status()
+        raise ValueError("当前工程项目会话尚未绑定项目文件夹")
+    next_settings = dict(sess.get("settings") or {})
+    pw = dict(next_settings.get("project_workspace") or {})
+    pw["root_path"] = cur["root_path"]
+    pw["name"] = cur["name"]
+    pw["source"] = cur["source"]
+    pw["bound_at"] = cur["bound_at"]
+    if teach_mode is not None:
+        pw["teach_mode"] = _normalize_teach_mode(teach_mode)
+    else:
+        pw["teach_mode"] = cur["teach_mode"]
+    if mounted_files is not None:
+        clean_m = _normalize_mounted_files(mounted_files)
+        pw["mounted_files"] = clean_m
+        next_settings["project_mounted_files"] = clean_m
+    if approval_tier is not None:
+        next_tier = _normalize_approval_tier(approval_tier)
+        next_settings["project_approval_tier"] = next_tier
+        if next_tier == "ask":
+            permissions.clear_session_grants(sid)
+    next_settings["project_workspace"] = pw
+    next_settings["project_root"] = cur["root_path"]
+    next_settings["project_mode"] = True
+    sessions.update_session(sid, {"settings": next_settings})
+    return get_project_status(sid)
 
 
-def unbind_project() -> dict[str, Any]:
-    db.set_setting(SETTING_KEY, None)
-    return get_project_status()
+def update_teach_mode(teach_mode: str, *, session_id: str | None = None) -> dict[str, Any]:
+    return update_session_project(session_id, teach_mode=teach_mode)
 
 
-def _require_project_root() -> tuple[Path, dict[str, Any]]:
-    cur = get_active_project()
-    if not cur:
-        raise ValueError("当前未关联本地项目文件夹。请先在对话工具栏点击「项目」选择一个本地文件夹。")
+def set_session_approval_tier(session_id: str | None, tier: str) -> str:
+    """设置单次会话的项目写盘审批档位（ask | allow_session），绝不跨会话泄漏。"""
+    sid = str(session_id or "").strip()
+    norm = _normalize_approval_tier(tier)
+    if not sid:
+        return norm
+    sess = sessions.get_session(sid)
+    if not sess:
+        return norm
+    next_settings = dict(sess.get("settings") or {})
+    next_settings["project_approval_tier"] = norm
+    sessions.update_session(sid, {"settings": next_settings})
+    if norm == "ask":
+        permissions.clear_session_grants(sid)
+    return norm
+
+
+def unbind_project(*, session_id: str | None = None) -> dict[str, Any]:
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise ValueError("断开项目绑定必须指定 session_id。")
+    sess = sessions.get_session(sid)
+    if not sess:
+        raise ValueError(f"会话不存在：{sid}")
+    next_settings = dict(sess.get("settings") or {})
+    next_settings.pop("project_workspace", None)
+    next_settings.pop("project_root", None)
+    next_settings.pop("project_mounted_files", None)
+    next_settings["project_approval_tier"] = "ask"
+    permissions.clear_session_grants(sid)
+    sessions.update_session(sid, {"settings": next_settings})
+    return get_project_status(sid)
+
+
+def _require_project_root(session_id: str | None) -> tuple[Path, dict[str, Any]]:
+    guard = get_session_project_guard(session_id)
+    if not guard.get("allowed"):
+        raise PermissionError(str(guard.get("reason") or "当前会话无权访问本地项目工作区。"))
+    cur = guard["project"]
     root = Path(cur["root_path"]).resolve()
     if not root.exists() or not root.is_dir():
         raise ValueError(f"已关联的项目目录已不存在：{cur['root_path']}")
     return root, cur
 
 
+def _is_reparse_or_link(p: Path) -> bool:
+    """兼容 POSIX symlink 与 Windows NTFS Junction（Python 3.12+ is_junction）。"""
+    try:
+        if p.is_symlink():
+            return True
+        is_junc = getattr(p, "is_junction", None)
+        if callable(is_junc) and is_junc():
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _is_safe_link_target(root: Path, p: Path) -> bool:
+    """校验符号链接/NTFS Junction 目标位于项目根目录内且未指向任何敏感路径。"""
+    if not _is_reparse_or_link(p):
+        return True
+    try:
+        resolved = p.resolve()
+        if not resolved.is_relative_to(root):
+            return False
+        rel = resolved.relative_to(root).as_posix()
+        return not (permissions.check_sensitive_path(rel) or permissions.check_sensitive_path(resolved.name))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _resolve_project_rel(root: Path, rel_path: str) -> tuple[str, Path]:
-    raw = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
-    if not raw:
+    """解析并强校验项目内相对路径：阻断路径穿越、符号链接逃逸及所有敏感路径。"""
+    raw_orig = str(rel_path or "").strip()
+    if not raw_orig:
         raise ValueError("文件路径不能为空")
-    norm = posixpath.normpath(raw)
+    if "\x00" in raw_orig:
+        raise PermissionError("安全护栏拦截：路径包含非法空字节。")
+
+    # Step 1: 磁盘接触前先按词法拦截敏感路径（含混合斜杠、大小写与 .git/.. 绕过）
+    sens_err = permissions.check_sensitive_path(raw_orig)
+    if sens_err:
+        raise PermissionError(sens_err)
+
+    # 拦截绝对路径 / Windows 盘符路径 / NTFS 备用数据流（如 C:\..., //server/..., .env:$DATA）
+    if ":" in raw_orig or raw_orig.startswith(("/", "\\")):
+        raise PermissionError(f"安全护栏拦截：禁止使用绝对路径、盘符或备用数据流 `{rel_path}`。")
+
+    slashed = raw_orig.replace("\\", "/")
+    raw_parts = [p for p in slashed.split("/") if p]
+    if ".." in raw_parts:
+        raise ValueError(f"非法相对路径（禁止 `..` 穿越）：{rel_path}")
+
+    norm = posixpath.normpath(slashed)
     if norm in ("", ".") or norm.startswith("..") or "/../" in f"/{norm}/":
         raise ValueError(f"非法相对路径：{rel_path}")
-    full = (root / norm).resolve()
-    if full != root and not full.is_relative_to(root):
+
+    sens_norm = permissions.check_sensitive_path(norm)
+    if sens_norm:
+        raise PermissionError(sens_norm)
+
+    # Step 2: 逐段与最终真实路径解析（防 symlink 指向 .env / .git / 外部目录）
+    root_resolved = root.resolve()
+    candidate = root_resolved / norm
+    cur_walk = root_resolved
+    for seg in norm.split("/"):
+        cur_walk = cur_walk / seg
+        if _is_reparse_or_link(cur_walk):
+            target_resolved = cur_walk.resolve()
+            if target_resolved != root_resolved and not target_resolved.is_relative_to(root_resolved):
+                raise PermissionError(f"安全护栏拦截：禁止通过符号链接访问项目目录之外的路径 `{rel_path}`。")
+            rel_t = target_resolved.relative_to(root_resolved).as_posix()
+            sens_sym = permissions.check_sensitive_path(rel_t) or permissions.check_sensitive_path(str(target_resolved))
+            if sens_sym:
+                raise PermissionError(sens_sym)
+
+    full = candidate.resolve()
+    if full != root_resolved and not full.is_relative_to(root_resolved):
         raise ValueError(f"文件路径超出项目边界：{rel_path}")
+    resolved_rel = full.relative_to(root_resolved).as_posix() if full != root_resolved else ""
+    if resolved_rel:
+        sens_real = permissions.check_sensitive_path(resolved_rel) or permissions.check_sensitive_path(full.name)
+        if sens_real:
+            raise PermissionError(sens_real)
     return norm, full
+
+
+def check_project_path_boundary(root_path: str | Path, rel_path: str) -> str | None:
+    """供权限层复用的路径越界/符号链接/敏感目标预检（返回拒绝原因，安全则返回 None）。"""
+    if not str(rel_path or "").strip():
+        return None
+    try:
+        _resolve_project_rel(Path(root_path), rel_path)
+        return None
+    except (PermissionError, ValueError) as e:
+        return str(e)
 
 
 def _detect_stack(files: list[dict[str, Any]]) -> list[str]:
@@ -220,8 +513,10 @@ def list_project_files(
     subdir: str = "",
     query: str = "",
     max_files: int = 300,
+    *,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
-    root, proj = _require_project_root()
+    root, proj = _require_project_root(session_id)
     base = root
     norm_sub = ""
     if (subdir or "").strip():
@@ -229,30 +524,43 @@ def list_project_files(
         if not base.is_dir():
             raise ValueError(f"子目录不存在：{subdir}")
 
-    q_low = (query or "").strip().lower()
+    q_raw = (query or "").strip()
+    if q_raw:
+        sens_q = permissions.check_sensitive_path(q_raw)
+        if sens_q:
+            raise PermissionError(sens_q)
+    q_low = q_raw.lower()
     cap = max(1, min(int(max_files or 300), MAX_TREE_FILES))
     files: list[dict[str, Any]] = []
     dirs_seen: list[str] = []
     truncated = False
 
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in IGNORED_DIRS and not d.startswith(".")
-        )
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        clean_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in IGNORED_DIRS or d.startswith(".") or permissions.check_sensitive_path(d):
+                continue
+            if not _is_safe_link_target(root, Path(dirpath) / d):
+                continue
+            clean_dirs.append(d)
+        dirnames[:] = clean_dirs
         rel_dir = Path(dirpath).relative_to(root).as_posix()
         if rel_dir not in ("", "."):
             dirs_seen.append(rel_dir)
         for fn in sorted(filenames):
-            if fn.startswith(".") and fn not in (".env.example", ".gitignore", ".editorconfig"):
+            if fn.startswith(".") and fn not in (".gitignore", ".editorconfig"):
+                continue
+            rel = fn if rel_dir in ("", ".") else f"{rel_dir}/{fn}"
+            if permissions.check_sensitive_path(rel):
                 continue
             ext = posixpath.splitext(fn.lower())[1]
             if ext in IGNORED_FILE_EXTS:
                 continue
-            rel = fn if rel_dir in ("", ".") else f"{rel_dir}/{fn}"
+            fp = Path(dirpath) / fn
+            if not _is_safe_link_target(root, fp):
+                continue
             if q_low and q_low not in rel.lower():
                 continue
-            fp = Path(dirpath) / fn
             try:
                 st = fp.stat()
             except OSError:
@@ -270,6 +578,7 @@ def list_project_files(
             break
 
     return {
+        "session_id": proj["session_id"],
         "project": proj,
         "subdir": norm_sub,
         "files": files,
@@ -299,8 +608,10 @@ def read_project_file(
     start_line: int = 1,
     end_line: int | None = None,
     with_line_numbers: bool = True,
+    *,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
-    root, proj = _require_project_root()
+    root, proj = _require_project_root(session_id)
     norm, fp = _resolve_project_rel(root, rel_path)
     if not fp.is_file():
         raise FileNotFoundError(f"项目中未找到文件：{norm}")
@@ -312,7 +623,6 @@ def read_project_file(
     e = min(total, int(end_line) if end_line else (s + default_span - 1))
     if e < s:
         e = min(total, s + default_span - 1)
-    # 防止单次读取超大文件撑爆上下文
     if (e - s + 1) > 400:
         e = min(total, s + 399)
     sliced = all_lines[s - 1:e]
@@ -320,6 +630,7 @@ def read_project_file(
     if e < total:
         numbered += f"\n... (共 {total} 行，当前显示第 {s}-{e} 行，可传 start_line={e + 1} 继续查看)"
     return {
+        "session_id": proj["session_id"],
         "project": proj["name"],
         "path": norm,
         "language": code_runner.detect_lang_from_path(norm, text[:1200]),
@@ -336,14 +647,16 @@ def search_project(
     subdir: str = "",
     is_regex: bool = False,
     max_matches: int = 40,
+    *,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
-    root, proj = _require_project_root()
+    root, proj = _require_project_root(session_id)
     q = str(query or "").strip()
     if not q:
         raise ValueError("搜索关键词不能为空")
     pattern = re.compile(q if is_regex else re.escape(q), re.I)
 
-    listing = list_project_files(subdir=subdir, max_files=MAX_TREE_FILES)
+    listing = list_project_files(subdir=subdir, max_files=MAX_TREE_FILES, session_id=session_id)
     cap = max(1, min(int(max_matches or 40), 100))
     matches: list[dict[str, Any]] = []
     scanned = 0
@@ -351,8 +664,8 @@ def search_project(
     for f in listing["files"]:
         if int(f.get("size") or 0) > MAX_SEARCH_FILE_BYTES:
             continue
-        fp = root / f["path"]
         try:
+            _, fp = _resolve_project_rel(root, f["path"])
             txt = _read_text_safe(fp)
         except Exception:  # noqa: BLE001
             continue
@@ -370,6 +683,7 @@ def search_project(
             break
 
     return {
+        "session_id": proj["session_id"],
         "project": proj["name"],
         "query": q,
         "scanned_files": scanned,
@@ -378,22 +692,24 @@ def search_project(
     }
 
 
-def edit_project_file(
+def _compute_edit_plan(
+    root: Path,
+    proj: dict[str, Any],
     rel_path: str,
     *,
     content: str | None = None,
     target: str | None = None,
     replacement: str | None = None,
-    run_id: str | None = None,
-    session_id: str | None = None,
-    tool_name: str = "edit_project_file",
+    reason: str = "",
 ) -> dict[str, Any]:
-    """在已绑定的本地项目中安全创建或精准局部修改文件，自动写入可一键撤回的检查点。"""
-    root, proj = _require_project_root()
+    """纯只读计算文件改动计划与结构化红绿 Diff（零磁盘写入）。"""
     if proj["teach_mode"] == "explain_only":
         raise PermissionError("当前项目处于「只看只教」只读模式，不直接修改本地项目文件；如需边做边教直接改代码，请在项目面板切换为「边做边教」模式。")
     norm, fp = _resolve_project_rel(root, rel_path)
     existed = fp.is_file()
+    raw_before = fp.read_bytes() if existed else b""
+    before_sha256 = hashlib.sha256(raw_before).hexdigest() if existed else None
+    has_crlf = b"\r\n" in raw_before
     old_text = _read_text_safe(fp).replace("\r\n", "\n") if existed else ""
 
     if target is not None and target != "":
@@ -412,14 +728,11 @@ def edit_project_file(
     else:
         raise ValueError("必须提供 target + replacement（局部精准修改）或 content（完整写入/新建文件）。")
 
-    if run_id:
-        from . import checkpoints
-        checkpoints.record_project_file_before(run_id, session_id, str(fp), norm, tool_name)
+    out_text = new_text.replace("\n", "\r\n") if (existed and has_crlf) else new_text
+    after_bytes = out_text.encode("utf-8")
+    after_sha256 = hashlib.sha256(after_bytes).hexdigest()
 
-    fp.parent.mkdir(parents=True, exist_ok=True)
-    fp.write_text(new_text, encoding="utf-8")
-
-    diff_lines = list(
+    diff_raw = list(
         difflib.unified_diff(
             old_text.splitlines(),
             new_text.splitlines(),
@@ -429,13 +742,151 @@ def edit_project_file(
             n=3,
         )
     )
+
+    structured: list[dict[str, Any]] = []
+    old_ln = 0
+    new_ln = 0
+    added_cnt = 0
+    removed_cnt = 0
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+    for line in diff_raw[:240]:
+        if line.startswith("---") or line.startswith("+++"):
+            structured.append({"kind": "meta", "old_line": None, "new_line": None, "text": line})
+        elif line.startswith("@@"):
+            m = hunk_re.match(line)
+            if m:
+                old_ln = int(m.group(1))
+                new_ln = int(m.group(2))
+            structured.append({"kind": "hunk", "old_line": None, "new_line": None, "text": line})
+        elif line.startswith("-"):
+            removed_cnt += 1
+            structured.append({"kind": "del", "old_line": old_ln, "new_line": None, "text": line[1:]})
+            old_ln += 1
+        elif line.startswith("+"):
+            added_cnt += 1
+            structured.append({"kind": "add", "old_line": None, "new_line": new_ln, "text": line[1:]})
+            new_ln += 1
+        else:
+            txt = line[1:] if line.startswith(" ") else line
+            structured.append({"kind": "ctx", "old_line": old_ln, "new_line": new_ln, "text": txt})
+            old_ln += 1
+            new_ln += 1
+
+    clean_reason = str(reason or "").strip()
+    if not clean_reason:
+        clean_reason = f"新建项目文件 `{norm}`（共 {len(new_text.splitlines())} 行）" if not existed else f"精准修改 `{norm}`（+{added_cnt} / -{removed_cnt} 行）"
+
     return {
+        "session_id": proj["session_id"],
         "project": proj["name"],
         "path": norm,
         "abs_path": str(fp),
+        "fp": fp,
+        "existed": existed,
         "created": not existed,
+        "reason": clean_reason,
+        "new_text": new_text,
+        "after_bytes": after_bytes,
         "lines": len(new_text.splitlines()),
-        "diff": "\n".join(diff_lines[:160]),
+        "diff": "\n".join(diff_raw[:160]),
+        "diff_lines": structured,
+        "added_lines": added_cnt,
+        "removed_lines": removed_cnt,
+        "before_sha256": before_sha256,
+        "after_sha256": after_sha256,
+        "approval_tier": proj["approval_tier"],
+    }
+
+
+def preview_project_edit(
+    rel_path: str,
+    *,
+    content: str | None = None,
+    target: str | None = None,
+    replacement: str | None = None,
+    reason: str = "",
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """在审批前生成结构化红绿差异预览（严格只读，零磁盘写入）。"""
+    root, proj = _require_project_root(session_id)
+    plan = _compute_edit_plan(
+        root,
+        proj,
+        rel_path,
+        content=content,
+        target=target,
+        replacement=replacement,
+        reason=reason,
+    )
+    return {
+        "session_id": plan["session_id"],
+        "project": plan["project"],
+        "path": plan["path"],
+        "created": plan["created"],
+        "reason": plan["reason"],
+        "lines": plan["lines"],
+        "diff": plan["diff"],
+        "diff_lines": plan["diff_lines"],
+        "added_lines": plan["added_lines"],
+        "removed_lines": plan["removed_lines"],
+        "before_sha256": plan["before_sha256"],
+        "after_sha256": plan["after_sha256"],
+        "approval_tier": plan["approval_tier"],
+    }
+
+
+def edit_project_file(
+    rel_path: str,
+    *,
+    content: str | None = None,
+    target: str | None = None,
+    replacement: str | None = None,
+    reason: str = "",
+    run_id: str | None = None,
+    session_id: str | None = None,
+    tool_name: str = "edit_project_file",
+    expected_before_sha256: str | None = None,
+    expected_created: bool | None = None,
+) -> dict[str, Any]:
+    """在已绑定的单会话本地项目中安全创建或精准局部修改文件，自动写入字节级可一键撤回检查点。"""
+    root, proj = _require_project_root(session_id)
+    plan = _compute_edit_plan(
+        root,
+        proj,
+        rel_path,
+        content=content,
+        target=target,
+        replacement=replacement,
+        reason=reason,
+    )
+    if expected_created is not None and bool(plan["created"]) != bool(expected_created):
+        raise ValueError(f"目标文件 `{plan['path']}` 在等待红绿差异审批期间已被外部变更，已中止写入以防覆盖。")
+    if expected_before_sha256 is not None and plan["before_sha256"] != expected_before_sha256:
+        raise ValueError(f"目标文件 `{plan['path']}` 在等待红绿差异审批期间已被外部修改，已中止写入以防覆盖；请重新读取后再发起审批。")
+    fp: Path = plan["fp"]
+    norm: str = plan["path"]
+
+    if run_id:
+        from . import checkpoints
+        checkpoints.record_project_file_before(run_id, proj["session_id"], str(fp), norm, tool_name)
+
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_bytes(plan["after_bytes"])
+
+    return {
+        "session_id": proj["session_id"],
+        "project": proj["name"],
+        "path": norm,
+        "abs_path": str(fp),
+        "created": plan["created"],
+        "reason": plan["reason"],
+        "lines": plan["lines"],
+        "diff": plan["diff"],
+        "diff_lines": plan["diff_lines"],
+        "added_lines": plan["added_lines"],
+        "removed_lines": plan["removed_lines"],
+        "before_sha256": plan["before_sha256"],
+        "after_sha256": plan["after_sha256"],
     }
 
 
@@ -445,9 +896,14 @@ _FORBIDDEN_CMD_RE = re.compile(
 )
 
 
-def run_project_check(command: str, timeout_s: float = 20.0) -> dict[str, Any]:
-    """在已绑定项目根目录运行受控验证命令（如 pytest / cmake / make / npm test / python / g++ / cargo check）。"""
-    root, proj = _require_project_root()
+def run_project_check(
+    command: str,
+    timeout_s: float = 20.0,
+    *,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """在已绑定单会话项目根目录运行受控验证命令。"""
+    root, proj = _require_project_root(session_id)
     if proj["teach_mode"] == "explain_only":
         raise PermissionError("当前项目处于「只看只教」只读模式，已禁用项目命令执行。")
     cmd_str = str(command or "").strip()
@@ -455,6 +911,9 @@ def run_project_check(command: str, timeout_s: float = 20.0) -> dict[str, Any]:
         raise ValueError("验证命令不能为空")
     if _FORBIDDEN_CMD_RE.search(cmd_str):
         raise ValueError("检测到高危破坏性命令，已拦截执行。")
+    imm_err = permissions.check_immutable_safety("run_project_check", {"command": cmd_str})
+    if imm_err:
+        raise PermissionError(imm_err)
     t_limit = max(2.0, min(float(timeout_s or 20.0), 45.0))
     t0 = time.perf_counter()
     env = os.environ.copy()
@@ -485,6 +944,7 @@ def run_project_check(command: str, timeout_s: float = 20.0) -> dict[str, Any]:
             "stderr": code_runner._clean_output(proc.stderr, limit=4000),
             "command": cmd_str,
             "cwd": str(root),
+            "session_id": proj["session_id"],
         }
     except subprocess.TimeoutExpired:
         return {
@@ -495,13 +955,32 @@ def run_project_check(command: str, timeout_s: float = 20.0) -> dict[str, Any]:
             "stderr": f"命令执行超时（上限 {int(t_limit)} 秒）",
             "command": cmd_str,
             "cwd": str(root),
+            "session_id": proj["session_id"],
         }
 
 
-def import_uploaded_project_files(project_name: str, files: list[dict[str, str]], teach_mode: str = "co_build") -> dict[str, Any]:
-    """将浏览器/手机端上传的项目文件夹写入 data_dir/workspace/projects/<name>/ 并绑定为活动项目。"""
+def import_uploaded_project_files(
+    project_name: str,
+    files: list[dict[str, str]],
+    teach_mode: str = "co_build",
+    *,
+    session_id: str | None = None,
+    enable_project_mode: bool = False,
+) -> dict[str, Any]:
+    """将浏览器/手机端上传的项目文件夹写入隔离目录 data_dir/project_uploads/<sid>/<name>/（独立于练习代码区）并绑定为该会话项目。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise ValueError("导入项目文件夹必须指定单次工程项目模式会话 session_id。")
+    sess = sessions.get_session(sid)
+    if not sess:
+        raise ValueError(f"会话不存在：{sid}")
+    cur_mode = str(sess.get("mode") or "chat").strip().lower()
+    if cur_mode in NON_PROJECT_STUDY_MODES or (not is_project_mode_session(sess) and not enable_project_mode):
+        raise PermissionError("当前会话未开启工程项目模式，禁止导入项目目录。")
+
     clean_name = re.sub(r'[\\/:*?"<>|]+', "_", (project_name or "").strip()).strip("._") or f"project_{int(time.time())}"
-    proj_dir = (code_runner.workspace_root() / "projects" / clean_name).resolve()
+    safe_sid = re.sub(r"[^a-zA-Z0-9_-]+", "_", sid)[:32]
+    proj_dir = (config.data_dir() / "project_uploads" / safe_sid / clean_name).resolve()
     proj_dir.mkdir(parents=True, exist_ok=True)
     written = 0
     for item in (files or [])[:200]:
@@ -509,13 +988,16 @@ def import_uploaded_project_files(project_name: str, files: list[dict[str, str]]
         text = str(item.get("content") or "")
         if not rel or len(text) > MAX_READ_FILE_BYTES:
             continue
-        # 去掉顶层同名文件夹前缀，保持清晰相对路径
+        if permissions.check_sensitive_path(rel):
+            continue
         parts = [p for p in rel.split("/") if p and p not in (".", "..")]
         if len(parts) > 1 and parts[0] == project_name:
             parts = parts[1:]
         if not parts:
             continue
         if any(p in IGNORED_DIRS for p in parts[:-1]):
+            continue
+        if permissions.check_sensitive_path("/".join(parts)):
             continue
         ext = posixpath.splitext(parts[-1].lower())[1]
         if ext in IGNORED_FILE_EXTS:
@@ -527,8 +1009,15 @@ def import_uploaded_project_files(project_name: str, files: list[dict[str, str]]
         fp.write_text(text, encoding="utf-8")
         written += 1
     if written == 0:
-        raise ValueError("未导入任何有效源码或文本文件（已自动跳过二进制与依赖目录）")
-    status = bind_project(str(proj_dir), teach_mode=teach_mode, name=clean_name, source="uploaded")
+        raise ValueError("未导入任何有效源码或文本文件（已自动跳过敏感凭证、二进制与依赖目录）")
+    status = bind_project(
+        str(proj_dir),
+        teach_mode=teach_mode,
+        name=clean_name,
+        source="uploaded",
+        session_id=sid,
+        enable_project_mode=enable_project_mode,
+    )
     status["imported_files"] = written
     return status
 
@@ -561,30 +1050,67 @@ def pick_local_folder_dialog() -> str:
     raise RuntimeError("当前环境不支持图形文件夹弹窗，请直接粘贴项目目录路径。")
 
 
-def get_project_status() -> dict[str, Any]:
-    cur = get_active_project()
+def get_project_status(session_id: str | None = None) -> dict[str, Any]:
+    sid = str(session_id or "").strip()
     recents = list_recent_projects()
-    if not cur:
-        return {"bound": False, "project": None, "recent": recents}
-    try:
-        listing = list_project_files(max_files=80)
+    if not sid:
         return {
+            "session_id": None,
+            "project_mode": False,
+            "bound": False,
+            "project": None,
+            "approval_tier": "ask",
+            "recent": recents,
+        }
+    sess = sessions.get_session(sid)
+    is_pm = is_project_mode_session(sess)
+    cur = get_active_project(sid)
+    if not cur:
+        return {
+            "session_id": sid,
+            "project_mode": is_pm,
+            "bound": False,
+            "project": None,
+            "approval_tier": _normalize_approval_tier(((sess or {}).get("settings") or {}).get("project_approval_tier")),
+            "recent": recents,
+        }
+    try:
+        listing = list_project_files(max_files=80, session_id=sid)
+        return {
+            "session_id": sid,
+            "project_mode": True,
             "bound": True,
             "project": cur,
+            "approval_tier": cur["approval_tier"],
             "file_count": listing["count"],
             "truncated": listing["truncated"],
             "stack": listing["stack"],
             "top_files": [f["path"] for f in listing["files"][:25]],
+            "mounted_files": cur.get("mounted_files") or [],
             "recent": recents,
         }
     except Exception:  # noqa: BLE001
-        return {"bound": True, "project": cur, "file_count": 0, "stack": [], "top_files": [], "recent": recents}
+        return {
+            "session_id": sid,
+            "project_mode": True,
+            "bound": True,
+            "project": cur,
+            "approval_tier": cur["approval_tier"],
+            "file_count": 0,
+            "stack": [],
+            "top_files": [],
+            "mounted_files": cur.get("mounted_files") or [],
+            "recent": recents,
+        }
 
 
-def build_project_context_block() -> str:
-    """为 Agent 动态上下文构建紧凑的项目结构与「边做边教」协同规范块。"""
-    st = get_project_status()
-    if not st.get("bound") or not st.get("project"):
+def build_project_context_block(session_id: str | None = None) -> str:
+    """为工程项目模式会话构建动态项目上下文块；非工程会话或未绑定会话恒返回空串。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    st = get_project_status(sid)
+    if not st.get("project_mode") or not st.get("bound") or not st.get("project"):
         return ""
     proj = st["project"]
     tmode = proj.get("teach_mode") or "co_build"
@@ -592,6 +1118,12 @@ def build_project_context_block() -> str:
     sample_files = "\n".join(f"  - {p}" for p in (st.get("top_files") or [])[:24])
     if st.get("truncated"):
         sample_files += "\n  - ...（更多文件请调 list_project_files / search_project 查看）"
+    mounted_list = proj.get("mounted_files") or []
+    mounted_block = (
+        "\n用户显式勾选聚焦文件：\n" + "\n".join(f"  - {p}" for p in mounted_list[:20])
+        if mounted_list
+        else ""
+    )
 
     if tmode == "explain_only":
         mode_rule = (
@@ -602,26 +1134,27 @@ def build_project_context_block() -> str:
     elif tmode == "direct":
         mode_rule = (
             "协作模式：【直接修改并总结】\n"
-            "- 先用 `list_project_files` / `search_project` / `read_project_file` 读清真实代码，再用 `edit_project_file` 精准修改，必要时用 `run_project_check` 运行测试验证；\n"
-            "- 完成后用简洁要点交代改了哪些文件、为什么这么改以及验证结果。"
+            "- 先用 `list_project_files` / `search_project` / `read_project_file` 读清真实代码，再用 `edit_project_file`（务必传 `reason` 写清修改理由）精准修改；\n"
+            "- 每次写盘须经红绿差异预览确认（自动留存字节级一键撤回快照），严禁尝试读写 `.env` / `secrets.json` / 私钥 / `.git/**`。"
         )
     else:
         mode_rule = (
-            "协作模式：【项目中边做边教（核心教学实战模式）】\n"
+            "协作模式：【项目中边做边教（单会话工程项目模式）】\n"
             "1. 先读真实代码再动手：先调 `list_project_files` / `search_project` / `read_project_file` 摸清项目结构和上下文，绝不猜文件或编造代码。\n"
             "2. 边做边讲三拍节奏：每次改动一个小步（1 个功能点或 1 个 Bug），严格按：\n"
-            "   - **① 设计意图与原理**：先用 2–3 句讲清楚为什么要改这里、涉及什么核心原理或工程坑点；\n"
-            "   - **② 动手精准修改**：调用 `edit_project_file` 做最小必要改动（系统会自动保存检查点供一键撤回），把关键改动的行号与思路点透；\n"
-            "   - **③ 验证 + 带练一步**：必要时调 `run_project_check` 跑测试/编译验证，末尾给 1 个 1 分钟小追问或下一步动手建议，确认学习者理解后再推进下一块。\n"
-            "3. 拒绝默默改完一堆文件只扔一句“已修改”——让学习者每一步都能看懂、学会并接手维护。"
+            "   - ① 设计意图与原理：先用 2–3 句讲清楚为什么要改这里、涉及什么核心原理或工程坑点；\n"
+            "   - ② 动手精准修改：调用 `edit_project_file`（务必填写 `reason` 修改理由）发起红绿差异审批，获用户确认后写入并自动留存一键撤回快照；\n"
+            "   - ③ 验证 + 带练一步：必要时调 `run_project_check` 跑测试/编译验证，末尾给 1 个 1 分钟小追问确认理解。\n"
+            "3. 安全硬墙：永久禁止读写 `.env` / `.env.*` / `secrets.json` / 私钥证书 / `.git/**`。"
         )
 
     return (
         "<active_project>\n"
-        f"当前已关联本地项目：{proj['name']}\n"
+        f"当前工程项目会话已隔离绑定：{proj['name']}\n"
         f"项目根目录：{proj['root_path']}\n"
         f"识别技术栈：{stack_str} · 已索引文件 {st.get('file_count', 0)}{'+' if st.get('truncated') else ''} 个\n"
+        f"当前会话写盘审批档位：{'本场免重复确认' if proj.get('approval_tier') == 'allow_session' else '每次写盘红绿差异确认'}\n"
         f"{mode_rule}\n"
-        f"项目代表文件：\n{sample_files or '  - (空目录)'}\n"
+        f"项目代表文件：\n{sample_files or '  - (空目录)'}{mounted_block}\n"
         "</active_project>\n\n"
     )

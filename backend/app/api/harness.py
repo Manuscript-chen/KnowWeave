@@ -24,9 +24,9 @@ def get_protocols():
 
 
 @router.get("/presets")
-def get_mode_presets(lang: str | None = None):
+def get_mode_presets(lang: str | None = None, include_project: bool = False):
     code, _ = prompts.resolve_reply_language({"language": lang} if lang else None, seed.settings())
-    return {"presets": prompts.list_mode_presets(code), "language": code}
+    return {"presets": prompts.list_mode_presets(code, include_project=include_project), "language": code}
 
 
 @router.put("/settings")
@@ -418,37 +418,69 @@ async def post_code_check(body: CodeCheckIn):
     )
 
 
-# ---------------------------------------------------------------- 本地项目工作区（边做边教）
+# ---------------------------------------------------------------- 本地项目工作区（单会话工程项目模式物理隔离）
 class ProjectBindIn(BaseModel):
+    session_id: str | None = None
     root_path: str | None = None
-    teach_mode: str = "co_build"
+    teach_mode: str | None = None
     name: str = ""
+    enable_project_mode: bool = False
+    mounted_files: list[str] | None = None
+    approval_tier: str | None = None
 
 
 class ProjectImportIn(BaseModel):
+    session_id: str | None = None
     project_name: str = "uploaded_project"
     teach_mode: str = "co_build"
+    enable_project_mode: bool = False
     files: list[dict]
 
 
 @router.get("/project")
-def get_active_project_status():
-    return project_workspace.get_project_status()
+def get_active_project_status(session_id: str | None = None):
+    return project_workspace.get_project_status(session_id=session_id)
 
 
 @router.put("/project")
 def bind_or_update_project(body: ProjectBindIn):
+    if not (body.session_id or "").strip():
+        raise HTTPException(400, "项目目录绑定必须指定单次工程项目模式会话 session_id，禁止全局共享绑定。")
     try:
         if body.root_path and body.root_path.strip():
-            return project_workspace.bind_project(body.root_path, teach_mode=body.teach_mode, name=body.name)
-        return project_workspace.update_teach_mode(body.teach_mode)
+            status = project_workspace.bind_project(
+                body.root_path,
+                teach_mode=body.teach_mode or "co_build",
+                name=body.name,
+                session_id=body.session_id,
+                enable_project_mode=bool(body.enable_project_mode),
+                mounted_files=body.mounted_files,
+            )
+            if body.approval_tier is not None:
+                return project_workspace.update_session_project(body.session_id, approval_tier=body.approval_tier)
+            return status
+        return project_workspace.update_session_project(
+            body.session_id,
+            teach_mode=body.teach_mode,
+            mounted_files=body.mounted_files,
+            approval_tier=body.approval_tier,
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
 
 
 @router.delete("/project")
-def unbind_active_project():
-    return project_workspace.unbind_project()
+def unbind_active_project(session_id: str | None = None):
+    if not (session_id or "").strip():
+        raise HTTPException(400, "断开项目绑定必须指定 session_id。")
+    try:
+        return project_workspace.unbind_project(session_id=session_id)
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @router.post("/project/pick")
@@ -468,28 +500,48 @@ async def pick_local_project_folder(request: Request):
 
 @router.post("/project/import")
 def import_project_folder(body: ProjectImportIn):
+    if not (body.session_id or "").strip():
+        raise HTTPException(400, "导入项目文件夹必须指定单次工程项目模式会话 session_id。")
     try:
         return project_workspace.import_uploaded_project_files(
             body.project_name,
             body.files,
             teach_mode=body.teach_mode,
+            session_id=body.session_id,
+            enable_project_mode=bool(body.enable_project_mode),
         )
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
 
 
 @router.get("/project/tree")
-def get_project_tree(subdir: str = "", q: str = "", max_files: int = 300):
+def get_project_tree(session_id: str | None = None, subdir: str = "", q: str = "", max_files: int = 300):
+    if not (session_id or "").strip():
+        raise HTTPException(400, "查看项目目录必须指定工程项目模式会话 session_id。")
     try:
-        return project_workspace.list_project_files(subdir=subdir, query=q, max_files=max_files)
+        return project_workspace.list_project_files(subdir=subdir, query=q, max_files=max_files, session_id=session_id)
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
 
 
 @router.get("/project/file")
-def get_project_file(path: str, start_line: int = 1, end_line: int | None = None):
+def get_project_file(path: str, session_id: str | None = None, start_line: int = 1, end_line: int | None = None):
+    if not (session_id or "").strip():
+        raise HTTPException(400, "读取项目文件必须指定工程项目模式会话 session_id。")
     try:
-        return project_workspace.read_project_file(path, start_line=start_line, end_line=end_line, with_line_numbers=True)
+        return project_workspace.read_project_file(
+            path,
+            start_line=start_line,
+            end_line=end_line,
+            with_line_numbers=True,
+            session_id=session_id,
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
     except FileNotFoundError as e:
         raise HTTPException(404, str(e)) from e
     except ValueError as e:
@@ -497,8 +549,12 @@ def get_project_file(path: str, start_line: int = 1, end_line: int | None = None
 
 
 @router.get("/project/search")
-def search_project_code(q: str, subdir: str = "", regex: bool = False):
+def search_project_code(q: str, session_id: str | None = None, subdir: str = "", regex: bool = False):
+    if not (session_id or "").strip():
+        raise HTTPException(400, "检索项目代码必须指定工程项目模式会话 session_id。")
     try:
-        return project_workspace.search_project(query=q, subdir=subdir, is_regex=regex)
+        return project_workspace.search_project(query=q, subdir=subdir, is_regex=regex, session_id=session_id)
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
     except ValueError as e:
         raise HTTPException(400, str(e)) from e

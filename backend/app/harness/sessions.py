@@ -57,7 +57,7 @@ def _decode(row: dict | None) -> dict | None:
 def _dedupe_title(raw_title: str) -> str:
     """新建会话时若与现有未归档会话重名（排除通用占位名），自动追加 (2)/(3) 区分。"""
     t = (raw_title or "").strip()
-    if not t or t in ("新对话", "新的学习", "学习会话", "导师会话", "费曼会话", "出题会话", "精读会话"):
+    if not t or t in ("新对话", "新的学习", "学习会话", "导师会话", "费曼会话", "出题会话", "精读会话", "工程项目对话"):
         return t
     existing = {str(r["title"] or "").strip() for r in db.q("SELECT title FROM sessions WHERE archived=0")}
     if t not in existing:
@@ -103,10 +103,21 @@ def create_session(title: str | None = None, mode: str = "chat", persona_id: str
             return {**hit, "reused": True}
     sid = db.new_id()
     t = db.now()
-    final_title = _dedupe_title(title) if title else ("新的学习" if mode != "chat" else "新对话")
+    eff_settings = dict(settings or {})
+    if mode == "project":
+        eff_settings["project_mode"] = True
+        eff_settings.setdefault("project_approval_tier", "ask")
+    else:
+        eff_settings.pop("project_mode", None)
+        eff_settings.pop("project_root", None)
+        eff_settings.pop("project_workspace", None)
+        eff_settings.pop("project_mounted_files", None)
+        eff_settings.pop("project_approval_tier", None)
+    default_title = "工程项目对话" if mode == "project" else ("新的学习" if mode != "chat" else "新对话")
+    final_title = _dedupe_title(title) if title else default_title
     db.insert("sessions", {"id": sid, "title": final_title, "mode": mode,
                            "persona_id": persona_id, "model_id": model_id, "memory_strategy": memory_strategy,
-                           "kb_ids": config.dumps(kb_ids or []), "topic": topic, "settings": config.dumps(settings or {}),
+                           "kb_ids": config.dumps(kb_ids or []), "topic": topic, "settings": config.dumps(eff_settings),
                            "created": t, "updated": t, "meta": "{}"})
     return get_session(sid)
 
@@ -154,6 +165,21 @@ def update_session(sid: str, fields: dict) -> dict:
     old_mode = str(cur.get("mode") or "chat").strip().lower()
     new_mode = str(f.get("mode") or "").strip().lower() if "mode" in f else ""
     if new_mode and new_mode != old_mode:
+        cur_settings = config.loads(f["settings"], {}) if "settings" in f else dict(cur.get("settings") or {})
+        if new_mode == "project":
+            cur_settings["project_mode"] = True
+            cur_settings.setdefault("project_approval_tier", "ask")
+            f["settings"] = config.dumps(cur_settings)
+        else:
+            if old_mode == "project" or cur_settings.get("project_mode") or cur_settings.get("project_approval_tier") == "allow_session":
+                cur_settings["project_mode"] = False
+                cur_settings["project_approval_tier"] = "ask"
+                f["settings"] = config.dumps(cur_settings)
+            try:
+                from . import permissions
+                permissions.clear_session_grants(sid)
+            except Exception:  # noqa: BLE001
+                pass
         has_msgs = bool(db.q1("SELECT 1 FROM messages WHERE session_id=? AND role IN ('user','assistant') LIMIT 1", (sid,)))
         if has_msgs:
             prev_pending = cur_meta.get("pending_mode_switch")
@@ -400,14 +426,23 @@ def fork_session(
     src = get_session(sid)
     if not src:
         raise ValueError("源会话不存在")
+    fork_mode = mode or src["mode"]
+    fork_settings = dict(src.get("settings") or {})
+    # 绝不将源会话的本场免重复确认权限泄漏给分叉子会话
+    fork_settings["project_approval_tier"] = "ask"
+    if fork_mode != "project":
+        fork_settings.pop("project_mode", None)
+        fork_settings.pop("project_root", None)
+        fork_settings.pop("project_workspace", None)
+        fork_settings.pop("project_mounted_files", None)
     new_sess = create_session(
         title=title or f"{src['title']} · 分支",
-        mode=mode or src["mode"],
+        mode=fork_mode,
         persona_id=persona_id or src.get("persona_id"),
         model_id=model_id or src.get("model_id"),
         memory_strategy=memory_strategy or src.get("memory_strategy"),
         kb_ids=list(src.get("kb_ids") or []),
-        settings=dict(src.get("settings") or {}),
+        settings=fork_settings,
         topic=src.get("topic"),
     )
     all_msgs = list_messages(sid, include_hidden=True)

@@ -46,17 +46,28 @@ def cancel(run_id: str) -> bool:
     st.cancelled = True
     for f in st.approvals.values():
         if not f.done():
-            f.set_result(False)
+            f.set_result("reject")
     return True
 
 
-def approve(run_id: str, call_id: str, allow: bool) -> bool:
+def _normalize_approval_decision(allow: bool = True, decision: str | None = None) -> str:
+    raw = str(decision or "").strip().lower()
+    if raw == "allow_session":
+        return "allow_session"
+    if raw in ("approve_once", "allow", "approve"):
+        return "approve_once"
+    if raw in ("reject", "deny"):
+        return "reject"
+    return "approve_once" if bool(allow) else "reject"
+
+
+def approve(run_id: str, call_id: str, allow: bool = True, decision: str | None = None) -> bool:
     st = RUNS.get(run_id)
     if not st or call_id not in st.approvals:
         return False
     f = st.approvals[call_id]
     if not f.done():
-        f.set_result(bool(allow))
+        f.set_result(_normalize_approval_decision(allow=allow, decision=decision))
     return True
 
 
@@ -1750,13 +1761,13 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         if turn_skills_block:
             dynamic = turn_skills_block + dynamic
 
-        # 若用户已关联本地项目文件夹，自动注入项目结构与「边做边教」规范，并将项目读写工具提升为热工具
+        # 仅在当前会话显式开启「工程项目模式」且绑定有效本地目录时注入项目上下文与工程工具（单会话物理隔离）
         active_proj = None
         try:
             from . import project_workspace as _pw
-            active_proj = _pw.get_active_project()
+            active_proj = _pw.get_active_project(session_id)
             if active_proj:
-                proj_block = _pw.build_project_context_block()
+                proj_block = _pw.build_project_context_block(session_id)
                 if proj_block:
                     dynamic = proj_block + dynamic
         except Exception:  # noqa: BLE001
@@ -2099,10 +2110,16 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
 
                 call = item["call"]
                 dup_cnt = item["dup_cnt"]
-                policy = item["policy"]
-                deny_reason = item["deny_reason"]
+                # 串行执行前即时重算策略，确保前序 allow_session 立即生效且不可绕过的安全硬墙仍逐次校验
+                if call.name in memory_tool_names:
+                    policy, deny_reason = tools.get_effective_policy(call.name, mode=mode, args=call.arguments, session_id=session_id)
+                    if policy != "deny":
+                        policy, deny_reason = "auto", None
+                else:
+                    policy, deny_reason = tools.get_effective_policy(call.name, mode=mode, args=call.arguments, session_id=session_id)
                 yield {"type": "tool_call", "id": call.id, "name": call.name, "args": call.arguments, "policy": policy}
                 result = None
+                preview_payload: dict[str, Any] | None = None
                 if dup_cnt >= 3:
                     result = (
                         f"[循环检测提示：你已使用完全相同的参数连续调用 `{call.name}` {dup_cnt} 次。"
@@ -2112,15 +2129,60 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 elif policy == "deny":
                     result = deny_reason or "该工具已被用户策略禁止。"
                 elif policy == "ask":
-                    fut = asyncio.get_event_loop().create_future()
-                    st.approvals[call.id] = fut
-                    yield {"type": "permission", "id": call.id, "name": call.name, "args": call.arguments}
-                    try:
-                        ok = await asyncio.wait_for(fut, timeout=300)
-                    except asyncio.TimeoutError:
-                        ok = False
-                    if not ok:
-                        result = "用户拒绝了这次工具调用。"
+                    from . import permissions as _perms, project_workspace as _pw
+                    if _perms.is_project_edit_tool(call.name):
+                        try:
+                            c_args = call.arguments or {}
+                            preview_payload = _pw.preview_project_edit(
+                                str(c_args.get("path") or ""),
+                                content=c_args.get("content"),
+                                target=c_args.get("target"),
+                                replacement=c_args.get("replacement"),
+                                reason=str(c_args.get("reason") or ""),
+                                session_id=session_id,
+                            )
+                        except PermissionError as pe:
+                            result = f"[权限拦截] {pe}"
+                        except (ValueError, FileNotFoundError) as ve:
+                            result = f"工具执行出错：{ve}"
+                    if result is None:
+                        fut = asyncio.get_event_loop().create_future()
+                        st.approvals[call.id] = fut
+                        perm_ev: dict[str, Any] = {
+                            "type": "permission",
+                            "id": call.id,
+                            "run_id": run_id,
+                            "session_id": session_id,
+                            "name": call.name,
+                            "args": call.arguments,
+                            "decisions": ["approve_once", "allow_session", "reject"],
+                        }
+                        if preview_payload is not None:
+                            perm_ev["preview"] = preview_payload
+                            perm_ev["reason"] = preview_payload.get("reason") or ""
+                        yield perm_ev
+                        try:
+                            raw_dec = await asyncio.wait_for(fut, timeout=300)
+                        except asyncio.TimeoutError:
+                            raw_dec = "reject"
+                        finally:
+                            st.approvals.pop(call.id, None)
+                        dec = (
+                            raw_dec
+                            if isinstance(raw_dec, str)
+                            else ("approve_once" if bool(raw_dec) else "reject")
+                        )
+                        if dec == "reject":
+                            result = "用户拒绝了这次工具调用，目标文件保持零改动。"
+                        elif dec == "allow_session":
+                            _perms.grant_session(session_id, f"{call.name}(*)")
+                            if _perms.is_project_edit_tool(call.name):
+                                _pw.set_session_approval_tier(session_id, "allow_session")
+                                yield {
+                                    "type": "project_approval_tier",
+                                    "session_id": session_id,
+                                    "tier": "allow_session",
+                                }
                 if result is None:
                     bctx = hooks.HookContext("before_tool", session, run_id, tool={"name": call.name, "args": call.arguments})
                     for ev in await hooks.run("before_tool", bctx):
@@ -2129,7 +2191,16 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                         result = f"工具调用被钩子拦截：{bctx.veto}"
                     else:
                         t0 = time.perf_counter()
-                        result = await tools.execute(call.name, call.arguments, tctx)
+                        if preview_payload is not None:
+                            tctx.extra["expected_project_edit"] = {
+                                "path": preview_payload.get("path"),
+                                "before_sha256": preview_payload.get("before_sha256"),
+                                "created": bool(preview_payload.get("created")),
+                            }
+                        try:
+                            result = await tools.execute(call.name, call.arguments, tctx)
+                        finally:
+                            tctx.extra.pop("expected_project_edit", None)
                         # 记录本轮工具触及的概念名（供结束时零成本联动今日计划与学习路径）
                         if call.name in ("get_concept", "create_quiz", "learning_path", "get_wrong_questions", "expand_neighbors"):
                             c_arg = str((call.arguments or {}).get("concept") or (call.arguments or {}).get("name") or (call.arguments or {}).get("target") or "").strip()
