@@ -3,7 +3,7 @@ import { api, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.
 import { t } from './i18n.js?v=84';
 import { autoDiscoverAndSyncLan, getPendingSyncConflicts } from './sync_manager.js?v=84';
 import { listDirectModels, listDirectProviders, buildAdhocSessionModel, getActiveDirectModel, hasConfiguredDirectModel, streamDirectChatTurn, DIRECT_BUILTIN_SKILLS, loadLocalLearnRules, saveLocalLearnRules, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
-import { MATH_META, CHEV_SVG, esc, toast, openPopover, closePopover, openModal, mountEpicycleSpinner, renderStatusMark } from './ui.js?v=84';
+import { MATH_META, CHEV_SVG, esc, toast, playSoundCue, openPopover, closePopover, openModal, mountEpicycleSpinner, renderStatusMark } from './ui.js?v=84';
 import { renderMarkdown, renderInlineMath, hydrateInteractiveBlocks, extractThinkingSegments } from './markdown.js?v=84';
 import { DailyHomeController } from './daily_home.js?v=84';
 import { openGoalPlannerModal } from './onboarding_goals.js?v=84';
@@ -2063,7 +2063,7 @@ export class ChatController {
       <button type="button" class="scroll-bottom-pill ${st.userScrolledUp ? '' : 'hidden'}" id="scrollBottomBtn-${slotIdx}">
        ${ICONS.down}<span>回到最新生成</span>
       </button>
-      <div class="slash-popup" id="slash-${slotIdx}" style="display:none"></div>
+      <div class="slash-popup hidden" id="slash-${slotIdx}"></div>
 
       <!-- 模型与快捷技能条：模型胶囊、一键分步白板、专项技能速选、解题分支与模式/资料胶囊 -->
       ${(() => {
@@ -2126,7 +2126,7 @@ export class ChatController {
       <div class="composer-box" id="cbox-${slotIdx}">
        <div class="composer-att-strip" id="att-strip-${slotIdx}"></div>
        <div class="composer-quote-bar hidden" id="quote-strip-${slotIdx}"></div>
-       <textarea id="input-${slotIdx}" rows="1" enterkeyhint="send" placeholder="${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '问个问题、拍道题，或者贴段代码…' : '输入问题、题目或代码…'}">${esc(this._getComposerDraft(sid))}</textarea>
+       <textarea id="input-${slotIdx}" rows="1" enterkeyhint="${this.app?.interactionPrefs?.send_on_enter !== false ? 'send' : 'enter'}" placeholder="${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '问个问题、拍道题，或者贴段代码…' : '输入问题、题目或代码…'}">${esc(this._getComposerDraft(sid))}</textarea>
        <div class="composer-foot">
         <div class="composer-upload-btns">
          <input type="file" id="photo-inp-${slotIdx}" accept="image/*" capture="environment" style="display:none" multiple>
@@ -2134,7 +2134,7 @@ export class ChatController {
          <button type="button" class="composer-plus-btn" id="btnComposerPlus-${slotIdx}" data-composer-plus="${slotIdx}" title="上传文件/图片、切换对话模式、挂载知识库与教学调节" aria-label="更多输入与模式选项">
           <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 3.5v11M3.5 9h11"/></svg>
          </button>
-         <span class="tiny hide-on-mobile" style="margin-left:4px">按 Enter 发送，Shift+Enter 换行</span>
+         <span class="tiny hide-on-mobile composer-enter-hint" style="margin-left:4px">${this.app?.interactionPrefs?.send_on_enter !== false ? '按 Enter 发送，Shift+Enter 换行' : 'Enter 换行，Ctrl/Cmd+Enter 发送'}</span>
         </div>
         <div class="composer-foot-right">
          ${this.renderContextRingButtonHTML(sid, slotIdx)}
@@ -4149,6 +4149,7 @@ export class ChatController {
    this._renderQuoteStrip(sid, this.slotOf(sid));
   }
   if (!text && !images.length && !attachments.length) return;
+  playSoundCue('send');
   st.pendingUploads = [];
   const logicParentId = st.logicChain?.focus_node_id || undefined;
   await this.streamTurn(sid, `/api/chat/sessions/${sid}/send`, {
@@ -4226,6 +4227,10 @@ export class ChatController {
   }
   const st = this.slotState(sid);
   if (st.streaming) return;
+  const prevLastAiId = [...(st.messages || [])].reverse().find((m) => m.role === 'assistant')?.id || null;
+  const prevLogicNodeCount = (st.logicChain?.nodes || []).filter((n) => n && n.stage !== 'session_branch').length;
+  let turnSucceeded = false;
+  let streamHadCancelOrErr = false;
   const ctrl = new AbortController();
   st.userScrolledUp = false;
   st.streaming = {
@@ -4477,6 +4482,7 @@ export class ChatController {
      } else if (type === 'notice') {
       if (ev.message) toast(String(ev.message), '◎', 3800);
      } else if (type === 'cancelled') {
+      streamHadCancelOrErr = true;
       const stg = document.getElementById(`stream-stage-${slotIdx}`);
       if (stg) stg.textContent = '已停止生成';
       toast('已停止本轮回答生成', '◎', 2400);
@@ -4503,6 +4509,7 @@ export class ChatController {
       }
       this.renderSidebarSessions();
      } else if (type === 'error') {
+      streamHadCancelOrErr = true;
       const raw = String(ev.message || '生成出错');
       const readable = raw.includes('ConnectError')
        ? '无法连接到当前模型服务，请检查网络与模型密钥设置后重试。'
@@ -4577,8 +4584,10 @@ export class ChatController {
      }
      st._cachedHistChars = undefined;
      this._saveLocalSessionState(sid);
+     turnSucceeded = !streamHadCancelOrErr;
     } else {
      await api.streamSSE(endpoint, payload, handleSseEvent, ctrl.signal);
+     turnSucceeded = !streamHadCancelOrErr;
     }
    } catch (err) {
     if (err.name !== 'AbortError') {
@@ -4616,6 +4625,7 @@ export class ChatController {
        });
        st._cachedHistChars = undefined;
        this._saveLocalSessionState(sid);
+       turnSucceeded = !streamHadCancelOrErr;
        return;
       } catch (fbErr) {
        err = fbErr;
@@ -4644,8 +4654,56 @@ export class ChatController {
      this._saveLocalSessionState(sid);
     }
     this.maybeAutoTriggerCodePractice(sid);
+    if (turnSucceeded) {
+     this.maybeAutoOpenInspector(sid, { prevLastAiId, prevLogicNodeCount });
+     playSoundCue('receive');
+    }
     this.render();
    }
+ }
+
+ maybeAutoOpenInspector(sid, { prevLastAiId = null, prevLogicNodeCount = 0 } = {}) {
+  if (this.app?.interactionPrefs?.auto_open_inspector === false) return false;
+  const st = this.slotState(sid);
+  if (!st || !Array.isArray(st.messages) || !st.messages.length) return false;
+  const lastAi = [...st.messages].reverse().find((m) => m.role === 'assistant' && String(m.content || '').trim());
+  if (!lastAi) return false;
+  if (prevLastAiId && lastAi.id && lastAi.id === prevLastAiId) return false;
+  const sources = Array.isArray(lastAi.meta?.sources) ? lastAi.meta.sources : [];
+  const logicNodes = (st.logicChain?.nodes || []).filter((n) => n && n.stage !== 'session_branch');
+  const hasNewLogic = prevLastAiId ? logicNodes.length > prevLogicNodeCount : logicNodes.length > 0;
+  const hasVisualBlock = /```(?:stepboard|whiteboard|mermaid|svg)/i.test(String(lastAi.content || ''));
+  if (!sources.length && !hasNewLogic && !hasVisualBlock) return false;
+  this.inspectorOpen = true;
+  this.inspectorDesktopCollapsed = false;
+  this.inspectorMobileCollapsed = false;
+  this._inspUserExpanded = true;
+  if (sources.length && !hasNewLogic && !hasVisualBlock) {
+   this.inspectorTab = 'sources';
+  } else if (this.inspectorTab !== 'code') {
+   this.inspectorTab = 'logic';
+  }
+  return true;
+ }
+
+ onInteractionPrefsChanged(next = {}) {
+  if (next.slash_autocomplete === false) {
+   this.root?.querySelectorAll('.slash-popup').forEach((el) => el.classList.add('hidden'));
+  }
+  if (typeof next.send_on_enter === 'boolean') {
+   const enterHint = next.send_on_enter ? '按 Enter 发送，Shift+Enter 换行' : 'Enter 换行，Ctrl/Cmd+Enter 发送';
+   this.root?.querySelectorAll('textarea[id^="input-"]').forEach((ta) => {
+    ta.setAttribute('enterkeyhint', next.send_on_enter ? 'send' : 'enter');
+   });
+   this.root?.querySelectorAll('.composer-enter-hint').forEach((el) => {
+    el.textContent = enterHint;
+   });
+  }
+  if (next.auto_open_inspector === false && !this._inspUserManualOpen && this.inspectorOpen) {
+   this.inspectorOpen = false;
+   this.inspectorDesktopCollapsed = true;
+   if (this.app?.currentView === 'chat') this.render();
+  }
  }
 
  /* ==================== 统一代码练习器：一面一题翻页 + 题库共享 + 对话写码节点自动弹出 ==================== */
@@ -4763,8 +4821,10 @@ export class ChatController {
   this.root.querySelector('#btnToggleCodeWs')?.addEventListener('click', () => {
    if (this.inspectorOpen && this.inspectorTab === 'code') {
     this.inspectorOpen = false;
+    this._inspUserManualOpen = false;
     this.render();
    } else {
+    this._inspUserManualOpen = true;
     this.openCodePracticeDeck();
    }
   });
@@ -4772,10 +4832,12 @@ export class ChatController {
   this.root.querySelector('#btnToggleInsp')?.addEventListener('click', () => {
    if (this.inspectorOpen && this.inspectorTab === 'logic' && !this.inspectorDesktopCollapsed) {
     this.inspectorOpen = false;
+    this._inspUserManualOpen = false;
    } else {
     this.inspectorOpen = true;
     this.inspectorDesktopCollapsed = false;
     this._inspUserExpanded = true;
+    this._inspUserManualOpen = true;
     this.inspectorTab = 'logic';
    }
    this.render();
@@ -5537,11 +5599,12 @@ export class ChatController {
     this.updateComposerContextRing(liveSid, slot);
     this.scheduleDraftKbRecommend(liveSid, slot, input.value);
     const val = input.value;
-    if (val.startsWith('/') && !val.includes(' ')) {
+    const slashEnabled = this.app?.interactionPrefs?.slash_autocomplete !== false;
+    if (slashEnabled && val.startsWith('/') && !val.includes(' ')) {
      const q = val.toLowerCase();
      const matched = this.meta.commands.filter((c) => (c.command || '').toLowerCase().startsWith(q));
      if (matched.length) {
-      slashEl.style.display = 'block';
+      slashEl?.classList.remove('hidden');
       slashEl.innerHTML = matched
        .map(
         (c) => `<button type="button" class="pop-item" data-cmd="${esc(c.command)}">
@@ -5554,19 +5617,33 @@ export class ChatController {
        cb.onclick = () => {
         input.value = `${cb.dataset.cmd} `;
         this._setComposerDraft(liveSid, input.value);
-        slashEl.style.display = 'none';
+        slashEl?.classList.add('hidden');
         input.focus();
        };
       });
       return;
      }
     }
-    slashEl.style.display = 'none';
+    slashEl?.classList.add('hidden');
+   });
+
+   let imeComposing = false;
+   let imeEndedAt = 0;
+   input?.addEventListener('compositionstart', () => {
+    imeComposing = true;
+   });
+   input?.addEventListener('compositionend', () => {
+    imeComposing = false;
+    imeEndedAt = Date.now();
    });
 
    input?.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return; // 输入法选词中：回车只确认候选词，不发送
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.isComposing || imeComposing || e.keyCode === 229 || Date.now() - imeEndedAt < 40) return; // 输入法选词中：回车只确认候选词，不发送
+    if (e.key !== 'Enter') return;
+    const sendOnEnter = this.app?.interactionPrefs?.send_on_enter !== false;
+    const ctrlOrMeta = Boolean(e.ctrlKey || e.metaKey);
+    const shouldSend = sendOnEnter ? !e.shiftKey : ctrlOrMeta;
+    if (shouldSend) {
      e.preventDefault();
      const liveSid = s?.id || sid;
      const txt = input.value.trim();
@@ -5574,7 +5651,7 @@ export class ChatController {
      if (txt || hasUp) {
       input.value = '';
       this._setComposerDraft(liveSid, '');
-      slashEl.style.display = 'none';
+      slashEl?.classList.add('hidden');
       this.clearDraftKbRecommend(slot);
       this.sendMessage(liveSid, txt);
      }

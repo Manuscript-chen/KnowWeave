@@ -96,13 +96,28 @@
     --font-sans: "KW Sans Latin", "Inter", "HarmonyOS Sans SC", "MiSans", "OPPO Sans", "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI", sans-serif;
     --font-serif: "KW Editorial Latin", "KW Serif SC", "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "NSimSun", Georgia, "Times New Roman", serif;
     --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    --font-size-body: 15px;
     --fs-xs: 12px;
     --fs-sm: 13px;
-    --fs-base: 14.5px;
+    --fs-base: var(--font-size-body, 15px);
     --fs-md: 16px;
     --fs-lg: 19px;
     --fs-xl: 24px;
     --math-scale: 1.04;
+
+    /* Density spacing tokens (comfortable default; overridden by html[data-density="compact"|"spacious"]) */
+    --density-card-py: 16px;
+    --density-card-px: 18px;
+    --density-card-py-mob: 12px;
+    --density-card-px-mob: 13px;
+    --density-nav-h: 34px;
+    --density-nav-px: 10px;
+    --density-msg-gap: 16px;
+    --density-msg-py: 12px;
+    --density-msg-px: 18px;
+    --density-row-py: 9px;
+    --density-row-px: 14px;
+    --density-stack-gap: 13px;
 
     /* Canonical monotonic z-index scale (--z-drawer-backdrop < --z-drawer < --z-modal) */
     --z-base: 1;
@@ -158,6 +173,46 @@
     --vsc-builtin: #82AAFF;
 
     color-scheme: light;
+  }
+
+  /* Density tiers: compact / comfortable / spacious (pure spacing scale, orthogonal to font_size) */
+  html[data-density="compact"] {
+    --space-xs: 3px;
+    --space-sm: 6px;
+    --space-md: 9px;
+    --space-lg: 12px;
+    --space-xl: 18px;
+    --density-card-py: 10px;
+    --density-card-px: 13px;
+    --density-card-py-mob: 8px;
+    --density-card-px-mob: 10px;
+    --density-nav-h: 29px;
+    --density-nav-px: 8px;
+    --density-msg-gap: 10px;
+    --density-msg-py: 8px;
+    --density-msg-px: 14px;
+    --density-row-py: 6px;
+    --density-row-px: 11px;
+    --density-stack-gap: 8px;
+  }
+  html[data-density="spacious"] {
+    --space-xs: 5px;
+    --space-sm: 10px;
+    --space-md: 15px;
+    --space-lg: 20px;
+    --space-xl: 30px;
+    --density-card-py: 22px;
+    --density-card-px: 24px;
+    --density-card-py-mob: 16px;
+    --density-card-px-mob: 16px;
+    --density-nav-h: 40px;
+    --density-nav-px: 12px;
+    --density-msg-gap: 24px;
+    --density-msg-py: 16px;
+    --density-msg-px: 22px;
+    --density-row-py: 13px;
+    --density-row-px: 18px;
+    --density-stack-gap: 18px;
   }
 
   /* Motion tiers: 0 off / 1 gentle / 2 standard flow / 3 follow pointer */

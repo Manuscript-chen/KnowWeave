@@ -1,6 +1,6 @@
 /* 工坊子模块：Harness 扩展与知识库面板（插件 / 工具试运行 / 技能 / 人格 / 模板 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG） */
 import { api, isMobileUnconfigured } from './api.js?v=84';
-import { t } from './i18n.js?v=84';
+import { t, getUiLang } from './i18n.js?v=84';
 import { esc, toast, openModal, enhanceSelects } from './ui.js?v=84';
 import { renderMarkdown } from './markdown.js?v=84';
 import { MEM_PLAIN_LABELS } from './chat_view.js?v=84';
@@ -1023,6 +1023,7 @@ class _StudioHarnessPanel {
   };
   const curProto = protoInfo?.current || 'hybrid_bc';
   const protoModes = Array.isArray(protoInfo?.modes) ? protoInfo.modes : [];
+  const isEnLang = getUiLang() === 'en';
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:14px;flex-wrap:wrap;gap:10px">
     <div>
@@ -1036,23 +1037,28 @@ class _StudioHarnessPanel {
     <button type="button" class="btn primary" id="btnNewSkill">+ 新建技能</button>
    </div>
 
-   <div class="card" style="margin-bottom:14px;padding:12px 14px" id="harnessProtocolCard">
-    <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-     <b>技能与工具挂载模式</b>
-     <span class="chip accent" id="curHarnessProtoChip">${esc((protoModes.find((m) => m.id === curProto) || {}).short || curProto)}</span>
+   <details class="kw-set-fold kw-dev-lab-fold" id="kwProtocolDevLabFold" style="margin-bottom:14px">
+    <summary>${isEnLang ? 'Developer Lab: Skill & Tool Mounting Protocol' : '开发者实验室：技能与工具挂载协议（A/B/C 工程模式）'}</summary>
+    <div class="kw-dev-lab-body">
+     <div class="card" style="padding:12px 14px" id="harnessProtocolCard">
+      <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
+       <b>技能与工具挂载模式</b>
+       <span class="chip accent" id="curHarnessProtoChip">${esc((protoModes.find((m) => m.id === curProto) || {}).short || curProto)}</span>
+      </div>
+      <div class="grid-2" id="harnessProtocolGrid" style="gap:8px">
+       ${protoModes
+        .map(
+         (pm) => `
+        <button type="button" class="card ${pm.id === curProto ? 'is-proto-on' : ''}" data-set-proto="${esc(pm.id)}" title="${esc(pm.id)}" style="padding:9px 11px;text-align:left;cursor:pointer;border-color:${pm.id === curProto ? 'var(--accent)' : 'var(--line)'};background:${pm.id === curProto ? 'var(--accent-soft)' : 'var(--bg-subtle)'}">
+         <div style="font-size:12.6px;font-weight:600;color:${pm.id === curProto ? 'var(--accent)' : 'var(--ink)'}">${esc(pm.label)}</div>
+         <div class="tiny" style="margin-top:3px;line-height:1.45">${esc(pm.desc || '')}</div>
+        </button>`
+        )
+        .join('')}
+      </div>
+     </div>
     </div>
-    <div class="grid-2" id="harnessProtocolGrid" style="gap:8px">
-     ${protoModes
-      .map(
-       (pm) => `
-      <button type="button" class="card ${pm.id === curProto ? 'is-proto-on' : ''}" data-set-proto="${esc(pm.id)}" title="${esc(pm.id)}" style="padding:9px 11px;text-align:left;cursor:pointer;border-color:${pm.id === curProto ? 'var(--accent)' : 'var(--line)'};background:${pm.id === curProto ? 'var(--accent-soft)' : 'var(--bg-subtle)'}">
-       <div style="font-size:12.6px;font-weight:600;color:${pm.id === curProto ? 'var(--accent)' : 'var(--ink)'}">${esc(pm.label)}</div>
-       <div class="tiny" style="margin-top:3px;line-height:1.45">${esc(pm.desc || '')}</div>
-      </button>`
-      )
-      .join('')}
-    </div>
-   </div>
+   </details>
 
    <div class="card" style="margin-bottom:16px">
     <b style="display:block;margin-bottom:8px">语境触发检测</b>
@@ -1590,28 +1596,10 @@ class _StudioHarnessPanel {
   const today = usage?.today || {};
   const fmtUsd = (n) => `$${Number(n || 0).toFixed(4)}`;
   box.innerHTML = `
-   <div class="tiny">对话记忆容量、费用透明与防讲偏护栏</div>
-   <h2 style="margin:4px 0 18px">每次带多少资料聊、费用预算防护与防跑偏</h2>
-   <div class="grid-2" style="margin-bottom:14px">
-    <div class="card" style="display:grid;gap:12px">
-     <b>上下文筛选与压缩流水线</b>
-     <div class="row-between"><span class="tiny">单轮输入总预算（字数/词元）</span><input class="input mono" type="number" id="hsBudget" value="${hs.context_budget}" style="width:120px"></div>
-     <div class="row-between"><span class="tiny">单轮最大工具循环步数</span><input class="input mono" type="number" id="hsSteps" value="${hs.max_steps}" style="width:120px"></div>
-     <label class="switch"><input type="checkbox" id="hsFilter" ${hs.ai_filter ? 'checked' : ''}><span class="track"></span><span>启用 AI 0–3 分精筛丢弃无关候选</span></label>
-     <label class="switch"><input type="checkbox" id="hsCompress" ${hs.ai_compress ? 'checked' : ''}><span class="track"></span><span>启用面向当前问题的定向压缩</span></label>
-     <label class="switch"><input type="checkbox" id="hsVerify" ${hs.verify_answers ? 'checked' : ''}><span class="track"></span><span>回答后逐句执行事后防幻觉核查</span></label>
-    </div>
+   <div class="tiny">费用预算防护与对话护栏</div>
+   <h2 style="margin:4px 0 18px">每日预算熔断与上下文护栏</h2>
 
-    <div class="card" style="display:grid;gap:12px">
-     <b>最近发展区（防讲偏/防过深）与错题穿插</b>
-     <div class="row-between"><span class="tiny">最大拓展关系跳数</span><input class="input mono" type="number" id="extHops" value="${ext.hops ?? 1}" style="width:90px"></div>
-     <div class="row-between"><span class="tiny">每次支线上限</span><input class="input mono" type="number" id="extBranches" value="${ext.branches ?? 2}" style="width:90px"></div>
-     <div class="row-between"><span class="tiny">单次新术语上限</span><input class="input mono" type="number" id="extTerms" value="${ext.new_terms ?? 3}" style="width:90px"></div>
-     <div class="row-between"><span class="tiny">讲解穿插旧错题上限</span><input class="input mono" type="number" id="hsInterleave" value="${hs.interleave_wrong ?? 2}" style="width:90px"></div>
-    </div>
-   </div>
-
-   <div class="card" style="display:grid;gap:12px">
+   <div class="card" style="display:grid;gap:12px;margin-bottom:14px">
     <div class="row-between" style="flex-wrap:wrap;gap:8px">
      <b>模型费用可见性与每日预算熔断</b>
      <span class="chip ${today.bg_throttled ? 'warn' : 'ok'}">${today.bg_throttled ? '已触发今日后台熔断' : '预算正常'}</span>
@@ -1624,8 +1612,32 @@ class _StudioHarnessPanel {
      <div class="row-between"><span class="tiny">每日后台辅助调用上限 (0=不限)</span><input class="input mono" type="number" min="0" id="hsDailyCalls" value="${Number(hs.daily_call_limit || 0)}" style="width:110px"></div>
     </div>
     <label class="switch"><input type="checkbox" id="hsAuxPaid" ${hs.aux_use_paid_model !== false ? 'checked' : ''}><span class="track"></span><span>允许后台辅助任务（自动命名 / 总结 / 概念抽取 / 核查）借用付费主模型</span></label>
-    <div><button type="button" class="btn primary" id="btnSaveHs">保存全部护栏与预算参数</button></div>
+    <div><button type="button" class="btn primary" id="btnSaveHs">保存预算与护栏设置</button></div>
    </div>
+
+   <details class="kw-set-fold kw-dev-lab-fold" id="kwHarnessDevLabFold">
+    <summary>${getUiLang() === 'en' ? 'Developer Lab: Low-Level Context & Harness Parameters' : '开发者实验室：底层上下文与 Harness 工程参数'}</summary>
+    <div class="kw-dev-lab-body">
+     <div class="grid-2">
+      <div class="card" style="display:grid;gap:12px">
+       <b>上下文筛选与压缩流水线</b>
+       <div class="row-between"><span class="tiny">单轮输入总预算（字数/词元）</span><input class="input mono" type="number" id="hsBudget" value="${hs.context_budget}" style="width:120px"></div>
+       <div class="row-between"><span class="tiny">单轮最大工具循环步数</span><input class="input mono" type="number" id="hsSteps" value="${hs.max_steps}" style="width:120px"></div>
+       <label class="switch"><input type="checkbox" id="hsFilter" ${hs.ai_filter ? 'checked' : ''}><span class="track"></span><span>启用 AI 0–3 分精筛丢弃无关候选</span></label>
+       <label class="switch"><input type="checkbox" id="hsCompress" ${hs.ai_compress ? 'checked' : ''}><span class="track"></span><span>启用面向当前问题的定向压缩</span></label>
+       <label class="switch"><input type="checkbox" id="hsVerify" ${hs.verify_answers ? 'checked' : ''}><span class="track"></span><span>回答后逐句执行事后防幻觉核查</span></label>
+      </div>
+
+      <div class="card" style="display:grid;gap:12px">
+       <b>最近发展区（防讲偏/防过深）与错题穿插</b>
+       <div class="row-between"><span class="tiny">最大拓展关系跳数</span><input class="input mono" type="number" id="extHops" value="${ext.hops ?? 1}" style="width:90px"></div>
+       <div class="row-between"><span class="tiny">每次支线上限</span><input class="input mono" type="number" id="extBranches" value="${ext.branches ?? 2}" style="width:90px"></div>
+       <div class="row-between"><span class="tiny">单次新术语上限</span><input class="input mono" type="number" id="extTerms" value="${ext.new_terms ?? 3}" style="width:90px"></div>
+       <div class="row-between"><span class="tiny">讲解穿插旧错题上限</span><input class="input mono" type="number" id="hsInterleave" value="${hs.interleave_wrong ?? 2}" style="width:90px"></div>
+      </div>
+     </div>
+    </div>
+   </details>
   `;
   box.querySelector('#btnSaveHs').onclick = async () => {
    await api.put('/api/harness/settings', {
@@ -1648,89 +1660,111 @@ class _StudioHarnessPanel {
   };
  }
 
- /* ==================== 9. 记忆实验室 Memory Lab (V0–V6) ==================== */
- async renderMemLab(box) {
-  const defaultStrats = Object.entries(MEM_PLAIN_LABELS).map(([id, name]) => ({ id, name }));
-  const [strategies, items, board, evals] = await Promise.all([
-   api.get('/api/memory/strategies').catch(() => defaultStrats),
-   api.get(`/api/memory/${this.memInspectId}/items`).catch(() => []),
-   api.get('/api/memory/lab/scoreboard').catch(() => []),
-   api.get('/api/memory/lab/evals').catch(() => []),
-  ]);
-  const opts = strategies
-   .map((s) => `<option value="${s.id}">${esc(s.id.toUpperCase())} · ${esc(MEM_PLAIN_LABELS[s.id] || s.name)}</option>`)
-   .join('');
-  const latestEval = evals[0]?.result;
+  /* ==================== 9. 长期记忆（日常默认 V6；V0–V5 实验对比收进开发者折叠实验室） ==================== */
+  async renderMemLab(box) {
+   const defaultStrats = Object.entries(MEM_PLAIN_LABELS).map(([id, name]) => ({ id, name }));
+   const inspectStrat = this.memInspectId || 'v6';
+   const [strategies, v6Items, labItems, board, evals] = await Promise.all([
+    api.get('/api/memory/strategies').catch(() => defaultStrats),
+    api.get('/api/memory/v6/items').catch(() => []),
+    inspectStrat === 'v6' ? Promise.resolve(null) : api.get(`/api/memory/${inspectStrat}/items`).catch(() => []),
+    api.get('/api/memory/lab/scoreboard').catch(() => []),
+    api.get('/api/memory/lab/evals').catch(() => []),
+   ]);
+   const opts = strategies
+    .map((s) => `<option value="${s.id}">${esc(s.id.toUpperCase())} · ${esc(MEM_PLAIN_LABELS[s.id] || s.name)}</option>`)
+    .join('');
+   const latestEval = evals[0]?.result;
+   const keepLabOpen = Boolean(this._memDevLabOpen);
+   const renderMemItemsList = (list, targetStrat) =>
+    list.length
+     ? list
+       .map(
+        (it) => `<div style="padding:8px 0;border-bottom:1px dashed var(--line);font-size:13px;display:flex;align-items:flex-start;justify-content:space-between;gap:8px">
+        <div style="min-width:0;flex:1;line-height:1.55"><span class="chip" style="margin-right:4px">${esc(it.kind)}</span>${esc(it.content)}</div>
+        ${
+         it.id
+          ? `<div style="display:flex;gap:4px;flex:none">
+             <button type="button" class="btn sm ghost" data-edit-mem-strat="${esc(targetStrat)}" data-edit-mem-id="${esc(it.id)}" data-edit-mem-txt="${esc(it.content || '')}" title="修改这条记忆">改</button>
+             <button type="button" class="btn sm ghost danger" data-del-mem-strat="${esc(targetStrat)}" data-del-mem-id="${esc(it.id)}" title="删除这条记忆">删</button>
+            </div>`
+          : ''
+        }
+       </div>`
+       )
+       .join('')
+     : `<div class="tiny">当前暂无长期记忆条目</div>`;
 
-  box.innerHTML = `
-   <div class="tiny">长期记忆策略管理与评测</div>
-   <h2 style="margin:4px 0 18px">记忆实验室（V0 至 V6 架构切换与对照评测）</h2>
+   box.innerHTML = `
+    <div class="tiny">长期学习轨迹与独立混合记忆</div>
+    <h2 style="margin:4px 0 16px">长期记忆管理（V6 混合记忆）</h2>
 
-   <div class="card" style="margin-bottom:16px">
-    <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap">
-     <b>A/B 并排对比实验</b>
-     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-      <select class="input" id="cmpA" style="width:200px">${opts}</select>
-      <span class="mono">vs</span>
-      <select class="input" id="cmpB" style="width:200px">${opts}</select>
-     </div>
-    </div>
-    <div style="display:flex;gap:8px;margin-bottom:12px">
-     <input class="input" id="cmpQ" value="我现在会换元积分了吗？傅里叶级数和我学过的什么同属一个思想？">
-     <button type="button" class="btn primary" id="btnRunCompare">对比回答 →</button>
-    </div>
-    <div class="grid-2" id="cmpResultBox"></div>
-   </div>
-
-   <div class="grid-2" style="margin-bottom:16px;align-items:start">
-    <div class="card">
-     <div class="row-between" style="margin-bottom:10px">
-      <b>模拟学生 30 天轨迹自动化评测</b>
-      <button type="button" class="btn sm primary" id="btnRun30dEval">▷ 运行全策略评测</button>
-     </div>
-     <div id="evalTableBox">
-      ${latestEval ? this.evalTableHTML(latestEval) : `<div class="tiny">点击右上角运行 22 事件 × 8 探针自动化基准评测</div>`}
-     </div>
-    </div>
-
-    <div class="card">
-     <div class="row-between" style="margin-bottom:10px">
-      <b>记忆透视与手动修正</b>
-      <select class="input" id="inspMemSel" style="width:170px">
-       ${strategies.map((s) => `<option value="${s.id}" ${s.id === this.memInspectId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
-      </select>
+    <div class="card" style="margin-bottom:14px">
+     <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+      <b>当前记忆条目与手动修正（V6 物理隔离空间）</b>
+      <span class="chip ok">共 ${v6Items.length} 条</span>
      </div>
      <div style="display:flex;gap:6px;margin-bottom:10px">
-      <input class="input" id="manualMemInp" placeholder="手动写入一条测试记忆事实…">
-      <button type="button" class="btn sm" id="btnAddMemItem">写入</button>
+      <input class="input" id="manualMemInp" placeholder="手动写入一条长期学习记忆事实…">
+      <button type="button" class="btn sm primary" id="btnAddMemItem">写入</button>
      </div>
-     <div style="max-height:260px;overflow-y:auto" id="memItemsListBox">
-      ${
-       items.length
-        ? items
-          .map(
-           (it) => `<div style="padding:8px 0;border-bottom:1px dashed var(--line);font-size:13px;display:flex;align-items:flex-start;justify-content:space-between;gap:8px">
-           <div style="min-width:0;flex:1;line-height:1.55"><span class="chip" style="margin-right:4px">${esc(it.kind)}</span>${esc(it.content)}</div>
-           ${
-            it.id
-             ? `<div style="display:flex;gap:4px;flex:none">
-                <button type="button" class="btn sm ghost" data-edit-mem-id="${esc(it.id)}" data-edit-mem-txt="${esc(it.content || '')}" title="修改这条记忆">改</button>
-                <button type="button" class="btn sm ghost danger" data-del-mem-id="${esc(it.id)}" title="删除这条记忆">删</button>
-               </div>`
-             : ''
-           }
-          </div>`
-          )
-          .join('')
-        : `<div class="tiny">该策略当前无存储条目</div>`
-      }
+     <div style="max-height:300px;overflow-y:auto" id="memItemsListBox">
+      ${renderMemItemsList(v6Items, 'v6')}
      </div>
     </div>
-   </div>
-  `;
 
-  box.querySelector('#cmpA').value = 'v1';
-  box.querySelector('#cmpB').value = 'v6';
+    <details class="kw-set-fold kw-dev-lab-fold" id="kwMemDevLabFold"${keepLabOpen ? ' open' : ''}>
+     <summary>${getUiLang() === 'en' ? 'Developer Lab: Experimental Memory Baselines & 30-Day Eval' : '开发者实验室：实验性记忆基线对比与 30 天轨迹评测'}</summary>
+     <div class="kw-dev-lab-body">
+      <div class="card">
+       <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+        <b>A/B 并排对比实验（隔离基线评测）</b>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+         <select class="input" id="cmpA" style="width:200px">${opts}</select>
+         <span class="mono">vs</span>
+         <select class="input" id="cmpB" style="width:200px">${opts}</select>
+        </div>
+       </div>
+       <div style="display:flex;gap:8px;margin-bottom:12px">
+        <input class="input" id="cmpQ" value="我现在会换元积分了吗？傅里叶级数和我学过的什么同属一个思想？">
+        <button type="button" class="btn primary" id="btnRunCompare">对比回答 →</button>
+       </div>
+       <div class="grid-2" id="cmpResultBox"></div>
+      </div>
+
+      <div class="grid-2" style="align-items:start">
+       <div class="card">
+        <div class="row-between" style="margin-bottom:10px">
+         <b>模拟学生 30 天轨迹自动化评测</b>
+         <button type="button" class="btn sm primary" id="btnRun30dEval">▷ 运行全策略评测</button>
+        </div>
+        <div id="evalTableBox">
+         ${latestEval ? this.evalTableHTML(latestEval) : `<div class="tiny">点击右上角运行 22 事件 × 8 探针自动化基准评测</div>`}
+        </div>
+       </div>
+
+       <div class="card">
+        <div class="row-between" style="margin-bottom:10px">
+         <b>实验基线记忆透视</b>
+         <select class="input" id="inspMemSel" style="width:170px">
+          ${strategies.map((s) => `<option value="${s.id}" ${s.id === inspectStrat ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+         </select>
+        </div>
+        <div style="max-height:240px;overflow-y:auto" id="memLabItemsListBox">
+         ${renderMemItemsList(inspectStrat === 'v6' ? v6Items : (labItems || []), inspectStrat)}
+        </div>
+       </div>
+      </div>
+     </div>
+    </details>
+   `;
+
+   box.querySelector('#kwMemDevLabFold')?.addEventListener('toggle', (e) => {
+    this._memDevLabOpen = Boolean(e.currentTarget?.open);
+   });
+
+   box.querySelector('#cmpA').value = 'v1';
+   box.querySelector('#cmpB').value = 'v6';
 
   box.querySelector('#btnRunCompare').onclick = async () => {
    const a = box.querySelector('#cmpA').value;
@@ -1787,63 +1821,66 @@ class _StudioHarnessPanel {
    }
   };
 
-  box.querySelector('#inspMemSel').onchange = async (e) => {
-   this.memInspectId = e.target.value;
-   await this.renderMemLab(box);
-  };
-
-  box.querySelector('#btnAddMemItem').onclick = async () => {
-   const val = box.querySelector('#manualMemInp').value.trim();
-   if (!val) return;
-   try {
-    const r = await api.post(`/api/memory/${this.memInspectId}/ingest`, { content: val });
-    if (r.fallback_reason) {
-     toast(r.fallback_reason, '△', 4600);
-    }
+   box.querySelector('#inspMemSel').onchange = async (e) => {
+    this.memInspectId = e.target.value;
+    this._memDevLabOpen = true;
     await this.renderMemLab(box);
-   } catch (err) {
-    toast((err?.message || '').includes('ConnectError') ? '写入记忆时无法连接模型，请检查网络或切换策略' : err.message, '✕', 4200);
-   }
-  };
-  box.querySelectorAll('[data-edit-mem-id]').forEach((b) => {
-   b.onclick = () => {
-    const mid = b.dataset.editMemId;
-    const prevTxt = b.dataset.editMemTxt || '';
-    openModal({
-     title: '修改学习记忆条目',
-     width: 480,
-     bodyHTML: `<textarea class="textarea" id="editMemArea" rows="4">${esc(prevTxt)}</textarea>`,
-     footHTML: `<button type="button" class="btn ghost" id="btnCancelEditMem">取消</button><button type="button" class="btn primary" id="btnSaveEditMem">保存修改</button>`,
-     onMount: (mRoot, close) => {
-      mRoot.querySelector('#btnCancelEditMem').onclick = close;
-      mRoot.querySelector('#btnSaveEditMem').onclick = async () => {
-       const nextTxt = (mRoot.querySelector('#editMemArea')?.value || '').trim();
-       if (!nextTxt) return;
-       try {
-        await api.put(`/api/memory/${encodeURIComponent(this.memInspectId)}/items/${encodeURIComponent(mid)}`, { content: nextTxt });
-        close();
-        toast('已更新记忆条目', '✓');
-        await this.renderMemLab(box);
-       } catch (err) {
-        toast(err.message || '更新失败', '✕');
-       }
-      };
-     },
-    });
    };
-  });
-  box.querySelectorAll('[data-del-mem-id]').forEach((b) => {
-   b.onclick = async () => {
-    const mid = b.dataset.delMemId;
+
+   box.querySelector('#btnAddMemItem').onclick = async () => {
+    const val = box.querySelector('#manualMemInp').value.trim();
+    if (!val) return;
     try {
-     await api.del(`/api/memory/${encodeURIComponent(this.memInspectId)}/items/${encodeURIComponent(mid)}`);
-     toast('已删除该条记忆', '✓');
+     const r = await api.post('/api/memory/v6/ingest', { content: val });
+     if (r.fallback_reason) {
+      toast(r.fallback_reason, '△', 4600);
+     }
      await this.renderMemLab(box);
     } catch (err) {
-     toast(err.message || '删除失败', '✕');
+     toast((err?.message || '').includes('ConnectError') ? '写入记忆时无法连接模型，请检查网络或稍后重试' : err.message, '✕', 4200);
     }
    };
-  });
+   box.querySelectorAll('[data-edit-mem-id]').forEach((b) => {
+    b.onclick = () => {
+     const mid = b.dataset.editMemId;
+     const targetStrat = b.dataset.editMemStrat || 'v6';
+     const prevTxt = b.dataset.editMemTxt || '';
+     openModal({
+      title: '修改学习记忆条目',
+      width: 480,
+      bodyHTML: `<textarea class="textarea" id="editMemArea" rows="4">${esc(prevTxt)}</textarea>`,
+      footHTML: `<button type="button" class="btn ghost" id="btnCancelEditMem">取消</button><button type="button" class="btn primary" id="btnSaveEditMem">保存修改</button>`,
+      onMount: (mRoot, close) => {
+       mRoot.querySelector('#btnCancelEditMem').onclick = close;
+       mRoot.querySelector('#btnSaveEditMem').onclick = async () => {
+        const nextTxt = (mRoot.querySelector('#editMemArea')?.value || '').trim();
+        if (!nextTxt) return;
+        try {
+         await api.put(`/api/memory/${encodeURIComponent(targetStrat)}/items/${encodeURIComponent(mid)}`, { content: nextTxt });
+         close();
+         toast('已更新记忆条目', '✓');
+         await this.renderMemLab(box);
+        } catch (err) {
+         toast(err.message || '更新失败', '✕');
+        }
+       };
+      },
+     });
+    };
+   });
+   box.querySelectorAll('[data-del-mem-id]').forEach((b) => {
+    b.onclick = async () => {
+     const mid = b.dataset.delMemId;
+     const targetStrat = b.dataset.delMemStrat || 'v6';
+     try {
+      await api.del(`/api/memory/${encodeURIComponent(targetStrat)}/items/${encodeURIComponent(mid)}`);
+      toast('已删除该条记忆', '✓');
+      await this.renderMemLab(box);
+     } catch (err) {
+      toast(err.message || '删除失败', '✕');
+     }
+    };
+   });
   enhanceSelects(box);
  }
 

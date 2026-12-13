@@ -27,10 +27,10 @@ def test_active_session_windowing_and_afk_cap(client):
     """验证纯对话活跃窗口时长算法：正常间隔累加，>10min 挂机按 2min 封顶，并同步进周报与日历。"""
     s = sessions.create_session(title="微积分推导", mode="tutor", topic="换元积分")
     now_local = datetime.now().astimezone()
-    # 固定在本地今天 10:00 开始，避免跨午夜导致样本被分到两天
+    # 固定在本地 10:00（若尚未过 10:00 则取昨日 10:00），彻底避免凌晨 00:00–00:59 跨午夜把样本切分到两天
     base_local = now_local.replace(hour=10, minute=0, second=0, microsecond=0)
     if base_local > now_local:
-        base_local = now_local - timedelta(minutes=60)
+        base_local = (now_local - timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
     offsets_min = [0, 3, 7, 52, 56]  # 有效间隔: 3 + 4 + 2(AFK 45min 封顶) + 4 = 13 分钟
     for idx, off in enumerate(offsets_min):
         ts = (base_local + timedelta(minutes=off)).astimezone(timezone.utc).isoformat(timespec="seconds")

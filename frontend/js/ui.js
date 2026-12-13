@@ -1,6 +1,6 @@
 /* 极简几何 UI 组件库：高清统一矢量图标字典、视口自适应浮动菜单 Popover、模态框、傅里叶加载器、服务端连接配置 */
 import { getApiBase, setApiBase, testBackendHealth, isNativeMobileShell, discoverLanBackend } from './api.js?v=84';
-import { translateUiString } from './i18n.js?v=84';
+import { getUiLang, translateUiString } from './i18n.js?v=84';
 import { ICONS } from './icons.js?v=84';
 
 export const UI_SKINS = [
@@ -240,9 +240,84 @@ export function symToIconHTML(sym) {
  return map[raw] || ICONS.sparkles;
 }
 
+/* ==================== 轻量零依赖 Web Audio 微操作提示音（安全容错，默认关闭） ==================== */
+let _soundCueCtx = null;
+let _soundCueCount = 0;
+let _soundCueLast = '';
+
+export function isSoundCueEnabled() {
+ if (typeof window !== 'undefined' && window.KWApp?.interactionPrefs) {
+  return Boolean(window.KWApp.interactionPrefs.sound_cue);
+ }
+ if (typeof document !== 'undefined') {
+  return document.documentElement.dataset.soundCue === '1';
+ }
+ return false;
+}
+
+export function getSoundCueStats() {
+ return {
+  enabled: isSoundCueEnabled(),
+  count: _soundCueCount,
+  lastKind: _soundCueLast,
+  audioState: _soundCueCtx?.state || 'idle',
+ };
+}
+
+export function playSoundCue(kind = 'tap') {
+ if (!isSoundCueEnabled()) return false;
+ const safeKind = String(kind || 'tap');
+ try {
+  const AudioCtor = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
+  if (AudioCtor) {
+   if (!_soundCueCtx || _soundCueCtx.state === 'closed') {
+    _soundCueCtx = new AudioCtor();
+   }
+   if (_soundCueCtx.state === 'suspended' && typeof _soundCueCtx.resume === 'function') {
+    _soundCueCtx.resume().catch(() => {});
+   }
+   const now = _soundCueCtx.currentTime || 0;
+   const profiles = {
+    tap: { f1: 660, f2: 780, dur: 0.055, gain: 0.032, type: 'sine' },
+    toggle: { f1: 587.33, f2: 880, dur: 0.075, gain: 0.038, type: 'sine' },
+    send: { f1: 523.25, f2: 659.25, dur: 0.07, gain: 0.036, type: 'sine' },
+    receive: { f1: 440, f2: 659.25, dur: 0.095, gain: 0.036, type: 'triangle' },
+    success: { f1: 587.33, f2: 880, dur: 0.1, gain: 0.038, type: 'sine' },
+    warn: { f1: 329.63, f2: 261.63, dur: 0.09, gain: 0.032, type: 'triangle' },
+   };
+   const cfg = profiles[safeKind] || profiles.tap;
+   const osc = _soundCueCtx.createOscillator();
+   const g = _soundCueCtx.createGain();
+   osc.type = cfg.type;
+   osc.frequency.setValueAtTime(cfg.f1, now);
+   osc.frequency.exponentialRampToValueAtTime(cfg.f2, now + cfg.dur);
+   g.gain.setValueAtTime(0.0001, now);
+   g.gain.linearRampToValueAtTime(cfg.gain, now + 0.012);
+   g.gain.exponentialRampToValueAtTime(0.0001, now + cfg.dur);
+   osc.connect(g);
+   g.connect(_soundCueCtx.destination);
+   osc.start(now);
+   osc.stop(now + cfg.dur + 0.01);
+  }
+  _soundCueCount += 1;
+  _soundCueLast = safeKind;
+  if (typeof document !== 'undefined') {
+   document.documentElement.dataset.soundCueCount = String(_soundCueCount);
+   document.documentElement.dataset.soundCueLast = safeKind;
+  }
+  return true;
+ } catch {
+  return false;
+ }
+}
+
 export function toast(msg, sym = 'check', durationMs = 2800) {
  const root = document.getElementById('toastRoot');
  if (!root) return;
+ if (isSoundCueEnabled()) {
+  const cueKind = sym === '✕' || sym === '!' || sym === '△' ? 'warn' : sym === 'check' || sym === '✓' ? 'success' : 'tap';
+  playSoundCue(cueKind);
+ }
  const icoHTML = sym === 'check' ? ICONS.check : symToIconHTML(sym) || ICONS.check;
  const el = document.createElement('div');
  el.className = 'toast-item';
@@ -1262,6 +1337,224 @@ export function openServerConfigModal(onConnected) {
      onConnected?.();
     }
    };
+  },
+ });
+}
+
+/* ==================== 触控友好自定义 HSV 调色盘弹窗（双端共用，彻底替代原生取色器） ==================== */
+function _hexToHsv(raw) {
+ const h6 = String(raw || '#9A521E').replace(/^#/, '');
+ const full = h6.length === 3 ? h6.split('').map((c) => c + c).join('') : h6.padEnd(6, '0').slice(0, 6);
+ const r = (parseInt(full.slice(0, 2), 16) || 0) / 255;
+ const g = (parseInt(full.slice(2, 4), 16) || 0) / 255;
+ const b = (parseInt(full.slice(4, 6), 16) || 0) / 255;
+ const max = Math.max(r, g, b);
+ const min = Math.min(r, g, b);
+ const d = max - min;
+ let h = 0;
+ if (d !== 0) {
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+  else if (max === g) h = ((b - r) / d + 2) * 60;
+  else h = ((r - g) / d + 4) * 60;
+ }
+ const s = max === 0 ? 0 : (d / max) * 100;
+ const v = max * 100;
+ return { h, s, v };
+}
+
+function _hsvToHex(h, s, v) {
+ const H = ((Number(h) % 360) + 360) % 360;
+ const S = Math.max(0, Math.min(100, Number(s))) / 100;
+ const V = Math.max(0, Math.min(100, Number(v))) / 100;
+ const c = V * S;
+ const x = c * (1 - Math.abs(((H / 60) % 2) - 1));
+ const m = V - c;
+ let r = 0, g = 0, b = 0;
+ if (H < 60) [r, g, b] = [c, x, 0];
+ else if (H < 120) [r, g, b] = [x, c, 0];
+ else if (H < 180) [r, g, b] = [0, c, x];
+ else if (H < 240) [r, g, b] = [0, x, c];
+ else if (H < 300) [r, g, b] = [x, 0, c];
+ else [r, g, b] = [c, 0, x];
+ const to2 = (n) => Math.max(0, Math.min(255, Math.round((n + m) * 255))).toString(16).padStart(2, '0').toUpperCase();
+ return `#${to2(r)}${to2(g)}${to2(b)}`;
+}
+
+export function pickContrastInkForHex(rawHex) {
+ const h = String(rawHex || '').replace('#', '').trim();
+ const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h.padEnd(6, '0').slice(0, 6);
+ const r = parseInt(full.slice(0, 2), 16) || 0;
+ const g = parseInt(full.slice(2, 4), 16) || 0;
+ const b = parseInt(full.slice(4, 6), 16) || 0;
+ const lin = (c) => {
+  const s = c / 255;
+  return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+ };
+ const lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+ return lum > 0.179 ? '#0B0E17' : '#FFFFFF';
+}
+
+export function openHsvColorPickerModal({
+ initialHex = '#9A521E',
+ onLiveChange = null,
+ onConfirm = null,
+ onCancel = null,
+} = {}) {
+ const isEn = getUiLang() === 'en';
+ const quickColors = ['#9A521E', '#B86A28', '#3B52A4', '#186980', '#1F6E54', '#4F7742', '#6B469B', '#A83E4B', '#8C4A3B', '#33302C'];
+ const normInitHex = /^#[0-9a-fA-F]{6}$/.test(String(initialHex || '').trim())
+  ? String(initialHex).trim().toUpperCase()
+  : '#9A521E';
+ let hsv = _hexToHsv(normInitHex);
+ let curHex = normInitHex;
+ let committed = false;
+
+ openModal({
+  title: isEn ? 'Custom Accent Color (HSV Palette)' : '自定义强调色（HSV 调色盘）',
+  width: 420,
+  onClose: () => {
+   if (!committed) onCancel?.();
+  },
+  bodyHTML: `
+   <div class="kw-cp-wrap" id="kwColorPickerWrap" data-hsv-picker="1">
+    <div class="kw-cp-preview-card">
+     <div class="kw-cp-swatch-box" id="kwCpSwatch" style="background:${curHex}"></div>
+     <div class="kw-cp-preview-meta">
+      <div class="kw-cp-preview-label">${isEn ? 'Live Preview' : '当前实时预览'} <span class="mono" id="kwCpSvCoords">S ${Math.round(hsv.s)}% · V ${Math.round(hsv.v)}%</span></div>
+      <div class="kw-cp-hex-row">
+       <input class="input mono kw-cp-hex-inp" id="kwCpHexInp" value="${curHex}" maxlength="7" spellcheck="false" aria-label="${isEn ? 'Hex color value' : '十六进制色值'}">
+       <span class="kw-cp-sample-pill" id="kwCpSamplePill" style="background:${curHex};color:${pickContrastInkForHex(curHex)}">${isEn ? 'Accent Sample' : '主色示例'}</span>
+      </div>
+     </div>
+    </div>
+
+    <div class="kw-cp-sv-pad" id="kwCpSvPad" role="slider" tabindex="0" aria-label="${isEn ? 'Saturation and Value 2D palette' : '饱和度与明度二维色盘'}" aria-valuetext="S ${Math.round(hsv.s)}% · V ${Math.round(hsv.v)}%">
+     <span class="kw-cp-sv-thumb" id="kwCpSvThumb" aria-hidden="true"></span>
+    </div>
+
+    <div class="kw-cp-sliders">
+     <label class="kw-cp-slider-row">
+      <div class="kw-cp-slider-head"><span>${isEn ? 'Hue' : '色相 (Hue)'}</span><span class="mono" id="kwCpHueVal">${Math.round(hsv.h)}°</span></div>
+      <input type="range" class="kw-cp-range kw-cp-range-hue" id="kwCpHue" min="0" max="360" value="${Math.round(hsv.h)}" aria-label="${isEn ? 'Hue slider' : '色相滑条'}">
+     </label>
+    </div>
+
+    <div>
+     <div class="tiny" style="margin-bottom:6px">${isEn ? 'Mineral-Ink Presets' : '矿物墨色快捷预设'}</div>
+     <div class="kw-cp-quick-grid" id="kwCpQuickGrid">
+      ${quickColors
+       .map(
+        (c) => `<button type="button" class="kw-cp-quick-dot ${c === curHex ? 'on' : ''}" data-cp-hex="${c}" style="background:${c}" aria-label="${isEn ? `Select color ${c}` : `选择颜色 ${c}`}"></button>`
+       )
+       .join('')}
+     </div>
+    </div>
+   </div>
+  `,
+  footHTML: `
+   <button type="button" class="btn ghost kw-cp-action-btn" id="kwCpCancelBtn">${isEn ? 'Cancel' : '取消'}</button>
+   <button type="button" class="btn primary kw-cp-action-btn" id="kwCpConfirmBtn">${isEn ? 'Apply' : '应用'}</button>
+  `,
+  onMount: (mRoot, close) => {
+   const sw = mRoot.querySelector('#kwCpSwatch');
+   const pill = mRoot.querySelector('#kwCpSamplePill');
+   const hexInp = mRoot.querySelector('#kwCpHexInp');
+   const svPad = mRoot.querySelector('#kwCpSvPad');
+   const svThumb = mRoot.querySelector('#kwCpSvThumb');
+   const svCoords = mRoot.querySelector('#kwCpSvCoords');
+   const hueEl = mRoot.querySelector('#kwCpHue');
+   const hueVal = mRoot.querySelector('#kwCpHueVal');
+
+   const syncUI = ({ fromHex = false, notifyLive = false, exactHex = null } = {}) => {
+    curHex = exactHex && /^#[0-9A-Fa-f]{6}$/.test(exactHex) ? exactHex.toUpperCase() : _hsvToHex(hsv.h, hsv.s, hsv.v);
+    const dispH = Math.round(hsv.h);
+    const dispS = Math.round(hsv.s);
+    const dispV = Math.round(hsv.v);
+    sw.style.background = curHex;
+    pill.style.background = curHex;
+    pill.style.color = pickContrastInkForHex(curHex);
+    if (!fromHex) hexInp.value = curHex;
+    hueEl.value = String(dispH);
+    hueVal.textContent = `${dispH}°`;
+    if (svCoords) svCoords.textContent = `S ${dispS}% · V ${dispV}%`;
+    if (svPad) {
+     svPad.style.setProperty('--kw-cp-hue', String(hsv.h));
+     svPad.setAttribute('aria-valuetext', `饱和度 ${dispS}%，明度 ${dispV}%`);
+    }
+    if (svThumb) {
+     svThumb.style.left = `${hsv.s}%`;
+     svThumb.style.top = `${100 - hsv.v}%`;
+     svThumb.style.background = curHex;
+    }
+    mRoot.style.setProperty('--kw-cp-cur', curHex);
+    mRoot.querySelectorAll('.kw-cp-quick-dot').forEach((d) => d.classList.toggle('on', d.dataset.cpHex === curHex));
+    if (notifyLive) onLiveChange?.(curHex);
+   };
+
+   const updateSvFromClient = (clientX, clientY) => {
+    const r = svPad.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const nx = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
+    const ny = Math.max(0, Math.min(1, (clientY - r.top) / r.height));
+    hsv.s = Math.round(nx * 100);
+    hsv.v = Math.round((1 - ny) * 100);
+    syncUI({ notifyLive: true });
+   };
+
+   let draggingSv = false;
+   svPad?.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    draggingSv = true;
+    svPad.setPointerCapture?.(e.pointerId);
+    updateSvFromClient(e.clientX, e.clientY);
+   });
+   svPad?.addEventListener('pointermove', (e) => {
+    if (!draggingSv) return;
+    updateSvFromClient(e.clientX, e.clientY);
+   });
+   const endSvDrag = (e) => {
+    if (!draggingSv) return;
+    draggingSv = false;
+    try { svPad?.releasePointerCapture?.(e.pointerId); } catch {}
+   };
+   svPad?.addEventListener('pointerup', endSvDrag);
+   svPad?.addEventListener('pointercancel', endSvDrag);
+   svPad?.addEventListener('keydown', (e) => {
+    const step = e.shiftKey ? 10 : 3;
+    if (e.key === 'ArrowRight') hsv.s = Math.min(100, hsv.s + step);
+    else if (e.key === 'ArrowLeft') hsv.s = Math.max(0, hsv.s - step);
+    else if (e.key === 'ArrowUp') hsv.v = Math.min(100, hsv.v + step);
+    else if (e.key === 'ArrowDown') hsv.v = Math.max(0, hsv.v - step);
+    else return;
+    e.preventDefault();
+    syncUI({ notifyLive: true });
+   });
+
+   hueEl.addEventListener('input', () => {
+    hsv.h = Number(hueEl.value);
+    syncUI({ notifyLive: true });
+   });
+   hexInp.addEventListener('input', () => {
+    const v = hexInp.value.trim().toUpperCase();
+    if (/^#[0-9A-F]{6}$/.test(v)) {
+     hsv = _hexToHsv(v);
+     syncUI({ fromHex: true, notifyLive: true, exactHex: v });
+    }
+   });
+   mRoot.querySelector('#kwCpQuickGrid')?.addEventListener('click', (ev) => {
+    const dot = ev.target.closest('[data-cp-hex]');
+    if (!dot) return;
+    const exact = String(dot.dataset.cpHex || '').trim().toUpperCase();
+    hsv = _hexToHsv(exact);
+    syncUI({ notifyLive: true, exactHex: exact });
+   });
+   mRoot.querySelector('#kwCpCancelBtn')?.addEventListener('click', close);
+   mRoot.querySelector('#kwCpConfirmBtn')?.addEventListener('click', () => {
+    committed = true;
+    onConfirm?.(curHex);
+    close();
+   });
+   syncUI({ notifyLive: false, exactHex: normInitHex });
   },
  });
 }

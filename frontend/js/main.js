@@ -2,7 +2,7 @@
 import { api, apiUrl, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { applyStaticI18n, getUiLang, normalizeUiLang, setUiLang, t, translateUiString } from './i18n.js?v=84';
 import { nativeStorageGet, nativeStorageSet, hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
-import { UI_SKINS, MATH_META, renderAvatarEmblemHTML, symToIconHTML, esc, toast, openPopover, closePopover, openModal, openServerConfigModal, pushOverlayLayer, closeAllModals, closeTopOverlay } from './ui.js?v=84';
+import { UI_SKINS, MATH_META, renderAvatarEmblemHTML, symToIconHTML, esc, toast, pickContrastInkForHex, openPopover, closePopover, openModal, openServerConfigModal, pushOverlayLayer, closeAllModals, closeTopOverlay } from './ui.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import {
  autoDiscoverAndSyncLan,
@@ -36,6 +36,14 @@ class KnowWeaveApp {
  constructor() {
   this.currentView = 'chat';
   this._viewLru = ['chat'];
+  this.themePreference = 'light';
+  this.interactionPrefs = {
+   send_on_enter: true,
+   slash_autocomplete: true,
+   auto_open_inspector: true,
+   confirm_note_write: true,
+   sound_cue: false,
+  };
   this.shader = new MathematicalShaderCanvas(document.getElementById('shaderBg'));
   this.chat = new ChatController(this);
   this.notes = new NotesController(this);
@@ -52,7 +60,9 @@ class KnowWeaveApp {
   applyStaticI18n(document);
   if (window.innerWidth <= 860) {
    document.getElementById('shell')?.classList.remove('collapsed');
+   document.documentElement.dataset.motion = '0';
   }
+  this._bindSystemThemeListener();
   await hydrateSyncedBundleToMemory().catch(() => null);
   let prefs = null;
   let localAppearTs = 0;
@@ -85,6 +95,7 @@ class KnowWeaveApp {
       ? {
          ...srvPrefs,
          appearance: { ...(srvPrefs.appearance || {}), ...(prefs.appearance || {}) },
+         interaction: { ...(srvPrefs.interaction || {}), ...(prefs.interaction || {}) },
          appearance_updated_at: localAppearTs,
         }
       : {
@@ -95,7 +106,11 @@ class KnowWeaveApp {
      nativeStorageSet('kw_local_prefs_v1', JSON.stringify(mergedPrefs));
      cacheSet('/api/system/preferences', mergedPrefs);
      if (keepLocalAppear && localAppearTs > srvTs) {
-      api.put('/api/system/preferences', { appearance: mergedPrefs.appearance, appearance_updated_at: localAppearTs }).catch(() => {});
+      api.put('/api/system/preferences', {
+       appearance: mergedPrefs.appearance,
+       interaction: mergedPrefs.interaction,
+       appearance_updated_at: localAppearTs,
+      }).catch(() => {});
      }
      if (prefs?.profile?.onboarded === false) {
       cacheSet('daily_bundle', null);
@@ -124,6 +139,10 @@ class KnowWeaveApp {
         localAppearTs > synApTs && prefs?.appearance
          ? { ...(syncedPrefs.appearance || {}), ...(prefs.appearance || {}) }
          : { ...(prefs?.appearance || {}), ...(syncedPrefs.appearance || {}) },
+       interaction:
+        localAppearTs > synApTs && prefs?.interaction
+         ? { ...(syncedPrefs.interaction || {}), ...(prefs.interaction || {}) }
+         : { ...(prefs?.interaction || {}), ...(syncedPrefs.interaction || {}) },
        profile_updated_at: Math.max(locProfTs, synProfTs) || Date.now(),
        appearance_updated_at: Math.max(localAppearTs, synApTs) || Date.now(),
       };
@@ -162,10 +181,14 @@ class KnowWeaveApp {
    this.shader
     .init()
     .then(() => {
-     if (prefs?.appearance && !this.shader._configured) {
+     if (!this.shader._configured) {
+      const apInit = prefs?.appearance || {};
+      const motifInit = apInit.canvas_motif || 'inversion_grid';
+      const effMotionInit = this._resolveEffectiveMotion(apInit, (window.innerWidth || 1280) <= 860);
+      document.documentElement.dataset.motion = String(effMotionInit);
       this.shader.configure({
-       motif: prefs.appearance.canvas_motif || 'inversion_grid',
-       motion: prefs.appearance.motion ?? 2,
+       motif: motifInit,
+       motion: effMotionInit,
       });
      }
      this.shader.syncTheme();
@@ -195,6 +218,7 @@ class KnowWeaveApp {
       ...incomingPrefs,
       profile: { ...(curLocal.profile || {}), ...(incomingPrefs.profile || {}) },
       appearance: { ...(curLocal.appearance || {}), ...(incomingPrefs.appearance || {}) },
+      interaction: { ...(curLocal.interaction || {}), ...(incomingPrefs.interaction || {}) },
      };
      nativeStorageSet('kw_local_prefs_v1', JSON.stringify(mergedLive));
      cacheSet('/api/system/preferences', mergedLive);
@@ -330,27 +354,20 @@ class KnowWeaveApp {
   }
  }
 
- persistAppearancePatch(patch = {}) {
-  let cur = {};
+ _readLocalPrefsObject() {
   try {
    const raw = nativeStorageGet('kw_local_prefs_v1');
-   if (raw) cur = JSON.parse(raw) || {};
+   if (raw) {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return parsed;
+   }
   } catch {}
-  const nextAppearance = {
-   theme: document.documentElement.dataset.theme || 'light',
-   palette: document.documentElement.dataset.palette || 'amber',
-   ui_skin: document.documentElement.dataset.skin || 'atelier',
-   ...(cur.appearance || {}),
-   ...patch,
-  };
-  const nextPrefs = {
-   ...cur,
-   appearance: nextAppearance,
-   appearance_updated_at: Date.now(),
-  };
+  return {};
+ }
+
+ _queuePreferencesSave(nextPrefs, { delayMs = 240 } = {}) {
   nativeStorageSet('kw_local_prefs_v1', JSON.stringify(nextPrefs));
   cacheSet('/api/system/preferences', nextPrefs);
-
   if (!isMobileUnconfigured()) {
    this._pendingAppearancePrefs = nextPrefs;
    clearTimeout(this._saveApTimer);
@@ -360,11 +377,144 @@ class KnowWeaveApp {
     if (payload) {
      api.put('/api/system/preferences', payload).catch(() => {});
     }
-   }, 350);
+   }, delayMs);
   } else {
-   saveLocalUserPreferencesForSync({ appearance: nextAppearance }).catch(() => {});
+   saveLocalUserPreferencesForSync({
+    appearance: nextPrefs.appearance,
+    interaction: nextPrefs.interaction,
+   }).catch(() => {});
   }
   return nextPrefs;
+ }
+
+ persistAppearancePatch(patch = {}, { delayMs = 240 } = {}) {
+  const cur = this._readLocalPrefsObject();
+  const root = document.documentElement;
+  const nextAppearance = {
+   theme: root.dataset.themePref || this.themePreference || root.dataset.theme || 'light',
+   palette: root.dataset.palette || 'amber',
+   ui_skin: root.dataset.skin || 'atelier',
+   ...(cur.appearance || {}),
+   ...patch,
+  };
+  const nextPrefs = {
+   ...cur,
+   appearance: nextAppearance,
+   interaction: { ...this.interactionPrefs, ...(cur.interaction || {}) },
+   appearance_updated_at: Date.now(),
+  };
+  return this._queuePreferencesSave(nextPrefs, { delayMs });
+ }
+
+ persistInteractionPatch(patch = {}, { delayMs = 150 } = {}) {
+  const cur = this._readLocalPrefsObject();
+  const nextInteraction = {
+   ...this.interactionPrefs,
+   ...(cur.interaction || {}),
+   ...patch,
+  };
+  this.applyInteractionPreferences(nextInteraction);
+  const nextPrefs = {
+   ...cur,
+   appearance: { ...(cur.appearance || {}) },
+   interaction: nextInteraction,
+   appearance_updated_at: Date.now(),
+  };
+  return this._queuePreferencesSave(nextPrefs, { delayMs });
+ }
+
+ applyInteractionPreferences(inter = {}) {
+  const next = {
+   send_on_enter: inter.send_on_enter !== false,
+   slash_autocomplete: inter.slash_autocomplete !== false,
+   auto_open_inspector: inter.auto_open_inspector !== false,
+   confirm_note_write: inter.confirm_note_write !== false,
+   sound_cue: Boolean(inter.sound_cue),
+  };
+  this.interactionPrefs = next;
+  const root = document.documentElement;
+  root.dataset.sendOnEnter = next.send_on_enter ? '1' : '0';
+  root.dataset.slashAutocomplete = next.slash_autocomplete ? '1' : '0';
+  root.dataset.autoOpenInspector = next.auto_open_inspector ? '1' : '0';
+  root.dataset.soundCue = next.sound_cue ? '1' : '0';
+  this.chat?.onInteractionPrefsChanged?.(next);
+  return next;
+ }
+
+ applyFontSize(size = 15, { persist = true } = {}) {
+  const raw = Number(size);
+  const n = Number.isFinite(raw) ? Math.max(12, Math.min(22, Math.round(raw))) : 15;
+  const root = document.documentElement;
+  root.style.setProperty('--font-size-body', `${n}px`);
+  root.style.setProperty('--fs-base', `${n}px`);
+  root.dataset.fontSize = String(n);
+  if (persist) {
+   this.persistAppearancePatch({ font_size: n });
+  }
+  return n;
+ }
+
+ applyMathScale(scale = 1.04, { persist = true } = {}) {
+  const raw = Number(scale);
+  const clamped = Number.isFinite(raw) ? Math.max(0.85, Math.min(1.4, Math.round(raw * 100) / 100)) : 1.04;
+  const root = document.documentElement;
+  root.style.setProperty('--math-scale', String(clamped));
+  root.dataset.mathScale = String(clamped);
+  if (persist) {
+   this.persistAppearancePatch({ math_scale: clamped });
+  }
+  return clamped;
+ }
+
+ applyDensity(density = 'comfortable', { persist = true } = {}) {
+  const valid = ['compact', 'comfortable', 'spacious'].includes(density) ? density : 'comfortable';
+  document.documentElement.dataset.density = valid;
+  if (document.body) document.body.dataset.density = valid;
+  if (persist) {
+   this.persistAppearancePatch({ density: valid });
+  }
+  return valid;
+ }
+
+ _resolveEffectiveMotion(ap = {}, isMob = false) {
+  const curMotif = ap.canvas_motif || 'inversion_grid';
+  if (curMotif === 'none') return 0;
+  const motifMax = curMotif === 'polar' ? 2 : 3;
+  if (isMob) {
+   if (ap.mobile_motion === undefined || ap.mobile_motion === null) return 0;
+   const m = Number(ap.mobile_motion);
+   if (!Number.isFinite(m) || m <= 0) return 0;
+   if (m >= 3 && curMotif === 'inversion_grid') return 3;
+   return 1;
+  }
+  const raw = ap.motion !== undefined && ap.motion !== null ? Number(ap.motion) : 2;
+  if (!Number.isFinite(raw)) return Math.min(2, motifMax);
+  return Math.max(0, Math.min(motifMax, Math.round(raw)));
+ }
+
+ _resolveThemePreference(rawPref) {
+  if (rawPref === 'auto' || rawPref === 'system') return 'system';
+  return rawPref === 'dark' ? 'dark' : 'light';
+ }
+
+ _resolveEffectiveTheme(pref) {
+  if (pref === 'system') {
+   return window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ? 'dark' : 'light';
+  }
+  return pref === 'dark' ? 'dark' : 'light';
+ }
+
+ _bindSystemThemeListener() {
+  if (this._sysThemeBound || typeof window === 'undefined' || !window.matchMedia) return;
+  this._sysThemeBound = true;
+  this._sysThemeMq = window.matchMedia('(prefers-color-scheme: dark)');
+  const onOsThemeChange = () => {
+   if (this.themePreference === 'system') {
+    const resolved = this._resolveEffectiveTheme('system');
+    this._applyResolvedTheme(resolved, innerWidth / 2, innerHeight / 2, { interactive: false });
+   }
+  };
+  this._sysThemeMq.addEventListener?.('change', onOsThemeChange);
  }
 
  flushPendingAppearancePatch() {
@@ -398,9 +548,8 @@ class KnowWeaveApp {
   this.userStage = p.stage || '';
   this.userDailyMinutes = Number(p.daily_minutes) || 60;
 
-  if (ap.theme && ap.theme !== 'auto') {
-   this.applyTheme(ap.theme, innerWidth / 2, innerHeight / 2, { persist: false, interactive: false });
-  }
+  const themePref = this._resolveThemePreference(ap.theme || 'light');
+  this.applyTheme(themePref, innerWidth / 2, innerHeight / 2, { persist: false, interactive: false });
   const rawSkin = ap.ui_skin || document.documentElement.dataset.skin || 'atelier';
   const validSkin = UI_SKINS.some((x) => x.id === rawSkin) ? rawSkin : 'atelier';
   const migratedSkin = Boolean(ap.ui_skin && ap.ui_skin !== validSkin);
@@ -412,6 +561,10 @@ class KnowWeaveApp {
   const effFont = ap.font_body || 'sans';
   document.body.dataset.font = effFont;
   document.documentElement.dataset.font = effFont;
+  this.applyFontSize(ap.font_size ?? 15, { persist: false });
+  this.applyMathScale(ap.math_scale ?? 1.04, { persist: false });
+  this.applyDensity(ap.density || 'comfortable', { persist: false });
+  this.applyInteractionPreferences(prefs.interaction || {});
   const urlLangOverride = (() => {
    try { return new URLSearchParams(window.location.search).get('lang') || ''; } catch { return ''; }
   })();
@@ -419,21 +572,9 @@ class KnowWeaveApp {
    setUiLang(ap.language);
    applyStaticI18n(document);
   }
-  if (ap.density) document.body.dataset.density = ap.density;
   const isMobInit = (window.innerWidth || 1280) <= 860;
   const curMotif = ap.canvas_motif || 'inversion_grid';
-  const motifMax = curMotif === 'none' ? 0 : curMotif === 'polar' ? 2 : 3;
-  const rawMotion = ap.motion !== undefined ? Number(ap.motion) : (isMobInit ? 0 : 2);
-  const normMotion =
-   curMotif === 'none'
-    ? 0
-    : isMobInit
-     ? rawMotion >= 3 && curMotif === 'inversion_grid'
-      ? 3
-      : rawMotion >= 1
-       ? 1
-       : 0
-     : Math.max(0, Math.min(motifMax, rawMotion));
+  const normMotion = this._resolveEffectiveMotion(ap, isMobInit);
   document.documentElement.dataset.motion = String(normMotion);
   this.shader.configure({
    motif: curMotif,
@@ -608,7 +749,7 @@ class KnowWeaveApp {
    const hex = customAccent.trim();
    root.style.setProperty('--accent', hex);
    root.style.setProperty('--accent-soft', `color-mix(in srgb, ${hex} 16%, transparent)`);
-   root.style.setProperty('--accent-ink', this._pickContrastInkForHex(hex));
+   root.style.setProperty('--accent-ink', pickContrastInkForHex(hex));
   } else {
    root.style.removeProperty('--accent');
    root.style.removeProperty('--accent-soft');
@@ -622,26 +763,6 @@ class KnowWeaveApp {
   }
  }
 
- _pickContrastInkForHex(rawHex) {
-  const h = String(rawHex || '').replace('#', '').trim();
-  let r = 61, g = 74, b = 224;
-  if (h.length === 3 || h.length === 4) {
-   r = parseInt(h[0] + h[0], 16);
-   g = parseInt(h[1] + h[1], 16);
-   b = parseInt(h[2] + h[2], 16);
-  } else if (h.length >= 6) {
-   r = parseInt(h.slice(0, 2), 16);
-   g = parseInt(h.slice(2, 4), 16);
-   b = parseInt(h.slice(4, 6), 16);
-  }
-  const lin = (c) => {
-   const s = (Number.isFinite(c) ? c : 0) / 255;
-   return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-  };
-  const lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
-  return lum > 0.179 ? '#0B0E17' : '#FFFFFF';
- }
-
  applyTheme(theme, clientX = innerWidth / 2, clientY = innerHeight / 2, { persist = true, interactive = true } = {}) {
   const root = document.documentElement;
   // 兼容直接传入 PointerEvent / MouseEvent 作为第二参数
@@ -650,9 +771,18 @@ class KnowWeaveApp {
    clientX = Number.isFinite(ev.clientX) ? ev.clientX : innerWidth / 2;
    clientY = Number.isFinite(ev.clientY) ? ev.clientY : innerHeight / 2;
   }
+  const pref = this._resolveThemePreference(theme);
+  this.themePreference = pref;
+  root.dataset.themePref = pref;
   if (persist) {
-   this.persistAppearancePatch({ theme });
+   this.persistAppearancePatch({ theme: pref });
   }
+  const resolved = this._resolveEffectiveTheme(pref);
+  this._applyResolvedTheme(resolved, clientX, clientY, { interactive });
+ }
+
+ _applyResolvedTheme(theme, clientX = innerWidth / 2, clientY = innerHeight / 2, { interactive = true } = {}) {
+  const root = document.documentElement;
   if (root.dataset.theme === theme) return;
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   const skinBgMap = {
@@ -1096,6 +1226,10 @@ class KnowWeaveApp {
    if (nowMob !== lastWasMob) {
     lastWasMob = nowMob;
     this.closeAllMobileDrawers();
+    const locAp = this._readLocalPrefsObject()?.appearance || {};
+    const nextEffMo = this._resolveEffectiveMotion(locAp, nowMob);
+    document.documentElement.dataset.motion = String(nextEffMo);
+    this.shader?.configure?.({ motif: locAp.canvas_motif || this.shader.motif || 'inversion_grid', motion: nextEffMo });
     clearTimeout(bpResizeTimer);
     bpResizeTimer = setTimeout(() => {
      const studioEl = document.getElementById('view-studio');
@@ -1334,7 +1468,7 @@ class KnowWeaveApp {
    { sym: '⊕', label: '设置 · 扩展能力', run: () => this.switchView('studio', 'plugins') },
    { sym: '∇', label: '设置 · 工具与代码环境', run: () => this.switchView('studio', 'tools') },
    { sym: '∮', label: '设置 · 学习技能', run: () => this.switchView('studio', 'skills') },
-   { sym: '⧖', label: '设置 · 记忆检索实验', run: () => this.switchView('studio', 'memlab') },
+   { sym: '⧖', label: '设置 · 长期记忆（V6）', run: () => this.switchView('studio', 'memlab') },
    { sym: '◎', label: isMob ? '连接电脑或配手机模型' : '连接手机与本机服务', run: () => openServerConfigModal(() => this.chat.daily.load(true)) },
    { sym: '◐', label: isMob ? '换深色或浅色外观' : '切换浅色或深色界面', run: () => document.getElementById('btnThemeInvert')?.click() },
    ...UI_SKINS.map((sk) => ({

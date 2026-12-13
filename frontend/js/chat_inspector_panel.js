@@ -532,6 +532,7 @@ class _ChatInspectorPanel {
    }
    this.inspectorOpen = false;
    this.inspectorMobileCollapsed = false;
+   this._inspUserManualOpen = false;
    this.render();
   };
   const syncMobHandleUI = () => {
@@ -1037,7 +1038,7 @@ class _ChatInspectorPanel {
          })
          .join('')}
        </select>
-       <div class="tiny" style="margin-top:5px;color:var(--ink-3)">日常对话统一采用物理隔离的 V6 混合记忆；V0–V5 仅作为设置 → 记忆实验室中的基线对照策略。</div>`;
+       <div class="tiny" style="margin-top:5px;color:var(--ink-3)">日常对话统一采用物理隔离的 V6 混合记忆（独立存储，零混入笔记库）。</div>`;
       })()}
       ${
        st.messages.length

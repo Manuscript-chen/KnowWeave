@@ -1,7 +1,7 @@
 /* 工坊与设置中心：用户与数学美学设置 / 插件 / 工具与沙箱 / 技能 / 人格 / 模板与命令 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG / 模型路由 / 多语言异构内核 */
 import { api, getApiBase, cacheSet, isNativeMobileShell, isMobileUnconfigured, isLoopbackUrl } from './api.js?v=84';
 import { LANG_OPTIONS, getUiLang, t } from './i18n.js?v=84';
-import { UI_SKINS, ACCENT_PALETTES, COLOR_MOOD_PRESETS, CHEV_SVG, esc, toast, openModal, openPopover, GEOMETRIC_EMBLEMS, renderAvatarEmblemHTML, enhanceSelects, attachFluidSegSlider } from './ui.js?v=84';
+import { UI_SKINS, ACCENT_PALETTES, COLOR_MOOD_PRESETS, CHEV_SVG, esc, toast, playSoundCue, openModal, openHsvColorPickerModal, openPopover, GEOMETRIC_EMBLEMS, renderAvatarEmblemHTML, enhanceSelects, attachFluidSegSlider } from './ui.js?v=84';
 import { openOnboardingModal, validatePositiveIntMinutes } from './onboarding_goals.js?v=84';
 import { getSyncStatus, autoDiscoverAndSyncLan, getPendingSyncConflicts, saveLocalUserPreferencesForSync } from './sync_manager.js?v=84';
 import { openRepairModeModal, downloadSanitizedDiagnostics, getBootGuardState } from './boot_guard.js?v=84';
@@ -20,7 +20,7 @@ const SECTIONS = [
  { group: '学习与偏好', id: 'templates', tone: 'rose', icon: ICONS.navNotes, label: '笔记与指令', hint: '整理风格与常用指令' },
  { group: '学习与偏好', id: 'context', tone: 'amber', icon: ICONS.strict, label: '上下文护栏', hint: '对话预算与资料核对' },
  { group: '学习与资料', id: 'kb', tone: 'amber', icon: ICONS.kb, label: '参考资料库', hint: '关键词检索与讲义管理' },
- { group: '学习与资料', id: 'memlab', tone: 'violet', icon: ICONS.memory, label: '长期记忆（V6）', hint: '独立记忆空间与基线评测' },
+ { group: '学习与资料', id: 'memlab', tone: 'violet', icon: ICONS.memory, label: '长期记忆（V6）', hint: '独立记忆空间与学习轨迹' },
  { group: '进阶扩展', id: 'plugins', tone: 'violet', icon: ICONS.skill, label: '学习插件', hint: '逻辑链画布与扩展包' },
  { group: '进阶扩展', id: 'skills', tone: 'emerald', icon: ICONS.modeTutor, label: '自动技能', hint: '按语境自动挂载技能' },
  { group: '进阶扩展', id: 'tools', tone: 'cyan', icon: ICONS.tune, label: '工具权限', hint: '工具策略与试运行' },
@@ -163,10 +163,20 @@ function renderBgMotionControlsHTML(motif, curMotion, isMob, segId = 'apMotionSe
 }
 
 function mountBgLivePreviewCanvas(canvas, getState) {
- if (!canvas) return () => {};
+ if (!canvas) {
+  const noop = () => {};
+  noop.wake = () => {};
+  return noop;
+ }
  const ctx = canvas.getContext('2d');
- if (!ctx) return () => {};
+ if (!ctx) {
+  const noop = () => {};
+  noop.wake = () => {};
+  return noop;
+ }
  let rafId = 0;
+ let disposed = false;
+ let frameCount = 0;
  let ptr = { x: 0.62, y: 0.48 };
  let targetPtr = { x: 0.62, y: 0.48 };
  let touchActive = false;
@@ -184,19 +194,32 @@ function mountBgLivePreviewCanvas(canvas, getState) {
   }
   return false;
  };
+ const wake = () => {
+  if (disposed || !canvas.isConnected || rafId) return;
+  rafId = requestAnimationFrame(drawFrame);
+ };
  const onMove = (e) => {
+  const st = getState();
+  const m = normalizeBgMotion(st.motif || 'inversion_grid', st.motion, st.isMob);
+  if (m <= 0) return;
   if (e.buttons > 0 || e.pointerType !== 'mouse') touchActive = true;
-  updatePtrFromClient(e.clientX, e.clientY);
+  if (updatePtrFromClient(e.clientX, e.clientY)) wake();
  };
  const onDown = (e) => {
+  const st = getState();
+  const m = normalizeBgMotion(st.motif || 'inversion_grid', st.motion, st.isMob);
+  if (m <= 0) return;
   touchActive = true;
-  updatePtrFromClient(e.clientX, e.clientY);
+  if (updatePtrFromClient(e.clientX, e.clientY)) wake();
  };
  const onTouch = (e) => {
+  const st = getState();
+  const m = normalizeBgMotion(st.motif || 'inversion_grid', st.motion, st.isMob);
+  if (m <= 0) return;
   const t = e.touches?.[0];
   if (!t) return;
   touchActive = true;
-  updatePtrFromClient(t.clientX, t.clientY);
+  if (updatePtrFromClient(t.clientX, t.clientY)) wake();
  };
  const onRelease = () => {
   touchActive = false;
@@ -211,8 +234,23 @@ function mountBgLivePreviewCanvas(canvas, getState) {
  window.addEventListener('pointerup', onRelease, { passive: true });
  window.addEventListener('pointercancel', onRelease, { passive: true });
 
+ const rootObs =
+  typeof MutationObserver !== 'undefined'
+   ? new MutationObserver(() => {
+      wake();
+     })
+   : null;
+ try {
+  rootObs?.observe(document.documentElement, {
+   attributes: true,
+   attributeFilter: ['data-theme', 'data-skin', 'data-palette', 'data-motion', 'style'],
+  });
+ } catch {}
+
  const drawFrame = (now) => {
-  if (!canvas.isConnected) {
+  rafId = 0;
+  if (disposed || !canvas.isConnected) {
+   rootObs?.disconnect();
    window.removeEventListener('pointermove', onMove);
    window.removeEventListener('pointerup', onRelease);
    window.removeEventListener('pointercancel', onRelease);
@@ -454,16 +492,32 @@ function mountBgLivePreviewCanvas(canvas, getState) {
   }
 
   ctx.restore();
-  rafId = requestAnimationFrame(drawFrame);
+  frameCount += 1;
+  canvas.dataset.previewFrames = String(frameCount);
+  if (motion > 0) {
+   canvas.dataset.previewRafRunning = '1';
+   rafId = requestAnimationFrame(drawFrame);
+  } else {
+   canvas.dataset.previewRafRunning = '0';
+  }
  };
 
+ canvas.dataset.previewRafRunning = '0';
  rafId = requestAnimationFrame(drawFrame);
- return () => {
-  cancelAnimationFrame(rafId);
+ const cleanup = () => {
+  disposed = true;
+  if (rafId) {
+   cancelAnimationFrame(rafId);
+   rafId = 0;
+  }
+  canvas.dataset.previewRafRunning = '0';
+  rootObs?.disconnect();
   window.removeEventListener('pointermove', onMove);
   window.removeEventListener('pointerup', onRelease);
   window.removeEventListener('pointercancel', onRelease);
  };
+ cleanup.wake = wake;
+ return cleanup;
 }
 
 export class StudioController {
@@ -608,11 +662,22 @@ export class StudioController {
    localPrefs = JSON.parse(nativeStorageGet('kw_local_prefs_v1') || '{}') || {};
   } catch {}
   const ap = localPrefs.appearance || {};
-  const curTheme = document.documentElement.dataset.theme || ap.theme || 'light';
+  const inter = { ...(this.app?.interactionPrefs || {}), ...(localPrefs.interaction || {}) };
+  const curThemePref = document.documentElement.dataset.themePref || this.app?.themePreference || (ap.theme === 'auto' ? 'system' : ap.theme) || 'light';
+  const curTheme = document.documentElement.dataset.theme || (curThemePref === 'dark' ? 'dark' : 'light');
   const rawSk = document.documentElement.dataset.skin || ap.ui_skin || 'atelier';
   const curSk = UI_SKINS.some((x) => x.id === rawSk) ? rawSk : 'atelier';
   const curPal = document.documentElement.dataset.palette || ap.palette || 'amber';
   const curFont = document.body.dataset.font || ap.font_body || 'sans';
+  const curFontSize = Math.max(13, Math.min(18, Number(document.documentElement.dataset.fontSize || ap.font_size || 15)));
+  const curMathScale = Math.max(0.85, Math.min(1.35, Number(document.documentElement.dataset.mathScale || ap.math_scale || 1.04)));
+  const curDensity = ['compact', 'comfortable', 'spacious'].includes(document.documentElement.dataset.density || ap.density)
+   ? (document.documentElement.dataset.density || ap.density)
+   : 'comfortable';
+  const curSendOnEnter = inter.send_on_enter !== false;
+  const curSlashAuto = inter.slash_autocomplete !== false;
+  const curAutoInsp = inter.auto_open_inspector !== false;
+  const curSoundCue = Boolean(inter.sound_cue);
   const curLang = getUiLang();
   const isEnLang = curLang === 'en';
   const isJaLang = curLang === 'ja';
@@ -620,7 +685,7 @@ export class StudioController {
    COLOR_MOOD_PRESETS.find((m) => m.theme === curTheme && m.skin === curSk && m.palette === curPal)?.id || '';
   const curBtnStyle = document.documentElement.dataset.btnStyle || ap.button_style || 'tactile';
   const curMotif = this.app?.shader?.motif || ap.canvas_motif || 'inversion_grid';
-  const curMotion = normalizeBgMotion(curMotif, ap.motion !== undefined ? ap.motion : 0, true);
+  const curMotion = normalizeBgMotion(curMotif, ap.mobile_motion !== undefined && ap.mobile_motion !== null ? ap.mobile_motion : 0, true);
   const bgStatus = describeBgMotionStatus(curMotif, curMotion, true);
   const curGs = document.documentElement.dataset.guideStyle || ap.guide_style || 'circle';
 
@@ -667,8 +732,133 @@ export class StudioController {
     </div>
 
     <div class="st-mob-index-scroll">
-     <!-- 分组 1：外观手感（每项均真实可点、即时生效、零假按钮） -->
+     <!-- 分组 1：外观手感（首屏高频 4 项 + 紧邻折叠 4 项，每项均真实可点、即时生效） -->
      <div class="kw-mob-tab-pane ${curMobTab === 'appearance' ? 'is-active' : ''}" data-mob-pane="appearance">
+      <section class="kw-mob-set-card">
+       <div class="kw-mob-card-head">
+        <div>
+         <b class="kw-mob-card-title">${isEnLang ? 'Display & Interaction Preferences' : '常用外观与交互手感'}</b>
+         <div class="kw-mob-card-sub">${isEnLang ? 'Top 4 daily controls live here; 4 fine controls tucked below' : '首屏高频 4 项即时生效，其余 4 项收于下方折叠栏'}</div>
+        </div>
+       </div>
+       <div class="kw-prefs-primary-4" id="mobPrefsPrimary4" data-prefs-tier="primary-4">
+        <div class="kw-set-row">
+         <div class="kw-set-meta">
+          <span class="kw-set-lbl">${isEnLang ? 'Appearance Mode' : '明暗模式'}</span>
+          <span class="tiny">${isEnLang ? 'Tracks OS light/dark theme live' : '支持跟随操作系统深浅色自动切换'}</span>
+         </div>
+         <div class="seg" id="mobThemeSeg">
+          <button type="button" data-v="light" class="${curThemePref === 'light' ? 'on' : ''}">${esc(t('set.light'))}</button>
+          <button type="button" data-v="dark" class="${curThemePref === 'dark' ? 'on' : ''}">${esc(t('set.dark'))}</button>
+          <button type="button" data-v="system" class="${curThemePref === 'system' ? 'on' : ''}">${isEnLang ? 'System' : isJaLang ? 'システム' : '跟随系统'}</button>
+         </div>
+        </div>
+        <div class="kw-set-row">
+         <div class="kw-set-meta">
+          <span class="kw-set-lbl">${isEnLang ? 'Global Font Size' : '全局字号'}</span>
+          <span class="tiny">${isEnLang ? 'Scales reading typography independently of math formulas' : '与数学公式大小彼此独立缩放'}</span>
+         </div>
+         <div class="kw-range-ctrl">
+          <button type="button" class="kw-step-btn" id="mobFontSizeDec" aria-label="${isEnLang ? 'Decrease font size' : '减小字号'}">−</button>
+          <input type="range" class="kw-range-slider" id="mobFontSizeRange" min="13" max="18" step="1" value="${curFontSize}" aria-label="${isEnLang ? 'Global Font Size' : '全局字号'}">
+          <button type="button" class="kw-step-btn" id="mobFontSizeInc" aria-label="${isEnLang ? 'Increase font size' : '增大字号'}">+</button>
+          <span class="mono kw-range-val" id="mobFontSizeVal">${curFontSize}px</span>
+         </div>
+        </div>
+        <div class="kw-set-row">
+         <div class="kw-set-meta">
+          <span class="kw-set-lbl">${isEnLang ? 'Interface Density' : '界面密度'}</span>
+          <span class="tiny">${isEnLang ? 'Adjusts spacing across cards, nav, and messages' : '调节卡片、导航与消息留白松紧'}</span>
+         </div>
+         <div class="seg" id="mobDensitySeg">
+          <button type="button" data-v="compact" class="${curDensity === 'compact' ? 'on' : ''}">${isEnLang ? 'Compact' : '紧凑'}</button>
+          <button type="button" data-v="comfortable" class="${curDensity === 'comfortable' ? 'on' : ''}">${isEnLang ? 'Standard' : '标准'}</button>
+          <button type="button" data-v="spacious" class="${curDensity === 'spacious' ? 'on' : ''}">${isEnLang ? 'Spacious' : '宽松'}</button>
+         </div>
+        </div>
+        <div class="kw-set-row">
+         <div class="kw-set-meta">
+          <span class="kw-set-lbl">${isEnLang ? 'Send on Enter' : '回车发送'}</span>
+          <span class="tiny">${isEnLang ? 'IME guarded; when off, Enter adds newline and Ctrl/Cmd+Enter sends' : '输入法选词按回车绝不误发；关闭后 Enter 换行、Ctrl+Enter 发送'}</span>
+         </div>
+         <label class="switch"><input type="checkbox" id="mobSendOnEnter" ${curSendOnEnter ? 'checked' : ''}><span class="track"></span></label>
+        </div>
+       </div>
+       <details class="kw-set-fold kw-prefs-more-4" id="mobPrefsMore4" data-prefs-tier="more-4">
+        <summary>${isEnLang ? 'More Fine Display & Interaction Controls (4)' : '更多精细显示与交互手感（4 项）'}</summary>
+        <div class="kw-set-fold-body">
+         <div class="kw-set-row">
+          <div class="kw-set-meta">
+           <span class="kw-set-lbl">${isEnLang ? 'Math Formula Scale' : '公式单独大小'}</span>
+           <span class="tiny">${isEnLang ? 'Scales KaTeX formulas independently of body text' : '独立缩放 KaTeX 数学公式，不影响正文字号'}</span>
+          </div>
+          <div class="kw-range-ctrl">
+           <button type="button" class="kw-step-btn" id="mobMathScaleDec" aria-label="${isEnLang ? 'Decrease formula scale' : '缩小公式'}">−</button>
+           <input type="range" class="kw-range-slider" id="mobMathScaleRange" min="0.85" max="1.35" step="0.01" value="${curMathScale.toFixed(2)}" aria-label="${isEnLang ? 'Math Formula Scale' : '公式单独大小'}">
+           <button type="button" class="kw-step-btn" id="mobMathScaleInc" aria-label="${isEnLang ? 'Increase formula scale' : '放大公式'}">+</button>
+           <span class="mono kw-range-val" id="mobMathScaleVal">${Math.round(curMathScale * 100)}%</span>
+          </div>
+         </div>
+         <div class="kw-set-row">
+          <div class="kw-set-meta">
+           <span class="kw-set-lbl">${isEnLang ? 'Slash Command Autocomplete (/)' : '/ 快捷命令自动补全'}</span>
+           <span class="tiny">${isEnLang ? 'Shows slash command suggestions when typing / in chat input' : '在对话输入框键入 / 时弹出快捷指令列表'}</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="mobSlashAutocomplete" ${curSlashAuto ? 'checked' : ''}><span class="track"></span></label>
+         </div>
+         <div class="kw-set-row">
+          <div class="kw-set-meta">
+           <span class="kw-set-lbl">${isEnLang ? 'Auto-Open Inspector Panel' : '自动弹出参考/图解栏'}</span>
+           <span class="tiny">${isEnLang ? 'Auto-expands inspector on Stepboards, sources, or logic chains' : '回答含分步白板、引用来源或逻辑链时自动展开透视栏'}</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="mobAutoOpenInspector" ${curAutoInsp ? 'checked' : ''}><span class="track"></span></label>
+         </div>
+         <div class="kw-set-row">
+          <div class="kw-set-meta">
+           <span class="kw-set-lbl">${isEnLang ? 'Subtle Sound Cues' : '微操作提示音'}</span>
+           <span class="tiny">${isEnLang ? 'Local zero-dependency soft chime (off by default)' : '本地零依赖轻柔提示音，默认关闭'}</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="mobSoundCue" ${curSoundCue ? 'checked' : ''}><span class="track"></span></label>
+         </div>
+        </div>
+       </details>
+      </section>
+
+      <section class="kw-mob-set-card">
+       <div class="kw-mob-card-head">
+        <div>
+         <b class="kw-mob-card-title">${isEnLang ? 'Skin & Accent Color' : '纸感皮肤与强调色'}</b>
+         <div class="kw-mob-card-sub">${isEnLang ? 'Switch surface material or tap custom HSV color picker' : '切换界面质感，或点击右侧按钮打开大触控 HSV 调色盘'}</div>
+        </div>
+       </div>
+       <div class="kw-skin-picker-grid is-mob-grid" id="mobSkinGrid">
+        ${UI_SKINS.map(
+         (sk) => `<button type="button" class="kw-skin-tile ${curSk === sk.id ? 'on' : ''}" data-skin="${esc(sk.id)}">
+          <div class="kw-skin-tile-head">
+           <span class="kw-skin-tile-title"><span>${esc(sk.label)}</span></span>
+           <span class="kw-skin-swatches" aria-hidden="true">${(sk.colors || []).map((c) => `<i style="background:${esc(c)}"></i>`).join('')}</span>
+          </div>
+          <div class="kw-skin-tile-sub">${esc(sk.badge)}</div>
+         </button>`
+        ).join('')}
+       </div>
+       <div class="kw-mob-pal-row">
+        <span class="kw-mob-inline-lbl">${isEnLang ? 'Accent' : '强调色'}</span>
+        <div class="kw-swatch-strip" id="mobPaletteGrid">
+         ${ACCENT_PALETTES.map((pal) => {
+          const pLbl = isEnLang ? pal.label_en : isJaLang ? pal.label_ja : pal.label;
+          return `<button type="button" class="palette-swatch-btn is-dot-only ${curPal === pal.id ? 'on' : ''}" data-pal="${pal.id}" title="${esc(pLbl)}" aria-label="${esc(pLbl)}">
+           <span class="palette-dot" style="--dot-light:${esc(pal.light)};--dot-dark:${esc(pal.dark)}"></span>
+          </button>`;
+         }).join('')}
+         <button type="button" class="kw-color-trigger-btn is-mob-touch ${curPal === 'custom' ? 'on' : ''}" id="mobCustomColorBtn" title="${isEnLang ? 'Custom Accent Color' : '自定义强调色'}" aria-label="${isEnLang ? 'Custom Accent Color' : '自定义强调色'}">
+          <span class="kw-color-trigger-dot" id="mobCustomColorDot" style="background:${esc(ap.custom_accent || '#9A521E')}"></span>
+          <span class="mono" id="mobCustomColorHex">${esc((ap.custom_accent || '#9A521E').toUpperCase())}</span>
+         </button>
+        </div>
+       </div>
+      </section>
+
       <section class="kw-mob-set-card">
        <div class="kw-mob-card-head">
         <div>
@@ -700,46 +890,6 @@ export class StudioController {
           </span>
          </button>`;
         }).join('')}
-       </div>
-      </section>
-
-      <section class="kw-mob-set-card">
-       <div class="kw-mob-card-head">
-        <div>
-         <b class="kw-mob-card-title">纸感与明暗</b>
-         <div class="kw-mob-card-sub">底色、纸纹与全站强调色</div>
-        </div>
-        <div class="seg" id="mobThemeSeg">
-         <button type="button" data-v="light" class="${curTheme !== 'dark' ? 'on' : ''}">浅色</button>
-         <button type="button" data-v="dark" class="${curTheme === 'dark' ? 'on' : ''}">深色</button>
-        </div>
-       </div>
-       <div class="kw-skin-picker-grid is-mob-grid" id="mobSkinGrid">
-        ${UI_SKINS.map(
-         (sk) => `<button type="button" class="kw-skin-tile ${curSk === sk.id ? 'on' : ''}" data-skin="${esc(sk.id)}">
-          <div class="kw-skin-tile-head">
-           <span class="kw-skin-tile-title"><span>${esc(sk.label)}</span></span>
-           <span class="kw-skin-swatches" aria-hidden="true">${(sk.colors || []).map((c) => `<i style="background:${esc(c)}"></i>`).join('')}</span>
-          </div>
-          <div class="kw-skin-tile-sub">${esc(sk.badge)}</div>
-         </button>`
-        ).join('')}
-       </div>
-       <div class="kw-mob-pal-row">
-        <span class="kw-mob-inline-lbl">强调色</span>
-        <div class="kw-swatch-strip" id="mobPaletteGrid">
-         ${ACCENT_PALETTES.map((pal) => {
-          const pLbl = isEnLang ? pal.label_en : isJaLang ? pal.label_ja : pal.label;
-          return `<button type="button" class="palette-swatch-btn is-dot-only ${curPal === pal.id ? 'on' : ''}" data-pal="${pal.id}" title="${esc(pLbl)}" aria-label="${esc(pLbl)}">
-           <span class="palette-dot" style="--dot-light:${esc(pal.light)};--dot-dark:${esc(pal.dark)}"></span>
-          </button>`;
-         }).join('')}
-         <label class="kw-color-trigger-btn ${curPal === 'custom' ? 'on' : ''}" id="mobCustomColorWrap" title="自定义强调色" style="cursor:pointer">
-          <span class="kw-color-trigger-dot" id="mobCustomColorDot" style="background:${esc(ap.custom_accent || '#9A521E')}"></span>
-          <span class="mono" style="font-size:11px">#</span>
-          <input type="color" id="mobCustomColorInp" value="${esc(ap.custom_accent || '#9A521E')}" style="position:absolute;opacity:0;width:1px;height:1px;pointer-events:none">
-         </label>
-        </div>
        </div>
       </section>
 
@@ -913,7 +1063,7 @@ export class StudioController {
     (() => {
      try {
       const p = JSON.parse(nativeStorageGet('kw_local_prefs_v1') || '{}');
-      return p?.appearance?.motion ?? 0;
+      return p?.appearance?.mobile_motion ?? 0;
      } catch {
       return 0;
      }
@@ -936,10 +1086,11 @@ export class StudioController {
      this.root.querySelectorAll('#mobMotionSeg button').forEach((x) => x.classList.toggle('on', x === b));
      document.documentElement.dataset.motion = String(mobMotion);
      this.app.shader?.configure({ motif: mobMotif, motion: mobMotion });
-     this.app.persistAppearancePatch?.({ canvas_motif: mobMotif, motion: mobMotion });
+     this.app.persistAppearancePatch?.({ canvas_motif: mobMotif, mobile_motion: mobMotion });
      if (mobMotion >= 3) {
       this.app.shader?.pulseFocus(e.clientX || innerWidth * 0.5, e.clientY || innerHeight * 0.45);
      }
+     this._cleanupMobBgPreview?.wake?.();
      syncMobBgStatusUI();
     });
    };
@@ -979,7 +1130,7 @@ export class StudioController {
     this.root.querySelectorAll('#mobThemeSeg button').forEach((x) => x.classList.toggle('on', x.dataset.v === mp.theme));
     this.root.querySelectorAll('#mobSkinGrid .kw-skin-tile').forEach((x) => x.classList.toggle('on', x.dataset.skin === mp.skin));
     this.root.querySelectorAll('#mobPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.toggle('on', x.dataset.pal === mp.palette));
-    this.root.querySelector('#mobCustomColorWrap')?.classList.remove('on');
+    this.root.querySelector('#mobCustomColorBtn')?.classList.remove('on');
     syncMobMoodHighlight();
    });
    this.root.querySelector('#mobThemeSeg')?.addEventListener('click', (e) => {
@@ -988,6 +1139,53 @@ export class StudioController {
     this.root.querySelectorAll('#mobThemeSeg button').forEach((x) => x.classList.toggle('on', x === b));
     this.app.applyTheme(b.dataset.v, e.clientX, e.clientY);
     syncMobMoodHighlight();
+   });
+   const mobFontRange = this.root.querySelector('#mobFontSizeRange');
+   const mobFontVal = this.root.querySelector('#mobFontSizeVal');
+   const setMobFontSize = (nextVal) => {
+    const clamped = Math.max(13, Math.min(18, Math.round(Number(nextVal) || 15)));
+    if (mobFontRange) mobFontRange.value = String(clamped);
+    if (mobFontVal) mobFontVal.textContent = `${clamped}px`;
+    this.app.applyFontSize?.(clamped, { persist: true });
+   };
+   mobFontRange?.addEventListener('input', () => setMobFontSize(mobFontRange.value));
+   mobFontRange?.addEventListener('change', () => setMobFontSize(mobFontRange.value));
+   this.root.querySelector('#mobFontSizeDec')?.addEventListener('click', () => setMobFontSize((Number(mobFontRange?.value) || 15) - 1));
+   this.root.querySelector('#mobFontSizeInc')?.addEventListener('click', () => setMobFontSize((Number(mobFontRange?.value) || 15) + 1));
+
+   this.root.querySelector('#mobDensitySeg')?.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-v]');
+    if (!b) return;
+    this.root.querySelectorAll('#mobDensitySeg button').forEach((x) => x.classList.toggle('on', x === b));
+    this.app.applyDensity?.(b.dataset.v, { persist: true });
+   });
+   this.root.querySelector('#mobSendOnEnter')?.addEventListener('change', (e) => {
+    this.app.persistInteractionPatch?.({ send_on_enter: Boolean(e.target.checked) });
+   });
+
+   const mobMathRange = this.root.querySelector('#mobMathScaleRange');
+   const mobMathVal = this.root.querySelector('#mobMathScaleVal');
+   const setMobMathScale = (nextVal) => {
+    const clamped = Math.max(0.85, Math.min(1.35, Math.round((Number(nextVal) || 1.04) * 100) / 100));
+    if (mobMathRange) mobMathRange.value = clamped.toFixed(2);
+    if (mobMathVal) mobMathVal.textContent = `${Math.round(clamped * 100)}%`;
+    this.app.applyMathScale?.(clamped, { persist: true });
+   };
+   mobMathRange?.addEventListener('input', () => setMobMathScale(mobMathRange.value));
+   mobMathRange?.addEventListener('change', () => setMobMathScale(mobMathRange.value));
+   this.root.querySelector('#mobMathScaleDec')?.addEventListener('click', () => setMobMathScale((Number(mobMathRange?.value) || 1.04) - 0.05));
+   this.root.querySelector('#mobMathScaleInc')?.addEventListener('click', () => setMobMathScale((Number(mobMathRange?.value) || 1.04) + 0.05));
+
+   this.root.querySelector('#mobSlashAutocomplete')?.addEventListener('change', (e) => {
+    this.app.persistInteractionPatch?.({ slash_autocomplete: Boolean(e.target.checked) });
+   });
+   this.root.querySelector('#mobAutoOpenInspector')?.addEventListener('change', (e) => {
+    this.app.persistInteractionPatch?.({ auto_open_inspector: Boolean(e.target.checked) });
+   });
+   this.root.querySelector('#mobSoundCue')?.addEventListener('change', (e) => {
+    const enabled = Boolean(e.target.checked);
+    this.app.persistInteractionPatch?.({ sound_cue: enabled });
+    if (enabled) playSoundCue('toggle');
    });
    this.root.querySelector('#mobSkinGrid')?.addEventListener('click', (e) => {
     const tile = e.target.closest('[data-skin]');
@@ -1000,19 +1198,41 @@ export class StudioController {
     const btn = e.target.closest('[data-pal]');
     if (!btn) return;
     this.root.querySelectorAll('#mobPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.toggle('on', x === btn));
-    this.root.querySelector('#mobCustomColorWrap')?.classList.remove('on');
+    this.root.querySelector('#mobCustomColorBtn')?.classList.remove('on');
     this.app.applyPalette(btn.dataset.pal);
     syncMobMoodHighlight();
    });
-   const mobColorInp = this.root.querySelector('#mobCustomColorInp');
-   mobColorInp?.addEventListener('input', () => {
-    const hex = String(mobColorInp.value || '#9A521E').toUpperCase();
-    const dot = this.root.querySelector('#mobCustomColorDot');
-    if (dot) dot.style.background = hex;
-    this.root.querySelectorAll('#mobPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.remove('on'));
-    this.root.querySelector('#mobCustomColorWrap')?.classList.add('on');
-    this.app.applyPalette('custom', hex);
-    syncMobMoodHighlight();
+   this.root.querySelector('#mobCustomColorBtn')?.addEventListener('click', () => {
+    const prevPal = document.documentElement.dataset.palette || 'amber';
+    const prevCustom = (() => {
+     try {
+      const p = JSON.parse(nativeStorageGet('kw_local_prefs_v1') || '{}');
+      return p?.appearance?.custom_accent || '';
+     } catch {
+      return '';
+     }
+    })();
+    const initHex = /^#[0-9a-fA-F]{6}$/.test(prevCustom) ? prevCustom : '#9A521E';
+    openHsvColorPickerModal({
+     initialHex: initHex,
+     onLiveChange: (hex) => {
+      this.app.applyPalette('custom', hex, { persist: false });
+     },
+     onConfirm: (hex) => {
+      const clean = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex.toUpperCase() : '#9A521E';
+      const dot = this.root.querySelector('#mobCustomColorDot');
+      if (dot) dot.style.background = clean;
+      const hexLbl = this.root.querySelector('#mobCustomColorHex');
+      if (hexLbl) hexLbl.textContent = clean;
+      this.root.querySelectorAll('#mobPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.remove('on'));
+      this.root.querySelector('#mobCustomColorBtn')?.classList.add('on');
+      this.app.applyPalette('custom', clean, { persist: true });
+      syncMobMoodHighlight();
+     },
+     onCancel: () => {
+      this.app.applyPalette(prevPal, prevCustom, { persist: false });
+     },
+    });
    });
    this.root.querySelector('#mobFontGrid')?.addEventListener('click', (e) => {
     const card = e.target.closest('[data-font-pick]');
@@ -1051,7 +1271,8 @@ export class StudioController {
     }
     document.documentElement.dataset.motion = String(mobMotion);
     this.app.shader?.configure({ motif: mobMotif, motion: mobMotion });
-    this.app.persistAppearancePatch?.({ canvas_motif: mobMotif, motion: mobMotion });
+    this.app.persistAppearancePatch?.({ canvas_motif: mobMotif, mobile_motion: mobMotion });
+    this._cleanupMobBgPreview?.wake?.();
     syncMobBgStatusUI();
    });
    this.root.querySelector('#mobGuideStyleSeg')?.addEventListener('click', (e) => {
@@ -1327,12 +1548,14 @@ export class StudioController {
      ? {
         ...srvPrefs,
         appearance: { ...(srvPrefs.appearance || {}), ...(localPrefs.appearance || {}) },
+        ...(localPrefs.interaction ? { interaction: { ...(srvPrefs.interaction || {}), ...(localPrefs.interaction || {}) } } : {}),
         appearance_updated_at: localTs,
        }
      : srvPrefs
-   : localPrefs || { profile: {}, appearance: {}, privacy: {} };
+   : localPrefs || { profile: {}, appearance: {}, interaction: {}, privacy: {} };
   const p = prefs.profile || {};
   const ap = prefs.appearance || {};
+  const inter = { ...(this.app?.interactionPrefs || {}), ...(prefs.interaction || {}) };
   const pr = prefs.privacy || {};
   const sc = prefs.sprint_config || {};
   const ws = prefs.web_search || {};
@@ -1346,8 +1569,18 @@ export class StudioController {
   const curLang = getUiLang();
   const isEnLang = curLang === 'en';
   const isJaLang = curLang === 'ja';
-  const curThemeDesk = document.documentElement.dataset.theme || ap.theme || 'light';
+  const curThemePrefDesk = document.documentElement.dataset.themePref || this.app?.themePreference || (ap.theme === 'auto' ? 'system' : ap.theme) || 'light';
+  const curThemeDesk = document.documentElement.dataset.theme || (curThemePrefDesk === 'dark' ? 'dark' : 'light');
   const curPalDesk = document.documentElement.dataset.palette || ap.palette || 'amber';
+  const curFontSizeDesk = Math.max(13, Math.min(18, Number(document.documentElement.dataset.fontSize || ap.font_size || 15)));
+  const curMathScaleDesk = Math.max(0.85, Math.min(1.35, Number(document.documentElement.dataset.mathScale || ap.math_scale || 1.04)));
+  const curDensityDesk = ['compact', 'comfortable', 'spacious'].includes(document.documentElement.dataset.density || ap.density)
+   ? (document.documentElement.dataset.density || ap.density)
+   : 'comfortable';
+  const curSendOnEnterDesk = inter.send_on_enter !== false;
+  const curSlashAutoDesk = inter.slash_autocomplete !== false;
+  const curAutoInspDesk = inter.auto_open_inspector !== false;
+  const curSoundCueDesk = Boolean(inter.sound_cue);
   const activeDeskMoodId =
    COLOR_MOOD_PRESETS.find((m) => m.theme === curThemeDesk && m.skin === curSk && m.palette === curPalDesk)?.id || '';
   const eduSummary = [p.stage, p.grade, p.major].filter(Boolean).join(' · ') || '未设置学段方向';
@@ -1368,6 +1601,95 @@ export class StudioController {
         ${LANG_OPTIONS.map((lo) => `<button type="button" data-v="${esc(lo.id)}" class="${curLang === lo.id ? 'on' : ''}">${esc(lo.label)}</button>`).join('')}
        </div>
       </div>
+
+      <div class="kw-prefs-primary-4" id="kwPrefsPrimary4" data-prefs-tier="primary-4">
+       <div class="kw-set-row">
+        <div class="kw-set-meta">
+         <span class="kw-set-lbl">${esc(t('set.theme'))}</span>
+         <span class="tiny">${isEnLang ? 'Supports live OS light/dark synchronization' : '支持浅色、深色与跟随操作系统实时切换'}</span>
+        </div>
+        <div class="seg" id="apThemeSeg">
+         <button type="button" data-v="light" class="${curThemePrefDesk === 'light' ? 'on' : ''}">${esc(t('set.light'))}</button>
+         <button type="button" data-v="dark" class="${curThemePrefDesk === 'dark' ? 'on' : ''}">${esc(t('set.dark'))}</button>
+         <button type="button" data-v="system" class="${curThemePrefDesk === 'system' ? 'on' : ''}">${isEnLang ? 'System' : isJaLang ? 'システム' : '跟随系统'}</button>
+        </div>
+       </div>
+
+       <div class="kw-set-row">
+        <div class="kw-set-meta">
+         <span class="kw-set-lbl">${isEnLang ? 'Global Font Size' : '全局字号'}</span>
+         <span class="tiny">${isEnLang ? 'Scales reading typography cleanly across views' : '调节正文与阅读基准字号（与公式缩放彼此独立）'}</span>
+        </div>
+        <div class="kw-range-ctrl">
+         <button type="button" class="kw-step-btn" id="apFontSizeDec" aria-label="减小字号">−</button>
+         <input type="range" class="kw-range-slider" id="apFontSizeRange" min="13" max="18" step="1" value="${curFontSizeDesk}" aria-label="全局字号">
+         <button type="button" class="kw-step-btn" id="apFontSizeInc" aria-label="增大字号">+</button>
+         <span class="mono kw-range-val" id="apFontSizeVal">${curFontSizeDesk}px</span>
+        </div>
+       </div>
+
+       <div class="kw-set-row">
+        <div class="kw-set-meta">
+         <span class="kw-set-lbl">${isEnLang ? 'Interface Density' : '界面密度'}</span>
+         <span class="tiny">${isEnLang ? 'Adjusts spacing across cards, nav, and messages' : '实时调整卡片、导航栏与对话消息的留白松紧'}</span>
+        </div>
+        <div class="seg" id="apDensitySeg">
+         <button type="button" data-v="compact" class="${curDensityDesk === 'compact' ? 'on' : ''}">${isEnLang ? 'Compact' : '紧凑'}</button>
+         <button type="button" data-v="comfortable" class="${curDensityDesk === 'comfortable' ? 'on' : ''}">${isEnLang ? 'Standard' : '标准'}</button>
+         <button type="button" data-v="spacious" class="${curDensityDesk === 'spacious' ? 'on' : ''}">${isEnLang ? 'Spacious' : '宽松'}</button>
+        </div>
+       </div>
+
+       <div class="kw-set-row">
+        <div class="kw-set-meta">
+         <span class="kw-set-lbl">${isEnLang ? 'Send on Enter' : '回车发送'}</span>
+         <span class="tiny">${isEnLang ? 'IME composition guarded; when off, Enter inserts a newline and Ctrl/Cmd+Enter sends' : '开启后按 Enter 发送（中文/多语输入法选词按回车绝不误发）；关闭后 Enter 换行、Ctrl+Enter 发送'}</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="apSendOnEnter" ${curSendOnEnterDesk ? 'checked' : ''}><span class="track"></span></label>
+       </div>
+      </div>
+
+      <details class="kw-set-fold kw-prefs-more-4" id="kwPrefsMore4" data-prefs-tier="more-4">
+       <summary>${isEnLang ? 'More Fine Display & Interaction Controls (4)' : '更多精细显示与交互手感（4 项：公式缩放 / 快捷命令 / 自动右侧栏 / 提示音）'}</summary>
+       <div class="kw-set-fold-body">
+        <div class="kw-set-row">
+         <div class="kw-set-meta">
+          <span class="kw-set-lbl">${isEnLang ? 'Math Formula Scale' : '公式单独大小'}</span>
+          <span class="tiny">${isEnLang ? 'Scales KaTeX formulas independently of body font size' : '独立调节 KaTeX 数学公式比例（85%–135%），不影响正文字号'}</span>
+         </div>
+         <div class="kw-range-ctrl">
+          <button type="button" class="kw-step-btn" id="apMathScaleDec" aria-label="缩小公式">−</button>
+          <input type="range" class="kw-range-slider" id="apMathScaleRange" min="0.85" max="1.35" step="0.01" value="${curMathScaleDesk.toFixed(2)}" aria-label="公式单独大小">
+          <button type="button" class="kw-step-btn" id="apMathScaleInc" aria-label="放大公式">+</button>
+          <span class="mono kw-range-val" id="apMathScaleVal">${Math.round(curMathScaleDesk * 100)}%</span>
+         </div>
+        </div>
+
+        <div class="kw-set-row">
+         <div class="kw-set-meta">
+          <span class="kw-set-lbl">${isEnLang ? 'Slash Command Autocomplete (/)' : '/ 快捷命令自动补全'}</span>
+          <span class="tiny">${isEnLang ? 'Show slash command suggestions when typing / in chat input' : '在对话输入框首字符输入 / 时自动弹出常用快捷命令候选'}</span>
+         </div>
+         <label class="switch"><input type="checkbox" id="apSlashAutocomplete" ${curSlashAutoDesk ? 'checked' : ''}><span class="track"></span></label>
+        </div>
+
+        <div class="kw-set-row">
+         <div class="kw-set-meta">
+          <span class="kw-set-lbl">${isEnLang ? 'Auto-Open Inspector Panel' : '自动弹出右侧参考/图解栏'}</span>
+          <span class="tiny">${isEnLang ? 'Automatically expand right inspector when replies include Stepboards, sources, or logic chains' : '当 AI 回答包含分步白板、参考出处或逻辑链节点时自动展开右侧透视栏'}</span>
+         </div>
+         <label class="switch"><input type="checkbox" id="apAutoOpenInspector" ${curAutoInspDesk ? 'checked' : ''}><span class="track"></span></label>
+        </div>
+
+        <div class="kw-set-row">
+         <div class="kw-set-meta">
+          <span class="kw-set-lbl">${isEnLang ? 'Subtle Sound Cues' : '微操作提示音'}</span>
+          <span class="tiny">${isEnLang ? 'Zero-dependency soft Web Audio chimes on send/complete/confirm (off by default)' : '纯本地 Web Audio 柔和微提示音（发送、完成与保存提示，默认关闭）'}</span>
+         </div>
+         <label class="switch"><input type="checkbox" id="apSoundCue" ${curSoundCueDesk ? 'checked' : ''}><span class="track"></span></label>
+        </div>
+       </div>
+      </details>
 
       <div class="kw-set-block">
        <div class="kw-set-label-row">
@@ -1403,16 +1725,6 @@ export class StudioController {
           </div>
          </button>`
         ).join('')}
-       </div>
-      </div>
-
-      <div class="kw-set-row">
-       <div class="kw-set-meta">
-        <span class="kw-set-lbl">${esc(t('set.theme'))}</span>
-       </div>
-       <div class="seg" id="apThemeSeg">
-        <button type="button" data-v="light" class="${curThemeDesk !== 'dark' ? 'on' : ''}">${esc(t('set.light'))}</button>
-        <button type="button" data-v="dark" class="${curThemeDesk === 'dark' ? 'on' : ''}">${esc(t('set.dark'))}</button>
        </div>
       </div>
 
@@ -1490,16 +1802,16 @@ export class StudioController {
           <span class="tiny" style="color:var(--ink-2);font-weight:500">${esc(t('set.bg_motion'))}</span>
           <div id="apMotionHost">${renderBgMotionControlsHTML(
            ap.canvas_motif || 'inversion_grid',
-           ap.motion,
+           this._isMobileTarget() ? (ap.mobile_motion ?? 0) : ap.motion,
            this._isMobileTarget(),
            'apMotionSeg'
           )}</div>
          </div>
         </div>
-        <div class="kw-bg-live-card ${normalizeBgMotion(ap.canvas_motif || 'inversion_grid', ap.motion, this._isMobileTarget()) >= 3 ? 'is-follow' : ''}" id="apBgLiveCard">
+        <div class="kw-bg-live-card ${normalizeBgMotion(ap.canvas_motif || 'inversion_grid', this._isMobileTarget() ? (ap.mobile_motion ?? 0) : ap.motion, this._isMobileTarget()) >= 3 ? 'is-follow' : ''}" id="apBgLiveCard">
          <canvas class="kw-bg-live-canvas" id="apBgLiveCanvas"></canvas>
          <div class="kw-bg-live-overlay">
-          <span class="kw-bg-live-caption" id="apBgStatusBadge">${esc(describeBgMotionStatus(ap.canvas_motif || 'inversion_grid', ap.motion, this._isMobileTarget()).text)}</span>
+          <span class="kw-bg-live-caption" id="apBgStatusBadge">${esc(describeBgMotionStatus(ap.canvas_motif || 'inversion_grid', this._isMobileTarget() ? (ap.mobile_motion ?? 0) : ap.motion, this._isMobileTarget()).text)}</span>
          </div>
         </div>
        </div>
@@ -1693,15 +2005,20 @@ export class StudioController {
 
   let pickedSym = p.symbol || '◇';
   let pickedAvatarImg = p.avatar_image || '';
-  let pickedTheme = ap.theme || document.documentElement.dataset.theme || 'light';
+  let pickedTheme = curThemePrefDesk;
   let pickedSkin = curSk;
   let pickedPalette = ap.palette || document.documentElement.dataset.palette || 'amber';
   let pickedCustomAccent = ap.custom_accent || '#9A521E';
   let pickedGuideStyle = document.documentElement.dataset.guideStyle || ap.guide_style || 'circle';
   let pickedBtnStyle = document.documentElement.dataset.btnStyle || ap.button_style || 'tactile';
   let pickedMotif = ap.canvas_motif || 'inversion_grid';
-  let pickedMotion = normalizeBgMotion(pickedMotif, ap.motion, this._isMobileTarget());
+  let pickedMotion = normalizeBgMotion(pickedMotif, isMobPrefs ? (ap.mobile_motion ?? 0) : ap.motion, isMobPrefs);
   let pickedFont = ap.font_body || 'sans';
+  let pickedFontSize = curFontSizeDesk;
+  let pickedMathScale = curMathScaleDesk;
+  let fontSizeDirty = false;
+  let mathScaleDirty = false;
+  let pickedDensity = curDensityDesk;
   let pickedWsMode = wsMode;
   let pickedWsBudget = wsBudget;
 
@@ -1738,16 +2055,28 @@ export class StudioController {
      rollover_hour: validRollover,
     },
     appearance: {
-     theme: document.documentElement.dataset.theme || pickedTheme,
+     ...(ap || {}),
+     theme: document.documentElement.dataset.themePref || this.app?.themePreference || pickedTheme,
      ui_skin: document.documentElement.dataset.skin || pickedSkin,
      palette: pickedPalette,
      custom_accent: pickedCustomAccent,
      guide_style: pickedGuideStyle,
      button_style: pickedBtnStyle,
      canvas_motif: pickedMotif,
-     motion: pickedMotion,
+     motion: isMobPrefs ? (ap.motion ?? 2) : pickedMotion,
+     ...(isMobPrefs ? { mobile_motion: pickedMotion } : {}),
      font_body: pickedFont,
+     font_size: fontSizeDirty || ap.font_size == null ? pickedFontSize : ap.font_size,
+     math_scale: mathScaleDirty || ap.math_scale == null ? pickedMathScale : ap.math_scale,
+     density: pickedDensity,
      language: getUiLang(),
+    },
+    interaction: {
+     ...(this.app?.interactionPrefs || {}),
+     send_on_enter: box.querySelector('#apSendOnEnter') ? Boolean(box.querySelector('#apSendOnEnter').checked) : true,
+     slash_autocomplete: box.querySelector('#apSlashAutocomplete') ? Boolean(box.querySelector('#apSlashAutocomplete').checked) : true,
+     auto_open_inspector: box.querySelector('#apAutoOpenInspector') ? Boolean(box.querySelector('#apAutoOpenInspector').checked) : true,
+     sound_cue: box.querySelector('#apSoundCue') ? Boolean(box.querySelector('#apSoundCue').checked) : false,
     },
     privacy: {
      ...(pr || {}),
@@ -1772,6 +2101,7 @@ export class StudioController {
     await saveLocalUserPreferencesForSync({
      profile: nextPayload.profile,
      appearance: nextPayload.appearance,
+     interaction: nextPayload.interaction,
     }).catch(() => {});
    } else {
     try {
@@ -1779,6 +2109,7 @@ export class StudioController {
      const mergedSaved = {
       ...(updated || nextPayload),
       appearance: { ...(updated?.appearance || {}), ...nextPayload.appearance },
+      interaction: { ...(updated?.interaction || {}), ...nextPayload.interaction },
       appearance_updated_at: nextPayload.appearance_updated_at,
       profile_updated_at: nextPayload.profile_updated_at,
      };
@@ -1794,6 +2125,7 @@ export class StudioController {
      await saveLocalUserPreferencesForSync({
       profile: nextPayload.profile,
       appearance: nextPayload.appearance,
+      interaction: nextPayload.interaction,
      }).catch(() => {});
     }
    }
@@ -1975,13 +2307,64 @@ export class StudioController {
    this.app.applyTheme(v, ev?.clientX, ev?.clientY);
    syncDeskMoodHighlight();
   });
+  const apFontRange = box.querySelector('#apFontSizeRange');
+  const apFontVal = box.querySelector('#apFontSizeVal');
+  const setDeskFontSize = (nextVal) => {
+   const clamped = Math.max(13, Math.min(18, Math.round(Number(nextVal) || 15)));
+   pickedFontSize = clamped;
+   fontSizeDirty = true;
+   if (apFontRange) apFontRange.value = String(clamped);
+   if (apFontVal) apFontVal.textContent = `${clamped}px`;
+   this.app.applyFontSize?.(clamped, { persist: true });
+  };
+  apFontRange?.addEventListener('input', () => setDeskFontSize(apFontRange.value));
+  apFontRange?.addEventListener('change', () => setDeskFontSize(apFontRange.value));
+  box.querySelector('#apFontSizeDec')?.addEventListener('click', () => setDeskFontSize(pickedFontSize - 1));
+  box.querySelector('#apFontSizeInc')?.addEventListener('click', () => setDeskFontSize(pickedFontSize + 1));
+
+  bindSeg('#apDensitySeg', (v) => {
+   pickedDensity = v;
+   this.app.applyDensity?.(v, { persist: true });
+  });
+  attachFluidSegSlider(box.querySelector('#apDensitySeg'));
+
+  box.querySelector('#apSendOnEnter')?.addEventListener('change', (e) => {
+   this.app.persistInteractionPatch?.({ send_on_enter: Boolean(e.target.checked) });
+  });
+
+  const apMathRange = box.querySelector('#apMathScaleRange');
+  const apMathVal = box.querySelector('#apMathScaleVal');
+  const setDeskMathScale = (nextVal) => {
+   const clamped = Math.max(0.85, Math.min(1.35, Math.round((Number(nextVal) || 1.04) * 100) / 100));
+   pickedMathScale = clamped;
+   mathScaleDirty = true;
+   if (apMathRange) apMathRange.value = clamped.toFixed(2);
+   if (apMathVal) apMathVal.textContent = `${Math.round(clamped * 100)}%`;
+   this.app.applyMathScale?.(clamped, { persist: true });
+  };
+  apMathRange?.addEventListener('input', () => setDeskMathScale(apMathRange.value));
+  apMathRange?.addEventListener('change', () => setDeskMathScale(apMathRange.value));
+  box.querySelector('#apMathScaleDec')?.addEventListener('click', () => setDeskMathScale(pickedMathScale - 0.05));
+  box.querySelector('#apMathScaleInc')?.addEventListener('click', () => setDeskMathScale(pickedMathScale + 0.05));
+
+  box.querySelector('#apSlashAutocomplete')?.addEventListener('change', (e) => {
+   this.app.persistInteractionPatch?.({ slash_autocomplete: Boolean(e.target.checked) });
+  });
+  box.querySelector('#apAutoOpenInspector')?.addEventListener('change', (e) => {
+   this.app.persistInteractionPatch?.({ auto_open_inspector: Boolean(e.target.checked) });
+  });
+  box.querySelector('#apSoundCue')?.addEventListener('change', (e) => {
+   const enabled = Boolean(e.target.checked);
+   this.app.persistInteractionPatch?.({ sound_cue: enabled });
+   if (enabled) playSoundCue('toggle');
+  });
   box.querySelector('#apSkinGrid')?.addEventListener('click', (e) => {
    const tile = e.target.closest('[data-skin]');
    if (!tile) return;
    pickedSkin = tile.dataset.skin;
    box.querySelectorAll('#apSkinGrid .kw-skin-tile').forEach((x) => x.classList.toggle('on', x === tile));
    this.app.applySkin(pickedSkin, { persist: true, interactive: true, clientX: e.clientX, clientY: e.clientY });
-   pickedTheme = document.documentElement.dataset.theme || pickedTheme;
+   pickedTheme = document.documentElement.dataset.themePref || pickedTheme;
    box.querySelectorAll('#apThemeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === pickedTheme));
    attachFluidSegSlider(box.querySelector('#apThemeSeg'));
    syncDeskMoodHighlight();
@@ -2002,146 +2385,18 @@ export class StudioController {
   };
 
   const openCustomColorPickerModal = () => {
-   const hexToHsv = (raw) => {
-    const h6 = String(raw || '#9A521E').replace(/^#/, '');
-    const full = h6.length === 3 ? h6.split('').map((c) => c + c).join('') : h6.padEnd(6, '0').slice(0, 6);
-    const r = parseInt(full.slice(0, 2), 16) / 255;
-    const g = parseInt(full.slice(2, 4), 16) / 255;
-    const b = parseInt(full.slice(4, 6), 16) / 255;
-    const max = Math.max(r, g, b);
-    const min = Math.min(r, g, b);
-    const d = max - min;
-    let h = 0;
-    if (d !== 0) {
-     if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
-     else if (max === g) h = ((b - r) / d + 2) * 60;
-     else h = ((r - g) / d + 4) * 60;
-    }
-    const s = max === 0 ? 0 : (d / max) * 100;
-    const v = max * 100;
-    return { h: Math.round(h), s: Math.round(s), v: Math.round(v) };
-   };
-   const hsvToHex = (h, s, v) => {
-    const H = ((Number(h) % 360) + 360) % 360;
-    const S = Math.max(0, Math.min(100, Number(s))) / 100;
-    const V = Math.max(0, Math.min(100, Number(v))) / 100;
-    const c = V * S;
-    const x = c * (1 - Math.abs(((H / 60) % 2) - 1));
-    const m = V - c;
-    let r = 0, g = 0, b = 0;
-    if (H < 60) [r, g, b] = [c, x, 0];
-    else if (H < 120) [r, g, b] = [x, c, 0];
-    else if (H < 180) [r, g, b] = [0, c, x];
-    else if (H < 240) [r, g, b] = [0, x, c];
-    else if (H < 300) [r, g, b] = [x, 0, c];
-    else [r, g, b] = [c, 0, x];
-    const to2 = (n) => Math.round((n + m) * 255).toString(16).padStart(2, '0').toUpperCase();
-    return `#${to2(r)}${to2(g)}${to2(b)}`;
-   };
-   const quickColors = ['#9A521E', '#B86A28', '#3B52A4', '#186980', '#1F6E54', '#4F7742', '#6B469B', '#A83E4B', '#8C4A3B', '#33302C'];
-   let hsv = hexToHsv(pickedCustomAccent || '#9A521E');
-   let curHex = hsvToHex(hsv.h, hsv.s, hsv.v);
-
-   openModal({
-    title: '选择主题颜色',
-    width: 400,
-    bodyHTML: `
-     <div class="kw-cp-wrap" id="kwColorPickerWrap">
-      <div class="kw-cp-preview-card">
-       <div class="kw-cp-swatch-box" id="kwCpSwatch" style="background:${curHex}"></div>
-       <div class="kw-cp-preview-meta">
-        <div class="kw-cp-preview-label">当前预览色</div>
-        <div class="kw-cp-hex-row">
-         <input class="input mono kw-cp-hex-inp" id="kwCpHexInp" value="${curHex}" maxlength="7" spellcheck="false" aria-label="十六进制色值">
-         <span class="kw-cp-sample-pill" id="kwCpSamplePill" style="background:${curHex}">按钮效果</span>
-        </div>
-       </div>
-      </div>
-
-      <div class="kw-cp-sliders">
-       <label class="kw-cp-slider-row">
-        <div class="kw-cp-slider-head"><span>色调</span><span class="mono" id="kwCpHueVal">${hsv.h}°</span></div>
-        <input type="range" class="kw-cp-range kw-cp-range-hue" id="kwCpHue" min="0" max="360" value="${hsv.h}">
-       </label>
-       <label class="kw-cp-slider-row">
-        <div class="kw-cp-slider-head"><span>饱和度</span><span class="mono" id="kwCpSatVal">${hsv.s}%</span></div>
-        <input type="range" class="kw-cp-range kw-cp-range-sat" id="kwCpSat" min="0" max="100" value="${hsv.s}">
-       </label>
-       <label class="kw-cp-slider-row">
-        <div class="kw-cp-slider-head"><span>明度</span><span class="mono" id="kwCpValVal">${hsv.v}%</span></div>
-        <input type="range" class="kw-cp-range kw-cp-range-val" id="kwCpVal" min="15" max="100" value="${hsv.v}">
-       </label>
-      </div>
-
-      <div>
-       <div class="tiny" style="margin-bottom:6px">推荐快捷色</div>
-       <div class="kw-cp-quick-grid" id="kwCpQuickGrid">
-        ${quickColors
-         .map(
-          (c) => `<button type="button" class="kw-cp-quick-dot ${c === curHex ? 'on' : ''}" data-cp-hex="${c}" style="background:${c}" aria-label="选择颜色 ${c}"></button>`
-         )
-         .join('')}
-       </div>
-      </div>
-     </div>
-    `,
-    footHTML: `
-     <button type="button" class="btn ghost" id="kwCpCancelBtn">取消</button>
-     <button type="button" class="btn primary" id="kwCpConfirmBtn">应用</button>
-    `,
-    onMount: (mRoot, close) => {
-     const sw = mRoot.querySelector('#kwCpSwatch');
-     const pill = mRoot.querySelector('#kwCpSamplePill');
-     const hexInp = mRoot.querySelector('#kwCpHexInp');
-     const hueEl = mRoot.querySelector('#kwCpHue');
-     const satEl = mRoot.querySelector('#kwCpSat');
-     const valEl = mRoot.querySelector('#kwCpVal');
-     const hueVal = mRoot.querySelector('#kwCpHueVal');
-     const satVal = mRoot.querySelector('#kwCpSatVal');
-     const valVal = mRoot.querySelector('#kwCpValVal');
-
-     const syncUI = (fromHex = false) => {
-      curHex = hsvToHex(hsv.h, hsv.s, hsv.v);
-      const pureHue = hsvToHex(hsv.h, 100, hsv.v);
-      const grayAtV = hsvToHex(hsv.h, 0, hsv.v);
-      const fullV = hsvToHex(hsv.h, hsv.s, 100);
-      sw.style.background = curHex;
-      pill.style.background = curHex;
-      if (!fromHex) hexInp.value = curHex;
-      hueEl.value = String(hsv.h);
-      satEl.value = String(hsv.s);
-      valEl.value = String(hsv.v);
-      hueVal.textContent = `${hsv.h}°`;
-      satVal.textContent = `${hsv.s}%`;
-      valVal.textContent = `${hsv.v}%`;
-      satEl.style.background = `linear-gradient(90deg, ${grayAtV}, ${pureHue})`;
-      valEl.style.background = `linear-gradient(90deg, #1a1a1f, ${fullV})`;
-      mRoot.style.setProperty('--kw-cp-cur', curHex);
-      mRoot.querySelectorAll('.kw-cp-quick-dot').forEach((d) => d.classList.toggle('on', d.dataset.cpHex === curHex));
-     };
-
-     hueEl.addEventListener('input', () => { hsv.h = Number(hueEl.value); syncUI(); });
-     satEl.addEventListener('input', () => { hsv.s = Number(satEl.value); syncUI(); });
-     valEl.addEventListener('input', () => { hsv.v = Number(valEl.value); syncUI(); });
-     hexInp.addEventListener('input', () => {
-      const v = hexInp.value.trim();
-      if (/^#[0-9a-fA-F]{6}$/.test(v)) {
-       hsv = hexToHsv(v);
-       syncUI(true);
-      }
-     });
-     mRoot.querySelector('#kwCpQuickGrid')?.addEventListener('click', (ev) => {
-      const dot = ev.target.closest('[data-cp-hex]');
-      if (!dot) return;
-      hsv = hexToHsv(dot.dataset.cpHex);
-      syncUI();
-     });
-     mRoot.querySelector('#kwCpCancelBtn')?.addEventListener('click', close);
-     mRoot.querySelector('#kwCpConfirmBtn')?.addEventListener('click', () => {
-      applyPickedCustomColor(curHex);
-      close();
-     });
-     syncUI();
+   const prevPal = pickedPalette;
+   const prevCustom = pickedCustomAccent;
+   openHsvColorPickerModal({
+    initialHex: pickedCustomAccent || '#9A521E',
+    onLiveChange: (hex) => {
+     this.app.applyPalette('custom', hex, { persist: false });
+    },
+    onConfirm: (hex) => {
+     applyPickedCustomColor(hex);
+    },
+    onCancel: () => {
+     this.app.applyPalette(prevPal, prevCustom, { persist: false });
     },
    });
   };
@@ -2188,10 +2443,14 @@ export class StudioController {
     pickedMotion = normalizeBgMotion(pickedMotif, Number(b.dataset.v), this._isMobileTarget());
     document.documentElement.dataset.motion = String(pickedMotion);
     this.app.shader?.configure({ motif: pickedMotif, motion: pickedMotion });
-    this.app.persistAppearancePatch?.({ canvas_motif: pickedMotif, motion: pickedMotion });
+    const motionPatch = this._isMobileTarget()
+     ? { canvas_motif: pickedMotif, mobile_motion: pickedMotion }
+     : { canvas_motif: pickedMotif, motion: pickedMotion };
+    this.app.persistAppearancePatch?.(motionPatch);
     if (pickedMotion >= 3) {
      this.app.shader?.pulseFocus(e.clientX || innerWidth * 0.5, e.clientY || innerHeight * 0.45);
     }
+    this._cleanupDeskBgPreview?.wake?.();
     syncDeskBgStatus();
    };
    attachFluidSegSlider(segEl);
@@ -2218,7 +2477,11 @@ export class StudioController {
    }
    document.documentElement.dataset.motion = String(pickedMotion);
    this.app.shader?.configure({ motif: pickedMotif, motion: pickedMotion });
-   this.app.persistAppearancePatch?.({ canvas_motif: pickedMotif, motion: pickedMotion });
+   const motifMotionPatch = this._isMobileTarget()
+    ? { canvas_motif: pickedMotif, mobile_motion: pickedMotion }
+    : { canvas_motif: pickedMotif, motion: pickedMotion };
+   this.app.persistAppearancePatch?.(motifMotionPatch);
+   this._cleanupDeskBgPreview?.wake?.();
    syncDeskBgStatus();
   });
 
@@ -2317,7 +2580,27 @@ export class StudioController {
        ? await api.get('/api/system/preferences').catch(() => null)
        : {
           profile: { display_name: '', onboarded: false },
-          appearance: { theme: 'light', ui_skin: 'atelier', palette: 'amber', font_body: 'sans', language: 'zh-CN', guide_style: 'circle', button_style: 'tactile', canvas_motif: 'inversion_grid', motion: 2 },
+          appearance: {
+           theme: 'light',
+           ui_skin: 'atelier',
+           palette: 'amber',
+           font_body: 'sans',
+           font_size: 15,
+           math_scale: 1.04,
+           density: 'comfortable',
+           language: 'zh-CN',
+           guide_style: 'circle',
+           button_style: 'tactile',
+           canvas_motif: 'inversion_grid',
+           motion: 2,
+           mobile_motion: null,
+          },
+          interaction: {
+           send_on_enter: true,
+           slash_autocomplete: true,
+           auto_open_inspector: true,
+           sound_cue: false,
+          },
          };
       if (nextP) this.app.applyUserPreferences(nextP, { persist: false });
       this.app.applyLanguage?.('zh-CN', { persist: false, rerender: false });
@@ -3015,7 +3298,7 @@ StudioController.prototype.renderMemLab = async function renderMemLabWithIsolati
     <span class="chip ok">零混入笔记 Vault</span>
    </div>
    <div class="tiny" style="color:var(--ink-2);line-height:1.5">
-    记忆文件独立存放于应用数据目录（<span class="mono">memory_v6/</span>），不进入笔记列表、全文搜索、知识网与同步清单；下方 V0–V5 实验室评测与清空与 V6 完全隔离、互不污染。
+    记忆文件独立存放于应用数据目录（<span class="mono">memory_v6/</span>），不进入笔记列表、全文搜索、知识网与同步清单；实验基线评测已收于下方开发者折叠实验室，与日常记忆物理隔离。
    </div>
   </div>
  `;

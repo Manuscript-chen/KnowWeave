@@ -325,15 +325,15 @@ html[data-skin][data-motion="0"] .vsc-ide-card .vsc-action-left .btn:not(.primar
   transform: none;
 }
 
-/* 3. 无界文档流对话排版：与底部输入舱共享 780px 中轴 */
+/* 3. 无界文档流对话排版：与底部输入舱共享 780px 中轴（响应界面密度令牌） */
 html[data-skin] .messages-inner {
   max-width: 780px;
-  gap: 18px;
+  gap: var(--density-msg-gap, 16px);
 }
 
 html[data-skin] .msg-ai-body {
   margin-left: 0;
-  padding: 4px 0 8px;
+  padding: calc(var(--density-msg-py, 12px) * 0.4) 0 calc(var(--density-msg-py, 12px) * 0.7);
   width: 100%;
   max-width: 100%;
   border: 0;
@@ -346,7 +346,7 @@ html[data-skin] .msg-ai-body {
 
 html[data-skin] .msg-user-bubble {
   border-radius: 16px 16px 6px 16px;
-  padding: 10px 16px;
+  padding: calc(var(--density-msg-py, 12px) - 2px) var(--density-msg-px, 18px);
   background: var(--bg-subtle);
   border: 1px solid var(--line);
   color: var(--ink);

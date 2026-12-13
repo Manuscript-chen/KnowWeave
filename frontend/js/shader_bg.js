@@ -20,7 +20,7 @@ export class MathematicalShaderCanvas {
   this.prog = null;
   this.u = {};
   this.motif = 'inversion_grid';
-  this.motion = 2;
+  this.motion = typeof innerWidth !== 'undefined' && innerWidth <= 860 ? 0 : 2;
   this.dark = 0;
   this.ink = [0.14, 0.11, 0.09];
   this.accent = [0.60, 0.32, 0.12];

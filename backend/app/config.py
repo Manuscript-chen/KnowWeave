@@ -99,7 +99,7 @@ class ProfilePrefs(BaseModel):
 class AppearancePrefs(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    theme: Literal["light", "dark", "auto"] = "light"
+    theme: Literal["light", "dark", "system", "auto"] = "light"
     ui_skin: Literal["atelier", "classic", "pure"] = "atelier"
     palette: str = "amber"
     custom_accent: str = ""
@@ -108,10 +108,11 @@ class AppearancePrefs(BaseModel):
     accent: str = "#9A521E"
     font_body: str = "sans"
     font_size: StrictIntField = Field(default=15, ge=12, le=22)
-    density: Literal["comfortable", "compact"] = "comfortable"
+    density: Literal["compact", "comfortable", "spacious"] = "comfortable"
     motion: StrictIntField = Field(default=2, ge=0, le=3)
+    mobile_motion: StrictIntField | None = Field(default=None, ge=0, le=3)
     canvas_motif: str = "inversion_grid"
-    math_scale: float = Field(default=1.04, ge=0.85, le=1.4)
+    math_scale: StrictFloatField = Field(default=1.04, ge=0.85, le=1.4, allow_inf_nan=False)
     language: Literal["zh-CN", "en", "ja"] = "zh-CN"
 
 
