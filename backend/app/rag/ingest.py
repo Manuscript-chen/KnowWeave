@@ -21,6 +21,8 @@ from html.parser import HTMLParser
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from ..errors import DomainValueError
+
 # 单个文件最大字节数（防止超大上传拖垮进程）
 MAX_BYTES = 50 * 1024 * 1024
 # docx 内 document.xml 解压后上限（防 zip 炸弹）
@@ -159,23 +161,23 @@ def _extract_pdf(data: bytes) -> list[dict]:
     try:
         from pypdf import PdfReader
     except ImportError as e:  # pragma: no cover - 依赖已在 SPEC 中声明
-        raise ValueError("未安装 pypdf，无法解析 PDF") from e
+        raise DomainValueError("ERR_INGEST_PYPDF_MISSING") from e
     try:
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted:
             try:
                 dec_ok = reader.decrypt("")
             except Exception as e:  # noqa: BLE001
-                raise ValueError("PDF 已加密，请先解密后再导入") from e
+                raise DomainValueError("ERR_INGEST_PDF_ENCRYPTED") from e
             if not dec_ok:
-                raise ValueError("PDF 已加密，请先解密后再导入")
+                raise DomainValueError("ERR_INGEST_PDF_ENCRYPTED")
         out: list[dict] = []
         for i, page in enumerate(reader.pages, start=1):
             try:
                 txt = page.extract_text() or ""
             except Exception as e:  # noqa: BLE001
                 if "decrypt" in type(e).__name__.lower() or "crypt" in str(e).lower():
-                    raise ValueError("PDF 已加密，请先解密后再导入") from e
+                    raise DomainValueError("ERR_INGEST_PDF_ENCRYPTED") from e
                 txt = ""
             txt = _norm_newlines(txt).strip()
             if txt:
@@ -184,7 +186,7 @@ def _extract_pdf(data: bytes) -> list[dict]:
     except ValueError:
         raise
     except Exception as e:  # noqa: BLE001
-        raise ValueError(f"PDF 解析失败：{e}") from e
+        raise DomainValueError("ERR_INGEST_PDF_PARSE_FAILED", params={"reason": str(e)}) from e
 
 
 # ------------------------------------------------------------------ DOCX
@@ -212,19 +214,19 @@ def _extract_docx(data: bytes) -> list[dict]:
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as e:
-        raise ValueError("不是有效的 docx 文件（无法作为 zip 打开）") from e
+        raise DomainValueError("ERR_INGEST_DOCX_INVALID_ZIP") from e
     with zf:
         try:
             info = zf.getinfo("word/document.xml")
         except KeyError as e:
-            raise ValueError("不是有效的 docx 文件（缺少 word/document.xml）") from e
+            raise DomainValueError("ERR_INGEST_DOCX_MISSING_XML") from e
         if info.file_size > MAX_DOCX_XML:
-            raise ValueError("docx 内容过大")
+            raise DomainValueError("ERR_INGEST_DOCX_TOO_LARGE")
         xml = zf.read(info)
     try:
         root = ET.fromstring(xml)
     except ET.ParseError as e:
-        raise ValueError(f"docx 解析失败：{e}") from e
+        raise DomainValueError("ERR_INGEST_DOCX_PARSE_FAILED", params={"reason": str(e)}) from e
     paras: list[str] = []
     for p in root.iter(f"{_W}p"):
         buf: list[str] = []
@@ -296,7 +298,7 @@ def _extract_json(text: str) -> list[dict]:
     try:
         obj = json.loads(text)
     except ValueError as e:
-        raise ValueError(f"JSON 解析失败：{e}") from e
+        raise DomainValueError("ERR_INGEST_JSON_PARSE_FAILED", params={"reason": str(e)}) from e
     paras: list[str] = []
     if isinstance(obj, list) and obj and all(isinstance(x, dict) for x in obj):
         for item in obj:  # 对象数组：每个元素一段
@@ -320,13 +322,16 @@ def extract_text(filename: str, data: bytes) -> list[dict]:
     参数错误（不支持的格式、空数据、超大文件、损坏文件）抛出 ValueError。
     """
     if not isinstance(data, (bytes, bytearray, memoryview)):
-        raise ValueError("data 必须是 bytes")
+        raise DomainValueError("ERR_INGEST_DATA_NOT_BYTES")
     data = bytes(data)
     if len(data) > MAX_BYTES:
-        raise ValueError(f"文件过大（上限 {MAX_BYTES // (1024 * 1024)} MB）")
+        raise DomainValueError("ERR_FILE_TOO_LARGE", params={"max_mb": MAX_BYTES // (1024 * 1024)})
     ext = file_ext(filename)
     if ext not in SUPPORTED_EXTS:
-        raise ValueError(f"不支持的文件格式：{ext or '(无扩展名)'}；支持 {' '.join(sorted(SUPPORTED_EXTS))}")
+        raise DomainValueError(
+            "ERR_INGEST_FORMAT_UNSUPPORTED",
+            params={"ext": ext or "(none)", "supported": " ".join(sorted(SUPPORTED_EXTS))},
+        )
     if not data:
         return []
     if ext == ".pdf":

@@ -149,7 +149,11 @@ class AnthropicProvider(Provider):
             async with client.stream("POST", f"{self._base()}/v1/messages", headers=headers, json=body) as r:
                 if r.status_code >= 400:
                     txt = (await r.aread()).decode("utf-8", "ignore")
-                    raise ProviderError(f"HTTP {r.status_code}: {txt[:500]}")
+                    raise ProviderError(
+                        "ERR_PROVIDER_HTTP_ERROR",
+                        params={"status": r.status_code, "reason": txt[:500]},
+                        detail=f"HTTP {r.status_code}: {txt[:500]}",
+                    )
                 async for line in r.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -186,6 +190,9 @@ class AnthropicProvider(Provider):
                         usage.output = u.get("output_tokens", usage.output)
                         stop = (ev.get("delta") or {}).get("stop_reason", stop)
                     elif t == "error":
-                        raise ProviderError(str(ev.get("error")))
+                        raise ProviderError(
+                            "ERR_PROVIDER_STREAM_ERROR",
+                            params={"reason": str(ev.get("error"))},
+                        )
         yield {"type": "usage", "usage": usage}
         yield {"type": "done", "stop_reason": stop}

@@ -330,7 +330,11 @@ class OpenAICompatProvider(Provider):
                                 yield ev
                             return
 
-                        raise ProviderError(f"HTTP {r.status_code}: {txt[:500]}")
+                        raise ProviderError(
+                            "ERR_PROVIDER_HTTP_ERROR",
+                            params={"status": r.status_code, "reason": txt[:500]},
+                            detail=f"HTTP {r.status_code}: {txt[:500]}",
+                        )
 
                     async for line in r.aiter_lines():
                         if not line.startswith("data:"):
@@ -388,7 +392,10 @@ class OpenAICompatProvider(Provider):
                 yield {"type": "text", "delta": "\n\n*(注：上游连接在长回复末尾提前结束，如需补充后半段可点击继续)*"}
                 stop = "length"
             else:
-                raise ProviderError(f"流式连接中断（{type(net_err).__name__}）：{net_err}") from net_err
+                raise ProviderError(
+                    "ERR_STREAM_FAILED",
+                    params={"reason": f"{type(net_err).__name__}: {net_err}"},
+                ) from net_err
 
         wire_to_internal = {_to_wire_tool_name(t.name): t.name for t in (req.tools or [])}
         for i in sorted(calls):
@@ -411,7 +418,11 @@ class OpenAICompatProvider(Provider):
                 r = await client.post(f"{self._base()}/embeddings", headers=self._headers(),
                                       json={"model": self.model["model"], "input": batch})
                 if r.status_code >= 400:
-                    raise ProviderError(f"HTTP {r.status_code}: {r.text[:300]}")
+                    raise ProviderError(
+                        "ERR_PROVIDER_HTTP_ERROR",
+                        params={"status": r.status_code, "reason": r.text[:300]},
+                        detail=f"HTTP {r.status_code}: {r.text[:300]}",
+                    )
                 payload = r.json()
                 u = payload.get("usage") or {}
                 total_prompt_tokens += int(u.get("prompt_tokens") or u.get("total_tokens") or 0)

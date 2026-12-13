@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from . import config, db
+from .errors import AppError, coerce_error_code
 
 _MAX_URL_LEN = 2048
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
@@ -32,12 +33,34 @@ _ALWAYS_BLOCKED_HOSTS = frozenset({
 })
 
 
-class UnsafeOutboundUrlError(ValueError):
+class UnsafeOutboundUrlError(AppError, ValueError):
     """外发 URL 未通过 Fail-Closed SSRF 安全校验或重定向拦截。"""
 
+    def __init__(
+        self,
+        error_code: str = "ERR_SSRF_BLOCKED",
+        *,
+        status_code: int = 400,
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+    ) -> None:
+        code, det = coerce_error_code(error_code, "ERR_SSRF_BLOCKED", detail=detail)
+        super().__init__(code, status_code=status_code, params=params, detail=det)
 
-class AirgappedBlockedError(RuntimeError):
+
+class AirgappedBlockedError(AppError, RuntimeError):
     """纯断网模式下拦截一切外部网络请求。"""
+
+    def __init__(
+        self,
+        error_code: str = "ERR_AIRGAPPED_OFFLINE",
+        *,
+        status_code: int = 503,
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+    ) -> None:
+        code, det = coerce_error_code(error_code, "ERR_AIRGAPPED_OFFLINE", detail=detail)
+        super().__init__(code, status_code=status_code, params=params, detail=det)
 
 
 def get_privacy_prefs() -> dict[str, Any]:
@@ -125,6 +148,66 @@ def is_forbidden_ip(
     return False
 
 
+def _try_parse_ip(ip_cand: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(ip_cand)
+    except ValueError:
+        return None
+
+
+def validate_outbound_url_detail(
+    url: str,
+    *,
+    allow_lan: bool = False,
+    resolve_dns: bool = True,
+    allow_tun_fake_ip: bool = True,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Fail-Closed SSRF 校验，返回 `(ok, error_code, params)`。"""
+    u = str(url or "").strip()
+    if not u:
+        return False, "ERR_URL_EMPTY", {}
+    if len(u) > _MAX_URL_LEN:
+        return False, "ERR_URL_TOO_LONG", {}
+
+    p = urlparse(u)
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return False, "ERR_URL_SCHEME_UNSUPPORTED", {}
+
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "ERR_URL_HOST_INVALID", {}
+
+    if host in _ALWAYS_BLOCKED_HOSTS or host.endswith(".internal"):
+        return False, "ERR_SSRF_BLOCKED_HOST", {"host": host}
+
+    if not allow_lan and host.endswith((".local", ".lan")):
+        return False, "ERR_SSRF_LAN_BLOCKED", {"host": host}
+
+    # IP 字面量直接校验（禁止字面量 Fake-IP）
+    ip_cand = host.split("%", 1)[0]
+    if _try_parse_ip(ip_cand) is not None:
+        if is_forbidden_ip(ip_cand, allow_lan=allow_lan, allow_tun_fake_ip=False):
+            return False, "ERR_SSRF_BLOCKED_IP", {"host": host}
+        return True, "", {}
+
+    if resolve_dns:
+        try:
+            port = p.port or (443 if p.scheme == "https" else 80)
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            ips = {info[4][0] for info in infos if info and info[4]}
+            if not ips:
+                return False, "ERR_SSRF_DNS_EMPTY", {"host": host}
+            for ip_s in ips:
+                if is_forbidden_ip(ip_s, allow_lan=allow_lan, allow_tun_fake_ip=allow_tun_fake_ip):
+                    return False, "ERR_SSRF_DNS_PRIVATE", {"host": host}
+        except (socket.gaierror, OSError):
+            return False, "ERR_SSRF_DNS_FAILED", {"host": host}
+        except Exception:  # noqa: BLE001
+            return False, "ERR_SSRF_BLOCKED", {}
+
+    return True, "", {}
+
+
 def validate_outbound_url(
     url: str,
     *,
@@ -133,52 +216,13 @@ def validate_outbound_url(
     allow_tun_fake_ip: bool = True,
 ) -> tuple[bool, str]:
     """Fail-Closed SSRF 校验：仅放行 http/https；默认屏蔽回环、私网、CGNAT、元数据与 DNS 解析失败主机。"""
-    u = str(url or "").strip()
-    if not u:
-        return False, "URL 不能为空。"
-    if len(u) > _MAX_URL_LEN:
-        return False, "URL 过长，已拒绝请求。"
-
-    p = urlparse(u)
-    if p.scheme not in ("http", "https") or not p.netloc:
-        return False, "仅支持 http / https 协议地址。"
-
-    host = (p.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return False, "无效的主机名。"
-
-    if host in _ALWAYS_BLOCKED_HOSTS or host.endswith(".internal"):
-        return False, f"安全策略禁止访问本机或云元数据主机：{host}"
-
-    if not allow_lan and host.endswith((".local", ".lan")):
-        return False, f"安全策略禁止访问局域网域名：{host}"
-
-    # IP 字面量直接校验（禁止字面量 Fake-IP）
-    ip_cand = host.split("%", 1)[0]
-    try:
-        ipaddress.ip_address(ip_cand)
-        if is_forbidden_ip(ip_cand, allow_lan=allow_lan, allow_tun_fake_ip=False):
-            return False, f"安全策略禁止访问受限 IP 地址：{host}"
-        return True, ""
-    except ValueError:
-        pass
-
-    if resolve_dns:
-        try:
-            port = p.port or (443 if p.scheme == "https" else 80)
-            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            ips = {info[4][0] for info in infos if info and info[4]}
-            if not ips:
-                return False, f"域名解析结果为空（Fail-Closed）：{host}"
-            for ip_s in ips:
-                if is_forbidden_ip(ip_s, allow_lan=allow_lan, allow_tun_fake_ip=allow_tun_fake_ip):
-                    return False, f"目标域名解析到受限内网或保留地址，已拦截：{host}"
-        except (socket.gaierror, OSError):
-            return False, f"域名无法解析（Fail-Closed）：{host}"
-        except Exception:  # noqa: BLE001
-            return False, "域名安全校验失败。"
-
-    return True, ""
+    ok, code, _params = validate_outbound_url_detail(
+        url,
+        allow_lan=allow_lan,
+        resolve_dns=resolve_dns,
+        allow_tun_fake_ip=allow_tun_fake_ip,
+    )
+    return ok, ("" if ok else code)
 
 
 async def safe_request(
@@ -193,7 +237,7 @@ async def safe_request(
 ) -> httpx.Response:
     """带逐跳 Fail-Closed SSRF 校验的异步 HTTP 请求封装（禁用盲目自动重定向）。"""
     if check_airgapped and get_privacy_flags()["airgapped"]:
-        raise AirgappedBlockedError("已开启纯断网模式，已拦截外部网络请求。")
+        raise AirgappedBlockedError("ERR_AIRGAPPED_OFFLINE")
 
     cur_url = str(url or "").strip()
     cur_method = method.upper()
@@ -201,9 +245,9 @@ async def safe_request(
     req_kwargs["follow_redirects"] = False
 
     for _hop in range(max_redirects + 1):
-        ok, err = validate_outbound_url(cur_url, allow_lan=allow_lan, resolve_dns=True)
+        ok, code, params = validate_outbound_url_detail(cur_url, allow_lan=allow_lan, resolve_dns=True)
         if not ok:
-            raise UnsafeOutboundUrlError(err)
+            raise UnsafeOutboundUrlError(code, params=params)
 
         if hasattr(client, "request"):
             resp = await client.request(cur_method, cur_url, **req_kwargs)
@@ -227,4 +271,4 @@ async def safe_request(
             continue
         return resp
 
-    raise UnsafeOutboundUrlError("重定向次数过多，已停止请求。")
+    raise UnsafeOutboundUrlError("ERR_SSRF_TOO_MANY_REDIRECTS")

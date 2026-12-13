@@ -11,6 +11,7 @@ import logging
 import re
 from typing import Any
 
+from ..errors import DomainValueError
 from ..providers.base import ChatRequest
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
@@ -222,11 +223,11 @@ async def verify_answer(answer: str, sources: list[dict]) -> dict:
     source_index 为 sources 的 0 基下标；没有断言时 supported_ratio=1.0。
     """
     if not isinstance(answer, str):
-        raise ValueError("answer 必须是字符串")
+        raise DomainValueError("ERR_RAG_VERIFY_ANSWER_NOT_STRING")
     if sources is None:
         sources = []
     if not isinstance(sources, (list, tuple)):
-        raise ValueError("sources 必须是列表")
+        raise DomainValueError("ERR_RAG_VERIFY_SOURCES_NOT_LIST")
     texts = [_source_text(s) for s in sources]
     local_claims = split_claims(answer)
     if not local_claims:
@@ -260,13 +261,13 @@ def citation_check(answer: str, n_sources: int) -> dict:
     代码块、行内代码、LaTeX 公式中的方括号不计为引用。
     """
     if not isinstance(answer, str):
-        raise ValueError("answer 必须是字符串")
+        raise DomainValueError("ERR_RAG_VERIFY_ANSWER_NOT_STRING")
     try:
         n = int(n_sources)
     except (TypeError, ValueError) as e:
-        raise ValueError("n_sources 必须是整数") from e
+        raise DomainValueError("ERR_RAG_VERIFY_NSOURCES_NOT_INT") from e
     if n < 0:
-        raise ValueError("n_sources 不能为负数")
+        raise DomainValueError("ERR_RAG_VERIFY_NSOURCES_NEGATIVE")
     prose = _strip_non_prose(answer)
     allc = find_citations(prose)
     cited = sorted(set(allc))

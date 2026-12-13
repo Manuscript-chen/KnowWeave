@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 
 from .. import config, db
+from ..errors import DomainValueError
 from ..providers.base import ChatRequest
 from ..providers.mock import DIM as MOCK_EMBED_DIM, mock_embed, register_mock
 from ..providers.registry import is_cloud_model, llm_for, rerank_documents
@@ -148,20 +149,20 @@ def _validate_chunk_size(v: Any) -> int:
     try:
         size = int(v)
     except (TypeError, ValueError) as e:
-        raise ValueError("chunk_size 必须是整数") from e
+        raise DomainValueError("ERR_KB_CHUNK_SIZE_NOT_INT") from e
     if not CHUNK_MIN <= size <= CHUNK_MAX:
-        raise ValueError(f"chunk_size 需在 {CHUNK_MIN}~{CHUNK_MAX} 之间")
+        raise DomainValueError("ERR_KB_CHUNK_SIZE_RANGE", params={"min": CHUNK_MIN, "max": CHUNK_MAX})
     return size
 
 
 def _validate_name(name: Any) -> str:
     if name is not None and not isinstance(name, str):
-        raise ValueError("知识库名称必须是字符串")
+        raise DomainValueError("ERR_KB_NAME_NOT_STRING")
     name = (name or "").strip()
     if not name:
-        raise ValueError("知识库名称不能为空")
+        raise DomainValueError("ERR_KB_NAME_EMPTY")
     if len(name) > 100:
-        raise ValueError("知识库名称过长（最多 100 字）")
+        raise DomainValueError("ERR_KB_NAME_TOO_LONG", params={"max": 100})
     return name
 
 
@@ -200,9 +201,9 @@ def update_kb(kb_id: str, fields: dict) -> dict:
     未知字段被忽略；chunk_size 变更只影响之后入库的文档。
     """
     if not isinstance(fields, dict):
-        raise ValueError("fields 必须是字典")
+        raise DomainValueError("ERR_KB_FIELDS_NOT_DICT")
     if not get_kb(kb_id):
-        raise ValueError(f"知识库不存在：{kb_id}")
+        raise DomainValueError("ERR_KB_NOT_FOUND", status_code=404, params={"kb_id": kb_id})
     changes: dict[str, Any] = {}
     for k, v in fields.items():
         if k not in KB_FIELDS or v is None:
@@ -217,7 +218,7 @@ def update_kb(kb_id: str, fields: dict) -> dict:
             changes[k] = _validate_chunk_size(v)
         elif k == "meta":
             if not isinstance(v, dict):
-                raise ValueError("meta 必须是字典")
+                raise DomainValueError("ERR_KB_META_NOT_DICT")
             changes[k] = config.dumps(v)
     db.update("knowledge_bases", "id", kb_id, changes)
     invalidate_router_cache()
@@ -419,7 +420,7 @@ def _scan_mock_vectors() -> tuple[list[tuple[str, str]], list[str], list[str]]:
                 if is_mock_embedding(v, str(r.get("content") or "")):
                     fake_mems.append(r["id"])
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan memory_items for mock embeddings", exc_info=True)
 
     return fake_chunks, fake_notes, fake_mems
 
@@ -697,25 +698,25 @@ async def add_document(kb_id: str, title: str, *, text: str | None = None, filen
     """
     kb = get_kb(kb_id)
     if not kb:
-        raise ValueError(f"知识库不存在：{kb_id}")
+        raise DomainValueError("ERR_KB_NOT_FOUND", status_code=404, params={"kb_id": kb_id})
     if _is_isolated_vault_source(source) or _is_isolated_vault_source(filename):
-        raise ValueError("私密目录、内部目录或冲突副本内容禁止入库到知识库")
+        raise DomainValueError("ERR_PRIVATE_VAULT_ISOLATED", status_code=403)
     fname = ingest.safe_basename(filename)
     if _is_isolated_vault_source(fname):
-        raise ValueError("私密目录、内部目录或冲突副本内容禁止入库到知识库")
+        raise DomainValueError("ERR_PRIVATE_VAULT_ISOLATED", status_code=403)
     if text is not None:
         if not isinstance(text, str):
-            raise ValueError("text 必须是字符串")
+            raise DomainValueError("ERR_KB_TEXT_NOT_STRING")
         pages = [{"text": text.replace("\r\n", "\n"), "page": None}]
         mime = ingest.guess_mime(fname) if fname else "text/plain"
     else:
         if not fname or data is None:
-            raise ValueError("需要提供 text，或同时提供 filename 与 data")
+            raise DomainValueError("ERR_KB_INPUT_REQUIRED")
         pages = ingest.extract_text(fname, data)
         mime = ingest.guess_mime(fname)
     pages = [p for p in pages if (p.get("text") or "").strip()]
     if not pages:
-        raise ValueError("文档中没有可索引的文本内容")
+        raise DomainValueError("ERR_KB_NO_INDEXABLE_TEXT")
 
     full_text = "\n\n".join(p["text"] for p in pages)
     title = (title or "").strip() or ingest.title_from_filename(fname) or \
@@ -729,7 +730,7 @@ async def add_document(kb_id: str, title: str, *, text: str | None = None, filen
         for c in chunk_text(p["text"], size=size, overlap=overlap):
             pieces.append((p.get("page"), c))
     if not pieces:
-        raise ValueError("切块结果为空")
+        raise DomainValueError("ERR_KB_CHUNKS_EMPTY")
 
     contexts = [""] * len(pieces)
     ctx_status = "off"
@@ -1079,18 +1080,18 @@ async def search(query: str, kb_ids: list[str] | None = None, k: int = 8, *, inc
     `kb_ids=None` 表示全部知识库，`[]` 表示不检索知识库（可仅检索笔记）；未知 id 被忽略。
     """
     if not isinstance(query, str) or not query.strip():
-        raise ValueError("query 不能为空")
+        raise DomainValueError("ERR_KB_QUERY_EMPTY")
     query = query.strip()[:2000]
     try:
         k = int(k)
     except (TypeError, ValueError) as e:
-        raise ValueError("k 必须是整数") from e
+        raise DomainValueError("ERR_KB_K_NOT_INT") from e
     if k < 1:
-        raise ValueError("k 必须 ≥ 1")
+        raise DomainValueError("ERR_KB_K_MIN", params={"min": 1})
     k = min(k, MAX_K)
     if kb_ids is not None and (not isinstance(kb_ids, (list, tuple)) or
                                not all(isinstance(i, str) for i in kb_ids)):
-        raise ValueError("kb_ids 必须是字符串列表")
+        raise DomainValueError("ERR_KB_IDS_NOT_STR_LIST")
 
     kbs = {kb["id"]: kb for kb in list_kbs()}
     ids = list(kbs) if kb_ids is None else [i for i in dict.fromkeys(kb_ids) if i in kbs]
@@ -1613,7 +1614,7 @@ def _load_profile_hint_text() -> str:
             if g.get("title"):
                 parts.append(str(g["title"]))
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to collect learner/goal profile keywords for KB recommendation", exc_info=True)
     return " ".join(dict.fromkeys(p.strip() for p in parts if p and p.strip())).strip()
 
 
@@ -1666,7 +1667,7 @@ def _extract_session_topic(session_id: str) -> dict[str, Any]:
             rep = ctx_mod.last_report(session_id) or {}
             seeds = [str(x).strip() for x in (rep.get("seeds") or []) if str(x).strip()][:6]
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed to load harness context seeds for session %s", session_id, exc_info=True)
 
         has_content = bool(title or topic or summary or props or seeds or user_msgs)
         return {

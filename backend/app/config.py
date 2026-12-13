@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import date as _date, datetime, time as _time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic_core import PydanticCustomError
+
+log = logging.getLogger("kw.config")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_DIR = BACKEND_DIR.parent
@@ -22,20 +26,20 @@ DEFAULT_ROLLOVER_HOUR = 0
 
 def _reject_bool_int(v: Any) -> Any:
     if isinstance(v, bool):
-        raise ValueError("布尔值不能作为整数配置项")
+        raise PydanticCustomError("ERR_CONFIG_BOOL_NOT_INT", "ERR_CONFIG_BOOL_NOT_INT")
     return v
 
 
 def _reject_bool_float(v: Any) -> Any:
     import math
     if isinstance(v, bool):
-        raise ValueError("布尔值不能作为数值配置项")
+        raise PydanticCustomError("ERR_CONFIG_BOOL_NOT_FLOAT", "ERR_CONFIG_BOOL_NOT_FLOAT")
     if isinstance(v, str):
         s = v.strip().lower()
         if s in ("inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan", "+nan", "-nan"):
-            raise ValueError("配置项必须是有限实数")
+            raise PydanticCustomError("ERR_CONFIG_NOT_FINITE", "ERR_CONFIG_NOT_FINITE")
     if isinstance(v, (int, float)) and (math.isnan(float(v)) or math.isinf(float(v))):
-        raise ValueError("配置项必须是有限实数")
+        raise PydanticCustomError("ERR_CONFIG_NOT_FINITE", "ERR_CONFIG_NOT_FINITE")
     return v
 
 
@@ -161,8 +165,8 @@ class PrivacyPrefs(BaseModel):
                     if isinstance(saved_priv, dict):
                         prev_air = bool(saved_priv.get("airgapped_offline", saved_priv.get("local_only", False)))
                         prev_loc = bool(saved_priv.get("local_only", prev_air))
-                except Exception:
-                    pass
+                except Exception:  # noqa: BLE001
+                    log.debug("Failed to read persisted privacy prefs while normalizing aliases", exc_info=True)
                 if loc_val != prev_loc and air_val == prev_air:
                     chosen = loc_val
                 copied["airgapped_offline"] = chosen
@@ -199,7 +203,11 @@ class SprintConfigPrefs(BaseModel):
             try:
                 _date.fromisoformat(raw)
             except ValueError:
-                raise ValueError("exam_date 格式应为 YYYY-MM-DD") from None
+                raise PydanticCustomError(
+                    "ERR_CONFIG_EXAM_DATE_INVALID",
+                    "ERR_CONFIG_EXAM_DATE_INVALID",
+                    {"field": "exam_date"},
+                ) from None
         self.exam_date = raw
         return self
 
@@ -233,8 +241,8 @@ def _read_privacy_prefs() -> dict[str, Any]:
             elif "local_only" in raw and "airgapped_offline" not in raw:
                 merged["airgapped_offline"] = bool(raw["local_only"])
             return merged
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001
+        log.debug("Failed to read privacy preferences from settings; using defaults", exc_info=True)
     return defaults
 
 

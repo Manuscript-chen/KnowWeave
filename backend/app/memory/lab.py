@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from .. import config, db
+from ..errors import DomainValueError
 from ..providers.base import Message
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
@@ -84,7 +85,7 @@ async def _answer_with_strategy(sid: str, question: str, session_id: str | None 
 
 async def compare(question: str, a: str, b: str, session_id: str | None = None) -> dict[str, Any]:
     if not question.strip():
-        raise ValueError("对比问题不能为空")
+        raise DomainValueError("ERR_MEM_LAB_QUERY_EMPTY")
     ra = await _answer_with_strategy(a, question, session_id=session_id)
     rb = await _answer_with_strategy(b, question, session_id=session_id)
     return {"question": question, "a": ra, "b": rb}
@@ -92,7 +93,7 @@ async def compare(question: str, a: str, b: str, session_id: str | None = None) 
 
 def vote(question: str, a: str, b: str, winner: str) -> dict[str, Any]:
     if winner not in ("a", "b", "tie"):
-        raise ValueError("winner 必须是 a / b / tie")
+        raise DomainValueError("ERR_MEM_LAB_WINNER_INVALID")
     get_strategy(a)
     get_strategy(b)
     vid = db.new_id()

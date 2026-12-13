@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import logging
 import sqlite3
 import os
 import threading
@@ -17,6 +18,9 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from . import config
+from .errors import DomainRuntimeError
+
+log = logging.getLogger("kw.db")
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
@@ -327,13 +331,18 @@ def apply_migrations(c: sqlite3.Connection) -> int:
             else:
                 c.execute("ROLLBACK")
         except sqlite3.Error:
-            pass
+            log.warning("SQLite migration rollback failed", exc_info=True)
         raise
 
     if applied_any:
         qc = [str(r[0]) for r in c.execute("PRAGMA quick_check").fetchall()]
         if qc != ["ok"]:
-            raise RuntimeError(f"SQLite quick_check failed after migration: {qc}")
+            raise DomainRuntimeError(
+                "ERR_DB_INTEGRITY_FAILED",
+                status_code=500,
+                params={"detail": str(qc)},
+                detail=f"SQLite quick_check failed after migration: {qc}",
+            )
     return cur_ver
 
 

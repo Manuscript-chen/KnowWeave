@@ -23,6 +23,7 @@ from typing import Any, Iterable
 import numpy as np
 
 from .. import accel, config, db
+from ..errors import DomainValueError
 from ..util import cosine, from_blob, to_blob
 
 # ------------------------------------------------------------------ 常量
@@ -69,10 +70,10 @@ def _norm(s: str | None) -> str:
 
 def _clean_name(name: Any) -> str:
     if not isinstance(name, str) or not name.strip():
-        raise ValueError("概念名称不能为空")
+        raise DomainValueError("ERR_GRAPH_CONCEPT_NAME_EMPTY")
     name = " ".join(name.split())
     if len(name) > 200:
-        raise ValueError("概念名称过长（最多 200 字符）")
+        raise DomainValueError("ERR_GRAPH_CONCEPT_NAME_TOO_LONG", params={"max": 200})
     return name
 
 
@@ -81,7 +82,7 @@ def _clean_subject(subject: Any) -> str | None:
         return None
     s = " ".join(str(subject).split())
     if len(s) > 100:
-        raise ValueError("学科名称过长（最多 100 字符）")
+        raise DomainValueError("ERR_GRAPH_SUBJECT_TOO_LONG", params={"max": 100})
     return s or None
 
 
@@ -91,7 +92,7 @@ def _clean_aliases(aliases: Any) -> list[str]:
     if isinstance(aliases, str):
         aliases = [aliases]
     if not isinstance(aliases, (list, tuple, set)):
-        raise ValueError("aliases 必须是字符串列表")
+        raise DomainValueError("ERR_GRAPH_ALIASES_NOT_LIST")
     out: list[str] = []
     seen: set[str] = set()
     for a in aliases:
@@ -104,19 +105,19 @@ def _clean_aliases(aliases: Any) -> list[str]:
 
 def _check_kind(kind: Any) -> str:
     if kind not in KINDS:
-        raise ValueError(f"未知概念类型: {kind}（可选 {KINDS}）")
+        raise DomainValueError("ERR_GRAPH_CONCEPT_KIND_INVALID", params={"kind": str(kind), "allowed": ", ".join(KINDS)})
     return kind
 
 
 def _check_status(status: Any) -> str:
     if status not in STATUSES:
-        raise ValueError(f"未知状态: {status}（可选 {STATUSES}）")
+        raise DomainValueError("ERR_GRAPH_STATUS_INVALID", params={"status": str(status), "allowed": ", ".join(STATUSES)})
     return status
 
 
 def _check_type(t: Any) -> str:
     if t not in LINK_TYPES:
-        raise ValueError(f"未知关系类型: {t}（可选 {LINK_TYPES}）")
+        raise DomainValueError("ERR_GRAPH_LINK_TYPE_INVALID", params={"type": str(t), "allowed": ", ".join(LINK_TYPES)})
     return t
 
 
@@ -124,9 +125,9 @@ def _clamp01(v: Any, name: str) -> float:
     try:
         f = float(v)
     except (TypeError, ValueError):
-        raise ValueError(f"{name} 必须是数字") from None
+        raise DomainValueError("ERR_GRAPH_NUMBER_REQUIRED", params={"field": name}) from None
     if math.isnan(f):
-        raise ValueError(f"{name} 不能是 NaN")
+        raise DomainValueError("ERR_GRAPH_NAN_FORBIDDEN", params={"field": name})
     return min(1.0, max(0.0, f))
 
 
@@ -138,10 +139,10 @@ def _safe_note_path(p: Any) -> str | None:
     if not s:
         return None
     if "\x00" in s or s.startswith("/") or re.match(r"^[A-Za-z]:", s) or s.startswith("~"):
-        raise ValueError(f"非法笔记路径: {p}")
+        raise DomainValueError("ERR_GRAPH_NOTE_PATH_INVALID", params={"path": str(p)})
     parts = [x for x in s.split("/") if x not in ("", ".")]
     if not parts or any(x == ".." for x in parts):
-        raise ValueError(f"非法笔记路径（不允许 ..）: {p}")
+        raise DomainValueError("ERR_GRAPH_NOTE_PATH_TRAVERSAL", params={"path": str(p)})
     return "/".join(parts)
 
 
@@ -358,12 +359,12 @@ def update_concept(id: str, fields: dict) -> dict:
     """
     cur = get_concept(id)
     if cur is None:
-        raise ValueError(f"概念不存在: {id}")
+        raise DomainValueError("ERR_GRAPH_CONCEPT_NOT_FOUND", status_code=404, params={"id": id})
     if not isinstance(fields, dict):
-        raise ValueError("fields 必须是字典")
+        raise DomainValueError("ERR_GRAPH_FIELDS_NOT_DICT")
     unknown = set(fields) - set(_CONCEPT_FIELDS)
     if unknown:
-        raise ValueError(f"不可修改的字段: {sorted(unknown)}")
+        raise DomainValueError("ERR_GRAPH_FIELDS_IMMUTABLE", params={"fields": ", ".join(sorted(unknown))})
     upd: dict[str, Any] = {}
     for k, v in fields.items():
         if k == "name":
@@ -391,7 +392,7 @@ def update_concept(id: str, fields: dict) -> dict:
     try:
         db.update("concepts", "id", id, upd)
     except sqlite3.IntegrityError:
-        raise ValueError("同一学科下已存在同名概念") from None
+        raise DomainValueError("ERR_GRAPH_CONCEPT_DUPLICATE", status_code=409) from None
     return get_concept(id)
 
 
@@ -408,10 +409,10 @@ def merge_concepts(keep_id: str, drop_id: str) -> dict:
     """把 drop 合并进 keep：别名并集（含 drop 名称）、掌握度/重要度取大、状态取更进阶者，
     关系改指向 keep（自环删除，重复关系合并），最后删除 drop。返回合并后的 keep。"""
     if keep_id == drop_id:
-        raise ValueError("不能把概念与自身合并")
+        raise DomainValueError("ERR_GRAPH_MERGE_SELF")
     keep, drop = get_concept(keep_id), get_concept(drop_id)
     if keep is None or drop is None:
-        raise ValueError("要合并的概念不存在")
+        raise DomainValueError("ERR_GRAPH_MERGE_NOT_FOUND", status_code=404)
     aliases = _clean_aliases(keep["aliases"] + [drop["name"]] + drop["aliases"])
     aliases = [a for a in aliases if _norm(a) != _norm(keep["name"])]
     mastery = max(keep["mastery"], drop["mastery"])
@@ -683,10 +684,10 @@ def record_concept_event(concept_id: str, event_type: str, payload: dict | None 
     """记录知识点行为事件并依据双轨规则确定性演进状态（唯一掌握度写入口）。"""
     cur = get_concept(concept_id)
     if cur is None:
-        raise ValueError(f"概念不存在: {concept_id}")
+        raise DomainValueError("ERR_GRAPH_CONCEPT_NOT_FOUND", status_code=404, params={"id": concept_id})
     et = str(event_type or "").strip().lower()
     if et not in BEHAVIOR_EVENT_TYPES:
-        raise ValueError(f"不支持的行为事件类型: {et}")
+        raise DomainValueError("ERR_GRAPH_EVENT_TYPE_INVALID", params={"event_type": et})
     pl = dict(payload) if isinstance(payload, dict) else {}
 
     # 若携带关联笔记路径，校验并同步绑定 note_path
@@ -854,7 +855,7 @@ def set_mastery(concept_id: str, mastery: float, status: str | None = None, *, e
     """设置掌握度（截断到 0–1）。支持统一口径直接更新，亦可通过 enforce_requirements=True 启用双证据门控。"""
     cur = get_concept(concept_id)
     if cur is None:
-        raise ValueError(f"概念不存在: {concept_id}")
+        raise DomainValueError("ERR_GRAPH_CONCEPT_NOT_FOUND", status_code=404, params={"id": concept_id})
     m = _clamp01(mastery, "mastery")
     if status is not None:
         st = _check_status(status)
@@ -900,9 +901,9 @@ def add_link(src: str, dst: str, type: str, reason: str = "", confirmed: bool = 
     已确认不会被降级、origin 为 user 时覆盖）。"""
     _check_type(type)
     if not src or not dst or src == dst:
-        raise ValueError("关系两端必须是两个不同的概念")
+        raise DomainValueError("ERR_GRAPH_LINK_SELF_OR_EMPTY")
     if get_concept(src) is None or get_concept(dst) is None:
-        raise ValueError("关系端点概念不存在")
+        raise DomainValueError("ERR_GRAPH_LINK_ENDPOINT_MISSING", status_code=404)
     conf = _clamp01(confidence, "confidence")
     reason = (reason or "").strip()
     origin = (origin or "ai").strip()[:20] or "ai"
@@ -927,7 +928,7 @@ def add_link(src: str, dst: str, type: str, reason: str = "", confirmed: bool = 
 def confirm_link(id: str, ok: bool) -> dict | None:
     """确认（confirmed=1）或拒绝（删除）关系。确认返回关系，拒绝返回 None；不存在抛 ValueError。"""
     if get_link(id) is None:
-        raise ValueError(f"关系不存在: {id}")
+        raise DomainValueError("ERR_GRAPH_LINK_NOT_FOUND", status_code=404, params={"id": id})
     if ok:
         db.update("concept_links", "id", id, {"confirmed": 1})
         return get_link(id)
@@ -961,7 +962,7 @@ def invalidate_link(id: str) -> dict:
     """使关系失效（设置 valid_to = 现在），保留历史。"""
     l = get_link(id)
     if l is None:
-        raise ValueError(f"关系不存在: {id}")
+        raise DomainValueError("ERR_GRAPH_LINK_NOT_FOUND", status_code=404, params={"id": id})
     if l["valid_to"] is None:
         db.update("concept_links", "id", id, {"valid_to": db.now()})
     return get_link(id)
@@ -972,10 +973,10 @@ def neighbors(concept_id: str, types: list[str] | None = None, hops: int = 1) ->
     """多跳邻居（无向 BFS）。返回 [{concept, link, hops, via, direction}]：
     link 为到达该节点时经过的关系，via 为上一跳节点，direction 为 out（via→节点）/ in。"""
     if get_concept(concept_id) is None:
-        raise ValueError(f"概念不存在: {concept_id}")
+        raise DomainValueError("ERR_GRAPH_CONCEPT_NOT_FOUND", status_code=404, params={"id": concept_id})
     hops = int(hops)
     if hops < 1:
-        raise ValueError("hops 必须 ≥ 1")
+        raise DomainValueError("ERR_GRAPH_HOPS_MIN", params={"min": 1})
     hops = min(hops, MAX_HOPS)
     tset = set(_check_type(t) for t in types) if types else None
     seen = {concept_id}
@@ -1074,18 +1075,18 @@ def ppr(seed_ids: list[str], k: int = 15, alpha: float = 0.15,
     返回 [(concept_id, score)]，按分数降序，最多 k 个（含种子本身）。
     """
     if not isinstance(seed_ids, (list, tuple, set)):
-        raise ValueError("seed_ids 必须是列表")
+        raise DomainValueError("ERR_GRAPH_SEEDS_NOT_LIST")
     k = int(k)
     if k < 1:
-        raise ValueError("k 必须 ≥ 1")
+        raise DomainValueError("ERR_GRAPH_K_MIN", params={"min": 1})
     if not (0 < float(alpha) < 1):
-        raise ValueError("alpha 必须在 (0, 1) 之间")
+        raise DomainValueError("ERR_GRAPH_ALPHA_RANGE")
     w = dict(TYPE_WEIGHTS)
     for t, v in (weights or {}).items():
         _check_type(t)
         fv = float(v)
         if fv < 0 or math.isnan(fv):
-            raise ValueError("边权不能为负")
+            raise DomainValueError("ERR_GRAPH_WEIGHT_NEGATIVE")
         w[t] = fv
     concepts = _concept_map()
     seeds = {sid: 1.0 for sid in seed_ids if sid in concepts}
@@ -1230,7 +1231,7 @@ def learning_path(target_id: str) -> list[str]:
     """
     concepts = _concept_map()
     if target_id not in concepts:
-        raise ValueError(f"概念不存在: {target_id}")
+        raise DomainValueError("ERR_GRAPH_CONCEPT_NOT_FOUND", status_code=404, params={"id": target_id})
     parents = _prereq_parents()
     need = {target_id}
     dq = deque([target_id])
@@ -1277,7 +1278,7 @@ def zpd(topic_ids: list[str], hops: int = 1) -> list[str]:
     concepts = _concept_map()
     hops = int(hops)
     if hops < 0:
-        raise ValueError("hops 必须 ≥ 0")
+        raise DomainValueError("ERR_GRAPH_HOPS_MIN", params={"min": 0})
     hops = min(hops, MAX_HOPS)
     topics = [t for t in (topic_ids or []) if t in concepts]
     if not topics:

@@ -19,6 +19,8 @@ import posixpath
 import re
 from typing import Any, Iterator
 
+from ..errors import DomainValueError
+
 __all__ = [
     "parse_markdown",
     "dump_frontmatter",
@@ -296,7 +298,7 @@ def _flow_value(s: str, i: int, stops: str = ",]}") -> tuple[Any, int]:
     while i < n and s[i] in " \t":
         i += 1
     if i >= n:
-        raise ValueError("意外结束")
+        raise DomainValueError("ERR_VAULT_YAML_UNEXPECTED_END")
     c = s[i]
     if c == "[":
         items: list[Any] = []
@@ -305,7 +307,7 @@ def _flow_value(s: str, i: int, stops: str = ",]}") -> tuple[Any, int]:
             while i < n and s[i] in " \t":
                 i += 1
             if i >= n:
-                raise ValueError("列表未闭合")
+                raise DomainValueError("ERR_VAULT_YAML_UNCLOSED_LIST")
             if s[i] == "]":
                 return items, i + 1
             v, i = _flow_value(s, i)
@@ -317,7 +319,7 @@ def _flow_value(s: str, i: int, stops: str = ",]}") -> tuple[Any, int]:
             elif i < n and s[i] == "]":
                 continue
             else:
-                raise ValueError("列表语法错误")
+                raise DomainValueError("ERR_VAULT_YAML_LIST_SYNTAX")
     if c == "{":
         obj: dict[str, Any] = {}
         i += 1
@@ -325,7 +327,7 @@ def _flow_value(s: str, i: int, stops: str = ",]}") -> tuple[Any, int]:
             while i < n and s[i] in " \t":
                 i += 1
             if i >= n:
-                raise ValueError("字典未闭合")
+                raise DomainValueError("ERR_VAULT_YAML_UNCLOSED_DICT")
             if s[i] == "}":
                 return obj, i + 1
             k, i = _flow_value(s, i, stops=",:}")
@@ -343,11 +345,11 @@ def _flow_value(s: str, i: int, stops: str = ",]}") -> tuple[Any, int]:
             elif i < n and s[i] == "}":
                 continue
             else:
-                raise ValueError("字典语法错误")
+                raise DomainValueError("ERR_VAULT_YAML_DICT_SYNTAX")
     if c in "\"'":
         end = _find_quote_end(s, i)
         if end < 0:
-            raise ValueError("引号未闭合")
+            raise DomainValueError("ERR_VAULT_YAML_UNCLOSED_QUOTE")
         return _unquote(s[i:end + 1]), end + 1
     j = i
     while j < n and s[j] not in stops:
@@ -422,7 +424,7 @@ def dump_frontmatter(fm: dict | None) -> str:
     if not fm:
         return ""
     if not isinstance(fm, dict):
-        raise ValueError("frontmatter 必须是字典")
+        raise DomainValueError("ERR_VAULT_FRONTMATTER_NOT_DICT")
     lines = ["---"]
     for k, v in fm.items():
         lines += _dump_kv(k, v, 0)

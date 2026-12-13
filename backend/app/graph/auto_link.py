@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -16,6 +17,8 @@ from .. import db
 from ..rag import kb as kb_mod
 from ..vault import store
 from . import graph as g
+
+log = logging.getLogger("kw.graph.auto_link")
 
 _GENERIC_HEADINGS = {
     "总结", "小结", "概述", "简介", "引言", "目录", "参考", "参考资料", "参考文献",
@@ -90,7 +93,8 @@ def _safe_add_link(src_id: str, dst_id: str, rel_type: str, reason: str, origin:
     try:
         g.add_link(src_id, dst_id, rel_type, reason=reason[:200], confirmed=True, origin=origin, confidence=confidence)
         return True
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.debug("auto_link _safe_add_link skipped (%s -> %s): %s", src_id, dst_id, exc)
         return False
 
 
@@ -132,7 +136,7 @@ async def sync_note_to_graph(note_path: str) -> dict[str, Any]:
         try:
             main_c = g.update_concept(main_c["id"], {"note_path": rel_path})
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed to attach note_path %s to concept %s", rel_path, main_c["id"], exc_info=True)
     if main_c.get("dedup") is None:
         c_count += 1
 
@@ -288,7 +292,7 @@ async def subgraph_for_note(note_path: str) -> dict[str, Any]:
                 if hit:
                     direct_ids.add(hit["id"])
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed to read note title for subgraph fallback: %s", note_path, exc_info=True)
 
     keep_ids = set(direct_ids)
     for l in links:
@@ -338,7 +342,7 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
                     "body": note.get("body") or note.get("content") or "",
                 }
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed to read concept linked note %s", c["note_path"], exc_info=True)
 
     # 2. 按名称匹配笔记库已有同名笔记（跳过私密目录）
     cname_low = c["name"].strip().casefold()
@@ -359,7 +363,7 @@ def resolve_concept_source(cid: str) -> dict[str, Any]:
                         "body": note.get("body") or note.get("content") or "",
                     }
             except Exception:  # noqa: BLE001
-                pass
+                log.debug("Failed to read candidate note %s for concept %s", n["path"], cid, exc_info=True)
 
     # 3. 匹配知识库（KB）文档或命中该概念标题的切块
     doc_row = db.q1(

@@ -11,6 +11,7 @@ from typing import Any, Callable
 import numpy as np
 
 from .. import accel, config, db
+from ..errors import DomainTypeError, DomainValueError
 from ..providers.base import ToolSpec
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
@@ -172,7 +173,7 @@ def _list_items(strategy: str, kind: str | None = None, active_only: bool = Fals
 def _edit_or_delete(strategy: str, item_id: str, content: str | None) -> None:
     row = db.q1("SELECT id FROM memory_items WHERE id=? AND strategy=?", (item_id, strategy))
     if not row:
-        raise ValueError(f"记忆条目不存在: {item_id}")
+        raise DomainValueError("ERR_MEM_ITEM_NOT_FOUND", status_code=404, params={"item_id": item_id})
     if content is None:
         db.exec("DELETE FROM memory_items WHERE id=?", (item_id,))
     else:
@@ -216,7 +217,7 @@ async def _distill_older_entries(texts: list[str], prefix: str = "阶段学习�
             if isinstance(data, dict) and str(data.get("summary") or "").strip():
                 return f"{prefix}：{str(data['summary']).strip()[:240]}"
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to distill older memory entries via LLM; falling back to rule digest", exc_info=True)
     digest = "；".join(t[:70] for t in cleaned[:10])
     return f"{prefix}：{digest[:220]}" if digest else ""
 
@@ -312,7 +313,7 @@ class V0SlidingWindow(MemoryStrategy):
         return ContextPack(self.id, "", [], 0, [])
 
     def edit(self, item_id: str, content: str | None) -> None:
-        raise ValueError("V0 不存储长期记忆条目")
+        raise DomainValueError("ERR_MEM_V0_READONLY")
 
 
 # =================================================================== V1 · ChatGPT 式（显式事实 + 历史会话摘要）
@@ -521,11 +522,11 @@ def migrate_legacy_vault_memories() -> dict[str, int]:
                 try:
                     d.rmdir()
                 except OSError:
-                    pass
+                    log.debug("Legacy memory subdirectory not empty during cleanup: %s", d)
         try:
             legacy_root.rmdir()
         except OSError:
-            pass
+            log.debug("Legacy _memories root not empty during cleanup: %s", legacy_root)
 
     # 清理 SQLite 普通笔记/全文/向量/链接/知识网概念表中任何历史 _memories/ 残留行
     with db.tx() as c:
@@ -551,7 +552,7 @@ def _safe_mem_path(rel: str | None) -> str:
     if not p:
         return ""
     if ".." in p.split("/") or ":" in p.split("/")[0]:
-        raise ValueError("非法记忆文件路径")
+        raise DomainValueError("ERR_MEM_PATH_INVALID")
     if not p.endswith(".md"):
         p += ".md"
     return p
@@ -570,11 +571,11 @@ class _IsolatedMemoryFileStore:
     def _abs(self, rel: str) -> tuple[str, Path]:
         clean = _safe_mem_path(rel)
         if not clean:
-            raise ValueError("记忆文件路径不能为空")
+            raise DomainValueError("ERR_MEM_PATH_EMPTY")
         base = self.root().resolve()
         target = (base / clean).resolve()
         if not target.is_relative_to(base):
-            raise ValueError("非法记忆文件路径")
+            raise DomainValueError("ERR_MEM_PATH_INVALID")
         return clean, target
 
     def read_file(self, rel: str) -> str | None:
@@ -654,7 +655,7 @@ class _IsolatedMemoryFileStore:
                     elif fp.is_dir():
                         fp.rmdir()
                 except OSError:
-                    pass
+                    log.warning("Failed to remove memory file entry during clear: %s", fp, exc_info=True)
         db.exec("DELETE FROM memory_items WHERE strategy=? AND kind='file'", (self.strategy_id,))
 
     def retrieve_files(self, query: str, budget: int = 1200) -> tuple[str, list[dict[str, Any]]]:
@@ -941,7 +942,7 @@ class V3MemGPTHierarchical(MemoryStrategy):
     def _set_core(self, block: str, text: str, *, strict_budget: bool = False) -> tuple[bool, str]:
         blocks = self._ensure_core()
         if block not in blocks:
-            raise ValueError(f"未知核心块: {block}")
+            raise DomainValueError("ERR_MEM_CORE_BLOCK_UNKNOWN", params={"block": str(block)})
         clean = (text or "").strip()
         if strict_budget and len(clean) > CORE_LIMIT:
             over = len(clean) - CORE_LIMIT
@@ -1568,7 +1569,7 @@ class V6Hybrid(MemoryStrategy):
                     sections.append(f"[画像] {instr}")
                     items.append({"id": "profile", "kind": "profile", "content": instr, "score": 1.0})
             except Exception:  # noqa: BLE001
-                pass
+                log.debug("Failed to load learner teaching_instruction in V6 retrieve", exc_info=True)
 
         # 2) 时序三元组（按相关度阈值过滤，且跳过已冻结在静态前缀中的条目以节省未缓存 Token）
         has_q = bool((query or "").strip())
@@ -1601,7 +1602,7 @@ class V6Hybrid(MemoryStrategy):
                     if sub:
                         sections.append(f"[知识网]\n{sub}")
             except Exception:  # noqa: BLE001
-                pass
+                log.debug("Failed to load knowledge graph subgraph in V6 retrieve", exc_info=True)
             try:
                 from ..learn import exercises
                 wrongs = exercises.wrong_book()[:3]
@@ -1609,7 +1610,7 @@ class V6Hybrid(MemoryStrategy):
                     w_lines = [f"- {w.get('stem', '')[:60]}（错因：{w.get('cause', '')}，连对 {w.get('streak', 0)}）" for w in wrongs]
                     sections.append("[错题本]\n" + "\n".join(w_lines))
             except Exception:  # noqa: BLE001
-                pass
+                log.debug("Failed to load wrong_book in V6 retrieve", exc_info=True)
 
         # 4) 情节记忆补充（去重 + 相关度门控，仅注入与当前话题真正相关的过往片段）
         episodes = [
@@ -1641,7 +1642,7 @@ class V6Hybrid(MemoryStrategy):
                 sections.append(f"[手动记忆文件]\n{f_text}")
                 items.extend(fresh_f_items)
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed to retrieve isolated V6 memory files", exc_info=True)
 
         text = truncate_tokens("\n".join(sections), budget)
         return ContextPack(self.id, text, items, count_tokens(text), [MEMORY_TOOL_SPEC])
@@ -1672,7 +1673,7 @@ class V6Hybrid(MemoryStrategy):
         try:
             entries.extend(self._files.frozen_file_entries(max_chars=700, limit=2))
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed to load frozen V6 memory file entries", exc_info=True)
         return _pack_frozen_lines(entries, max_chars=max_chars)
 
     async def consolidate(self) -> dict[str, Any]:
@@ -1771,7 +1772,7 @@ class V6Hybrid(MemoryStrategy):
             if content is None:
                 exists_on_disk = self._files.read_file(target) is not None
                 if not row and not exists_on_disk:
-                    raise ValueError(f"记忆条目不存在: {item_id}")
+                    raise DomainValueError("ERR_MEM_ITEM_NOT_FOUND", status_code=404, params={"item_id": item_id})
                 self._files.delete_file(target)
                 if row:
                     db.exec("DELETE FROM memory_items WHERE id=?", (row["id"],))
@@ -1806,14 +1807,14 @@ BUILTIN_STRATEGY_IDS: frozenset[str] = frozenset(STRATEGIES.keys())
 def register_strategy(strategy: MemoryStrategy, *, replace: bool = True) -> dict[str, str]:
     """注册自定义或外部记忆策略（如 Honcho / Mem0 / Graphiti 插件），注册后自动接入切换与 Memory Lab。"""
     if not isinstance(strategy, MemoryStrategy):
-        raise TypeError("strategy 必须是 MemoryStrategy 子类实例")
+        raise DomainTypeError("ERR_MEM_STRATEGY_TYPE_INVALID")
     sid = str(getattr(strategy, "id", "") or "").strip().lower()
     if not sid or not re.match(r"^[a-z0-9][a-z0-9_-]{1,31}$", sid):
-        raise ValueError("策略 id 需为 2-32 位小写字母、数字、下划线或短横线")
+        raise DomainValueError("ERR_MEM_STRATEGY_ID_INVALID")
     if sid in BUILTIN_STRATEGY_IDS:
-        raise ValueError(f"不能覆盖内置记忆策略: {sid}")
+        raise DomainValueError("ERR_MEM_STRATEGY_BUILTIN_PROTECTED", params={"sid": sid})
     if sid in STRATEGIES and not replace:
-        raise ValueError(f"记忆策略已存在: {sid}")
+        raise DomainValueError("ERR_MEM_STRATEGY_EXISTS", status_code=409, params={"sid": sid})
     strategy.id = sid
     STRATEGIES[sid] = strategy
     return {"id": strategy.id, "name": strategy.name, "description": strategy.description}
@@ -1823,14 +1824,14 @@ def unregister_strategy(sid: str) -> bool:
     """注销外部注册的记忆策略（内置 V0-V6 不可注销）。"""
     key = str(sid or "").strip().lower()
     if key in BUILTIN_STRATEGY_IDS:
-        raise ValueError(f"内置记忆策略不可注销: {key}")
+        raise DomainValueError("ERR_MEM_STRATEGY_BUILTIN_PROTECTED", params={"sid": key})
     return STRATEGIES.pop(key, None) is not None
 
 
 def get_strategy(sid: str | None) -> MemoryStrategy:
     s = STRATEGIES.get((sid or "v6").lower())
     if not s:
-        raise ValueError(f"未知记忆策略: {sid}")
+        raise DomainValueError("ERR_MEM_STRATEGY_UNKNOWN", status_code=404, params={"sid": str(sid)})
     return s
 
 

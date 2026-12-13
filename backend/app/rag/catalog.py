@@ -4,9 +4,13 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
+from ..errors import DomainValueError
 from . import kb
+
+log = logging.getLogger("kw.rag.catalog")
 
 FOUNDATION_KBS: list[dict[str, Any]] = [
     {
@@ -507,7 +511,7 @@ async def install_catalog_kb(catalog_id: str = "all") -> dict[str, Any]:
     """一键安装指定或全部精选基础知识库，并自动联动写入知识脉络。"""
     targets = FOUNDATION_KBS if catalog_id == "all" else [x for x in FOUNDATION_KBS if x["catalog_id"] == catalog_id]
     if not targets:
-        raise ValueError(f"未找到知识库目录项: {catalog_id}")
+        raise DomainValueError("ERR_KB_CATALOG_NOT_FOUND", status_code=404, params={"catalog_id": catalog_id})
 
     installed_kbs: list[dict[str, Any]] = []
     docs_added = 0
@@ -541,7 +545,7 @@ async def install_catalog_kb(catalog_id: str = "all") -> dict[str, Any]:
             from ..graph.auto_link import sync_kb_to_graph
             await sync_kb_to_graph(target_kb["id"])
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Failed to auto-sync installed catalog KB %s to graph", target_kb["id"], exc_info=True)
 
         installed_kbs.append(kb.get_kb(target_kb["id"]))
 

@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .. import config, db
+from ..errors import DomainValueError
 from ..util import count_tokens, truncate_tokens
 
 log = logging.getLogger("kw.learn")
@@ -327,7 +328,7 @@ def learning_stats(window_days: int = 30) -> dict[str, Any]:
         for r in db.q("SELECT created FROM messages WHERE COALESCE(hidden, 0)=0 AND role='user'"):
             _record_ts(r.get("created"))
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan user messages for learning_stats", exc_info=True)
 
     rev_cnt = 0
     try:
@@ -336,7 +337,7 @@ def learning_stats(window_days: int = 30) -> dict[str, Any]:
             if ld and since_str <= ld <= today_str:
                 rev_cnt += 1
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan review_logs for learning_stats", exc_info=True)
 
     attempt_cnt = 0
     try:
@@ -345,7 +346,7 @@ def learning_stats(window_days: int = 30) -> dict[str, Any]:
             if ld and since_str <= ld <= today_str:
                 attempt_cnt += 1
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan attempts for learning_stats", exc_info=True)
 
     note_cnt = 0
     try:
@@ -361,7 +362,7 @@ def learning_stats(window_days: int = 30) -> dict[str, Any]:
             note_cnt += 1
             _record_ts(r.get("updated"))
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan notes for learning_stats", exc_info=True)
 
     try:
         for pr in db.q("SELECT date, payload FROM plans WHERE date <= ?", (today_str,)):
@@ -373,7 +374,7 @@ def learning_stats(window_days: int = 30) -> dict[str, Any]:
                     if d_str >= since_str:
                         active_win_days.add(d_str)
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan plans for learning_stats", exc_info=True)
 
     # 连击天数：若今天已活跃从今天起倒推，否则若昨天活跃从昨天起倒推
     streak = 0
@@ -448,7 +449,7 @@ def list_habit_subjects() -> list[str]:
         for row in rows:
             _add(row.get("subject"))
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to query concept subjects for list_habit_subjects", exc_info=True)
     return out[:14]
 
 
@@ -492,14 +493,14 @@ def _str_list(v: Any, field: str) -> list[str]:
     if isinstance(v, str):
         v = [x.strip() for x in v.replace("，", ",").replace("、", ",").split(",")]
     if not isinstance(v, list):
-        raise ValueError(f"{field} 必须是字符串列表")
+        raise DomainValueError("ERR_LEARN_FIELD_NOT_STR_LIST", params={"field": field})
     return [str(x).strip()[:40] for x in v if str(x).strip()][:20]
 
 
 def update_profile(changes: dict, *, _sync_prefs: bool = True) -> dict:
     """部分更新学习画像；abilities / prefs 为合并更新。参数非法时抛 ValueError。"""
     if not isinstance(changes, dict):
-        raise ValueError("changes 必须是对象")
+        raise DomainValueError("ERR_LEARN_CHANGES_NOT_OBJECT")
     norm_changes = dict(changes)
     for ro_k in _READONLY_PROFILE_KEYS:
         norm_changes.pop(ro_k, None)
@@ -509,14 +510,14 @@ def update_profile(changes: dict, *, _sync_prefs: bool = True) -> dict:
             norm_changes["name"] = nick
     unknown = set(norm_changes) - set(PROFILE_KEYS)
     if unknown:
-        raise ValueError(f"未知画像字段: {', '.join(sorted(unknown))}")
+        raise DomainValueError("ERR_LEARN_PROFILE_UNKNOWN_FIELDS", params={"fields": ", ".join(sorted(unknown))})
     cur = get_profile()
     for k, v in norm_changes.items():
         if k in ("name", "goal", "stage", "grade", "major"):
             cur[k] = str(v or "").strip()[:200]
         elif k == "abilities":
             if not isinstance(v, dict):
-                raise ValueError("abilities 必须是 {学科: θ}")
+                raise DomainValueError("ERR_LEARN_ABILITIES_NOT_DICT")
             ab = dict(cur["abilities"])
             for subj, theta in v.items():
                 if theta is None:
@@ -525,11 +526,11 @@ def update_profile(changes: dict, *, _sync_prefs: bool = True) -> dict:
                 try:
                     ab[str(subj)] = round(max(0.0, min(1.0, float(theta))), 3)
                 except (TypeError, ValueError):
-                    raise ValueError(f"能力值非法: {subj}={theta}") from None
+                    raise DomainValueError("ERR_LEARN_ABILITY_VALUE_INVALID", params={"subject": str(subj), "value": str(theta)}) from None
             cur["abilities"] = ab
         elif k == "prefs":
             if not isinstance(v, dict):
-                raise ValueError("prefs 必须是对象")
+                raise DomainValueError("ERR_LEARN_PREFS_NOT_OBJECT")
             prefs = dict(cur["prefs"])
             for pk, pv in v.items():
                 if pk == "custom_note":
@@ -543,22 +544,25 @@ def update_profile(changes: dict, *, _sync_prefs: bool = True) -> dict:
                         prefs["rules"] = normalize_habit_rules(pv, dedupe=True)
                     continue
                 if pk not in PREF_OPTIONS:
-                    raise ValueError(f"未知偏好: {pk}")
+                    raise DomainValueError("ERR_LEARN_PREF_UNKNOWN", params={"key": str(pk)})
                 if pv not in PREF_OPTIONS[pk]:
-                    raise ValueError(f"偏好 {pk} 取值应为 {list(PREF_OPTIONS[pk])}")
+                    raise DomainValueError("ERR_LEARN_PREF_VALUE_INVALID", params={"key": str(pk), "allowed": ", ".join(PREF_OPTIONS[pk])})
                 prefs[pk] = pv
             cur["prefs"] = prefs
         elif k in ("strengths", "weaknesses", "learning_tracks"):
             cur[k] = _str_list(v, k)
         elif k == "daily_minutes":
             if isinstance(v, bool):
-                raise ValueError("daily_minutes 必须是整数")
+                raise DomainValueError("ERR_LEARN_DAILY_MINUTES_NOT_INT")
             try:
                 m = int(v)
             except (TypeError, ValueError):
-                raise ValueError("daily_minutes 必须是整数") from None
+                raise DomainValueError("ERR_LEARN_DAILY_MINUTES_NOT_INT") from None
             if not config.DAILY_MINUTES_MIN <= m <= config.DAILY_MINUTES_MAX:
-                raise ValueError(f"daily_minutes 应在 {config.DAILY_MINUTES_MIN}-{config.DAILY_MINUTES_MAX} 之间")
+                raise DomainValueError(
+                    "ERR_LEARN_DAILY_MINUTES_RANGE",
+                    params={"min": config.DAILY_MINUTES_MIN, "max": config.DAILY_MINUTES_MAX},
+                )
             cur[k] = m
     for k in norm_changes:
         _lset(f"profile.{k}", cur[k])
@@ -671,13 +675,13 @@ def current_strategy(subject: str | None) -> str:
 def update_strategy(subject: str | None, strategy: str, reward: float) -> dict:
     """用效果奖励（0-1）更新 Beta 后验；同时结束本轮，下次讲解重新采样。"""
     if strategy not in STRATEGIES:
-        raise ValueError(f"未知教学策略: {strategy}")
+        raise DomainValueError("ERR_LEARN_STRATEGY_UNKNOWN", params={"strategy": str(strategy)})
     try:
         r = float(reward)
     except (TypeError, ValueError):
-        raise ValueError("reward 必须是 0-1 的数") from None
+        raise DomainValueError("ERR_LEARN_REWARD_INVALID") from None
     if not 0.0 <= r <= 1.0 or math.isnan(r):
-        raise ValueError("reward 必须在 0-1 之间")
+        raise DomainValueError("ERR_LEARN_REWARD_RANGE")
     subj = _subj(subject)
     _ensure_arms(subj)
     db.exec("UPDATE bandit_arms SET alpha=alpha+?, beta=beta+?, pulls=pulls+1 WHERE subject=? AND strategy=?",
@@ -738,14 +742,14 @@ def record_signal(kind: str, concept_id: str | None = None, value: float | None 
     value：可选题目难度 b∈[0,1]（quiz 类信号用于 IRT 期望），缺省 0.5。
     """
     if kind not in SIGNALS:
-        raise ValueError(f"未知信号: {kind}（可选 {', '.join(SIGNALS)}）")
+        raise DomainValueError("ERR_LEARN_SIGNAL_UNKNOWN", params={"kind": str(kind), "allowed": ", ".join(SIGNALS)})
     delta, outcome = SIGNALS[kind]
     b = 0.5
     if value is not None:
         try:
             b = max(0.0, min(1.0, float(value)))
         except (TypeError, ValueError):
-            raise ValueError("value 必须是 0-1 的数") from None
+            raise DomainValueError("ERR_LEARN_SIGNAL_VALUE_INVALID") from None
 
     result: dict[str, Any] = {"kind": kind, "concept_id": concept_id, "mastery": None,
                               "subject": subject, "ability": None}
@@ -1041,7 +1045,7 @@ def _backup_profile_snapshot(reason: str) -> None:
             "created": db.now(),
         }, replace=True)
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to save learner profile backup snapshot", exc_info=True)
 
 
 _HABIT_UNLOCK_RE = re.compile(
@@ -1193,7 +1197,7 @@ def adapt_habit_rule(
             "summary": "代码级写前护栏已拦截：AI 与工具调用严禁解锁用户已锁定的习惯。",
         }
     if act not in ("upsert", "disable"):
-        raise ValueError("action 仅支持 upsert 或 disable")
+        raise DomainValueError("ERR_LEARN_HABIT_ACTION_INVALID")
     subj = _normalize_habit_subject(subject)
     cat = str(category or "专属习惯").strip()[:24] or "专属习惯"
     raw_txt = str(text or "").strip()
@@ -1204,9 +1208,9 @@ def adapt_habit_rule(
             clean_txt, _ = sanitize_learner_text(clean_txt)
             clean_txt = clean_txt.strip()[:MAX_HABIT_RULE_CHARS]
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to sanitize habit text via expression helper; keeping raw text", exc_info=True)
     if not clean_txt:
-        raise ValueError("text 不能为空")
+        raise DomainValueError("ERR_LEARN_HABIT_TEXT_EMPTY")
 
     rules = normalize_habit_rules(prefs.get("rules") or [], dedupe=True)
     ok_guard, block_code, block_msg = check_habit_write_guardrail(
@@ -1297,7 +1301,7 @@ def adapt_habit_rule(
         from ..harness import context as _ctxeng
         _ctxeng.invalidate_all()
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to invalidate context cache after habit adaptation", exc_info=True)
     return {
         "ok": True,
         "action": act,
@@ -1585,7 +1589,7 @@ def _has_real_learning_behavior() -> bool:
             if p and not is_iso(p):
                 return True
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to check real learning behavior signals", exc_info=True)
     return False
 
 
@@ -1800,7 +1804,7 @@ async def calibrate_learning_habits(
                 if c and c not in wrong_causes:
                     wrong_causes.append(c)
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed to collect wrong_book causes for habit calibration", exc_info=True)
 
         ai_json: dict[str, Any] | None = None
         try:

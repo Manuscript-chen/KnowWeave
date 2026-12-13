@@ -10,9 +10,24 @@
 """
 from __future__ import annotations
 
+from typing import Any
 
-class NotFound(ValueError):
-    """资源不存在。继承 ValueError：未被捕获时由全局处理器返回 400，API 层可单独映射为 404。"""
+from ..errors import AppError, coerce_error_code
+
+
+class NotFound(AppError, ValueError):
+    """资源不存在。继承 AppError 与 ValueError：全局处理器返回 404 结构化错误，兼容旧 API 层的 except NotFound/ValueError。"""
+
+    def __init__(
+        self,
+        error_code: str = "ERR_NOT_FOUND",
+        *,
+        status_code: int = 404,
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+    ) -> None:
+        code, det = coerce_error_code(error_code, "ERR_NOT_FOUND", detail=detail)
+        super().__init__(code, status_code=status_code, params=params, detail=det)
 
 
 __all__ = ["NotFound"]

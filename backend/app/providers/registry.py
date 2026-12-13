@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from typing import AsyncIterator
@@ -17,11 +18,14 @@ from typing import AsyncIterator
 import numpy as np
 
 from .. import config, db
+from ..errors import AppError, DomainOSError, DomainRuntimeError, DomainValueError
 from ..util import count_tokens, parse_json, strip_thinking
 from .anthropic import AnthropicProvider
 from .base import BudgetExceededError, ChatRequest, ChatResult, Message, Provider, ProviderError, ToolSpec, Usage
 from .mock import MockProvider
 from .openai_compat import OpenAICompatProvider
+
+log = logging.getLogger("kw.providers")
 
 # 所有可路由的任务
 TASKS: dict[str, str] = {
@@ -196,7 +200,7 @@ def _keyring_is_usable() -> bool:
 
 def _dpapi_protect(raw: bytes) -> bytes:
     if os.name != "nt":
-        raise RuntimeError("DPAPI is only supported on Windows")
+        raise DomainRuntimeError("ERR_DPAPI_WINDOWS_ONLY", status_code=500)
     import ctypes
     from ctypes import wintypes
 
@@ -218,7 +222,12 @@ def _dpapi_protect(raw: bytes) -> bytes:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise OSError(ctypes.GetLastError(), "CryptProtectData failed")
+        raise DomainOSError(
+            "ERR_DPAPI_PROTECT_FAILED",
+            status_code=500,
+            params={"winerror": int(ctypes.GetLastError())},
+            detail="CryptProtectData failed",
+        )
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
@@ -228,7 +237,7 @@ def _dpapi_protect(raw: bytes) -> bytes:
 
 def _dpapi_unprotect(blob: bytes) -> bytes:
     if os.name != "nt":
-        raise RuntimeError("DPAPI is only supported on Windows")
+        raise DomainRuntimeError("ERR_DPAPI_WINDOWS_ONLY", status_code=500)
     import ctypes
     from ctypes import wintypes
 
@@ -250,7 +259,12 @@ def _dpapi_unprotect(blob: bytes) -> bytes:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise OSError(ctypes.GetLastError(), "CryptUnprotectData failed")
+        raise DomainOSError(
+            "ERR_DPAPI_UNPROTECT_FAILED",
+            status_code=500,
+            params={"winerror": int(ctypes.GetLastError())},
+            detail="CryptUnprotectData failed",
+        )
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
@@ -269,7 +283,8 @@ def _read_dpapi_map() -> dict[str, str]:
         plain = _dpapi_unprotect(blob).decode("utf-8")
         obj = json.loads(plain)
         return obj if isinstance(obj, dict) else {}
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("failed to read DPAPI secrets map %s: %s", f, exc)
         return {}
 
 
@@ -303,16 +318,16 @@ def _store_secret_no_migrate(model_id: str, key: str | None) -> str:
             else:
                 try:
                     keyring.delete_password(_SERVICE, model_id)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("keyring delete_password skipped for %s: %s", model_id, exc)
             if _dpapi_secrets_file().exists():
                 dp_map = _read_dpapi_map()
                 if model_id in dp_map:
                     dp_map.pop(model_id, None)
                     _write_dpapi_map(dp_map)
             return "keyring"
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.warning("keyring secret write failed for %s, falling back: %s", model_id, exc)
 
     if os.name == "nt":
         dp_map = _read_dpapi_map()
@@ -346,8 +361,8 @@ def _migrate_legacy_secrets() -> None:
     finally:
         try:
             f.unlink(missing_ok=True)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.warning("failed to remove legacy plaintext secrets file %s: %s", f, exc)
     for mid, val in legacy_data.items():
         if mid and isinstance(val, str) and val.strip():
             _store_secret_no_migrate(str(mid), val.strip())
@@ -387,8 +402,8 @@ def get_api_key(model_id: str) -> str | None:
             k = keyring.get_password(_SERVICE, model_id)
             if k:
                 return k
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("keyring get_password fallback for %s: %s", model_id, exc)
     if os.name == "nt" and _dpapi_secrets_file().exists():
         val = _read_dpapi_map().get(model_id)
         if val:
@@ -650,7 +665,32 @@ class _SSRFBlockedError(ProviderError):
     """SSRF / 断网安全策略拦截异常（直接中断发现循环，不继续重试其余候选路径）。"""
 
 
-def _check_discover_ip_block_reason(ip_obj, *, allow_lan: bool) -> str | None:
+_DISCOVER_WARNING_TEXT: dict[str, str] = {
+    "ERR_PROVIDER_URL_INVALID": "API 地址格式无效",
+    "ERR_PROVIDER_URL_SCHEME_INVALID": "仅允许 http:// 或 https:// 协议的有效 API 地址",
+    "ERR_PROVIDER_URL_HOST_INVALID": "API 主机名格式无效",
+    "ERR_PROVIDER_SSRF_METADATA": "拒绝访问云元数据或链路本地地址",
+    "ERR_PROVIDER_SSRF_RESERVED_IP": "拒绝访问保留、未指定或组播网段地址",
+    "ERR_PROVIDER_SSRF_CGNAT": "拒绝访问 CGNAT（100.64.0.0/10）保留网段地址",
+    "ERR_PROVIDER_SSRF_LOOPBACK": "未开启局域网/本地模型服务放行，已拦截本机回环地址",
+    "ERR_PROVIDER_SSRF_PRIVATE_IP": "未开启局域网/本地模型服务放行，已拦截内网或非公网地址",
+    "ERR_PROVIDER_SSRF_RESTRICTED_IP": "拒绝访问受限特殊网段地址",
+    "ERR_PROVIDER_SSRF_LAN_DOMAIN": "未开启局域网/本地模型服务放行，已拦截局域网域名",
+    "ERR_SSRF_DNS_FAILED": "域名解析失败，已按 Fail-Closed 安全策略拒绝请求",
+    "ERR_SSRF_DNS_EMPTY": "域名未返回有效 IP 地址，已按安全策略拒绝请求",
+    "ERR_SSRF_BLOCKED_IP": "域名解析返回无效 IP 地址，已拒绝请求",
+}
+
+
+def _try_parse_discover_ip(host: str):
+    import ipaddress
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def _check_discover_ip_block_code(ip_obj, *, allow_lan: bool) -> tuple[str | None, dict]:
     import ipaddress
     global _CGNAT_NET
     if _CGNAT_NET is None:
@@ -659,23 +699,29 @@ def _check_discover_ip_block_reason(ip_obj, *, allow_lan: bool) -> str | None:
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
         ip_obj = ip_obj.ipv4_mapped
 
+    ip_s = str(ip_obj)
     # 云元数据（169.254.0.0/16 与 100.100.100.200）及链路本地 / 组播 / 未指定 / 保留网段：即使开启局域网放行也始终拦截
-    if ip_obj.is_link_local or (isinstance(ip_obj, ipaddress.IPv4Address) and str(ip_obj) == "100.100.100.200"):
-        return "拒绝访问云元数据或链路本地地址"
+    if ip_obj.is_link_local or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_s == "100.100.100.200"):
+        return "ERR_PROVIDER_SSRF_METADATA", {"host": ip_s}
     if ip_obj.is_multicast or ip_obj.is_unspecified or ip_obj.is_reserved:
-        return "拒绝访问保留、未指定或组播网段地址"
+        return "ERR_PROVIDER_SSRF_RESERVED_IP", {"host": ip_s}
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
-        return "拒绝访问 CGNAT（100.64.0.0/10）保留网段地址"
+        return "ERR_PROVIDER_SSRF_CGNAT", {"host": ip_s}
 
     if not allow_lan:
         if ip_obj.is_loopback:
-            return "未开启局域网/本地模型服务放行，已拦截本机回环地址"
+            return "ERR_PROVIDER_SSRF_LOOPBACK", {"host": ip_s}
         if ip_obj.is_private or not ip_obj.is_global:
-            return "未开启局域网/本地模型服务放行，已拦截内网或非公网地址"
+            return "ERR_PROVIDER_SSRF_PRIVATE_IP", {"host": ip_s}
     else:
         if not (ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_global):
-            return "拒绝访问受限特殊网段地址"
-    return None
+            return "ERR_PROVIDER_SSRF_RESTRICTED_IP", {"host": ip_s}
+    return None, {}
+
+
+def _check_discover_ip_block_reason(ip_obj, *, allow_lan: bool) -> str | None:
+    code, _ = _check_discover_ip_block_code(ip_obj, allow_lan=allow_lan)
+    return _DISCOVER_WARNING_TEXT.get(code) if code else None
 
 
 def _is_lan_or_local_url(clean_base: str) -> bool:
@@ -698,8 +744,8 @@ def _is_lan_or_local_url(clean_base: str) -> bool:
         return False
 
 
-def _validate_discover_url(clean_base: str, *, allow_lan: bool | None = None) -> str | None:
-    """校验模型发现与重排上游地址：Fail-Closed DNS 解析 + 禁止内网/回环/CGNAT/ULA/云元数据 SSRF。"""
+def _validate_discover_url_code(clean_base: str, *, allow_lan: bool | None = None) -> tuple[str | None, dict]:
+    """校验模型发现与重排上游地址：Fail-Closed DNS 解析 + 禁止内网/回环/CGNAT/ULA/云元数据 SSRF，返回结构化英文错误码。"""
     import ipaddress
     import socket
     from urllib.parse import urlsplit
@@ -710,34 +756,32 @@ def _validate_discover_url(clean_base: str, *, allow_lan: bool | None = None) ->
     try:
         sp = urlsplit(clean_base)
     except Exception:  # noqa: BLE001
-        return "API 地址格式无效"
+        return "ERR_PROVIDER_URL_INVALID", {}
     if sp.scheme not in ("http", "https") or not sp.hostname:
-        return "仅允许 http:// 或 https:// 协议的有效 API 地址"
+        return "ERR_PROVIDER_URL_SCHEME_INVALID", {}
     host = (sp.hostname or "").strip().lower().rstrip(".")
     if not host or "%" in host or any(c.isspace() for c in host):
-        return "API 主机名格式无效"
+        return "ERR_PROVIDER_URL_HOST_INVALID", {}
     if host in _METADATA_HOSTNAMES:
-        return "拒绝访问云元数据地址"
+        return "ERR_PROVIDER_SSRF_METADATA", {"host": host}
 
     if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
         if not allow_lan:
-            return "未开启局域网/本地模型服务放行，已拦截本机回环地址"
-        return None
+            return "ERR_PROVIDER_SSRF_LOOPBACK", {"host": host}
+        return None, {}
 
     if host.endswith((".local", ".internal", ".lan", ".home", ".arpa")) and not allow_lan:
-        return "未开启局域网/本地模型服务放行，已拦截局域网域名"
+        return "ERR_PROVIDER_SSRF_LAN_DOMAIN", {"host": host}
 
-    try:
-        ip = ipaddress.ip_address(host)
-        return _check_discover_ip_block_reason(ip, allow_lan=bool(allow_lan))
-    except ValueError:
-        pass
+    literal_ip = _try_parse_discover_ip(host)
+    if literal_ip is not None:
+        return _check_discover_ip_block_code(literal_ip, allow_lan=bool(allow_lan))
 
     try:
         port = sp.port or (443 if sp.scheme == "https" else 80)
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        return "域名解析失败，已按 Fail-Closed 安全策略拒绝请求"
+        return "ERR_SSRF_DNS_FAILED", {"host": host}
 
     ips: list[str] = []
     for info in infos or ():
@@ -746,17 +790,23 @@ def _validate_discover_url(clean_base: str, *, allow_lan: bool | None = None) ->
             if addr_str:
                 ips.append(addr_str)
     if not ips:
-        return "域名未返回有效 IP 地址，已按安全策略拒绝请求"
+        return "ERR_SSRF_DNS_EMPTY", {"host": host}
 
     for addr_str in ips:
         try:
             ip = ipaddress.ip_address(addr_str)
         except ValueError:
-            return "域名解析返回无效 IP 地址，已拒绝请求"
-        block_reason = _check_discover_ip_block_reason(ip, allow_lan=bool(allow_lan))
-        if block_reason:
-            return block_reason
-    return None
+            return "ERR_SSRF_BLOCKED_IP", {"host": host}
+        block_code, block_params = _check_discover_ip_block_code(ip, allow_lan=bool(allow_lan))
+        if block_code:
+            return block_code, block_params
+    return None, {}
+
+
+def _validate_discover_url(clean_base: str, *, allow_lan: bool | None = None) -> str | None:
+    """向后兼容的发现接口警告文本封装。"""
+    code, _ = _validate_discover_url_code(clean_base, allow_lan=allow_lan)
+    return _DISCOVER_WARNING_TEXT.get(code, code) if code else None
 
 
 async def _safe_discover_get(
@@ -777,10 +827,10 @@ async def _safe_discover_get(
     cur_params = params
     for hop in range(max_hops + 1):
         if is_local_only_mode() and not _is_local_url(cur_url):
-            raise _SSRFBlockedError("已开启纯断网模式（Airgapped Offline），已阻止外部请求")
-        err_msg = _validate_discover_url(cur_url, allow_lan=allow_lan)
-        if err_msg:
-            raise _SSRFBlockedError(err_msg)
+            raise _SSRFBlockedError("ERR_AIRGAPPED_OFFLINE", status_code=403)
+        err_code, err_params = _validate_discover_url_code(cur_url, allow_lan=allow_lan)
+        if err_code:
+            raise _SSRFBlockedError(err_code, status_code=400, params=err_params)
         req_headers = dict(cur_headers)
         if hop > 0 and _url_host_port(cur_url) != origin_hp:
             for sensitive_hdr in ("Authorization", "authorization", "x-api-key", "X-Api-Key", "api-key", "Api-Key"):
@@ -789,15 +839,23 @@ async def _safe_discover_get(
         if resp.status_code in (301, 302, 303, 307, 308):
             loc = resp.headers.get("location")
             if not loc:
-                raise _SSRFBlockedError(f"HTTP {resp.status_code} 重定向缺少 Location 头")
+                raise _SSRFBlockedError(
+                    "ERR_SSRF_REDIRECT_NO_LOCATION",
+                    status_code=400,
+                    params={"status": resp.status_code},
+                )
             next_url = urljoin(cur_url, loc)
-            hop_err = _validate_discover_url(next_url, allow_lan=allow_lan)
-            if hop_err:
-                raise _SSRFBlockedError(f"重定向目标被安全策略拦截：{hop_err}")
+            hop_code, hop_params = _validate_discover_url_code(next_url, allow_lan=allow_lan)
+            if hop_code:
+                raise _SSRFBlockedError(
+                    "ERR_SSRF_REDIRECT_BLOCKED",
+                    status_code=400,
+                    params={"reason": hop_code, **hop_params},
+                )
             cur_url = next_url
             continue
         return resp
-    raise _SSRFBlockedError("重定向次数过多，已安全终止")
+    raise _SSRFBlockedError("ERR_SSRF_TOO_MANY_REDIRECTS", status_code=400)
 
 
 def find_stored_api_key(
@@ -855,7 +913,7 @@ def save_model(data: dict, model_id: str | None = None) -> dict:
     if "extra" in fields and not isinstance(fields["extra"], str):
         fields["extra"] = config.dumps(fields["extra"])
     if fields.get("provider") and fields["provider"] not in PROVIDERS:
-        raise ValueError(f"未知 provider: {fields['provider']}")
+        raise DomainValueError("ERR_PROVIDER_UNKNOWN", params={"provider": str(fields["provider"])})
     if model_id and get_model(model_id):
         db.update("models", "id", model_id, fields)
     else:
@@ -924,7 +982,7 @@ def save_model(data: dict, model_id: str | None = None) -> dict:
 
 def delete_model(model_id: str) -> None:
     if model_id == "mock":
-        raise ValueError("内置模拟模型不可删除")
+        raise DomainValueError("ERR_PROVIDER_MOCK_DELETE_FORBIDDEN")
     db.exec("DELETE FROM models WHERE id=?", (model_id,))
     db.exec("UPDATE task_routes SET model_id='mock' WHERE model_id=?", (model_id,))
     db.exec("UPDATE sessions SET model_id='' WHERE model_id=?", (model_id,))
@@ -943,7 +1001,7 @@ def batch_update_group(
 ) -> dict:
     """按供应商 / API 分组批量修改同组所有服务端模型（地址、协议、分类标签、密钥）。"""
     if provider and provider not in PROVIDERS:
-        raise ValueError(f"未知 provider: {provider}")
+        raise DomainValueError("ERR_PROVIDER_UNKNOWN", params={"provider": str(provider)})
     updated = 0
     for mid in model_ids or []:
         if not mid or mid == "mock":
@@ -1102,6 +1160,8 @@ async def discover_available_models(
         return {
             "ok": False,
             "models": [],
+            "error_code": "ERR_PROVIDER_URL_INVALID",
+            "params": {},
             "warning": "请先在自定义设置中将 {resource} 替换为你的 Azure OpenAI 资源名。"
             if "{resource}" in clean_base
             else "请先填写有效的 API 接口地址（勿填成官网网页链接）。",
@@ -1112,13 +1172,21 @@ async def discover_available_models(
         return {
             "ok": False,
             "models": [],
+            "error_code": "ERR_AIRGAPPED_OFFLINE",
+            "params": {},
             "warning": "已开启纯断网模式（Airgapped Offline），已阻止外部模型发现请求。",
         }
 
     allow_lan = is_allow_lan_services()
-    url_err = _validate_discover_url(clean_base, allow_lan=allow_lan)
-    if url_err:
-        return {"ok": False, "models": [], "warning": url_err}
+    url_code, url_params = _validate_discover_url_code(clean_base, allow_lan=allow_lan)
+    if url_code:
+        return {
+            "ok": False,
+            "models": [],
+            "warning": _DISCOVER_WARNING_TEXT.get(url_code, url_code),
+            "error_code": url_code,
+            "params": url_params,
+        }
 
     explicit_key = (api_key or "").strip()
     stored_key = "" if explicit_key else (
@@ -1136,6 +1204,8 @@ async def discover_available_models(
         return {
             "ok": False,
             "models": [],
+            "error_code": "ERR_PROVIDER_API_KEY_MISSING",
+            "params": {},
             "warning": "请先粘贴 API 密钥后再查找可用模型；若该平台不支持列出模型，也可直接手动输入模型 ID。",
         }
 
@@ -1202,7 +1272,12 @@ async def discover_available_models(
                     if r2.status_code < 400:
                         r = r2
                 if r.status_code >= 400:
-                    raise RuntimeError(f"HTTP {r.status_code}: {r.text[:220]}")
+                    raise DomainRuntimeError(
+                        "ERR_PROVIDER_HTTP_ERROR",
+                        status_code=502,
+                        params={"status": r.status_code, "reason": r.text[:220]},
+                        detail=f"HTTP {r.status_code}: {r.text[:220]}",
+                    )
                 ids = _extract_ids(r.json())
             elif proto == "gemini":
                 gem_root = clean_base[:-7] if clean_base.lower().endswith("/models") else clean_base
@@ -1214,7 +1289,12 @@ async def discover_available_models(
                     allow_lan=allow_lan,
                 )
                 if r.status_code >= 400:
-                    raise RuntimeError(f"HTTP {r.status_code}: {r.text[:220]}")
+                    raise DomainRuntimeError(
+                        "ERR_PROVIDER_HTTP_ERROR",
+                        status_code=502,
+                        params={"status": r.status_code, "reason": r.text[:220]},
+                        detail=f"HTTP {r.status_code}: {r.text[:220]}",
+                    )
                 ids = _extract_ids(r.json(), is_gemini=True)
             else:
                 hdrs = {"Accept": "application/json"}
@@ -1259,14 +1339,23 @@ async def discover_available_models(
                         ids = _extract_ids(r_ol.json())
 
         if not ids and last_err:
-            raise RuntimeError(last_err)
+            raise DomainRuntimeError(
+                "ERR_PROVIDER_DISCOVER_FAILED",
+                status_code=502,
+                params={"reason": last_err},
+                detail=last_err,
+            )
     except Exception as e:  # noqa: BLE001
         clean_err = _sanitize_discover_error(str(e), extra_secrets=[resolved_key] if resolved_key else None)
+        err_code = e.error_code if isinstance(e, AppError) else "ERR_PROVIDER_DISCOVER_FAILED"
+        err_params = dict(e.params) if isinstance(e, AppError) else {"reason": clean_err}
         return {
             "ok": False,
             "models": [],
             "used_stored_key": bool(stored_key),
             "warning": f"未能从该接口拉取到模型列表（{clean_err}）。请核对 API 地址、密钥与套餐类型（按量与套餐接口不通用），或直接手动输入模型 ID 添加。",
+            "error_code": err_code,
+            "params": err_params,
         }
 
     uniq: list[str] = []
@@ -1282,6 +1371,8 @@ async def discover_available_models(
             "ok": False,
             "models": [],
             "used_stored_key": bool(stored_key),
+            "error_code": "ERR_PROVIDER_DISCOVER_EMPTY",
+            "params": {},
             "warning": "接口连通了，但未返回公开模型列表（部分平台需手动填写推理接入点 ID 如 ep-… 或部署名称），请直接手动输入模型 ID 添加。",
         }
 
@@ -1303,9 +1394,9 @@ def get_routes() -> dict[str, str]:
 
 def set_route(task: str, model_id: str) -> None:
     if task not in TASKS:
-        raise ValueError(f"未知任务: {task}")
+        raise DomainValueError("ERR_PROVIDER_TASK_UNKNOWN", params={"task": str(task)})
     if not get_model(model_id):
-        raise ValueError(f"模型不存在: {model_id}")
+        raise DomainValueError("ERR_PROVIDER_MODEL_NOT_FOUND", status_code=404, params={"model_id": str(model_id)})
     db.insert("task_routes", {"task": task, "model_id": model_id}, replace=True)
 
 
@@ -1313,7 +1404,7 @@ def set_route(task: str, model_id: str) -> None:
 def make_provider(model: dict) -> Provider:
     cls = PROVIDERS.get(model["provider"])
     if not cls:
-        raise ProviderError(f"未知 provider: {model['provider']}")
+        raise ProviderError("ERR_PROVIDER_UNKNOWN", status_code=400, params={"provider": str(model["provider"])})
     return cls(model, get_api_key(model["id"]))
 
 
@@ -1323,7 +1414,8 @@ def _privacy_prefs() -> dict:
         prefs = getter() if callable(getter) else (db.get_setting("user_preferences", {}) or {})
         priv = prefs.get("privacy") if isinstance(prefs, dict) else {}
         return priv if isinstance(priv, dict) else {}
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("failed to read DPAPI secrets map %s: %s", f, exc)
         return {}
 
 
@@ -1438,8 +1530,8 @@ def _fallback_candidate_models(primary_id: str, task: str | None = None) -> list
                     if _eligible(m):
                         seen.add(mid)
                         out.append(m)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.debug("failed to load custom model_fallbacks setting: %s", exc)
     try:
         routes = get_routes()
         for pref_t in ("chat", "tutor", "quiz"):
@@ -1459,8 +1551,8 @@ def _fallback_candidate_models(primary_id: str, task: str | None = None) -> list
             if get_api_key(mid):
                 seen.add(mid)
                 out.append(m)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.debug("failed to build fallback candidate models: %s", exc)
     return out[:2]
 
 
@@ -1522,13 +1614,15 @@ def check_local_model_lock(
     if bg_task:
         if routes.get(bg_task) != mid:
             raise ProviderError(
-                f"后台本地模型绝对禁用锁已生效：任务「{bg_task}」未显式路由至本地模型，已阻止唤醒本机推理端口"
+                "ERR_PROVIDER_LOCAL_LOCK_BG",
+                status_code=403,
+                params={"task": bg_task},
             )
         return
     if explicit_override:
         return
     if not is_local_model_explicitly_routed(mid, t_low or "chat", routes=routes):
-        raise ProviderError("本地模型未被显式选为当前有效路由，已阻止自动唤醒本机推理服务")
+        raise ProviderError("ERR_PROVIDER_LOCAL_LOCK_UNROUTED", status_code=403)
 
 
 DEFAULT_REFERENCE_PRICING: dict[str, dict] = {
@@ -1602,7 +1696,7 @@ def save_budget_config(changes: dict) -> dict:
     if "price_table" in changes:
         inc_pt = changes.get("price_table")
         if not isinstance(inc_pt, dict):
-            raise ValueError("price_table 必须是键值映射对象")
+            raise DomainValueError("ERR_BUDGET_PRICE_TABLE_INVALID")
         if changes.get("replace_price_table"):
             merged_pt = {}
         for k, v in inc_pt.items():
@@ -1760,41 +1854,70 @@ def check_budget_gate(model: dict | None, *, purpose: str | None = None) -> None
             m_tok_lim = max(0, int(ex.get("daily_token_limit") or 0))
             if m_call_lim > 0 and int(pm.get("calls") or 0) >= m_call_lim:
                 raise BudgetExceededError(
-                    f"模型「{model.get('name') or mid}」已达今日调用次数上限（{pm.get('calls', 0)}/{m_call_lim} 次），已熔断并在 {st['rollover_hour']:02d}:00 切日重置",
+                    "ERR_BUDGET_MODEL_CALL_LIMIT",
                     track="subscription",
                     reason="model_call_limit",
                     budget_status=st,
+                    params={
+                        "model": str(model.get("name") or mid),
+                        "used": int(pm.get("calls", 0)),
+                        "limit": m_call_lim,
+                        "rollover": f"{st['rollover_hour']:02d}:00",
+                    },
                 )
             if m_tok_lim > 0 and int(pm.get("tokens_total") or 0) >= m_tok_lim:
                 raise BudgetExceededError(
-                    f"模型「{model.get('name') or mid}」已达今日 Token 配额上限（{pm.get('tokens_total', 0)}/{m_tok_lim}），已熔断并在 {st['rollover_hour']:02d}:00 切日重置",
+                    "ERR_BUDGET_MODEL_TOKEN_LIMIT",
                     track="subscription",
                     reason="model_token_limit",
                     budget_status=st,
+                    params={
+                        "model": str(model.get("name") or mid),
+                        "used": int(pm.get("tokens_total", 0)),
+                        "limit": m_tok_lim,
+                        "rollover": f"{st['rollover_hour']:02d}:00",
+                    },
                 )
         if mode in ("subscription", "free"):
             sub = st.get("subscription") or {}
             if sub.get("exceeded"):
                 rsn = sub.get("reason") or "quota_limit"
                 if rsn == "call_limit":
-                    detail = f"今日包月/免费轨调用次数已达上限（{sub.get('calls', 0)}/{sub.get('call_limit', 0)} 次）"
-                else:
-                    detail = f"今日包月/免费轨 Token 配额已达上限（{sub.get('tokens', 0)}/{sub.get('token_limit', 0)} Tokens）"
+                    raise BudgetExceededError(
+                        "ERR_BUDGET_SUB_CALL_LIMIT",
+                        track="subscription",
+                        reason=rsn,
+                        budget_status=st,
+                        params={
+                            "used": int(sub.get("calls", 0)),
+                            "limit": int(sub.get("call_limit", 0)),
+                            "rollover": f"{st['rollover_hour']:02d}:00",
+                        },
+                    )
                 raise BudgetExceededError(
-                    f"{detail}，预算双轨闸门已熔断，将于 {st['rollover_hour']:02d}:00 自动清零重算。",
+                    "ERR_BUDGET_SUB_TOKEN_LIMIT",
                     track="subscription",
                     reason=rsn,
                     budget_status=st,
+                    params={
+                        "used": int(sub.get("tokens", 0)),
+                        "limit": int(sub.get("token_limit", 0)),
+                        "rollover": f"{st['rollover_hour']:02d}:00",
+                    },
                 )
     else:
         payg = st.get("payg") or {}
         if payg.get("exceeded"):
             raise BudgetExceededError(
-                f"今日按量轨参考开销已触达金额红线（${payg.get('cost', 0.0):.4f} / ${payg.get('usd_limit', 0.0):.4f} USD），"
-                f"预算双轨闸门已熔断，将于 {st['rollover_hour']:02d}:00 自动清零重算。",
+                "ERR_BUDGET_PAYG_USD_LIMIT",
                 track="payg",
                 reason="usd_limit",
                 budget_status=st,
+                params={
+                    "used": f"{payg.get('cost', 0.0):.4f}",
+                    "limit": f"{payg.get('usd_limit', 0.0):.4f}",
+                    "rollover": f"{st['rollover_hour']:02d}:00",
+                },
             )
 
 
@@ -1851,7 +1974,7 @@ class LLM:
         import random
 
         if is_airgapped_offline() and is_cloud_model(self.model):
-            raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端模型请求")
+            raise ProviderError("ERR_AIRGAPPED_CLOUD_BLOCKED", status_code=403)
         req = self._req(messages, session_id=session_id, **kw)
         check_local_model_lock(self.model, task=self.task, purpose=req.purpose, explicit_override=self._explicit_override)
         check_budget_gate(self.model, purpose=req.purpose)
@@ -1934,7 +2057,7 @@ class LLM:
         import random
 
         if is_airgapped_offline() and is_cloud_model(self.model):
-            raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端模型请求")
+            raise ProviderError("ERR_AIRGAPPED_CLOUD_BLOCKED", status_code=403)
         req = self._req(messages, session_id=session_id, **kw)
         check_local_model_lock(self.model, task=self.task, purpose=req.purpose, explicit_override=self._explicit_override)
         check_budget_gate(self.model, purpose=req.purpose)
@@ -1984,7 +2107,7 @@ class LLM:
             if res is not None:
                 break
         if res is None:
-            e = last_exc or ProviderError("模型调用失败")
+            e = last_exc or ProviderError("ERR_PROVIDER_FAILED")
             err_txt = f"{type(e).__name__}: {e}".strip(": ")
             record_trace(session_id=session_id, run_id=run_id, name=req.purpose or "complete", model_id=used_model["id"],
                          error=err_txt, latency_ms=int((time.perf_counter() - t0) * 1000))
@@ -2016,7 +2139,7 @@ class LLM:
         if not texts:
             return []
         if is_airgapped_offline() and is_cloud_model(self.model):
-            raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端向量请求")
+            raise ProviderError("ERR_AIRGAPPED_EMBED_BLOCKED", status_code=403)
         check_local_model_lock(self.model, task=self.task or "embed", purpose=purpose, explicit_override=self._explicit_override)
         check_budget_gate(self.model, purpose=purpose)
         t0 = time.perf_counter()
@@ -2042,19 +2165,19 @@ class LLM:
         if not documents:
             return []
         if self.model.get("provider") == "mock" or self.id == "mock":
-            raise ProviderError("mock 模型不支持独立 Rerank API")
+            raise ProviderError("ERR_PROVIDER_MOCK_RERANK_UNSUPPORTED", status_code=400)
         if is_airgapped_offline() and is_cloud_model(self.model):
-            raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端重排请求")
+            raise ProviderError("ERR_AIRGAPPED_RERANK_BLOCKED", status_code=403)
         check_local_model_lock(self.model, task=self.task or "rerank", purpose=purpose, explicit_override=self._explicit_override)
         check_budget_gate(self.model, purpose=purpose)
         import httpx
 
         base = (self.model.get("base_url") or "").strip().rstrip("/")
         if not base:
-            raise ProviderError("Rerank 模型未配置 base_url")
-        err_url = _validate_discover_url(base)
-        if err_url:
-            raise ProviderError(f"Rerank 地址被安全策略拦截：{err_url}")
+            raise ProviderError("ERR_PROVIDER_RERANK_BASE_URL_MISSING", status_code=400)
+        err_code, err_params = _validate_discover_url_code(base)
+        if err_code:
+            raise ProviderError(err_code, status_code=400, params=err_params)
         endpoint = base if base.lower().endswith("/rerank") else f"{base}/rerank"
         headers = {"Content-Type": "application/json"}
         api_key = get_api_key(self.id) or ""
@@ -2072,9 +2195,18 @@ class LLM:
             async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=8.0), follow_redirects=False) as client:
                 r = await client.post(endpoint, headers=headers, json=payload)
                 if r.status_code in (301, 302, 303, 307, 308):
-                    raise ProviderError(f"Rerank 重定向被安全策略拒绝: HTTP {r.status_code}")
+                    raise ProviderError(
+                        "ERR_PROVIDER_RERANK_REDIRECT_BLOCKED",
+                        status_code=400,
+                        params={"status": r.status_code},
+                    )
                 if r.status_code >= 400:
-                    raise ProviderError(f"Rerank HTTP {r.status_code}: {r.text[:240]}")
+                    raise ProviderError(
+                        "ERR_PROVIDER_RERANK_HTTP_ERROR",
+                        status_code=502,
+                        params={"status": r.status_code, "reason": r.text[:240]},
+                        detail=f"Rerank HTTP {r.status_code}: {r.text[:240]}",
+                    )
                 data = r.json()
         except ProviderError as e:
             record_trace(kind="rerank", name="rerank", input={"n": len(documents)}, model_id=self.id,
@@ -2083,7 +2215,11 @@ class LLM:
         except Exception as e:  # noqa: BLE001
             record_trace(kind="rerank", name="rerank", input={"n": len(documents)}, model_id=self.id,
                          error=str(e), latency_ms=int((time.perf_counter() - t0) * 1000))
-            raise ProviderError(f"Rerank 调用失败: {e}") from e
+            raise ProviderError(
+                "ERR_PROVIDER_RERANK_FAILED",
+                status_code=502,
+                params={"reason": str(e)},
+            ) from e
 
         raw_items = None
         if isinstance(data, list):
@@ -2091,7 +2227,7 @@ class LLM:
         elif isinstance(data, dict):
             raw_items = data.get("results") or (data.get("output") or {}).get("results") or data.get("data")
         if not isinstance(raw_items, list):
-            raise ProviderError("Rerank 接口返回格式异常")
+            raise ProviderError("ERR_PROVIDER_RERANK_INVALID_RESPONSE", status_code=502)
 
         out: list[dict] = []
         for item in raw_items:

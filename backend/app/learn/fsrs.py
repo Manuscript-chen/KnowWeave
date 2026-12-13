@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from .. import accel, db
+from ..errors import DomainValueError
 from . import NotFound
 
 # ---------------------------------------------------------------- 参数
@@ -99,7 +100,7 @@ def next_forget_stability(d: float, s: float, r: float) -> float:
 def next_interval(stability: float, retention: float = DEFAULT_RETENTION) -> int:
     """按目标保持率计算的间隔天数（四舍五入，1 ~ 36500）。"""
     if not 0 < retention < 1:
-        raise ValueError("目标保持率必须在 (0, 1) 之间")
+        raise DomainValueError("ERR_LEARN_FSRS_RETENTION_RANGE")
     ivl = stability / FACTOR * (retention ** (1 / DECAY) - 1)
     return int(_clamp(round(ivl), 1, MAX_INTERVAL_DAYS))
 
@@ -136,9 +137,9 @@ def find_card(kind: str, ref_id: str) -> dict | None:
 def new_card(kind: str, ref_id: str, front: str = "", back: str = "") -> dict:
     """新建一张复习卡（立即到期）。kind 如 concept / question / note。"""
     if not kind or not str(kind).strip():
-        raise ValueError("kind 不能为空")
+        raise DomainValueError("ERR_LEARN_CARD_KIND_EMPTY")
     if ref_id is None or not str(ref_id).strip():
-        raise ValueError("ref_id 不能为空")
+        raise DomainValueError("ERR_LEARN_CARD_REF_EMPTY")
     now = _iso(datetime.now(timezone.utc))
     card = {"id": db.new_id(), "kind": str(kind).strip(), "ref_id": str(ref_id), "front": front or "",
             "back": back or "", "stability": 0.0, "difficulty": 0.0, "due": now, "last_review": None,
@@ -196,7 +197,7 @@ def preview(card_id: str, now: datetime | None = None) -> dict[int, dict]:
     """预览四种评分下的下次到期时间与间隔（供前端按钮显示）。"""
     card = get_card(card_id)
     if not card:
-        raise NotFound(f"卡片不存在: {card_id}")
+        raise NotFound("ERR_LEARN_CARD_NOT_FOUND", params={"card_id": card_id})
     sch = _schedule(card, _utc(now))
     return {g: sch[g] for g in (1, 2, 3, 4)}
 
@@ -206,12 +207,12 @@ def review(card_id: str, rating: int, now: datetime | None = None) -> dict:
     try:
         rating = int(rating)
     except (TypeError, ValueError):
-        raise ValueError("rating 必须是 1-4 的整数") from None
+        raise DomainValueError("ERR_LEARN_CARD_RATING_INVALID") from None
     if rating not in RATINGS:
-        raise ValueError("rating 必须是 1-4 的整数")
+        raise DomainValueError("ERR_LEARN_CARD_RATING_INVALID")
     card = get_card(card_id)
     if not card:
-        raise NotFound(f"卡片不存在: {card_id}")
+        raise NotFound("ERR_LEARN_CARD_NOT_FOUND", params={"card_id": card_id})
     t = _utc(now)
     last = _parse(card.get("last_review"))
     elapsed = max(0.0, round((t - last).total_seconds() / 86400, 4)) if last else 0.0

@@ -193,7 +193,7 @@ def test_store_install_wiki_notes_and_pdf_worksheets_to_kb(client):
 def test_store_link_only_blocked_from_caching(client):
     r = client.post("/api/store/packs/link-luogu/install")
     assert r.status_code == 400
-    assert "外部网站" in r.json().get("detail", "")
+    assert "ERR_STORE_EXTERNAL_LINK_ONLY" in r.json().get("detail", "")
 
 
 def test_store_cross_pack_select_user_import_and_remote_indexes(client):
@@ -354,7 +354,7 @@ def test_b2_open_quiz_commons_short_keys_and_friendly_remote_error(client, monke
     assert fail_resp.status_code == 424
     detail = fail_resp.json().get("detail", "")
     assert "HTTP 404" in detail
-    assert "远程题包" in detail
+    assert "ERR_STORE_REMOTE_FETCH_FAILED" in detail
 
 
 def test_b3_builtin_question_bank_merges_same_name_set_without_duplicate(client):

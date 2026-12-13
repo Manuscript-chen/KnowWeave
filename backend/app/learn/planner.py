@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from .. import accel, config, db
+from ..errors import DomainValueError
 from ..util import from_blob
 from . import NotFound, fsrs
 
@@ -62,7 +63,7 @@ def _check_date(d: str | None) -> str:
     try:
         return _date.fromisoformat(str(d)).isoformat()
     except ValueError:
-        raise ValueError("日期格式应为 YYYY-MM-DD") from None
+        raise DomainValueError("ERR_LEARN_DATE_FORMAT_INVALID") from None
 
 
 def days_remaining_to(target_date: str | None, today: _date | None = None) -> int | None:
@@ -196,7 +197,7 @@ def estimate_day_study_minutes(d: str | None = None) -> dict[str, int]:
                     total_m = 5
                     break
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed to scan notes for daily study minutes fallback", exc_info=True)
     return {
         "minutes": total_m,
         "chat_minutes": chat_m,
@@ -219,11 +220,11 @@ def _goal_fields(fields: dict) -> dict:
     out: dict[str, Any] = {}
     for k, v in fields.items():
         if k not in GOAL_FIELDS:
-            raise ValueError(f"未知目标字段: {k}")
+            raise DomainValueError("ERR_LEARN_GOAL_FIELD_UNKNOWN", params={"field": str(k)})
         if k == "title":
             v = (v or "").strip()
             if not v:
-                raise ValueError("目标标题不能为空")
+                raise DomainValueError("ERR_LEARN_GOAL_TITLE_EMPTY")
             out[k] = v[:200]
         elif k == "target_date":
             out[k] = _check_date(v) if v else None
@@ -232,19 +233,22 @@ def _goal_fields(fields: dict) -> dict:
                 out[k] = None
             else:
                 if isinstance(v, bool):
-                    raise ValueError("daily_minutes 必须是整数")
+                    raise DomainValueError("ERR_LEARN_DAILY_MINUTES_NOT_INT")
                 try:
                     m = int(v)
                 except (TypeError, ValueError):
-                    raise ValueError("daily_minutes 必须是整数") from None
+                    raise DomainValueError("ERR_LEARN_DAILY_MINUTES_NOT_INT") from None
                 if not config.DAILY_MINUTES_MIN <= m <= config.DAILY_MINUTES_MAX:
-                    raise ValueError(f"daily_minutes 应在 {config.DAILY_MINUTES_MIN}-{config.DAILY_MINUTES_MAX} 之间")
+                    raise DomainValueError(
+                        "ERR_LEARN_DAILY_MINUTES_RANGE",
+                        params={"min": config.DAILY_MINUTES_MIN, "max": config.DAILY_MINUTES_MAX},
+                    )
                 out[k] = m
         elif k == "concepts":
             if v is None:
                 v = []
             if not isinstance(v, list):
-                raise ValueError("concepts 必须是列表")
+                raise DomainValueError("ERR_LEARN_CONCEPTS_NOT_LIST")
             out[k] = config.dumps([str(x).strip() for x in v if str(x).strip()][:50])
         elif k == "active":
             out[k] = 1 if v else 0
@@ -274,7 +278,7 @@ def _mark_goal_epoch(d: str | None = None) -> None:
         ev_id, msg_id = _max_activity_rowids()
         _learner_set(f"plan_goal_epoch.{day_str}", {"event_rowid": ev_id, "msg_rowid": msg_id, "ts": db.now()})
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to persist plan_goal_epoch watermark for %s", day_str, exc_info=True)
 
 
 def _get_goal_epoch(d: str) -> tuple[int, int]:
@@ -283,7 +287,7 @@ def _get_goal_epoch(d: str) -> tuple[int, int]:
         if isinstance(ep, dict):
             return int(ep.get("event_rowid") or 0), int(ep.get("msg_rowid") or 0)
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to read plan_goal_epoch watermark for %s", d, exc_info=True)
     return 0, 0
 
 
@@ -334,7 +338,7 @@ def _invalidate_today_plan() -> None:
         _mark_goal_epoch(today_str)
         db.exec("DELETE FROM plans WHERE date=?", (today_str,))
     except Exception:  # noqa: BLE001
-        pass
+        log.warning("Failed to invalidate cached daily plan after goal mutation", exc_info=True)
 
 
 def dedupe_active_goals() -> int:
@@ -396,9 +400,9 @@ def list_goals(active_only: bool = False) -> list[dict]:
 
 def update_goal(goal_id: str, fields: dict) -> dict:
     if not get_goal(goal_id):
-        raise NotFound(f"目标不存在: {goal_id}")
+        raise NotFound("ERR_LEARN_GOAL_NOT_FOUND", params={"goal_id": goal_id})
     if not isinstance(fields, dict):
-        raise ValueError("fields 必须是对象")
+        raise DomainValueError("ERR_LEARN_FIELDS_NOT_OBJECT")
     db.update("goals", "id", goal_id, _goal_fields({k: v for k, v in fields.items() if k != "id"}))
     _invalidate_today_plan()
     return get_goal(goal_id)  # type: ignore[return-value]
@@ -406,7 +410,7 @@ def update_goal(goal_id: str, fields: dict) -> dict:
 
 def delete_goal(goal_id: str) -> None:
     if not get_goal(goal_id):
-        raise NotFound(f"目标不存在: {goal_id}")
+        raise NotFound("ERR_LEARN_GOAL_NOT_FOUND", params={"goal_id": goal_id})
     db.exec("DELETE FROM goals WHERE id=?", (goal_id,))
     _invalidate_today_plan()
 
@@ -416,7 +420,7 @@ def add_parking(name: str, reason: str = "", session_id: str | None = None) -> d
     """把超纲 / 以后再学的内容放进停车场。"""
     name = (name or "").strip()
     if not name:
-        raise ValueError("名称不能为空")
+        raise DomainValueError("ERR_LEARN_PARKING_NAME_EMPTY")
     row = {"id": db.new_id(), "session_id": session_id, "name": name[:200], "reason": (reason or "")[:1000],
            "created": db.now(), "done": 0}
     db.insert("parking", row)
@@ -432,7 +436,7 @@ def list_parking(done: bool = False) -> list[dict]:
 
 def done_parking(parking_id: str) -> dict:
     if not db.q1("SELECT id FROM parking WHERE id=?", (parking_id,)):
-        raise NotFound(f"停车场条目不存在: {parking_id}")
+        raise NotFound("ERR_LEARN_PARKING_NOT_FOUND", params={"parking_id": parking_id})
     db.exec("UPDATE parking SET done=1 WHERE id=?", (parking_id,))
     r = db.q1("SELECT * FROM parking WHERE id=?", (parking_id,)) or {}
     r["done"] = True
@@ -651,7 +655,7 @@ def _concept_wrong_set() -> set[str]:
                 if s:
                     out.add(s)
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to load active wrong_book concepts for planner", exc_info=True)
     return out
 
 
@@ -770,7 +774,7 @@ def _related_concepts_for_focus(main_c: dict | None) -> list[dict]:
             ):
                 _add(row)
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed to query sibling note concepts for focus %s", cid, exc_info=True)
 
     # 2) 1 跳出向 extend / apply / part 关联概念
     try:
@@ -784,7 +788,7 @@ def _related_concepts_for_focus(main_c: dict | None) -> list[dict]:
             if other_id and other_id not in seen:
                 _add(_gcall("get_concept", other_id))
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to query 1-hop related concepts for focus %s", cid, exc_info=True)
     return out[:2]
 
 
@@ -875,7 +879,7 @@ def _detect_today_live_focus(
             if exclude_plan is None or not _is_focus_covered_by_plan(cand, exclude_plan):
                 break
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan concept_behavior_events for live focus", exc_info=True)
 
     # 2) 今日真实活跃对话会话（至少包含 1 条有效用户消息且标题/主题非空非泛型）
     try:
@@ -921,7 +925,7 @@ def _detect_today_live_focus(
             if exclude_plan is None or not _is_focus_covered_by_plan(cand, exclude_plan):
                 break
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan active chat messages for live focus", exc_info=True)
 
     if not candidates:
         return None
@@ -1346,7 +1350,7 @@ def _collect_rollover_items(plan: dict) -> list[dict[str, Any]]:
                 if len(out) >= 4:
                     break
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to collect rollover items from yesterday plan", exc_info=True)
     return out[:4]
 
 
@@ -1366,7 +1370,7 @@ def _hydrate_plan_metrics(plan: dict) -> dict:
                     if txt:
                         active_topics.add(txt.lower())
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan active sessions while hydrating plan metrics", exc_info=True)
 
     # 同步当日真实闪卡复习日志（按时间升序取最新评分口径，仅统计非错题卡 kind != 'question'）
     today_reviews = 0
@@ -1391,7 +1395,7 @@ def _hydrate_plan_metrics(plan: dict) -> dict:
                 attempted_card_ids.add(cid_r)
                 latest_rating_by_card[cid_r] = int(rl.get("rating") or 0)
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to scan review_logs while hydrating plan metrics", exc_info=True)
     passed_card_ids = {cid_r for cid_r, rt in latest_rating_by_card.items() if rt >= 2}
     plan["today_reviews"] = today_reviews
 
@@ -1447,7 +1451,7 @@ def _hydrate_plan_metrics(plan: dict) -> dict:
                         if len(done_today) >= len(refs) and not b.get("manual_unchecked"):
                             b["done"] = True
                 except Exception:  # noqa: BLE001
-                    pass
+                    log.debug("Failed to hydrate practice block attempts", exc_info=True)
 
     # 合并「今日实学」（对话中自由探索的计划外真实主题）与真实活跃时长
     try:
@@ -1596,7 +1600,7 @@ def insert_prereq_block(concept_ref: str, anchor_name: str = "", date: str | Non
     c = _resolve(concept_ref)
     cname = str((c or {}).get("name") or concept_ref or "").strip()
     if not cname:
-        raise ValueError("前置概念不能为空")
+        raise DomainValueError("ERR_LEARN_PREREQ_EMPTY")
     cid = str((c or {}).get("id") or cname)
     low = cname.lower()
 
@@ -2026,13 +2030,13 @@ def adjust_plan(
 
     if act == "insert_prereq":
         if not tgt:
-            raise ValueError("insert_prereq 需要指定 target 概念名")
+            raise DomainValueError("ERR_LEARN_PLAN_TARGET_REQUIRED", params={"action": act})
         updated = insert_prereq_block(tgt, anchor_name=reason, date=d, auto=False)
         return {"ok": True, "action": act, "summary": f"已将前置补漏「{tgt}」插入今日计划首位。", "plan": updated}
 
     if act == "add_parking":
         if not tgt:
-            raise ValueError("add_parking 需要指定 target 内容")
+            raise DomainValueError("ERR_LEARN_PLAN_TARGET_REQUIRED", params={"action": act})
         add_parking(tgt, reason or "来自今日计划暂存", session_id)
         _hydrate_plan_metrics(plan)
         _save_plan(plan)
@@ -2040,7 +2044,7 @@ def adjust_plan(
 
     if act == "set_budget":
         if minutes is None:
-            raise ValueError("set_budget 需要提供 minutes")
+            raise DomainValueError("ERR_LEARN_PLAN_MINUTES_REQUIRED")
         clamped = max(15, min(240, int(minutes)))
         plan["total_minutes"] = clamped
         plan["budget_override"] = True
@@ -2063,7 +2067,7 @@ def adjust_plan(
 
     if act == "prioritize":
         if not tgt:
-            raise ValueError("prioritize 需要指定 target 主题")
+            raise DomainValueError("ERR_LEARN_PLAN_TARGET_REQUIRED", params={"action": act})
         found_idx = -1
         for i, b in enumerate(blocks):
             bt = str(b.get("title") or "").lower()
@@ -2101,7 +2105,7 @@ def adjust_plan(
 
     if act == "defer":
         if not tgt:
-            raise ValueError("defer 需要指定 target 任务")
+            raise DomainValueError("ERR_LEARN_PLAN_TARGET_REQUIRED", params={"action": act})
         found_idx = -1
         for i, b in enumerate(blocks):
             bt = str(b.get("title") or "").lower()
@@ -2122,7 +2126,7 @@ def adjust_plan(
 
     if act == "promote_drawer":
         if not tgt:
-            raise ValueError("promote_drawer 需要指定 target")
+            raise DomainValueError("ERR_LEARN_PLAN_TARGET_REQUIRED", params={"action": act})
         # 先查 parking
         for p in list_parking(done=False):
             if p["id"] == tgt or str(p["name"]).strip().lower() == low_tgt:
@@ -2144,7 +2148,7 @@ def adjust_plan(
 
     if act == "dismiss_rollover":
         if not tgt:
-            raise ValueError("dismiss_rollover 需要指定 target")
+            raise DomainValueError("ERR_LEARN_PLAN_TARGET_REQUIRED", params={"action": act})
         norm_t = re.sub(r"^(?:学习新概念|前置补漏)[：:\s]*", "", tgt).strip().lower()
         dismissed = list(plan.get("dismissed_rollover") or [])
         if norm_t and norm_t not in dismissed:
@@ -2158,7 +2162,7 @@ def adjust_plan(
         _save_plan(plan)
         return {"ok": True, "action": act, "summary": f"已清除顺延项「{tgt}」。", "plan": plan}
 
-    raise ValueError(f"不支持的计划调整动作: {act}")
+    raise DomainValueError("ERR_LEARN_PLAN_ACTION_UNSUPPORTED", params={"action": act})
 
 
 def _save_plan(plan: dict) -> None:
@@ -2298,9 +2302,9 @@ def complete_block(date: str | None, index: int, done: bool = True) -> dict:
     try:
         index = int(index)
     except (TypeError, ValueError):
-        raise ValueError("index 必须是整数") from None
+        raise DomainValueError("ERR_LEARN_BLOCK_INDEX_NOT_INT") from None
     if not 0 <= index < len(plan["blocks"]):
-        raise ValueError(f"index 越界（共 {len(plan['blocks'])} 个任务块）")
+        raise DomainValueError("ERR_LEARN_BLOCK_INDEX_OUT_OF_RANGE", params={"total": len(plan["blocks"])})
     blk = plan["blocks"][index]
     if done:
         blk.pop("manual_unchecked", None)
@@ -2559,7 +2563,7 @@ def _real_engaged_concept_ids() -> set[str]:
             if r.get("concept_id"):
                 engaged.add(str(r["concept_id"]))
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to load engaged concepts from behavior events", exc_info=True)
     try:
         r_rows = db.q(
             "SELECT DISTINCT c.ref_id FROM review_logs l JOIN review_cards c ON c.id = l.card_id WHERE c.kind='concept'"
@@ -2570,7 +2574,7 @@ def _real_engaged_concept_ids() -> set[str]:
                 hit = _resolve(ref)
                 engaged.add(str(hit["id"]) if hit else ref)
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to load engaged concepts from review_logs", exc_info=True)
     try:
         a_rows = db.q("SELECT DISTINCT q.concepts FROM attempts a JOIN questions q ON q.id = a.question_id")
         for r in a_rows:
@@ -2579,7 +2583,7 @@ def _real_engaged_concept_ids() -> set[str]:
                 if hit:
                     engaged.add(str(hit["id"]))
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to load engaged concepts from attempts", exc_info=True)
     try:
         s_rows = db.q("SELECT topic, title, meta FROM sessions WHERE archived=0")
         for sr in s_rows:
@@ -2593,7 +2597,7 @@ def _real_engaged_concept_ids() -> set[str]:
                     if hit:
                         engaged.add(str(hit["id"]))
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to load engaged concepts from sessions", exc_info=True)
     return engaged
 
 
@@ -2858,7 +2862,7 @@ def calendar_month(month: str | None = None) -> dict[str, Any]:
     if month and re.match(r"^\d{4}-\d{2}$", str(month).strip()):
         y, m = int(month[:4]), int(month[5:7])
         if not 1 <= m <= 12:
-            raise ValueError("月份应在 01-12 之间")
+            raise DomainValueError("ERR_LEARN_MONTH_INVALID")
     else:
         y, m = today.year, today.month
     _, days_in_month = _calendar.monthrange(y, m)
@@ -3029,7 +3033,7 @@ def day_ledger(date_str: str) -> dict[str, Any]:
                     "status": er.get("status") or "learning",
                 })
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to load day concepts from concept_behavior_events for %s", d, exc_info=True)
     if len(day_concepts) < 6:
         c_rows = db.q(
             "SELECT id, name, subject, mastery, status, updated FROM concepts "

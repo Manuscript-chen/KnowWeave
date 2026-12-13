@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .. import net_guard
+from ..errors import AppError, DomainValueError, coerce_error_code
 from ..learn import drafts as study_drafts
 from ..rag import ingest
 
@@ -29,12 +30,19 @@ DEFAULT_HTTP_HEADERS = {
 }
 
 
-class PublicExtractError(RuntimeError):
-    """公共网页/PDF 抽取异常，附带精确 HTTP 状态码。"""
+class PublicExtractError(AppError, RuntimeError):
+    """公共网页/PDF 抽取异常，附带精确 HTTP 状态码与结构化英文错误码。"""
 
-    def __init__(self, message: str, status_code: int = 422) -> None:
-        super().__init__(message)
-        self.status_code = status_code
+    def __init__(
+        self,
+        error_code: str = "ERR_EXTRACT_FAILED",
+        status_code: int = 422,
+        *,
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+    ) -> None:
+        code, det = coerce_error_code(error_code, "ERR_EXTRACT_FAILED", detail=detail)
+        super().__init__(code, status_code=status_code, params=params, detail=det)
 
 
 @dataclass(frozen=True)
@@ -52,9 +60,9 @@ _PLUGINS: dict[str, ExtractorPlugin] = {}
 
 def register_extractor_plugin(plugin: ExtractorPlugin) -> None:
     if not plugin.no_auth_bypass:
-        raise ValueError("仅允许注册声明 no_auth_bypass=True 的合规免登录公开源解析插件")
+        raise DomainValueError("ERR_EXTRACT_AUTH_BYPASS_FORBIDDEN")
     if plugin.extractor is not None and not callable(plugin.extractor):
-        raise ValueError("插件 extractor 必须是可调用对象")
+        raise DomainValueError("ERR_EXTRACT_PLUGIN_NOT_CALLABLE")
     _PLUGINS[plugin.id] = plugin
 
 
@@ -63,7 +71,7 @@ def _select_extractor_plugin(media_type: str, plugin_id: str | None = None) -> E
     if plugin_id:
         p = _PLUGINS.get(plugin_id)
         if not p:
-            raise ValueError(f"未找到公开源解析插件：{plugin_id}")
+            raise DomainValueError("ERR_EXTRACT_PLUGIN_NOT_FOUND", status_code=404, params={"plugin_id": plugin_id})
         return p
     mt = str(media_type or "").split(";", 1)[0].strip().lower()
     builtins = {"public_html_edu", "public_pdf_worksheet"}
@@ -114,14 +122,15 @@ _LOGIN_WALL_PATTERNS = (
 def _check_access_wall(status_code: int, raw_text: str) -> None:
     if status_code in (401, 402, 403, 451):
         raise PublicExtractError(
-            f"该页面返回 HTTP {status_code}（需要登录、付费或受访问限制），知络仅支持免登录公开教育资源，已停止提取。",
+            "ERR_EXTRACT_ACCESS_RESTRICTED",
             status_code=422,
+            params={"status": status_code},
         )
     snippet = (raw_text or "")[:24000]
     for pat in _LOGIN_WALL_PATTERNS:
         if pat.search(snippet):
             raise PublicExtractError(
-                "检测到该网页包含登录表单、验证码或付费墙拦截，知络严禁绕过登录/验证码/付费墙，已停止提取。",
+                "ERR_EXTRACT_LOGIN_WALL_BLOCKED",
                 status_code=422,
             )
 
@@ -129,18 +138,18 @@ def _check_access_wall(status_code: int, raw_text: str) -> None:
 def _validate_public_web_url(url: str) -> str:
     clean = str(url or "").strip()
     if not clean:
-        raise ValueError("请输入公开教育网页链接（http:// 或 https://）")
+        raise DomainValueError("ERR_EXTRACT_URL_EMPTY")
     try:
         sp = urlsplit(clean)
     except Exception as e:  # noqa: BLE001
-        raise ValueError("网页链接格式无效") from e
+        raise DomainValueError("ERR_EXTRACT_URL_INVALID") from e
     if sp.username or sp.password:
-        raise ValueError("禁止在公开网页链接中附带账号或密码凭据；知络仅支持免登录公开页面。")
+        raise DomainValueError("ERR_EXTRACT_URL_CREDENTIALS_FORBIDDEN")
     if net_guard.get_privacy_flags()["airgapped"]:
-        raise PublicExtractError("已开启纯断网模式（Airgapped Offline），已阻止公开网页抽取。", status_code=503)
-    ok, err = net_guard.validate_outbound_url(clean, allow_lan=False)
+        raise PublicExtractError("ERR_AIRGAPPED_OFFLINE", status_code=503)
+    ok, err_code, err_params = net_guard.validate_outbound_url_detail(clean, allow_lan=False)
     if not ok:
-        raise ValueError(err or "目标链接未通过公网安全校验")
+        raise DomainValueError(err_code or "ERR_SSRF_BLOCKED", params=err_params)
     return clean
 
 
@@ -379,18 +388,18 @@ async def extract_from_public_web(
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, headers=DEFAULT_HTTP_HEADERS) as cli:
             resp = await net_guard.safe_request(cli, "GET", clean_url, allow_lan=False)
     except net_guard.AirgappedBlockedError as e:
-        raise PublicExtractError(str(e), status_code=503) from None
+        raise PublicExtractError(e.error_code, status_code=503, params=e.params) from None
     except net_guard.UnsafeOutboundUrlError as e:
-        raise PublicExtractError(str(e), status_code=400) from None
+        raise PublicExtractError(e.error_code, status_code=400, params=e.params) from None
     except Exception as e:  # noqa: BLE001
-        raise PublicExtractError(f"无法访问该公开网页：{type(e).__name__}", status_code=503) from None
+        raise PublicExtractError("ERR_EXTRACT_WEB_UNREACHABLE", status_code=503, params={"reason": type(e).__name__}) from None
 
     if len(resp.content or b"") > MAX_WEB_BYTES:
-        raise PublicExtractError("公开网页响应体超过 8MB 上限，已安全中止。", status_code=413)
+        raise PublicExtractError("ERR_EXTRACT_WEB_TOO_LARGE", status_code=413, params={"max_mb": 8})
 
     _check_access_wall(resp.status_code, resp.text or "")
     if resp.status_code >= 400:
-        raise PublicExtractError(f"公开网页返回 HTTP {resp.status_code}，无法提取内容。", status_code=424)
+        raise PublicExtractError("ERR_EXTRACT_WEB_HTTP_ERROR", status_code=424, params={"status": resp.status_code})
 
     ctype = (resp.headers.get("content-type") or "").lower()
     raw_text = resp.text or ""
@@ -410,7 +419,7 @@ async def extract_from_public_web(
         plugin_id=plugin_id,
     )
     if not extracted:
-        raise PublicExtractError("未在该公开网页中识别到可抽取的学习题目或知识点正文。", status_code=422)
+        raise PublicExtractError("ERR_EXTRACT_WEB_NO_ITEMS", status_code=422)
 
     staged = _stage_extracted_items(
         extracted,
@@ -447,13 +456,13 @@ def extract_from_public_pdf(
     """从公开 PDF 试卷/练习册抽取题目并 100% 暂存至 `study_drafts` 草稿箱。"""
     safe_name = ingest.safe_basename(filename or "public_worksheet.pdf")
     if not pdf_bytes:
-        raise ValueError("PDF 文件内容为空")
+        raise DomainValueError("ERR_EXTRACT_PDF_EMPTY")
     if len(pdf_bytes) > MAX_PDF_BYTES:
-        raise PublicExtractError("PDF 文件超过 32MB 上限", status_code=413)
+        raise PublicExtractError("ERR_EXTRACT_PDF_TOO_LARGE", status_code=413, params={"max_mb": 32})
     try:
         pages = ingest.extract_text(safe_name, pdf_bytes)
     except Exception as e:  # noqa: BLE001
-        raise PublicExtractError(f"无法解析该公开 PDF：{e}", status_code=400) from None
+        raise PublicExtractError("ERR_EXTRACT_PDF_PARSE_FAILED", status_code=400, params={"reason": str(e)}) from None
 
     combined = "\n\n".join(
         str(p.get("text") or "").strip()
@@ -461,7 +470,7 @@ def extract_from_public_pdf(
         if str(p.get("text") or "").strip()
     )
     if not combined.strip():
-        raise PublicExtractError("未在该公开 PDF 中提取到有效文本内容（扫描版图片 PDF 需先 OCR）。", status_code=422)
+        raise PublicExtractError("ERR_EXTRACT_PDF_NO_TEXT", status_code=422)
 
     source_label = (title or "").strip() or ingest.title_from_filename(safe_name) or safe_name
     extracted, used_plugin = _run_extractor_plugin(
@@ -472,7 +481,7 @@ def extract_from_public_pdf(
         plugin_id=plugin_id,
     )
     if not extracted:
-        raise PublicExtractError("未能从该公开 PDF 中识别到可抽取的题目条目。", status_code=422)
+        raise PublicExtractError("ERR_EXTRACT_PDF_NO_ITEMS", status_code=422)
 
     staged = _stage_extracted_items(
         extracted,

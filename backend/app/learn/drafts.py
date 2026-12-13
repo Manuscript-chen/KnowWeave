@@ -9,6 +9,7 @@ import json
 from typing import Any
 
 from .. import config, db
+from ..errors import DomainValueError
 
 VALID_KINDS = ("note", "card", "question")
 _STATUS_ALIASES = {
@@ -102,7 +103,7 @@ def create_draft(
 ) -> dict[str, Any]:
     k = str(kind or "card").strip().lower()
     if k not in VALID_KINDS:
-        raise ValueError(f"不支持的草稿类型: {kind}")
+        raise DomainValueError("ERR_LEARN_DRAFT_KIND_INVALID", params={"kind": str(kind)})
     did = draft_id or f"dr_{db.new_id()[:10]}"
     now = db.now()
     clean_payload = dict(payload or {})
@@ -195,7 +196,7 @@ def update_draft_row(
 ) -> dict[str, Any]:
     existing = get_draft(draft_id)
     if not existing:
-        raise ValueError("草稿不存在")
+        raise DomainValueError("ERR_LEARN_DRAFT_NOT_FOUND", status_code=404, params={"id": draft_id})
     next_title = (str(title).strip() if title is not None else existing["title"])[:120]
     next_payload = dict(payload) if payload is not None else dict(existing["payload"])
     next_status = normalize_status(status) if status is not None else existing["status"]

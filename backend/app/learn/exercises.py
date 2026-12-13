@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .. import config, db
+from ..errors import DomainValueError
 from ..providers.mock import register_mock
 from ..util import parse_json
 from . import NotFound, fsrs
@@ -61,7 +62,7 @@ def _gcall(name: str, *args: Any, default: Any = None, **kw: Any) -> Any:
 def create_set(name: str, source: str = "custom", description: str = "") -> dict:
     name = (name or "").strip()
     if not name:
-        raise ValueError("题集名称不能为空")
+        raise DomainValueError("ERR_LEARN_SET_NAME_EMPTY")
     row = {"id": db.new_id(), "name": name[:120], "source": (source or "custom")[:40],
            "description": (description or "")[:2000], "created": db.now(), "meta": None}
     db.insert("question_sets", row)
@@ -102,7 +103,7 @@ def _purge_questions(qids: list[str]) -> None:
 
 def delete_set(set_id: str) -> None:
     if not db.q1("SELECT id FROM question_sets WHERE id=?", (set_id,)):
-        raise NotFound(f"题集不存在: {set_id}")
+        raise NotFound("ERR_LEARN_SET_NOT_FOUND", params={"set_id": set_id})
     qids = [r["id"] for r in db.q("SELECT id FROM questions WHERE set_id=?", (set_id,))]
     with db.tx():
         _purge_questions(qids)
@@ -127,7 +128,7 @@ def _norm_list(v: Any, field: str) -> list[str]:
     if isinstance(v, str):
         v = [x for x in re.split(r"[|;；,，、]", v)]
     if not isinstance(v, (list, tuple)):
-        raise ValueError(f"{field} 必须是列表")
+        raise DomainValueError("ERR_LEARN_FIELD_NOT_LIST", params={"field": field})
     return [str(x).strip() for x in v if str(x).strip()]
 
 
@@ -136,15 +137,15 @@ def _clean_fields(fields: dict) -> dict:
     out: dict[str, Any] = {}
     for k, v in fields.items():
         if k not in QUESTION_FIELDS:
-            raise ValueError(f"未知题目字段: {k}")
+            raise DomainValueError("ERR_LEARN_QUESTION_FIELD_UNKNOWN", params={"field": str(k)})
         if k == "stem":
             v = (v or "").strip()
             if not v:
-                raise ValueError("题干不能为空")
+                raise DomainValueError("ERR_LEARN_QUESTION_STEM_EMPTY")
             out[k] = v[:8000]
         elif k == "qtype":
             if v not in QTYPES:
-                raise ValueError(f"题型应为 {QTYPES}")
+                raise DomainValueError("ERR_LEARN_QUESTION_TYPE_INVALID", params={"allowed": ", ".join(QTYPES)})
             out[k] = v
         elif k in ("options", "concepts"):
             out[k] = config.dumps(_norm_list(v, k)[:12 if k == "options" else 20])
@@ -152,13 +153,13 @@ def _clean_fields(fields: dict) -> dict:
             try:
                 d = float(v)
             except (TypeError, ValueError):
-                raise ValueError("difficulty 必须是 0-1 的数") from None
+                raise DomainValueError("ERR_LEARN_DIFFICULTY_INVALID") from None
             out[k] = max(0.0, min(1.0, d))
         elif k == "verified":
             out[k] = 1 if v else 0
         elif k == "set_id":
             if v is not None and not db.q1("SELECT id FROM question_sets WHERE id=?", (v,)):
-                raise NotFound(f"题集不存在: {v}")
+                raise NotFound("ERR_LEARN_SET_NOT_FOUND", params={"set_id": str(v)})
             out[k] = v
         else:
             out[k] = "" if v is None else str(v)[:8000]
@@ -203,9 +204,9 @@ def list_questions(set_id: str | None = None, concept: str | None = None) -> lis
 
 def update_question(question_id: str, fields: dict) -> dict:
     if not get_question(question_id):
-        raise NotFound(f"题目不存在: {question_id}")
+        raise NotFound("ERR_LEARN_QUESTION_NOT_FOUND", params={"question_id": question_id})
     if not isinstance(fields, dict):
-        raise ValueError("fields 必须是对象")
+        raise DomainValueError("ERR_LEARN_FIELDS_NOT_OBJECT")
     fields = {k: v for k, v in fields.items() if k != "id"}
     db.update("questions", "id", question_id, _clean_fields(fields))
     return get_question(question_id)  # type: ignore[return-value]
@@ -213,7 +214,7 @@ def update_question(question_id: str, fields: dict) -> dict:
 
 def delete_question(question_id: str) -> None:
     if not get_question(question_id):
-        raise NotFound(f"题目不存在: {question_id}")
+        raise NotFound("ERR_LEARN_QUESTION_NOT_FOUND", params={"question_id": question_id})
     with db.tx():
         _purge_questions([question_id])
 
@@ -321,18 +322,18 @@ def _rows_from_json(text: str) -> list[dict]:
     try:
         data = json.loads(text)
     except ValueError as e:
-        raise ValueError(f"JSON 解析失败: {e}") from None
+        raise DomainValueError("ERR_LEARN_JSON_PARSE_FAILED", params={"reason": str(e)}) from None
     if isinstance(data, dict):
         data = data.get("questions", [])
     if not isinstance(data, list):
-        raise ValueError("JSON 应为题目数组或 {questions: [...]}")
+        raise DomainValueError("ERR_LEARN_JSON_FORMAT_INVALID")
     return [d for d in data if isinstance(d, dict)]
 
 
 def _rows_from_csv(text: str) -> list[dict]:
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
     if not reader.fieldnames or "stem" not in [f.strip() for f in reader.fieldnames]:
-        raise ValueError("CSV 需要表头，且至少包含 stem 列")
+        raise DomainValueError("ERR_LEARN_CSV_STEM_MISSING")
     return [{(k or "").strip(): v for k, v in row.items()} for row in reader]
 
 
@@ -351,12 +352,12 @@ def import_questions_detailed(
 ) -> dict[str, Any]:
     """批量导入题目（支持去重与详细统计），返回 {imported, skipped, failed, errors, question_ids}。"""
     if not db.q1("SELECT id FROM question_sets WHERE id=?", (set_id,)):
-        raise NotFound(f"题集不存在: {set_id}")
+        raise NotFound("ERR_LEARN_SET_NOT_FOUND", params={"set_id": set_id})
     if fmt not in ("markdown", "json", "csv"):
-        raise ValueError("fmt 应为 markdown / json / csv")
+        raise DomainValueError("ERR_LEARN_IMPORT_FMT_INVALID")
     text = text or ""
     if len(text) > 8_000_000:
-        raise ValueError("导入内容过大（>8MB）")
+        raise DomainValueError("ERR_LEARN_IMPORT_TOO_LARGE", params={"max_mb": 8})
 
     errors: list[str] = []
     if fmt == "markdown":
@@ -423,7 +424,7 @@ def import_questions_detailed(
         except Exception as e:  # noqa: BLE001
             failed += 1
             if len(errors) < 12:
-                errors.append(f"第 {idx} 题写入失败：{e}")
+                errors.append(f"#{idx}: {e}")
     return {
         "imported": len(imported_ids),
         "skipped": skipped,
@@ -967,14 +968,14 @@ async def generate_questions(concept: str, n: int = 5, difficulty: float = 0.5,
     """围绕概念 AI 出题（purpose=gen_questions，task quiz）；默认暂存草稿箱等待学习者确认入库。"""
     concept = (concept or "").strip()
     if not concept:
-        raise ValueError("concept 不能为空")
+        raise DomainValueError("ERR_LEARN_CONCEPT_EMPTY")
     n = int(n)
     if not 1 <= n <= 20:
-        raise ValueError("n 应在 1-20 之间")
+        raise DomainValueError("ERR_LEARN_COUNT_RANGE", params={"min": 1, "max": 20})
     difficulty = max(0.0, min(1.0, float(difficulty)))
     if set_id:
         if not db.q1("SELECT id FROM question_sets WHERE id=?", (set_id,)):
-            raise NotFound(f"题集不存在: {set_id}")
+            raise NotFound("ERR_LEARN_SET_NOT_FOUND", params={"set_id": set_id})
     elif not stage_to_drafts:
         set_id = _find_or_create_set(f"{concept} · AI 生成", "ai", f"围绕 {concept} 自动生成的练习")["id"]
     from ..harness import assembler
@@ -1030,10 +1031,10 @@ async def search_classic(concept: str, n: int = 8, *, stage_to_drafts: bool = Tr
     """检索经典题：使用统一免费多源/SearXNG/Tavily 联网引擎搜索并提纯前 3 篇正文抽题；未开启或无结果时退回 AI 回忆。默认暂存草稿箱待审阅入库。"""
     concept = (concept or "").strip()
     if not concept:
-        raise ValueError("concept 不能为空")
+        raise DomainValueError("ERR_LEARN_CONCEPT_EMPTY")
     n = int(n)
     if not 1 <= n <= 20:
-        raise ValueError("n 应在 1-20 之间")
+        raise DomainValueError("ERR_LEARN_COUNT_RANGE", params={"min": 1, "max": 20})
     logs: list[str] = []
     questions: list[dict] = []
     qset: dict | None = None
@@ -1213,10 +1214,10 @@ async def grade(question_id: str, answer: str, session_id: str | None = None) ->
     """判分：规则题规则判、简答/证明 LLM 判；答错归因并收录错题本（建 FSRS 卡），答对累计 streak，连续 3 次毕业。"""
     q = get_question(question_id)
     if not q:
-        raise NotFound(f"题目不存在: {question_id}")
+        raise NotFound("ERR_LEARN_QUESTION_NOT_FOUND", params={"question_id": question_id})
     answer = str(answer or "")
     if len(answer) > 20000:
-        raise ValueError("作答过长")
+        raise DomainValueError("ERR_LEARN_ANSWER_TOO_LONG", params={"max": 20000})
     if q["qtype"] in RULE_TYPES:
         correct, score, feedback = _rule_grade(q, answer)
     elif _norm_text(answer) and _norm_text(answer) == _norm_text(q.get("answer") or ""):
@@ -1345,7 +1346,7 @@ async def grade(question_id: str, answer: str, session_id: str | None = None) ->
         else:
             _ctxeng.invalidate_all()
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to invalidate context cache after exercise grading", exc_info=True)
 
     return {"question_id": q["id"], "attempt_id": attempt_id, "correct": correct, "score": round(score, 3),
             "feedback": feedback, "expected": q.get("answer", ""), "explanation": q.get("explanation", ""),
@@ -1394,7 +1395,7 @@ def wrong_book(cause: str | None = None, include_graduated: bool = False) -> lis
     """错题本列表（附题目、复习卡到期时间与可提取概率）。"""
     cause = normalize_cause(cause)
     if cause is not None and cause not in CAUSES:
-        raise ValueError(f"错因应为 {CAUSES}")
+        raise DomainValueError("ERR_LEARN_CAUSE_INVALID", params={"allowed": ", ".join(CAUSES)})
     sql = ("SELECT w.*, c.due AS due, c.stability, c.last_review, c.state AS card_state FROM wrong_book w "
            "LEFT JOIN review_cards c ON c.id=w.card_id WHERE 1=1")
     params: list[Any] = []
@@ -1423,7 +1424,7 @@ async def analyze_wrong(question_id: str) -> dict:
     """错题深度分析：错因 + 正确思路 + 一道变式题（purpose=wrong_analysis），结果存入 wrong_book.analysis。"""
     q = get_question(question_id)
     if not q:
-        raise NotFound(f"题目不存在: {question_id}")
+        raise NotFound("ERR_LEARN_QUESTION_NOT_FOUND", params={"question_id": question_id})
     wb = db.q1("SELECT * FROM wrong_book WHERE question_id=?", (question_id,))
     last = db.q1("SELECT answer, cause FROM attempts WHERE question_id=? AND correct=0 ORDER BY created DESC LIMIT 1",
                  (question_id,))
@@ -1469,7 +1470,7 @@ RELATION_LABEL = {"same": "同概念", "prereq": "前置", "similar": "相似", 
 def pick_interleave(concept_ids: list[str], k: int = 2) -> list[dict]:
     """从错题本中挑与当前概念 同概念/前置/相似/对比 的题，按 相关性 × 到期 × 错误次数 排序。"""
     if not isinstance(concept_ids, (list, tuple)):
-        raise ValueError("concept_ids 必须是列表")
+        raise DomainValueError("ERR_LEARN_CONCEPT_IDS_NOT_LIST")
     k = max(0, min(int(k), 20))
     if k == 0 or not concept_ids:
         return []
@@ -1878,7 +1879,7 @@ def install_question_bank(bank_id: str | None = None) -> list[dict]:
         else [b for b in FOUNDATION_QUESTION_BANKS if b["id"] == bank_id]
     )
     if not targets:
-        raise NotFound(f"未找到题库包：{bank_id}")
+        raise NotFound("ERR_LEARN_BANK_NOT_FOUND", params={"bank_id": str(bank_id)})
     installed_sets: list[dict] = []
     for b in targets:
         qset = _find_or_create_set(b["title"], b["category"], b["description"])
@@ -1962,7 +1963,7 @@ def save_chat_quiz(
     """将对话中的随堂检测题一键收入题库（及错题本）。"""
     stem = (stem or "").strip()
     if not stem:
-        raise ValueError("题干不能为空")
+        raise DomainValueError("ERR_LEARN_QUESTION_STEM_EMPTY")
     qset = _find_or_create_set("对话随堂题库", "chat", "从 AI 对话随堂检测中一键收藏与收录的题目")
     # 按题干去重
     existing = next((q for q in list_questions(set_id=qset["id"]) if q["stem"].strip() == stem), None)

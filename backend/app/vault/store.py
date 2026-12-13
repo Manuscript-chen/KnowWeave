@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import config, db
+from ..errors import AppError, DomainRuntimeError, DomainValueError, coerce_error_code
 from ..util import from_blob, rrf, to_blob, top_k_cosine, truncate_tokens
 from . import parser as P
 
@@ -52,8 +53,23 @@ _EMBED_MAX_TOKENS = 512
 _SNIPPET_WIDTH = 120
 
 
-class NoteNotFoundError(FileNotFoundError, ValueError):
+class NoteNotFoundError(AppError, FileNotFoundError, ValueError):
     """笔记 / 画布不存在。"""
+
+    def __new__(cls, *args: Any, **kwargs: Any):
+        msg = args[0] if args else kwargs.get("error_code", "ERR_VAULT_NOTE_NOT_FOUND")
+        return FileNotFoundError.__new__(cls, msg)
+
+    def __init__(
+        self,
+        error_code: str = "ERR_VAULT_NOTE_NOT_FOUND",
+        *,
+        status_code: int = 404,
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+    ) -> None:
+        code, det = coerce_error_code(error_code, "ERR_VAULT_NOTE_NOT_FOUND", detail=detail)
+        AppError.__init__(self, code, status_code=status_code, params=params, detail=det)
 
 
 # ================================================================ 路径安全
@@ -72,39 +88,39 @@ def _norm_rel(path: Any, ext: str | None = None, *, allow_empty: bool = False) -
     if path is None:
         path = ""
     if not isinstance(path, str):
-        raise ValueError("路径必须是字符串")
+        raise DomainValueError("ERR_VAULT_PATH_NOT_STRING")
     p = path.strip().replace("\\", "/")
     if "\x00" in p:
-        raise ValueError("路径包含非法字符")
+        raise DomainValueError("ERR_VAULT_PATH_ILLEGAL_CHARS", params={"path": path})
     if p.startswith("/") or re.match(r"^[A-Za-z]:", p):
-        raise ValueError(f"不允许绝对路径：{path}")
+        raise DomainValueError("ERR_VAULT_PATH_ABSOLUTE", params={"path": path})
     parts: list[str] = []
     for seg in p.split("/"):
         if seg in ("", "."):
             continue
         if seg == "..":
-            raise ValueError(f"路径不能包含 '..'：{path}")
+            raise DomainValueError("ERR_VAULT_PATH_TRAVERSAL", params={"path": path})
         if seg.startswith("."):
-            raise ValueError(f"不允许访问隐藏文件或目录：{path}")
+            raise DomainValueError("ERR_VAULT_PATH_HIDDEN", params={"path": path})
         if _ILLEGAL_SEG.search(seg):
-            raise ValueError(f"路径包含非法字符：{path}")
+            raise DomainValueError("ERR_VAULT_PATH_ILLEGAL_CHARS", params={"path": path})
         if seg != seg.rstrip(" ."):
-            raise ValueError(f"路径段不能以空格或点结尾：{path}")
+            raise DomainValueError("ERR_VAULT_PATH_TRAILING_CHAR", params={"path": path})
         stem_upper = seg.split(".", 1)[0].upper()
         if stem_upper in _WIN_RESERVED:
-            raise ValueError(f"路径包含系统保留文件名：{seg}")
+            raise DomainValueError("ERR_VAULT_PATH_RESERVED", params={"name": seg})
         parts.append(seg)
     if not parts:
         if allow_empty:
             return ""
-        raise ValueError("路径不能为空")
+        raise DomainValueError("ERR_VAULT_PATH_EMPTY")
     rel = "/".join(parts)
     if ext and not rel.lower().endswith(ext):
         rel += ext
     root = vault_root()
     full = (root / rel).resolve()
     if full != root and not full.is_relative_to(root):
-        raise ValueError(f"路径越出笔记库：{path}")
+        raise DomainValueError("ERR_VAULT_PATH_ESCAPE", params={"path": path})
     return rel
 
 
@@ -196,7 +212,7 @@ def _notify_self_write(rel: str, data: bytes) -> None:
         from . import watcher as _watcher
         _watcher.record_self_write(rel, data)
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to record self-write for vault watcher: %s", rel, exc_info=True)
 
 
 def _notify_self_delete(rel: str) -> None:
@@ -204,7 +220,7 @@ def _notify_self_delete(rel: str) -> None:
         from . import watcher as _watcher
         _watcher.record_self_delete(rel)
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to record self-delete for vault watcher: %s", rel, exc_info=True)
 
 
 def _atomic_write(full: Path, data: bytes) -> None:
@@ -219,7 +235,7 @@ def _atomic_write(full: Path, data: bytes) -> None:
         try:
             os.unlink(tmp)
         except OSError:
-            pass
+            log.warning("Failed to remove temporary vault file after atomic write error: %s", tmp, exc_info=True)
         raise
 
 
@@ -470,7 +486,7 @@ def on_startup() -> dict:
             from ..memory import strategies as _mem_strat
             mig_res = _mem_strat.migrate_legacy_vault_memories()
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Legacy vault memory migration failed during startup", exc_info=True)
         row = db.q1("SELECT COUNT(*) AS n FROM notes")
         res = scan(full=not row or row["n"] == 0)
         if mig_res is not None:
@@ -479,7 +495,7 @@ def on_startup() -> dict:
             from ..rag import kb as _kb_mod
             res["mock_embed_cleanup"] = _kb_mod.cleanup_mock_embeddings()
         except Exception:  # noqa: BLE001
-            pass
+            log.warning("Mock embedding cleanup failed during startup", exc_info=True)
         return res
     except Exception as e:  # noqa: BLE001 - 启动不能因笔记库问题失败
         log.exception("笔记库索引失败: %s", e)
@@ -530,17 +546,17 @@ def write_note(path: str, content: str | None = None, *, frontmatter: dict | Non
     full = _abs(rel)
     if content is None:
         if frontmatter is None and body is None:
-            raise ValueError("content 与 frontmatter/body 至少提供一个")
+            raise DomainValueError("ERR_VAULT_CONTENT_REQUIRED")
         if frontmatter is not None and not isinstance(frontmatter, dict):
-            raise ValueError("frontmatter 必须是字典")
+            raise DomainValueError("ERR_VAULT_FRONTMATTER_NOT_DICT")
         existing = P.parse_markdown(_read_text(full), rel) if full.is_file() else None
         fm = frontmatter if frontmatter is not None else (existing["frontmatter"] if existing else {})
         bd = body if body is not None else (existing["body"] if existing else "")
         content = P.render_note(fm, bd)
     if not isinstance(content, str):
-        raise ValueError("content 必须是字符串")
+        raise DomainValueError("ERR_VAULT_CONTENT_NOT_STRING")
     if full.exists() and not full.is_file():
-        raise ValueError(f"目标是目录：{rel}")
+        raise DomainValueError("ERR_VAULT_TARGET_IS_DIR", params={"path": rel})
     raw_bytes = content.encode("utf-8")
     _notify_self_write(rel, raw_bytes)
     _atomic_write(full, raw_bytes)
@@ -577,7 +593,7 @@ def create_note(title: str, body: str = "", folder: str = "", frontmatter: dict 
     文件名与标题不一致时把原标题写入 frontmatter.title；origin 非 user 时写入 frontmatter.origin。
     """
     if frontmatter is not None and not isinstance(frontmatter, dict):
-        raise ValueError("frontmatter 必须是字典")
+        raise DomainValueError("ERR_VAULT_FRONTMATTER_NOT_DICT")
     title = (title or "").strip() if isinstance(title, str) else ""
     name = sanitize_filename(title)
     folder_rel = _norm_rel(folder or "", allow_empty=True)
@@ -598,10 +614,10 @@ def create_note(title: str, body: str = "", folder: str = "", frontmatter: dict 
 def update_frontmatter(path: str, changes: dict) -> dict:
     """合并修改 frontmatter（值为 None 表示删除该键），正文保持不变。"""
     if not isinstance(changes, dict):
-        raise ValueError("changes 必须是字典")
+        raise DomainValueError("ERR_VAULT_CHANGES_NOT_DICT")
     note = read_note(path)
     if note is None:
-        raise NoteNotFoundError(f"笔记不存在：{path}")
+        raise NoteNotFoundError("ERR_VAULT_NOTE_NOT_FOUND", params={"path": path})
     fm = dict(note["frontmatter"])
     for k, v in changes.items():
         if v is None:
@@ -627,7 +643,7 @@ def pin_note(path: str, pinned: bool = True) -> dict:
 def append_to_note(path: str, text: str) -> dict:
     """在笔记末尾追加文本（与原内容空一行）；笔记不存在时新建。"""
     if not isinstance(text, str):
-        raise ValueError("text 必须是字符串")
+        raise DomainValueError("ERR_VAULT_TEXT_NOT_STRING")
     note = read_note(path)
     if note is None:
         return write_note(path, text if text.endswith("\n") else text + "\n")
@@ -646,7 +662,7 @@ def delete_note(path: str) -> None:
         try:
             full.unlink()
         except OSError:
-            pass
+            log.warning("Failed to unlink vault note file during delete: %s", rel, exc_info=True)
         _notify_self_delete(rel)
     _remove_index(rel)
     _relink()
@@ -672,7 +688,7 @@ def rename_note(old: str, new: str) -> dict:
     new_rel = _norm_rel(new, NOTE_EXT)
     src_full = _abs(old_rel)
     if not src_full.is_file():
-        raise NoteNotFoundError(f"笔记不存在：{old}")
+        raise NoteNotFoundError("ERR_VAULT_NOTE_NOT_FOUND", params={"path": old})
     if new_rel == old_rel:
         note = read_note(old_rel)
         assert note is not None
@@ -680,7 +696,7 @@ def rename_note(old: str, new: str) -> dict:
     dst_full = _abs(new_rel)
     case_only = new_rel.lower() == old_rel.lower()
     if dst_full.exists() and not case_only:
-        raise ValueError(f"目标已存在：{new_rel}")
+        raise DomainValueError("ERR_VAULT_TARGET_EXISTS", status_code=409, params={"path": new_rel})
 
     scan()  # 确保索引最新
     before = _Resolver.load()
@@ -689,7 +705,8 @@ def rename_note(old: str, new: str) -> dict:
     for src in srcs:
         try:
             text = _read_text(_abs(src))
-        except OSError:
+        except OSError as exc:
+            log.warning("rename_note failed to read referencing note %s for wikilink rewrite: %s", src, exc)
             continue
         spans = [s for s in P.iter_link_spans(text)
                  if before.resolve(s["target"], src) in ((old_rel, "path"), (old_rel, "name"))]
@@ -731,7 +748,7 @@ def rename_note(old: str, new: str) -> dict:
     try:  # 同步知识网中引用该笔记的概念（表由 db.SCHEMA 定义）
         db.exec("UPDATE concepts SET note_path=? WHERE note_path=?", (new_rel, old_rel))
     except sqlite3.Error:
-        pass
+        log.warning("Failed to sync concept note_path after rename %s -> %s", old_rel, new_rel, exc_info=True)
     note = read_note(new_rel)
     assert note is not None
     return note
@@ -846,7 +863,7 @@ def create_folder(folder: str) -> dict:
         rel = rel.rsplit(".", 1)[0]
     full = _abs(rel)
     if full.exists() and not full.is_dir():
-        raise ValueError(f"已存在同名文件：{rel}")
+        raise DomainValueError("ERR_VAULT_FILE_EXISTS", status_code=409, params={"path": rel})
     full.mkdir(parents=True, exist_ok=True)
     return {"folder": rel, "folders": list_folders()}
 
@@ -864,7 +881,7 @@ def move_note_to_folder(path: str, target_folder: str = "") -> dict:
     if new_rel.lower() == old_rel.lower():
         note = read_note(old_rel)
         if note is None:
-            raise NoteNotFoundError(f"笔记不存在：{path}")
+            raise NoteNotFoundError("ERR_VAULT_NOTE_NOT_FOUND", params={"path": path})
         return note
     if _abs(new_rel).exists():
         stem = _stem(base_name)
@@ -1299,8 +1316,8 @@ def _invalidate_ctx_cache() -> None:
     try:
         from ..harness import context as _ctx
         _ctx.invalidate_cache()
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001
+        log.debug("Failed to invalidate harness context cache after vault mutation", exc_info=True)
 
 
 def search(query: str, limit: int = 20, *, include_private: bool = False) -> list[dict]:
@@ -1421,7 +1438,7 @@ def _enqueue_note_backfill(paths: list[str]) -> None:
         from ..rag import kb as _kb_mod
         _kb_mod.enqueue_embed_backfill(note_paths=paths)
     except Exception:  # noqa: BLE001
-        pass
+        log.debug("Failed to enqueue note embedding backfill for %d paths", len(paths), exc_info=True)
 
 
 async def semantic_search(query: str, k: int = 10, *, include_private: bool = False) -> list[dict]:
@@ -1457,7 +1474,7 @@ async def semantic_search(query: str, k: int = 10, *, include_private: bool = Fa
     try:
         raw_q = await llm.embed([query])
         if not raw_q:
-            raise RuntimeError("empty query embedding")
+            raise DomainRuntimeError("ERR_VAULT_EMBED_EMPTY", detail="empty query embedding")
         import numpy as np
         qv = np.asarray(raw_q[0], dtype=np.float32)
     except Exception as e:  # noqa: BLE001
@@ -1484,7 +1501,7 @@ async def semantic_search(query: str, k: int = 10, *, include_private: bool = Fa
         try:
             out = await llm.embed([_embed_text(docs[p]["title"], docs[p]["body"]) for p in batch])
             if not out or len(out) != len(batch):
-                raise RuntimeError("embedding batch length mismatch")
+                raise DomainRuntimeError("ERR_VAULT_EMBED_MISMATCH", detail="embedding batch length mismatch")
             for p, v in zip(batch, out):
                 arr = np.asarray(v, dtype=np.float32)
                 db.insert("note_embeddings", {"path": p, "hash": hashes[p], "embedding": to_blob(arr)}, replace=True)
@@ -1540,14 +1557,14 @@ def read_canvas(path: str) -> dict:
     rel = _norm_rel(path, CANVAS_EXT)
     full = _abs(rel)
     if not full.is_file():
-        raise NoteNotFoundError(f"画布不存在：{rel}")
+        raise NoteNotFoundError("ERR_VAULT_CANVAS_NOT_FOUND", params={"path": rel})
     text = _read_text(full).strip()
     try:
         data = json.loads(text) if text else {}
     except ValueError as e:
-        raise ValueError(f"画布 JSON 无效：{e}") from e
+        raise DomainValueError("ERR_VAULT_CANVAS_INVALID_JSON", params={"reason": str(e)}) from e
     if not isinstance(data, dict):
-        raise ValueError("画布顶层必须是对象")
+        raise DomainValueError("ERR_VAULT_CANVAS_NOT_OBJECT")
     data.setdefault("nodes", [])
     data.setdefault("edges", [])
     return data
@@ -1555,48 +1572,48 @@ def read_canvas(path: str) -> dict:
 
 def _validate_canvas(data: Any) -> dict:
     if not isinstance(data, dict):
-        raise ValueError("画布数据必须是对象")
+        raise DomainValueError("ERR_VAULT_CANVAS_NOT_OBJECT")
     nodes = data.get("nodes", [])
     edges = data.get("edges", [])
     if not isinstance(nodes, list) or not isinstance(edges, list):
-        raise ValueError("nodes 与 edges 必须是数组")
+        raise DomainValueError("ERR_VAULT_CANVAS_ARRAYS_REQUIRED")
     ids: set[str] = set()
     out_nodes = []
     for n in nodes:
         if not isinstance(n, dict) or not isinstance(n.get("id"), str) or not n["id"]:
-            raise ValueError("每个节点必须有字符串 id")
+            raise DomainValueError("ERR_VAULT_CANVAS_NODE_ID_INVALID")
         if n["id"] in ids:
-            raise ValueError(f"节点 id 重复：{n['id']}")
+            raise DomainValueError("ERR_VAULT_CANVAS_NODE_ID_DUPLICATE", params={"id": n["id"]})
         if n.get("type") not in _NODE_TYPES:
-            raise ValueError(f"节点类型无效：{n.get('type')}")
+            raise DomainValueError("ERR_VAULT_CANVAS_NODE_TYPE_INVALID", params={"type": str(n.get("type"))})
         node = dict(n)
         for key, default in (("x", 0), ("y", 0), ("width", 250), ("height", 60)):
             v = node.get(key, default)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
-                raise ValueError(f"节点 {n['id']} 的 {key} 必须是数字")
+                raise DomainValueError("ERR_VAULT_CANVAS_NODE_COORD_INVALID", params={"id": n["id"], "field": key})
             node[key] = int(v)
         if node["type"] == "text":
             node.setdefault("text", "")
         elif node["type"] == "file":
             if not isinstance(node.get("file"), str):
-                raise ValueError(f"文件节点 {n['id']} 缺少 file")
+                raise DomainValueError("ERR_VAULT_CANVAS_FILE_MISSING", params={"id": n["id"]})
             node["file"] = _norm_rel(node["file"])  # 防穿越
         elif node["type"] == "link" and not isinstance(node.get("url"), str):
-            raise ValueError(f"链接节点 {n['id']} 缺少 url")
+            raise DomainValueError("ERR_VAULT_CANVAS_URL_MISSING", params={"id": n["id"]})
         ids.add(node["id"])
         out_nodes.append(node)
     out_edges = []
     eids: set[str] = set()
     for e in edges:
         if not isinstance(e, dict) or not isinstance(e.get("id"), str) or not e["id"]:
-            raise ValueError("每条边必须有字符串 id")
+            raise DomainValueError("ERR_VAULT_CANVAS_EDGE_ID_INVALID")
         if e["id"] in eids:
-            raise ValueError(f"边 id 重复：{e['id']}")
+            raise DomainValueError("ERR_VAULT_CANVAS_EDGE_ID_DUPLICATE", params={"id": e["id"]})
         if e.get("fromNode") not in ids or e.get("toNode") not in ids:
-            raise ValueError(f"边 {e['id']} 引用了不存在的节点")
+            raise DomainValueError("ERR_VAULT_CANVAS_EDGE_REF_MISSING", params={"id": e["id"]})
         for side in ("fromSide", "toSide"):
             if side in e and e[side] not in _SIDES:
-                raise ValueError(f"边 {e['id']} 的 {side} 无效")
+                raise DomainValueError("ERR_VAULT_CANVAS_EDGE_SIDE_INVALID", params={"id": e["id"], "side": side})
         eids.add(e["id"])
         out_edges.append(dict(e))
     return {**data, "nodes": out_nodes, "edges": out_edges}
@@ -1672,11 +1689,11 @@ def restore_from_trash(trash_rel: str) -> dict:
     """将回收站中的笔记恢复回笔记库原路径（若目标已存在则自动加恢复后缀）并重建索引。"""
     clean = str(trash_rel or "").strip().replace("\\", "/").lstrip("/")
     if not clean or ".." in clean.split("/"):
-        raise ValueError("非法的回收站路径")
+        raise DomainValueError("ERR_VAULT_TRASH_PATH_INVALID")
     troot = (vault_root() / TRASH_DIR).resolve()
     src = (troot / clean).resolve()
     if not src.is_file() or not src.is_relative_to(troot):
-        raise NoteNotFoundError(f"回收站中未找到该笔记：{trash_rel}")
+        raise NoteNotFoundError("ERR_VAULT_TRASH_NOT_FOUND", params={"path": trash_rel})
     # 去掉 delete_note 冲突时可能附加的 14 位时间戳后缀
     orig_rel = re.sub(r" \d{14}(\.md)$", r"\1", clean, flags=re.I)
     dst_rel = _norm_rel(orig_rel, NOTE_EXT)

@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
+from ..errors import AppError, coerce_error_code
+
 
 @dataclass
 class ToolCall:
@@ -89,15 +91,37 @@ class ChatResult:
 #   {"type": "done", "stop_reason": str | None}
 
 
-class ProviderError(RuntimeError):
-    pass
+class ProviderError(AppError, RuntimeError):
+    """Structured model-provider error preserving RuntimeError and AppError."""
+
+    def __init__(
+        self,
+        error_code: str = "ERR_PROVIDER_FAILED",
+        *,
+        status_code: int = 502,
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+    ) -> None:
+        code, det = coerce_error_code(error_code, "ERR_PROVIDER_FAILED", detail=detail)
+        super().__init__(code, status_code=status_code, params=params, detail=det)
 
 
 class BudgetExceededError(ProviderError):
     """预算双轨闸门熔断异常（包月次数/Token 配额上限或按量金额红线）。"""
 
-    def __init__(self, message: str, *, track: str = "", reason: str = "", budget_status: dict | None = None):
-        super().__init__(message)
+    def __init__(
+        self,
+        error_code: str = "ERR_QUOTA_EXCEEDED",
+        *,
+        track: str = "",
+        reason: str = "",
+        budget_status: dict | None = None,
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+        status_code: int = 429,
+    ):
+        code, det = coerce_error_code(error_code, "ERR_QUOTA_EXCEEDED", detail=detail)
+        super().__init__(code, status_code=status_code, params=params, detail=det)
         self.track = track
         self.reason = reason
         self.budget_status = budget_status or {}
@@ -130,4 +154,8 @@ class Provider:
         return ChatResult("".join(text), calls, usage, stop)
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        raise ProviderError(f"{self.model.get('provider')} 不支持向量嵌入")
+        raise ProviderError(
+            "ERR_PROVIDER_EMBED_UNSUPPORTED",
+            status_code=400,
+            params={"provider": str(self.model.get("provider") or "")},
+        )

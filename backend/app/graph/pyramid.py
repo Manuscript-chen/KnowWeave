@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 from collections import defaultdict
 from typing import Any
 
 from .. import config, db
+from ..errors import DomainValueError
 from ..providers.mock import register_mock
 from ..util import cosine, count_tokens, from_blob, truncate_tokens
+
+log = logging.getLogger("kw.graph.pyramid")
 
 LEVEL_LIMITS: dict[int, int] = {1: 80, 2: 200, 3: 150}   # 各层 token 上限
 UNCATEGORIZED = "未分类"
@@ -123,7 +127,7 @@ async def _generate(purpose: str, system: str, prompt: str, level: int, fallback
         if text:
             return truncate_tokens(text, LEVEL_LIMITS[level]), True
     except Exception:  # noqa: BLE001  模型不可用时使用兜底文本，构建不中断
-        pass
+        log.debug("Pyramid summary LLM generation failed (level=%s, purpose=%s); using fallback", level, purpose, exc_info=True)
     return truncate_tokens(fallback, LEVEL_LIMITS[level]), False
 
 
@@ -250,7 +254,7 @@ def get_summaries(level: int | None = None) -> list[dict]:
         rows = db.q("SELECT * FROM summaries ORDER BY level, title")
     else:
         if int(level) not in LEVEL_LIMITS:
-            raise ValueError("level 必须是 1、2 或 3")
+            raise DomainValueError("ERR_GRAPH_PYRAMID_LEVEL_INVALID")
         rows = db.q("SELECT * FROM summaries WHERE level=? ORDER BY title", (int(level),))
     return [_row(r) for r in rows]
 

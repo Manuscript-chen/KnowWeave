@@ -24,6 +24,7 @@ from urllib.parse import quote
 import httpx
 
 from .. import config, db, net_guard, util
+from ..errors import AppError, DomainKeyError, DomainValueError, coerce_error_code
 from ..learn import exercises
 from ..providers import registry as provider_registry
 from ..providers.base import BudgetExceededError, Usage
@@ -43,12 +44,19 @@ STORE_HTTP_HEADERS = {
 }
 
 
-class RemoteFetchError(RuntimeError):
-    """远程开放资源拉取失败异常，携带精准 HTTP 状态码与面向用户的中文原因。"""
+class RemoteFetchError(AppError, RuntimeError):
+    """远程开放资源拉取失败异常，携带精准 HTTP 状态码与结构化英文错误码。"""
 
-    def __init__(self, message: str, status_code: int = 503) -> None:
-        super().__init__(message)
-        self.status_code = status_code
+    def __init__(
+        self,
+        error_code: str = "ERR_STORE_REMOTE_FETCH_FAILED",
+        status_code: int = 503,
+        *,
+        params: dict[str, Any] | None = None,
+        detail: str | None = None,
+    ) -> None:
+        code, det = coerce_error_code(error_code, "ERR_STORE_REMOTE_FETCH_FAILED", detail=detail)
+        super().__init__(code, status_code=status_code, params=params, detail=det)
 
 
 def _canonical_license(raw: str) -> str:
@@ -277,7 +285,7 @@ def repair_empty_asset_image_alts() -> int:
                 _BACKGROUND_TASKS.add(task)
                 task.add_done_callback(_BACKGROUND_TASKS.discard)
             except RuntimeError:
-                pass
+                log.debug("No active event loop while scheduling legacy pack split upgrade")
     except Exception:  # noqa: BLE001
         log.debug("跳过启动期旧包版本化拆卡检查", exc_info=True)
     rows = db.q("SELECT id, stem, explanation FROM questions WHERE stem LIKE '%![](/api/store/assets/%' OR explanation LIKE '%![](/api/store/assets/%'")
@@ -649,9 +657,9 @@ def save_remote_indexes(items: list[dict[str, Any] | str]) -> list[dict[str, Any
         url = str(it.get("url") if isinstance(it, dict) else it or "").strip()
         if not url or url in seen:
             continue
-        ok, err = net_guard.validate_outbound_url(url, allow_lan=allow_lan)
+        ok, err_code, err_params = net_guard.validate_outbound_url_detail(url, allow_lan=allow_lan)
         if not ok:
-            raise ValueError(err)
+            raise DomainValueError(err_code or "ERR_SSRF_BLOCKED", params=err_params)
         seen.add(url)
         cleaned.append({
             "url": url,
@@ -1031,7 +1039,7 @@ async def get_pack_detail(pack_id: str) -> dict[str, Any]:
         extra, _ = await _fetch_custom_remote_index_entries()
         item = next((x for x in extra if x["id"] == pack_id), None)
     if not item:
-        raise KeyError(f"未找到资源包：{pack_id}")
+        raise DomainKeyError("ERR_STORE_PACK_NOT_FOUND", params={"pack_id": pack_id})
 
     installed_map = _get_installed_map()
     inst = installed_map.get(pack_id)
@@ -1260,8 +1268,10 @@ def _verify_remote_sha256(content: bytes, expected_sha: str, label: str) -> None
     actual = hashlib.sha256(content or b"").hexdigest().lower()
     if actual != exp:
         raise RemoteFetchError(
-            f"内容包「{label}」SHA-256 哈希校验不匹配（期望 {exp[:12]}…，实际 {actual[:12]}…），已中止导入以保障完整性。",
+            "ERR_STORE_SHA256_MISMATCH",
             status_code=422,
+            params={"title": label, "expected": exp[:12], "actual": actual[:12]},
+            detail=f"SHA-256 checksum mismatch for pack '{label}' (expected {exp[:12]}..., actual {actual[:12]}...)",
         )
 
 
@@ -1269,7 +1279,7 @@ async def _fetch_remote_with_mirror(cli: httpx.AsyncClient, url: str) -> httpx.R
     """依次尝试原始地址与镜像地址拉取公开开放内容（带逐跳 Fail-Closed SSRF 防护）。"""
     flags = net_guard.get_privacy_flags()
     if flags["airgapped"]:
-        raise net_guard.AirgappedBlockedError("已开启纯断网模式，已拦截远程资料包拉取。")
+        raise net_guard.AirgappedBlockedError("ERR_AIRGAPPED_OFFLINE")
     allow_lan = flags["allow_lan_webdav"]
     last_exc: Exception | None = None
     for cand in _candidate_remote_urls(url):
@@ -1297,10 +1307,10 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
         extra, _ = await _fetch_custom_remote_index_entries()
         item = next((x for x in extra if x["id"] == pack_id), None)
     if not item:
-        raise KeyError(f"未找到资源包：{pack_id}")
+        raise DomainKeyError("ERR_STORE_PACK_NOT_FOUND", params={"pack_id": pack_id})
 
     if item.get("kind") == "link-only" or item.get("delivery") == "link-only":
-        raise ValueError("该来源仅支持外部网站打开，受许可证限制不提供站内下载或缓存。")
+        raise DomainValueError("ERR_STORE_EXTERNAL_LINK_ONLY")
 
     installed_map = _get_installed_map()
     prev_rec = installed_map.get(pack_id)
@@ -1312,11 +1322,11 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
         if item["delivery"] == "builtin-seed":
             q_rows = _load_seed_questions(item)
             if not q_rows:
-                raise ValueError(f"本地种子题包文件缺失或为空：{pack_id}")
+                raise DomainValueError("ERR_STORE_SEED_QUIZ_EMPTY", params={"pack_id": pack_id})
         elif item["delivery"] == "builtin-app" and item.get("builtin_bank_id"):
             bank = next((b for b in exercises.FOUNDATION_QUESTION_BANKS if b["id"] == item["builtin_bank_id"]), None)
             if not bank:
-                raise ValueError("未找到内置基础题库")
+                raise DomainValueError("ERR_STORE_BUILTIN_BANK_NOT_FOUND", status_code=404)
             for it in bank.get("items") or []:
                 q_rows.append({
                     "stem": it["stem"],
@@ -1332,12 +1342,12 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
         elif item["delivery"] == "remote-fetch":
             if net_guard.get_privacy_flags()["airgapped"]:
                 raise RemoteFetchError(
-                    "已开启纯断网模式，已拦截远程题包拉取。请关闭纯断网模式或改用本地内置离线种子题包。",
+                    "ERR_AIRGAPPED_OFFLINE",
                     status_code=503,
                 )
             rfiles = item.get("remote_files") or []
             if not rfiles:
-                raise ValueError("远程题包未配置下载地址")
+                raise DomainValueError("ERR_STORE_REMOTE_URL_MISSING")
             fetch_errors: list[str] = []
             last_status = 503
             async with httpx.AsyncClient(timeout=20.0, follow_redirects=False, headers=STORE_HTTP_HEADERS) as cli:
@@ -1355,10 +1365,10 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                         if isinstance(last_exc, httpx.HTTPStatusError):
                             sc = last_exc.response.status_code
                             last_status = 424
-                            fetch_errors.append(f"{rf_title}（上游返回 HTTP {sc}）")
+                            fetch_errors.append(f"{rf_title} (HTTP {sc})")
                         else:
                             last_status = 503
-                            fetch_errors.append(f"{rf_title}（网络不可达或超时：{type(last_exc).__name__}）")
+                            fetch_errors.append(f"{rf_title} ({type(last_exc).__name__})")
                         continue
                     src_label = f"{item['title']}（{item['license']}）"
                     expected_sha = str(rf.get("sha256") or "").strip()
@@ -1387,12 +1397,14 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                                     })
                     except Exception as e:  # noqa: BLE001
                         last_status = 422
-                        fetch_errors.append(f"{rf_title}（内容解析失败：{type(e).__name__}）")
+                        fetch_errors.append(f"{rf_title} (parse error: {type(e).__name__})")
             if not q_rows:
-                detail_tail = "；".join(fetch_errors[:3]) if fetch_errors else "远程源站返回为空或题目结构已变更"
+                detail_tail = "; ".join(fetch_errors[:3]) if fetch_errors else "empty upstream response"
                 raise RemoteFetchError(
-                    f"远程题包「{item['title']}」拉取失败：{detail_tail}。请检查网络/代理或改用本地内置离线种子题包。",
+                    "ERR_STORE_REMOTE_FETCH_FAILED",
                     status_code=last_status if fetch_errors else 422,
+                    params={"title": item["title"], "reason": detail_tail},
+                    detail=f"ERR_STORE_REMOTE_FETCH_FAILED: {detail_tail}",
                 )
 
         # 确定目标题集（优先复用已有同名/内置题集，绝不重复建同名题库；精确记录容器归属）
@@ -1482,7 +1494,7 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
     if item["delivery"] == "builtin-seed":
         pdir = _seed_packs_root() / (item.get("local_path") or "")
         if not pdir.exists():
-            raise ValueError(f"本地种子资料目录缺失：{pack_id}")
+            raise DomainValueError("ERR_STORE_SEED_DIR_MISSING", params={"pack_id": pack_id})
         files = sorted(
             f for f in pdir.rglob("*")
             if f.is_file()
@@ -1514,7 +1526,7 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
         if item.get("builtin_kb_id"):
             c = next((x for x in kb_catalog.FOUNDATION_KBS if x["catalog_id"] == item["builtin_kb_id"]), None)
             if not c:
-                raise ValueError("未找到内置知识库")
+                raise DomainValueError("ERR_STORE_BUILTIN_KB_NOT_FOUND", status_code=404)
             for d in c.get("docs") or []:
                 docs_to_add.append({"title": d["title"], "text": d["text"], "source": d["source"]})
         elif item.get("builtin_docs"):
@@ -1564,12 +1576,12 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
     elif item["delivery"] == "remote-fetch":
         if net_guard.get_privacy_flags()["airgapped"]:
             raise RemoteFetchError(
-                "已开启纯断网模式，已拦截远程资料包拉取。请关闭纯断网模式或改用本地内置离线讲义。",
+                "ERR_AIRGAPPED_OFFLINE",
                 status_code=503,
             )
         rfiles = item.get("remote_files") or []
         if not rfiles:
-            raise ValueError("远程资料包未配置下载地址")
+            raise DomainValueError("ERR_STORE_REMOTE_URL_MISSING")
         fetch_errors: list[str] = []
         last_status = 503
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=False, headers=STORE_HTTP_HEADERS) as cli:
@@ -1587,10 +1599,10 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                     if isinstance(last_exc, httpx.HTTPStatusError):
                         sc = last_exc.response.status_code
                         last_status = 424
-                        fetch_errors.append(f"{title}（上游返回 HTTP {sc}）")
+                        fetch_errors.append(f"{title} (HTTP {sc})")
                     else:
                         last_status = 503
-                        fetch_errors.append(f"{title}（网络不可达或超时：{type(last_exc).__name__}）")
+                        fetch_errors.append(f"{title} ({type(last_exc).__name__})")
                     continue
                 expected_sha = str(rf.get("sha256") or "").strip()
                 if expected_sha:
@@ -1600,11 +1612,11 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                         j = resp.json()
                     except Exception as e:  # noqa: BLE001
                         last_status = 422
-                        fetch_errors.append(f"{title}（维基接口返回非 JSON：{type(e).__name__}）")
+                        fetch_errors.append(f"{title} (non-JSON wiki response: {type(e).__name__})")
                         continue
                     if isinstance(j, dict) and j.get("error"):
                         last_status = 424
-                        fetch_errors.append(f"{title}（页面不存在或受限：{j['error'].get('code', 'unknown')}）")
+                        fetch_errors.append(f"{title} (wiki error: {j['error'].get('code', 'unknown')})")
                         continue
                     wt = ((j.get("parse") or {}).get("wikitext") or {}).get("*") or ""
                     md = _wikitext_to_markdown(wt, title)
@@ -1612,23 +1624,25 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                         docs_to_add.append({"title": title, "text": md, "source": url, "filename": f"{title[:40]}.md"})
                     else:
                         last_status = 422
-                        fetch_errors.append(f"{title}（页面正文为空）")
+                        fetch_errors.append(f"{title} (empty page body)")
                 else:
                     txt = resp.text
                     if txt.strip():
                         docs_to_add.append({"title": title, "text": txt, "source": url, "filename": f"{title[:40]}.md"})
                     else:
                         last_status = 422
-                        fetch_errors.append(f"{title}（文档内容为空）")
+                        fetch_errors.append(f"{title} (empty document)")
         if not docs_to_add:
-            detail_tail = "；".join(fetch_errors[:3]) if fetch_errors else "远程源站返回内容为空"
+            detail_tail = "; ".join(fetch_errors[:3]) if fetch_errors else "empty upstream response"
             raise RemoteFetchError(
-                f"远程资料包「{item['title']}」拉取失败：{detail_tail}。请检查网络/代理或改用本地内置离线讲义。",
+                "ERR_STORE_REMOTE_FETCH_FAILED",
                 status_code=last_status if fetch_errors else 422,
+                params={"title": item["title"], "reason": detail_tail},
+                detail=f"ERR_STORE_REMOTE_FETCH_FAILED: {detail_tail}",
             )
 
     if not docs_to_add:
-        raise ValueError("该资料包没有可导入的文本内容")
+        raise DomainValueError("ERR_STORE_PACK_TEXT_EMPTY")
 
     # 确定目标知识库（保守跟踪是否由本次资料广场新建，卸载时绝不误删用户原有知识库）
     target_kb = None
@@ -1736,7 +1750,7 @@ def remove_pack(pack_id: str) -> dict[str, Any]:
     installed = _get_installed_map()
     rec = installed.get(pack_id)
     if not rec:
-        raise KeyError(f"资源包尚未安装：{pack_id}")
+        raise DomainKeyError("ERR_STORE_PACK_NOT_INSTALLED", params={"pack_id": pack_id})
 
     ttype = rec.get("target_type")
     tid = rec.get("target_id")
@@ -1755,14 +1769,14 @@ def remove_pack(pack_id: str) -> dict[str, Any]:
                 removed_items = len(cur_ids & item_ids)
                 removed_container = True
             except Exception:  # noqa: BLE001
-                pass
+                log.warning("Failed to delete question_set %s while uninstalling pack %s", tid, pack_id, exc_info=True)
         else:
             for qid in cur_ids & item_ids:
                 try:
                     exercises.delete_question(qid)
                     removed_items += 1
                 except Exception:  # noqa: BLE001
-                    pass
+                    log.warning("Failed to delete question %s while uninstalling pack %s", qid, pack_id, exc_info=True)
     elif ttype == "kb" and tid:
         cur_docs = kb.list_documents(tid)
         cur_ids = {d["id"] for d in cur_docs}
@@ -1895,7 +1909,7 @@ def select_questions(
         }
 
     if not picked:
-        raise ValueError("当前筛选条件下没有匹配到题目，请放宽学科、难度或题型条件。")
+        raise DomainValueError("ERR_STORE_SELECT_NO_MATCH")
 
     label_parts = [p for p in (subject or "跨学科", qtype or "", difficulty or "") if p]
     final_name = (set_name or "").strip() or f"按需选题 · {' / '.join(label_parts)}（{len(picked)} 题）"
@@ -1943,7 +1957,7 @@ def import_user_questions(
 ) -> dict[str, Any]:
     """用户自导题库（JSON / Markdown / CSV），空内容或解析零题直接抛 ValueError 返回 400 明确提示。"""
     if not str(text or "").strip():
-        raise ValueError("导入内容不能为空，请粘贴或选择有效的 JSON / Markdown / CSV 题目文件。")
+        raise DomainValueError("ERR_STORE_IMPORT_EMPTY")
 
     created_new = False
     qset = exercises.get_set(set_id) if set_id else None
@@ -1963,7 +1977,7 @@ def import_user_questions(
             try:
                 exercises.delete_set(qset["id"])
             except Exception:  # noqa: BLE001
-                pass
+                log.warning("Failed to rollback temporary question_set %s after import failure", qset["id"], exc_info=True)
         raise
 
     if res["imported"] == 0 and res["skipped"] == 0:
@@ -1971,9 +1985,9 @@ def import_user_questions(
             try:
                 exercises.delete_set(qset["id"])
             except Exception:  # noqa: BLE001
-                pass
-        detail = "；".join(res["errors"][:3]) if res.get("errors") else "未识别到合法题目条目，请检查所选格式（JSON/Markdown/CSV）与文本结构。"
-        raise ValueError(f"题目导入失败：{detail}")
+                log.warning("Failed to cleanup empty question_set %s after zero-item import", qset["id"], exc_info=True)
+        detail = "; ".join(res["errors"][:3]) if res.get("errors") else "no valid questions parsed"
+        raise DomainValueError("ERR_STORE_QUESTION_IMPORT_FAILED", params={"reason": detail})
 
     out: dict[str, Any] = {
         "ok": True,
@@ -1997,7 +2011,7 @@ async def import_user_documents(
 ) -> dict[str, Any]:
     """用户自导学习资料（.md .txt .html .pdf .docx .csv .json）到工坊知识库；全部失败时返回 400 明确错误。"""
     if not files:
-        raise ValueError("请至少选择一个资料文件。")
+        raise DomainValueError("ERR_STORE_FILES_REQUIRED")
 
     created_new = False
     target_kb = kb.get_kb(kb_id) if kb_id else None
@@ -2035,23 +2049,23 @@ async def import_user_documents(
                 )
             if not text.strip():
                 failed += 1
-                errors.append(f"{safe_name}：未解析到有效文本")
+                errors.append(f"{safe_name}: no extractable text")
                 continue
             await kb.add_document(target_kb["id"], title=title[:160], text=text, filename=safe_name, source=f"upload:{safe_name}")
             existing_titles.add(title)
             imported += 1
         except Exception as e:  # noqa: BLE001
             failed += 1
-            errors.append(f"{safe_name}：{e}")
+            errors.append(f"{safe_name}: {e}")
 
     if imported == 0 and skipped == 0:
         if created_new:
             try:
                 kb.delete_kb(target_kb["id"])
             except Exception:  # noqa: BLE001
-                pass
-        detail = "；".join(errors[:3]) if errors else "未解析到任何有效资料内容"
-        raise ValueError(f"资料导入失败：{detail}")
+                log.warning("Failed to cleanup empty kb %s after zero-doc import", target_kb["id"], exc_info=True)
+        detail = "; ".join(errors[:3]) if errors else "no valid documents extracted"
+        raise DomainValueError("ERR_STORE_DOC_IMPORT_FAILED", params={"reason": detail})
 
     out: dict[str, Any] = {
         "ok": True,
@@ -2468,7 +2482,7 @@ def _resolve_pack_and_questions(pack_id: str, question_ids: list[str] | None, li
                 qset = exercises.get_set(row["id"])
 
     if not qset and not target_kb and not catalog_item:
-        raise KeyError(f"未找到题包、资料包或题集：{pack_id}")
+        raise DomainKeyError("ERR_STORE_TARGET_NOT_FOUND", params={"pack_id": pack_id})
 
     qset_meta = (qset.get("meta") if qset and isinstance(qset.get("meta"), dict) else {}) or {}
     kb_meta = (target_kb.get("meta") if target_kb and isinstance(target_kb.get("meta"), dict) else {}) or {}
@@ -2596,11 +2610,15 @@ def _enforce_translate_budget_gate(provider: provider_registry.LLM, is_mock: boo
     st = provider_registry.get_budget_status()
     if st.get("calls_exceeded"):
         raise BudgetExceededError(
-            f"今日辅助任务调用次数已达上限（{st.get('today_aux_calls', 0)}/{st.get('daily_call_limit', 0)} 次），"
-            f"预算双轨闸门已熔断，将于 {st['rollover_hour']:02d}:00 自动清零重算。",
+            "ERR_BUDGET_AUX_CALL_LIMIT",
             track="subscription",
             reason="aux_call_limit",
             budget_status=st,
+            params={
+                "used": st.get("today_aux_calls", 0),
+                "limit": st.get("daily_call_limit", 0),
+                "rollover_hour": f"{st['rollover_hour']:02d}:00",
+            },
         )
 
 
@@ -2617,7 +2635,7 @@ def _compute_translation_plan(
     purge_poisoned_translation_cache()
     pack_meta, questions = _resolve_pack_and_questions(pack_id, question_ids, lim)
     if not questions:
-        raise ValueError("未找到可翻译的题目或资料")
+        raise DomainValueError("ERR_STORE_TRANSLATE_EMPTY")
 
     provider, is_mock = _resolve_translate_provider()
     db_scope = str(config.db_path())

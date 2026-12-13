@@ -257,11 +257,12 @@ def chunk_text(text: str, size: int = 600, overlap: int = 80) -> list[str]:
 def validate_safe_external_url(url: str, *, allow_private_lan: bool = False) -> str:
     """校验外部 HTTP(S) URL，复用 net_guard Fail-Closed 策略拦截环回、私网、CGNAT、元数据及 DNS 解析失败主机。"""
     from . import net_guard
+    from .errors import DomainValueError
 
     raw = (url or "").strip()
-    ok, err = net_guard.validate_outbound_url(raw, allow_lan=allow_private_lan, resolve_dns=True)
+    ok, code, params = net_guard.validate_outbound_url_detail(raw, allow_lan=allow_private_lan, resolve_dns=True)
     if not ok:
-        raise ValueError(err or "出于安全策略禁止访问目标地址")
+        raise DomainValueError(code or "ERR_SSRF_BLOCKED", params=params)
     return raw
 
 
