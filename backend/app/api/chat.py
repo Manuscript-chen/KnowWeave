@@ -1,9 +1,9 @@
 """对话 API：会话 CRUD、流式发送（SSE）、重新生成、编辑、取消、工具审批、结束总结、草稿、学习信号。"""
 from __future__ import annotations
 
-import json
-
 import base64
+import json
+import re
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse, StreamingResponse
@@ -178,7 +178,183 @@ class CarrySummaryIn(BaseModel):
 
 _GENERIC_HEADING_RE = re.compile(
     r"^(?:核心直觉(?:一句话)?|一句话(?:总结|直觉|核心)?|主线\s*\d*|总结|小结|思考|延伸|下一步|复习建议|引言|概述|前言|结论)$"
-) if "re" in globals() else None
+)
+_GENERIC_SESSION_TITLE_RE = re.compile(
+    r"^(?:新对话|新的学习|学习会话|导师会话|费曼会话|出题会话|精读会话|对照推演会话|并排对照会话|AI\s*对话|对话|默认会话|New\s+Chat|新しいチャット)$",
+    re.I,
+)
+_GENERIC_CONCEPT_TERMS: frozenset[str] = frozenset({
+    "系统", "方法", "问题", "控制", "模型", "结构", "状态", "过程", "机制", "原理",
+    "基础", "概念", "定义", "分析", "设计", "实现", "应用", "计算", "理论", "数据",
+    "算法", "程序", "代码", "函数", "对象", "关系", "网络", "空间", "时间", "变换",
+    "优化", "平衡", "测试", "练习", "总结", "复习", "学习", "教学", "笔记", "题目",
+    "信号", "能量", "运动", "材料", "规则", "语言", "逻辑", "环境", "内存", "存储",
+    "接口", "模式", "策略", "参数", "条件", "边界", "特征", "属性", "类型", "操作",
+    "任务", "目标", "计划", "方案", "管理", "安全", "性能", "效率", "结果", "输出",
+    "输入", "变化", "影响", "作用", "意义", "价值", "核心", "关键", "重点", "难点",
+    "工程", "科学", "技术", "数学", "物理", "化学", "历史", "经济", "哲学", "社会",
+    "世界", "人类", "生活", "工作", "工具", "软件", "硬件", "设备", "资源", "信息",
+    "内容", "形式", "质量", "数量", "程度", "水平", "方向", "位置", "范围", "大小",
+    "高低", "多少", "思考", "理解", "记忆", "习惯", "情绪", "天气", "休息",
+    "system", "method", "problem", "control", "model", "structure", "state",
+    "process", "data", "code", "test", "function", "object", "network", "time",
+})
+_CONTAINER_CONCEPT_RE = re.compile(r"(?:知识库|讲义合集|题库|会话文件|资料包)$")
+_CASUAL_CHAT_RE = re.compile(
+    r"(?:你好|您好|嗨|哈喽|早安|早上好|中午好|下午好|晚上好|晚安|在吗|谢谢|感谢|辛苦了|"
+    r"再见|拜拜|哈哈|好的|嗯嗯|收到|没关系|今天天气|天气真好|天气不错|好累|好困|吃饭|吃什么|午饭|晚饭|"
+    r"散步|听歌|音乐|电影|咖啡|奶茶|睡觉|睡了|起床|周末|放松|随便聊聊|陪我聊|聊聊天|心情|累了|休息一下|"
+    r"\b(?:hello|hi|hey|thanks|thank you|bye|good morning|good night|how are you)\b)",
+    re.I,
+)
+_STUDY_INTENT_RE = re.compile(
+    r"(?:讲讲|讲解|解释|推导|证明|原理|机制|定义|定理|公式|算法|复杂度|数据结构|实现|代码|编程|"
+    r"报错|bug|笔记|总结|梳理|逻辑链|脉络|出题|测验|练习|错题|复习|对比|区别|为什么|怎么算|如何实现|"
+    r"怎么做|考什么|考点|前置|概念|矩阵|函数|积分|微分|概率|链表|二叉树|图论|邻接|哈希|排序|补码|"
+    r"进程|线程|死锁|页表|数据库|sql|http|tcp|电路|寄存器|单片机|嵌入式|傅里叶|拉普拉斯|泰勒|"
+    r"explain|derive|prove|algorithm|complexity|implement|debug|quiz|note|logic|theorem|formula)",
+    re.I,
+)
+_STUDY_BLOCK_RE = re.compile(
+    r"```(?:lesson|quiz|plot|stepboard|whiteboard|mermaid|prereq|feynman|"
+    r"python|py|cpp|c\+\+|c|java|javascript|js|typescript|ts|sql|rust|go)\b"
+    r"|\$\$[\s\S]+?\$\$|(?<![\\$])\$(?!\s)[^$\n]{2,}(?<!\s)\$|\[\[[^\[\]\n]{2,40}\]\]"
+    r"|(?:^|\n)#{1,3}\s+\S",
+    re.I,
+)
+
+
+def _clean_anchor_label(raw: str | None) -> str:
+    txt = re.sub(r"^(?:学习|补短板|巩固|复习|跨科|补前置|支线)\s*[·：:]\s*", "", str(raw or "")).strip()
+    return "" if _GENERIC_SESSION_TITLE_RE.match(txt) else txt
+
+
+def _is_generic_concept_term(name: str) -> bool:
+    nm = str(name or "").strip()
+    if len(nm) < 2 or _CONTAINER_CONCEPT_RE.search(nm):
+        return True
+    return nm.lower() in _GENERIC_CONCEPT_TERMS
+
+
+def _concept_matches_text_strict(name: str, hay: str, *, allow_exact_only: bool = False) -> bool:
+    """严格匹配领域概念，杜绝 2 字中文通用词或英文短词的偶然子串撞词。"""
+    nm = str(name or "").strip()
+    h = str(hay or "").strip()
+    if not nm or not h:
+        return False
+    nm_low = nm.lower()
+    h_low = h.lower()
+    if nm_low == h_low:
+        return True
+    if allow_exact_only:
+        return False
+    if _is_generic_concept_term(nm):
+        return False
+    # 纯 ASCII 术语必须整词边界匹配且长度 >= 4（如 BFS/DFS 等仅通过显式主题/标题或精确边界）
+    if re.fullmatch(r"[A-Za-z0-9_+.# -]+", nm):
+        if len(nm) < 4:
+            return False
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(nm)}(?![A-Za-z0-9_])", h, re.I))
+    # 含中文的 2 字概念绝不靠子串撞词匹配（仅允许精确主题/标题/工具/双链命中）
+    cjk_len = len(re.findall(r"[\u4e00-\u9fff]", nm))
+    if len(nm) <= 2 or (cjk_len <= 2 and len(nm) <= 3):
+        return False
+    return nm_low in h_low
+
+
+def _match_faithful_session_concepts(
+    all_concepts: list[dict],
+    *,
+    session: dict,
+    user_texts: list[str],
+    tool_concepts: list[str],
+    wikilinks: list[str],
+) -> tuple[list[dict], bool]:
+    """仅围绕本场对话真实主题、用户原话、工具参数或双链忠实匹配概念，返回 (候选概念列表, 是否高置信度主锚点)。"""
+    clean_topic = _clean_anchor_label(session.get("topic"))
+    clean_title = _clean_anchor_label(session.get("title"))
+    last_cid = str((session.get("meta") or {}).get("last_active_concept_id") or "").strip()
+    explicit_anchors = {a.lower() for a in (clean_topic, clean_title, *tool_concepts, *wikilinks) if a}
+    user_hay = "\n".join(t for t in user_texts if t)
+    title_hay = " ".join(x for x in (clean_topic, clean_title) if x)
+
+    # 1. 最高优先级：显式会话主题/标题/双链/工具精确命中
+    exact_hits: list[dict] = []
+    for c in all_concepts:
+        nm = str(c.get("name") or "").strip()
+        if not nm or _CONTAINER_CONCEPT_RE.search(nm):
+            continue
+        if nm.lower() in explicit_anchors:
+            exact_hits.append(c)
+        elif last_cid and c.get("id") == last_cid and not _is_generic_concept_term(nm):
+            if (title_hay and nm.lower() in title_hay.lower()) or (user_hay and nm.lower() in user_hay.lower()):
+                exact_hits.append(c)
+    if exact_hits:
+        exact_hits.sort(key=lambda c: -len(str(c.get("name") or "")))
+        return exact_hits, True
+
+    # 2. 次优先级：高特异性领域概念（>=3 字非通用词 / >=4 字符英文整词）在会话主题/标题或用户提问中出现
+    scored: list[tuple[int, int, dict]] = []
+    for c in all_concepts:
+        nm = str(c.get("name") or "").strip()
+        if _is_generic_concept_term(nm):
+            continue
+        in_title = bool(title_hay and _concept_matches_text_strict(nm, title_hay))
+        in_user = bool(user_hay and _concept_matches_text_strict(nm, user_hay))
+        if in_title or in_user:
+            scored.append((2 if in_title else 1, len(nm), c))
+    if not scored:
+        return [], False
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    top_priority, top_len, _ = scored[0]
+    is_high_conf = bool(top_priority == 2 or top_len >= 4)
+    return [x[2] for x in scored[:4]], is_high_conf
+
+
+def _turn_needs_logic_dag(session: dict, turn: dict) -> bool:
+    """判断本轮对话是否确实需要梳理知识脉络或关联笔记/题目；纯日常闲聊返回 False。"""
+    u_msg = turn.get("user") or {}
+    u_txt = str(u_msg.get("content") or "").strip()
+    u_meta = u_msg.get("meta") or {}
+    ai_msgs = turn.get("assistants") or []
+    tool_list = turn.get("tools") or []
+
+    # 显式工具调用、附件、图片、RAG 出处或会话显式主题，必然保留逻辑节点
+    if tool_list or u_meta.get("attachments") or u_meta.get("images"):
+        return True
+    if any((a.get("meta") or {}).get("sources") for a in ai_msgs):
+        return True
+
+    raw_ai = "\n\n".join(str(a.get("content") or "") for a in ai_msgs if a.get("content"))
+    no_think = re.sub(r"<think(?:ing)?>[\s\S]*?(?:</think(?:ing)?>|$)", "", raw_ai, flags=re.I).strip()
+    if _STUDY_BLOCK_RE.search(no_think) or _STUDY_BLOCK_RE.search(u_txt):
+        return True
+    if re.search(r"(?:^|\n)\s*1[\.、]\s*\*\*[^*\n]{2,24}\*\*", no_think):
+        return True
+
+    if _STUDY_INTENT_RE.search(u_txt):
+        return True
+
+    clean_topic = _clean_anchor_label(session.get("topic"))
+    clean_title = _clean_anchor_label(session.get("title"))
+    is_study_mode = str(session.get("mode") or "chat") in ("tutor", "reading", "quiz", "feynman")
+    title_has_study_signal = bool(
+        clean_title and not _CASUAL_CHAT_RE.search(clean_title) and _STUDY_INTENT_RE.search(clean_title)
+    )
+
+    # 纯日常闲聊/问候/情绪寒暄（无上述学习信号）直接过滤，绝不因首轮 auto_title 变成非默认标题就拉出逻辑节点
+    if _CASUAL_CHAT_RE.search(u_txt) and not clean_topic:
+        return False
+
+    if clean_topic or is_study_mode or title_has_study_signal:
+        # 即使在学习会话中，极短礼貌收尾（如“谢谢”“晚安”）也不生成冗余逻辑节点
+        short_clean = re.sub(r"[\s，,。！!？?~～、]+", "", u_txt)
+        if len(short_clean) <= 10 and _CASUAL_CHAT_RE.search(u_txt):
+            return False
+        return True
+
+    # 自由对话且无显式学习主题/结构块：仅对较实质性的知识追问（含问句且非日常寒暄）建节点
+    return len(u_txt) >= 18 and ("？" in u_txt or "?" in u_txt) and not _CASUAL_CHAT_RE.search(u_txt)
 
 
 def _build_session_logic_dag(sid: str) -> dict:
@@ -573,22 +749,37 @@ def _build_session_logic_dag(sid: str) -> dict:
             for oid in origin_node_ids:
                 add_edge(oid, first_fin, "承接定稿", "reference")
 
-    text_pool = " ".join(
-        [s.get("title") or ""]
-        + [str(m.get("content") or "")[:1200] for m in msgs[-10:] if m.get("role") in ("user", "assistant")]
+    user_texts = [str(t["user"].get("content") or "")[:600] for t in turns[-10:]]
+    tool_concepts: list[str] = []
+    wikilinks: list[str] = []
+    for t_item in turns[-10:]:
+        u_c = str(t_item["user"].get("content") or "")
+        for wl in re.findall(r"\[\[([^\[\]|#\n]{2,40})(?:[#|][^\[\]\n]*)?\]\]", u_c):
+            wikilinks.append(wl.strip())
+        for a_m in t_item.get("assistants") or []:
+            for tc in a_m.get("tool_calls") or []:
+                args = tc.get("arguments") if isinstance(tc, dict) else None
+                if isinstance(args, dict):
+                    for k_arg in ("concept", "name", "target"):
+                        val_arg = str(args.get(k_arg) or "").strip()
+                        if val_arg:
+                            tool_concepts.append(val_arg)
+
+    matched_concepts, has_high_conf_anchor = _match_faithful_session_concepts(
+        all_concepts,
+        session=s,
+        user_texts=user_texts,
+        tool_concepts=tool_concepts,
+        wikilinks=wikilinks,
     )
-    matched_concepts = [
-        c for c in all_concepts
-        if c.get("name") and len(c["name"]) >= 2 and c["name"].lower() in text_pool.lower()
-    ]
 
     prereq_step_for_first_turn: dict | None = None
-    if matched_concepts:
+    if matched_concepts and has_high_conf_anchor:
         try:
             p_chain = G.learning_path(matched_concepts[0]["id"])
             for pre_cid in p_chain[:-1][-1:]:
                 pc = G.get_concept(pre_cid)
-                if pc:
+                if pc and not _is_generic_concept_term(pc.get("name") or ""):
                     prereq_step_for_first_turn = {
                         "badge": "前置基石",
                         "title": readable_math_txt(pc["name"]),
@@ -603,9 +794,12 @@ def _build_session_logic_dag(sid: str) -> dict:
     msg_to_primary_node: dict[str, str] = {}
     branch_lane = 0
 
-    # 每一轮问答仅生成一个「关键核心逻辑节点」，详细推导步骤收纳在 detail_steps 中供点击展开查看
-    for t_idx, turn in enumerate(turns[-12:]):
-        turn_no = max(1, len(turns) - min(12, len(turns)) + t_idx + 1)
+    # 过滤纯日常闲聊轮次：只在确实需要梳理知识脉络或联系笔记/题目时围绕本场对话主干拉出节点
+    substantive_turns = [t_item for t_item in turns[-12:] if _turn_needs_logic_dag(s, t_item)]
+
+    # 每一轮有效学习问答仅生成一个「关键核心逻辑节点」，详细推导步骤收纳在 detail_steps 中供点击展开查看
+    for t_idx, turn in enumerate(substantive_turns):
+        turn_no = t_idx + 1
         u_msg = turn["user"]
         u_txt = str(u_msg.get("content") or "").strip()
         ai_msgs = turn["assistants"]
@@ -626,7 +820,7 @@ def _build_session_logic_dag(sid: str) -> dict:
 
         if not ai_msgs:
             # 历史中被中断取消且无 AI 回复的纯催促语（如“我们继续”“会不会太快了”）不生成孤立冗余节点
-            if t_idx < len(turns[-12:]) - 1 or conversational_q_re.search(u_txt):
+            if t_idx < len(substantive_turns) - 1 or conversational_q_re.search(u_txt):
                 continue
             p_title = distill_question_topic(u_txt) or "思考推导中"
             nid = add_node(
@@ -777,8 +971,16 @@ def _build_session_logic_dag(sid: str) -> dict:
             macro_summary = readable_math_txt(first_para)[:82]
 
         hit_c = next(
-            (c for c in all_concepts if c.get("name") and (c["name"] in macro_title or c["name"] in u_txt)),
-            matched_concepts[0] if (t_idx == 0 and matched_concepts) else None,
+            (
+                c for c in matched_concepts
+                if c.get("name")
+                and (
+                    _concept_matches_text_strict(c["name"], macro_title, allow_exact_only=False)
+                    or _concept_matches_text_strict(c["name"], u_txt, allow_exact_only=False)
+                    or (has_high_conf_anchor and t_idx == 0)
+                )
+            ),
+            matched_concepts[0] if (t_idx == 0 and matched_concepts and has_high_conf_anchor) else None,
         )
 
         nid = add_node(
@@ -1005,6 +1207,36 @@ def _build_session_logic_dag(sid: str) -> dict:
             if not portal_pruned:
                 cross_summaries.append(f"- [关联会话摘要 · {dn['title']}] {dn['summary_digest']}")
 
+    if not nodes:
+        dag_state["positions"] = saved_pos
+        dag_state["linked_sessions"] = valid_linked_records
+        dag_state["computed_excluded_mids"] = []
+        dag_state["computed_focus_node_id"] = None
+        dag_state["computed_active_propositions"] = []
+        dag_state["computed_cross_summaries"] = []
+        s_meta["logic_dag_state"] = dag_state
+        sessions.update_session(sid, {"meta": s_meta})
+        raw_title = s.get("title") if not _GENERIC_SESSION_TITLE_RE.match(str(s.get("title") or "").strip()) else ""
+        return {
+            "plugin": {"id": "knowledge-logic-dag", "enabled": plugin_enabled, "config": plugin_cfg},
+            "topic": readable_math_txt(raw_title or "待梳理知识脉络"),
+            "is_empty": True,
+            "empty_reason": "casual_chat",
+            "nodes": [],
+            "edges": [],
+            "related_sessions": related_sessions,
+            "focus_node_id": None,
+            "active_lineage_ids": [],
+            "excluded_message_ids": [],
+            "will_send": {
+                "active_nodes": [],
+                "pruned_nodes": [],
+                "pruned_count": 0,
+                "wires_control_context": bool(plugin_enabled and plugin_cfg.get("wires_control_context", True)),
+            },
+            "context_usage": s_meta.get("context_usage"),
+        }
+
     dag_state["positions"] = saved_pos
     dag_state["linked_sessions"] = valid_linked_records
     dag_state["computed_excluded_mids"] = excluded_mids
@@ -1014,7 +1246,7 @@ def _build_session_logic_dag(sid: str) -> dict:
     s_meta["logic_dag_state"] = dag_state
     sessions.update_session(sid, {"meta": s_meta})
 
-    topic_title = readable_math_txt(s.get("title") or (matched_concepts[0]["name"] if matched_concepts else "知识逻辑链"))
+    topic_title = readable_math_txt(s.get("title") or (matched_concepts[0]["name"] if (matched_concepts and has_high_conf_anchor) else "知识逻辑链"))
     return {
         "plugin": {"id": "knowledge-logic-dag", "enabled": plugin_enabled, "config": plugin_cfg},
         "topic": topic_title,

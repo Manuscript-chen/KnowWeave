@@ -167,6 +167,297 @@ export function guessLangFromPath(filePath = '') {
   return map[ext] || 'python';
 }
 
+export function isLightweightBrowserJs(srcCode = '') {
+  const code = String(srcCode || '');
+  if (!code.trim()) return true;
+  if (/\b(?:require\s*\(|process\.|module\.exports|__dirname|__filename)\b/.test(code)) return false;
+  if (/\bfrom\s+['"](?:node:)?(?:fs|path|os|child_process|http|https|net|crypto|stream|url)['"]/.test(code)) return false;
+  return true;
+}
+
+/**
+ * 隔离沙箱 iframe Worker 轻量 JS 运行器：
+ * - 严格使用 sandbox="allow-scripts"（不透明独立源，无父窗口 DOM / localStorage / Cookie / 凭据访问权限）；
+ * - 在沙箱 iframe 内进一步派生 Blob Web Worker 执行用户代码（防死循环卡死主线程 / WebView，超时立刻 terminate + 销毁 iframe）；
+ * - 叠加严格 CSP（default-src 'none'; worker-src blob:; connect-src 'none'），杜绝沙箱脚本发起任何外联请求；
+ * - 仅通过带随机 runId 校验的 postMessage 双向通信，严禁任何同源动态函数求值。
+ */
+export function runSandboxedJsInIframe(srcCode, rawStdin = '', { timeoutMs = 3000 } = {}) {
+  const t0 = performance.now();
+  const code = String(srcCode ?? '');
+  const stdinStr = String(rawStdin ?? '');
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return Promise.resolve({
+      ok: false,
+      stage: 'run',
+      language: 'javascript',
+      runtime_version: '浏览器隔离沙箱 (sandbox iframe Worker)',
+      sandbox_isolated: true,
+      stdout: '',
+      stderr: '当前环境不支持浏览器隔离沙箱 iframe Worker。',
+      duration_ms: 0,
+    });
+  }
+
+  const runId = `kw_sb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const effectiveTimeout = Math.max(500, Number(timeoutMs) || 3000);
+
+  return new Promise((resolve) => {
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('sandbox', 'allow-scripts');
+    iframe.setAttribute('data-kw-code-sandbox', '1');
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.setAttribute('tabindex', '-1');
+    iframe.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:0;height:0;border:0;visibility:hidden;pointer-events:none;';
+
+    let settled = false;
+    let timerId = 0;
+
+    const cleanup = () => {
+      if (timerId) {
+        clearTimeout(timerId);
+        timerId = 0;
+      }
+      window.removeEventListener('message', onMessage);
+      try {
+        iframe.remove();
+      } catch {}
+    };
+
+    const done = (payload) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        ok: Boolean(payload?.ok),
+        stage: 'run',
+        language: 'javascript',
+        runtime_version: payload?.workerUsed
+          ? '浏览器隔离沙箱 (sandbox iframe Worker)'
+          : '浏览器隔离沙箱 (sandbox iframe)',
+        sandbox_isolated: true,
+        stdout: String(payload?.stdout || ''),
+        stderr: String(payload?.stderr || ''),
+        duration_ms: Math.max(1, Math.round(Number(payload?.duration_ms || performance.now() - t0))),
+      });
+    };
+
+    const onMessage = (ev) => {
+      if (ev.source !== iframe.contentWindow) return;
+      const d = ev.data;
+      if (!d || typeof d !== 'object' || d.runId !== runId) return;
+      if (d.type === 'kw_sandbox_ready') {
+        try {
+          iframe.contentWindow?.postMessage(
+            { type: 'kw_sandbox_exec', runId, code, stdin: stdinStr, timeoutMs: effectiveTimeout },
+            '*'
+          );
+        } catch (err) {
+          done({ ok: false, stdout: '', stderr: String(err?.message || err) });
+        }
+      } else if (d.type === 'kw_sandbox_result') {
+        done(d);
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    timerId = setTimeout(() => {
+      done({
+        ok: false,
+        stdout: '',
+        stderr: `沙箱执行超时（超过 ${effectiveTimeout} ms），已强制终止（请检查是否存在死循环）。`,
+        duration_ms: effectiveTimeout,
+      });
+    }, effectiveTimeout + 120);
+
+    const safeRunIdJson = JSON.stringify(runId);
+    iframe.srcdoc = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; worker-src blob:; connect-src 'none'; img-src 'none'; style-src 'none'; form-action 'none';">
+</head>
+<body>
+<script>
+(function() {
+  var EXPECTED_ID = ${safeRunIdJson};
+  var finished = false;
+  var activeWorker = null;
+  var activeBlobUrl = '';
+  var innerTimer = 0;
+
+  function teardownWorker() {
+    if (innerTimer) { clearTimeout(innerTimer); innerTimer = 0; }
+    if (activeWorker) {
+      try { activeWorker.terminate(); } catch (e) {}
+      activeWorker = null;
+    }
+    if (activeBlobUrl) {
+      try { URL.revokeObjectURL(activeBlobUrl); } catch (e) {}
+      activeBlobUrl = '';
+    }
+  }
+
+  function sendResult(okFlag, stdoutStr, stderrStr, startTs, workerUsed) {
+    if (finished) return;
+    finished = true;
+    teardownWorker();
+    try {
+      window.parent.postMessage({
+        type: 'kw_sandbox_result',
+        runId: EXPECTED_ID,
+        ok: Boolean(okFlag),
+        workerUsed: Boolean(workerUsed),
+        stdout: String(stdoutStr || ''),
+        stderr: String(stderrStr || ''),
+        duration_ms: Math.max(1, Math.round(performance.now() - startTs))
+      }, '*');
+    } catch (e) {}
+  }
+
+  function runFallbackInIframe(codeStr, stdinVal, startTs) {
+    var logs = [];
+    var errs = [];
+    var fmtArg = function(v) {
+      if (typeof v === 'string') return v;
+      if (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean') return String(v);
+      try { return JSON.stringify(v); } catch (e) { try { return String(v); } catch (e2) { return '[Unserializable]'; } }
+    };
+    var lines = String(stdinVal || '').replace(/\\r\\n/g, '\\n').split('\\n');
+    var cursor = 0;
+    var readlineFn = function() { return cursor < lines.length ? lines[cursor++] : ''; };
+    var sbConsole = {
+      log: function() { logs.push(Array.prototype.slice.call(arguments).map(fmtArg).join(' ')); },
+      info: function() { logs.push(Array.prototype.slice.call(arguments).map(fmtArg).join(' ')); },
+      warn: function() { logs.push(Array.prototype.slice.call(arguments).map(fmtArg).join(' ')); },
+      error: function() { errs.push(Array.prototype.slice.call(arguments).map(fmtArg).join(' ')); }
+    };
+    var finishFallback = function(okFlag, errText) {
+      if (errText) errs.push(String(errText));
+      sendResult(Boolean(okFlag) && errs.length === 0, logs.join('\\n'), errs.join('\\n'), startTs, false);
+    };
+    window.onerror = function(msg, src, line, col, err) {
+      finishFallback(false, (err && (err.stack || err.message)) || String(msg || 'Sandbox script error'));
+      return true;
+    };
+    window.addEventListener('error', function(ev) {
+      ev.preventDefault();
+      var m = (ev && ev.error && (ev.error.stack || ev.error.message)) || (ev && ev.message) || 'Sandbox script error';
+      finishFallback(false, m);
+    });
+    window.__kwBoot = { console: sbConsole, readline: readlineFn, stdin: String(stdinVal || ''), done: finishFallback };
+    var sc = document.createElement('script');
+    sc.textContent =
+      '(function(){\\n' +
+      '  "use strict";\\n' +
+      '  var __b = window.__kwBoot; delete window.__kwBoot;\\n' +
+      '  var __err = "";\\n' +
+      '  try {\\n' +
+      '    (function(console, readline, input, stdin){\\n' +
+      String(codeStr || '') + '\\n' +
+      '    })(__b.console, __b.readline, __b.readline, __b.stdin);\\n' +
+      '  } catch (err) {\\n' +
+      '    __err = String((err && (err.stack || err.message)) || err);\\n' +
+      '  } finally {\\n' +
+      '    Promise.resolve().then(function(){ setTimeout(function(){ __b.done(__err === "", __err); }, 0); });\\n' +
+      '  }\\n' +
+      '})();';
+    document.body.appendChild(sc);
+  }
+
+  window.addEventListener('message', function(ev) {
+    var d = ev && ev.data;
+    if (!d || d.type !== 'kw_sandbox_exec' || d.runId !== EXPECTED_ID) return;
+    var startTs = performance.now();
+    var codeStr = String(d.code || '');
+    var stdinVal = String(d.stdin || '');
+    var tLimit = Math.max(500, Number(d.timeoutMs) || 3000);
+
+    if (typeof Worker !== 'function' || typeof Blob !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      runFallbackInIframe(codeStr, stdinVal, startTs);
+      return;
+    }
+
+    var workerScript =
+      '(function(){\\n' +
+      '  "use strict";\\n' +
+      '  var logs = [], errs = [], settled = false;\\n' +
+      '  function fmt(v){\\n' +
+      '    if (typeof v === "string") return v;\\n' +
+      '    if (v === null || v === undefined || typeof v === "number" || typeof v === "boolean") return String(v);\\n' +
+      '    try { return JSON.stringify(v); } catch (e) { try { return String(v); } catch (e2) { return "[Unserializable]"; } }\\n' +
+      '  }\\n' +
+      '  function emit(okFlag, errText){\\n' +
+      '    if (settled) return; settled = true;\\n' +
+      '    if (errText) errs.push(String(errText));\\n' +
+      '    self.postMessage({ ok: Boolean(okFlag) && errs.length === 0, stdout: logs.join("\\\\n"), stderr: errs.join("\\\\n") });\\n' +
+      '  }\\n' +
+      '  self.addEventListener("error", function(ev){\\n' +
+      '    ev.preventDefault();\\n' +
+      '    emit(false, (ev && ev.error && (ev.error.stack || ev.error.message)) || (ev && ev.message) || "Worker error");\\n' +
+      '  });\\n' +
+      '  self.addEventListener("unhandledrejection", function(ev){\\n' +
+      '    ev.preventDefault();\\n' +
+      '    var r = ev && ev.reason;\\n' +
+      '    emit(false, (r && (r.stack || r.message)) || String(r || "Unhandled promise rejection"));\\n' +
+      '  });\\n' +
+      '  var __rawStdin = ' + JSON.stringify(stdinVal) + ';\\n' +
+      '  var __lines = __rawStdin.replace(/\\\\r\\\\n/g, "\\\\n").split("\\\\n");\\n' +
+      '  var __cursor = 0;\\n' +
+      '  var __readline = function(){ return __cursor < __lines.length ? __lines[__cursor++] : ""; };\\n' +
+      '  var __console = {\\n' +
+      '    log: function(){ logs.push(Array.prototype.slice.call(arguments).map(fmt).join(" ")); },\\n' +
+      '    info: function(){ logs.push(Array.prototype.slice.call(arguments).map(fmt).join(" ")); },\\n' +
+      '    warn: function(){ logs.push(Array.prototype.slice.call(arguments).map(fmt).join(" ")); },\\n' +
+      '    error: function(){ errs.push(Array.prototype.slice.call(arguments).map(fmt).join(" ")); }\\n' +
+      '  };\\n' +
+      '  var __err = "";\\n' +
+      '  try {\\n' +
+      '    (function(console, readline, input, stdin){\\n' +
+      codeStr + '\\n' +
+      '    })(__console, __readline, __readline, __rawStdin);\\n' +
+      '  } catch (err) {\\n' +
+      '    __err = String((err && (err.stack || err.message)) || err);\\n' +
+      '  } finally {\\n' +
+      '    Promise.resolve().then(function(){ setTimeout(function(){ emit(__err === "", __err); }, 0); });\\n' +
+      '  }\\n' +
+      '})();';
+
+    try {
+      var blob = new Blob([workerScript], { type: 'application/javascript' });
+      activeBlobUrl = URL.createObjectURL(blob);
+      activeWorker = new Worker(activeBlobUrl);
+      activeWorker.onmessage = function(wev) {
+        var wd = wev && wev.data;
+        if (!wd) return;
+        sendResult(wd.ok, wd.stdout, wd.stderr, startTs, true);
+      };
+      activeWorker.onerror = function(wev) {
+        if (wev && typeof wev.preventDefault === 'function') wev.preventDefault();
+        var msg = (wev && wev.message) || 'Sandbox Worker syntax/runtime error';
+        sendResult(false, '', msg, startTs, true);
+      };
+      innerTimer = setTimeout(function() {
+        sendResult(false, '', '沙箱 Worker 执行超时（超过 ' + tLimit + ' ms），已强制终止（请检查是否存在死循环）。', startTs, true);
+      }, tLimit);
+    } catch (spawnErr) {
+      teardownWorker();
+      runFallbackInIframe(codeStr, stdinVal, startTs);
+    }
+  });
+
+  try {
+    window.parent.postMessage({ type: 'kw_sandbox_ready', runId: EXPECTED_ID }, '*');
+  } catch (e) {}
+})();
+</script>
+</body>
+</html>`;
+
+    document.body.appendChild(iframe);
+  });
+}
+
 /**
  * 挂载圆角 VS Code 风格代码编辑器与独立 STDIN / OUTPUT 终端面板
  */
@@ -219,6 +510,9 @@ export function mountVSCodeIDE(
     };
 
   const formatEnvStatusText = (m) => {
+    if (curLang === 'javascript' && (isLightweightBrowserJs(curCode) || !backendConnected || !m.available || isRemoteBackend)) {
+      return '浏览器隔离沙箱已就绪 (sandbox iframe)';
+    }
     if (!backendConnected) {
       return isRemoteBackend ? '手机离线可高亮写代码 · 连上电脑就能运行' : '本机后台未响应 · 暂仅代码高亮';
     }
@@ -230,13 +524,13 @@ export function mountVSCodeIDE(
 
   const buildOutputInnerHTML = (res) => {
     if (!res) {
-      if (!backendConnected && isRemoteBackend) {
-        if (curLang === 'javascript') {
-          return `<div class="vsc-term-empty">手机自带 JS 引擎准备好了，点上面 ▷ 运行代码 就能直接在手机上跑。</div>`;
-        }
-        return `<div class="vsc-term-empty">手机离线也能高亮写代码、请 AI 帮你看；切成 JavaScript 能在手机上直接跑，连上电脑就能跑全部编译语言。</div>`;
+      if (curLang === 'javascript' && (!backendConnected || isRemoteBackend)) {
+        return `<div class="vsc-term-empty">轻量 JS 隔离沙箱（sandbox iframe）已就绪，点上方 ▷ 运行代码 即可在无宿主凭据权限的独立沙箱内安全试跑。</div>`;
       }
-      return `<div class="vsc-term-empty">写好代码后点上方 ▷ 运行代码，就能在这里看到本机运行输出</div>`;
+      if (!backendConnected && isRemoteBackend) {
+        return `<div class="vsc-term-empty">手机离线也能高亮写代码并请 AI 逐行批改；切成 JavaScript 可在隔离沙箱内直接跑，配对连上电脑就能代跑全部编译语言。</div>`;
+      }
+      return `<div class="vsc-term-empty">写好代码后点上方 ▷ 运行代码，就能在这里看到安全沙箱运行输出</div>`;
     }
     if (res._running) {
       const targetEnv = isRemoteBackend ? '电脑上的' : '本机';
@@ -468,7 +762,7 @@ export function mountVSCodeIDE(
 
   const refreshLangButtonUI = () => {
     const m = getLangMeta(curLang);
-    const localJsReady = !backendConnected && isRemoteBackend && curLang === 'javascript';
+    const localJsReady = curLang === 'javascript';
     langLbl.textContent = m.label;
     langBtn.classList.toggle('is-ready', Boolean((backendConnected && m.available) || localJsReady));
     langBtn.classList.toggle('is-missing', !((backendConnected && m.available) || localJsReady));
@@ -1039,52 +1333,6 @@ export function mountVSCodeIDE(
     });
   }
 
-  const runLocalJsOffline = (srcCode, rawStdin) => {
-    const t0 = performance.now();
-    const logs = [];
-    const errs = [];
-    const lines = String(rawStdin || '').replace(/\r\n/g, '\n').split('\n');
-    let lineCursor = 0;
-    const fmtArg = (v) => {
-      if (typeof v === 'string') return v;
-      try {
-        return JSON.stringify(v);
-      } catch {
-        return String(v);
-      }
-    };
-    const mockConsole = {
-      log: (...args) => logs.push(args.map(fmtArg).join(' ')),
-      info: (...args) => logs.push(args.map(fmtArg).join(' ')),
-      warn: (...args) => logs.push(args.map(fmtArg).join(' ')),
-      error: (...args) => errs.push(args.map(fmtArg).join(' ')),
-    };
-    const readline = () => (lineCursor < lines.length ? lines[lineCursor++] : '');
-    try {
-      const fn = new Function('console', 'readline', 'input', 'stdin', `"use strict";\n${srcCode}`);
-      fn(mockConsole, readline, readline, String(rawStdin || ''));
-      return {
-        ok: errs.length === 0,
-        stage: 'run',
-        language: 'javascript',
-        runtime_version: '本机内置 JS 引擎',
-        stdout: logs.join('\n'),
-        stderr: errs.join('\n'),
-        duration_ms: Math.max(1, Math.round(performance.now() - t0)),
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        stage: 'run',
-        language: 'javascript',
-        runtime_version: '本机内置 JS 引擎',
-        stdout: logs.join('\n'),
-        stderr: String(err?.stack || err?.message || err),
-        duration_ms: Math.max(1, Math.round(performance.now() - t0)),
-      };
-    }
-  };
-
   const runCode = async () => {
     const code = (ta.value || '').trim();
     if (!code) {
@@ -1094,23 +1342,52 @@ export function mountVSCodeIDE(
     if (curIoMode === 'stdin' || ((window.innerWidth || 1280) <= 860 && !isFloating && (ideCard?.getBoundingClientRect().height || 600) < 520)) {
       setIoMode('stdout');
     }
-    if (isMobileUnconfigured()) {
-      if (curLang === 'javascript') {
-        lastResult = runLocalJsOffline(code, stdinBox?.value || '');
-        outBox.innerHTML = buildOutputInnerHTML(lastResult);
-        onRunComplete?.(lastResult);
-        return;
+    const stdinVal = stdinBox?.value || '';
+    const canUseIsolatedJs =
+      curLang === 'javascript' &&
+      (isMobileUnconfigured() || !backendConnected || !getLangMeta('javascript').available || isLightweightBrowserJs(code));
+
+    if (canUseIsolatedJs) {
+      if (runBtn) {
+        runBtn.disabled = true;
+        runBtn.textContent = '沙箱运行中…';
       }
+      outBox.innerHTML = buildOutputInnerHTML({ _running: true });
+      try {
+        lastResult = await runSandboxedJsInIframe(code, stdinVal);
+        outBox.innerHTML = buildOutputInnerHTML(lastResult);
+        requestAnimationFrame(() => outBox?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }));
+        onRunComplete?.(lastResult);
+      } finally {
+        if (runBtn) {
+          runBtn.disabled = false;
+          runBtn.textContent = '▷ 运行代码';
+        }
+      }
+      return;
+    }
+
+    if (!backendConnected && isRemoteBackend && !isMobileUnconfigured()) {
+      const freshReport = await fetchDetectedRuntimes(true).catch(() => null);
+      if (freshReport && freshReport.connected) {
+        backendConnected = true;
+        runtimes = freshReport.runtimes || runtimes;
+        availableCount = freshReport.available_count ?? availableCount;
+      }
+    }
+
+    if (isMobileUnconfigured() || (!backendConnected && isRemoteBackend)) {
       lastResult = {
         ok: false,
         stage: 'runtime_missing',
         language: curLang,
         stdout: '',
-        stderr: '这种语言需要编译器才能跑：可以点上面的 请 AI 审阅辅导，让手机直连模型帮你逐行推演运行结果；也可以去手机设置里的 连接电脑与同步 连上电脑运行（切成 JavaScript 可以直接在手机上离线跑）。',
+        stderr:
+          '当前未连接电脑端编译环境：复杂语言请先在「设置 → 连接电脑与同步」配对连回电脑安全代跑，或点击上方「请 AI 逐行批改 / 请 AI 审阅辅导」由助手逐行分析纠错；切换为 JavaScript 可直接在隔离沙箱内实跑。',
         duration_ms: 0,
       };
       outBox.innerHTML = buildOutputInnerHTML(lastResult);
-      toast('JavaScript 可以直接在手机上跑；其他语言连上电脑就能跑，或者点请 AI 审阅', '△');
+      toast('复杂语言请回连电脑代跑或点 AI 批改；轻量 JS 可直接隔离沙箱运行', '△');
       return;
     }
     if (runBtn) {
@@ -1123,15 +1400,21 @@ export function mountVSCodeIDE(
       const res = await postFn('/api/harness/code/check', {
         language: curLang,
         code,
-        stdin: stdinBox?.value || '',
+        stdin: stdinVal,
       });
       lastResult = res;
       outBox.innerHTML = buildOutputInnerHTML(res);
       requestAnimationFrame(() => outBox?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }));
       onRunComplete?.(res);
     } catch (e) {
-      lastResult = { ok: false, stage: 'error', language: curLang, stdout: '', stderr: e?.message || '沙箱请求失败', duration_ms: 0 };
-      outBox.innerHTML = buildOutputInnerHTML(lastResult);
+      if (curLang === 'javascript') {
+        lastResult = await runSandboxedJsInIframe(code, stdinVal);
+        outBox.innerHTML = buildOutputInnerHTML(lastResult);
+        onRunComplete?.(lastResult);
+      } else {
+        lastResult = { ok: false, stage: 'error', language: curLang, stdout: '', stderr: e?.message || '沙箱请求失败', duration_ms: 0 };
+        outBox.innerHTML = buildOutputInnerHTML(lastResult);
+      }
     } finally {
       if (runBtn) {
         runBtn.disabled = false;

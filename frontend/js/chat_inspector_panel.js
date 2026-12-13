@@ -199,9 +199,20 @@ class _ChatInspectorPanel {
   const st = this.slotState(sid);
   const ctx = st.context;
   const allSrc = [];
-  for (const m of st.messages) {
-   for (const src of m.meta?.sources || []) {
-    if (!allSrc.some((x) => x.ref === src.ref && x.title === src.title)) allSrc.push(src);
+  const citeMid = this._highlightCiteMid;
+  const citeMsg = citeMid ? st.messages.find((m) => m.id === citeMid && Array.isArray(m.meta?.sources) && m.meta.sources.length) : null;
+  if (citeMsg) {
+   citeMsg.meta.sources.forEach((src, idx) => {
+    allSrc.push({ ...src, n: Number(src.n || idx + 1) });
+   });
+  } else {
+   for (const m of st.messages) {
+    (m.meta?.sources || []).forEach((src, idx) => {
+     const normN = Number(src.n || idx + 1);
+     if (!allSrc.some((x) => Number(x.n) === normN && x.ref === src.ref && x.title === src.title)) {
+      allSrc.push({ ...src, n: normN });
+     }
+    });
    }
   }
   // 仅保留当前活动面板：知识逻辑链 / 代码练习 / 参考来源（点击回答中的 [1] 引文角标时切换）
@@ -303,31 +314,35 @@ class _ChatInspectorPanel {
   } else if (this.inspectorTab === 'sources') {
    const hiNum = this._highlightCiteNum;
    body = `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
-     <span class="tiny">点击引用来源可查看摘录${hiNum ? ` · 已定位到 [${hiNum}]` : ''}</span>
-     <button type="button" class="btn sm ghost" data-insp-tab="logic">返回逻辑链</button>
-    </div>
-    ${
-     allSrc.length
-      ? allSrc
-        .map(
-         (src) => `<div class="card" style="padding:10px 12px;margin-bottom:8px;${hiNum && Number(src.n) === Number(hiNum) ? 'border-color:var(--accent);background:var(--accent-soft)' : ''}">
-         <div style="font-weight:500"><span class="mono" style="color:var(--accent)">[${src.n}]</span> ${esc(src.title)}</div>
-         <div class="tiny" style="margin-top:4px;line-height:1.6">${esc(src.text || '')}</div>
-        </div>`
-        )
-        .join('')
-      : `<div class="card" style="padding:16px">
-         <div style="font-weight:600;margin-bottom:6px">当前对话未引用外部资料</div>
-         <div class="tiny" style="line-height:1.7;margin-bottom:12px">
-          你可以把课程讲义、教材章节或个人笔记加入知识库，然后在输入框上方点击<b>知识库</b>绑定到当前会话，回答就会附带可溯源的出处编号。
-         </div>
-         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn sm primary" id="btnInspGoKB">上传教材或讲义</button>
-          <button type="button" class="btn sm" id="btnInspGoNotes">打开笔记</button>
-         </div>
-        </div>`
-    }`;
+    <div data-insp-sources-panel="1">
+     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+      <span class="tiny">点击引用来源可查看摘录${hiNum ? ` · 已定位到 [${hiNum}]` : ''}</span>
+      <button type="button" class="btn sm ghost" data-insp-tab="logic">返回逻辑链</button>
+     </div>
+     ${
+      allSrc.length
+       ? allSrc
+         .map((src, idx) => {
+          const srcNum = Number(src.n || idx + 1);
+          const isHi = Boolean(hiNum && srcNum === Number(hiNum));
+          return `<div class="card ${isHi ? 'is-cite-highlighted' : ''}" data-source-num="${srcNum}" ${isHi ? 'aria-current="true"' : ''} style="padding:10px 12px;margin-bottom:8px;${isHi ? 'border-color:var(--accent);background:var(--accent-soft)' : ''}">
+           <div style="font-weight:500"><span class="mono" style="color:var(--accent)">[${srcNum}]</span> ${esc(src.title || '参考来源')}</div>
+           <div class="tiny" style="margin-top:4px;line-height:1.6">${esc(src.text || '')}</div>
+          </div>`;
+         })
+         .join('')
+       : `<div class="card" style="padding:16px">
+          <div style="font-weight:600;margin-bottom:6px">当前对话未引用外部资料</div>
+          <div class="tiny" style="line-height:1.7;margin-bottom:12px">
+           你可以把课程讲义、教材章节或个人笔记加入知识库，然后在输入框上方点击<b>知识库</b>绑定到当前会话，回答就会附带可溯源的出处编号。
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+           <button type="button" class="btn sm primary" id="btnInspGoKB">上传教材或讲义</button>
+           <button type="button" class="btn sm" id="btnInspGoNotes">打开笔记</button>
+          </div>
+         </div>`
+     }
+    </div>`;
   } else if (this.inspectorTab === 'pack' || this.inspectorTab === 'subs') {
    const subsBlock = st.subsessions.length
     ? `<div style="margin-bottom:12px">
@@ -407,9 +422,13 @@ class _ChatInspectorPanel {
      this.inspectorMobileCollapsed
       ? this.inspectorTab === 'code'
         ? '代码练习已收起'
+        : this.inspectorTab === 'sources'
+        ? '参考来源已收起'
         : '逻辑链已收起'
       : this.inspectorTab === 'code'
       ? '上下拖动调高 · 代码练习'
+      : this.inspectorTab === 'sources'
+      ? '上下拖动调高 · 参考来源'
       : '上下拖动调高 · 逻辑链'
     }</span>
     <div style="margin-left:auto;display:flex;align-items:center;gap:4px;flex:none">
@@ -792,6 +811,10 @@ class _ChatInspectorPanel {
 
   if (this.inspectorTab === 'logic') {
    this.logicDagPlugin.bindCanvasEvents(el, this.focusedSessionId());
+  } else if (this.inspectorTab === 'sources' && this._highlightCiteNum) {
+   requestAnimationFrame(() => {
+    el.querySelector('.is-cite-highlighted')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+   });
   }
 
   // 代码练习工作区交互（VS Code 分层高亮编辑器 + 本机编译器自动检测 + 独立输入/输出终端）

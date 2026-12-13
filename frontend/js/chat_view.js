@@ -14,7 +14,8 @@ import { toggleLiveVoiceDictation, openFeynmanOralRecallModal } from './media_vi
 import { buildUnifiedTodayRecs, saveTodayClaim, recordConceptBehaviorEvent } from './today_rec_store.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { KnowledgeLogicDagPlugin } from './plugins/logic_dag_plugin.js?v=84';
-import { DEFAULT_CODE_EXERCISES } from './code_practice_deck.js?v=84';
+import { DEFAULT_CODE_EXERCISES, detectInlineCodeCard } from './code_practice_deck.js?v=84';
+import { mountVSCodeIDE } from './code_ide.js?v=84';
 import { openReasoningAndContextPopover, getRememberedModelEffort } from './reasoning_context_panel.js?v=84';
 import { MEM_PLAIN_LABELS, attachChatInspectorPanel } from './chat_inspector_panel.js?v=84';
 import { attachChatSummaryKbPanel } from './chat_summary_kb_panel.js?v=84';
@@ -74,6 +75,9 @@ export class ChatController {
   this.codeDeckIdx = 0;
   this._codeDeckBankLoaded = false;
   this._codeDrafts = new Map();
+  this._inlineCodeCards = new Map();
+  this._inlineCodeResults = new Map();
+  this._inlineCodeOpen = new Set();
   this._chatDrafts = (() => {
    const m = new Map();
    try {
@@ -1017,9 +1021,10 @@ export class ChatController {
 
  async createNewSession(mode = 'chat', initialPrompt = '', title = '', originEvOrEl = null, opts = {}) {
   const now = performance.now();
+  const targetSlot = opts?.targetSlot === 1 && (window.innerWidth || 1280) > 860 ? 1 : 0;
   // 短防抖（180ms 拦截误触双击，包括带初始提示词的按钮）
   if (this._creatingSessLock || now < (this._createSessCooldownUntil || 0)) {
-   return this.getSession(this.activeSid);
+   return this.getSession(targetSlot === 1 && this.splitSid ? this.splitSid : this.activeSid);
   }
   const topic = String(opts?.topic || '').trim();
   const reuseExisting = Boolean(opts?.reuseExisting);
@@ -1033,7 +1038,7 @@ export class ChatController {
     return (st && st === needle) || (title && stitle === title.toLowerCase()) || (topic && stitle.endsWith(`· ${needle}`));
    });
    if (existing) {
-    await this.selectSession(existing.id, originEvOrEl);
+    await this.selectSession(existing.id, originEvOrEl, opts?.targetSlot !== undefined ? { targetSlot } : {});
     return existing;
    }
   }
@@ -1074,7 +1079,15 @@ export class ChatController {
    this._sortSessionsInPlace();
    this._persistOfflineSessionsCache();
    if (!this.openTabs.includes(tempId)) this.openTabs.unshift(tempId);
-   this.activeSid = tempId;
+   if (targetSlot === 1) {
+    this.splitSid = tempId;
+    this.focusedSlot = 1;
+   } else {
+    this.activeSid = tempId;
+    this.focusedSlot = 0;
+   }
+   this._highlightCiteNum = null;
+   this._highlightCiteMid = null;
    const st = this.slotState(tempId);
    st._loaded = true;
 
@@ -1169,17 +1182,49 @@ export class ChatController {
   }
  }
 
- async selectSession(sid, originEvOrEl = null) {
+ async selectSession(sid, originEvOrEl = null, opts = {}) {
   if (!sid) return;
   this._snapshotLiveComposerDrafts();
   closePopover();
   document.getElementById('sidebar')?.classList.remove('mobile-open');
   if (!this.openTabs.includes(sid)) this.openTabs.push(sid);
-  if (this.splitSid && this.focusedSlot === 1 && sid !== this.activeSid) {
-   this.splitSid = sid;
+  const hasExplicitSlot = opts && (opts.targetSlot === 0 || opts.targetSlot === 1);
+  if (hasExplicitSlot) {
+   if (opts.targetSlot === 1) {
+    if (this.splitSid && sid === this.activeSid) {
+     const prevSplit = this.splitSid;
+     this.activeSid = prevSplit;
+     this.splitSid = sid;
+    } else {
+     this.splitSid = sid;
+    }
+    this.focusedSlot = 1;
+   } else {
+    if (this.splitSid && sid === this.splitSid) {
+     const prevActive = this.activeSid;
+     this.splitSid = prevActive;
+     this.activeSid = sid;
+    } else {
+     this.activeSid = sid;
+    }
+    this.focusedSlot = 0;
+   }
+  } else if (this.splitSid) {
+   if (sid === this.activeSid) {
+    this.focusedSlot = 0;
+   } else if (sid === this.splitSid) {
+    this.focusedSlot = 1;
+   } else if (this.focusedSlot === 1) {
+    this.splitSid = sid;
+   } else {
+    this.activeSid = sid;
+   }
   } else {
    this.activeSid = sid;
+   this.focusedSlot = 0;
   }
+  this._highlightCiteNum = null;
+  this._highlightCiteMid = null;
   const st = this.slotState(sid);
   const needAsyncLoad = !st._loaded;
   if (needAsyncLoad && (String(sid).startsWith('local-') || isMobileUnconfigured())) {
@@ -1486,6 +1531,10 @@ export class ChatController {
 
  focusedSessionId() {
   return this.splitSid && this.focusedSlot === 1 ? this.splitSid : this.activeSid;
+ }
+
+ slotOf(sid) {
+  return this.splitSid && sid === this.splitSid ? 1 : 0;
  }
 
  /* ==================== 主视图渲染（每日推荐 ⇄ 对话工作台） ==================== */
@@ -2423,11 +2472,15 @@ export class ChatController {
   }
 
   // 将每轮对话中连续的 assistant + tool 消息合并为【唯一一个 AI 导师回复块】，思考与工具执行统一收纳在同一个灰色折叠框中
-  this._cleanAnswers.clear();
+  if (this._cleanAnswers.size > 400) {
+   this._cleanAnswers.clear();
+  }
   const htmlParts = [];
+  let lastUserContent = '';
   for (let i = 0; i < st.messages.length; i++) {
    const m = st.messages[i];
    if (m.role === 'user') {
+    lastUserContent = m.content || '';
     const cmd = m.meta?.command;
     const imgs = Array.isArray(m.meta?.images) ? m.meta.images : [];
     const atts = Array.isArray(m.meta?.attachments) ? m.meta.attachments : [];
@@ -2591,6 +2644,31 @@ export class ChatController {
         </div>
        </details>`
     : '';
+   const inlineCodeCard = finalAnswer
+    ? detectInlineCodeCard(finalAnswer, lastUserContent, sCurForTurn?.title || '')
+    : null;
+   let inlineCodeHTML = '';
+   if (inlineCodeCard) {
+    const inlineCardKey = `${sid}:${primaryMid}:inline-code`;
+    this._inlineCodeCards.set(inlineCardKey, inlineCodeCard);
+    const isCardOpen = this._inlineCodeOpen.has(inlineCardKey);
+    const runBadge =
+     inlineCodeCard.lang === 'javascript'
+      ? '隔离沙箱直跑'
+      : isMobileUnconfigured()
+      ? '未连电脑 · 可切换 JS 沙箱或请 AI 批改'
+      : `${inlineCodeCard.lang.toUpperCase()} · 原地可运行`;
+    const hostDomId = `inline-code-host-${inlineCardKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    inlineCodeHTML = `
+     <details class="code-precheck-details" data-inline-code-card="${esc(inlineCardKey)}" data-inline-code-lang="${esc(inlineCodeCard.lang)}" ${isCardOpen ? 'open' : ''} style="margin-top:10px">
+      <summary class="code-precheck-summary">
+       <span class="code-precheck-title">${ICONS.code}<span>展开代码练习卡 · ${esc(inlineCodeCard.title || '随堂写码')}</span></span>
+       <span class="chip accent" style="font-size:11px;margin-left:auto">${esc(runBadge)}</span>
+      </summary>
+      <div class="code-precheck-body" id="${esc(hostDomId)}" data-inline-code-host="${esc(inlineCardKey)}"></div>
+     </details>
+    `;
+   }
    htmlParts.push(`
     <div class="msg-row ai" data-mid="${primaryMid}" data-turn-mids="${esc(turnMidsAttr)}">
      <div class="msg-ai-head">
@@ -2601,6 +2679,7 @@ export class ChatController {
      <div class="msg-ai-body prose">
       ${traceHTML}
       <div class="msg-ai-answer" data-answer-mid="${primaryMid}">${answerHTML}</div>
+      ${inlineCodeHTML}
       ${attrHTML}
       ${turnDraftRowHTML}
       ${undoRunHTML ? `<div class="msg-draft-ref-row">${undoRunHTML}</div>` : ''}
@@ -2715,11 +2794,74 @@ export class ChatController {
    },
   });
 
+  this._bindInlineCodeCards(container, sid);
   this.bindMessageActions(container, sid);
   this._restoreMessageHighlights(container, sid);
   this._bindSelectionPopover(container, sid, slotIdx);
   this._renderQuoteStrip(sid, slotIdx);
   this.scrollToBottomIfPinned(scrollBox, st, slotIdx, false);
+ }
+
+ _bindInlineCodeCards(container, sid) {
+  if (!container) return;
+  container.querySelectorAll('details[data-inline-code-card]').forEach((detailsEl) => {
+   const cardKey = detailsEl.dataset.inlineCodeCard;
+   const card = cardKey ? this._inlineCodeCards.get(cardKey) : null;
+   const host = detailsEl.querySelector('[data-inline-code-host]');
+   if (!card || !host) return;
+
+   const mountEditorIfNeeded = () => {
+    if (host.dataset.mounted === '1') return;
+    host.dataset.mounted = '1';
+    const savedDraft = this._codeDrafts.get(cardKey);
+    const savedRes = this._inlineCodeResults.get(cardKey) || null;
+    mountVSCodeIDE(host, {
+     compact: true,
+     initialLanguage: card.lang || 'javascript',
+     initialCode: typeof savedDraft === 'string' ? savedDraft : card.starterCode || '',
+     initialStdin: card.stdin || '',
+     initialResult: savedRes,
+     showSave: false,
+     showAskAi: true,
+     askAiLabel: '请 AI 逐行批改',
+     onCodeChange: (codeVal) => {
+      const nextCode = typeof codeVal === 'string' ? codeVal : codeVal?.code;
+      if (typeof nextCode === 'string') {
+       this._codeDrafts.set(cardKey, nextCode);
+      }
+     },
+     onRunComplete: (res) => {
+      this._inlineCodeResults.set(cardKey, res);
+      requestAnimationFrame(() => {
+       try {
+        host.querySelector('.vsc-term-body')?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+       } catch {}
+      });
+     },
+     onAskAi: ({ language, code, lastResult }) => {
+      const diag = lastResult
+       ? `\n\n运行结果（${lastResult.ok ? '运行通过' : '运行异常'}）：\n\`\`\`\n${
+          lastResult.stderr || lastResult.stdout || '(无输出)'
+         }\n\`\`\``
+       : '';
+      const prompt = `请对我刚在消息流代码练习卡里写的这段 ${String(language || card.lang || 'javascript').toUpperCase()} 代码逐行批改，先指出潜在问题与边界情况，并给我改进方向（不要直接整段剧透标准答案）：\n\`\`\`${language || card.lang || 'javascript'}\n${code}\n\`\`\`${diag}`;
+      this.sendMessage(sid, prompt);
+     },
+    });
+   };
+
+   detailsEl.addEventListener('toggle', () => {
+    if (detailsEl.open) {
+     this._inlineCodeOpen.add(cardKey);
+     mountEditorIfNeeded();
+    } else {
+     this._inlineCodeOpen.delete(cardKey);
+    }
+   });
+   if (detailsEl.open) {
+    mountEditorIfNeeded();
+   }
+  });
  }
 
  _hideSelFloatBar() {
@@ -3057,11 +3199,17 @@ export class ChatController {
   });
 
   container.querySelectorAll('[data-cite]').forEach((citeEl) => {
-   citeEl.onclick = () => {
+   citeEl.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const rowEl = citeEl.closest('[data-mid]');
+    this.focusedSlot = this.slotOf(sid);
     this._highlightCiteNum = Number(citeEl.dataset.cite || 0) || null;
+    this._highlightCiteMid = rowEl?.dataset?.mid || null;
     this.inspectorOpen = true;
     this.inspectorDesktopCollapsed = false;
     this.inspectorMobileCollapsed = false;
+    this._inspUserExpanded = true;
     this.inspectorTab = 'sources';
     this.render();
    };
@@ -3778,7 +3926,7 @@ export class ChatController {
     ? `针对刚才提到的「${quoted}」：${text}`
     : `请针对刚才提到的「${quoted}」，用更直观的因果逻辑和一个最小具体例子进一步讲透。`;
    st.quotedSelection = null;
-   this._renderQuoteStrip(sid, this.focusedSlot || 0);
+   this._renderQuoteStrip(sid, this.slotOf(sid));
   }
   if (!text && !images.length && !attachments.length) return;
   st.pendingUploads = [];
@@ -3799,8 +3947,10 @@ export class ChatController {
     const promoted = { ...curS, id: `local-${Date.now()}`, ephemeral_draft: false };
     this._draftSession = null;
     this.sessions.unshift(promoted);
-    this.activeSid = promoted.id;
-    this.openTabs = [promoted.id];
+    if (this.splitSid === sid) this.splitSid = promoted.id;
+    else this.activeSid = promoted.id;
+    this.openTabs = this.openTabs.map((id) => (id === sid ? promoted.id : id));
+    if (!this.openTabs.includes(promoted.id)) this.openTabs.unshift(promoted.id);
     if (this.cache.has(sid)) {
      const oldSt = this.cache.get(sid);
      this.cache.delete(sid);
@@ -3841,8 +3991,13 @@ export class ChatController {
        this._draftSession = null;
       }
       await this.refreshSessions();
-      this.activeSid = created.id;
-      this.openTabs = [created.id, ...this.openTabs.filter((id) => id !== oldId && id !== created.id)];
+      if (this.splitSid === oldId) {
+       this.splitSid = created.id;
+      } else if (this.activeSid === oldId || !this.activeSid) {
+       this.activeSid = created.id;
+      }
+      this.openTabs = this.openTabs.map((id) => (id === oldId ? created.id : id));
+      if (!this.openTabs.includes(created.id)) this.openTabs.unshift(created.id);
       endpoint = endpoint.replace(oldId, created.id);
       sid = created.id;
      }
@@ -4160,11 +4315,14 @@ export class ChatController {
       created: new Date().toISOString(),
       meta: { sources: directRes.sources, usage: directRes.usage },
      });
-     // 自动在手机本地生长关键逻辑链节点
+     // 自动在手机本地生长关键逻辑链节点（日常闲聊不凭空造节点，保持逻辑画布克制忠实）
      const prevNodes = st.logicChain?.nodes || [];
      const prevEdges = st.logicChain?.edges || [];
-     const nodeTitle = (payload.content || curSess?.title || '本轮推演').replace(/[\r\n#>*`\[\]]+/g, ' ').trim().slice(0, 22);
-     if (nodeTitle) {
+     const rawPrompt = String(payload.content || '').trim();
+     const isCasualDirect = /(?:你好|您好|嗨|哈喽|hello|hi|hey|早上好|中午好|下午好|晚上好|晚安|在吗|谢谢|感谢|辛苦了|好的|嗯嗯|再见|拜拜|哈哈|天气|午饭|晚饭|吃饭|散步|心情|好累|休息一下|随便聊聊|听歌|电影|咖啡|奶茶|周末)/i.test(rawPrompt);
+     const hasStudySignal = /(?:讲讲|讲解|解释|推导|证明|原理|机制|定义|定理|公式|算法|复杂度|数据结构|代码|编程|函数|例题|题目|笔记|总结|逻辑链|脉络|如何实现|怎么算|为什么|区别|联系|复习|测验|练习|debug|报错)/i.test(rawPrompt) || /```(?:stepboard|whiteboard|quiz|lesson|python|javascript|cpp|c|sql)/i.test(String(directRes.cleanAnswer || ''));
+     const nodeTitle = rawPrompt.replace(/[\r\n#>*`\[\]]+/g, ' ').trim().slice(0, 22);
+     if (nodeTitle && hasStudySignal && !isCasualDirect) {
       const newNid = `nd_${Date.now().toString(36)}`;
       const lastCore = [...prevNodes].reverse().find((n) => n.stage !== 'session_branch');
       const nextNodes = [
@@ -4331,7 +4489,7 @@ export class ChatController {
    openPopover(
     ev.currentTarget,
     opts,
-    this.activeSid,
+    this.focusedSessionId(),
     async (tid) => {
      await this.selectSession(tid);
     },
@@ -4462,7 +4620,11 @@ export class ChatController {
    pane.addEventListener('pointerdown', () => {
     if (this.focusedSlot !== slot) {
      this.focusedSlot = slot;
-     this.root.querySelectorAll('.chat-pane').forEach((p, idx) => p.classList.toggle('focused-pane', idx === slot));
+     this.root.querySelectorAll('.chat-pane').forEach((p, idx) => {
+      p.classList.toggle('focused-pane', idx === slot);
+      const badge = p.querySelector('header.chat-header > .chip');
+      if (badge) badge.classList.toggle('accent', idx === slot);
+     });
      this.refreshInspector();
     }
    });
@@ -4472,7 +4634,7 @@ export class ChatController {
 
    // 思考程度与上下文窗口双滑块胶囊点击
    pane.querySelector('[data-effort-pill]')?.addEventListener('click', (e) => {
-    openReasoningAndContextPopover({ anchorBtn: e.currentTarget, chat: this, sid, slotIdx: slot });
+    openReasoningAndContextPopover({ anchorBtn: e.currentTarget, chat: this, sid: s?.id || sid, slotIdx: slot });
    });
 
    // 输入框正上方胶囊下拉选择器（模型选择、学习模式、知识库）
@@ -4609,8 +4771,9 @@ export class ChatController {
        s.model_id = nextModelId || null;
        s.settings = mergedSettings;
        this._persistOfflineSessionsCache();
-       if (!String(sid).startsWith('local-') && !isMobileUnconfigured() && !nextTargetModel?.direct_local) {
-        const u = await api.put(`/api/chat/sessions/${sid}`, { model_id: nextModelId, settings: mergedSettings }).catch(() => null);
+       const liveSid = s?.id || sid;
+       if (!String(liveSid).startsWith('local-') && !isMobileUnconfigured() && !nextTargetModel?.direct_local) {
+        const u = await api.put(`/api/chat/sessions/${liveSid}`, { model_id: nextModelId, settings: mergedSettings }).catch(() => null);
         if (u) Object.assign(s, u);
        }
        const isMobPick = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
@@ -4727,14 +4890,15 @@ export class ChatController {
        }
       );
      } else if (kind === 'kb') {
-      this.openKbMountPopover(btn, sid, slot);
+      this.openKbMountPopover(btn, s?.id || sid, slot);
      }
     };
    });
 
-   pane.querySelector('[data-open-tune]')?.addEventListener('click', () => this.openTeachingTuneModal(sid));
+   pane.querySelector('[data-open-tune]')?.addEventListener('click', () => this.openTeachingTuneModal(s?.id || sid));
    pane.querySelector('[data-switch-split-pane]')?.addEventListener('click', (e) => {
     const targetSlot = Number(e.currentTarget.dataset.switchSplitPane || 0);
+    const liveSid = s?.id || sid;
     const items = (this.sessions || []).map((sess) => ({
      value: sess.id,
      label: sess.title || '新对话',
@@ -4748,27 +4912,19 @@ export class ChatController {
     openPopover(
      e.currentTarget,
      items,
-     sid,
+     liveSid,
      async (pickedVal) => {
       if (pickedVal === '__new_split__') {
-       const created = await this.createNewSession('chat', '', '并排对照会话');
-       if (created?.id && targetSlot === 1) {
-        this.splitSid = created.id;
-        this.render();
-       }
+       await this.createNewSession('chat', '', '并排对照会话', null, { targetSlot });
        return;
       }
-      if (targetSlot === 0) this.activeSid = pickedVal;
-      else this.splitSid = pickedVal;
-      if (!this.openTabs.includes(pickedVal)) this.openTabs.push(pickedVal);
-      await this.ensureLoaded(pickedVal);
-      this.render();
+      await this.selectSession(pickedVal, null, { targetSlot });
      },
      { headerTitle: '选择此栏要并排对照的会话', width: 268 }
     );
    });
-   pane.querySelector('[data-fork-here]')?.addEventListener('click', (ev) => this.forkSession(sid, null, ev.currentTarget));
-   pane.querySelector('[data-clarify-gen]')?.addEventListener('click', () => this.openSummaryModal(sid));
+   pane.querySelector('[data-fork-here]')?.addEventListener('click', (ev) => this.forkSession(s?.id || sid, null, ev.currentTarget));
+   pane.querySelector('[data-clarify-gen]')?.addEventListener('click', () => this.openSummaryModal(s?.id || sid));
    pane.querySelector('[data-return-prereq-main]')?.addEventListener('click', async (ev) => {
     const retSid = ev.currentTarget.dataset.returnPrereqMain;
     if (retSid && this.getSession(retSid)) {
@@ -4779,12 +4935,12 @@ export class ChatController {
     }
    });
    pane.querySelector('[data-end-summarize]')?.addEventListener('click', (ev) => {
-    this.openSummarizeChoicePopover(ev.currentTarget, sid);
+    this.openSummarizeChoicePopover(ev.currentTarget, s?.id || sid);
    });
 
    // 快捷提示与解题分支委派
    pane.querySelectorAll('[data-quick]').forEach((b) => {
-    b.onclick = () => this.sendMessage(sid, b.dataset.quick);
+    b.onclick = () => this.sendMessage(s?.id || sid, b.dataset.quick);
    });
    pane.querySelectorAll('[data-subagent]').forEach((b) => {
     b.onclick = () => {
@@ -4800,7 +4956,7 @@ export class ChatController {
         const t = mRoot.querySelector('#subTaskInput').value.trim();
         close();
         if (t) {
-         await this.sendMessage(sid, `/tool delegate_subsession ${JSON.stringify({ role, task: t })}`);
+         await this.sendMessage(s?.id || sid, `/tool delegate_subsession ${JSON.stringify({ role, task: t })}`);
         }
        };
       },
@@ -4924,7 +5080,7 @@ export class ChatController {
    };
 
    const openKbPicker = (anchor) => {
-    this.openKbMountPopover(anchor, sid, slot);
+    this.openKbMountPopover(anchor, s?.id || sid, slot);
    };
 
    const openProjectModal = () => {
@@ -4949,7 +5105,7 @@ export class ChatController {
      },
      onSendPrompt: (promptTxt) => {
       if (!promptTxt) return;
-      this.sendMessage(sid, promptTxt);
+      this.sendMessage(s?.id || sid, promptTxt);
      },
     });
    };
@@ -4989,7 +5145,7 @@ export class ChatController {
        } else if (act === 'kb') {
         openKbPicker(anchor);
        } else if (act === 'tune') {
-        this.openTeachingTuneModal(sid);
+        this.openTeachingTuneModal(s?.id || sid);
        } else if (act === 'photo') {
         photoInp?.click();
        } else if (act === 'file') {
@@ -5019,7 +5175,7 @@ export class ChatController {
       currentTopic: prereqStart.dataset.prereqTopic || s?.title || '',
       reason: prereqStart.dataset.prereqReason || '',
       prompt: prereqStart.dataset.prereqPrompt || '',
-      returnSid: sid,
+      returnSid: s?.id || sid,
      });
      return;
     }
@@ -5043,7 +5199,7 @@ export class ChatController {
      try {
       const res = await api.post(`/api/chat/runs/${rId}/revert`, {});
       if (res?.ok) {
-       const stR = this.slotState(sid);
+       const stR = this.slotState(s?.id || sid);
        if (stR.runCheckpoints?.[rId]) {
         stR.runCheckpoints[rId] = stR.runCheckpoints[rId].map((x) => ({ ...x, reverted: true }));
        }
@@ -5064,7 +5220,7 @@ export class ChatController {
      const did = refBtn.dataset.openDraftRef;
      const dStatus = refBtn.dataset.draftStatus || 'pending';
      const nPath = refBtn.dataset.notePath || '';
-     const dSid = refBtn.dataset.draftSid || sid;
+     const dSid = refBtn.dataset.draftSid || s?.id || sid;
      if (dStatus === 'accepted' && nPath) {
       await this.app.openNoteByPath(nPath);
       return;
@@ -5098,7 +5254,8 @@ export class ChatController {
    });
    pane.querySelector(`[data-pick-file="${slot}"]`)?.addEventListener('click', () => fileInp?.click());
    photoInp?.addEventListener('change', () => {
-    if (photoInp.files?.length) this.uploadFilesForSlot(sid, slot, photoInp.files);
+    const liveSid = s?.id || sid;
+    if (photoInp.files?.length) this.uploadFilesForSlot(liveSid, slot, photoInp.files);
     photoInp.value = '';
    });
    fileInp?.addEventListener('change', () => {
@@ -5137,7 +5294,7 @@ export class ChatController {
     e.stopPropagation();
     this.openContextUsagePopover(e.currentTarget, s?.id || sid, slot);
    });
-   this.logicDagPlugin.bindComposerBannerEvents(pane, sid);
+   this.logicDagPlugin.bindComposerBannerEvents(pane, s?.id || sid);
 
    if (input && input.value) {
     input.style.height = '26px';

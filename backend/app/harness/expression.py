@@ -162,13 +162,164 @@ def lint_expression(text: str, user_text: str = "") -> dict[str, Any]:
     return {"ok": len(hard_cats) == 0, "issues": issues[:20], "categories": sorted(cats)}
 
 
+_STEPBOARD_OPEN_RE = re.compile(r"^[ \t]{0,3}```(stepboard|whiteboard|svg)[ \t]*$", re.I)
+_ANY_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}```([a-zA-Z0-9_+#.-]+)[ \t]*$")
+_BARE_FENCE_CLOSE_RE = re.compile(r"^[ \t]{0,3}```[ \t]*$")
+_SVG_CONTAINER_TAGS = {
+    "svg", "g", "text", "tspan", "defs", "marker", "clippath",
+    "lineargradient", "radialgradient", "pattern", "mask", "symbol",
+}
+_SVG_TAG_TOKEN_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9:-]*)([^>]*?)(/?)>")
+
+
+def _repair_truncated_svg_fragment(fragment: str) -> str:
+    """修补截断的 SVG 片段：去掉末尾残缺注释与半截标签，并按逆序补齐未闭合容器标签直至 </svg>。"""
+    last_comment_open = fragment.rfind("<!--")
+    last_comment_close = fragment.rfind("-->")
+    body = fragment[:last_comment_open] if last_comment_open > last_comment_close else fragment
+    # 剥离末尾不完整的起始/结束标签（如 `<rect x="10"`）
+    last_lt = body.rfind("<")
+    last_gt = body.rfind(">")
+    if last_lt > last_gt:
+        body = body[:last_lt]
+    body = body.rstrip()
+
+    stack: list[str] = []
+    for m in _SVG_TAG_TOKEN_RE.finditer(body):
+        is_close = bool(m.group(1))
+        raw_tag = m.group(2)
+        tag_low = raw_tag.lower()
+        self_close = bool(m.group(4))
+        if tag_low not in _SVG_CONTAINER_TAGS:
+            continue
+        if is_close:
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i].lower() == tag_low:
+                    del stack[i:]
+                    break
+        elif not self_close:
+            stack.append(raw_tag)
+
+    closing = "".join(f"</{tag}>" for tag in reversed(stack))
+    if closing:
+        return f"{body}\n{closing}" if "\n" in body else f"{body}{closing}"
+    return body
+
+
+def close_unclosed_stepboard_blocks(text: str) -> tuple[str, bool]:
+    """未闭合分步白板 SVG 收口保护：
+    1) 若模型输出截断导致 ```stepboard 内部 <svg> 未闭合，清理残缺半标签并逆序闭合容器标签、</svg> 与 ```；
+    2) 若 </svg> 已闭合但漏写收尾 ``` 就接着写了正文或 ```quiz，在最后一个 </svg> 后补回 ```，保护后续推导、引文与测验不被吞进代码块。
+    """
+    low = text.lower()
+    if not text or (
+        "```stepboard" not in low
+        and "```whiteboard" not in low
+        and "```svg" not in low
+    ):
+        return text, False
+
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    changed = False
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.rstrip("\r\n")
+        if _STEPBOARD_OPEN_RE.match(stripped):
+            block_lines = [line]
+            j = i + 1
+            closed_cleanly = False
+            stopped_at_new_fence = False
+            while j < n:
+                cur_ln = lines[j]
+                cur_s = cur_ln.rstrip("\r\n")
+                if _BARE_FENCE_CLOSE_RE.match(cur_s):
+                    block_lines.append(cur_ln)
+                    closed_cleanly = True
+                    j += 1
+                    break
+                if _ANY_FENCE_OPEN_RE.match(cur_s):
+                    stopped_at_new_fence = True
+                    break
+                block_lines.append(cur_ln)
+                j += 1
+
+            if closed_cleanly:
+                inner = "".join(block_lines[1:-1])
+                has_open_svg = bool(re.search(r"<svg\b", inner, re.I))
+                open_cnt = len(re.findall(r"<svg\b", inner, re.I))
+                close_cnt = len(re.findall(r"</svg\s*>", inner, re.I))
+                if has_open_svg and close_cnt < open_cnt:
+                    repaired = _repair_truncated_svg_fragment(inner)
+                    out.append(block_lines[0])
+                    out.append(repaired + "\n")
+                    out.append(block_lines[-1])
+                    changed = True
+                else:
+                    out.extend(block_lines)
+                i = j
+                continue
+
+            # 未闭合的 ```stepboard 围栏（到达 EOF 或撞到后续 ```quiz / ```python 等新围栏）
+            inner_full = "".join(block_lines[1:])
+            open_cnt = len(re.findall(r"<svg\b", inner_full, re.I))
+            close_cnt = len(re.findall(r"</svg\s*>", inner_full, re.I))
+            last_svg_close = None
+            for m_end in re.finditer(r"</svg\s*>", inner_full, re.I):
+                last_svg_close = m_end
+
+            if open_cnt > 0 and open_cnt > close_cnt:
+                # 最后一个 <svg>（包括 Way B 多帧白板第 2 帧）未闭合：整块修补并收口，绝不把半截 <svg> 漏进正文
+                repaired = _repair_truncated_svg_fragment(inner_full)
+                out.append(block_lines[0])
+                out.append(repaired + "\n```" + ("\n" if stopped_at_new_fence else ""))
+                changed = True
+            elif last_svg_close is not None:
+                svg_part = inner_full[: last_svg_close.end()].rstrip()
+                trailing_part = inner_full[last_svg_close.end():]
+                out.append(block_lines[0])
+                out.append(svg_part + "\n```\n")
+                if trailing_part:
+                    out.append(trailing_part.lstrip("\r\n"))
+                changed = True
+            else:
+                out.extend(block_lines)
+                out.append("\n```" + ("\n" if stopped_at_new_fence else ""))
+                changed = True
+            i = j
+            continue
+
+        # 跳过普通代码块，避免误匹配其内部的字面 ```stepboard 示例
+        if _ANY_FENCE_OPEN_RE.match(stripped):
+            out.append(line)
+            i += 1
+            while i < n:
+                out.append(lines[i])
+                if _BARE_FENCE_CLOSE_RE.match(lines[i].rstrip("\r\n")):
+                    i += 1
+                    break
+                i += 1
+            continue
+
+        out.append(line)
+        i += 1
+
+    return ("".join(out), changed) if changed else (text, False)
+
+
 def sanitize_learner_text(text: str, user_text: str = "") -> tuple[str, list[str]]:
-    """生成后零延迟清洗：移除审计腔、工单编号、空话与装饰符号噪声，完整保留代码块与公式。"""
+    """生成后零延迟清洗：先对未闭合分步白板执行收口保护，再移除审计腔、工单编号、空话与装饰符号噪声，完整保留代码块与公式。"""
     if not text:
         return "", []
+    text, sb_closed = close_unclosed_stepboard_blocks(text)
     allow_audit = _user_allows_audit(user_text)
     allow_sec = _user_allows_security(user_text)
     cleaned_cats: set[str] = set()
+    if sb_closed:
+        cleaned_cats.add("stepboard_autoclose")
 
     is_japanese = bool(re.search(r"[\u3040-\u30ff]", text))
 

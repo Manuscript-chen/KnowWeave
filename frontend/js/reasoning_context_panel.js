@@ -317,7 +317,11 @@ export function openReasoningAndContextPopover({
     const toolsSub = Number(bdRaw.tools_and_subagents || Math.round(m.breakdown.staticPrefix * 0.58));
     const dialogHist = Number(m.breakdown.historyTokens + m.breakdown.outputTokens);
     const memRag = Number(m.breakdown.memAndRag);
-    const skillsDag = Math.max(48, Number(bdRaw.skills_and_dag || 110));
+    const hasDagOrSkills =
+      Number(bdRaw.skills_and_dag || 0) > 0 ||
+      (st.logicChain?.nodes || []).some((n) => n.stage !== 'session_branch') ||
+      (st.pinnedSkills || []).length > 0;
+    const skillsDag = hasDagOrSkills ? Math.max(0, Number(bdRaw.skills_and_dag ?? 48)) : 0;
     const usedTotal = Math.max(m.usedTokens, sysPrompt + toolsSub + dialogHist + memRag + skillsDag);
     const win = winOverride || m.windowLimit;
     const totalPctNum = Math.min(100, (usedTotal / win) * 100);

@@ -88,6 +88,36 @@ export function normalizeCodeLang(raw = '') {
   return 'python';
 }
 
+export function inferCodeLangFromText(rawText = '') {
+  const txt = String(rawText || '');
+  if (/\bSELECT\b|\bFROM\b|\bSQL\b/i.test(txt)) return 'sql';
+  if (/\bC\+\+|vector<|std::/i.test(txt)) return 'cpp';
+  if (/\b#include\b|\bC语言|指针|缓冲区|环形缓冲|STM32|GPIO|单片机/i.test(txt)) return 'c';
+  if (/\bJavaScript|\bJS\b|Node\.js|网页脚本|闭包|Promise|const\s+\w+\s*=/i.test(txt)) return 'javascript';
+  return 'python';
+}
+
+export function defaultStarterCodeForLang(lang = 'python', { forInline = false } = {}) {
+  const norm = normalizeCodeLang(lang);
+  if (norm === 'javascript') {
+    return '// 轻量 JS 隔离沙箱练习：可修改下方代码并直接运行\nfunction solve(nums) {\n  return nums.reduce((acc, x) => acc + x, 0);\n}\nconsole.log("输出:", solve([1, 2, 3, 4]));\n';
+  }
+  if (norm === 'sql') {
+    return forInline
+      ? '-- SQL 随堂练习（内置 students / courses / scores 示例表）\nSELECT s.name, ROUND(AVG(sc.score), 1) AS avg_score\nFROM students s JOIN scores sc ON s.id = sc.student_id\nGROUP BY s.id ORDER BY avg_score DESC;\n'
+      : '-- 在此编写 SQL 查询并运行验证\nSELECT 1;\n';
+  }
+  if (norm === 'cpp') {
+    return '#include <iostream>\n#include <vector>\nusing namespace std;\n\nint main() {\n    vector<int> nums = {2, 7, 11, 15};\n    cout << "size = " << nums.size() << "\\n";\n    return 0;\n}\n';
+  }
+  if (norm === 'c') {
+    return '#include <stdio.h>\n\nint main(void) {\n    int a = 3, b = 4;\n    printf("sum = %d\\n", a + b);\n    return 0;\n}\n';
+  }
+  return forInline
+    ? '# 随堂代码练习：可直接修改并运行检验\ndef solve(nums):\n    return sorted(nums)\n\nprint("输出:", solve([5, 2, 8, 1]))\n'
+    : '# TODO: 根据上方题面编写并运行你的解答代码\ndef solve():\n    pass\n\nif __name__ == "__main__":\n    solve()\n';
+}
+
 export function buildExercisePath(title = '', lang = 'python', id = '') {
   const normLang = normalizeCodeLang(lang);
   const ext = LANG_EXT_MAP[normLang] || '.py';
@@ -117,23 +147,11 @@ export async function loadQuestionBankCodeExercises() {
       for (const q of qs.slice(0, 8)) {
         const stem = String(q.stem || '').trim();
         if (!stem || !codeRe.test(`${stem} ${s.name || ''}`)) continue;
-        const lang = /\bSELECT\b|\bFROM\b|\bSQL\b/i.test(stem)
-          ? 'sql'
-          : /\b#include\b|指针|缓冲区|STM32|GPIO|C语言/i.test(stem)
-          ? 'c'
-          : /\bC\+\+|vector<|std::/i.test(stem)
-          ? 'cpp'
-          : /\bJavaScript|Node\.js|const\s+\w+\s*=/i.test(stem)
-          ? 'javascript'
-          : 'python';
+        const lang = inferCodeLangFromText(stem);
         const codeMatch = stem.match(/```([a-zA-Z0-9+#-]*)\s*\n([\s\S]*?)```/);
         const starterCode = codeMatch
           ? codeMatch[2].trim() + '\n'
-          : lang === 'sql'
-          ? '-- 在此编写 SQL 查询并运行验证\nSELECT 1;\n'
-          : lang === 'c'
-          ? '#include <stdio.h>\nint main(void) {\n    // TODO: 按题面要求实现代码\n    return 0;\n}\n'
-          : '# TODO: 根据上方题面编写并运行你的解答代码\ndef solve():\n    pass\n\nif __name__ == "__main__":\n    solve()\n';
+          : defaultStarterCodeForLang(lang);
         out.push({
           id: `bank:${q.id}`,
           title: (q.concept || s.name || '题库代码练习').slice(0, 26),
@@ -174,17 +192,7 @@ export function detectCodePracticeNeed(assistantText = '', userText = '', sessio
   if (!hasPracticeTrigger) return null;
 
   // 提取题面段落
-  const lang = codeBlock?.[1]
-    ? normalizeCodeLang(codeBlock[1])
-    : /\bSQL\b|\bSELECT\b/i.test(`${ai} ${userText}`)
-    ? 'sql'
-    : /\bC\+\+|std::/i.test(`${ai} ${userText}`)
-    ? 'cpp'
-    : /\bC语言|单片机|STM32|环形缓冲|指针/i.test(`${ai} ${userText}`)
-    ? 'c'
-    : /\bJavaScript|JS\b/i.test(`${ai} ${userText}`)
-    ? 'javascript'
-    : 'python';
+  const lang = codeBlock?.[1] ? normalizeCodeLang(codeBlock[1]) : inferCodeLangFromText(`${ai} ${userText}`);
 
   const headingMatch = ai.match(/(?:^|\n)#{1,4}\s*([^\n]{3,36})/);
   const triggerLine = ai
@@ -206,13 +214,7 @@ export function detectCodePracticeNeed(assistantText = '', userText = '', sessio
     .trim();
   const stem = (triggerLine && plainBody.length > 260 ? `${triggerLine}\n${plainBody.slice(0, 240)}` : plainBody.slice(0, 320)).trim();
 
-  const starterCode = codeBlock?.[2]
-    ? `${codeBlock[2].trim()}\n`
-    : lang === 'sql'
-    ? '-- 根据当前讲解节点完成 SQL 练习\nSELECT 1;\n'
-    : lang === 'c'
-    ? '#include <stdio.h>\nint main(void) {\n    // TODO: 按当前讲解步骤实现代码\n    return 0;\n}\n'
-    : '# TODO: 按当前讲解节点编写实现并点击运行检验\ndef solve():\n    pass\n\nif __name__ == "__main__":\n    solve()\n';
+  const starterCode = codeBlock?.[2] ? `${codeBlock[2].trim()}\n` : defaultStarterCodeForLang(lang);
 
   return {
     id: `chat-ex-${Date.now().toString(36)}`,
@@ -227,5 +229,76 @@ export function detectCodePracticeNeed(assistantText = '', userText = '', sessio
     stdin: '',
     autoTriggered: true,
     triggerReason: triggerLine ? triggerLine.slice(0, 36) : '对话进入写码练习节点',
+  };
+}
+
+/**
+ * 识别编程相关对话回复，供消息流内原地挂出可折叠展开的代码练习卡：
+ * - 命中显式代码练习引导、含可运行代码围栏（JS/Python/C++/C/SQL/Java/Go/Rust），或用户明确问及编程实现时返回练习卡结构；
+ * - 日常闲聊或纯非编程学科问答返回 null，不打扰消息流。
+ */
+export function detectInlineCodeCard(assistantText = '', userText = '', sessionTitle = '') {
+  const ai = String(assistantText || '').trim();
+  if (!ai || ai.length < 18) return null;
+
+  const explicit = detectCodePracticeNeed(ai, userText, sessionTitle);
+  if (explicit) {
+    return {
+      ...explicit,
+      isLightweightWeb: explicit.lang === 'javascript',
+    };
+  }
+
+  const fenceRe = /```(python|py|cpp|c\+\+|c|java|javascript|js|typescript|ts|sql|go|rust)[ \t]*\r?\n([\s\S]*?)```/gi;
+  let lastFence = null;
+  let m;
+  while ((m = fenceRe.exec(ai)) !== null) {
+    const body = String(m[2] || '').trim();
+    if (body.length >= 8) {
+      lastFence = { rawLang: m[1], body };
+    }
+  }
+
+  const combinedQuery = `${userText || ''} ${sessionTitle || ''}`;
+  const isProgrammingIntent =
+    /(?:写(?:一段|个)?代码|编程|代码练习|函数实现|算法实现|写一个.*(?:函数|脚本|查询|程序)|javascript|\bjs\b|python|c\+\+|c语言|sql查询|环形缓冲|数据结构代码|排错|debug)/i.test(
+      combinedQuery
+    );
+
+  if (!lastFence && !isProgrammingIntent) return null;
+
+  const lang = lastFence ? normalizeCodeLang(lastFence.rawLang) : inferCodeLangFromText(`${ai} ${combinedQuery}`);
+
+  const headingMatch = ai.match(/(?:^|\n)#{1,4}\s*([^\n]{2,36})/);
+  const cleanTitle = (headingMatch?.[1] || sessionTitle || '随堂代码练习')
+    .replace(/[*`#「」]+/g, '')
+    .trim()
+    .slice(0, 28);
+
+  const starterCode = lastFence ? `${lastFence.body}\n` : defaultStarterCodeForLang(lang, { forInline: true });
+  const plainSummary = ai
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/^[#>*\-\s]+/gm, '')
+    .replace(/[*`]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140);
+
+  return {
+    id: `inline-ex-${lang}-${cleanTitle.slice(0, 12)}`,
+    title: cleanTitle || '随堂代码练习',
+    subject: '消息流随堂写码',
+    lang,
+    path: buildExercisePath(cleanTitle, lang, `inline_${lang}`),
+    stem: plainSummary || '点开后可直接改写代码并实跑验证，也可点击「请 AI 逐行批改」获取诊断反馈。',
+    ioExample: '',
+    hint:
+      lang === 'javascript'
+        ? 'JavaScript 可在浏览器隔离沙箱（sandbox iframe）内直接安全运行，无需连接电脑。'
+        : '电脑端或已配对连电脑的手机可直接安全运行；未连电脑时可切换 JS 隔离沙箱试跑或点「请 AI 逐行批改」。',
+    starterCode,
+    stdin: '',
+    isLightweightWeb: lang === 'javascript',
+    autoTriggered: true,
   };
 }

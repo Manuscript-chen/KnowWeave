@@ -1422,7 +1422,7 @@ function retrieveLocalStudyContext(query, kbIds = []) {
         ? `(${idx + 1}) ${c.kind}「${c.title}」：${c.excerpt}`
         : `(${idx + 1}) ${c.kind}《${c.title}》：${c.excerpt}`
     ),
-    sources: top.map((c) => ({ title: c.title, ref: c.ref, kind: c.kind })),
+    sources: top.map((c, idx) => ({ n: idx + 1, title: c.title, ref: c.ref, kind: c.kind, text: c.excerpt })),
   };
 }
 
@@ -1437,7 +1437,7 @@ export const DIRECT_BUILTIN_SKILLS = [
     instructions:
       '你是白板可视化教学导师。目标不是把文字装进几个方框，而是帮学习者在脑子里搭起能自己往下推的心智模型：有哪几样东西、怎么连、背后哪条规律。\n' +
       '1) 动笔前先想清：缺哪块/错哪块 → 最少对象+核心规律+全部真术语与大白话 → 模型真实形态（剖面、流线、环形时钟、内存槽、水位差、前后状态并排或对话气泡，严禁把句子装进一排干巴巴的方框）→ 推一步「所以，如果……就会……」→ 若有 <visual_continuity> 沿用同一套画面叠加。\n' +
-      '2) 文图严格分工（正文不超过 4 句，同一件事绝不讲两遍）：图前 1–2 句直给核心规律与答案（真术语加粗配大白话）；中间放 ```stepboard 代码围栏（前 3 行 title: / alt: / steps: ，第 4 行起直接输出原始 <svg ...>...</svg>，绝不包 JSON）；图后可选 1 句因果收尾。\n' +
+      '2) 文图协同与多能力并存（无正文句数截断限制，绝不屏蔽其他已选技能）：先点明核心直觉，中间放闭合完整的 ```stepboard 代码围栏（前 3 行 title: / alt: / steps: ，第 4 行起直接输出原始 <svg ...>...</svg>，绝不包 JSON，并以独立行 ``` 闭合），白板下方完整展开多段深度来龙去脉推导、公式演算、[n] 资料引用以及同期勾选的随堂测验/代码练习等全部协同技能。\n' +
       '3) 分步边讲边画（有先后过程或 >=4 样东西时用，3–7 页，一页一个变化，不写“第1步”编号）：\n' +
       '   - 方式 A（默认首选 · 单图累积叠加，翻到终页即为完整全图）：viewBox="0 0 650 高"（高 420–560，中间留 x:330..380 隔离带，不要画覆盖整画布的底色大矩形）。累积铁律：第 1 步主体不写 data-step，第 N 步（N>=2）主体一律写 data-step="N" 一直保留到终页（严禁把整步主体全写成 1-1/2-2/3-3 导致前面变空）；data-step="N-N" 仅用于当步亮黄聚光圈（fill="none" stroke="var(--marker)"），仅在确被后步原位覆盖的旧局部标注上才写 data-step="1-(N-1)"。左区 x:16..330 各步错开行区、每步 1–2 短标签，右区 x:380..635 排 <g data-say="N">（2–4 行自然句，字号 15，每行 <=14 字用 <tspan x="380" dy="22"> 换行，真术语内联 <tspan font-weight="bold"> 加粗）。\n' +
       '   - 方式 B（仅前后几何彻底重排时选用，严格控制在 2–3 帧）：在同一 ```stepboard 内按顺序写 2–3 个精简独立 <svg viewBox="0 0 650 360">...</svg>（总字数控制在 7KB 内确保完整闭合 ```）。单页原理图省略 data-step/data-say 用 viewBox="0 0 720 高"，各区块预留清晰空白不压字。\n' +
@@ -1445,13 +1445,13 @@ export const DIRECT_BUILTIN_SKILLS = [
       '5) 若为学习者「复述检验」：先 1–2 句指出对错，再画两张同布局单页 ```stepboard：第一张 title: 你讲的模型（讲错处 --r-contrast 红标+对的说法，漏掉的画虚线空框写“这里没讲到：……”），第二张 title: 完整模型名（同摆法，改动处 --marker 亮黄点亮）。',
     instructions_en:
       'Visual Whiteboard Tutor (mental-model-first, never boxes-in-a-row):\n' +
-      '1) Keep prose outside the diagram <= 4 sentences total (1-2 sentences giving the core principle directly before the diagram + optional 1-sentence "So if..., then..." takeaway after; never repeat the steps in prose).\n' +
+      '1) Narrative Synergy (NO prose sentence cap and NO mutual exclusion with other skills): let the diagram carry spatial structure and step-by-step evolution, while keeping full multi-paragraph causal derivations, LaTeX formulas, [n] citations from sources, and any co-enabled skills (quiz, code, math, research) intact in the same reply.\n' +
       '2) Use a ```stepboard fence with 3 header lines (`title:`, `alt:` describing the visual metaphor for continuity, `steps:` pipe-separated) followed directly by raw `<svg viewBox="0 0 600 H">` (H = 380..540, NEVER wrap in JSON).\n' +
       '3) Left-Draw + Right-Narrate (3-7 steps, one meaningful change per step): left area x:16..336 draws the real spatial mechanism (cross-sections, curved flows, rings, grids, speech bubbles — NO generic row of text boxes); right area x:356..588 stacks `<g data-say="N">` 2-4 wrapped lines (`<tspan x="356" dy="22">`, font-size 15, bold real terms). Highlight each step\'s new focus with a single-step yellow spotlight ring (`data-step="N-N" fill="none" stroke="var(--marker)" stroke-width="2.8"`). For simple static relations (<=3 objects), omit data-step/data-say and use `viewBox="0 0 720 H"`.\n' +
       '4) Use semantic CSS vars only: `--ink`, `--ink-2`, `--ink-3`, `--rule`, `--sheet`, `--paper`, `--code-bg`, `--accent`, `--accent-soft`, `--marker`, `--ok`, `--ok-soft`, `--r-causes`, `--r-contrast`. No script/style/foreignObject/external URLs. On visual retell checks, draw 2 same-layout diagrams: "Your Model" (red `--r-contrast` corrections + dashed gap boxes) and the corrected model (yellow `--marker` updates).',
     instructions_ja:
       'ステップ白板チューター（頭の中に仕組みのモデルを描く・単なる四角の羅列は禁止）：\n' +
-      '1) 本文は合計4文以内（図の前に核心法則を1〜2文、図の後に「したがって〜なら〜」を任意で1文。図のステップを本文で繰り返さない）。\n' +
+      '1) 図解と本文の協奏（本文の文字数・文数制限なし、他スキルとの排他なし）：図解で空間構造と段階変化を示しつつ、本文では詳細な導出・数式・[n] 出典・併用スキル（確認問題やコード演習）を省略せず最後まで丁寧に展開する。\n' +
       '2) ```stepboard フェンスの先頭3行に `title:` / `alt:` / `steps:` を書き、続けて生の `<svg viewBox="0 0 600 H">`（H=380〜540、JSON で包まない）を出力する。\n' +
       '3) 左図右解説（3〜7ステップ・1ページ1変化）：左(x:16..336)に断面・流れ・環・メモリ格子など実態のある図を描き、右(x:356..588)に `<g data-say="N">` で自然な文（font-size 15、`<tspan x="356" dy="22">` 改行、専門用語は太字）を上から並べる。各ステップの新変化には `data-step="N-N"` の黄枠 `stroke="var(--marker)"` を付ける。静的図は `data-step` なしで `viewBox="0 0 720 H"`。\n' +
       '4) 色は `--ink`/`--ink-2`/`--ink-3`/`--rule`/`--sheet`/`--paper`/`--accent`/`--accent-soft`/`--marker`/`--ok`/`--r-causes`/`--r-contrast` を使用。script/style/foreignObject 禁止。復唱チェック時は「あなたのモデル」（赤で誤り・破線枠で抜け）と「修正モデル」（黄で修正点）の2枚を同配置で描く。',
@@ -1836,6 +1836,109 @@ export async function testDirectModelConnection(modelEntry, rawApiKeyOverride = 
   }
 }
 
+function closeUnclosedStepboardBlocksDirect(text = '') {
+  const src = String(text || '');
+  const low = src.toLowerCase();
+  if (!src || (!low.includes('```stepboard') && !low.includes('```whiteboard') && !low.includes('```svg'))) {
+    return src;
+  }
+  const openRe = /^[ \t]{0,3}```(stepboard|whiteboard|svg)[ \t]*$/i;
+  const anyOpenRe = /^[ \t]{0,3}```([a-zA-Z0-9_+#.-]+)[ \t]*$/;
+  const closeRe = /^[ \t]{0,3}```[ \t]*$/;
+  const containerTags = new Set(['svg', 'g', 'text', 'tspan', 'defs', 'marker', 'clippath', 'lineargradient', 'radialgradient', 'pattern', 'mask', 'symbol']);
+  const repairSvg = (frag) => {
+    const cOpen = frag.lastIndexOf('<!--');
+    const cClose = frag.lastIndexOf('-->');
+    let body = cOpen > cClose ? frag.slice(0, cOpen) : frag;
+    const lt = body.lastIndexOf('<');
+    const gt = body.lastIndexOf('>');
+    if (lt > gt) body = body.slice(0, lt);
+    body = body.trimEnd();
+    const stack = [];
+    const tokRe = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^>]*?)(\/?)>/g;
+    let m;
+    while ((m = tokRe.exec(body)) !== null) {
+      const isClose = Boolean(m[1]);
+      const rawTag = m[2];
+      const tagLow = rawTag.toLowerCase();
+      const selfClose = Boolean(m[4]);
+      if (!containerTags.has(tagLow)) continue;
+      if (isClose) {
+        for (let k = stack.length - 1; k >= 0; k--) {
+          if (stack[k].toLowerCase() === tagLow) {
+            stack.splice(k);
+            break;
+          }
+        }
+      } else if (!selfClose) {
+        stack.push(rawTag);
+      }
+    }
+    const closing = stack.reverse().map((tag) => `</${tag}>`).join('');
+    return closing ? `${body}\n${closing}` : body;
+  };
+
+  const lines = src.split(/(?<=\n)/);
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const stripped = line.replace(/\r?\n$/, '');
+    if (openRe.test(stripped)) {
+      const blk = [line];
+      let j = i + 1;
+      let closedCleanly = false;
+      let stoppedAtNewFence = false;
+      while (j < lines.length) {
+        const cur = lines[j];
+        const curS = cur.replace(/\r?\n$/, '');
+        if (closeRe.test(curS)) {
+          blk.push(cur);
+          closedCleanly = true;
+          j++;
+          break;
+        }
+        if (anyOpenRe.test(curS)) {
+          stoppedAtNewFence = true;
+          break;
+        }
+        blk.push(cur);
+        j++;
+      }
+      if (closedCleanly) {
+        const inner = blk.slice(1, -1).join('');
+        const openCnt = (inner.match(/<svg\b/gi) || []).length;
+        const closeCnt = (inner.match(/<\/svg\s*>/gi) || []).length;
+        if (openCnt > closeCnt) {
+          out.push(blk[0], `${repairSvg(inner)}\n`, blk[blk.length - 1]);
+        } else {
+          out.push(...blk);
+        }
+      } else {
+        const innerFull = blk.slice(1).join('');
+        const openCnt = (innerFull.match(/<svg\b/gi) || []).length;
+        const closeCnt = (innerFull.match(/<\/svg\s*>/gi) || []).length;
+        const lastEndMatch = Array.from(innerFull.matchAll(/<\/svg\s*>/gi)).pop();
+        if (openCnt > 0 && openCnt > closeCnt) {
+          out.push(blk[0], `${repairSvg(innerFull)}\n\`\`\`${stoppedAtNewFence ? '\n' : ''}`);
+        } else if (lastEndMatch) {
+          const cutIdx = lastEndMatch.index + lastEndMatch[0].length;
+          const svgPart = innerFull.slice(0, cutIdx).trimEnd();
+          const tail = innerFull.slice(cutIdx).replace(/^[\r\n]+/, '');
+          out.push(blk[0], `${svgPart}\n\`\`\`\n`, tail);
+        } else {
+          out.push(...blk, `\n\`\`\`${stoppedAtNewFence ? '\n' : ''}`);
+        }
+      }
+      i = j;
+      continue;
+    }
+    out.push(line);
+    i++;
+  }
+  return out.join('');
+}
+
 export async function streamDirectChatTurn({
   session,
   historyMessages = [],
@@ -1992,7 +2095,7 @@ export async function streamDirectChatTurn({
       body: JSON.stringify({
         model: modelEntry.model,
         system: [{ type: 'text', text: sysPrompt, cache_control: { type: 'ephemeral' } }],
-        max_tokens: visualActive ? 12288 : 4096,
+        max_tokens: visualActive ? (activeSkills.length > 1 || rag.sources.length > 0 ? 20480 : 16384) : 4096,
         stream: true,
         messages: [...cleanHist, { role: 'user', content: userBlocks }],
       }),
@@ -2206,6 +2309,13 @@ export async function streamDirectChatTurn({
 
   if (thinkingOpened) {
     onEvent?.('text', { delta: '</think>\n\n' });
+  }
+
+  // 未闭合分步白板 SVG 收口保护（防手机直连模型截断吞掉后续推导或渲染坏块）
+  const repairedAnswer = closeUnclosedStepboardBlocksDirect(fullAnswer);
+  if (repairedAnswer !== fullAnswer) {
+    fullAnswer = repairedAnswer;
+    onEvent?.('text_replace', { text: fullAnswer });
   }
 
   const combinedAssistant = reasoningBuf ? `<think>${reasoningBuf}</think>\n\n${fullAnswer}` : fullAnswer;

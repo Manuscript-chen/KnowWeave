@@ -867,6 +867,153 @@ def _mock_compact(req) -> str:
     return "\n".join(lines)[:700]
 
 
+def _mock_chat(req) -> str:
+    """离线模拟对话协奏：完整支持分步白板 + 深度多段推导 + RAG [1] 引用 + 协同技能（随堂测验/代码题），同时保持日常闲聊自然无伪教学套话。"""
+    from ..providers import mock as _mock_mod
+
+    user = _mock_mod._last_user(req)
+    sys_full = req.full_system() or ""
+    all_ctx = sys_full + "\n" + "\n".join(m.content or "" for m in req.messages if m.role == "user")
+    has_sources = bool(re.search(r"<sources>\s*\S[\s\S]*?</sources>", all_ctx))
+    topic = _mock_mod.extract_mock_topic(user, "当前问题")
+
+    visual_pinned = bool(re.search(r"(?:已启用技能|置顶技能|触发技能)：[^\n]*分步白板", sys_full))
+    visual_requested = bool(visual_pinned or re.search(r"白板|边讲边画|分步图|画图|stepboard|图解", user, re.I))
+    quiz_active = bool(
+        re.search(r"(?:已启用技能|置顶技能|触发技能)：[^\n]*(?:出题|错题核对|考研)", sys_full)
+        or re.search(r"随堂练习|出(?:一道|个)?题|测验|小测|变式题|quiz", user, re.I)
+    )
+    code_active = bool(
+        re.search(r"(?:已启用技能|置顶技能|触发技能)：[^\n]*代码", sys_full)
+        or re.search(r"写(?:一段|个)?代码|编程|javascript|js\b|python|c\+\+|环(?:形)?缓冲|实现.*函数|代码练习|算法代码|sql", user, re.I)
+    )
+
+    # 复述检验保留双图对比逻辑
+    if visual_requested and re.search(r"复述检验|你讲的模型|用自己的话复述", user):
+        base_txt, _ = _mock_mod._default_reply(req)
+        return base_txt
+
+    if visual_requested:
+        base_txt, _ = _mock_mod._default_reply(req)
+        cite = "[1]" if has_sources else ""
+        is_twos_comp = bool(re.search(r"补码|256|二进制|溢出|有符号", f"{user} {topic}"))
+        # 在闭合的分步白板下方补足多段深度推导正文、公式、参考来源引文与协同技能产出（随用户真实主题自适应）
+        if is_twos_comp:
+            deep_sections = [
+                (
+                    f"### 深入推导：为什么「{topic}」在有限空间里成立\n\n"
+                    f"先从底层公理与约束出发{cite}：在固定位宽 $n$ 的有符号整数体系中，所有状态构成一个有限封闭同余环，"
+                    "任何减法都不需要单独增加一套减法硬件，而是可以映射到正向循环中的唯一加法逆元。\n\n"
+                    "以 8 位模 $2^8 = 256$ 同余环为例，减法运算满足关键恒等式：\n\n"
+                    "$$a - b \\equiv a + (256 - b) \\pmod{256}$$\n\n"
+                    f"这一关系说明硬件只需保留一套统一加法器电路，就能同时完成加减两类运算{cite}。同时最高位被赋予负权 $-128$，"
+                    "使得位模式 `1000 0000` 唯一对应 $-128$，从而消除了正零与负零的双重编码浪费。\n\n"
+                    "### 边界检验与常见易错点\n\n"
+                    "检验一个机制是否真正掌握，最直接的方法是代入极值边界：当有符号数 `127`（`0111 1111`）再加 `1` 时，"
+                    "进位推动结果落到 `1000 0000` 即 `-128`，这就是硬件上典型的有符号溢出回绕；在编写底层算法或嵌入式寄存器计算时，"
+                    "必须区分无符号模回绕与有符号溢出，避免隐式截断导致的逻辑错误。"
+                )
+            ]
+            quiz_obj = {
+                "question": "在 8 位补码表示体系中，位模式 `1000 0000` 唯一对应的十进制数值是？",
+                "options": ["-128", "-127", "-0", "128"],
+                "answer": 0,
+                "explanation": "8 位补码最高位带负权 -128，其余位为 0，因此 `1000 0000` 唯一表示 -128，不存在负零。",
+                "concept": topic,
+            }
+            code_snippet = (
+                "你也可以在下方直接展开代码练习卡动手验证 8 位补码转换：\n\n"
+                "```javascript\n"
+                "function toInt8(n) {\n"
+                "  const masked = n & 0xff;\n"
+                "  return masked >= 128 ? masked - 256 : masked;\n"
+                "}\n"
+                "console.log('127 + 1 =>', toInt8(127 + 1));\n"
+                "```"
+            )
+        else:
+            deep_sections = [
+                (
+                    f"### 深入推导：「{topic}」的核心因果链\n\n"
+                    f"先明确「{topic}」成立的前提假设与核心不变量{cite}：把白板中的关键状态节点逐一落成可检验的量化关系，"
+                    "才能看清为什么每一步变换都不会丢失核心信息。\n\n"
+                    "将输入状态记为 $x$、变换算子记为 $T$，稳态或收敛条件要求每一步误差项满足递减约束：\n\n"
+                    "$$\\|T(x_{k+1}) - x^*\\| < \\|T(x_k) - x^*\\|$$\n\n"
+                    f"结合参考资料的边界说明{cite}，当参数或输入规模跨越临界阈值时，原本成立的近似会迅速放大偏差，"
+                    "因此理解推导过程时必须同时记清适用范围与反例触发条件。\n\n"
+                    "### 边界检验与常见易错点\n\n"
+                    f"把「{topic}」代入一个最小极端样本手算一遍，最容易暴露隐含前提：不要只背最终结论，"
+                    "要核对每一步推导是否依赖线性性、单调性或边界连续性，这样遇到变式题才能一眼定位突破口。"
+                )
+            ]
+            quiz_obj = {
+                "question": f"在推导「{topic}」时，哪一项最能帮助你在考场上第一时间避免结论误用？",
+                "options": [
+                    "核对前提假设、适用范围并代入极值边界反例验证",
+                    "只记忆最终公式结果而跳过中间假设条件",
+                    "忽略边界条件直接套用默认近似",
+                    "把不同定义域下的结论直接拼接使用",
+                ],
+                "answer": 0,
+                "explanation": f"掌握「{topic}」的关键是同时明确前提条件与边界反例，避免超范围误用。",
+                "concept": topic,
+            }
+            code_snippet = (
+                f"你也可以在下方直接展开代码练习卡，用最小样本数值验证「{topic}」的边界变化：\n\n"
+                "```javascript\n"
+                "const samples = [1, 2, 4, 8];\n"
+                "console.log('边界演进:', samples.map((x) => x * 2));\n"
+                "```"
+            )
+        if quiz_active:
+            deep_sections.append("下面用一道随堂练习检验刚才的推导边界：\n\n```quiz\n" + json.dumps(quiz_obj, ensure_ascii=False) + "\n```")
+        if code_active:
+            deep_sections.append(code_snippet)
+        return base_txt.rstrip() + "\n\n" + "\n\n".join(deep_sections)
+
+    # 编程/代码问题：返回清晰原理解析 + 可在消息流原地展开运行的代码示例
+    if code_active and not re.search(r"搜索|查找|笔记里|找一下", user):
+        cite = "[1]" if has_sources else ""
+        if re.search(r"python|py\b", user, re.I) and not re.search(r"javascript|js\b|网页|脚本", user, re.I):
+            return (
+                f"围绕「{topic}」的 Python 实现思路如下{cite}：先明确边界条件，再用清晰的数据结构保持时间与空间复杂度可控。\n\n"
+                "```python\n"
+                "def two_sum(nums, target):\n"
+                "    seen = {}\n"
+                "    for i, x in enumerate(nums):\n"
+                "        if target - x in seen:\n"
+                "            return [seen[target - x], i]\n"
+                "        seen[x] = i\n"
+                "    return []\n\n"
+                "print(two_sum([2, 7, 11, 15], 9))\n"
+                "```\n\n"
+                "你可以点开下方随堂代码练习卡修改测试用例并直接运行验证。"
+            )
+        return (
+            f"围绕「{topic}」的轻量 JavaScript 实现如下{cite}：可以在下方直接展开随堂代码练习卡改写并在隔离沙箱内实跑验证。\n\n"
+            "```javascript\n"
+            "function sumEvenSquares(nums) {\n"
+            "  return nums.filter((x) => x % 2 === 0).reduce((acc, x) => acc + x * x, 0);\n"
+            "}\n"
+            "console.log('结果:', sumEvenSquares([1, 2, 3, 4, 6]));\n"
+            "```\n\n"
+            "动手试试：修改输入数组或把过滤条件改成奇数平方和，再点运行查看隔离沙箱输出。"
+        )
+
+    # 纯日常闲聊/问候：自然对话，不套用三段式课程模板
+    clean_u = re.sub(r"[\s，,。！!？?~～、]+", "", user or "")
+    if len(clean_u) <= 28 and re.search(
+        r"^(?:你好|您好|嗨|哈喽|早上好|中午好|下午好|晚上好|晚安|在吗|谢谢|感谢|辛苦了|再见|拜拜|今天天气|好累|吃饭|随便聊聊|hello|hi|hey|thanks|goodmorning|goodnight)",
+        clean_u,
+        re.I,
+    ) and not re.search(r"原理|推导|证明|算法|公式|代码|笔记|题目|复习|概念|定理|函数|补码", clean_u):
+        return "你好！今天状态怎么样？有什么想聊的日常话题，或者待会儿想一起看哪门课的内容，随时告诉我。"
+
+    base_txt, _ = _mock_mod._default_reply(req)
+    return base_txt
+
+
+register_mock("chat", _mock_chat)
 register_mock("tutor", _mock_tutor)
 register_mock("feynman", _mock_feynman)
 register_mock("quiz", _mock_quiz)
@@ -1494,25 +1641,38 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         visual_active = any(s.get("id") == "visual" for s in (active or [])) or (
             mode == "feynman" and any(k in (query or "") for k in ("讲完了", "复述", "检验", "对比"))
         )
+        has_co_skills = any(s.get("id") != "visual" for s in (active or []))
+        has_rag_sources = bool(ctx.sources)
         if visual_active:
-            # 分步白板需要精确规划空间坐标、多行中文换行与语义配色：
-            # 若学习者未手动关闭思考，自动提升至 medium（6144 思考预算）；同时为“思考 + 完整 SVG 正文”预留充裕总输出上限（>=16384），避免末尾被截断
+            # 分步白板多能力协奏（ADR 0006）：
+            # 若学习者未手动关闭思考，自动提升至 medium；同时为“思考 + 闭合 SVG + 多段深度正文 + 引文 + 协同技能”预留充裕输出上限，避免末尾截断
             cur_eff = (eff_reasoning_effort or "").strip().lower()
             if cur_eff in ("", "minimal", "low"):
                 eff_reasoning_effort = "medium"
-            if not eff_max_output or eff_max_output < 16384:
-                eff_max_output = 16384
+            min_headroom = 20480 if (has_co_skills or has_rag_sources) else 16384
+            if not eff_max_output or eff_max_output < min_headroom:
+                eff_max_output = min_headroom
 
         turn_skills_block = ""
         if active:
             pinned_set = set(skills or [])
             sk_lines: list[str] = []
             for s in active:
+                raw_instr = str(s.get("instructions") or "")
+                # 兜底清理旧库自定义残留的“正文不超过 4 句”截断锁，保障 ADR 0006 文图协奏
+                if s.get("id") == "visual":
+                    raw_instr = re.sub(r"（?正文不超过\s*4\s*句[^）\n]*）?", "（文图协同，无正文句数截断限制）", raw_instr)
                 if s.get("id") in pinned_set:
-                    sk_lines.append(f"### 已启用技能：{s['name']}\n{s['instructions']}")
+                    sk_lines.append(f"### 已启用技能：{s['name']}\n{raw_instr}")
                 elif protocol_mode == "baseline_a":
-                    sk_lines.append(f"### 触发技能：{s['name']}\n{s['instructions']}")
+                    sk_lines.append(f"### 触发技能：{s['name']}\n{raw_instr}")
             if visual_active:
+                sk_lines.append(
+                    "<stepboard_synergy>\n"
+                    "多能力协奏要求：分步白板（```stepboard）与深度推导正文、参考资料引用（[n]）及本轮同期勾选的其它技能必须同时完整输出，互不覆盖；"
+                    "严禁将正文压缩至 4 句或屏蔽随堂测验/代码练习。请先完整闭合 ```stepboard 内的 </svg> 与收尾 ```，再顺畅展开多段深度推导与协同内容。\n"
+                    "</stepboard_synergy>"
+                )
                 # 画面延续性：提取本会话最近画过的 3 张白板的 title 与 alt，帮助下轮在同一套视觉场景上自然叠加
                 prev_visuals: list[str] = []
                 for hm in reversed(history):
@@ -1526,7 +1686,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                         a_s = am.group(1).strip() if am else ""
                         if t_s or a_s:
                             prev_visuals.append(f"- {t_s or '前序白板'}：{a_s}" if a_s else f"- {t_s}")
-                    for m_dh in re.finditer(r"\[原分步白板图解已折叠[：:]\s*([^\]]+)\]", hm.content):
+                    for m_dh in re.finditer(r"\[(?:原分步白板图解已折叠|已展示分步白板图)[：:]\s*([^\]]+)\]", hm.content):
                         prev_visuals.append(f"- {m_dh.group(1).strip()}")
                     if len(prev_visuals) >= 3:
                         break
@@ -1540,7 +1700,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             if sk_lines:
                 turn_skills_block = (
                     "<turn_skills>\n"
-                    "用户本轮已启用以下专项技能，请直接严格按规则执行（无需重复调用 `load_skill`）：\n\n"
+                    "用户本轮已启用以下专项技能，请直接严格按规则执行（无需重复调用 `load_skill`，多技能同时协同生效）：\n\n"
                     + "\n\n".join(sk_lines)
                     + "\n</turn_skills>\n\n"
                 )
@@ -2031,6 +2191,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             "frozen_prefix_reused": bool(((ctx.report or {}).get("frozen_prefix") or {}).get("reused")),
             "window_limit": window_limit,
             "context_budget": budget_limit,
+            "max_output_headroom": eff_max_output or 0,
             "reasoning_effort": eff_reasoning_effort or "default",
             "breakdown": {
                 "static_prefix": static_tokens,

@@ -42,7 +42,7 @@ BLOCK_SPEC = """## 排版与交互组件规范
 ```
   （fn 为 JavaScript 数学表达式，可用 sin cos tan exp log sqrt abs pow PI E 及参数名，sum(k, 1, n, 表达式) 表示求和）
   - 流程图 / 概念图：` ```mermaid ` 换行写图定义再以 ` ``` ` 闭合。
-  - 分步白板图解组件（讲有先后顺序的机制、推导或对比模型时优先选用；**直接写原始 SVG，严禁包在 JSON 里以免引号转义出错**；文图分工不重复讲两遍，真术语配一句大白话）：
+  - 分步白板图解组件（讲有先后顺序的机制、推导或对比模型时优先选用；**直接写原始 SVG，严禁包在 JSON 里以免引号转义出错**；白板专注空间结构与步骤演化，下方正文完整保留深度推导、`[n]` 出处引用与随堂练习，与其他已选技能协同生效）：
 ```stepboard
 title: 这张图在看什么
 alt: 一句话概括图示模型与比喻（供后续轮次复用同一画面）
@@ -165,8 +165,8 @@ STRICTNESS = {
 VISUAL = {
     0: "## 图解：关闭\n不要输出图解代码块。",
     1: "## 图解：按需\n仅当概念抽象或用户要求画图时输出一个图解（plot、mermaid 或 stepboard）。",
-    2: "## 图解：关键点必配\n每个核心概念至少配一个图解（有先后过程优先用 stepboard 分步白板，函数用 plot，关系用 mermaid）；文字与图分工不重复讲两遍。",
-    3: "## 图解：图像优先\n先给图解（优先 stepboard 分步白板或 plot），再用 2–3 句点透规律，不把图上的话重复写两遍。",
+    2: "## 图解：关键点必配\n每个核心概念至少配一个图解（有先后过程优先用 stepboard 分步白板，函数用 plot，关系用 mermaid）；图解专注空间与演化关系，正文照常完整展开深度推导、[n] 出处引用与同期勾选的其它技能。",
+    3: "## 图解：图像优先（文图协同）\n先给出闭合完整的图解（优先 stepboard 分步白板或 plot），随后完整展开多段深度来龙去脉推导、[n] 原文引用与随堂练习，绝不因画图压缩正文或屏蔽其他已启用技能。",
 }
 
 
@@ -463,15 +463,15 @@ _STRICTNESS_JA = {
 }
 _VISUAL_EN = {
     0: "## Diagrams: Off\nDo not output diagram code blocks.",
-    1: "## Diagrams: On Demand\nOutput a diagram (`plot` or `mermaid`) only when a visual clarifies an abstract concept.",
-    2: "## Diagrams: Key Concepts\nInclude a diagram (`plot` or `mermaid`) for each core concept.",
-    3: "## Diagrams: Visual First\nLead with a diagram, then concise text.",
+    1: "## Diagrams: On Demand\nOutput a diagram (`stepboard`, `plot`, or `mermaid`) only when a visual clarifies an abstract concept.",
+    2: "## Diagrams: Key Concepts\nInclude a diagram (`stepboard`, `plot`, or `mermaid`) for each core concept alongside full step-by-step prose derivation, [n] citations, and any co-enabled skills.",
+    3: "## Diagrams: Visual First (Narrative Synergy)\nLead with a closed diagram (`stepboard` or `plot`), then follow with complete multi-paragraph derivation prose, [n] citations, and co-enabled skills without truncating the explanation.",
 }
 _VISUAL_JA = {
     0: "## 図解：オフ\n図解コードブロックは出力しない。",
-    1: "## 図解：必要時のみ\n抽象的な概念を補う必要があるときだけ `plot` または `mermaid` を出力する。",
-    2: "## 図解：要点ごと\n中心概念ごとに1つ図解を添える。",
-    3: "## 図解：図解優先\n先に図解を示し、その後に簡潔な解説を書く。",
+    1: "## 図解：必要時のみ\n抽象的な概念を補う必要があるときだけ `stepboard`・`plot`・`mermaid` を出力する。",
+    2: "## 図解：要点ごと\n中心概念ごとに `stepboard`・`plot`・`mermaid` の図解を添え、本文の丁寧な導出・[n] 出典・併用スキルも省略せず出力する。",
+    3: "## 図解：図解優先（本文協奏）\n先に閉じた図解（`stepboard` または `plot`）を示し、続けて複数段落の詳細な導出本文・[n] 出典・確認問題や併用スキルを省略せず展開する。",
 }
 _EXPR_RULES_EN = (
     "## Clarity & Formatting Rules\n"
