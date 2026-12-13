@@ -1,7 +1,8 @@
 # === 隐私数据与运行库（严禁提交个人知识库与密钥） ===
 backend/data/
 backend/vault/
-vault/
+/vault/
+!backend/app/vault/
 *.sqlite
 *.sqlite3
 *.sqlite-*
