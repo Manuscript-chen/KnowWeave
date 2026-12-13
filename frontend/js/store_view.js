@@ -207,7 +207,7 @@ export class StoreController {
      .kw-mini-store-panel .kw-mini-store-toolbar .kw-store-tabs > button {
        flex: none;
        padding: 5px 1px;
-       font-size: 12px;
+       font-size: 13px;
        white-space: nowrap;
      }
    }

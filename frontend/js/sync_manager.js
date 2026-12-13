@@ -40,6 +40,7 @@ const SYNC_OUTBOX_KEY = 'kw_sync_outbox_v1';
 const SYNC_DEVICE_KEY = 'kw_sync_device_identity_v1';
 const SYNC_CLOUD_CFG_KEY = 'kw_mobile_cloud_sync_cfg_v1';
 const SYNC_AEAD_META_KEY = 'kw_sync_aead_meta_v1';
+const SYNC_ACCOUNT_TOKEN_KEY = 'sync_account_token';
 const IDB_NAME = 'knowweave_sync_db';
 const IDB_STORE = 'bundles';
 
@@ -357,10 +358,11 @@ export function getPeerAeadSession(serverNameOrUrl = '') {
 export function savePeerAeadSession(session, serverName = '', url = '') {
   if (!session?.sessionKeyB64u || !session?.hostDeviceId) return;
   const metaMap = _loadAllAeadMeta();
-  const keys = [];
-  if (serverName) keys.push(_aeadSecretKey(serverName));
-  if (url) keys.push(_aeadSecretKey(url));
-  if (!keys.length) keys.push(_aeadSecretKey('default'));
+  const rawKeys = [];
+  if (serverName) rawKeys.push(_aeadSecretKey(serverName));
+  if (url) rawKeys.push(_aeadSecretKey(url));
+  if (!rawKeys.length) rawKeys.push(_aeadSecretKey('default'));
+  const keys = [...new Set(rawKeys)];
   const cleanMeta = {
     hostDeviceId: String(session.hostDeviceId),
     keyId: String(session.keyId || ''),
@@ -368,8 +370,22 @@ export function savePeerAeadSession(session, serverName = '', url = '') {
     rxSeq: Number(session.rxSeq || 0),
     protocolVersion: RELAY_PROTOCOL_VERSION,
   };
+  const priorValues = new Map(keys.map((k) => [k, nativeSecretGet(k) || '']));
+  const writtenKeys = [];
   for (const k of keys) {
-    nativeSecretSet(k, session.sessionKeyB64u);
+    const ok = nativeSecretSet(k, session.sessionKeyB64u);
+    if (!ok) {
+      // Never wipe pre-existing valid encrypted keys on transient failure; restore prior values and only remove newly created keys
+      for (const prevK of writtenKeys) {
+        const prevVal = priorValues.get(prevK) || '';
+        if (prevVal) nativeSecretSet(prevK, prevVal);
+        else nativeSecretSet(prevK, '');
+      }
+      throw new Error('设备加密密钥库暂不可用，未能安全保存端到端同步会话密钥');
+    }
+    writtenKeys.push(k);
+  }
+  for (const k of keys) {
     metaMap[k] = cleanMeta;
   }
   _saveAllAeadMeta(metaMap);
@@ -388,6 +404,10 @@ export function clearPeerAeadSession(serverName = '', url = '') {
   _saveAllAeadMeta(metaMap);
 }
 
+function getAccountSyncToken() {
+  return nativeSecretGet(SYNC_ACCOUNT_TOKEN_KEY) || '';
+}
+
 function loadMeta() {
   try {
     const raw = nativeStorageGet(SYNC_META_KEY) || localStorage.getItem(SYNC_META_KEY);
@@ -399,6 +419,8 @@ function loadMeta() {
 
 function saveMeta(patch) {
   const next = { ...loadMeta(), ...patch };
+  // Never persist plaintext syncToken in localStorage or unencrypted SharedPreferences
+  delete next.syncToken;
   try {
     const str = JSON.stringify(next);
     localStorage.setItem(SYNC_META_KEY, str);
@@ -472,9 +494,24 @@ export function getPeerDeviceToken(serverNameOrUrl = '') {
 export function savePeerDeviceToken(token, serverName = '', url = '') {
   const clean = String(token || '').trim();
   if (!clean) return;
-  nativeSecretSet(peerTokenKey('default'), clean);
-  if (serverName) nativeSecretSet(peerTokenKey(serverName), clean);
-  if (url) nativeSecretSet(peerTokenKey(url), clean);
+  const rawKeys = [peerTokenKey('default')];
+  if (serverName) rawKeys.push(peerTokenKey(serverName));
+  if (url) rawKeys.push(peerTokenKey(url));
+  const keys = [...new Set(rawKeys)];
+  const priorValues = new Map(keys.map((k) => [k, nativeSecretGet(k) || '']));
+  const writtenKeys = [];
+  for (const k of keys) {
+    const ok = nativeSecretSet(k, clean);
+    if (!ok) {
+      for (const prevK of writtenKeys) {
+        const prevVal = priorValues.get(prevK) || '';
+        if (prevVal) nativeSecretSet(prevK, prevVal);
+        else nativeSecretSet(prevK, '');
+      }
+      throw new Error('设备加密密钥库暂不可用，未能安全保存设备同步令牌');
+    }
+    writtenKeys.push(k);
+  }
 }
 
 export function clearPeerDeviceTokens(serverName = '', url = '') {
@@ -522,6 +559,7 @@ function loadOutbox() {
         goals: Array.isArray(parsed.goals) ? parsed.goals : [],
         plan_completions: Array.isArray(parsed.plan_completions) ? parsed.plan_completions : [],
         prefs_dirty: Boolean(parsed.prefs_dirty),
+        prefs_seq: Number(parsed.prefs_seq || 0),
       };
     }
   } catch {}
@@ -534,6 +572,7 @@ function loadOutbox() {
     goals: [],
     plan_completions: [],
     prefs_dirty: false,
+    prefs_seq: 0,
   };
 }
 
@@ -547,6 +586,7 @@ function saveOutbox(ob) {
     goals: Array.isArray(ob?.goals) ? ob.goals.slice(-100) : [],
     plan_completions: Array.isArray(ob?.plan_completions) ? ob.plan_completions.slice(-200) : [],
     prefs_dirty: Boolean(ob?.prefs_dirty),
+    prefs_seq: Number(ob?.prefs_seq || 0),
   };
   try {
     const str = JSON.stringify(clean);
@@ -566,6 +606,61 @@ function clearOutbox() {
     goals: [],
     plan_completions: [],
     prefs_dirty: false,
+    prefs_seq: 0,
+  });
+}
+
+function flushOutboxSnapshot(flushed, { fields = null } = {}) {
+  if (!flushed || typeof flushed !== 'object') {
+    clearOutbox();
+    return;
+  }
+  const allow = Array.isArray(fields) ? new Set(fields) : null;
+  const shouldFlush = (name) => !allow || allow.has(name);
+  const cur = loadOutbox();
+  const delKeys = new Set((flushed.deleted_notes || []).map((d) => `${d?.path || ''}|${d?.deleted_at || ''}`));
+  const revKeys = new Set(
+    (flushed.card_reviews || []).map((r) => String(r?.id || `${r?.card_id || ''}|${r?.rating || ''}|${r?.reviewed_at || ''}`))
+  );
+  const rlKeys = new Set(
+    (flushed.review_logs || []).map((r) => String(r?.id || `${r?.card_id || ''}|${r?.rating || ''}|${r?.created || ''}`))
+  );
+  const attKeys = new Set((flushed.attempts || []).map((a) => `${a?.id || ''}|${a?.created || ''}|${a?.answer || ''}`));
+  const cbeKeys = new Set((flushed.concept_behavior_events || []).map((e) => `${e?.id || ''}|${e?.created || ''}`));
+  const goalSig = (g) =>
+    `${g?.id || ''}|${g?.title || ''}|${g?.target_date || ''}|${g?.daily_minutes || ''}|${g?.active ?? ''}|${JSON.stringify(g?.concepts || [])}`;
+  const goalKeys = new Set((flushed.goals || []).map(goalSig));
+  const planKeys = new Set((flushed.plan_completions || []).map((p) => `${p?.index}|${p?.done ? 1 : 0}|${p?.date || ''}`));
+  const curPrefsSeq = Number(cur.prefs_seq || 0);
+  const flushedPrefsSeq = Number(flushed.prefs_seq || 0);
+  saveOutbox({
+    deleted_notes: shouldFlush('deleted_notes')
+      ? (cur.deleted_notes || []).filter((d) => !delKeys.has(`${d?.path || ''}|${d?.deleted_at || ''}`))
+      : cur.deleted_notes || [],
+    card_reviews: shouldFlush('card_reviews')
+      ? (cur.card_reviews || []).filter(
+          (r) => !revKeys.has(String(r?.id || `${r?.card_id || ''}|${r?.rating || ''}|${r?.reviewed_at || ''}`))
+        )
+      : cur.card_reviews || [],
+    attempts: shouldFlush('attempts')
+      ? (cur.attempts || []).filter((a) => !attKeys.has(`${a?.id || ''}|${a?.created || ''}|${a?.answer || ''}`))
+      : cur.attempts || [],
+    review_logs: shouldFlush('review_logs')
+      ? (cur.review_logs || []).filter(
+          (r) => !rlKeys.has(String(r?.id || `${r?.card_id || ''}|${r?.rating || ''}|${r?.created || ''}`))
+        )
+      : cur.review_logs || [],
+    concept_behavior_events: shouldFlush('concept_behavior_events')
+      ? (cur.concept_behavior_events || []).filter((e) => !cbeKeys.has(`${e?.id || ''}|${e?.created || ''}`))
+      : cur.concept_behavior_events || [],
+    goals: shouldFlush('goals') ? (cur.goals || []).filter((g) => !goalKeys.has(goalSig(g))) : cur.goals || [],
+    plan_completions: shouldFlush('plan_completions')
+      ? (cur.plan_completions || []).filter((p) => !planKeys.has(`${p?.index}|${p?.done ? 1 : 0}|${p?.date || ''}`))
+      : cur.plan_completions || [],
+    prefs_dirty: shouldFlush('prefs_dirty')
+      ? Boolean(cur.prefs_dirty && (!flushed.prefs_dirty || curPrefsSeq !== flushedPrefsSeq))
+      : Boolean(cur.prefs_dirty),
+    prefs_seq: curPrefsSeq,
   });
 }
 
@@ -776,6 +871,7 @@ export async function saveLocalUserPreferencesForSync(patch = {}) {
   await idbSet('latest', bundle);
   const ob = loadOutbox();
   ob.prefs_dirty = true;
+  ob.prefs_seq = Number(ob.prefs_seq || 0) + 1;
   saveOutbox(ob);
   return next;
 }
@@ -1147,7 +1243,7 @@ export function getSyncStatus() {
     lanLinkPolicy: getLanLinkPolicy(), // ondemand | live
     username: meta.username || '',
     accountId: meta.accountId || '',
-    syncToken: meta.syncToken || '',
+    syncToken: getAccountSyncToken(),
     accountEndpoint: cleanAccountEp,
     lanUrl,
     serverName: meta.serverName || '',
@@ -1552,7 +1648,7 @@ export async function connectAndSyncLan(targetInput, { deviceName = '', pin = ''
         savePeerDeviceToken(data.device_token, data.server_name || resolvedServerName, cleanUrl);
       }
     }
-    clearOutbox();
+    flushOutboxSnapshot(outbox);
 
     // 关键改进：按需瞬时同步模式下不长期绑定脆弱的局域网 kw_api_base，传完即回本地，彻底消除日常频繁断连！
     const effPolicy = linkPolicy || getLanLinkPolicy();
@@ -1766,20 +1862,32 @@ export function saveMobileCloudSyncConfig({
     username: String(username || '').trim().slice(0, 120),
     encrypt_envelope: Boolean(encrypt_envelope),
   };
+  if (e2e_passphrase !== undefined && String(e2e_passphrase).trim()) {
+    if (String(e2e_passphrase).trim().length < 6) {
+      throw new Error('端到端加密口令至少需要 6 位字符');
+    }
+  }
+  const hasNewSecret = secret !== undefined && Boolean(String(secret).trim());
+  const prevCloudSecret = hasNewSecret ? nativeSecretGet('sync_cloud_secret') || '' : '';
+  if (hasNewSecret) {
+    if (!nativeSecretSet('sync_cloud_secret', String(secret).trim())) {
+      throw new Error('设备加密密钥库暂不可用，未能安全保存云同步密钥');
+    }
+  }
+  if (e2e_passphrase !== undefined && String(e2e_passphrase).trim()) {
+    if (!nativeSecretSet('sync_cloud_e2e_passphrase', String(e2e_passphrase).trim())) {
+      if (hasNewSecret) {
+        if (prevCloudSecret) nativeSecretSet('sync_cloud_secret', prevCloudSecret);
+        else nativeSecretSet('sync_cloud_secret', '');
+      }
+      throw new Error('设备加密密钥库暂不可用，未能安全保存端到端加密口令');
+    }
+  }
   try {
     const s = JSON.stringify(clean);
     localStorage.setItem(SYNC_CLOUD_CFG_KEY, s);
     nativeStorageSet(SYNC_CLOUD_CFG_KEY, s);
   } catch {}
-  if (secret !== undefined && String(secret).trim()) {
-    nativeSecretSet('sync_cloud_secret', String(secret).trim());
-  }
-  if (e2e_passphrase !== undefined && String(e2e_passphrase).trim()) {
-    if (String(e2e_passphrase).trim().length < 6) {
-      throw new Error('端到端加密口令至少需要 6 位字符');
-    }
-    nativeSecretSet('sync_cloud_e2e_passphrase', String(e2e_passphrase).trim());
-  }
   return getMobileCloudSyncConfig();
 }
 
@@ -2249,13 +2357,10 @@ export async function runCloudDbSync(direction = 'both') {
       if (direction === 'both' || direction === 'pull') {
         remoteBundle = await mobileCloudPull(cfg, secret);
       }
-      const { merged, conflicts } =
-        direction === 'pull' && remoteBundle
-          ? mergeBundlesClientSide(localBundle, remoteBundle, outbox)
-          : mergeBundlesClientSide(localBundle, remoteBundle, outbox);
+      const { merged, conflicts } = mergeBundlesClientSide(localBundle, remoteBundle, outbox);
       if (direction === 'both' || direction === 'push') {
         await mobileCloudPush(cfg, secret, merged);
-        clearOutbox();
+        flushOutboxSnapshot(outbox);
       }
       const counts = await storeSyncedBundle(merged, { mode: 'cloud_db', conflicts });
       return { ok: true, direct_mobile: true, provider: cfg.provider, counts, conflicts, bundle: merged };
@@ -2297,11 +2402,21 @@ export async function registerOrLoginAccount({ action = 'login', username, passw
     saveMeta({ status: 'error', lastError: msg });
     throw new Error(msg);
   }
+  if (!data.sync_token) {
+    const errMsg = '服务端未返回有效同步令牌';
+    saveMeta({ status: 'error', lastError: errMsg });
+    throw new Error(errMsg);
+  }
+  const savedTok = nativeSecretSet(SYNC_ACCOUNT_TOKEN_KEY, data.sync_token);
+  if (!savedTok) {
+    const errMsg = '设备加密密钥库暂不可用，未能安全保存账号同步令牌';
+    saveMeta({ status: 'error', lastError: errMsg });
+    throw new Error(errMsg);
+  }
   saveMeta({
     mode: 'account',
     username: data.username,
     accountId: data.account_id,
-    syncToken: data.sync_token,
     accountEndpoint: base,
     revision: data.revision || 1,
     lastError: '',
@@ -2310,10 +2425,10 @@ export async function registerOrLoginAccount({ action = 'login', username, passw
 }
 
 export function logoutSyncAccount() {
+  nativeSecretSet(SYNC_ACCOUNT_TOKEN_KEY, '');
   saveMeta({
     username: '',
     accountId: '',
-    syncToken: '',
     revision: 0,
     status: 'idle',
     lastError: '',
@@ -2322,7 +2437,8 @@ export function logoutSyncAccount() {
 
 export async function runAccountSync({ deviceName = '' } = {}) {
   const meta = loadMeta();
-  if (!meta.syncToken) {
+  const syncToken = getAccountSyncToken();
+  if (!syncToken) {
     throw new Error(isNativeMobileShell() ? '请先在手机上登录或注册学习账号' : '请先登录或注册学习账号');
   }
   const base = meta.accountEndpoint || getApiBase() || '';
@@ -2365,7 +2481,7 @@ export async function runAccountSync({ deviceName = '' } = {}) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${meta.syncToken}`,
+        Authorization: `Bearer ${syncToken}`,
       },
       body: JSON.stringify({
         device_name: deviceName || getLocalDeviceIdentity().deviceName,
@@ -2377,7 +2493,11 @@ export async function runAccountSync({ deviceName = '' } = {}) {
     if (!res.ok) {
       throw new Error(data.detail || `账号同步失败 (${res.status})`);
     }
-    clearOutbox();
+    if (isNativeMobileShell()) {
+      flushOutboxSnapshot(outbox, {
+        fields: ['deleted_notes', 'card_reviews', 'attempts', 'review_logs', 'concept_behavior_events'],
+      });
+    }
 
     if (!isNativeMobileShell() && base && base !== location.origin && data.bundle) {
       await api.post('/api/sync/import-db', { bundle: data.bundle }).catch(() => {});
@@ -2396,11 +2516,12 @@ export async function runAccountSync({ deviceName = '' } = {}) {
 
 export async function runFullSync() {
   const meta = loadMeta();
+  const syncToken = getAccountSyncToken();
   if (isNativeMobileShell()) {
     if (meta.mode === 'cloud_db' && getMobileCloudSyncConfig().endpoint_url) {
       return await runCloudDbSync('both');
     }
-    if (meta.mode === 'account' && meta.syncToken) {
+    if (meta.mode === 'account' && syncToken) {
       return await runAccountSync();
     }
     const target = meta.lanUrl || getApiBase() || listTrustedLanPeers()[0]?.primaryUrl || '';
@@ -2416,7 +2537,7 @@ export async function runFullSync() {
   if (meta.mode === 'cloud_db') {
     return await runCloudDbSync('both');
   }
-  if (meta.syncToken) {
+  if (syncToken) {
     return await runAccountSync();
   }
   saveMeta({ status: 'syncing', lastError: '' });

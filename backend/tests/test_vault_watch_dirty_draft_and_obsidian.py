@@ -315,67 +315,54 @@ def _run_node_esm(script: str) -> str:
 
 
 def test_markdown_katex_boundaries_currency_shell_chemistry_and_bare_aligned():
-    import json
-
-    raw = _run_node_esm(
-        r"""
-        import { createRequire } from 'node:module';
-        const req = createRequire(import.meta.url);
-        const katex = req('./frontend/vendor/katex/katex.min.js');
-        globalThis.addEventListener = () => {};
-        globalThis.HTMLSelectElement = class {};
-        globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
-        globalThis.sessionStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
-        globalThis.document = {
-          compatMode: 'CSS1Compat',
-          documentElement: { dataset: {} },
-          body: null,
-          addEventListener: () => {},
-          removeEventListener: () => {},
-          querySelectorAll: () => [],
-          getElementById: () => null,
-        };
-        globalThis.window = {
-          katex,
-          document: globalThis.document,
-          location: { search: '', href: 'http://localhost/' },
-          innerWidth: 1440,
-          innerHeight: 900,
-          addEventListener: () => {},
-          removeEventListener: () => {},
-        };
-
-        const { default: DOMPurify } = await import('./frontend/vendor/purify.es.mjs');
-        if (typeof DOMPurify.sanitize !== 'function') {
-          DOMPurify.sanitize = (html) => html;
-        }
-        const { renderMarkdown, renderInlineMath } = await import('./frontend/js/markdown.js');
-
-        const cases = {
-          currencyRange: renderMarkdown('预算在 $100-$200 之间，或者 $50 到 $80。'),
-          currencyAnd: renderMarkdown('Items cost $5 and $10 respectively, or $19.99-$29.99.'),
-          currencyWithMath: renderMarkdown('价格$100到$200，同时满足公式 $x^2 + y^2 = 1$。'),
-          currencyInline: renderInlineMath('预算 $100-$200 与 $5 and $10'),
-          shellVars: renderMarkdown('检查 $HOME 和 $PATH 环境变量，以及 $HOME/bin:$PATH。'),
-          shellWithMath: renderMarkdown('在 $HOME 目录下推导 $E = mc^2$。'),
-          shellInline: renderInlineMath('查看 $HOME 和 $PATH'),
-          chemInline: renderMarkdown('反应式：$\\ce{H2O + CO2 -> H2CO3}$'),
-          chemDisplay: renderMarkdown('$$\\ce{2H2 + O2 -> 2H2O}$$'),
-          chemEquil: renderMarkdown('可逆电离：$\\ce{CH3COOH <=> CH3COO- + H+}$'),
-          chemCondition: renderMarkdown('加热分解：$\\ce{CaCO3 ->[\\Delta] CaO + CO2 ^}$'),
-          chemIonPrecip: renderMarkdown('沉淀反应：$\\ce{Fe^{2+} + 2OH^- -> Fe(OH)2 v}$'),
-          chemBare: renderMarkdown('裸化学式：\\ce{H2O + CO2 -> H2CO3}'),
-          bareAligned: renderMarkdown('推导如下：\n\n\\begin{aligned}\na &= b + c \\\\\nd &= e + f\n\\end{aligned}\n'),
-          inlinePmatrix: renderMarkdown('单位矩阵：$A = \\begin{pmatrix}1 & 0 \\\\ 0 & 1\\end{pmatrix}$'),
-          inlineAligned: renderMarkdown('行内对齐：$\\begin{aligned}a &= b\\end{aligned}$'),
-          underscoredShell: renderMarkdown('Set $JAVA_HOME then $x=1$ and check $ANDROID_HOME'),
-          parenCurrencyMath: renderMarkdown('Cost $100-$200 ($x=1$)'),
-          codeAligned: renderMarkdown('```latex\n\\begin{aligned}\nx &= 1\n\\end{aligned}\n```'),
-        };
-        console.log(JSON.stringify(cases));
-        """
+    from playwright.sync_api import sync_playwright
+    from tests.test_css_layer_and_tokens_expand import (
+        _launch_chromium,
+        _start_isolated_uvicorn,
     )
-    out = json.loads(raw)
+
+    server, thread, base_url = _start_isolated_uvicorn()
+    try:
+        with sync_playwright() as pw:
+            browser = _launch_chromium(pw)
+            ctx = browser.new_context(viewport={"width": 1280, "height": 800}, locale="zh-CN")
+            page = ctx.new_page()
+            try:
+                page.goto(f"{base_url}/?lang=zh-CN", wait_until="networkidle")
+                page.wait_for_selector("#mainNav", state="attached", timeout=10000)
+
+                out = page.evaluate(
+                    r"""async () => {
+                        const { renderMarkdown, renderInlineMath } = await import('/assets/js/markdown.js?v=84');
+                        return {
+                          currencyRange: renderMarkdown('预算在 $100-$200 之间，或者 $50 到 $80。'),
+                          currencyAnd: renderMarkdown('Items cost $5 and $10 respectively, or $19.99-$29.99.'),
+                          currencyWithMath: renderMarkdown('价格$100到$200，同时满足公式 $x^2 + y^2 = 1$。'),
+                          currencyInline: renderInlineMath('预算 $100-$200 与 $5 and $10'),
+                          shellVars: renderMarkdown('检查 $HOME 和 $PATH 环境变量，以及 $HOME/bin:$PATH。'),
+                          shellWithMath: renderMarkdown('在 $HOME 目录下推导 $E = mc^2$。'),
+                          shellInline: renderInlineMath('查看 $HOME 和 $PATH'),
+                          chemInline: renderMarkdown('反应式：$\\ce{H2O + CO2 -> H2CO3}$'),
+                          chemDisplay: renderMarkdown('$$\\ce{2H2 + O2 -> 2H2O}$$'),
+                          chemEquil: renderMarkdown('可逆电离：$\\ce{CH3COOH <=> CH3COO- + H+}$'),
+                          chemCondition: renderMarkdown('加热分解：$\\ce{CaCO3 ->[\\Delta] CaO + CO2 ^}$'),
+                          chemIonPrecip: renderMarkdown('沉淀反应：$\\ce{Fe^{2+} + 2OH^- -> Fe(OH)2 v}$'),
+                          chemBare: renderMarkdown('裸化学式：\\ce{H2O + CO2 -> H2CO3}'),
+                          bareAligned: renderMarkdown('推导如下：\n\n\\begin{aligned}\na &= b + c \\\\\nd &= e + f\n\\end{aligned}\n'),
+                          inlinePmatrix: renderMarkdown('单位矩阵：$A = \\begin{pmatrix}1 & 0 \\\\ 0 & 1\\end{pmatrix}$'),
+                          inlineAligned: renderMarkdown('行内对齐：$\\begin{aligned}a &= b\\end{aligned}$'),
+                          underscoredShell: renderMarkdown('Set $JAVA_HOME then $x=1$ and check $ANDROID_HOME'),
+                          parenCurrencyMath: renderMarkdown('Cost $100-$200 ($x=1$)'),
+                          codeAligned: renderMarkdown('```latex\n\\begin{aligned}\nx &= 1\n\\end{aligned}\n```'),
+                        };
+                    }"""
+                )
+            finally:
+                ctx.close()
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
 
     # 1) Currency MUST NOT trigger false math parsing
     for key in ("currencyRange", "currencyAnd", "currencyInline"):

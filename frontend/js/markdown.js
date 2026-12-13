@@ -888,6 +888,11 @@ function _makeSlotNonce() {
  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 }
 
+const _DOMPURIFY_OPTS = {
+ ADD_ATTR: ['data-kind', 'data-payload', 'data-note-target', 'data-note-anchor', 'data-vault-tag', 'data-heading-text', 'data-cite', 'target', 'align'],
+ FORBID_TAGS: ['textarea', 'style', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'],
+};
+const _RAW_TEXT_REMOVE_SELECTOR = 'style, xmp, noscript, script, noembed, noframes, plaintext, iframe';
 const _RCDATA_SKIP_SELECTOR = 'textarea, title, style, script, xmp, iframe, noembed, noframes, noscript, option, plaintext';
 const _URL_ATTR_NAMES = new Set(['href', 'src', 'action', 'formaction', 'xlink:href', 'poster', 'cite']);
 const _DISALLOWED_SCHEME_RE = /^(?:javascript|vbscript|data):/i;
@@ -898,6 +903,9 @@ function _expandSlotsInDomFragment(rootFrag, slots, slotRaw, nonce) {
  const singleTokenRe = new RegExp(`^\\s*@@KWSLOT_${escNonce}_(\\d+)@@\\s*$`);
 
  for (let pass = 0; pass < 4; pass++) {
+  // Defense-in-depth: remove any raw-text element before walking text nodes rather than restoring raw text into it
+  rootFrag.querySelectorAll(_RAW_TEXT_REMOVE_SELECTOR).forEach((badEl) => badEl.remove());
+
   let replacedAny = false;
   const walker = document.createTreeWalker(rootFrag, NodeFilter.SHOW_TEXT);
   const textNodes = [];
@@ -914,7 +922,14 @@ function _expandSlotsInDomFragment(rootFrag, slots, slotRaw, nonce) {
    const parent = tn.parentNode;
    if (!parent) continue;
 
-   // Never inject HTML elements inside RCDATA/raw-text containers (prevents <textarea> mXSS on innerHTML serialization)
+   // Never restore raw text into raw-text elements; remove the container completely
+   const rawTextAncestor = tn.parentElement && tn.parentElement.closest(_RAW_TEXT_REMOVE_SELECTOR);
+   if (rawTextAncestor) {
+    rawTextAncestor.remove();
+    continue;
+   }
+
+   // Never inject HTML elements inside RCDATA containers (prevents <textarea>/<title> mXSS on innerHTML serialization)
    if (tn.parentElement && tn.parentElement.closest(_RCDATA_SKIP_SELECTOR)) {
     tokenRe.lastIndex = 0;
     tn.nodeValue = val.replace(tokenRe, (_, idx) => slotRaw[Number(idx)] ?? '');
@@ -962,6 +977,7 @@ function _expandSlotsInDomFragment(rootFrag, slots, slotRaw, nonce) {
   }
   if (!replacedAny) break;
  }
+ rootFrag.querySelectorAll(_RAW_TEXT_REMOVE_SELECTOR).forEach((badEl) => badEl.remove());
 
  // Never expand HTML slots inside element attributes; restore inert plain text via DOM setAttribute
  // and strip URL-bearing attributes if restored value smuggles a disallowed scheme (javascript:/vbscript:/data:).
@@ -1201,10 +1217,7 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   const k = kind.toLowerCase();
   const cls = /warning|caution|danger|bug/.test(k) ? 'warning' : /success|check|tip/.test(k) ? 'ok' : '';
   const sym = /warning|caution|danger|bug/.test(k) ? '△' : /success|check/.test(k) ? '✓' : /example/.test(k) ? '◎' : /abstract|summary/.test(k) ? '◈' : '⊢';
-  const safeBody = DOMPurify.sanitize(marked.parse(inner), {
-   ADD_ATTR: ['data-kind', 'data-payload', 'data-note-target', 'data-note-anchor', 'data-vault-tag', 'data-heading-text', 'data-cite', 'target', 'align'],
-   FORBID_TAGS: ['textarea', 'style', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'],
-  });
+  const safeBody = DOMPurify.sanitize(marked.parse(inner), _DOMPURIFY_OPTS);
   if (fold === '-' || fold === '+') {
    const openAttr = fold === '+' ? ' open' : '';
    return putSlot(
@@ -1220,7 +1233,7 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
  if (!_insideThink) {
   text = text.replace(/^(?:\*\*(标准答案|参考答案|最终答案|答案结论)[：:]\*\*|\*\*(标准答案|参考答案|最终答案|答案结论)\*\*[：:])[ \t]*(.+)$/gm, (_, k1, k2, rest) => {
    const title = k1 || k2 || '标准答案';
-   const safeRest = DOMPurify.sanitize(marked.parseInline(rest));
+   const safeRest = DOMPurify.sanitize(marked.parseInline(rest), _DOMPURIFY_OPTS);
    return putSlot(
     `<div class="qa-answer-box is-ok"><div class="qa-answer-head"><span class="chip ok">${esc(title)}</span></div><div class="qa-exp-body">${safeRest}</div></div>`
    );
@@ -1267,10 +1280,7 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
 
  // 7. Markdown 解析 + DOMPurify 净化 + 仅在 DOM 文本节点内安全还原受保护片段 + 标题锚点 + 圆角滚动数据表包装
  let html = marked.parse(text);
- html = DOMPurify.sanitize(html, {
-  ADD_ATTR: ['data-kind', 'data-payload', 'data-note-target', 'data-note-anchor', 'data-vault-tag', 'data-heading-text', 'data-cite', 'target', 'align'],
-  FORBID_TAGS: ['textarea', 'style', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'],
- });
+ html = DOMPurify.sanitize(html, _DOMPURIFY_OPTS);
  if (typeof document !== 'undefined') {
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
@@ -1473,9 +1483,11 @@ function autoFenceQuizCode(rawText) {
 
 export function renderStemWithInlineBlanks(stem, { qid = 'q', placeholder = '填写答案' } = {}) {
  const raw = autoFenceQuizCode(String(stem || ''));
+ const protectNonce = _makeSlotNonce();
+ const blankNonce = _makeSlotNonce();
  const protectedSegs = [];
  const stash = (m) => {
-  const k = `@@KWPROTECT${protectedSegs.length}X@@`;
+  const k = `@@KWPROTECT_${protectNonce}_${protectedSegs.length}@@`;
   protectedSegs.push(m);
   return k;
  };
@@ -1490,19 +1502,112 @@ export function renderStemWithInlineBlanks(stem, { qid = 'q', placeholder = '填
   .replace(/\\\(.+?\\\)/g, stash)
   .replace(/(?<![\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$/g, stash);
 
- let blankCount = 0;
- masked = masked.replace(/_{2,}|（\s*）|\(\s*\)|【\s*】|\[\s*\]/g, () => {
-  const idx = blankCount++;
-  return `@@KWBLANK_${idx}@@`;
+ const blankRaw = [];
+ masked = masked.replace(/_{2,}|（\s*）|\(\s*\)|【\s*】|\[\s*\]/g, (matched) => {
+  const idx = blankRaw.length;
+  blankRaw.push(matched);
+  return `@@KWBLANK_${blankNonce}_${idx}@@`;
  });
- masked = masked.replace(/@@KWPROTECT(\d+)X@@/g, (_, idx) => protectedSegs[Number(idx)] ?? '');
+ const escProtectNonce = protectNonce.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+ const protectRe = new RegExp(`@@KWPROTECT_${escProtectNonce}_(\\d+)@@`, 'g');
+ masked = masked.replace(protectRe, (_, idx) => protectedSegs[Number(idx)] ?? '');
 
- let html = renderMarkdown(masked);
- html = html.replace(/@@KWBLANK_(\d+)@@/g, (_, idx) => {
-  const n = Number(idx) + 1;
-  return `<input type="text" class="inline-blank-inp" data-blank-for="${esc(qid)}" data-blank-idx="${idx}" placeholder="${blankCount > 1 ? `第${n}空` : esc(placeholder)}" autocomplete="off">`;
- });
- return { html, blankCount };
+ const sanitizedHtml = renderMarkdown(masked);
+ const escBlankNonce = blankNonce.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+ const blankPrefix = `@@KWBLANK_${blankNonce}_`;
+ const blankRe = new RegExp(`@@KWBLANK_${escBlankNonce}_(\\d+)@@`, 'g');
+
+ if (typeof document !== 'undefined') {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = sanitizedHtml;
+
+  // Never expand blanks inside element attributes; restore inert original text via setAttribute
+  const elWalker = document.createTreeWalker(tpl.content, NodeFilter.SHOW_ELEMENT);
+  let el;
+  while ((el = elWalker.nextNode())) {
+   if (!el.attributes) continue;
+   for (const attr of Array.from(el.attributes)) {
+    if (attr.value && attr.value.includes(blankPrefix)) {
+     blankRe.lastIndex = 0;
+     el.setAttribute(attr.name, attr.value.replace(blankRe, (_, idx) => blankRaw[Number(idx)] ?? ''));
+    }
+   }
+  }
+
+  // Expand blank placeholders strictly in DOM Text nodes (skipping code/pre/script/style/textarea)
+  const textWalker = document.createTreeWalker(tpl.content, NodeFilter.SHOW_TEXT);
+  const targetNodes = [];
+  let tn;
+  while ((tn = textWalker.nextNode())) {
+   if (tn.nodeValue && tn.nodeValue.includes(blankPrefix)) {
+    targetNodes.push(tn);
+   }
+  }
+
+  const createdInputs = [];
+  for (const node of targetNodes) {
+   const val = node.nodeValue || '';
+   const parent = node.parentNode;
+   if (!parent) continue;
+   if (node.parentElement && node.parentElement.closest(`code, pre, ${_RCDATA_SKIP_SELECTOR}`)) {
+    blankRe.lastIndex = 0;
+    node.nodeValue = val.replace(blankRe, (_, idx) => blankRaw[Number(idx)] ?? '');
+    continue;
+   }
+   blankRe.lastIndex = 0;
+   const frag = document.createDocumentFragment();
+   let lastIdx = 0;
+   let m;
+   while ((m = blankRe.exec(val)) !== null) {
+    if (m.index > lastIdx) {
+     frag.appendChild(document.createTextNode(val.slice(lastIdx, m.index)));
+    }
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = 'inline-blank-inp';
+    inp.dataset.blankFor = String(qid);
+    inp.dataset.blankIdx = String(createdInputs.length);
+    inp.autocomplete = 'off';
+    createdInputs.push(inp);
+    frag.appendChild(inp);
+    lastIdx = m.index + m[0].length;
+   }
+   if (lastIdx < val.length) {
+    frag.appendChild(document.createTextNode(val.slice(lastIdx)));
+   }
+   parent.replaceChild(frag, node);
+  }
+
+  for (let i = 0; i < createdInputs.length; i++) {
+   createdInputs[i].placeholder = createdInputs.length > 1 ? `第${i + 1}空` : String(placeholder);
+  }
+  return { html: tpl.innerHTML, blankCount: createdInputs.length };
+ }
+
+ // Non-DOM fallback: never expand inside HTML tags/attributes
+ const parts = sanitizedHtml.split(/(<[^>]+>)/g);
+ let totalTextBlanks = 0;
+ for (const part of parts) {
+  if (!part.startsWith('<') && part.includes(blankPrefix)) {
+   blankRe.lastIndex = 0;
+   while (blankRe.exec(part) !== null) totalTextBlanks++;
+  }
+ }
+ let renderedCount = 0;
+ const out = parts
+  .map((part) => {
+   if (!part.includes(blankPrefix)) return part;
+   blankRe.lastIndex = 0;
+   if (part.startsWith('<')) {
+    return part.replace(blankRe, (_, idx) => esc(blankRaw[Number(idx)] ?? ''));
+   }
+   return part.replace(blankRe, () => {
+    const curIdx = renderedCount++;
+    return `<input type="text" class="inline-blank-inp" data-blank-for="${esc(qid)}" data-blank-idx="${curIdx}" placeholder="${totalTextBlanks > 1 ? `第${curIdx + 1}空` : esc(placeholder)}" autocomplete="off">`;
+   });
+  })
+  .join('');
+ return { html: out, blankCount: renderedCount };
 }
 
 export function buildSolutionBreakdownHTML({
@@ -2296,9 +2401,10 @@ function sanitizeStepboardSvg(svgRaw, uid) {
  svgEl.removeAttribute('height');
  svgEl.setAttribute('preserveAspectRatio', 'xMidYMid meet');
 
- // 收集并隔离所有内部 id（如 marker id="arr"），彻底防止多张白板图互相串色或箭头消失
+ // 收集并隔离所有内部 id（包含根 <svg> 与全部子节点，防止多张白板图互相串色或箭头消失）
+ const allSvgEls = [svgEl, ...svgEl.querySelectorAll('*')];
  const idMap = new Map();
- svgEl.querySelectorAll('[id]').forEach((el) => {
+ allSvgEls.forEach((el) => {
   const oldId = el.getAttribute('id');
   if (!oldId) return;
   const nextId = `kwsb_${uid}_${oldId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -2306,20 +2412,35 @@ function sanitizeStepboardSvg(svgRaw, uid) {
   el.setAttribute('id', nextId);
  });
 
- const stripUnsafeUrl = (val) => {
-  const s = String(val || '');
-  if (/javascript\s*:/i.test(s)) return '';
-  if (/url\(\s*['"]?\s*(?:https?:|\/\/|data:)/i.test(s)) return '';
-  return s;
- };
+ const _SAFE_LOCAL_SVG_URL_RE = /^url\(#kwsb_[A-Za-z0-9_-]+\)$/;
 
- const rewriteIds = (val) => {
-  let out = stripUnsafeUrl(val);
-  if (!out || !idMap.size) return out;
-  out = out.replace(/url\(\s*['"]?#([^)'"]+)['"]?\s*\)/g, (full, refId) =>
-   idMap.has(refId) ? `url(#${idMap.get(refId)})` : full
-  );
-  return out;
+ const sanitizeSvgUrlValue = (val) => {
+  const stripped = String(val || '').replace(/\/\*[\s\S]*?\*\//g, '');
+  if (/\\|javascript\s*:|vbscript\s*:|expression\s*\(|(?:-webkit-)?image-set\s*\(/i.test(stripped)) return '';
+  let unsafe = false;
+  const rewritten = stripped.replace(/url\s*\(([^)]*)\)/gi, (_full, rawArg) => {
+   const inner = String(rawArg || '').trim().replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
+   if (!inner.startsWith('#')) {
+    unsafe = true;
+    return '';
+   }
+   const refId = inner.slice(1);
+   const mapped = idMap.get(refId);
+   if (!mapped) {
+    unsafe = true;
+    return '';
+   }
+   const candidate = `url(#${mapped})`;
+   if (!_SAFE_LOCAL_SVG_URL_RE.test(candidate)) {
+    unsafe = true;
+    return '';
+   }
+   return candidate;
+  });
+  if (unsafe) return '';
+  const withoutSafeUrls = rewritten.replace(/url\(#kwsb_[A-Za-z0-9_-]+\)/g, '');
+  if (/url\s*\(/i.test(withoutSafeUrls)) return '';
+  return rewritten.trim();
  };
 
  const KNOWN_SVG_VARS = new Set([
@@ -2357,7 +2478,7 @@ function sanitizeStepboardSvg(svgRaw, uid) {
    return 'var(--paper)';
   });
 
- svgEl.querySelectorAll('*').forEach((el) => {
+ allSvgEls.forEach((el) => {
   const tag = (el.tagName || '').toLowerCase();
   const isTextEl = tag === 'text' || tag === 'tspan';
   for (const attr of Array.from(el.attributes)) {
@@ -2373,20 +2494,25 @@ function sanitizeStepboardSvg(svgRaw, uid) {
     } else {
      const ref = v.slice(1);
      if (idMap.has(ref)) el.setAttribute(attr.name, `#${idMap.get(ref)}`);
+     else el.removeAttribute(attr.name);
     }
     continue;
    }
-   if (v.includes('url(') || /javascript\s*:/i.test(v)) {
-    const fixed = rewriteIds(v);
-    if (fixed) el.setAttribute(attr.name, fixed);
-    else el.removeAttribute(attr.name);
-    continue;
+   let curVal = v;
+   if (/url\s*\(|(?:-webkit-)?image-set\s*\(/i.test(curVal) || /\\|\/\*|javascript\s*:|vbscript\s*:|expression\s*\(/i.test(curVal)) {
+    const fixed = sanitizeSvgUrlValue(curVal);
+    if (!fixed) {
+     el.removeAttribute(attr.name);
+     continue;
+    }
+    curVal = fixed;
+    el.setAttribute(attr.name, curVal);
    }
-   if ((n === 'fill' || n === 'stroke' || n === 'style') && v.includes('var(--')) {
-    const fixedV = normalizeSvgVars(v, { isText: isTextEl, isStroke: n === 'stroke' });
-    if (fixedV !== v) el.setAttribute(attr.name, fixedV);
+   if ((n === 'fill' || n === 'stroke' || n === 'style') && curVal.includes('var(--')) {
+    const fixedV = normalizeSvgVars(curVal, { isText: isTextEl, isStroke: n === 'stroke' });
+    if (fixedV !== curVal) el.setAttribute(attr.name, fixedV);
    }
-   if (isTextEl && n === 'fill' && /^(?:black|#000(?:000)?|rgb\(\s*0\s*,\s*0\s*,\s*0\s*\))$/i.test(v.trim())) {
+   if (isTextEl && n === 'fill' && /^(?:black|#000(?:000)?|rgb\(\s*0\s*,\s*0\s*,\s*0\s*\))$/i.test(curVal.trim())) {
     el.setAttribute('fill', 'var(--ink)');
    }
   }

@@ -4,6 +4,9 @@ import static org.junit.Assert.*;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import org.junit.Test;
@@ -112,5 +115,66 @@ public class SecurityContractTest {
         c.init(javax.crypto.Cipher.ENCRYPT_MODE, key, new javax.crypto.spec.GCMParameterSpec(SecretVaultCodec.GCM_TAG_BITS, longIv));
         byte[] enc16 = c.doFinal("secret-with-16b-iv".getBytes(StandardCharsets.UTF_8));
         assertEquals("", SecretVaultCodec.decryptFromGcm(key, "gcm:" + JVM_B64.encode(longIv) + "." + JVM_B64.encode(enc16), JVM_B64));
+    }
+
+    @Test
+    public void webViewFrameOriginAllowsOnlyExactCapacitorLocalhostAnd127001() {
+        assertTrue(MainActivity.isAllowedWebViewFrameOrigin("http://localhost/", true));
+        assertTrue(MainActivity.isAllowedWebViewFrameOrigin("http://localhost:80/", true));
+        assertTrue(MainActivity.isAllowedWebViewFrameOrigin("https://localhost/index.html", false));
+        assertTrue(MainActivity.isAllowedWebViewFrameOrigin("https://localhost:443/index.html", false));
+        assertTrue(MainActivity.isAllowedWebViewFrameOrigin("capacitor://localhost/app", true));
+        assertTrue(MainActivity.isAllowedWebViewFrameOrigin("http://127.0.0.1/", false));
+
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin(null, false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("https://evil.example/course", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("http://localhost.evil.example/", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("http://localhost./", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("http://localhost@evil.example/", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("http://127.0.0.1:9999/", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("https://localhost:8443/", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("capacitor://localhost:8080/", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("http://192.168.1.5:8765/", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("http://127.0.0.2/", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("javascript:alert(1)", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("data:text/html,<script>alert(1)</script>", false));
+        assertFalse(MainActivity.isAllowedWebViewFrameOrigin("file:///android_asset/index.html", false));
+
+        assertTrue(MainActivity.isSameExactOrigin("http://localhost/notes", "http://localhost:80"));
+        assertFalse(MainActivity.isSameExactOrigin("http://localhost:9999/notes", "http://localhost"));
+        assertFalse(MainActivity.isSameExactOrigin("https://localhost/", "http://localhost"));
+    }
+
+    @Test
+    public void blockedSubframeDocumentRequestBlocksCrossOriginIframesButAllowsNormalSubresources() {
+        Map<String, String> iframeHdrs = new HashMap<>();
+        iframeHdrs.put("Sec-Fetch-Dest", "iframe");
+        iframeHdrs.put("Sec-Fetch-Mode", "navigate");
+
+        Map<String, String> legacyHtmlHdrs = new HashMap<>();
+        legacyHtmlHdrs.put("Accept", "text/html,application/xhtml+xml,*/*;q=0.8");
+
+        Map<String, String> xhrHdrs = new HashMap<>();
+        xhrHdrs.put("Sec-Fetch-Dest", "empty");
+        xhrHdrs.put("Sec-Fetch-Mode", "cors");
+        xhrHdrs.put("Accept", "application/json");
+
+        // Cross-origin & rogue-port iframe loads MUST be blocked
+        assertTrue(MainActivity.isBlockedSubframeDocumentRequest("https://ocw.mit.edu/course", false, iframeHdrs));
+        assertTrue(MainActivity.isBlockedSubframeDocumentRequest("https://evil.example/phish", false, legacyHtmlHdrs));
+        assertTrue(MainActivity.isBlockedSubframeDocumentRequest("http://192.168.1.5:8765/", false, iframeHdrs));
+        assertTrue(MainActivity.isBlockedSubframeDocumentRequest("http://127.0.0.1:9999/rogue", false, iframeHdrs));
+
+        // Same-origin Capacitor iframe stays allowed
+        assertFalse(MainActivity.isBlockedSubframeDocumentRequest("http://localhost/frame.html", false, iframeHdrs));
+        assertFalse(MainActivity.isBlockedSubframeDocumentRequest("http://127.0.0.1/frame.html", false, iframeHdrs));
+
+        // Normal main-app API/LAN fetch subresources MUST NOT be falsely blocked
+        assertFalse(MainActivity.isBlockedSubframeDocumentRequest("http://192.168.1.5:8765/api/health", false, xhrHdrs));
+        assertFalse(MainActivity.isBlockedSubframeDocumentRequest("https://api.deepseek.com/v1/models", false, xhrHdrs));
+
+        // Main-frame requests are not handled as subframe blocks
+        assertFalse(MainActivity.isBlockedSubframeDocumentRequest("http://localhost/", true, Collections.emptyMap()));
     }
 }

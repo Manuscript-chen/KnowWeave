@@ -458,7 +458,7 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
   /* 手机端取消收起态突出的 ×；仅在展开态于球下方、两个按钮的缝隙里提供轻量「收起」 */
   .spiro-corner-close {
     left: 0;
-    top: 31px;
+    top: 28px;
     transform: translateX(-50%);
     width: auto;
     min-width: 36px;
@@ -499,7 +499,7 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
     width: auto;
     min-width: 54px;
     height: 54px;
-    padding: 0 9px;
+    padding: 0 10px;
     gap: 3px;
     border-radius: 999px;
     border-width: 1px;
@@ -525,7 +525,7 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
   }
   .spiro-dial-item .dial-lbl-short {
     display: block;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 500;
     line-height: 1.05;
     letter-spacing: 0;

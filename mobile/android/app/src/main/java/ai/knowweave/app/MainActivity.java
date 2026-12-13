@@ -3,6 +3,7 @@ package ai.knowweave.app;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -18,31 +19,42 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.WebViewListener;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -74,6 +86,157 @@ public class MainActivity extends BridgeActivity {
     private final AtomicBoolean interfacesAttached = new AtomicBoolean(false);
     private final AtomicBoolean listenerRegistered = new AtomicBoolean(false);
     private volatile boolean activityDestroyed = false;
+
+    private static int normalizedPort(String lowScheme, int rawPort) {
+        if (rawPort != -1) return rawPort;
+        if ("http".equals(lowScheme)) return 80;
+        if ("https".equals(lowScheme)) return 443;
+        return -1;
+    }
+
+    /**
+     * Strictly restricts WebView document/frame origins that may coexist with KnowWeaveNative
+     * to the exact default local Capacitor app origin (localhost / 127.0.0.1 without rogue ports).
+     */
+    public static boolean isAllowedWebViewFrameOrigin(String url, boolean isMainFrame) {
+        if (url == null) return false;
+        String trimmed = url.trim();
+        if (trimmed.isEmpty()) return false;
+        try {
+            URI uri = new URI(trimmed);
+            String scheme = uri.getScheme();
+            if (scheme == null) return false;
+            String lowScheme = scheme.toLowerCase(Locale.ROOT);
+            if (!"http".equals(lowScheme) && !"https".equals(lowScheme) && !"capacitor".equals(lowScheme)) {
+                return false;
+            }
+            if (uri.getRawUserInfo() != null) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) return false;
+            String lowHost = host.toLowerCase(Locale.ROOT);
+            int port = uri.getPort();
+            if ("capacitor".equals(lowScheme)) {
+                return "localhost".equals(lowHost) && port == -1;
+            }
+            if (!"localhost".equals(lowHost) && !"127.0.0.1".equals(lowHost)) {
+                return false;
+            }
+            int effPort = normalizedPort(lowScheme, port);
+            return ("http".equals(lowScheme) && effPort == 80)
+                || ("https".equals(lowScheme) && effPort == 443);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Exact (scheme, host, effectivePort) origin equality check used to bind native bridge
+     * calls strictly to the live Capacitor local origin.
+     */
+    public static boolean isSameExactOrigin(String urlA, String urlB) {
+        if (urlA == null || urlB == null) return false;
+        try {
+            URI a = new URI(urlA.trim());
+            URI b = new URI(urlB.trim());
+            String sa = a.getScheme();
+            String sb = b.getScheme();
+            String ha = a.getHost();
+            String hb = b.getHost();
+            if (sa == null || sb == null || ha == null || hb == null) return false;
+            if (a.getRawUserInfo() != null || b.getRawUserInfo() != null) return false;
+            String lsa = sa.toLowerCase(Locale.ROOT);
+            String lsb = sb.toLowerCase(Locale.ROOT);
+            return lsa.equals(lsb)
+                && ha.equalsIgnoreCase(hb)
+                && normalizedPort(lsa, a.getPort()) == normalizedPort(lsb, b.getPort());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Identifies third-party iframe/subframe navigation or document loads that must be blocked
+     * with HTTP 403 while permitting normal main-app fetch/XHR/media subresources.
+     */
+    public static boolean isBlockedSubframeDocumentRequest(String url, boolean isMainFrame, Map<String, String> headers) {
+        if (isMainFrame) return false;
+        if (isAllowedWebViewFrameOrigin(url, false)) return false;
+
+        String secFetchDest = "";
+        String secFetchMode = "";
+        String accept = "";
+        if (headers != null) {
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                String k = entry.getKey();
+                if (k == null) continue;
+                String v = entry.getValue() == null ? "" : entry.getValue().trim().toLowerCase(Locale.ROOT);
+                if ("sec-fetch-dest".equalsIgnoreCase(k)) {
+                    secFetchDest = v;
+                } else if ("sec-fetch-mode".equalsIgnoreCase(k)) {
+                    secFetchMode = v;
+                } else if ("accept".equalsIgnoreCase(k)) {
+                    accept = v;
+                }
+            }
+        }
+        if ("iframe".equals(secFetchDest)
+            || "frame".equals(secFetchDest)
+            || "fencedframe".equals(secFetchDest)
+            || "embed".equals(secFetchDest)
+            || "object".equals(secFetchDest)
+            || "document".equals(secFetchDest)) {
+            return true;
+        }
+        if ("navigate".equals(secFetchMode)) {
+            return true;
+        }
+        if (secFetchDest.isEmpty() && (accept.contains("text/html") || accept.contains("application/xhtml+xml"))) {
+            return true;
+        }
+        return false;
+    }
+
+    private final class KnowWeaveWebViewClient extends BridgeWebViewClient {
+        KnowWeaveWebViewClient(Bridge bridge) {
+            super(bridge);
+        }
+
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            if (request != null) {
+                Uri uri = request.getUrl();
+                String urlStr = uri != null ? uri.toString() : "";
+                boolean isMain = request.isForMainFrame();
+                if (!isMain && isBlockedSubframeDocumentRequest(urlStr, false, request.getRequestHeaders())) {
+                    Log.w(TAG, "Blocked cross-origin subframe document load in WebView: " + urlStr);
+                    return new WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        403,
+                        "Forbidden",
+                        Collections.emptyMap(),
+                        new ByteArrayInputStream(new byte[0])
+                    );
+                }
+            }
+            return super.shouldInterceptRequest(view, request);
+        }
+
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            if (request != null && !request.isForMainFrame()) {
+                Uri uri = request.getUrl();
+                String urlStr = uri != null ? uri.toString() : "";
+                if (!isAllowedWebViewFrameOrigin(urlStr, false)) {
+                    Log.w(TAG, "Blocked cross-origin subframe navigation in WebView: " + urlStr);
+                    return true;
+                }
+            }
+            return super.shouldOverrideUrlLoading(view, request);
+        }
+    }
 
     private SharedPreferences bootPrefs() {
         return getApplicationContext().getSharedPreferences(BOOT_PREFS_NAME, Context.MODE_PRIVATE);
@@ -157,8 +320,11 @@ public class MainActivity extends BridgeActivity {
 
         super.load();
 
-        if (this.bridge != null && this.bridge.getWebView() != null) {
-            attachNativeInterfacesOnce(this.bridge.getWebView());
+        if (this.bridge != null) {
+            this.bridge.setWebViewClient(new KnowWeaveWebViewClient(this.bridge));
+            if (this.bridge.getWebView() != null) {
+                attachNativeInterfacesOnce(this.bridge.getWebView());
+            }
         }
     }
 
@@ -474,8 +640,60 @@ public class MainActivity extends BridgeActivity {
             return getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         }
 
+        private boolean isTrustedWebViewOrigin() {
+            if (activityDestroyed || webView == null) return false;
+            String currentUrl = null;
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                try {
+                    currentUrl = webView.getUrl();
+                } catch (Throwable ignored) {}
+            } else {
+                final AtomicReference<String> urlRef = new AtomicReference<>(null);
+                final CountDownLatch latch = new CountDownLatch(1);
+                boolean posted = mainHandler.post(() -> {
+                    try {
+                        if (!activityDestroyed && webView != null) {
+                            urlRef.set(webView.getUrl());
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+                if (!posted) return false;
+                boolean completed = false;
+                try {
+                    completed = latch.await(500L, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                if (!completed) {
+                    Log.w(TAG, "Timed out verifying live WebView origin; failing closed");
+                    return false;
+                }
+                currentUrl = urlRef.get();
+            }
+            if (currentUrl == null || currentUrl.isEmpty()) {
+                Log.w(TAG, "Rejected KnowWeaveNative call with empty live WebView URL (fail closed)");
+                return false;
+            }
+            boolean allowed = isAllowedWebViewFrameOrigin(currentUrl, true);
+            if (allowed && bridge != null) {
+                String expectedLocalUrl = bridge.getLocalUrl();
+                if (expectedLocalUrl != null && !expectedLocalUrl.isEmpty()) {
+                    allowed = isSameExactOrigin(currentUrl, expectedLocalUrl);
+                }
+            }
+            if (!allowed) {
+                Log.w(TAG, "Rejected KnowWeaveNative call from untrusted origin: " + currentUrl);
+            }
+            return allowed;
+        }
+
         @JavascriptInterface
         public void markBootReady() {
+            if (!isTrustedWebViewOrigin()) return;
             try {
                 sessionRendererRecoveries = 0;
                 bootPrefs().edit()
@@ -487,11 +705,13 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void setSystemBars(String bgHex, boolean isDark) {
+            if (!isTrustedWebViewOrigin()) return;
             applySystemBarColors(bgHex, isDark);
         }
 
         @JavascriptInterface
         public String getBootDiagnostics() {
+            if (!isTrustedWebViewOrigin()) return "{}";
             try {
                 SharedPreferences bp = bootPrefs();
                 JSONObject obj = new JSONObject();
@@ -509,6 +729,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void setSafeMode(boolean enabled) {
+            if (!isTrustedWebViewOrigin()) return;
             try {
                 SharedPreferences.Editor ed = bootPrefs().edit().putBoolean("safe_mode", enabled);
                 if (!enabled) {
@@ -521,6 +742,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean resetUiLayoutCache() {
+            if (!isTrustedWebViewOrigin()) return false;
             try {
                 SharedPreferences.Editor ed = prefs().edit();
                 for (String k : UI_LAYOUT_CACHE_KEYS) {
@@ -534,6 +756,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean backupAndResetCorruptConfig(String key) {
+            if (!isTrustedWebViewOrigin()) return false;
             if (key == null || key.isEmpty()) return false;
             try {
                 SharedPreferences p = prefs();
@@ -551,6 +774,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void setItem(String key, String value) {
+            if (!isTrustedWebViewOrigin()) return;
             if (key == null) return;
             try {
                 SharedPreferences.Editor ed = prefs().edit();
@@ -564,6 +788,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String getItem(String key) {
+            if (!isTrustedWebViewOrigin()) return "";
             if (key == null) return "";
             try {
                 String v = prefs().getString("kv:" + key, "");
@@ -576,6 +801,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean setSecret(String key, String plainText) {
+            if (!isTrustedWebViewOrigin()) return false;
             if (key == null) return false;
             try {
                 SharedPreferences.Editor ed = prefs().edit();
@@ -614,6 +840,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String getSecret(String key) {
+            if (!isTrustedWebViewOrigin()) return "";
             if (key == null) return "";
             try {
                 String raw = prefs().getString("sec:" + key, "");
@@ -640,6 +867,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void cancelStream(String reqId) {
+            if (!isTrustedWebViewOrigin()) return;
             if (reqId == null) return;
             HttpURLConnection conn = activeStreams.remove(reqId);
             if (conn != null) {
@@ -655,6 +883,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void startStream(final String reqId, final String urlStr, final String method, final String headersJson, final String body) {
+            if (!isTrustedWebViewOrigin()) return;
             if (activityDestroyed || reqId == null || urlStr == null || urlStr.isEmpty()) return;
             try {
                 streamExecutor.execute(() -> {

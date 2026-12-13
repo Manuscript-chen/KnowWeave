@@ -2,7 +2,7 @@
  * 统一采用单一轻盈细线几何线稿 + 圆形转盘选择器交互（不再使用不同图形对应不同功能的映射）。
  */
 
-import { getUiLang, t } from './i18n.js?v=84';
+import { t } from './i18n.js?v=84';
 
 export class SpiroActionRegistry {
  constructor() {
@@ -75,7 +75,7 @@ export function createDefaultSpiroRegistry() {
  reg.register({
   id: 'nav_learn',
   label: t('nav.learn'),
-  shortLabel: getUiLang() === 'en' ? 'Quiz' : t('nav.learn'),
+  shortLabel: t('nav.learn'),
   sublabel: t('spiro.sub_learn'),
   icon: 'navLearn',
   mode: 'route',

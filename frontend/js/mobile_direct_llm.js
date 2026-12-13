@@ -595,6 +595,7 @@ function _migrateLegacyDirectModelsIfNeeded() {
   if (!Array.isArray(legacy) || !legacy.length) return [];
 
   const byProv = new Map();
+  let allKeysMigrated = true;
   for (const m of legacy) {
     const rawPid = String(m.presetId || 'openai').trim().toLowerCase() || 'openai';
     const pid = LEGACY_PRESET_ID_ALIAS[rawPid] || rawPid;
@@ -620,7 +621,9 @@ function _migrateLegacyDirectModelsIfNeeded() {
     const pv = byProv.get(pid);
     const oldKey = loadModelSecretKey(m.id);
     if (oldKey && !hasProviderSecretKey(pid)) {
-      saveProviderSecretKey(pid, oldKey);
+      if (!saveProviderSecretKey(pid, oldKey)) {
+        allKeysMigrated = false;
+      }
     }
     const mid = String(m.model || '').trim();
     if (mid && !pv.models.some((x) => x.id === mid)) {
@@ -633,7 +636,7 @@ function _migrateLegacyDirectModelsIfNeeded() {
     }
   }
   const migrated = Array.from(byProv.values());
-  if (migrated.length) _saveRawProviders(migrated);
+  if (migrated.length && allKeysMigrated) _saveRawProviders(migrated);
   return migrated;
 }
 
@@ -730,14 +733,17 @@ export function saveDirectProvider({
     updatedAt: Date.now(),
   };
 
+  if (apiKey !== undefined && String(apiKey).trim() !== '') {
+    const savedKey = saveProviderSecretKey(cleanId, String(apiKey).trim());
+    if (!savedKey) {
+      throw new Error('设备加密密钥库暂不可用，未能安全保存 API Key，已中止保存配置');
+    }
+  }
+
   const idx = rawList.findIndex((x) => x.id === cleanId);
   if (idx >= 0) rawList[idx] = entry;
   else rawList.unshift(entry);
   _saveRawProviders(rawList);
-
-  if (apiKey !== undefined && String(apiKey).trim() !== '') {
-    saveProviderSecretKey(cleanId, String(apiKey).trim());
-  }
 
   if (setDefaultModelId) {
     setActiveDirectModelId(makeProviderModelEntryId(cleanId, setDefaultModelId));

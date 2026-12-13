@@ -54,6 +54,30 @@ namespace KnowWeaveLauncher
             if (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps) return false;
             return !string.IsNullOrWhiteSpace(u.Host);
         }
+
+        public static bool IsLoopbackHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string clean = host.Trim().TrimStart('[').TrimEnd(']');
+            if (string.Equals(clean, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(clean, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(clean, "::1", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            IPAddress ip;
+            return IPAddress.TryParse(clean, out ip) &&
+                   (ip.Equals(IPAddress.Loopback) || ip.Equals(IPAddress.IPv6Loopback));
+        }
+
+        public static bool IsAllowedLoopbackUrl(string uriStr)
+        {
+            if (!IsAllowedExternalUrl(uriStr)) return false;
+            Uri u;
+            if (!Uri.TryCreate(uriStr.Trim(), UriKind.Absolute, out u)) return false;
+            if (!string.IsNullOrEmpty(u.UserInfo)) return false;
+            return IsLoopbackHost(u.Host);
+        }
     }
 
     internal sealed class WindowStateStore
@@ -1576,9 +1600,7 @@ namespace KnowWeaveLauncher
 
         private static bool IsLoopbackHost(string host)
         {
-            return string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(host, "::1", StringComparison.OrdinalIgnoreCase);
+            return ShellOptions.IsLoopbackHost(host);
         }
 
         private bool IsTrustedMessageOrigin(string sourceUri)
@@ -2188,7 +2210,7 @@ namespace KnowWeaveLauncher
                 else if (a == "--url" && i + 1 < args.Length)
                 {
                     string candidate = args[++i];
-                    if (ShellOptions.IsAllowedExternalUrl(candidate))
+                    if (ShellOptions.IsAllowedLoopbackUrl(candidate))
                     {
                         opts.ExplicitUrl = candidate.Trim();
                     }

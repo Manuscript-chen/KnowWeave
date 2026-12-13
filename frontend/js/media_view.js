@@ -416,14 +416,32 @@ export class MediaController {
       if (typeof window !== 'undefined' && window.location && u.origin === window.location.origin) {
         return false;
       }
-      const host = String(u.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+      const host = String(u.hostname || '')
+        .toLowerCase()
+        .replace(/^\[|\]$/g, '')
+        .replace(/\.+$/, '');
+      if (!host) return false;
       if (
         host === 'localhost' ||
+        host.endsWith('.localhost') ||
+        host === '0.0.0.0' ||
+        host.startsWith('0.') ||
         host === '127.0.0.1' ||
         host.startsWith('127.') ||
+        host === '::' ||
         host === '::1' ||
-        host === '0.0.0.0' ||
-        host.endsWith('.localhost')
+        /^[0:]+$/.test(host) ||
+        /^[0:]+1$/.test(host) ||
+        host.startsWith('::ffff:') ||
+        /^(?:0*:){0,5}ffff:/i.test(host) ||
+        /^::(?:[0-9a-f]{1,4}:[0-9a-f]{1,4}|(?:\d{1,3}\.){3}\d{1,3})$/i.test(host) ||
+        /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+        /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(host) ||
+        /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host) ||
+        /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
+        /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host) ||
+        /^fe[89ab][0-9a-f]:/i.test(host) ||
+        /^f[cd][0-9a-f]{2}:/i.test(host)
       ) {
         return false;
       }
@@ -713,7 +731,8 @@ export class MediaController {
 
   render() {
     const L = this.activeLesson;
-    const isMob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
+    const isNativeShell = isNativeMobileShell() || Boolean(typeof window !== 'undefined' && window.KnowWeaveNative);
+    const isMob = isNativeShell || (window.innerWidth || 1280) <= 860;
     const desktopUnavailable = this.isDesktopProcessingUnavailable();
     const base = getApiBase() || '';
     const streamSrc = L && L.has_media_file && !this.offline ? `${base}/api/media/stream/${encodeURIComponent(L.id)}` : '';
@@ -803,11 +822,27 @@ export class MediaController {
                               </div>
                               ${
                                 hasSafeUrl
-                                  ? `<div class="media-split-frame-wrap">
-                                      <iframe id="mediaSplitWebFrame" class="media-split-iframe" src="${esc(effectiveUrl)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer" title="原网页分屏伴学"></iframe>
-                                      <div class="tiny media-split-hint">若原商业网课通过 X-Frame-Options 禁止页内嵌入，请点右上「新窗口打开 ↗」并排播放，同时直接在下方持续听写或记录时间戳讲稿（零破解、零盗源）。</div>
-                                    </div>`
-                                  : `<div class="tiny media-split-placeholder">填入商业或公开课程网页地址即可在内置分屏中对照观看；同时可使用下方计时器与实时听写/手动速记，持续积累带时间戳讲稿。</div>`
+                                  ? isNativeShell
+                                    ? `<div class="media-split-frame-wrap" id="mediaSplitNativeExternalCard">
+                                        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--bg-subtle)">
+                                          <div style="min-width:0;flex:1">
+                                            <div style="font-size:13px;font-weight:600">${getUiLang() === 'en' ? 'Isolated Mode: Open Course in System Browser' : '安全隔离：请在系统浏览器打开课程网页'}</div>
+                                            <div class="tiny" style="margin-top:3px">${getUiLang() === 'en' ? 'Third-party web embeds are disabled in the native mobile shell to isolate device credentials; open externally while keeping live dictation and timestamp notes here.' : '移动端原生壳禁用页内第三方网页嵌入以隔离本机密钥桥接；点右侧按钮可在系统浏览器并排观看，同时在此继续实时听写与时间戳记笔记。'}</div>
+                                          </div>
+                                          <a class="btn sm" id="btnSplitOpenExternalNative" href="${esc(effectiveUrl)}" target="_blank" rel="noopener noreferrer">${getUiLang() === 'en' ? 'Open in Browser ↗' : '系统浏览器打开 ↗'}</a>
+                                        </div>
+                                      </div>`
+                                    : `<div class="media-split-frame-wrap">
+                                        <iframe id="mediaSplitWebFrame" class="media-split-iframe" src="${esc(effectiveUrl)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer" title="原网页分屏伴学"></iframe>
+                                        <div class="tiny media-split-hint">若原商业网课通过 X-Frame-Options 禁止页内嵌入，请点右上「新窗口打开 ↗」并排播放，同时直接在下方持续听写或记录时间戳讲稿（零破解、零盗源）。</div>
+                                      </div>`
+                                  : `<div class="tiny media-split-placeholder">${
+                                      isNativeShell
+                                        ? getUiLang() === 'en'
+                                          ? 'Enter a course webpage URL to open safely in your system browser while taking live dictation and timestamped notes here.'
+                                          : '填入商业或公开课程网页地址后可通过系统浏览器安全并排观看；同时可使用下方计时器与实时听写/手动速记，持续积累带时间戳讲稿。'
+                                        : '填入商业或公开课程网页地址即可在内置分屏中对照观看；同时可使用下方计时器与实时听写/手动速记，持续积累带时间戳讲稿。'
+                                    }</div>`
                               }
                               <div class="media-live-dictation" id="mediaLiveDictationPanel">
                                 <div class="media-live-dictation-bar">

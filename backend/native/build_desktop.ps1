@@ -1,6 +1,7 @@
 ﻿param(
     [string]$WebView2Version = "1.0.2903.40",
-    [switch]$DebugBuild
+    [switch]$DebugBuild,
+    [switch]$DownloadOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,6 +44,11 @@ if (-not ((Test-Path $CoreDll) -and (Test-Path $WinFormsDll) -and (Test-Path $Lo
 }
 else {
     Write-Host "[1/2] Reusing cached WebView2 SDK binaries in $Wv2Dir"
+}
+
+if ($DownloadOnly) {
+    Write-Host "[OK] WebView2 SDK binaries ready in $Wv2Dir (DownloadOnly)"
+    exit 0
 }
 
 # 2) 使用 Windows 内置 .NET Framework 4.x csc.exe 编译独立桌面壳
