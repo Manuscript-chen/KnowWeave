@@ -1,14 +1,14 @@
 """学习引擎 API：画像 / 教学指令 / 老虎机 / FSRS 卡片 / 题库 / 判分 / 错题本 / 计划 / 推荐 / 周报 / 目标 / 停车场。"""
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from .. import db
+from .. import config, db
 from ..learn import NotFound, exercises, fsrs, learner, planner
 
 router = APIRouter(prefix="/api/learn", tags=["learn"])
@@ -982,7 +982,7 @@ async def goals_ai_plan(body: AIGoalPlanIn):
 
 
 @router.get("/goals")
-def goals_list(active_only: bool = True, include_archived: bool = False):
+def goals_list(active_only: bool = False, include_archived: bool = False):
     return planner.list_goals(active_only=active_only and not include_archived)
 
 
@@ -1093,22 +1093,31 @@ def parking_done(parking_id: str):
 # ---------------------------------------------------------------- P1-1 统一「今日」队列 + 冲刺参数 (exam/buffer/rollover)
 def _get_sprint_config() -> dict[str, Any]:
     saved = db.get_setting("learn_sprint_config", {}) or {}
+    uprefs = db.get_setting("user_preferences", {}) or {}
+    up_sprint = uprefs.get("sprint_config") if isinstance(uprefs, dict) else {}
+    if not isinstance(up_sprint, dict):
+        up_sprint = {}
     goals = planner.list_goals(active_only=True) or planner.list_goals()
     default_exam = goals[0].get("target_date") if goals else ""
     prof = learner.get_profile()
-    return {
-        "exam_date": str(saved.get("exam_date") if saved.get("exam_date") is not None else (default_exam or "")),
-        "daily_minutes": int(saved.get("daily_minutes") or prof.get("daily_minutes") or 60),
-        "buffer_days": max(0, min(14, int(saved.get("buffer_days") if saved.get("buffer_days") is not None else 3))),
-        "rollover_hour": max(0, min(12, int(saved.get("rollover_hour") if saved.get("rollover_hour") is not None else 4))),
+    defaults = config.SprintConfigPrefs().model_dump()
+    raw = {
+        "exam_date": saved.get("exam_date") if saved.get("exam_date") is not None else (up_sprint.get("exam_date") if up_sprint.get("exam_date") is not None else (default_exam or defaults["exam_date"])),
+        "daily_minutes": saved.get("daily_minutes") if saved.get("daily_minutes") is not None else (up_sprint.get("daily_minutes") if up_sprint.get("daily_minutes") is not None else (prof.get("daily_minutes") or defaults["daily_minutes"])),
+        "buffer_days": saved.get("buffer_days") if saved.get("buffer_days") is not None else (up_sprint.get("buffer_days") if up_sprint.get("buffer_days") is not None else defaults["buffer_days"]),
+        "rollover_hour": saved.get("rollover_hour") if saved.get("rollover_hour") is not None else (up_sprint.get("rollover_hour") if up_sprint.get("rollover_hour") is not None else defaults["rollover_hour"]),
     }
+    try:
+        return config.SprintConfigPrefs.model_validate(raw).model_dump()
+    except ValidationError:
+        return defaults
 
 
 class SprintConfigIn(BaseModel):
-    exam_date: str = ""
-    daily_minutes: int = 60
-    buffer_days: int = 3
-    rollover_hour: int = 4
+    exam_date: str | None = None
+    daily_minutes: config.StrictIntField | None = None
+    buffer_days: config.StrictIntField | None = None
+    rollover_hour: config.StrictIntField | None = None
 
 
 @router.get("/sprint-config")
@@ -1118,13 +1127,22 @@ def get_sprint_config():
 
 @router.put("/sprint-config")
 def put_sprint_config(body: SprintConfigIn):
-    cfg = {
-        "exam_date": (body.exam_date or "").strip()[:10],
-        "daily_minutes": max(5, min(1440, int(body.daily_minutes or 60))),
-        "buffer_days": max(0, min(14, int(body.buffer_days))),
-        "rollover_hour": max(0, min(12, int(body.rollover_hour))),
-    }
+    cur = _get_sprint_config()
+    inc = body.model_dump(exclude_unset=True)
+    merged = {**cur, **inc}
+    try:
+        cfg = config.SprintConfigPrefs.model_validate(merged).model_dump()
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors()) from None
+    old_day = config.logical_today(rollover_hour=cur.get("rollover_hour")).isoformat()
     db.set_setting("learn_sprint_config", cfg)
+    uprefs = db.get_setting("user_preferences", {}) or {}
+    if isinstance(uprefs, dict):
+        uprefs["sprint_config"] = dict(cfg)
+        db.set_setting("user_preferences", uprefs)
+    new_day = config.logical_today(rollover_hour=cfg["rollover_hour"]).isoformat()
+    for d_inv in {old_day, new_day}:
+        db.exec("DELETE FROM plans WHERE date=?", (d_inv,))
     return cfg
 
 
@@ -1135,19 +1153,17 @@ def get_today_queue(limit: int = 40):
     from ..vault import store as vstore
 
     cfg = _get_sprint_config()
-    now_dt = datetime.now()
-    eff_dt = now_dt - timedelta(days=1) if now_dt.hour < cfg["rollover_hour"] else now_dt
-    eff_today = eff_dt.date()
+    eff_today = config.logical_today(rollover_hour=cfg["rollover_hour"])
     eff_today_str = eff_today.isoformat()
 
-    days_to_exam = planner.days_remaining_to(cfg["exam_date"])
+    days_to_exam = planner.days_remaining_to(cfg["exam_date"], today=eff_today)
 
     in_buffer = days_to_exam is not None and 0 <= days_to_exam <= cfg["buffer_days"]
 
     items: list[dict[str, Any]] = []
 
     # 1. 到期闪卡（考前缓冲期自动暂停全新未学卡，只保留复习巩固卡；按换日口径统一取足量到期卡）
-    due_cards = fsrs.due_cards(limit=max(100, limit))
+    due_cards = fsrs.due_cards(now=config.local_now().astimezone(timezone.utc), limit=max(100, limit))
     card_count = 0
     for c in due_cards:
         reps = int(c.get("reps") or 0)
@@ -1280,31 +1296,11 @@ def get_today_queue(limit: int = 40):
 
 # ---------------------------------------------------------------- P1-3 AI 待确认草稿箱 + 学习画像快照回滚
 def _ensure_p1_tables() -> None:
-    db.exec(
-        """CREATE TABLE IF NOT EXISTS study_drafts (
-            id TEXT PRIMARY KEY,
-            kind TEXT NOT NULL,
-            title TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            source_type TEXT DEFAULT '',
-            source_ref TEXT DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'pending',
-            created TEXT NOT NULL,
-            updated TEXT NOT NULL
-        )"""
-    )
-    db.exec(
-        """CREATE TABLE IF NOT EXISTS profile_snapshots (
-            id TEXT PRIMARY KEY,
-            reason TEXT DEFAULT '',
-            profile_json TEXT NOT NULL,
-            created TEXT NOT NULL
-        )"""
-    )
+    """Deprecated compatibility no-op: study_drafts and profile_snapshots are managed in app.db.MIGRATIONS."""
+    db.conn()
 
 
 def _save_profile_snapshot(prof: dict[str, Any], reason: str = "") -> dict[str, Any]:
-    _ensure_p1_tables()
     sid = f"ps_{db.new_id()[:10]}"
     now = db.now()
     db.insert(
@@ -1320,7 +1316,6 @@ def _save_profile_snapshot(prof: dict[str, Any], reason: str = "") -> dict[str, 
 
 @router.get("/profile/snapshots")
 def list_profile_snapshots():
-    _ensure_p1_tables()
     rows = db.q("SELECT id, reason, created, profile_json FROM profile_snapshots ORDER BY created DESC LIMIT 10")
     out = []
     for r in rows:
@@ -1335,7 +1330,6 @@ def list_profile_snapshots():
 
 @router.post("/profile/rollback/{snap_id}")
 def rollback_profile_snapshot(snap_id: str):
-    _ensure_p1_tables()
     row = db.q1("SELECT * FROM profile_snapshots WHERE id=?", (snap_id,))
     if not row:
         raise HTTPException(404, "未找到该画像快照")
@@ -1345,7 +1339,6 @@ def rollback_profile_snapshot(snap_id: str):
 
 
 def _create_study_draft(kind: str, title: str, payload: dict[str, Any], source_type: str = "", source_ref: str = "") -> dict[str, Any]:
-    _ensure_p1_tables()
     did = f"dr_{db.new_id()[:10]}"
     now = db.now()
     # 诚实留空：缺答案字段原样保留空串，绝不编造
@@ -1398,7 +1391,6 @@ class DraftBatchIn(BaseModel):
 
 @router.get("/drafts")
 def list_study_drafts(status: str = "pending"):
-    _ensure_p1_tables()
     rows = db.q(
         "SELECT * FROM study_drafts WHERE status=? ORDER BY created DESC LIMIT 100",
         (status,),
@@ -1433,7 +1425,6 @@ def create_study_drafts(body: DraftBatchIn):
 
 @router.put("/drafts/{draft_id}")
 def update_study_draft(draft_id: str, fields: dict[str, Any]):
-    _ensure_p1_tables()
     row = db.q1("SELECT * FROM study_drafts WHERE id=?", (draft_id,))
     if not row:
         raise HTTPException(404, "草稿不存在")
@@ -1475,7 +1466,6 @@ def _commit_one_draft(row: dict[str, Any]) -> dict[str, Any]:
 
 @router.post("/drafts/{draft_id}/commit")
 def commit_study_draft(draft_id: str):
-    _ensure_p1_tables()
     row = db.q1("SELECT * FROM study_drafts WHERE id=? AND status='pending'", (draft_id,))
     if not row:
         raise HTTPException(404, "待确认草稿不存在或已入库")
@@ -1484,7 +1474,6 @@ def commit_study_draft(draft_id: str):
 
 @router.post("/drafts/commit-all")
 def commit_all_study_drafts():
-    _ensure_p1_tables()
     rows = db.q("SELECT * FROM study_drafts WHERE status='pending' ORDER BY created ASC")
     res = [_commit_one_draft(r) for r in rows]
     return {"ok": True, "committed_count": len(res), "items": res}
@@ -1492,6 +1481,5 @@ def commit_all_study_drafts():
 
 @router.delete("/drafts/{draft_id}")
 def delete_study_draft(draft_id: str):
-    _ensure_p1_tables()
     db.exec("UPDATE study_drafts SET status='discarded', updated=? WHERE id=?", (db.now(), draft_id))
     return {"ok": True}

@@ -39,7 +39,17 @@ def test_routes(client):
 
 
 def test_same_api_add_and_discover(client, monkeypatch):
+    import socket
     import httpx
+
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if str(host).lower() == "gw.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
     m1 = client.post(
         "/api/system/models",

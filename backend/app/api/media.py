@@ -47,25 +47,8 @@ def _media_dir() -> Path:
 
 
 def _ensure_media_tables() -> None:
-    db.exec(
-        """CREATE TABLE IF NOT EXISTS media_lessons (
-            id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            source_type TEXT NOT NULL DEFAULT 'local_video',
-            media_filename TEXT DEFAULT '',
-            mime_type TEXT DEFAULT '',
-            source_url TEXT DEFAULT '',
-            duration_sec REAL DEFAULT 0,
-            transcript_json TEXT DEFAULT '[]',
-            chapters_json TEXT DEFAULT '[]',
-            notes_markdown TEXT DEFAULT '',
-            notes_path TEXT DEFAULT '',
-            mindmap_mermaid TEXT DEFAULT '',
-            slides_json TEXT DEFAULT '[]',
-            created TEXT NOT NULL,
-            updated TEXT NOT NULL
-        )"""
-    )
+    """Deprecated compatibility no-op: media_lessons is managed in app.db.MIGRATIONS."""
+    db.conn()
 
 
 def _fmt_ts(sec: float) -> str:
@@ -187,14 +170,12 @@ def media_capabilities() -> dict[str, Any]:
 
 @router.get("/lessons")
 def list_lessons() -> list[dict[str, Any]]:
-    _ensure_media_tables()
-    rows = db.q("SELECT * FROM media_lessons ORDER BY updated DESC LIMIT 80")
+    rows = db.q("SELECT * FROM media_lessons ORDER BY updated DESC")
     return [_hydrate_lesson(r) for r in rows if r]
 
 
 @router.get("/lessons/{lesson_id}")
 def get_lesson(lesson_id: str) -> dict[str, Any]:
-    _ensure_media_tables()
     row = db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,))
     if not row:
         raise HTTPException(404, "未找到该音视频课程")
@@ -203,7 +184,6 @@ def get_lesson(lesson_id: str) -> dict[str, Any]:
 
 @router.delete("/lessons/{lesson_id}")
 def delete_lesson(lesson_id: str) -> dict[str, Any]:
-    _ensure_media_tables()
     row = db.q1("SELECT media_filename FROM media_lessons WHERE id=?", (lesson_id,))
     if row and row.get("media_filename"):
         fp = _media_dir() / row["media_filename"]
@@ -225,7 +205,6 @@ async def upload_media_lesson(
     subtitle_file: UploadFile | None = File(default=None),
 ) -> dict[str, Any]:
     """导入本地视频/音频 + 字幕文件，或建立网页课程/讲稿学习空间。"""
-    _ensure_media_tables()
     lid = f"ml_{db.new_id()[:10]}"
     now = db.now()
     saved_filename = ""
@@ -307,7 +286,6 @@ async def upload_media_lesson(
 @router.get("/stream/{lesson_id}")
 def stream_media_file(lesson_id: str, range: str | None = Header(default=None)):
     """支持 HTTP 206 Range 断点拖动播放本地视频/音频。"""
-    _ensure_media_tables()
     row = db.q1("SELECT media_filename, mime_type FROM media_lessons WHERE id=?", (lesson_id,))
     if not row or not row.get("media_filename"):
         raise HTTPException(404, "该课程没有本地音视频文件")
@@ -363,7 +341,6 @@ async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | 
     """一键生成章节概览、带 [mm:ss] 跳转徽章的结构化笔记、Mermaid 脑图，并将练习题送入待确认草稿箱。"""
     from .learn import _create_study_draft
 
-    _ensure_media_tables()
     row = db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,))
     lesson = _hydrate_lesson(row)
     if not lesson:
@@ -491,7 +468,6 @@ class LessonAskIn(BaseModel):
 @router.post("/lessons/{lesson_id}/ask")
 async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, Any]:
     """基于本课字幕与课件的课内问答，返回带可点击 [mm:ss] 时间戳的回答与引用片段。"""
-    _ensure_media_tables()
     lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,)))
     if not lesson:
         raise HTTPException(404, "课程不存在")
@@ -560,7 +536,6 @@ class LessonNoteIn(BaseModel):
 
 @router.post("/lessons/{lesson_id}/note")
 def append_lesson_timestamp_note(lesson_id: str, body: LessonNoteIn) -> dict[str, Any]:
-    _ensure_media_tables()
     row = db.q1("SELECT notes_markdown FROM media_lessons WHERE id=?", (lesson_id,))
     if not row:
         raise HTTPException(404, "课程不存在")
@@ -581,7 +556,6 @@ class SlideCaptureIn(BaseModel):
 @router.post("/lessons/{lesson_id}/slide")
 def capture_lesson_slide(lesson_id: str, body: SlideCaptureIn) -> dict[str, Any]:
     """保存播放器当前帧截图作为课件摘录（附时间戳），供复盘点击回跳。"""
-    _ensure_media_tables()
     row = db.q1("SELECT slides_json FROM media_lessons WHERE id=?", (lesson_id,))
     if not row:
         raise HTTPException(404, "课程不存在")

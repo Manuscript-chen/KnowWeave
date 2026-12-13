@@ -4,6 +4,11 @@
  */
 
 import { EXACT_PHRASES, PATTERN_RULES } from './i18n_phrases.js?v=84';
+import {
+  ERROR_MESSAGES,
+  formatErrorCode as _formatErrorCode,
+  formatApiError as _formatApiError,
+} from './i18n_errors.js?v=84';
 
 const UI_LANG_STORAGE_KEY = 'kw_ui_lang_v1';
 
@@ -507,6 +512,9 @@ let _runtimeUiLang = null;
 
 export function getUiLang() {
   try {
+    if (typeof globalThis !== 'undefined' && globalThis.__KW_UI_LANG__) {
+      return globalThis.__KW_UI_LANG__;
+    }
     if (_runtimeUiLang) return _runtimeUiLang;
     if (typeof window !== 'undefined' && window.location?.search) {
       const qLang = new URLSearchParams(window.location.search).get('lang');
@@ -526,6 +534,7 @@ export function setUiLang(lang) {
   const code = normalizeUiLang(lang);
   _runtimeUiLang = code;
   try {
+    if (typeof globalThis !== 'undefined') globalThis.__KW_UI_LANG__ = code;
     localStorage.setItem(UI_LANG_STORAGE_KEY, code);
     if (typeof window !== 'undefined' && window.location?.search && window.history?.replaceState) {
       const u = new URL(window.location.href);
@@ -739,6 +748,20 @@ export function startI18nObserver() {
   attributeFilter: I18N_ATTRS,
  });
 }
+
+export function formatErrorCode(errorCode, params = {}, lang = getUiLang(), fallback = '') {
+  return _formatErrorCode(errorCode, params, lang, fallback);
+}
+
+export function formatApiError(errOrPayload, lang = getUiLang()) {
+  return _formatApiError(errOrPayload, lang);
+}
+
+export function resolveErrorMessage(errOrPayload, lang = getUiLang()) {
+  return _formatApiError(errOrPayload, lang);
+}
+
+export { ERROR_MESSAGES };
 
 export function applyStaticI18n(root = document) {
   if (!root || !root.querySelectorAll) return;

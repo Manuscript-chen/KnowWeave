@@ -285,15 +285,20 @@ def _str_list(v: Any, field: str) -> list[str]:
     return [str(x).strip()[:40] for x in v if str(x).strip()][:20]
 
 
-def update_profile(changes: dict) -> dict:
+def update_profile(changes: dict, *, _sync_prefs: bool = True) -> dict:
     """部分更新学习画像；abilities / prefs 为合并更新。参数非法时抛 ValueError。"""
     if not isinstance(changes, dict):
         raise ValueError("changes 必须是对象")
-    unknown = set(changes) - set(PROFILE_KEYS)
+    norm_changes = dict(changes)
+    if "nickname" in norm_changes:
+        nick = norm_changes.pop("nickname")
+        if "name" not in norm_changes:
+            norm_changes["name"] = nick
+    unknown = set(norm_changes) - set(PROFILE_KEYS)
     if unknown:
         raise ValueError(f"未知画像字段: {', '.join(sorted(unknown))}")
     cur = get_profile()
-    for k, v in changes.items():
+    for k, v in norm_changes.items():
         if k in ("name", "goal", "stage", "grade", "major"):
             cur[k] = str(v or "").strip()[:200]
         elif k == "abilities":
@@ -333,16 +338,66 @@ def update_profile(changes: dict) -> dict:
         elif k in ("strengths", "weaknesses", "learning_tracks"):
             cur[k] = _str_list(v, k)
         elif k == "daily_minutes":
+            if isinstance(v, bool):
+                raise ValueError("daily_minutes 必须是整数")
             try:
                 m = int(v)
             except (TypeError, ValueError):
                 raise ValueError("daily_minutes 必须是整数") from None
-            if not 1 <= m <= 1440:
-                raise ValueError("daily_minutes 应在 1-1440 之间")
+            if not config.DAILY_MINUTES_MIN <= m <= config.DAILY_MINUTES_MAX:
+                raise ValueError(f"daily_minutes 应在 {config.DAILY_MINUTES_MIN}-{config.DAILY_MINUTES_MAX} 之间")
             cur[k] = m
-    for k in changes:
+    for k in norm_changes:
         _lset(f"profile.{k}", cur[k])
+    if _sync_prefs:
+        sync_to_preferences(cur, keys=set(norm_changes))
     return get_profile()
+
+
+def sync_to_preferences(prof: dict[str, Any], *, keys: set[str] | None = None) -> None:
+    """将 learner 画像单向同步至 user_preferences.profile（共享写路径，无循环触发）。"""
+    saved = db.get_setting("user_preferences", {}) or {}
+    if not isinstance(saved, dict):
+        saved = {}
+    defaults = config.default_user_preferences()
+    cur_prof = {**defaults["profile"], **(saved.get("profile") if isinstance(saved.get("profile"), dict) else {})}
+    key_map = {
+        "name": "display_name",
+        "stage": "stage",
+        "grade": "grade",
+        "major": "major",
+        "learning_tracks": "learning_tracks",
+        "daily_minutes": "daily_minutes",
+    }
+    changed = False
+    for lk, pk in key_map.items():
+        if keys is not None and lk not in keys:
+            continue
+        if lk in prof:
+            val = prof[lk]
+            if cur_prof.get(pk) != val:
+                cur_prof[pk] = val
+                changed = True
+    if changed:
+        saved["profile"] = cur_prof
+        db.set_setting("user_preferences", saved)
+
+
+def sync_from_preferences(pref_profile: dict[str, Any]) -> dict:
+    """将 user_preferences.profile 同步至 learner 画像（共享写路径）。"""
+    if not isinstance(pref_profile, dict):
+        return get_profile()
+    patch: dict[str, Any] = {}
+    if "display_name" in pref_profile:
+        dn = str(pref_profile.get("display_name") or "").strip()
+        if dn:
+            patch["name"] = dn
+    for k in ("stage", "grade", "major", "learning_tracks", "daily_minutes"):
+        if k in pref_profile and pref_profile[k] is not None:
+            patch[k] = pref_profile[k]
+    if not patch:
+        return get_profile()
+    return update_profile(patch, _sync_prefs=False)
 
 
 # ---------------------------------------------------------------- 教学策略老虎机
@@ -646,6 +701,8 @@ def teaching_instruction(
 
     identity_parts = [prof.get("stage") or "", prof.get("grade") or "", prof.get("major") or ""]
     identity_txt = " ".join(x for x in identity_parts if x).strip()
+    learner_name = str(prof.get("name") or "").strip()
+    name_tag = f" 称呼={learner_name[:20]}" if learner_name and learner_name != "同学" else ""
 
     if tk == "quiz":
         lines = [f"#学生 {subj_txt}θ={_theta_label(theta)} 难度适配=按能力校准"]
@@ -669,7 +726,7 @@ def teaching_instruction(
         return truncate_tokens("\n".join(lines), 100)
 
     if tk == "plan":
-        lines = [f"#学生 {subj_txt}θ={_theta_label(theta)} 每日时长={int(prof.get('daily_minutes') or 60)}分钟"]
+        lines = [f"#学生{name_tag} {subj_txt}θ={_theta_label(theta)} 每日时长={int(prof.get('daily_minutes') or 60)}分钟"]
         if identity_txt:
             lines.append(f"#学段与主方向 {identity_txt}")
         tracks = [t for t in (prof.get("learning_tracks") or []) if t and t != prof.get("major")]
@@ -688,7 +745,7 @@ def teaching_instruction(
 
     # T1: task_kind == "teach"
     m = str(mode or "").strip().lower()
-    lines = [f"#学生 {subj_txt}θ={_theta_label(theta)} 节奏={PREF_OPTIONS['pace'].get(pace, '中')} "
+    lines = [f"#学生{name_tag} {subj_txt}θ={_theta_label(theta)} 节奏={PREF_OPTIONS['pace'].get(pace, '中')} "
              f"新术语≤{max(1, new_terms)}/次 篇幅={PREF_OPTIONS['length'].get(prefs.get('length'), '标准')}"]
     if identity_txt:
         lines.append(f"#学段与主方向 {identity_txt}")
@@ -739,14 +796,6 @@ def teaching_instruction(
 
 def _backup_profile_snapshot(reason: str) -> None:
     try:
-        db.exec(
-            """CREATE TABLE IF NOT EXISTS profile_snapshots (
-                id TEXT PRIMARY KEY,
-                reason TEXT DEFAULT '',
-                profile_json TEXT NOT NULL,
-                created TEXT NOT NULL
-            )"""
-        )
         prof = get_profile()
         db.insert("profile_snapshots", {
             "id": f"ps_{db.new_id()[:10]}",

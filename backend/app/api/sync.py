@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import posixpath
 import re
 import secrets
 import socket
@@ -22,7 +23,7 @@ import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .. import db
+from .. import db, net_guard
 from ..learn import exercises, fsrs, learner, planner
 from ..providers import registry
 from ..rag import kb as kb_mod
@@ -32,59 +33,14 @@ router = APIRouter(prefix="/api/sync", tags=["sync"])
 
 
 def _ensure_sync_tables() -> None:
-    db.exec(
-        """CREATE TABLE IF NOT EXISTS sync_accounts (
-            id TEXT PRIMARY KEY,
-            username TEXT UNIQUE NOT NULL,
-            pwd_salt TEXT NOT NULL,
-            pwd_hash TEXT NOT NULL,
-            created TEXT NOT NULL,
-            updated TEXT NOT NULL
-        )"""
-    )
-    db.exec(
-        """CREATE TABLE IF NOT EXISTS sync_tokens (
-            token_hash TEXT PRIMARY KEY,
-            account_id TEXT NOT NULL,
-            device_name TEXT,
-            created TEXT NOT NULL
-        )"""
-    )
-    db.exec(
-        """CREATE TABLE IF NOT EXISTS sync_snapshots (
-            account_id TEXT PRIMARY KEY,
-            revision INTEGER NOT NULL DEFAULT 1,
-            bundle_json TEXT NOT NULL,
-            updated TEXT NOT NULL
-        )"""
-    )
-    db.exec(
-        """CREATE TABLE IF NOT EXISTS sync_pre_restore_snapshots (
-            id TEXT PRIMARY KEY,
-            label TEXT NOT NULL,
-            counts_json TEXT NOT NULL,
-            bundle_json TEXT NOT NULL,
-            created TEXT NOT NULL
-        )"""
-    )
-    db.exec(
-        """CREATE TABLE IF NOT EXISTS sync_devices (
-            device_id TEXT PRIMARY KEY,
-            device_name TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT '手机端',
-            token_hash TEXT NOT NULL,
-            created TEXT NOT NULL,
-            last_seen TEXT NOT NULL,
-            revoked INTEGER NOT NULL DEFAULT 0
-        )"""
-    )
+    """Deprecated compatibility no-op: sync_* tables are managed in app.db.MIGRATIONS."""
+    db.conn()
 
 
 def _device_from_token(token: str | None) -> dict[str, Any] | None:
     tok = (token or "").strip()
     if not tok:
         return None
-    _ensure_sync_tables()
     th = _hash_token(tok)
     row = db.q1(
         "SELECT device_id, device_name, role, created, last_seen FROM sync_devices WHERE token_hash=? AND revoked=0",
@@ -101,7 +57,6 @@ def _device_from_token(token: str | None) -> dict[str, Any] | None:
 
 def _issue_device_token(device_id: str | None, device_name: str | None, role: str = "手机端") -> tuple[str, str]:
     """为单台手机/平板签发持久化设备同步令牌（按 device_id 隔离，支持多设备共存与独立撤销）。"""
-    _ensure_sync_tables()
     clean_id = re.sub(r"[^A-Za-z0-9_.:-]", "", (device_id or "").strip())[:48]
     if not clean_id:
         clean_id = f"dev_{secrets.token_hex(6)}"
@@ -147,7 +102,6 @@ def _extract_bearer(authorization: str | None) -> str:
 def _account_from_token(token: str) -> dict | None:
     if not token:
         return None
-    _ensure_sync_tables()
     th = _hash_token(token)
     row = db.q1(
         """SELECT a.id, a.username, a.created, a.updated
@@ -190,10 +144,9 @@ def _get_pin_exp_iso() -> str:
 
 
 def _save_pre_restore_snapshot(label: str = "_pre_restore") -> dict[str, Any]:
-    _ensure_sync_tables()
     snap_id = f"pre_{db.new_id()[:10]}"
     now = db.now()
-    bundle = _build_sync_bundle()
+    bundle = _build_sync_bundle(for_local_backup=True)
     counts = _collect_counts()
     db.insert(
         "sync_pre_restore_snapshots",
@@ -359,12 +312,53 @@ def _collect_counts() -> dict[str, int]:
     }
 
 
-def _build_sync_bundle(since: str | None = None) -> dict[str, Any]:
+def _normalize_sync_path(raw_path: str | None) -> str:
+    s = str(raw_path or "").strip().replace("\\", "/").lstrip("/")
+    if not s:
+        return ""
+    if re.match(r"^[A-Za-z]:", s):
+        return ""
+    norm = posixpath.normpath(s)
+    if norm in ("", ".") or norm.startswith(".."):
+        return ""
+    return norm
+
+
+def _is_sync_private_note_path(raw_path: str | None) -> bool:
+    """判定路径是否在同步出站/入站中被私密目录墙隔离（_private/、配置 private_folders、_memories/、_inbox/、.conflict-）。"""
+    clean = _normalize_sync_path(raw_path)
+    if not clean:
+        return True
+    low = clean.lower()
+    parts = [p for p in low.split("/") if p]
+    if low.startswith("_memories/") or "_memories" in parts[:-1] or low == "_memories":
+        return True
+    if ".conflict-" in low:
+        return True
+    flags = net_guard.get_privacy_flags()
+    if flags["private_vault"]:
+        if low.startswith("_inbox/") or "_inbox" in parts[:-1] or low == "_inbox":
+            return True
+        for pf in flags["private_folders"]:
+            pnorm = pf.replace("\\", "/").strip("/").lower()
+            if pnorm and (low == pnorm or low.startswith(pnorm + "/") or pnorm in parts[:-1]):
+                return True
+        try:
+            if store.is_private_path(clean):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def _build_sync_bundle(since: str | None = None, *, for_local_backup: bool = False) -> dict[str, Any]:
     """构建完整可跨端同步的学习数据包（严格不含任何 API Key / Token / 密码，并自动排除私密文件夹笔记）。"""
+    flags = net_guard.get_privacy_flags()
+    private_vault = flags["private_vault"]
     all_notes = store.list_notes()
     notes_out: list[dict[str, Any]] = []
     for meta in all_notes:
-        if store.is_private_path(meta.get("path")):
+        if _is_sync_private_note_path(meta.get("path")):
             continue
         full = store.read_note(meta["path"])
         if not full:
@@ -406,13 +400,18 @@ def _build_sync_bundle(since: str | None = None) -> dict[str, Any]:
     kb_list_out: list[dict[str, Any]] = []
     kb_docs_out: list[dict[str, Any]] = []
     for k in kb_mod.list_kbs():
+        allow_cloud = bool(k.get("allow_cloud", True))
+        if not for_local_backup and private_vault and not allow_cloud:
+            continue
         kb_list_out.append({
             "id": k["id"],
             "name": k["name"],
             "description": k.get("description") or "",
             "doc_count": int(k.get("doc_count") or 0),
             "chunk_count": int(k.get("chunk_count") or 0),
-            "allow_cloud": bool(k.get("allow_cloud", True)),
+            "allow_cloud": allow_cloud,
+            "contextual": bool(k.get("contextual", False)),
+            "chunk_size": int(k.get("chunk_size") or 600),
         })
         for d in kb_mod.list_documents(k["id"]):
             chunks = db.q("SELECT text, page FROM chunks WHERE doc_id=? ORDER BY ord ASC", (d["id"],))
@@ -432,12 +431,11 @@ def _build_sync_bundle(since: str | None = None) -> dict[str, Any]:
     # P2-1 同步音视频课程元数据、字幕、章节与时间戳笔记（不含体积巨大的原始 mp4 二进制）
     media_lessons_out: list[dict[str, Any]] = []
     try:
-        from .media import _ensure_media_tables, _hydrate_lesson
-        _ensure_media_tables()
-        for r in db.q("SELECT * FROM media_lessons ORDER BY updated DESC LIMIT 30"):
+        from .media import _hydrate_lesson
+        for r in db.q("SELECT * FROM media_lessons ORDER BY updated DESC"):
             hl = _hydrate_lesson(r)
             if hl:
-                media_lessons_out.append({**hl, "slides": []})
+                media_lessons_out.append(hl)
     except Exception:  # noqa: BLE001
         pass
 
@@ -526,17 +524,22 @@ def _build_sync_bundle(since: str | None = None) -> dict[str, Any]:
     graph_edges_out: list[dict[str, Any]] = []
     graph_subjects_out: list[str] = []
     try:
-        graph_nodes_out = db.q(
-            "SELECT id, name, subject, kind, summary, status, mastery, importance, note_path, created, updated "
-            "FROM concepts ORDER BY updated DESC LIMIT 600"
-        )
+        graph_nodes_out = [
+            gn for gn in db.q(
+                "SELECT id, name, subject, kind, summary, status, mastery, importance, note_path, created, updated "
+                "FROM concepts ORDER BY updated DESC LIMIT 600"
+            )
+            if not (gn.get("note_path") and _is_sync_private_note_path(gn.get("note_path")))
+        ]
         note_titles_ci = {
             str(n.get("title") or "").strip().casefold(): n["path"]
             for n in notes_out
             if not n.get("is_memory") and n.get("title")
         }
         subj_set: set[str] = set()
+        kept_node_ids: set[str] = set()
         for gn in graph_nodes_out:
+            kept_node_ids.add(str(gn.get("id") or ""))
             if gn.get("note_path"):
                 gn["source_kind"] = "note"
             else:
@@ -550,10 +553,13 @@ def _build_sync_bundle(since: str | None = None) -> dict[str, Any]:
             if sb:
                 subj_set.add(sb)
         graph_subjects_out = sorted(subj_set)
-        graph_edges_out = db.q(
-            "SELECT id, src, dst, type, reason, confirmed, origin, confidence, created "
-            "FROM concept_links ORDER BY created DESC LIMIT 1500"
-        )
+        graph_edges_out = [
+            ge for ge in db.q(
+                "SELECT id, src, dst, type, reason, confirmed, origin, confidence, created "
+                "FROM concept_links ORDER BY created DESC LIMIT 1500"
+            )
+            if str(ge.get("src") or "") in kept_node_ids and str(ge.get("dst") or "") in kept_node_ids
+        ]
     except Exception:  # noqa: BLE001
         pass
 
@@ -603,7 +609,7 @@ def _merge_notes_into_store(push_notes: list[dict[str, Any]]) -> tuple[list[dict
         content = str(item.get("content") or "")
         base_hash = str(item.get("base_hash") or "")
         cli_ts = str(item.get("updated_at") or item.get("updated") or "")
-        if not path or ".conflict-" in path:
+        if not path or ".conflict-" in path.lower() or _is_sync_private_note_path(path):
             continue
         existing = None
         try:
@@ -666,7 +672,7 @@ def _merge_deleted_notes_into_store(deleted_notes: list[dict[str, Any]]) -> list
             continue
         path = str(item.get("path") or "").strip()
         del_ts = str(item.get("deleted_at") or "").strip()
-        if not path or store.is_private_path(path):
+        if not path or _is_sync_private_note_path(path):
             continue
         try:
             existing = store.read_note(path)
@@ -927,8 +933,13 @@ def _merge_plan_completions(completions: list[dict[str, Any]] | None) -> list[di
     return applied
 
 
-async def _merge_full_bundle_into_db(incoming: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+async def _merge_full_bundle_into_db(
+    incoming: dict[str, Any],
+    *,
+    for_local_backup: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """将来自云数据库或快照包的完整学习数据合并入本地 SQLite 与笔记库。"""
+    private_vault = net_guard.get_privacy_flags()["private_vault"]
     in_notes = incoming.get("notes") or []
     note_items = [
         {
@@ -972,15 +983,44 @@ async def _merge_full_bundle_into_db(incoming: dict[str, Any]) -> tuple[list[dic
             except Exception:  # noqa: BLE001
                 pass
 
-    # 合并知识库文档（仅补齐本地尚不存在的知识库与资料）
+    # 合并知识库与文档（优先按导入快照中的 KB 元数据恢复 allow_cloud / contextual / chunk_size）
     existing_kbs = {k["name"]: k for k in kb_mod.list_kbs()}
+    incoming_kbs = [k for k in (incoming.get("kbs") or []) if isinstance(k, dict) and str(k.get("name") or "").strip()]
+    kb_meta_by_name = {str(k["name"]).strip(): k for k in incoming_kbs}
+    kb_meta_by_id = {str(k["id"]): k for k in incoming_kbs if k.get("id")}
+
+    for kmeta in incoming_kbs:
+        kb_name = str(kmeta.get("name") or "").strip()
+        if not kb_name or kb_name in existing_kbs:
+            continue
+        try:
+            created_kb = kb_mod.create_kb(
+                kb_name,
+                str(kmeta.get("description") or ""),
+                allow_cloud=bool(kmeta.get("allow_cloud", True)),
+                contextual=bool(kmeta.get("contextual", False)),
+                chunk_size=int(kmeta.get("chunk_size") or 600),
+            )
+            existing_kbs[kb_name] = created_kb
+        except Exception:  # noqa: BLE001
+            pass
+
     for d in incoming.get("kb_docs") or []:
         if not isinstance(d, dict) or not d.get("text"):
             continue
         kb_name = str(d.get("kb_name") or "同步知识库").strip()
         target_kb = existing_kbs.get(kb_name)
+        if target_kb and not for_local_backup and private_vault and not bool(target_kb.get("allow_cloud", True)):
+            continue
         if not target_kb:
-            target_kb = kb_mod.create_kb(kb_name, "由跨端数据库同步自动恢复", allow_cloud=True, contextual=False)
+            kmeta = kb_meta_by_name.get(kb_name) or kb_meta_by_id.get(str(d.get("kb_id") or "")) or {}
+            target_kb = kb_mod.create_kb(
+                kb_name,
+                str(kmeta.get("description") or "由跨端数据库同步自动恢复"),
+                allow_cloud=bool(kmeta.get("allow_cloud", True)),
+                contextual=bool(kmeta.get("contextual", False)),
+                chunk_size=int(kmeta.get("chunk_size") or 600),
+            )
             existing_kbs[kb_name] = target_kb
         doc_titles = {x["title"] for x in kb_mod.list_documents(target_kb["id"])}
         title = str(d.get("title") or "同步资料").strip()
@@ -990,31 +1030,33 @@ async def _merge_full_bundle_into_db(incoming: dict[str, Any]) -> tuple[list[dic
             except Exception:  # noqa: BLE001
                 pass
 
-    # 合并音视频课程元数据、字幕、章节与时间戳笔记
+    # 合并音视频课程元数据、字幕、章节、笔记与课件截帧
     media_in = incoming.get("media_lessons") or []
     if media_in:
         try:
-            from .media import _ensure_media_tables
-            _ensure_media_tables()
             for ml in media_in:
                 if not isinstance(ml, dict) or not ml.get("id"):
                     continue
                 if db.q1("SELECT id FROM media_lessons WHERE id=?", (ml["id"],)):
                     continue
                 now_m = db.now()
+                notes_md = ml.get("notes_markdown")
+                if notes_md is None and isinstance(ml.get("notes"), str):
+                    notes_md = ml.get("notes")
                 db.insert("media_lessons", {
                     "id": str(ml["id"]),
                     "title": str(ml.get("title") or "未命名课程"),
-                    "source_type": str(ml.get("source_type") or "link"),
+                    "source_type": str(ml.get("source_type") or "local_video"),
+                    "media_filename": str(ml.get("media_filename") or ""),
+                    "mime_type": str(ml.get("mime_type") or ""),
                     "source_url": str(ml.get("source_url") or ""),
-                    "local_path": str(ml.get("local_path") or ""),
                     "duration_sec": float(ml.get("duration_sec") or 0),
-                    "subject": str(ml.get("subject") or ""),
                     "transcript_json": json.dumps(ml.get("transcript") or [], ensure_ascii=False),
                     "chapters_json": json.dumps(ml.get("chapters") or [], ensure_ascii=False),
-                    "notes_json": json.dumps(ml.get("notes") or [], ensure_ascii=False),
+                    "notes_markdown": str(notes_md or ""),
+                    "notes_path": str(ml.get("notes_path") or ""),
+                    "mindmap_mermaid": str(ml.get("mindmap_mermaid") or ""),
                     "slides_json": json.dumps(ml.get("slides") or [], ensure_ascii=False),
-                    "summary": str(ml.get("summary") or ""),
                     "created": str(ml.get("created") or now_m),
                     "updated": str(ml.get("updated") or now_m),
                 }, replace=True)
@@ -1162,7 +1204,6 @@ def sync_lan_ping(request: Request) -> dict[str, Any]:
 
 
 def _list_recent_devices() -> list[dict[str, Any]]:
-    _ensure_sync_tables()
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     # 1) 优先读取支持多设备独立标识与撤销的 sync_devices 表
@@ -1239,7 +1280,6 @@ def revoke_sync_device(device_id: str, request: Request) -> dict[str, Any]:
     """撤销指定手机/平板的持久化同步令牌，不影响其他已配对设备。"""
     if not _is_loopback(request):
         raise HTTPException(403, "仅允许本机撤销设备授权")
-    _ensure_sync_tables()
     did = (device_id or "").strip()
     if not did:
         raise HTTPException(400, "缺少设备标识")
@@ -1253,7 +1293,6 @@ def revoke_sync_device(device_id: str, request: Request) -> dict[str, Any]:
 
 @router.get("/info")
 def sync_info(request: Request, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    _ensure_sync_tables()
     port = request.url.port or 8765
     ips = _lan_ips()
     is_local = _is_loopback(request)
@@ -1301,7 +1340,6 @@ class AccountAuthIn(BaseModel):
 
 @router.post("/account/register")
 def register_account(body: AccountAuthIn) -> dict[str, Any]:
-    _ensure_sync_tables()
     uname = body.username.strip()
     pwd = body.password
     if len(uname) < 2 or len(uname) > 48:
@@ -1352,7 +1390,6 @@ def register_account(body: AccountAuthIn) -> dict[str, Any]:
 
 @router.post("/account/login")
 def login_account(body: AccountAuthIn) -> dict[str, Any]:
-    _ensure_sync_tables()
     uname = body.username.strip()
     row = db.q1("SELECT * FROM sync_accounts WHERE lower(username)=lower(?)", (uname,))
     if not row:
@@ -1501,7 +1538,7 @@ def _safe_sync_table_name(raw: str | None) -> str:
 
 
 def _validate_remote_sync_url(raw_url: str, provider: str) -> str:
-    """校验外部云数据库地址，拦截非安全协议、回环、链路本地及云元数据地址（防 SSRF）。"""
+    """校验外部云数据库地址，执行 Fail-Closed SSRF 拦截（含 DNS 解析失败与重定向校验，仅在显式开启局域网放行时允许私网）。"""
     from urllib.parse import urlsplit
     u = (raw_url or "").strip().rstrip("/")
     if not u:
@@ -1510,24 +1547,11 @@ def _validate_remote_sync_url(raw_url: str, provider: str) -> str:
     sp = urlsplit(norm_u)
     if sp.scheme not in ("http", "https") or not sp.hostname:
         raise HTTPException(400, "外部数据库地址必须为有效的 http(s):// 或 libsql:// 地址")
-    host = (sp.hostname or "").strip().lower()
-    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254", "metadata.google.internal", "metadata"):
-        raise HTTPException(400, "拒绝将回环或云元数据地址配置为外部云数据库")
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
-            raise HTTPException(400, "外部云数据库地址不允许指向本机或链路本地网段")
-    except ValueError:
-        try:
-            infos = socket.getaddrinfo(host, sp.port or (443 if sp.scheme == "https" else 80), type=socket.SOCK_STREAM)
-            for info in infos:
-                addr = ipaddress.ip_address(info[4][0])
-                if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-                    raise HTTPException(400, "外部云数据库域名解析到受限地址，已拦截")
-        except HTTPException:
-            raise
-        except OSError:
-            pass
+    flags = net_guard.get_privacy_flags()
+    allow_lan = flags["allow_lan_webdav"]
+    ok, err = net_guard.validate_outbound_url(norm_u, allow_lan=allow_lan, resolve_dns=True)
+    if not ok:
+        raise HTTPException(400, err)
     return u
 
 
@@ -1558,65 +1582,83 @@ class DbSyncRunIn(BaseModel):
 
 
 async def _remote_db_pull(cfg: dict[str, Any], secret: str) -> dict[str, Any] | None:
+    flags = net_guard.get_privacy_flags()
+    if flags["airgapped"]:
+        raise HTTPException(503, "已开启纯断网模式，已拦截外部云端同步请求")
+    allow_lan = flags["allow_lan_webdav"]
     prov = cfg.get("provider") or "supabase"
     url = _validate_remote_sync_url(cfg.get("endpoint_url") or "", prov)
     ns = cfg.get("namespace") or "default"
     tbl = _safe_sync_table_name(cfg.get("table_name"))
 
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as cli:
-        if prov == "supabase":
-            headers = {"apikey": secret, "Authorization": f"Bearer {secret}"} if secret else {}
-            r = await cli.get(f"{url}/rest/v1/{tbl}", params={"id": f"eq.{ns}", "select": "bundle_json"}, headers=headers)
-            if r.status_code >= 400:
-                raise HTTPException(502, f"Supabase 数据库读取失败 (HTTP {r.status_code})")
-            rows = r.json()
-            if rows and isinstance(rows, list) and rows[0].get("bundle_json"):
-                raw = rows[0]["bundle_json"]
-                return json.loads(raw) if isinstance(raw, str) else raw
-            return None
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as cli:
+            if prov == "supabase":
+                headers = {"apikey": secret, "Authorization": f"Bearer {secret}"} if secret else {}
+                r = await net_guard.safe_request(
+                    cli, "GET", f"{url}/rest/v1/{tbl}",
+                    allow_lan=allow_lan,
+                    params={"id": f"eq.{ns}", "select": "bundle_json"},
+                    headers=headers,
+                )
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"Supabase 数据库读取失败 (HTTP {r.status_code})")
+                rows = r.json()
+                if rows and isinstance(rows, list) and rows[0].get("bundle_json"):
+                    raw = rows[0]["bundle_json"]
+                    return json.loads(raw) if isinstance(raw, str) else raw
+                return None
 
-        if prov == "turso":
-            http_url = url.replace("libsql://", "https://")
-            headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"} if secret else {"Content-Type": "application/json"}
-            payload = {
-                "requests": [
-                    {"type": "execute", "stmt": {"sql": f"CREATE TABLE IF NOT EXISTS {tbl} (id TEXT PRIMARY KEY, bundle_json TEXT, updated_at TEXT)"}},
-                    {"type": "execute", "stmt": {"sql": f"SELECT bundle_json FROM {tbl} WHERE id = ?", "args": [{"type": "text", "value": ns}]}},
-                    {"type": "close"},
-                ]
-            }
-            r = await cli.post(f"{http_url}/v2/pipeline", headers=headers, json=payload)
-            if r.status_code >= 400:
-                raise HTTPException(502, f"Turso LibSQL 数据库读取失败 (HTTP {r.status_code})")
-            res = r.json()
-            rows = (((res.get("results") or [{}])[1].get("response") or {}).get("result") or {}).get("rows") or []
-            if rows and rows[0] and rows[0][0].get("value"):
-                return json.loads(rows[0][0]["value"])
-            return None
+            if prov == "turso":
+                http_url = url.replace("libsql://", "https://")
+                headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"} if secret else {"Content-Type": "application/json"}
+                payload = {
+                    "requests": [
+                        {"type": "execute", "stmt": {"sql": f"CREATE TABLE IF NOT EXISTS {tbl} (id TEXT PRIMARY KEY, bundle_json TEXT, updated_at TEXT)"}},
+                        {"type": "execute", "stmt": {"sql": f"SELECT bundle_json FROM {tbl} WHERE id = ?", "args": [{"type": "text", "value": ns}]}},
+                        {"type": "close"},
+                    ]
+                }
+                r = await net_guard.safe_request(cli, "POST", f"{http_url}/v2/pipeline", allow_lan=allow_lan, headers=headers, json=payload)
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"Turso LibSQL 数据库读取失败 (HTTP {r.status_code})")
+                res = r.json()
+                rows = (((res.get("results") or [{}])[1].get("response") or {}).get("result") or {}).get("rows") or []
+                if rows and rows[0] and rows[0][0].get("value"):
+                    return json.loads(rows[0][0]["value"])
+                return None
 
-        if prov == "webdav":
-            auth = (cfg.get("username") or "", secret) if (cfg.get("username") or secret) else None
-            r = await cli.get(f"{url}/{ns}.kwdb.json", auth=auth)
+            if prov == "webdav":
+                auth = (cfg.get("username") or "", secret) if (cfg.get("username") or secret) else None
+                r = await net_guard.safe_request(cli, "GET", f"{url}/{ns}.kwdb.json", allow_lan=allow_lan, auth=auth)
+                if r.status_code == 404:
+                    return None
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"WebDAV 读取失败 (HTTP {r.status_code})")
+                return r.json()
+
+            # rest_kv
+            headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+            r = await net_guard.safe_request(cli, "GET", f"{url}/{ns}", allow_lan=allow_lan, headers=headers)
             if r.status_code == 404:
                 return None
             if r.status_code >= 400:
-                raise HTTPException(502, f"WebDAV 读取失败 (HTTP {r.status_code})")
-            return r.json()
-
-        # rest_kv
-        headers = {"Authorization": f"Bearer {secret}"} if secret else {}
-        r = await cli.get(f"{url}/{ns}", headers=headers)
-        if r.status_code == 404:
-            return None
-        if r.status_code >= 400:
-            raise HTTPException(502, f"远程 REST 数据库读取失败 (HTTP {r.status_code})")
-        data = r.json()
-        if isinstance(data, dict) and isinstance(data.get("result"), str):
-            return json.loads(data["result"])
-        return data.get("bundle") if isinstance(data, dict) and "bundle" in data else data
+                raise HTTPException(502, f"远程 REST 数据库读取失败 (HTTP {r.status_code})")
+            data = r.json()
+            if isinstance(data, dict) and isinstance(data.get("result"), str):
+                return json.loads(data["result"])
+            return data.get("bundle") if isinstance(data, dict) and "bundle" in data else data
+    except net_guard.AirgappedBlockedError as e:
+        raise HTTPException(503, str(e)) from None
+    except net_guard.UnsafeOutboundUrlError as e:
+        raise HTTPException(400, f"重定向或目标地址被安全策略拦截：{e}") from None
 
 
 async def _remote_db_push(cfg: dict[str, Any], secret: str, bundle: dict[str, Any]) -> None:
+    flags = net_guard.get_privacy_flags()
+    if flags["airgapped"]:
+        raise HTTPException(503, "已开启纯断网模式，已拦截外部云端同步请求")
+    allow_lan = flags["allow_lan_webdav"]
     prov = cfg.get("provider") or "supabase"
     url = _validate_remote_sync_url(cfg.get("endpoint_url") or "", prov)
     ns = cfg.get("namespace") or "default"
@@ -1624,67 +1666,87 @@ async def _remote_db_push(cfg: dict[str, Any], secret: str, bundle: dict[str, An
     now = db.now()
     bundle_str = json.dumps(bundle, ensure_ascii=False)
 
-    async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as cli:
-        if prov == "supabase":
-            headers = {
-                "Content-Type": "application/json",
-                "Prefer": "resolution=merge-duplicates",
-                **({"apikey": secret, "Authorization": f"Bearer {secret}"} if secret else {}),
-            }
-            r = await cli.post(
-                f"{url}/rest/v1/{tbl}",
-                headers=headers,
-                json={"id": ns, "bundle_json": bundle, "updated_at": now},
-            )
-            if r.status_code >= 400:
-                raise HTTPException(502, f"Supabase 数据库写入失败 (HTTP {r.status_code})")
-            return
+    try:
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as cli:
+            if prov == "supabase":
+                headers = {
+                    "Content-Type": "application/json",
+                    "Prefer": "resolution=merge-duplicates",
+                    **({"apikey": secret, "Authorization": f"Bearer {secret}"} if secret else {}),
+                }
+                r = await net_guard.safe_request(
+                    cli,
+                    "POST",
+                    f"{url}/rest/v1/{tbl}",
+                    allow_lan=allow_lan,
+                    headers=headers,
+                    json={"id": ns, "bundle_json": bundle, "updated_at": now},
+                )
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"Supabase 数据库写入失败 (HTTP {r.status_code})")
+                return
 
-        if prov == "turso":
-            http_url = url.replace("libsql://", "https://")
-            headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"} if secret else {"Content-Type": "application/json"}
-            payload = {
-                "requests": [
-                    {"type": "execute", "stmt": {"sql": f"CREATE TABLE IF NOT EXISTS {tbl} (id TEXT PRIMARY KEY, bundle_json TEXT, updated_at TEXT)"}},
-                    {
-                        "type": "execute",
-                        "stmt": {
-                            "sql": f"INSERT OR REPLACE INTO {tbl} (id, bundle_json, updated_at) VALUES (?, ?, ?)",
-                            "args": [
-                                {"type": "text", "value": ns},
-                                {"type": "text", "value": bundle_str},
-                                {"type": "text", "value": now},
-                            ],
+            if prov == "turso":
+                http_url = url.replace("libsql://", "https://")
+                headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"} if secret else {"Content-Type": "application/json"}
+                payload = {
+                    "requests": [
+                        {"type": "execute", "stmt": {"sql": f"CREATE TABLE IF NOT EXISTS {tbl} (id TEXT PRIMARY KEY, bundle_json TEXT, updated_at TEXT)"}},
+                        {
+                            "type": "execute",
+                            "stmt": {
+                                "sql": f"INSERT OR REPLACE INTO {tbl} (id, bundle_json, updated_at) VALUES (?, ?, ?)",
+                                "args": [
+                                    {"type": "text", "value": ns},
+                                    {"type": "text", "value": bundle_str},
+                                    {"type": "text", "value": now},
+                                ],
+                            },
                         },
-                    },
-                    {"type": "close"},
-                ]
-            }
-            r = await cli.post(f"{http_url}/v2/pipeline", headers=headers, json=payload)
-            if r.status_code >= 400:
-                raise HTTPException(502, f"Turso LibSQL 数据库写入失败 (HTTP {r.status_code})")
-            return
+                        {"type": "close"},
+                    ]
+                }
+                r = await net_guard.safe_request(cli, "POST", f"{http_url}/v2/pipeline", allow_lan=allow_lan, headers=headers, json=payload)
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"Turso LibSQL 数据库写入失败 (HTTP {r.status_code})")
+                return
 
-        if prov == "webdav":
-            auth = (cfg.get("username") or "", secret) if (cfg.get("username") or secret) else None
-            r = await cli.put(
-                f"{url}/{ns}.kwdb.json",
+            if prov == "webdav":
+                auth = (cfg.get("username") or "", secret) if (cfg.get("username") or secret) else None
+                r = await net_guard.safe_request(
+                    cli,
+                    "PUT",
+                    f"{url}/{ns}.kwdb.json",
+                    allow_lan=allow_lan,
+                    content=bundle_str.encode("utf-8"),
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    auth=auth,
+                )
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"WebDAV 写入失败 (HTTP {r.status_code})")
+                return
+
+            headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {secret}"} if secret else {})}
+            r = await net_guard.safe_request(
+                cli,
+                "PUT",
+                f"{url}/{ns}",
+                allow_lan=allow_lan,
+                headers=headers,
                 content=bundle_str.encode("utf-8"),
-                headers={"Content-Type": "application/json; charset=utf-8"},
-                auth=auth,
             )
             if r.status_code >= 400:
-                raise HTTPException(502, f"WebDAV 写入失败 (HTTP {r.status_code})")
-            return
-
-        headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {secret}"} if secret else {})}
-        r = await cli.put(f"{url}/{ns}", headers=headers, content=bundle_str.encode("utf-8"))
-        if r.status_code >= 400:
-            raise HTTPException(502, f"远程 REST 数据库写入失败 (HTTP {r.status_code})")
+                raise HTTPException(502, f"远程 REST 数据库写入失败 (HTTP {r.status_code})")
+    except net_guard.AirgappedBlockedError as e:
+        raise HTTPException(503, str(e)) from None
+    except net_guard.UnsafeOutboundUrlError as e:
+        raise HTTPException(400, f"重定向或目标地址被安全策略拦截：{e}") from None
 
 
 @router.post("/db-sync")
 async def run_db_sync(body: DbSyncRunIn) -> dict[str, Any]:
+    if net_guard.get_privacy_flags()["airgapped"]:
+        raise HTTPException(503, "已开启纯断网模式，已拦截外部云端同步请求")
     cfg = db.get_setting("sync_db_config", {}) or {}
     if not cfg.get("endpoint_url"):
         raise HTTPException(400, "尚未配置外部云数据库地址，请先填写并保存连接参数")
@@ -1719,7 +1781,7 @@ async def run_db_sync(body: DbSyncRunIn) -> dict[str, Any]:
 # ================================================================== 4. 便携数据库快照包导出与导入 (.kwdb.json)
 @router.get("/export-db")
 def export_db_snapshot() -> dict[str, Any]:
-    bundle = _build_sync_bundle()
+    bundle = _build_sync_bundle(for_local_backup=True)
     return {
         "format": "knowweave-db-snapshot-v2",
         "exported_at": db.now(),
@@ -1735,8 +1797,8 @@ async def import_db_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(400, "无效的数据库快照包格式")
     # 恢复/导入前强制自动保存 _pre_restore 安全快照，支持一键回滚
     pre_snap = _save_pre_restore_snapshot("_pre_restore")
-    applied, conflicts = await _merge_full_bundle_into_db(bundle)
-    merged = _build_sync_bundle()
+    applied, conflicts = await _merge_full_bundle_into_db(bundle, for_local_backup=True)
+    merged = _build_sync_bundle(for_local_backup=True)
     now = db.now()
     db.set_setting("last_mobile_sync_at", now)
     return {
@@ -1752,7 +1814,6 @@ async def import_db_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/pre-restore-snapshots")
 def list_pre_restore_snapshots() -> list[dict[str, Any]]:
-    _ensure_sync_tables()
     rows = db.q(
         "SELECT id, label, counts_json, created FROM sync_pre_restore_snapshots ORDER BY created DESC LIMIT 10"
     )
@@ -1768,15 +1829,14 @@ def list_pre_restore_snapshots() -> list[dict[str, Any]]:
 
 @router.post("/restore-pre-snapshot/{snap_id}")
 async def restore_pre_snapshot(snap_id: str) -> dict[str, Any]:
-    _ensure_sync_tables()
     row = db.q1("SELECT * FROM sync_pre_restore_snapshots WHERE id=?", (snap_id,))
     if not row:
         raise HTTPException(404, "未找到该恢复前安全快照")
     bundle = json.loads(row["bundle_json"])
     # 回滚自身前也留一份回滚前备份，防误操作
     _save_pre_restore_snapshot("_pre_rollback")
-    applied, conflicts = await _merge_full_bundle_into_db(bundle)
-    merged = _build_sync_bundle()
+    applied, conflicts = await _merge_full_bundle_into_db(bundle, for_local_backup=True)
+    merged = _build_sync_bundle(for_local_backup=True)
     return {
         "ok": True,
         "restored_from": snap_id,
@@ -1801,6 +1861,8 @@ def resolve_sync_conflict(body: ResolveConflictIn) -> dict[str, Any]:
     path = (body.path or "").strip()
     if not path:
         raise HTTPException(400, "缺少冲突文件路径")
+    if _is_sync_private_note_path(path):
+        raise HTTPException(403, "私密目录笔记禁止通过同步冲突接口修改")
     st = (body.strategy or "keep_both").strip()
     if st not in ("keep_local", "use_remote", "keep_both", "manual_merge"):
         raise HTTPException(400, "不支持的冲突解决策略")
@@ -1870,7 +1932,7 @@ def sync_manifest(
     pin: str | None = None,
 ) -> dict[str, Any]:
     _check_auth(request, x_sync_pin or pin, authorization)
-    notes = [n for n in store.list_notes() if not store.is_private_path(n.get("path"))]
+    notes = [n for n in store.list_notes() if not _is_sync_private_note_path(n.get("path"))]
     files = [
         {
             "path": n["path"],

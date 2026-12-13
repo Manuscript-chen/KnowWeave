@@ -5,6 +5,10 @@
  * - 成功同步后提供离线只读回退缓存，断网或未连电脑时仍可浏览已同步的笔记、记忆、资料库、目标与题库
  */
 
+import { formatApiError, getUiLang } from './i18n.js?v=84';
+
+export { formatApiError };
+
 const STORAGE_BASE_KEY = 'kw_api_base';
 const LAST_LAN_KEY = 'kw_last_lan_url';
 const TRUSTED_PEERS_KEY = 'kw_trusted_peers_v1';
@@ -77,11 +81,13 @@ export function disconnectLanPeer() {
 }
 
 export function isNativeMobileShell() {
+  if (typeof window === 'undefined' || typeof location === 'undefined') return false;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   return Boolean(
     window.Capacitor?.isNativePlatform?.() ||
       location.protocol === 'capacitor:' ||
       location.protocol === 'file:' ||
-      (location.hostname === 'localhost' && !location.port && /Android|iPhone|iPad/i.test(navigator.userAgent))
+      (location.hostname === 'localhost' && !location.port && /Android|iPhone|iPad/i.test(ua))
   );
 }
 
@@ -156,7 +162,9 @@ export function isMobileUnconfigured() {
 export function setApiBase(url) {
   const clean = normalizeBaseUrl(url);
   if (isNativeMobileShell() && isLoopbackUrl(clean)) {
-    throw new Error('点一下自动找电脑，或者把电脑上的配对码贴过来就行');
+    const err = new Error(formatApiError({ error_code: 'ERR_MOBILE_LOOPBACK' }, getUiLang()));
+    err.errorCode = 'ERR_MOBILE_LOOPBACK';
+    throw err;
   }
   try {
     if (clean) {
@@ -435,7 +443,7 @@ function synthesizeOfflineFallback(method, path) {
     if (pathname === '/api/learn/sprint-config') {
       return learn.sprint_config && typeof learn.sprint_config === 'object'
         ? learn.sprint_config
-        : { daily_minutes: Number(learn.profile?.daily_minutes || 60), rollover_hour: 4 };
+        : { daily_minutes: Number(learn.profile?.daily_minutes || 60), rollover_hour: 0 };
     }
     if (pathname === '/api/learn/adaptive-home' && learn.adaptive_home) {
       return learn.adaptive_home;
@@ -868,7 +876,8 @@ async function request(method, path, body, isForm = false) {
   if (isMobileUnconfigured()) {
     const offline = synthesizeOfflineFallback(method, path);
     if (offline !== undefined) return offline;
-    const err = new Error('现在是手机独立使用，想用电脑上的功能可以去设置里连电脑');
+    const err = new Error(formatApiError({ error_code: 'ERR_OFFLINE_UNCONFIGURED' }, getUiLang()));
+    err.errorCode = 'ERR_OFFLINE_UNCONFIGURED';
     err.isOffline = true;
     throw err;
   }
@@ -914,12 +923,18 @@ async function request(method, path, body, isForm = false) {
     if (isNativeMobileShell()) resetLanCircuit();
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
+      let errData = null;
       try {
-        const err = await res.json();
-        msg = err.detail || err.message || msg;
+        errData = await res.json();
+        msg = formatApiError(errData, getUiLang()) || errData?.detail || errData?.message || msg;
       } catch {}
       const httpErr = new Error(msg);
       httpErr.status = res.status;
+      if (errData && typeof errData === 'object') {
+        if (errData.error_code) httpErr.errorCode = errData.error_code;
+        if (errData.params && typeof errData.params === 'object') httpErr.params = errData.params;
+        if (errData.detail !== undefined) httpErr.detail = errData.detail;
+      }
       throw httpErr;
     }
     const ct = res.headers.get('content-type') || '';
@@ -962,7 +977,8 @@ export const api = {
 
   async streamSSE(path, body, onEvent, signal) {
     if (isMobileUnconfigured()) {
-      const err = new Error('手机还没配模型，也没连电脑。去模型设置填个密钥，或者连上电脑就能开始聊了');
+      const err = new Error(formatApiError({ error_code: 'ERR_OFFLINE_UNCONFIGURED' }, getUiLang()));
+      err.errorCode = 'ERR_OFFLINE_UNCONFIGURED';
       err.isOffline = true;
       throw err;
     }
@@ -974,7 +990,22 @@ export const api = {
     });
     if (!res.ok) {
       const txt = await res.text();
-      throw new Error(txt || `HTTP ${res.status}`);
+      let msg = txt || `HTTP ${res.status}`;
+      let errData = null;
+      try {
+        errData = JSON.parse(txt);
+        if (errData && typeof errData === 'object') {
+          msg = formatApiError(errData, getUiLang()) || errData.detail || errData.message || msg;
+        }
+      } catch {}
+      const sseErr = new Error(msg);
+      sseErr.status = res.status;
+      if (errData && typeof errData === 'object') {
+        if (errData.error_code) sseErr.errorCode = errData.error_code;
+        if (errData.params && typeof errData.params === 'object') sseErr.params = errData.params;
+        if (errData.detail !== undefined) sseErr.detail = errData.detail;
+      }
+      throw sseErr;
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -996,7 +1027,17 @@ export const api = {
         if (dataLines.length) {
           try {
             const payload = JSON.parse(dataLines.join('\n'));
-            onEvent(payload.type || evType, payload);
+            const kind = payload?.type || evType;
+            if (payload && typeof payload === 'object' && (payload.error_code || payload.notice_code)) {
+              const formatted = formatApiError(payload, getUiLang());
+              if (formatted) {
+                if (payload.message !== undefined && payload.raw_message === undefined) {
+                  payload.raw_message = payload.message;
+                }
+                payload.message = formatted;
+              }
+            }
+            onEvent(kind, payload);
           } catch {}
         }
       }

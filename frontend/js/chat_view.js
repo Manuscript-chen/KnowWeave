@@ -118,25 +118,40 @@ export class ChatController {
   });
  }
 
+ _getOrMakeDraftSession() {
+  if (!this._draftSession) {
+   this._draftSession = {
+    id: 'local-draft-1',
+    title: '新对话',
+    mode: 'chat',
+    kb_ids: [],
+    settings: {},
+    meta: {},
+    offline_local: true,
+    ephemeral_draft: true,
+   };
+  }
+  return this._draftSession;
+ }
+
  _ensureFallbackLocalSession() {
   if (!Array.isArray(this.sessions)) this.sessions = [];
   if (!this.sessions.length) {
-   this.sessions = [
-    {
-     id: 'local-mobile-1',
-     title: '新对话',
-     mode: 'chat',
-     kb_ids: [],
-     settings: {},
-     offline_local: true,
-    },
-   ];
+   const draft = this._getOrMakeDraftSession();
+   this.activeSid = draft.id;
+   this.openTabs = [draft.id];
+   if (typeof window !== 'undefined' && window.innerWidth <= 860) {
+    this.splitSid = null;
+   }
+   return;
   }
-  if (!this.activeSid || !this.getSession(this.activeSid)) {
+  this._draftSession = null;
+  if (!this.activeSid || !this.getSession(this.activeSid) || this.activeSid === 'local-draft-1') {
    this.activeSid = this.sessions[0].id;
   }
+  this.openTabs = this.openTabs.filter((id) => id !== 'local-draft-1' && this.getSession(id));
   if (!this.openTabs.includes(this.activeSid)) {
-   this.openTabs = [this.activeSid, ...this.openTabs.filter((id) => this.getSession(id))];
+   this.openTabs = [this.activeSid, ...this.openTabs];
   }
   if (typeof window !== 'undefined' && window.innerWidth <= 860) {
    this.splitSid = null;
@@ -145,12 +160,6 @@ export class ChatController {
 
  async init() {
   await Promise.allSettled([this.refreshMeta(), this.refreshSessions(), this.daily.load()]);
-  if (!this.sessions.length && !isMobileUnconfigured()) {
-   try {
-    const s = await api.post('/api/chat/sessions', { mode: 'chat', title: '新对话' });
-    if (s && s.id) this.sessions = [s];
-   } catch {}
-  }
   this._ensureFallbackLocalSession();
   if ((window.innerWidth || 1280) <= 860 && this.splitSid) {
    this.splitSid = null;
@@ -337,6 +346,7 @@ export class ChatController {
     }
    } else if (Array.isArray(list) && !isMobileUnconfigured()) {
     this.sessions = list.map(applyLocalFiles);
+    this._ensureFallbackLocalSession();
    }
   } catch {
    this._ensureFallbackLocalSession();
@@ -352,7 +362,11 @@ export class ChatController {
  }
 
  getSession(sid) {
-  return this.sessions.find((s) => s.id === sid) || this.archivedSessions.find((s) => s.id === sid) || null;
+  return (
+   this.sessions.find((s) => s.id === sid) ||
+   this.archivedSessions.find((s) => s.id === sid) ||
+   (this._draftSession && this._draftSession.id === sid ? this._draftSession : null)
+  );
  }
 
  _loadLocalArchivedSessions() {
@@ -1346,16 +1360,11 @@ export class ChatController {
   this.openTabs = this.openTabs.filter((id) => id !== sid);
   if (this.splitSid === sid) this.splitSid = null;
   if (!this.sessions.length) {
-   try {
-    const fresh = await api.post('/api/chat/sessions', { mode: 'chat', title: '新对话' });
-    this.sessions = [fresh];
-   } catch {
-    this.sessions = [{ id: `local-${Date.now()}`, title: '新对话', mode: 'chat', kb_ids: [], settings: {}, offline_local: true }];
-   }
+   this._ensureFallbackLocalSession();
   }
   this._persistOfflineSessionsCache();
   if (this.activeSid === sid || !this.sessions.some((x) => x.id === this.activeSid)) {
-   this.activeSid = this.openTabs[0] || this.sessions[0].id;
+   this.activeSid = this.openTabs[0] || this.sessions[0]?.id || this._getOrMakeDraftSession().id;
    if (!this.openTabs.includes(this.activeSid)) this.openTabs.unshift(this.activeSid);
    await this.ensureLoaded(this.activeSid).catch(() => {});
   }
@@ -1462,25 +1471,11 @@ export class ChatController {
    await this.refreshSessions();
   }
   if (!this.sessions.length) {
-   try {
-    const s = await api.post('/api/chat/sessions', { mode: 'chat', title: '新对话' });
-    this.sessions = [s];
-   } catch {
-    this.sessions = [
-     {
-      id: `local-${Date.now()}`,
-      title: '新对话',
-      mode: 'chat',
-      kb_ids: [],
-      settings: {},
-      offline_local: true,
-     },
-    ];
-   }
+   this._ensureFallbackLocalSession();
   }
   this._persistOfflineSessionsCache();
   if (this.activeSid === sid || !this.getSession(this.activeSid)) {
-   this.activeSid = this.openTabs[0] || this.sessions[0].id;
+   this.activeSid = this.openTabs[0] || this.sessions[0]?.id || this._getOrMakeDraftSession().id;
    if (!this.openTabs.includes(this.activeSid)) this.openTabs.unshift(this.activeSid);
    await this.ensureLoaded(this.activeSid).catch(() => {});
   }
@@ -3798,6 +3793,24 @@ export class ChatController {
  }
 
  async streamTurn(sid, endpoint, payload) {
+  if (String(sid).startsWith('local-')) {
+   const curS = this.getSession(sid);
+   if (curS?.ephemeral_draft && isMobileUnconfigured()) {
+    const promoted = { ...curS, id: `local-${Date.now()}`, ephemeral_draft: false };
+    this._draftSession = null;
+    this.sessions.unshift(promoted);
+    this.activeSid = promoted.id;
+    this.openTabs = [promoted.id];
+    if (this.cache.has(sid)) {
+     const oldSt = this.cache.get(sid);
+     this.cache.delete(sid);
+     this.cache.set(promoted.id, oldSt);
+    }
+    this._persistOfflineSessionsCache();
+    endpoint = endpoint.replace(sid, promoted.id);
+    sid = promoted.id;
+   }
+  }
   if (String(sid).startsWith('local-') && !isMobileUnconfigured()) {
    try {
     const curS = this.getSession(sid);
@@ -3812,12 +3825,25 @@ export class ChatController {
      const created = await api.post('/api/chat/sessions', {
       mode: curS?.mode || 'chat',
       title: curS?.title || '新对话',
+      ...(curS?.persona_id ? { persona_id: curS.persona_id } : {}),
+      ...(curS?.model_id ? { model_id: curS.model_id } : {}),
+      ...(Array.isArray(curS?.kb_ids) && curS.kb_ids.length ? { kb_ids: curS.kb_ids } : {}),
+      ...(curS?.settings && Object.keys(curS.settings).length ? { settings: curS.settings } : {}),
      });
      if (created?.id) {
+      const oldId = sid;
+      if (this.cache.has(oldId)) {
+       const oldSt = this.cache.get(oldId);
+       this.cache.delete(oldId);
+       this.cache.set(created.id, oldSt);
+      }
+      if (this._draftSession?.id === oldId) {
+       this._draftSession = null;
+      }
       await this.refreshSessions();
       this.activeSid = created.id;
-      if (!this.openTabs.includes(created.id)) this.openTabs = [created.id];
-      endpoint = endpoint.replace(sid, created.id);
+      this.openTabs = [created.id, ...this.openTabs.filter((id) => id !== oldId && id !== created.id)];
+      endpoint = endpoint.replace(oldId, created.id);
       sid = created.id;
      }
     }

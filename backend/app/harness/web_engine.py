@@ -30,6 +30,8 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
+from .. import net_guard
+
 log = logging.getLogger("knowweave.web_engine")
 
 DEFAULT_UA = (
@@ -348,62 +350,17 @@ _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
 def _is_forbidden_ip(ip_str: str, *, allow_tun_fake_ip: bool = False) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return True
-    if allow_tun_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
-        # 允许常见代理 TUN 模式为公网域名分配的 RFC2544 Fake-IP（绝不放行直接字面 IP）
-        return False
-    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
-        return True
-    return bool(
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    return net_guard.is_forbidden_ip(ip_str, allow_lan=False, allow_tun_fake_ip=allow_tun_fake_ip)
 
 
 def validate_public_url(url: str, *, resolve_dns: bool = True) -> tuple[bool, str]:
-    """严格 SSRF 校验：仅放行公网 http/https，拦截本机/内网/保留地址。"""
-    u = str(url or "").strip()
-    if not u:
-        return False, "URL 不能为空。"
-    if len(u) > _MAX_URL_LEN:
-        return False, "URL 过长，已拒绝请求。"
-    p = urlparse(u)
-    if p.scheme not in ("http", "https"):
-        return False, "仅支持 http / https 网页链接。"
-    host = (p.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return False, "无效的网页主机名。"
-    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".lan")):
-        return False, "安全策略禁止抓取本机或局域网地址。"
-    # 直接 IP 字面量检查（禁止所有私网/环回/Fake-IP 字面量）
-    try:
-        ipaddress.ip_address(host)
-        if _is_forbidden_ip(host, allow_tun_fake_ip=False):
-            return False, "安全策略禁止抓取私网或环回 IP 地址。"
-        return True, ""
-    except ValueError:
-        pass
-    if resolve_dns:
-        try:
-            infos = socket.getaddrinfo(host, p.port or (443 if p.scheme == "https" else 80), type=socket.SOCK_STREAM)
-            ips = {info[4][0] for info in infos if info and info[4]}
-            if not ips:
-                return False, "无法解析该域名。"
-            for ip_s in ips:
-                if _is_forbidden_ip(ip_s, allow_tun_fake_ip=True):
-                    return False, "目标域名解析到内网或本机地址，已拦截。"
-        except socket.gaierror:
-            return False, f"域名无法解析：{host}"
-        except Exception:  # noqa: BLE001
-            return False, "域名安全检查失败。"
-    return True, ""
+    """严格 Fail-Closed SSRF 校验：仅放行公网 http/https，拦截本机/内网/CGNAT/保留地址与解析失败域名。"""
+    return net_guard.validate_outbound_url(
+        url,
+        allow_lan=False,
+        resolve_dns=resolve_dns,
+        allow_tun_fake_ip=True,
+    )
 
 
 def _clean_text(text: str) -> str:
@@ -431,8 +388,9 @@ async def _search_searxng(
         "language": "auto",
     }
     try:
-        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": DEFAULT_UA}) as c:
-            r = await c.get(f"{base_url}/search", params=params)
+        allow_lan = net_guard.get_privacy_flags()["allow_lan_webdav"]
+        async with httpx.AsyncClient(timeout=4.0, follow_redirects=False, headers={"User-Agent": DEFAULT_UA}) as c:
+            r = await net_guard.safe_request(c, "GET", f"{base_url}/search", allow_lan=allow_lan, params=params)
             r.raise_for_status()
             data = r.json()
         raw = data.get("results") if isinstance(data, dict) else []
@@ -475,8 +433,8 @@ async def _search_tavily(
     if blocked_domains:
         payload["exclude_domains"] = blocked_domains
     try:
-        async with httpx.AsyncClient(timeout=8.0) as c:
-            r = await c.post("https://api.tavily.com/search", json=payload)
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as c:
+            r = await net_guard.safe_request(c, "POST", "https://api.tavily.com/search", json=payload)
             r.raise_for_status()
             data = r.json()
         hits: list[SearchHit] = []
@@ -512,15 +470,22 @@ async def _search_bing(query: str, max_results: int) -> list[SearchHit]:
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
     try:
-        async with httpx.AsyncClient(timeout=3.0, follow_redirects=True, headers=headers) as c:
-            r = await c.get(
+        async with httpx.AsyncClient(timeout=3.0, follow_redirects=False, headers=headers) as c:
+            r = await net_guard.safe_request(
+                c,
+                "GET",
                 "https://www.bing.com/search",
                 params={"q": query, "count": str(max(8, max_results + 3)), "setlang": "zh-Hans"},
             )
             r.raise_for_status()
             hits = _parse_bing_html(r.text, max_results * 2)
             if not hits:
-                r2 = await c.get("https://cn.bing.com/search", params={"q": query, "count": str(max(8, max_results + 3))})
+                r2 = await net_guard.safe_request(
+                    c,
+                    "GET",
+                    "https://cn.bing.com/search",
+                    params={"q": query, "count": str(max(8, max_results + 3))},
+                )
                 if r2.status_code == 200:
                     hits = _parse_bing_html(r2.text, max_results * 2)
         if hits:
@@ -581,8 +546,13 @@ async def _search_baidu(query: str, max_results: int) -> list[SearchHit]:
         "Referer": "https://www.baidu.com/",
     }
     try:
-        async with httpx.AsyncClient(timeout=3.4, follow_redirects=True, headers=headers) as c:
-            r = await c.get("https://www.baidu.com/s", params={"wd": query, "rn": str(max(8, max_results + 3))})
+        async with httpx.AsyncClient(timeout=3.4, follow_redirects=False, headers=headers) as c:
+            r = await net_guard.safe_request(
+                c,
+                "GET",
+                "https://www.baidu.com/s",
+                params={"wd": query, "rn": str(max(8, max_results + 3))},
+            )
             r.raise_for_status()
             body = r.text
         hits = _parse_baidu_html(body, max_results * 2)
@@ -654,8 +624,8 @@ async def _search_wikipedia(query: str, max_results: int) -> list[SearchHit]:
             "User-Agent": "KnowWeave/1.0 (https://knowweave.local; educational-study-assistant) httpx/0.27",
             "Accept": "application/json",
         }
-        async with httpx.AsyncClient(timeout=2.2, headers=wiki_headers) as c:
-            r = await c.get(f"https://{host}/w/api.php", params=params)
+        async with httpx.AsyncClient(timeout=2.2, follow_redirects=False, headers=wiki_headers) as c:
+            r = await net_guard.safe_request(c, "GET", f"https://{host}/w/api.php", params=params)
             r.raise_for_status()
             data = r.json()
         items = (data.get("query") or {}).get("search") or []
@@ -685,8 +655,8 @@ async def _search_arxiv(query: str, max_results: int) -> list[SearchHit]:
         "max_results": str(min(4, max_results)),
     }
     try:
-        async with httpx.AsyncClient(timeout=3.0, headers={"User-Agent": "KnowWeave/1.0"}) as c:
-            r = await c.get("https://export.arxiv.org/api/query", params=params)
+        async with httpx.AsyncClient(timeout=3.0, follow_redirects=False, headers={"User-Agent": "KnowWeave/1.0"}) as c:
+            r = await net_guard.safe_request(c, "GET", "https://export.arxiv.org/api/query", params=params)
             r.raise_for_status()
             xml_text = r.text
         root = ET.fromstring(xml_text)
@@ -719,6 +689,8 @@ async def _search_ddgs_backend(backend: str, query: str, max_results: int) -> li
             return list(client.text(query, max_results=max_results, backend=backend) or [])
 
     try:
+        if net_guard.get_privacy_flags()["airgapped"]:
+            return []
         raw = await asyncio.wait_for(asyncio.to_thread(_run_sync), timeout=4.2)
         hits: list[SearchHit] = []
         for it in raw:
@@ -958,6 +930,13 @@ async def fetch(
 ) -> dict[str, Any]:
     """安全抓取指定网页并提纯为干净 Markdown，带 15 分钟缓存与可选定向压缩。"""
     t0 = time.monotonic()
+    if net_guard.get_privacy_flags()["airgapped"]:
+        return {
+            "url": str(url or "").strip(), "title": "", "content": "", "raw_chars": 0,
+            "compressed": False, "cached": False,
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "error": "已开启纯断网模式，已禁用联网网页抓取。",
+        }
     cfg = get_web_config()
     budget_spec = BUDGET_SPECS[cfg.budget]
     limit = int(max_chars or budget_spec["fetch_chars"])
@@ -1177,6 +1156,14 @@ async def search(
     q = str(query or "").strip()
     if not q:
         return {"results": [], "provider_used": "none", "cached": False, "elapsed_ms": 0, "warnings": ["搜索词不能为空。"]}
+    if net_guard.get_privacy_flags()["airgapped"]:
+        return {
+            "results": [],
+            "provider_used": "airgapped",
+            "cached": False,
+            "elapsed_ms": 0,
+            "warnings": ["已开启纯断网模式，已禁用联网搜索。"],
+        }
 
     cfg = get_web_config()
     eff_mode = (mode_override or cfg.mode or "auto").strip().lower()

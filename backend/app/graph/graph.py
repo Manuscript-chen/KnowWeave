@@ -445,18 +445,8 @@ def merge_concepts(keep_id: str, drop_id: str) -> dict:
 
 
 def _ensure_behavior_events_table() -> None:
-    db.exec(
-        """
-        CREATE TABLE IF NOT EXISTS concept_behavior_events (
-            id TEXT PRIMARY KEY,
-            concept_id TEXT NOT NULL,
-            event_type TEXT NOT NULL,
-            payload TEXT DEFAULT '{}',
-            created TEXT NOT NULL
-        )
-        """
-    )
-    db.exec("CREATE INDEX IF NOT EXISTS idx_cbe_concept ON concept_behavior_events(concept_id, created)")
+    """Deprecated compatibility no-op: concept_behavior_events is managed in app.db.MIGRATIONS."""
+    db.conn()
 
 
 BEHAVIOR_EVENT_TYPES = {
@@ -472,7 +462,6 @@ BEHAVIOR_EVENT_TYPES = {
 
 
 def get_concept_events(concept_id: str, limit: int = 30) -> list[dict]:
-    _ensure_behavior_events_table()
     rows = db.q(
         "SELECT id, concept_id, event_type, payload, created FROM concept_behavior_events WHERE concept_id=? ORDER BY created DESC LIMIT ?",
         (concept_id, int(limit)),
@@ -485,7 +474,6 @@ def get_concept_events(concept_id: str, limit: int = 30) -> list[dict]:
 
 def compute_mastery_requirements(concept_id: str, cur: dict | None = None) -> dict:
     """强制判定：已掌握 = 对话理解完成 且 已写关联笔记，缺一不可。"""
-    _ensure_behavior_events_table()
     c = cur or get_concept(concept_id) or {}
     evs = db.q(
         "SELECT event_type, created FROM concept_behavior_events WHERE concept_id=? ORDER BY created DESC LIMIT 80",
@@ -532,7 +520,6 @@ def compute_mastery_requirements(concept_id: str, cur: dict | None = None) -> di
 
 def record_concept_event(concept_id: str, event_type: str, payload: dict | None = None) -> dict:
     """记录知识点行为事件并依据规则自动演进状态（不靠模型猜测）。"""
-    _ensure_behavior_events_table()
     cur = get_concept(concept_id)
     if cur is None:
         raise ValueError(f"概念不存在: {concept_id}")

@@ -12,27 +12,11 @@ from .. import db
 
 
 def ensure_table() -> None:
-    db.exec(
-        """
-        CREATE TABLE IF NOT EXISTS run_checkpoints (
-            id TEXT PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            session_id TEXT,
-            kind TEXT NOT NULL,
-            path TEXT NOT NULL,
-            existed INTEGER DEFAULT 0,
-            before_content TEXT,
-            tool_name TEXT,
-            reverted INTEGER DEFAULT 0,
-            created TEXT
-        )
-        """
-    )
-    db.exec("CREATE INDEX IF NOT EXISTS idx_run_checkpoints_run ON run_checkpoints(run_id)")
+    """Deprecated compatibility no-op: run_checkpoints is managed in app.db.MIGRATIONS."""
+    db.conn()
 
 
 def _already_recorded(run_id: str, kind: str, path: str) -> bool:
-    ensure_table()
     row = db.q1(
         "SELECT id FROM run_checkpoints WHERE run_id=? AND kind=? AND path=? AND reverted=0",
         (run_id, kind, path),
@@ -154,7 +138,6 @@ def record_project_file_before(
 def list_run_checkpoints(run_id: str) -> list[dict[str, Any]]:
     if not run_id:
         return []
-    ensure_table()
     rows = db.q(
         "SELECT id, run_id, session_id, kind, path, existed, tool_name, reverted, created "
         "FROM run_checkpoints WHERE run_id=? ORDER BY created ASC",
@@ -178,7 +161,6 @@ def list_run_checkpoints(run_id: str) -> list[dict[str, Any]]:
 
 def revert_run(run_id: str) -> dict[str, Any]:
     """一键回滚指定 run_id 的全部笔记与练习区代码改动。"""
-    ensure_table()
     rows = db.q(
         "SELECT * FROM run_checkpoints WHERE run_id=? AND reverted=0 ORDER BY created DESC",
         (run_id,),

@@ -315,7 +315,11 @@ async def add_document(kb_id: str, title: str, *, text: str | None = None, filen
     kb = get_kb(kb_id)
     if not kb:
         raise ValueError(f"知识库不存在：{kb_id}")
+    if _is_isolated_vault_source(source) or _is_isolated_vault_source(filename):
+        raise ValueError("私密目录、内部目录或冲突副本内容禁止入库到知识库")
     fname = ingest.safe_basename(filename)
+    if _is_isolated_vault_source(fname):
+        raise ValueError("私密目录、内部目录或冲突副本内容禁止入库到知识库")
     if text is not None:
         if not isinstance(text, str):
             raise ValueError("text 必须是字符串")
@@ -474,6 +478,8 @@ def _load_chunks(ids: list[str]) -> dict[str, dict]:
                     WHERE c.id IN ({_placeholders(len(ids))})""", ids)
     out = {}
     for r in rows:
+        if _is_isolated_vault_source(r.get("source")):
+            continue
         r["source_type"] = "kb"
         out[r["id"]] = r
     return out
@@ -488,6 +494,26 @@ def _vault_store() -> ModuleType | None:
     except Exception as e:  # noqa: BLE001
         log.warning("加载笔记库模块失败：%s", e)
         return None
+
+
+def _is_isolated_vault_source(source_or_path: str | None) -> bool:
+    """判断知识库文档来源或文件名是否指向私密目录、内部目录或冲突副本。"""
+    raw = str(source_or_path or "").strip()
+    if not raw:
+        return False
+    rel = raw[6:] if raw.lower().startswith("vault:") else raw
+    if not raw.lower().startswith("vault:") and re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", raw):
+        return False
+    store = _vault_store()
+    fn = getattr(store, "is_isolated_path", None) if store else None
+    if fn is not None:
+        return bool(fn(rel))
+    low = rel.replace("\\", "/").lstrip("/").lower()
+    return (
+        ".conflict-" in low
+        or low.startswith(("_private/", "_memories/", "_inbox/"))
+        or "/_private/" in low
+    )
 
 
 async def _note_hits(query: str, n: int) -> list[dict]:
@@ -506,7 +532,7 @@ async def _note_hits(query: str, n: int) -> list[dict]:
     out: list[dict] = []
     for h in res or []:
         path = (h or {}).get("path")
-        if not path:
+        if not path or _is_isolated_vault_source(path):
             continue
         title = h.get("title") or path.rsplit("/", 1)[-1].removesuffix(".md")
         out.append({"id": f"note:{path}", "kb_id": None, "kb_name": NOTE_KB_NAME, "doc_id": None,

@@ -1,0 +1,230 @@
+"""Fail-Closed SSRF 防护与纯断网/私密目录隐私策略读取工具。"""
+from __future__ import annotations
+
+import ipaddress
+import socket
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+from . import config, db
+
+_MAX_URL_LEN = 2048
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_UNSPECIFIED_V4_NET = ipaddress.ip_network("0.0.0.0/8")
+
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_ULA_V6_NET = ipaddress.ip_network("fc00::/7")
+
+_ALWAYS_BLOCKED_HOSTS = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "metadata",
+    "metadata.google.internal",
+})
+
+
+class UnsafeOutboundUrlError(ValueError):
+    """外发 URL 未通过 Fail-Closed SSRF 安全校验或重定向拦截。"""
+
+
+class AirgappedBlockedError(RuntimeError):
+    """纯断网模式下拦截一切外部网络请求。"""
+
+
+def get_privacy_prefs() -> dict[str, Any]:
+    """按共享契约读取 user_preferences.privacy 字典。"""
+    getter = getattr(config, "get_user_prefs", None)
+    try:
+        prefs = getter() if callable(getter) else (db.get_setting("user_preferences", {}) or {})
+    except Exception:  # noqa: BLE001
+        prefs = {}
+    if not isinstance(prefs, dict):
+        return {}
+    priv = prefs.get("privacy", {})
+    return priv if isinstance(priv, dict) else {}
+
+
+def get_privacy_flags() -> dict[str, Any]:
+    """返回解析后的双隐私锁与局域网服务放行标志。"""
+    priv = get_privacy_prefs()
+    airgapped = bool(priv.get("airgapped_offline", priv.get("local_only", False)))
+    private_vault = bool(priv.get("private_vault_enabled", True))
+    allow_lan_webdav = bool(priv.get("allow_lan_services", False) or priv.get("allow_lan_webdav", False))
+
+    raw_folders = priv.get("private_folders")
+    if raw_folders is None:
+        folders = ["_private"]
+    elif isinstance(raw_folders, str):
+        folders = [x.strip().strip("/\\") for x in raw_folders.replace("，", ",").replace(";", ",").split(",") if x.strip()]
+    elif isinstance(raw_folders, (list, tuple)):
+        folders = [str(x).strip().strip("/\\") for x in raw_folders if str(x).strip()]
+    else:
+        folders = ["_private"]
+
+    return {
+        "airgapped": airgapped,
+        "private_vault": private_vault,
+        "allow_lan_webdav": allow_lan_webdav,
+        "private_folders": folders,
+    }
+
+
+def _is_lan_private_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in net for net in _RFC1918_NETS)
+    return ip in _ULA_V6_NET
+
+
+def is_forbidden_ip(
+    ip_str: str,
+    *,
+    allow_lan: bool = False,
+    allow_tun_fake_ip: bool = False,
+) -> bool:
+    """判定 IP 是否属于禁止出网的地址段（回环/元数据/链路本地/CGNAT/未指定/组播/保留及默认禁止私网）。"""
+    clean = str(ip_str or "").strip().split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return True
+
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    if allow_tun_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
+        return False
+
+    if (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+    ):
+        return True
+
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip in _UNSPECIFIED_V4_NET or ip in _CGNAT_NET or ip in _TUN_FAKE_IP_NET:
+            return True
+
+    if _is_lan_private_ip(ip):
+        return not allow_lan
+
+    if ip.is_private:
+        return True
+
+    return False
+
+
+def validate_outbound_url(
+    url: str,
+    *,
+    allow_lan: bool = False,
+    resolve_dns: bool = True,
+    allow_tun_fake_ip: bool = True,
+) -> tuple[bool, str]:
+    """Fail-Closed SSRF 校验：仅放行 http/https；默认屏蔽回环、私网、CGNAT、元数据与 DNS 解析失败主机。"""
+    u = str(url or "").strip()
+    if not u:
+        return False, "URL 不能为空。"
+    if len(u) > _MAX_URL_LEN:
+        return False, "URL 过长，已拒绝请求。"
+
+    p = urlparse(u)
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return False, "仅支持 http / https 协议地址。"
+
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "无效的主机名。"
+
+    if host in _ALWAYS_BLOCKED_HOSTS or host.endswith(".internal"):
+        return False, f"安全策略禁止访问本机或云元数据主机：{host}"
+
+    if not allow_lan and host.endswith((".local", ".lan")):
+        return False, f"安全策略禁止访问局域网域名：{host}"
+
+    # IP 字面量直接校验（禁止字面量 Fake-IP）
+    ip_cand = host.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(ip_cand)
+        if is_forbidden_ip(ip_cand, allow_lan=allow_lan, allow_tun_fake_ip=False):
+            return False, f"安全策略禁止访问受限 IP 地址：{host}"
+        return True, ""
+    except ValueError:
+        pass
+
+    if resolve_dns:
+        try:
+            port = p.port or (443 if p.scheme == "https" else 80)
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            ips = {info[4][0] for info in infos if info and info[4]}
+            if not ips:
+                return False, f"域名解析结果为空（Fail-Closed）：{host}"
+            for ip_s in ips:
+                if is_forbidden_ip(ip_s, allow_lan=allow_lan, allow_tun_fake_ip=allow_tun_fake_ip):
+                    return False, f"目标域名解析到受限内网或保留地址，已拦截：{host}"
+        except (socket.gaierror, OSError):
+            return False, f"域名无法解析（Fail-Closed）：{host}"
+        except Exception:  # noqa: BLE001
+            return False, "域名安全校验失败。"
+
+    return True, ""
+
+
+async def safe_request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    allow_lan: bool = False,
+    max_redirects: int = 5,
+    check_airgapped: bool = True,
+    **kwargs: Any,
+) -> httpx.Response:
+    """带逐跳 Fail-Closed SSRF 校验的异步 HTTP 请求封装（禁用盲目自动重定向）。"""
+    if check_airgapped and get_privacy_flags()["airgapped"]:
+        raise AirgappedBlockedError("已开启纯断网模式，已拦截外部网络请求。")
+
+    cur_url = str(url or "").strip()
+    cur_method = method.upper()
+    req_kwargs = dict(kwargs)
+    req_kwargs["follow_redirects"] = False
+
+    for _hop in range(max_redirects + 1):
+        ok, err = validate_outbound_url(cur_url, allow_lan=allow_lan, resolve_dns=True)
+        if not ok:
+            raise UnsafeOutboundUrlError(err)
+
+        if hasattr(client, "request"):
+            resp = await client.request(cur_method, cur_url, **req_kwargs)
+        elif cur_method == "GET" and hasattr(client, "get"):
+            resp = await client.get(cur_url, **req_kwargs)
+        elif cur_method == "POST" and hasattr(client, "post"):
+            resp = await client.post(cur_url, **req_kwargs)
+        elif cur_method == "PUT" and hasattr(client, "put"):
+            resp = await client.put(cur_url, **req_kwargs)
+        else:
+            raise AttributeError(f"{type(client).__name__} has no request/{cur_method.lower()} method")
+
+        headers = getattr(resp, "headers", None)
+        loc = headers.get("location") if headers is not None and hasattr(headers, "get") else None
+        if getattr(resp, "status_code", 0) in _REDIRECT_CODES and loc:
+            cur_url = urljoin(cur_url, loc)
+            if resp.status_code in (301, 302, 303) and cur_method not in ("GET", "HEAD"):
+                cur_method = "GET"
+                for body_key in ("json", "content", "data", "files"):
+                    req_kwargs.pop(body_key, None)
+            continue
+        return resp
+
+    raise UnsafeOutboundUrlError("重定向次数过多，已停止请求。")

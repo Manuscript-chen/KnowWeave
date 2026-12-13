@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config
+from .errors import AppError, error_payload
 from .providers.registry import ensure_defaults
 
 log = logging.getLogger("kw")
@@ -122,9 +123,34 @@ for name in ROUTERS:
         log.warning("路由模块缺失，已跳过: %s", name)
 
 
-@app.exception_handler(ValueError)
-async def value_error_handler(_req, exc: ValueError):
-    return JSONResponse(status_code=400, content={"detail": str(exc)})
+def register_exception_handlers(target_app: FastAPI) -> None:
+    """Register structured AppError handler and backward-compatible HTTP/ValueError handlers."""
+
+    @target_app.exception_handler(AppError)
+    async def app_error_handler(_req, exc: AppError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.to_payload(),
+            headers=exc.headers,
+        )
+
+    @target_app.exception_handler(HTTPException)
+    async def http_exception_handler(_req, exc: HTTPException):
+        if isinstance(exc.detail, dict) and "error_code" in exc.detail:
+            payload = error_payload(
+                str(exc.detail.get("error_code") or "ERR_UNKNOWN"),
+                exc.detail.get("params") if isinstance(exc.detail.get("params"), dict) else None,
+                detail=exc.detail.get("detail"),
+            )
+            return JSONResponse(status_code=exc.status_code, content=payload, headers=exc.headers)
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
+
+    @target_app.exception_handler(ValueError)
+    async def value_error_handler(_req, exc: ValueError):
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+register_exception_handlers(app)
 
 
 async def startup() -> None:

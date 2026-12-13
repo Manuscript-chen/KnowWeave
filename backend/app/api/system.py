@@ -1,10 +1,10 @@
 """系统 API：模型管理、任务路由、全局设置、用量统计。"""
 from __future__ import annotations
 
-from fastapi import APIRouter
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ValidationError
 
-from .. import db
+from .. import config, db
 from ..providers import registry
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -156,20 +156,69 @@ def put_settings(data: dict):
 
 @router.get("/usage")
 def usage(days: int = 30):
-    rows = db.q("""SELECT substr(created,1,10) AS day, model_id, COUNT(*) AS calls, SUM(tokens_in) AS tin,
-                   SUM(tokens_out) AS tout, SUM(tokens_cached) AS tcached, SUM(cost) AS cost
-                   FROM traces WHERE created >= date('now', ?) GROUP BY day, model_id ORDER BY day""",
-                (f"-{days} days",))
+    from datetime import timedelta
+
+    today_d = config.logical_today()
+    since_d = today_d - timedelta(days=max(0, int(days)))
+    since_utc, _ = config.logical_day_bounds_utc(since_d)
+    _, until_utc = config.logical_day_bounds_utc(today_d)
+    pad_since = (since_utc - timedelta(days=1)).isoformat(timespec="seconds")
+    pad_until = (until_utc + timedelta(days=1)).isoformat(timespec="seconds")
+
+    raw_rows = db.q(
+        "SELECT kind, name, model_id, tokens_in, tokens_out, tokens_cached, cost, created "
+        "FROM traces WHERE created >= ? AND created <= ?",
+        (pad_since, pad_until),
+    )
+
+    daily_map: dict[tuple[str, str], dict] = {}
+    purpose_map: dict[str, dict] = {}
+    for r in raw_rows:
+        dt_utc = config.parse_utc_dt(r.get("created"))
+        if dt_utc is None or not (since_utc <= dt_utc < until_utc):
+            continue
+        day_str = config.logical_today(dt_utc).isoformat()
+        mid = str(r.get("model_id") or "")
+        tin = int(r.get("tokens_in") or 0)
+        tout = int(r.get("tokens_out") or 0)
+        tcached = int(r.get("tokens_cached") or 0)
+        cost = float(r.get("cost") or 0.0)
+
+        dk = (day_str, mid)
+        bucket = daily_map.get(dk)
+        if bucket is None:
+            bucket = {
+                "day": day_str,
+                "model_id": mid,
+                "calls": 0,
+                "tin": 0,
+                "tout": 0,
+                "tcached": 0,
+                "cost": 0.0,
+            }
+            daily_map[dk] = bucket
+        bucket["calls"] += 1
+        bucket["tin"] += tin
+        bucket["tout"] += tout
+        bucket["tcached"] += tcached
+        bucket["cost"] += cost
+
+        if r.get("kind") == "llm":
+            pname = str(r.get("name") or "")
+            pb = purpose_map.get(pname)
+            if pb is None:
+                pb = {"name": pname, "calls": 0, "tin": 0, "tout": 0, "cost": 0.0}
+                purpose_map[pname] = pb
+            pb["calls"] += 1
+            pb["tin"] += tin
+            pb["tout"] += tout
+            pb["cost"] += cost
+
+    rows = sorted(daily_map.values(), key=lambda x: (x["day"], x["model_id"]))
+    by_purpose = sorted(purpose_map.values(), key=lambda x: -x["calls"])[:12]
     total = db.q1(
         "SELECT COUNT(*) AS calls, COALESCE(SUM(tokens_in),0) AS tin, COALESCE(SUM(tokens_out),0) AS tout, "
         "COALESCE(SUM(tokens_cached),0) AS tcached, COALESCE(SUM(cost),0.0) AS cost FROM traces"
-    )
-    by_purpose = db.q(
-        """SELECT name, COUNT(*) AS calls, COALESCE(SUM(tokens_in),0) AS tin,
-                  COALESCE(SUM(tokens_out),0) AS tout, COALESCE(SUM(cost),0.0) AS cost
-           FROM traces WHERE kind='llm' AND created >= date('now', ?)
-           GROUP BY name ORDER BY calls DESC LIMIT 12""",
-        (f"-{days} days",),
     )
     budget = registry.get_budget_status()
     return {"daily": rows, "total": total, "today": budget, "budget": budget, "by_purpose": by_purpose}
@@ -180,63 +229,26 @@ def secret_setting(key: str) -> str | None:
     return registry.get_api_key(f"setting:{key}")
 
 
-DEFAULT_USER_PREFS = {
-    "profile": {
-        "display_name": "",
-        "tutor_name": "AI 导师",
-        "avatar_image": "",
-        "stage": "",
-        "grade": "",
-        "major": "",
-        "learning_tracks": [],
-        "symbol": "◇",
-        "bio": "",
-        "daily_minutes": 60,
-        "notation": "latex",
-        "onboarded": False,
-    },
-    "appearance": {
-        "theme": "light",                   # light | dark | auto
-        "ui_skin": "atelier",               # atelier (书卷) | classic (纸墨) | pure (素白)
-        "palette": "amber",                 # amber | indigo | emerald | cyan | violet | rose | graphite | custom
-        "custom_accent": "",
-        "guide_style": "circle",            # circle | compass | prism | spiro | orbit | minimal
-        "accent": "#9A521E",
-        "font_body": "sans",                # sans | serif
-        "font_size": 15,
-        "density": "comfortable",           # comfortable | compact
-        "motion": 2,                        # 0 关闭 | 1 简约 | 2 标准 | 3 艺术
-        "canvas_motif": "inversion_grid",   # inversion_grid | golden_spiral | lissajous | polar | none
-        "math_scale": 1.04,
-        "language": "zh-CN",                # zh-CN | en | ja
-    },
-    "interaction": {
-        "send_on_enter": True,
-        "slash_autocomplete": True,
-        "auto_open_inspector": True,
-        "confirm_note_write": True,
-        "sound_cue": False,
-    },
-    "privacy": {
-        "local_only": False,
-        "private_folders": ["_private"],
-        "redact_traces": True,
-    },
-    "web_search": {
-        "mode": "auto",             # auto | free | searxng | tavily | off
-        "searxng_url": "",          # 可选自建 SearXNG 地址，如 http://127.0.0.1:8088
-        "budget": "medium",         # low | medium | high
-        "fetch_compress": True,     # 长网页按问题定向压缩
-    },
-}
+DEFAULT_USER_PREFS = config.default_user_preferences()
+
+
+def _merge_prefs_dict(saved: dict | None) -> dict:
+    raw = saved if isinstance(saved, dict) else {}
+    merged = {}
+    for section, defaults in DEFAULT_USER_PREFS.items():
+        if isinstance(defaults, dict):
+            merged[section] = {**defaults, **(raw.get(section) if isinstance(raw.get(section), dict) else {})}
+    # 同步 learn_sprint_config（若已写入）
+    sprint_saved = db.get_setting("learn_sprint_config", {}) or {}
+    if isinstance(sprint_saved, dict) and sprint_saved:
+        merged["sprint_config"] = {**merged["sprint_config"], **sprint_saved}
+    return merged
 
 
 @router.get("/preferences")
 def get_preferences():
     saved = db.get_setting("user_preferences", {}) or {}
-    merged = {}
-    for section, defaults in DEFAULT_USER_PREFS.items():
-        merged[section] = {**defaults, **(saved.get(section) or {})}
+    merged = _merge_prefs_dict(saved)
     if saved.get("appearance_updated_at"):
         merged["appearance_updated_at"] = int(saved["appearance_updated_at"])
     if saved.get("profile_updated_at"):
@@ -257,11 +269,22 @@ def get_preferences():
 @router.put("/preferences")
 def put_preferences(changes: dict):
     import time
+    if not isinstance(changes, dict):
+        raise HTTPException(422, "preferences payload must be a JSON object")
     cur = get_preferences()
-    out = {}
+    candidate: dict = {}
     for section, defaults in DEFAULT_USER_PREFS.items():
         inc = changes.get(section)
-        out[section] = {**cur[section], **(inc if isinstance(inc, dict) else {})}
+        if inc is not None and not isinstance(inc, dict):
+            raise HTTPException(422, f"{section} must be an object")
+        candidate[section] = {**(cur.get(section) or defaults), **(inc or {})}
+    if "rollover_hour" in changes:
+        candidate["sprint_config"] = {**candidate["sprint_config"], "rollover_hour": changes["rollover_hour"]}
+    try:
+        validated = config.AppPreferencesSchema.model_validate(candidate)
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors()) from None
+    out = validated.model_dump()
     if changes.get("appearance_updated_at"):
         try:
             out["appearance_updated_at"] = int(changes["appearance_updated_at"])
@@ -290,6 +313,25 @@ def put_preferences(changes: dict):
         ws["searxng_url"] = web_engine.sanitize_searxng_url(ws.get("searxng_url"))
         ws["fetch_compress"] = bool(ws.get("fetch_compress", True))
     db.set_setting("user_preferences", out)
+    if isinstance(changes.get("profile"), dict):
+        try:
+            from ..learn import learner, planner
+            learner.sync_from_preferences(out["profile"])
+            if "daily_minutes" in changes["profile"]:
+                sprint_cur = db.get_setting("learn_sprint_config", {}) or {}
+                if isinstance(sprint_cur, dict) and sprint_cur:
+                    sprint_cur["daily_minutes"] = int(out["profile"]["daily_minutes"])
+                    db.set_setting("learn_sprint_config", sprint_cur)
+                planner._invalidate_today_plan()
+        except Exception:  # noqa: BLE001
+            pass
+    if isinstance(changes.get("sprint_config"), dict) or "rollover_hour" in changes:
+        db.set_setting("learn_sprint_config", out["sprint_config"])
+        try:
+            from ..learn import planner
+            planner._invalidate_today_plan()
+        except Exception:  # noqa: BLE001
+            pass
     if isinstance(changes.get("web_search"), dict) or "tavily_api_key" in changes:
         try:
             from ..harness import web_engine
@@ -326,6 +368,40 @@ def put_preferences(changes: dict):
         _ctx.invalidate_all()
     except Exception:  # noqa: BLE001
         pass
+    return get_preferences()
+
+
+@router.post("/onboarding/skip")
+def skip_onboarding():
+    """跳过入驻引导：保持纯净中立空态（onboarded=True、空学段专业、零空白会话）。"""
+    from ..learn import learner, planner
+
+    cur = get_preferences()
+    cur_name = str((cur.get("profile") or {}).get("display_name") or "").strip()
+    put_preferences(
+        {
+            "profile": {
+                "display_name": cur_name,
+                "stage": "",
+                "grade": "",
+                "major": "",
+                "learning_tracks": [],
+                "bio": "",
+                "onboarded": True,
+            }
+        }
+    )
+    learner.update_profile(
+        {
+            "stage": "",
+            "grade": "",
+            "major": "",
+            "learning_tracks": [],
+            "goal": "",
+        },
+        _sync_prefs=False,
+    )
+    planner._invalidate_today_plan()
     return get_preferences()
 
 
@@ -423,12 +499,14 @@ def import_config(bundle: dict):
     for p in bundle.get("personas") or []:
         if isinstance(p, dict) and p.get("name"):
             pid = str(p.get("id") or db.new_id())
+            raw_settings = p.get("settings") if "settings" in p else p.get("style")
+            settings_val = raw_settings if isinstance(raw_settings, str) else cfg.dumps(raw_settings if raw_settings is not None else {})
             db.insert("personas", {
                 "id": pid,
                 "name": str(p.get("name") or "新角色"),
                 "description": str(p.get("description") or ""),
                 "system_prompt": str(p.get("system_prompt") or ""),
-                "style": cfg.dumps(p.get("style")) if not isinstance(p.get("style"), str) else p.get("style"),
+                "settings": settings_val,
                 "builtin": 0,
                 "created": str(p.get("created") or db.now()),
             }, replace=True)
@@ -446,13 +524,19 @@ def import_config(bundle: dict):
                 "enabled": 1 if sk.get("enabled", 1) else 0,
                 "builtin": 0,
                 "created": str(sk.get("created") or db.now()),
+                "last_used": sk.get("last_used"),
+                "use_count": int(sk.get("use_count") or 0),
+                "status": str(sk.get("status") or "active"),
+                "origin": str(sk.get("origin") or "user"),
             }, replace=True)
     for tpl in bundle.get("templates") or []:
         if isinstance(tpl, dict) and tpl.get("name"):
             tid = str(tpl.get("id") or db.new_id())
             body_val = tpl.get("body")
+            kind_val = str(tpl.get("kind") or ("note_style" if tid.startswith("style:") else "prompt"))
             db.insert("templates", {
                 "id": tid,
+                "kind": kind_val,
                 "name": str(tpl.get("name") or "新模板"),
                 "body": cfg.dumps(body_val) if not isinstance(body_val, str) else body_val,
                 "builtin": 0,
@@ -488,7 +572,7 @@ def reset_user_data():
     import shutil
     import time
     from .. import config as cfg
-    from ..harness import context as _ctx, sessions
+    from ..harness import context as _ctx
 
     user_tables = [
         "notes", "note_links", "notes_fts", "note_embeddings",
@@ -497,10 +581,10 @@ def reset_user_data():
         "learner", "bandit_arms", "review_cards", "review_logs",
         "goals", "plans", "parking", "profile_snapshots",
         "question_sets", "questions", "attempts", "wrong_book",
-        "sessions", "messages", "drafts", "study_drafts", "run_checkpoints",
+        "sessions", "messages", "messages_fts", "drafts", "study_drafts", "run_checkpoints",
         "memory_items", "memory_votes", "eval_runs",
         "media_lessons", "store_question_translations",
-        "traces", "sync_accounts", "sync_tokens", "sync_snapshots", "sync_pre_restore_snapshots",
+        "traces", "sync_accounts", "sync_tokens", "sync_snapshots", "sync_pre_restore_snapshots", "sync_devices",
     ]
     for tbl in user_tables:
         try:
@@ -511,7 +595,7 @@ def reset_user_data():
     for sk in (
         "last_mobile_sync_at", "last_paired_device", "sync_pair_pin", "sync_pair_pin_exp",
         "sync_recent_devices", "sync_db_config", "last_db_sync_at", "sync_require_pin",
-        "fsrs_retention", "rollover_hour", "vault_path",
+        "fsrs_retention", "rollover_hour", "learn_sprint_config", "sprint_config", "vault_path",
     ):
         try:
             db.exec("DELETE FROM settings WHERE key=?", (sk,))
@@ -531,7 +615,12 @@ def reset_user_data():
             except Exception:
                 pass
 
-    for extra_dir in (cfg.data_dir() / "media_uploads", cfg.data_dir() / "downloaded_kbs"):
+    for extra_dir in (
+        cfg.data_dir() / "media_uploads",
+        cfg.data_dir() / "downloaded_kbs",
+        cfg.data_dir() / "tool_outputs",
+        cfg.data_dir() / "memories",
+    ):
         if extra_dir.exists():
             shutil.rmtree(extra_dir, ignore_errors=True)
 
@@ -550,12 +639,11 @@ def reset_user_data():
     db.set_setting("demo_seeded", False)
     db.set_setting("user_reset_epoch", reset_epoch)
     fresh_prefs = {
-        "profile": {**DEFAULT_USER_PREFS["profile"], "display_name": "", "onboarded": False},
-        "appearance": {**DEFAULT_USER_PREFS["appearance"]},
-        "interaction": {**DEFAULT_USER_PREFS["interaction"]},
-        "privacy": {**DEFAULT_USER_PREFS["privacy"]},
-        "appearance_updated_at": reset_epoch,
+        k: ({**v} if isinstance(v, dict) else v)
+        for k, v in DEFAULT_USER_PREFS.items()
     }
+    fresh_prefs["profile"] = {**DEFAULT_USER_PREFS["profile"], "display_name": "", "onboarded": False}
+    fresh_prefs["appearance_updated_at"] = reset_epoch
     db.set_setting("user_preferences", fresh_prefs)
     try:
         hs_cur = db.get_setting("harness", {}) or {}
@@ -567,7 +655,6 @@ def reset_user_data():
         _ctx.invalidate_all()
     except Exception:
         _ctx.invalidate_cache()
-    sessions.create_session(title="新对话", mode="chat")
     preserved = [
         {"id": m["id"], "name": m["name"], "model": m["model"], "has_key": bool(m.get("has_key"))}
         for m in registry.list_models()

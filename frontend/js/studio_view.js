@@ -1356,6 +1356,7 @@ export class StudioController {
   const p = prefs.profile || {};
   const ap = prefs.appearance || {};
   const pr = prefs.privacy || {};
+  const sc = prefs.sprint_config || {};
   const ws = prefs.web_search || {};
   const wsMode = ws.mode || 'auto';
   const wsBudget = ws.budget || 'medium';
@@ -1596,9 +1597,19 @@ export class StudioController {
         <div class="field-err" id="pfDailyErr" style="display:none"></div>
        </div>
        <div style="display:flex;align-items:center;gap:6px">
-        <input class="input" type="number" id="pfDaily" style="width:88px;text-align:right" min="1" max="1440" step="5" value="${p.daily_minutes || profile.daily_minutes || 60}">
+        <input class="input" type="number" id="pfDaily" style="width:88px;text-align:right" min="1" max="720" step="5" value="${p.daily_minutes || profile.daily_minutes || 60}">
         <span class="tiny">分钟</span>
        </div>
+      </div>
+
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">每日切日时间</span>
+        <span class="tiny">默认 00:00（午夜零点）换日；支持 0–12 点按作息自定义</span>
+       </div>
+       <select class="input" id="pfRolloverHour" style="width:210px">
+        ${Array.from({ length: 13 }, (_, h) => `<option value="${h}" ${Number(sc.rollover_hour ?? 0) === h ? 'selected' : ''}>${h === 0 ? '00:00（午夜零点）' : `凌晨 ${String(h).padStart(2, '0')}:00 换日`}</option>`).join('')}
+       </select>
       </div>
      </div>
     </section>
@@ -1672,10 +1683,18 @@ export class StudioController {
      <div class="kw-set-card">
       <div class="kw-set-row">
        <div class="kw-set-meta">
-        <span class="kw-set-lbl">私密笔记仅离线读取</span>
-        <span class="tiny">开启后，标记私密的笔记仅发送给本机离线模型</span>
+        <span class="kw-set-lbl">私密目录隔离保护</span>
+        <span class="tiny">开启后，_private/ 私密目录及冲突副本在全文检索、向量索引、AI 上下文、云端模型与同步通道中强制隔离</span>
        </div>
-       <label class="switch"><input type="checkbox" id="prLocalOnly" ${pr.local_only ? 'checked' : ''}><span class="track"></span></label>
+       <label class="switch"><input type="checkbox" id="prPrivateVaultEnabled" ${pr.private_vault_enabled !== false ? 'checked' : ''}><span class="track"></span></label>
+      </div>
+
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">纯断网模式</span>
+        <span class="tiny">开启后，立即切断全应用联网检索与云端模型请求，本地笔记、复习与离线资料仍可正常使用</span>
+       </div>
+       <label class="switch"><input type="checkbox" id="prAirgappedOffline" ${(pr.airgapped_offline ?? pr.local_only) ? 'checked' : ''}><span class="track"></span></label>
       </div>
 
       <div class="kw-set-row">
@@ -1723,15 +1742,22 @@ export class StudioController {
   const persistPrefsNow = async ({ toastMsg = '' } = {}) => {
    const dRes = checkPfDaily();
    const validMinutes = dRes.ok ? dRes.value : (p.daily_minutes || profile.daily_minutes || 60);
+   const rawRollover = Number(box.querySelector('#pfRolloverHour')?.value ?? sc.rollover_hour ?? 0);
+   const validRollover = Number.isInteger(rawRollover) && rawRollover >= 0 && rawRollover <= 12 ? rawRollover : 0;
    const tav = box.querySelector('#pfTavily')?.value?.trim() || '';
    const nextPayload = {
     profile: {
      ...(prefs.profile || {}),
-     display_name: box.querySelector('#pfName')?.value?.trim() || '学习者',
+     display_name: box.querySelector('#pfName')?.value?.trim() || '',
      tutor_name: box.querySelector('#pfTutorName')?.value?.trim() || 'AI 导师',
      symbol: pickedSym,
      avatar_image: pickedAvatarImg,
      daily_minutes: validMinutes,
+    },
+    sprint_config: {
+     ...sc,
+     daily_minutes: validMinutes,
+     rollover_hour: validRollover,
     },
     appearance: {
      theme: document.documentElement.dataset.theme || pickedTheme,
@@ -1746,7 +1772,10 @@ export class StudioController {
      language: getUiLang(),
     },
     privacy: {
-     local_only: Boolean(box.querySelector('#prLocalOnly')?.checked),
+     ...(pr || {}),
+     private_vault_enabled: box.querySelector('#prPrivateVaultEnabled') ? Boolean(box.querySelector('#prPrivateVaultEnabled').checked) : true,
+     airgapped_offline: Boolean(box.querySelector('#prAirgappedOffline')?.checked),
+     local_only: Boolean(box.querySelector('#prAirgappedOffline')?.checked),
     },
     web_search: {
      mode: pickedWsMode,
@@ -1779,7 +1808,11 @@ export class StudioController {
      cacheSet('/api/system/preferences', mergedSaved);
      if (dRes.ok) await api.put('/api/learn/profile', { daily_minutes: validMinutes }).catch(() => {});
      this.app.applyUserPreferences(mergedSaved, { persist: false });
-    } catch {
+    } catch (err) {
+     if (!err?.isOffline) {
+      toast(err?.message || '设置校验失败，请检查输入范围', '△');
+      return;
+     }
      await saveLocalUserPreferencesForSync({
       profile: nextPayload.profile,
       appearance: nextPayload.appearance,
@@ -1849,8 +1882,13 @@ export class StudioController {
    avatarFileInp.value = '';
   });
 
-  ['#pfName', '#pfTutorName', '#prLocalOnly', '#pfTavily', '#wsSearxngUrl', '#wsFetchCompress'].forEach((sel) => {
-   box.querySelector(sel)?.addEventListener('change', () => persistPrefsNow({ toastMsg: '设置已保存' }));
+  ['#pfName', '#pfTutorName', '#pfRolloverHour', '#prPrivateVaultEnabled', '#prAirgappedOffline', '#pfTavily', '#wsSearxngUrl', '#wsFetchCompress'].forEach((sel) => {
+   box.querySelector(sel)?.addEventListener('change', () => {
+    if (sel === '#pfRolloverHour') {
+     window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+    }
+    persistPrefsNow({ toastMsg: sel === '#pfRolloverHour' ? '每日切日时间已更新' : '设置已保存' });
+   });
   });
   box.querySelector('#wsModeSeg')?.addEventListener('click', (e) => {
    const b = e.target.closest('button[data-v]');

@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import httpx
 
-from .. import config, db
+from .. import config, db, net_guard
 from ..learn import exercises
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
@@ -570,17 +570,19 @@ def get_remote_indexes() -> list[dict[str, Any]]:
 
 
 def save_remote_indexes(items: list[dict[str, Any] | str]) -> list[dict[str, Any]]:
-    from ..util import validate_safe_external_url
+    allow_lan = net_guard.get_privacy_flags()["allow_lan_webdav"]
     cleaned: list[dict[str, Any]] = []
     seen: set[str] = set()
     for it in items or []:
         url = str(it.get("url") if isinstance(it, dict) else it or "").strip()
         if not url or url in seen:
             continue
-        safe_url = validate_safe_external_url(url)
-        seen.add(safe_url)
+        ok, err = net_guard.validate_outbound_url(url, allow_lan=allow_lan)
+        if not ok:
+            raise ValueError(err)
+        seen.add(url)
         cleaned.append({
-            "url": safe_url,
+            "url": url,
             "label": str(it.get("label") or "").strip()[:60] if isinstance(it, dict) else "",
             "enabled": bool(it.get("enabled", True)) if isinstance(it, dict) else True,
         })
@@ -589,18 +591,20 @@ def save_remote_indexes(items: list[dict[str, Any] | str]) -> list[dict[str, Any
 
 
 async def _fetch_custom_remote_index_entries() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    from ..util import validate_safe_external_url
     entries: list[dict[str, Any]] = []
     warnings: list[dict[str, str]] = []
     remotes = [r for r in get_remote_indexes() if r.get("enabled")]
     if not remotes:
         return entries, warnings
+    flags = net_guard.get_privacy_flags()
+    if flags["airgapped"]:
+        return entries, [{"url": "", "error": "已开启纯断网模式，已跳过远程目录拉取"}]
+    allow_lan = flags["allow_lan_webdav"]
     async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, headers=STORE_HTTP_HEADERS) as cli:
         for r in remotes:
             url = r["url"]
             try:
-                safe_url = validate_safe_external_url(url)
-                resp = await cli.get(safe_url)
+                resp = await net_guard.safe_request(cli, "GET", url, allow_lan=allow_lan)
                 resp.raise_for_status()
                 data = resp.json()
                 packs = data.get("packs") or data.get("remote_packs") or (data if isinstance(data, list) else [])
@@ -1155,14 +1159,21 @@ def _candidate_remote_urls(url: str) -> list[str]:
 
 
 async def _fetch_remote_with_mirror(cli: httpx.AsyncClient, url: str) -> httpx.Response:
-    """依次尝试原始地址与镜像地址拉取公开开放内容。"""
+    """依次尝试原始地址与镜像地址拉取公开开放内容（带逐跳 Fail-Closed SSRF 防护）。"""
+    flags = net_guard.get_privacy_flags()
+    if flags["airgapped"]:
+        raise net_guard.AirgappedBlockedError("已开启纯断网模式，已拦截远程资料包拉取。")
+    allow_lan = flags["allow_lan_webdav"]
     last_exc: Exception | None = None
     for cand in _candidate_remote_urls(url):
         for _ in range(2):
             try:
-                resp = await cli.get(cand)
+                resp = await net_guard.safe_request(cli, "GET", cand, allow_lan=allow_lan)
                 resp.raise_for_status()
                 return resp
+            except net_guard.UnsafeOutboundUrlError as e:
+                last_exc = e
+                break
             except httpx.HTTPStatusError as e:
                 last_exc = e
                 break
@@ -1212,12 +1223,17 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                     "source_url": "",
                 })
         elif item["delivery"] == "remote-fetch":
+            if net_guard.get_privacy_flags()["airgapped"]:
+                raise RemoteFetchError(
+                    "已开启纯断网模式，已拦截远程题包拉取。请关闭纯断网模式或改用本地内置离线种子题包。",
+                    status_code=503,
+                )
             rfiles = item.get("remote_files") or []
             if not rfiles:
                 raise ValueError("远程题包未配置下载地址")
             fetch_errors: list[str] = []
             last_status = 503
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, headers=STORE_HTTP_HEADERS) as cli:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=False, headers=STORE_HTTP_HEADERS) as cli:
                 for rf in rfiles:
                     url = str(rf.get("url") or "").strip()
                     fmt = str(rf.get("fmt") or "json").lower()
@@ -1399,12 +1415,17 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                     if txt.strip():
                         docs_to_add.append({"title": f.stem, "text": txt, "source": f"store:{pack_id}/{f.relative_to(dl_dir).as_posix()}"})
     elif item["delivery"] == "remote-fetch":
+        if net_guard.get_privacy_flags()["airgapped"]:
+            raise RemoteFetchError(
+                "已开启纯断网模式，已拦截远程资料包拉取。请关闭纯断网模式或改用本地内置离线讲义。",
+                status_code=503,
+            )
         rfiles = item.get("remote_files") or []
         if not rfiles:
             raise ValueError("远程资料包未配置下载地址")
         fetch_errors: list[str] = []
         last_status = 503
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, headers=STORE_HTTP_HEADERS) as cli:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False, headers=STORE_HTTP_HEADERS) as cli:
             for rf in rfiles:
                 url = str(rf.get("url") or "").strip()
                 fmt = str(rf.get("fmt") or "markdown").lower()
@@ -1919,29 +1940,9 @@ _PROT_TOKEN_PATTERNS = [
     re.compile(r"\\\([\s\S]*?\\\)"),
 ]
 
-_TRANSLATION_TABLE_READY = False
-
-
 def _ensure_translation_table() -> None:
-    global _TRANSLATION_TABLE_READY
-    if _TRANSLATION_TABLE_READY:
-        return
-    db.exec(
-        """CREATE TABLE IF NOT EXISTS store_question_translations (
-            cache_key TEXT PRIMARY KEY,
-            pack_id TEXT NOT NULL,
-            question_id TEXT NOT NULL,
-            source_hash TEXT NOT NULL,
-            target_lang TEXT NOT NULL,
-            stem TEXT NOT NULL,
-            options TEXT NOT NULL,
-            explanation TEXT NOT NULL,
-            model_id TEXT NOT NULL DEFAULT '',
-            mock_fallback INTEGER NOT NULL DEFAULT 0,
-            created TEXT NOT NULL
-        )"""
-    )
-    _TRANSLATION_TABLE_READY = True
+    """Deprecated compatibility no-op: store_question_translations is managed in app.db.MIGRATIONS."""
+    db.conn()
 
 
 def _normalize_target_lang(lang: str | None) -> str:
@@ -2223,7 +2224,6 @@ async def translate_pack_questions(
     force: bool = False,
 ) -> dict[str, Any]:
     """按题或按包翻译外语题目并缓存结果；严格保留公式、代码、图片、选项顺序/答案对错以及许可署名。"""
-    _ensure_translation_table()
     tlang = _normalize_target_lang(target_lang)
     lim = max(1, min(int(limit or 20), 60))
     pack_meta, questions = _resolve_pack_and_questions(pack_id, question_ids, lim)

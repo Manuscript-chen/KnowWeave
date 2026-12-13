@@ -455,7 +455,7 @@ export class DailyHomeController {
  async _buildOfflineTodayQueue({ cards = [], wrong = [], concepts = [] }) {
   const bundle = await getSyncedBundle().catch(() => null);
   const localNotes = (bundle?.notes || []).filter((n) => !n.is_memory);
-  let cfg = { exam_date: '', daily_minutes: 60, buffer_days: 3, rollover_hour: 4 };
+  let cfg = { exam_date: '', daily_minutes: 60, buffer_days: 3, rollover_hour: 0 };
   try {
    const raw = localStorage.getItem('kw_sprint_cfg_v1');
    if (raw) cfg = { ...cfg, ...JSON.parse(raw) };
@@ -671,7 +671,7 @@ export class DailyHomeController {
   const tutorStatusLong = tutorIsDemo ? tx('演示模式 · 配好模型后可真正问答', 'Demo Mode · Add an API model in Settings for live tutoring', 'デモモード · 設定でモデルを追加すると本格的な指導が利用可能') : tx(`${esc(tutorTitle)} 已就绪`, `${esc(tutorTitle)} Ready`, `${esc(tutorTitle)} 準備完了`);
   const hideOfflineBanner = sessionStorage.getItem('kw_hide_daily_offline') === '1';
   const conflictCnt = getPendingSyncConflicts().length;
-  const tq = d.todayQueue || { items: [], counts: { cards: 0, wrong: 0, nodes: 0, notes: 0, total: 0 }, sprint_config: { rollover_hour: 4, buffer_days: 3, daily_minutes: 60 } };
+  const tq = d.todayQueue || { items: [], counts: { cards: 0, wrong: 0, nodes: 0, notes: 0, total: 0 }, sprint_config: { rollover_hour: 0, buffer_days: 3, daily_minutes: 60 } };
   const tqFilter = this._tqFilter || 'all';
   const tqFiltered = tqFilter === 'all' ? (tq.items || []) : (tq.items || []).filter((it) => it.kind === tqFilter);
   const TQ_KIND_LBL = { card: '闪卡', wrong: '错题', node: '薄弱节点', note: '笔记' };
@@ -790,6 +790,9 @@ export class DailyHomeController {
     <button type="button" class="btn sm kw-conflict-badge" data-global-conflict-badge="1" id="btnDailyConflicts" style="${conflictCnt ? '' : 'display:none'}" title="有待确认的同步冲突">${ICONS.alert}<span>${conflictCnt} 组冲突</span></button>
     <button type="button" class="btn sm ghost hide-on-mobile" id="btnTopEduIdentity" title="${esc(`${this.app.userEduLabel || '设置学习背景'}${trackCnt ? ` · ${trackCnt} 项跨科任务` : ''}（点击修改）`)}">
      <span>${esc(this.app.userEduLabel || '设置学习背景')}${esc(tracksExtra)}</span>
+    </button>
+    <button type="button" class="btn sm ghost" id="btnSprintCfg" title="设置每日切日时间（0–12 点）与考前冲刺缓冲">
+     <span>切日 ${String(Number(tq.sprint_config?.rollover_hour ?? 0)).padStart(2, '0')}:00</span>
     </button>
     <button type="button" class="btn sm ghost" id="btnTopGoalPlanner" title="制定学习目标或管理手头任务">
      <span>${activeGoals.length ? `${esc(t('home.goals'))} (${activeGoals.length})` : esc(t('home.set_goal'))}</span>
@@ -2415,7 +2418,7 @@ export class DailyHomeController {
   });
 
   container.querySelector('#btnSprintCfg')?.addEventListener('click', () => {
-   const cfg = this.data?.todayQueue?.sprint_config || { exam_date: '', daily_minutes: 60, buffer_days: 3, rollover_hour: 4 };
+   const cfg = this.data?.todayQueue?.sprint_config || { exam_date: '', daily_minutes: 60, buffer_days: 3, rollover_hour: 0 };
    openModal({
     title: '考前冲刺与每日换日设置',
     width: 460,
@@ -2427,37 +2430,56 @@ export class DailyHomeController {
       </div>
       <div class="grid-2" style="gap:10px">
        <div>
-        <div class="tiny" style="margin-bottom:4px">每日学习分钟数</div>
-        <input class="input" type="number" id="spDailyMin" min="5" max="1440" value="${Number(cfg.daily_minutes || 60)}">
+        <div class="tiny" style="margin-bottom:4px">每日学习分钟数（1–720）</div>
+        <input class="input" type="number" id="spDailyMin" min="1" max="720" step="1" value="${Number(cfg.daily_minutes || 60)}">
        </div>
        <div>
         <div class="tiny" style="margin-bottom:4px">考前缓冲期天数（自动暂停新卡）</div>
-        <input class="input" type="number" id="spBufferDays" min="0" max="14" value="${Number(cfg.buffer_days ?? 3)}">
+        <input class="input" type="number" id="spBufferDays" min="0" max="14" step="1" value="${Number(cfg.buffer_days ?? 3)}">
        </div>
       </div>
       <div>
-       <div class="tiny" style="margin-bottom:4px">每日换日时间偏移（默认 04:00，凌晨复习不断连击）</div>
+       <div class="tiny" style="margin-bottom:4px">每日切日时间（默认 00:00，支持 0–12 点按作息自定义）</div>
        <select class="input" id="spRolloverHr">
-        ${[0, 2, 3, 4, 5, 6].map((h) => `<option value="${h}" ${Number(cfg.rollover_hour ?? 4) === h ? 'selected' : ''}>凌晨 ${String(h).padStart(2, '0')}:00 换日</option>`).join('')}
+        ${Array.from({ length: 13 }, (_, h) => `<option value="${h}" ${Number(cfg.rollover_hour ?? 0) === h ? 'selected' : ''}>${h === 0 ? '00:00（午夜零点）' : `凌晨 ${String(h).padStart(2, '0')}:00 换日`}</option>`).join('')}
        </select>
       </div>
      </div>`,
     footHTML: `<button type="button" class="btn primary" id="btnSaveSprintCfg">保存并刷新队列</button>`,
     onMount: (mRoot, close) => {
      mRoot.querySelector('#btnSaveSprintCfg').onclick = async () => {
+      const dm = Number(mRoot.querySelector('#spDailyMin')?.value);
+      const bd = Number(mRoot.querySelector('#spBufferDays')?.value);
+      const rh = Number(mRoot.querySelector('#spRolloverHr')?.value ?? 0);
+      if (!Number.isInteger(dm) || dm < 1 || dm > 720) {
+       toast('每日学习时长需为 1–720 之间的整数分钟', '△');
+       return;
+      }
+      if (!Number.isInteger(bd) || bd < 0 || bd > 14) {
+       toast('考前缓冲期天数需在 0–14 之间', '△');
+       return;
+      }
+      if (!Number.isInteger(rh) || rh < 0 || rh > 12) {
+       toast('切日时间需在 0–12 点之间', '△');
+       return;
+      }
       const nextCfg = {
        exam_date: mRoot.querySelector('#spExamDate')?.value || '',
-       daily_minutes: Number(mRoot.querySelector('#spDailyMin')?.value || 60),
-       buffer_days: Number(mRoot.querySelector('#spBufferDays')?.value ?? 3),
-       rollover_hour: Number(mRoot.querySelector('#spRolloverHr')?.value ?? 4),
+       daily_minutes: dm,
+       buffer_days: bd,
+       rollover_hour: rh,
       };
       try {
-       localStorage.setItem('kw_sprint_cfg_v1', JSON.stringify(nextCfg));
-      } catch {}
-      await api.put('/api/learn/sprint-config', nextCfg).catch(() => {});
-      close();
-      toast('冲刺与换日参数已保存', '✓');
-      await refreshAll();
+       await api.put('/api/learn/sprint-config', nextCfg);
+       try {
+        localStorage.setItem('kw_sprint_cfg_v1', JSON.stringify(nextCfg));
+       } catch {}
+       close();
+       toast('冲刺与换日参数已保存', '✓');
+       await refreshAll();
+      } catch (err) {
+       toast(err?.message || '保存失败，请检查参数范围', '△');
+      }
      };
     },
    });
@@ -3172,6 +3194,7 @@ export class DailyHomeController {
   }
 
   if (kind === 'plan') {
+   const activeModalGoals = (goals || []).filter((g) => g && g.active !== false);
    const modalPlanMins = (plan.blocks || []).length
     ? Number(plan.progress?.minutes_total || plan.total_minutes || 0)
     : Number(plan.total_minutes || 0);
@@ -3181,7 +3204,7 @@ export class DailyHomeController {
     bodyHTML: `
      <div style="display:grid;gap:12px">
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-       <div class="tiny">当前活跃任务目标：${goals.length ? goals.map((g) => esc(g.title)).join('、') : '自由学习模式'}</div>
+       <div class="tiny">当前活跃任务目标：${activeModalGoals.length ? activeModalGoals.map((g) => esc(g.title)).join('、') : '自由学习模式'}</div>
        <div style="display:flex;gap:6px">
         <button type="button" class="btn sm" id="btnModalManageGoals">管理多任务目标</button>
         <button type="button" class="btn sm primary" id="btnModalAiPlan">AI 重新智能编排</button>

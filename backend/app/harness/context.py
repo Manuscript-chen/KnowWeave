@@ -167,6 +167,12 @@ async def _seed_concepts(query: str, qvec: np.ndarray, limit: int = 4) -> list[d
     def _add_hit(c: dict | None) -> None:
         if not c:
             return
+        try:
+            from ..vault import store as _vstore
+            if c.get("note_path") and _vstore.is_isolated_path(c.get("note_path")):
+                return
+        except Exception:
+            pass
         nm = str(c.get("name") or "").strip()
         if not nm or _PACK_CONTAINER_RE.search(nm):
             return
@@ -236,6 +242,7 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     slots = _slots(total, hs)
     qvec = (await embed_texts([query]))[0]
 
+    from .. import config as _cfg
     from ..providers import registry as _reg
     target_chat_model = chat_model if chat_model is not None else _reg.llm_by_id(session.get("model_id"), "chat").model
     is_cloud_chat = _reg.is_cloud_model(target_chat_model)
@@ -244,6 +251,11 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     mem_sid = (session.get("memory_strategy") or hs.get("default_memory", "v6")).lower()
     from .prompts import resolve_reply_language
     lang_code, _ = resolve_reply_language(session_settings=sess_cfg, hs=hs)
+    try:
+        from ..vault import store as _vstore_scope
+        _priv_folders_key = tuple(_vstore_scope.private_folders())
+    except Exception:
+        _priv_folders_key = ("_private",)
     cache_scope = (
         mode,
         tuple(sorted(kb_ids)),
@@ -254,6 +266,8 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         bool(hs.get("ai_filter", True)),
         bool(hs.get("ai_compress", True)),
         total,
+        bool(_cfg.is_private_vault_enabled()),
+        _priv_folders_key,
     )
 
     cached = _CACHE.get(sid) if use_cache else None
@@ -316,12 +330,69 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         pass
     try:
         from ..vault import store
+        seen_note_paths: set[str] = set()
         for h in await store.hybrid_search(query, k=6):
-            if h["path"].startswith(("_memories/", "_inbox/")):
+            if store.is_isolated_path(h.get("path")):
                 continue
             note = store.read_note(h["path"])
+            if note and store.is_isolated_path(note.get("path")):
+                continue
             body = (note or {}).get("body") or h.get("snippet", "")
+            seen_note_paths.add(h["path"])
             cands.append({"id": f"note:{h['path']}", "type": "note", "title": h["title"], "text": body, "ref": h["path"]})
+
+        # 显式引用的 [[双链]] 与会话附带 note_path / context_notes（强制经过隔离门禁）
+        explicit_refs: list[str] = []
+        for m in re.finditer(r"\[\[([^\[\]\n]+?)\]\]", query or ""):
+            raw_t = re.split(r"[#^|]", m.group(1), maxsplit=1)[0].strip()
+            if raw_t:
+                explicit_refs.append(raw_t)
+        for raw_np in (
+            sess_cfg.get("note_path"),
+            session.get("note_path"),
+            (session.get("meta") or {}).get("carried_note_path"),
+        ):
+            if isinstance(raw_np, str) and raw_np.strip():
+                explicit_refs.append(raw_np.strip())
+        for list_key in ("context_notes", "note_paths"):
+            vals = sess_cfg.get(list_key)
+            if isinstance(vals, (list, tuple)):
+                for raw_np in vals:
+                    if isinstance(raw_np, str) and raw_np.strip():
+                        explicit_refs.append(raw_np.strip())
+
+        for ref in explicit_refs:
+            if store.is_isolated_path(ref):
+                continue
+            resolved_path: str | None = None
+            try:
+                resolved_path = store.resolve_link(ref)
+            except Exception:
+                resolved_path = None
+            if not resolved_path:
+                try:
+                    direct = store.read_note(ref)
+                    if direct:
+                        resolved_path = direct.get("path")
+                except Exception:
+                    resolved_path = None
+            if not resolved_path or store.is_isolated_path(resolved_path) or resolved_path in seen_note_paths:
+                continue
+            note = store.read_note(resolved_path)
+            if not note or store.is_isolated_path(note.get("path")):
+                continue
+            body = note.get("body") or note.get("content") or ""
+            if not body.strip():
+                continue
+            seen_note_paths.add(resolved_path)
+            cands.append({
+                "id": f"note:{resolved_path}",
+                "type": "note",
+                "title": note.get("title") or resolved_path,
+                "text": body,
+                "ref": resolved_path,
+                "explicit": True,
+            })
     except Exception:  # noqa: BLE001
         pass
     if kb_ids or use_all_kb:
@@ -393,6 +464,9 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     for c in cands:
         sc = scored.get(c["id"], {"score": 1, "use": ""})
         c["score"], c["use"] = sc["score"], sc["use"]
+        if c.get("explicit") and c["score"] < 2:
+            c["score"] = 2
+            c["use"] = c["use"] or "证据"
     kept = sorted([c for c in cands if c["score"] >= 2], key=lambda c: -c["score"])
     title_only = [c for c in cands if c["score"] == 1]
     dropped = [c for c in cands if c["score"] <= 0]
@@ -443,7 +517,10 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             sub_g = graph.subgraph(seed_ids, k=8)
             # 过滤合集容器伪节点与同名重复节点，避免无关大包名挤爆上下文
             dedup_nodes, seen_gn = [], set()
+            from ..vault import store as _vstore_g
             for nd in sub_g.get("nodes") or []:
+                if nd.get("note_path") and _vstore_g.is_isolated_path(nd.get("note_path")):
+                    continue
                 nm = str(nd.get("name") or "").strip()
                 if not nm or _PACK_CONTAINER_RE.search(nm) or nm.casefold() in seen_gn:
                     continue

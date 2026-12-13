@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from typing import AsyncIterator
 
@@ -143,6 +144,7 @@ def cleanup_and_normalize_models() -> None:
 
 # ------------------------------------------------------------------ 默认数据
 def ensure_defaults() -> None:
+    _migrate_legacy_secrets()
     if not db.q1("SELECT id FROM models WHERE id='mock'"):
         db.insert("models", {"id": "mock", "name": "离线模拟模型", "provider": "mock", "model": "mock-1",
                              "context_window": 32000, "max_output": 2048, "supports_tools": 1, "created": db.now()})
@@ -155,47 +157,243 @@ def ensure_defaults() -> None:
 
 # ------------------------------------------------------------------ API Key
 _SERVICE = "knowweave"
+_EPHEMERAL_SECRETS: dict[str, dict[str, str]] = {}
+_CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
 
 def _secrets_file():
     return config.data_dir() / "secrets.json"
 
 
-def set_api_key(model_id: str, key: str | None) -> str:
-    """优先存入系统钥匙串；不可用时退回本地文件（会提示）。返回存储位置。"""
+def _dpapi_secrets_file():
+    return config.data_dir() / "secrets.dpapi"
+
+
+def _use_ephemeral_secrets() -> bool:
+    if os.environ.get("KW_TESTING", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("PYTHON_KEYRING_BACKEND", "").strip() == "keyring.backends.fail.Keyring":
+        return True
+    return False
+
+
+def _keyring_is_usable() -> bool:
+    if _use_ephemeral_secrets():
+        return False
     try:
         import keyring
+        kr = keyring.get_keyring()
+        mod = (getattr(type(kr), "__module__", "") or "").lower()
+        name = (getattr(type(kr), "__name__", "") or "").lower()
+        if "fail" in mod or "null" in mod or name in ("keyring", "failkeyring", "nullkeyring") and "fail" in mod:
+            return False
+        if float(getattr(kr, "priority", 1)) <= 0:
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _dpapi_protect(raw: bytes) -> bytes:
+    if os.name != "nt":
+        raise RuntimeError("DPAPI is only supported on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    in_blob = _DATA_BLOB(len(raw), buf)
+    out_blob = _DATA_BLOB()
+    ok = crypt32.CryptProtectData(
+        ctypes.byref(in_blob),
+        "KnowWeave Secrets",
+        None,
+        None,
+        None,
+        _CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        raise OSError(ctypes.GetLastError(), "CryptProtectData failed")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+
+
+def _dpapi_unprotect(blob: bytes) -> bytes:
+    if os.name != "nt":
+        raise RuntimeError("DPAPI is only supported on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(blob, len(blob))
+    in_blob = _DATA_BLOB(len(blob), buf)
+    out_blob = _DATA_BLOB()
+    ok = crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob),
+        None,
+        None,
+        None,
+        None,
+        _CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        raise OSError(ctypes.GetLastError(), "CryptUnprotectData failed")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+
+
+def _read_dpapi_map() -> dict[str, str]:
+    f = _dpapi_secrets_file()
+    if not f.exists():
+        return {}
+    try:
+        blob = f.read_bytes()
+        if not blob:
+            return {}
+        plain = _dpapi_unprotect(blob).decode("utf-8")
+        obj = json.loads(plain)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _write_dpapi_map(data: dict[str, str]) -> None:
+    f = _dpapi_secrets_file()
+    if not data:
+        f.unlink(missing_ok=True)
+        return
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    enc = _dpapi_protect(raw)
+    tmp = f.with_suffix(".dpapi.tmp")
+    tmp.write_bytes(enc)
+    os.replace(tmp, f)
+
+
+def _store_secret_no_migrate(model_id: str, key: str | None) -> str:
+    data_key = str(config.data_dir())
+    if _use_ephemeral_secrets():
+        bucket = _EPHEMERAL_SECRETS.setdefault(data_key, {})
         if key:
-            keyring.set_password(_SERVICE, model_id, key)
+            bucket[model_id] = key
         else:
-            try:
-                keyring.delete_password(_SERVICE, model_id)
-            except Exception:
-                pass
-        return "keyring"
-    except Exception:
-        f = _secrets_file()
-        data = config.loads(f.read_text("utf-8"), {}) if f.exists() else {}
+            bucket.pop(model_id, None)
+        return "ephemeral"
+
+    if _keyring_is_usable():
+        try:
+            import keyring
+            if key:
+                keyring.set_password(_SERVICE, model_id, key)
+            else:
+                try:
+                    keyring.delete_password(_SERVICE, model_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            if _dpapi_secrets_file().exists():
+                dp_map = _read_dpapi_map()
+                if model_id in dp_map:
+                    dp_map.pop(model_id, None)
+                    _write_dpapi_map(dp_map)
+            return "keyring"
+        except Exception:  # noqa: BLE001
+            pass
+
+    if os.name == "nt":
+        dp_map = _read_dpapi_map()
         if key:
-            data[model_id] = key
+            dp_map[model_id] = key
         else:
-            data.pop(model_id, None)
-        f.write_text(json.dumps(data), "utf-8")
-        return "file"
+            dp_map.pop(model_id, None)
+        _write_dpapi_map(dp_map)
+        return "dpapi"
+
+    # 非 Windows 且系统钥匙串不可用时，绝不落盘明文 secrets.json，退回进程内临时存储
+    bucket = _EPHEMERAL_SECRETS.setdefault(data_key, {})
+    if key:
+        bucket[model_id] = key
+    else:
+        bucket.pop(model_id, None)
+    return "ephemeral"
+
+
+def _migrate_legacy_secrets() -> None:
+    f = _secrets_file()
+    if not f.exists():
+        return
+    legacy_data: dict = {}
+    try:
+        parsed = config.loads(f.read_text("utf-8"), {})
+        if isinstance(parsed, dict):
+            legacy_data = parsed
+    except Exception:  # noqa: BLE001
+        legacy_data = {}
+    finally:
+        try:
+            f.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+    for mid, val in legacy_data.items():
+        if mid and isinstance(val, str) and val.strip():
+            _store_secret_no_migrate(str(mid), val.strip())
+
+
+def get_secret_storage_status() -> dict:
+    """返回当前凭据存储后端状态（绝不返回任何密钥明文或路径）。"""
+    if _use_ephemeral_secrets():
+        backend = "ephemeral"
+    elif _keyring_is_usable():
+        backend = "keyring"
+    elif os.name == "nt":
+        backend = "dpapi"
+    else:
+        backend = "ephemeral"
+    return {
+        "backend": backend,
+        "hardware_backed": backend in ("keyring", "dpapi"),
+        "ephemeral": backend == "ephemeral",
+    }
+
+
+def set_api_key(model_id: str, key: str | None) -> str:
+    """存入系统钥匙串或 Windows DPAPI 加密库（测试模式下使用隔离内存），绝不写明文 secrets.json。"""
+    _migrate_legacy_secrets()
+    return _store_secret_no_migrate(model_id, key)
 
 
 def get_api_key(model_id: str) -> str | None:
-    try:
-        import keyring
-        k = keyring.get_password(_SERVICE, model_id)
-        if k:
-            return k
-    except Exception:
-        pass
-    f = _secrets_file()
-    if f.exists():
-        return (config.loads(f.read_text("utf-8"), {}) or {}).get(model_id)
-    return None
+    _migrate_legacy_secrets()
+    data_key = str(config.data_dir())
+    if _use_ephemeral_secrets():
+        return _EPHEMERAL_SECRETS.get(data_key, {}).get(model_id)
+    if _keyring_is_usable():
+        try:
+            import keyring
+            k = keyring.get_password(_SERVICE, model_id)
+            if k:
+                return k
+        except Exception:  # noqa: BLE001
+            pass
+    if os.name == "nt" and _dpapi_secrets_file().exists():
+        val = _read_dpapi_map().get(model_id)
+        if val:
+            return val
+    return _EPHEMERAL_SECRETS.get(data_key, {}).get(model_id)
 
 
 # ------------------------------------------------------------------ 模型 CRUD
@@ -218,16 +416,32 @@ def _infer_supports_cache(m: dict) -> int:
 
 def list_models() -> list[dict]:
     rows = db.q("SELECT * FROM models ORDER BY created")
+    backend = get_secret_storage_status()["backend"]
     for r in rows:
         r["has_key"] = r["provider"] == "mock" or bool(get_api_key(r["id"])) or _is_local(r)
         r["extra"] = config.loads(r.get("extra"), {})
         r["supports_cache"] = _infer_supports_cache(r)
+        r["key_storage"] = backend
     return rows
 
 
+def _is_local_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("__ondevice_port__:"):
+        return True
+    try:
+        sp = urlsplit(raw if "://" in raw else f"http://{raw}")
+        host = (sp.hostname or "").strip().lower().rstrip(".")
+        return host in ("localhost", "127.0.0.1", "::1", "localhost.localdomain")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _is_local(m: dict) -> bool:
-    u = (m.get("base_url") or "")
-    return "localhost" in u or "127.0.0.1" in u
+    return _is_local_url(m.get("base_url") or "")
 
 
 def _norm_api_url_key(u: str) -> str:
@@ -287,11 +501,76 @@ def _url_host_port(url: str) -> str:
         return ""
 
 
-def _validate_discover_url(clean_base: str) -> str | None:
-    """校验模型发现上游地址，拦截非 HTTP(S) 协议、云元数据与非本地内网 SSRF 地址。"""
+_CGNAT_NET = None
+_METADATA_HOSTNAMES = frozenset({
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata",
+    "metadata.azure.internal",
+    "100.100.100.200",
+})
+
+
+class _SSRFBlockedError(ProviderError):
+    """SSRF / 断网安全策略拦截异常（直接中断发现循环，不继续重试其余候选路径）。"""
+
+
+def _check_discover_ip_block_reason(ip_obj, *, allow_lan: bool) -> str | None:
+    import ipaddress
+    global _CGNAT_NET
+    if _CGNAT_NET is None:
+        _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        ip_obj = ip_obj.ipv4_mapped
+
+    # 云元数据（169.254.0.0/16 与 100.100.100.200）及链路本地 / 组播 / 未指定 / 保留网段：即使开启局域网放行也始终拦截
+    if ip_obj.is_link_local or (isinstance(ip_obj, ipaddress.IPv4Address) and str(ip_obj) == "100.100.100.200"):
+        return "拒绝访问云元数据或链路本地地址"
+    if ip_obj.is_multicast or ip_obj.is_unspecified or ip_obj.is_reserved:
+        return "拒绝访问保留、未指定或组播网段地址"
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
+        return "拒绝访问 CGNAT（100.64.0.0/10）保留网段地址"
+
+    if not allow_lan:
+        if ip_obj.is_loopback:
+            return "未开启局域网/本地模型服务放行，已拦截本机回环地址"
+        if ip_obj.is_private or not ip_obj.is_global:
+            return "未开启局域网/本地模型服务放行，已拦截内网或非公网地址"
+    else:
+        if not (ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_global):
+            return "拒绝访问受限特殊网段地址"
+    return None
+
+
+def _is_lan_or_local_url(clean_base: str) -> bool:
+    import ipaddress
+    from urllib.parse import urlsplit
+    if _is_local_url(clean_base):
+        return True
+    try:
+        sp = urlsplit(clean_base)
+        host = (sp.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return False
+        if host.endswith((".local", ".internal", ".lan", ".home")):
+            return True
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return bool((ip.is_loopback or ip.is_private) and not ip.is_link_local and not ip.is_multicast)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _validate_discover_url(clean_base: str, *, allow_lan: bool | None = None) -> str | None:
+    """校验模型发现与重排上游地址：Fail-Closed DNS 解析 + 禁止内网/回环/CGNAT/ULA/云元数据 SSRF。"""
     import ipaddress
     import socket
     from urllib.parse import urlsplit
+
+    if allow_lan is None:
+        allow_lan = is_allow_lan_services()
 
     try:
         sp = urlsplit(clean_base)
@@ -299,33 +578,91 @@ def _validate_discover_url(clean_base: str) -> str | None:
         return "API 地址格式无效"
     if sp.scheme not in ("http", "https") or not sp.hostname:
         return "仅允许 http:// 或 https:// 协议的有效 API 地址"
-    host = (sp.hostname or "").strip().lower()
-    if host in ("169.254.169.254", "metadata.google.internal", "metadata"):
+    host = (sp.hostname or "").strip().lower().rstrip(".")
+    if not host or "%" in host or any(c.isspace() for c in host):
+        return "API 主机名格式无效"
+    if host in _METADATA_HOSTNAMES:
         return "拒绝访问云元数据地址"
-    # 允许明确的本机推理服务（Ollama / LM Studio / vLLM）
-    if host in ("localhost", "127.0.0.1", "::1"):
+
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+        if not allow_lan:
+            return "未开启局域网/本地模型服务放行，已拦截本机回环地址"
         return None
+
+    if host.endswith((".local", ".internal", ".lan", ".home", ".arpa")) and not allow_lan:
+        return "未开启局域网/本地模型服务放行，已拦截局域网域名"
+
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
-            return "拒绝访问链路本地或保留网段地址"
-        return None
+        return _check_discover_ip_block_reason(ip, allow_lan=bool(allow_lan))
     except ValueError:
         pass
+
     try:
-        infos = socket.getaddrinfo(host, sp.port or (443 if sp.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        for info in infos:
-            addr_str = info[4][0]
-            try:
-                ip = ipaddress.ip_address(addr_str)
-                if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-                    return "域名解析指向受限链路本地地址，已拦截"
-            except ValueError:
-                continue
+        port = sp.port or (443 if sp.scheme == "https" else 80)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        # 域名暂时不可解析或离线单测（monkeypatch httpx）时放行，交由后续请求阶段处理
-        pass
+        return "域名解析失败，已按 Fail-Closed 安全策略拒绝请求"
+
+    ips: list[str] = []
+    for info in infos or ():
+        if info and len(info) >= 5 and info[4]:
+            addr_str = str(info[4][0]).split("%", 1)[0]
+            if addr_str:
+                ips.append(addr_str)
+    if not ips:
+        return "域名未返回有效 IP 地址，已按安全策略拒绝请求"
+
+    for addr_str in ips:
+        try:
+            ip = ipaddress.ip_address(addr_str)
+        except ValueError:
+            return "域名解析返回无效 IP 地址，已拒绝请求"
+        block_reason = _check_discover_ip_block_reason(ip, allow_lan=bool(allow_lan))
+        if block_reason:
+            return block_reason
     return None
+
+
+async def _safe_discover_get(
+    client,
+    url: str,
+    *,
+    headers: dict | None = None,
+    params: dict | None = None,
+    allow_lan: bool | None = None,
+    max_hops: int = 4,
+):
+    """逐跳校验 SSRF 与纯断网策略的受控 GET 请求（拦截 301/302/303/307/308 跳转内网并防跨域名泄露密钥）。"""
+    from urllib.parse import urljoin
+
+    origin_hp = _url_host_port(url)
+    cur_url = url
+    cur_headers = dict(headers or {})
+    cur_params = params
+    for hop in range(max_hops + 1):
+        if is_local_only_mode() and not _is_local_url(cur_url):
+            raise _SSRFBlockedError("已开启纯断网模式（Airgapped Offline），已阻止外部请求")
+        err_msg = _validate_discover_url(cur_url, allow_lan=allow_lan)
+        if err_msg:
+            raise _SSRFBlockedError(err_msg)
+        req_headers = dict(cur_headers)
+        if hop > 0 and _url_host_port(cur_url) != origin_hp:
+            for sensitive_hdr in ("Authorization", "authorization", "x-api-key", "X-Api-Key", "api-key", "Api-Key"):
+                req_headers.pop(sensitive_hdr, None)
+        resp = await client.get(cur_url, headers=req_headers, params=cur_params if hop == 0 else None)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("location")
+            if not loc:
+                raise _SSRFBlockedError(f"HTTP {resp.status_code} 重定向缺少 Location 头")
+            next_url = urljoin(cur_url, loc)
+            hop_err = _validate_discover_url(next_url, allow_lan=allow_lan)
+            if hop_err:
+                raise _SSRFBlockedError(f"重定向目标被安全策略拦截：{hop_err}")
+            cur_url = next_url
+            continue
+        return resp
+    raise _SSRFBlockedError("重定向次数过多，已安全终止")
 
 
 def find_stored_api_key(
@@ -609,7 +946,16 @@ async def discover_available_models(
             else "请先填写有效的 API 接口地址（勿填成官网网页链接）。",
         }
 
-    url_err = _validate_discover_url(clean_base)
+    is_loc = _is_local({"base_url": clean_base})
+    if is_local_only_mode() and not is_loc:
+        return {
+            "ok": False,
+            "models": [],
+            "warning": "已开启纯断网模式（Airgapped Offline），已阻止外部模型发现请求。",
+        }
+
+    allow_lan = is_allow_lan_services()
+    url_err = _validate_discover_url(clean_base, allow_lan=allow_lan)
     if url_err:
         return {"ok": False, "models": [], "warning": url_err}
 
@@ -623,9 +969,9 @@ async def discover_available_models(
         or ""
     )
     resolved_key = explicit_key or stored_key
-    is_loc = _is_local({"base_url": clean_base})
+    is_lan_local = is_loc or (allow_lan and _is_lan_or_local_url(clean_base))
 
-    if not is_loc and not resolved_key:
+    if not is_lan_local and not resolved_key:
         return {
             "ok": False,
             "models": [],
@@ -684,11 +1030,13 @@ async def discover_available_models(
                     "x-api-key": resolved_key,
                     "anthropic-version": "2023-06-01",
                 }
-                r = await client.get(url, headers=hdrs)
+                r = await _safe_discover_get(client, url, headers=hdrs, allow_lan=allow_lan)
                 if r.status_code in (401, 403, 404) and "api.anthropic.com" not in anth_root.lower() and resolved_key:
-                    r2 = await client.get(
+                    r2 = await _safe_discover_get(
+                        client,
                         url,
                         headers={**hdrs, "Authorization": f"Bearer {resolved_key}"},
+                        allow_lan=allow_lan,
                     )
                     if r2.status_code < 400:
                         r = r2
@@ -697,10 +1045,12 @@ async def discover_available_models(
                 ids = _extract_ids(r.json())
             elif proto == "gemini":
                 gem_root = clean_base[:-7] if clean_base.lower().endswith("/models") else clean_base
-                r = await client.get(
+                r = await _safe_discover_get(
+                    client,
                     f"{gem_root}/models",
                     params={"key": resolved_key},
                     headers={"Accept": "application/json"},
+                    allow_lan=allow_lan,
                 )
                 if r.status_code >= 400:
                     raise RuntimeError(f"HTTP {r.status_code}: {r.text[:220]}")
@@ -722,7 +1072,7 @@ async def discover_available_models(
 
                 for u in candidate_urls:
                     try:
-                        r = await client.get(u, headers=hdrs)
+                        r = await _safe_discover_get(client, u, headers=hdrs, allow_lan=allow_lan)
                         if r.status_code >= 400:
                             last_err = f"HTTP {r.status_code}: {r.text[:180]}"
                             continue
@@ -730,13 +1080,20 @@ async def discover_available_models(
                         if parsed:
                             ids = parsed
                             break
+                    except _SSRFBlockedError:
+                        raise
                     except Exception as sub_e:  # noqa: BLE001
                         last_err = str(sub_e)
 
-                if not ids and is_loc:
+                if not ids and is_lan_local:
                     sp = urlsplit(clean_base)
                     origin = f"{sp.scheme or 'http'}://{sp.netloc}"
-                    r_ol = await client.get(f"{origin}/api/tags", headers={"Accept": "application/json"})
+                    r_ol = await _safe_discover_get(
+                        client,
+                        f"{origin}/api/tags",
+                        headers={"Accept": "application/json"},
+                        allow_lan=allow_lan,
+                    )
                     if r_ol.status_code < 400:
                         ids = _extract_ids(r_ol.json())
 
@@ -801,16 +1158,29 @@ def make_provider(model: dict) -> Provider:
 
 def _privacy_prefs() -> dict:
     try:
-        prefs = db.get_setting("user_preferences", {}) or {}
+        getter = getattr(config, "get_user_prefs", None)
+        prefs = getter() if callable(getter) else (db.get_setting("user_preferences", {}) or {})
         priv = prefs.get("privacy") if isinstance(prefs, dict) else {}
         return priv if isinstance(priv, dict) else {}
     except Exception:  # noqa: BLE001
         return {}
 
 
+def is_airgapped_offline() -> bool:
+    """用户是否开启了纯断网模式（airgapped_offline，向后兼容 local_only）。"""
+    priv = _privacy_prefs()
+    return bool(priv.get("airgapped_offline", priv.get("local_only", False)))
+
+
 def is_local_only_mode() -> bool:
-    """用户是否开启了隐私设置的“仅本地模式（禁止发送到云端模型）”。"""
-    return bool(_privacy_prefs().get("local_only", False))
+    """用户是否开启了纯断网模式（禁止发送到云端模型与外部发现请求）。"""
+    return is_airgapped_offline()
+
+
+def is_allow_lan_services() -> bool:
+    """用户是否显式允许连接本机/局域网模型服务（allow_lan_services / allow_lan_ollama）。"""
+    priv = _privacy_prefs()
+    return bool(priv.get("allow_lan_services", False) or priv.get("allow_lan_ollama", False))
 
 
 def is_cloud_model(model: dict | None) -> bool:
@@ -898,8 +1268,7 @@ def _fallback_candidate_models(primary_id: str, task: str | None = None) -> list
             if "embed" in mname or "rerank" in mname:
                 continue
             # 仅选已配置密钥或本地端点（ollama / 127.0.0.1 / localhost）的真实可用模型
-            base_url = str(m.get("base_url") or "").lower()
-            is_local = m.get("provider") == "ollama" or "127.0.0.1" in base_url or "localhost" in base_url
+            is_local = m.get("provider") == "ollama" or _is_local(m)
             if is_local or get_api_key(mid):
                 seen.add(mid)
                 out.append(m)
@@ -950,6 +1319,8 @@ class LLM:
         import asyncio
         import random
 
+        if is_airgapped_offline() and is_cloud_model(self.model):
+            raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端模型请求")
         req = self._req(messages, session_id=session_id, **kw)
         t0 = time.perf_counter()
         text, usage, err = [], Usage(), None
@@ -1022,6 +1393,8 @@ class LLM:
         import asyncio
         import random
 
+        if is_airgapped_offline() and is_cloud_model(self.model):
+            raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端模型请求")
         req = self._req(messages, session_id=session_id, **kw)
         t0 = time.perf_counter()
         allow_fallback = (
@@ -1093,6 +1466,8 @@ class LLM:
     async def embed(self, texts: list[str]) -> list[np.ndarray]:
         if not texts:
             return []
+        if is_airgapped_offline() and is_cloud_model(self.model):
+            raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端向量请求")
         t0 = time.perf_counter()
         vecs = await self.provider.embed(texts)
         record_trace(kind="embed", name="embed", input={"n": len(texts)}, model_id=self.id,
@@ -1108,6 +1483,8 @@ class LLM:
             return []
         if self.model.get("provider") == "mock" or self.id == "mock":
             raise ProviderError("mock 模型不支持独立 Rerank API")
+        if is_airgapped_offline() and is_cloud_model(self.model):
+            raise ProviderError("已开启纯断网模式（Airgapped Offline），已阻止云端重排请求")
         import httpx
 
         base = (self.model.get("base_url") or "").strip().rstrip("/")
@@ -1132,6 +1509,8 @@ class LLM:
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=8.0), follow_redirects=False) as client:
                 r = await client.post(endpoint, headers=headers, json=payload)
+                if r.status_code in (301, 302, 303, 307, 308):
+                    raise ProviderError(f"Rerank 重定向被安全策略拒绝: HTTP {r.status_code}")
                 if r.status_code >= 400:
                     raise ProviderError(f"Rerank HTTP {r.status_code}: {r.text[:240]}")
                 data = r.json()
@@ -1192,41 +1571,60 @@ _AUX_BG_TASKS = frozenset({"summarize", "extract", "title", "verify", "filter", 
 
 
 def get_budget_status() -> dict:
-    """汇总今日 AI 模型消耗与用户预算防护状态（用于前端展示与后台辅助调用熔断）。"""
+    """汇总今日 AI 模型消耗与用户预算防护状态（按统一逻辑日 rollover_hour 计算）。"""
+    from datetime import timedelta
+
     hs = db.get_setting("harness", {}) or {}
     if not isinstance(hs, dict):
         hs = {}
     daily_usd_limit = max(0.0, float(hs.get("daily_usd_limit") or 0.0))
     daily_call_limit = max(0, int(hs.get("daily_call_limit") or 0))
     aux_use_paid = bool(hs.get("aux_use_paid_model", True))
-    today_row = db.q1(
-        """SELECT COUNT(*) AS calls,
-                  COALESCE(SUM(tokens_in), 0) AS tin,
-                  COALESCE(SUM(tokens_out), 0) AS tout,
-                  COALESCE(SUM(tokens_cached), 0) AS tcached,
-                  COALESCE(SUM(cost), 0.0) AS cost
-           FROM traces WHERE kind='llm' AND substr(created, 1, 10) = date('now')"""
-    ) or {}
-    aux_row = db.q1(
-        """SELECT COUNT(*) AS calls, COALESCE(SUM(cost), 0.0) AS cost
-           FROM traces
-           WHERE kind='llm' AND substr(created, 1, 10) = date('now')
-             AND name NOT IN ('chat', 'tutor', 'feynman', 'quiz', 'reading', 'test')"""
-    ) or {}
-    today_cost = round(max(0.0, float(today_row.get("cost") or 0.0)), 6)
-    today_calls = int(today_row.get("calls") or 0)
-    aux_calls = int(aux_row.get("calls") or 0)
+
+    start_utc, end_utc = config.logical_day_bounds_utc()
+    pad_since = (start_utc - timedelta(days=1)).isoformat(timespec="seconds")
+    pad_until = (end_utc + timedelta(days=1)).isoformat(timespec="seconds")
+    raw_rows = db.q(
+        "SELECT name, tokens_in, tokens_out, tokens_cached, cost, created "
+        "FROM traces WHERE kind='llm' AND created >= ? AND created <= ?",
+        (pad_since, pad_until),
+    )
+
+    today_calls = 0
+    aux_calls = 0
+    today_tin = 0
+    today_tout = 0
+    today_tcached = 0
+    today_cost_raw = 0.0
+    today_aux_cost_raw = 0.0
+    _interactive_names = {"chat", "tutor", "feynman", "quiz", "reading", "test"}
+
+    for r in raw_rows:
+        dt_utc = config.parse_utc_dt(r.get("created"))
+        if dt_utc is None or not (start_utc <= dt_utc < end_utc):
+            continue
+        today_calls += 1
+        today_tin += int(r.get("tokens_in") or 0)
+        today_tout += int(r.get("tokens_out") or 0)
+        today_tcached += int(r.get("tokens_cached") or 0)
+        c_val = float(r.get("cost") or 0.0)
+        today_cost_raw += c_val
+        if str(r.get("name") or "") not in _interactive_names:
+            aux_calls += 1
+            today_aux_cost_raw += c_val
+
+    today_cost = round(max(0.0, today_cost_raw), 6)
     usd_exceeded = bool(daily_usd_limit > 0 and today_cost >= daily_usd_limit)
     calls_exceeded = bool(daily_call_limit > 0 and aux_calls >= daily_call_limit)
     return {
         "today_calls": today_calls,
         "today_aux_calls": aux_calls,
         "today_chat_calls": max(0, today_calls - aux_calls),
-        "today_tin": int(today_row.get("tin") or 0),
-        "today_tout": int(today_row.get("tout") or 0),
-        "today_tcached": int(today_row.get("tcached") or 0),
+        "today_tin": today_tin,
+        "today_tout": today_tout,
+        "today_tcached": today_tcached,
         "today_cost": today_cost,
-        "today_aux_cost": round(max(0.0, float(aux_row.get("cost") or 0.0)), 6),
+        "today_aux_cost": round(max(0.0, today_aux_cost_raw), 6),
         "daily_usd_limit": daily_usd_limit,
         "daily_call_limit": daily_call_limit,
         "aux_use_paid_model": aux_use_paid,
@@ -1288,6 +1686,9 @@ async def embed_texts(texts: list[str]) -> list[np.ndarray]:
 
 
 async def test_model(model_id: str) -> dict:
+    raw_m = get_model(model_id)
+    if raw_m and is_airgapped_offline() and is_cloud_model(raw_m):
+        return {"ok": False, "error": "已开启纯断网模式（Airgapped Offline），已阻止测试云端模型"}
     llm = llm_by_id(model_id)
     t0 = time.perf_counter()
     try:

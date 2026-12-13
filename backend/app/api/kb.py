@@ -145,11 +145,11 @@ async def search(body: SearchIn) -> dict:
 
 @router.post("/from-notes")
 async def create_kb_from_notes() -> dict:
-    """从现有笔记库一键建立可检索的知识库（自动排除 _memories/_inbox 与隐私配置中的私密文件夹）。"""
+    """从现有笔记库一键建立可检索的知识库（自动排除 _memories/_inbox、冲突副本与启用中的私密文件夹）。"""
     from ..vault import store
     notes = [
         n for n in store.list_notes()
-        if not n["path"].startswith(("_memories/", "_inbox/")) and not store.is_private_path(n["path"])
+        if not store.is_isolated_path(n["path"])
     ]
     if not notes:
         raise HTTPException(400, "笔记库当前为空，请先新建或导入笔记")
@@ -184,7 +184,7 @@ async def refresh_kbs() -> dict:
     if note_kb:
         notes = [
             n for n in store.list_notes()
-            if not n["path"].startswith(("_memories/", "_inbox/")) and not store.is_private_path(n["path"])
+            if not store.is_isolated_path(n["path"])
         ]
         existing_titles = {d["title"] for d in kb.list_documents(note_kb["id"])}
         for n in notes:
@@ -294,6 +294,11 @@ async def add_document(kb_id: str, request: Request) -> dict:
         for up in uploads:
             fname = ingest.safe_basename(up.filename)
             try:
+                if kb._is_isolated_vault_source(fname) or kb._is_isolated_vault_source(source):
+                    if len(uploads) == 1:
+                        raise HTTPException(403, "私密目录、内部目录或冲突副本内容禁止入库")
+                    errors.append({"filename": fname, "error": "私密目录、内部目录或冲突副本内容禁止入库"})
+                    continue
                 data = await up.read(ingest.MAX_BYTES + 1)
                 if len(data) > ingest.MAX_BYTES:
                     raise ValueError(f"文件过大（上限 {ingest.MAX_BYTES // (1024 * 1024)} MB）")
@@ -327,6 +332,8 @@ async def add_document(kb_id: str, request: Request) -> dict:
         body = DocIn.model_validate(payload)
     except ValidationError as e:
         raise HTTPException(422, e.errors(include_url=False, include_context=False)) from e
+    if kb._is_isolated_vault_source(body.source):
+        raise HTTPException(403, "私密目录、内部目录或冲突副本内容禁止入库")
     doc_res = await kb.add_document(kb_id, body.title, text=body.text, source=body.source)
     try:
         from ..graph.auto_link import sync_kb_to_graph

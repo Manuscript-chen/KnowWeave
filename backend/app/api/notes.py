@@ -91,8 +91,8 @@ def get_tree() -> list:
 
 
 @router.get("/list")
-def get_list(folder: str | None = None) -> list:
-    return _call(store.list_notes, folder)
+def get_list(folder: str | None = None, include_conflicts: bool = True) -> list:
+    return _call(store.list_notes, folder, include_conflicts=include_conflicts)
 
 
 @router.get("/read")

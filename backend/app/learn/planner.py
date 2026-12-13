@@ -56,9 +56,9 @@ def _gcall(name: str, *args: Any, default: Any = None, **kw: Any) -> Any:
 
 
 def _check_date(d: str | None) -> str:
-    """校验 YYYY-MM-DD；None 表示本地今天。"""
+    """校验 YYYY-MM-DD；None 表示按 rollover_hour 计算的逻辑今天。"""
     if d is None or d == "":
-        return _date.today().isoformat()
+        return config.logical_today().isoformat()
     try:
         return _date.fromisoformat(str(d)).isoformat()
     except ValueError:
@@ -66,38 +66,28 @@ def _check_date(d: str | None) -> str:
 
 
 def days_remaining_to(target_date: str | None, today: _date | None = None) -> int | None:
-    """统一的目标倒计时口径：按本地自然日直接相减，同一天各处严格一致。"""
+    """统一的目标倒计时口径：按逻辑自然日直接相减，同一天各处严格一致。"""
     if not target_date:
         return None
     try:
         d = _date.fromisoformat(str(target_date)[:10])
     except ValueError:
         return None
-    base = today or _date.today()
+    base = today or config.logical_today()
     return max(0, (d - base).days)
 
 
 def _parse_local_dt(ts: str | None) -> datetime | None:
-    """将 ISO 时间戳解析为本地时区 datetime。"""
-    raw = str(ts or "").strip()
-    if not raw:
+    """将 ISO 时间戳解析为当前本地时区 datetime。"""
+    dt_utc = config.parse_utc_dt(ts)
+    if dt_utc is None:
         return None
-    try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone()
-    except ValueError:
-        return None
+    return dt_utc.astimezone(config.local_now().tzinfo)
 
 
 def _iso_to_local_date(ts: str | None) -> str:
-    """将 ISO 时间戳（含 UTC Z 或偏移量）转为本地自然日 YYYY-MM-DD。"""
-    dt = _parse_local_dt(ts)
-    if dt is not None:
-        return dt.date().isoformat()
-    raw = str(ts or "").strip()
-    return raw[:10] if len(raw) >= 10 else ""
+    """将 ISO 时间戳（含 UTC Z 或偏移量）转为按 rollover_hour 切分的逻辑自然日 YYYY-MM-DD。"""
+    return config.iso_to_logical_date(ts)
 
 
 def _estimate_chat_activity_by_day(days_set: set[str], since_utc_iso: str, until_utc_iso: str | None = None) -> tuple[dict[str, int], dict[str, dict[str, dict[str, Any]]]]:
@@ -124,7 +114,7 @@ def _estimate_chat_activity_by_day(days_set: set[str], since_utc_iso: str, until
         dt = _parse_local_dt(r.get("created"))
         if dt is None:
             continue
-        ld = dt.date().isoformat()
+        ld = config.logical_today(dt).isoformat()
         if ld not in days_set:
             continue
         sid = str(r.get("session_id") or "")
@@ -216,12 +206,14 @@ def _goal_fields(fields: dict) -> dict:
             if v is None:
                 out[k] = None
             else:
+                if isinstance(v, bool):
+                    raise ValueError("daily_minutes 必须是整数")
                 try:
                     m = int(v)
                 except (TypeError, ValueError):
                     raise ValueError("daily_minutes 必须是整数") from None
-                if not 1 <= m <= 1440:
-                    raise ValueError("daily_minutes 应在 1-1440 之间")
+                if not config.DAILY_MINUTES_MIN <= m <= config.DAILY_MINUTES_MAX:
+                    raise ValueError(f"daily_minutes 应在 {config.DAILY_MINUTES_MIN}-{config.DAILY_MINUTES_MAX} 之间")
                 out[k] = m
         elif k == "concepts":
             if v is None:
@@ -237,7 +229,7 @@ def _goal_fields(fields: dict) -> dict:
 def _invalidate_today_plan() -> None:
     """目标增删改后清理今日计划缓存，确保首页今日计划立刻反映真实目标。"""
     try:
-        db.exec("DELETE FROM plans WHERE date=?", (_date.today().isoformat(),))
+        db.exec("DELETE FROM plans WHERE date=?", (config.logical_today().isoformat(),))
     except Exception:  # noqa: BLE001
         pass
 
@@ -349,10 +341,10 @@ def _daily_minutes() -> int:
     """每日时长：取活跃目标中的单目标最高日时长（绝不将多个或重复目标简单相加），缺省时取学习画像自定义时长（默认 60）。"""
     goal_mins = [int(g.get("daily_minutes") or 0) for g in list_goals(active_only=True) if int(g.get("daily_minutes") or 0) > 0]
     if goal_mins:
-        return max(15, min(max(goal_mins), 240))
+        return max(config.DAILY_MINUTES_MIN, min(max(goal_mins), 240))
     try:
         from .learner import get_profile
-        return max(15, min(int(get_profile().get("daily_minutes") or 60), 1440))
+        return max(config.DAILY_MINUTES_MIN, min(int(get_profile().get("daily_minutes") or 60), config.DAILY_MINUTES_MAX))
     except Exception:  # noqa: BLE001
         return 60
 
@@ -393,8 +385,8 @@ def starter_concepts_for_identity(stage: str = "", major: str = "", title: str =
 
 
 def _end_of_day_utc(d: str) -> datetime:
-    local = datetime.combine(_date.fromisoformat(d), time(23, 59, 59)).astimezone()
-    return local.astimezone(timezone.utc)
+    _, end_utc = config.logical_day_bounds_utc(d)
+    return end_utc - timedelta(seconds=1)
 
 
 def _resolve(ref: str) -> dict | None:
@@ -462,10 +454,10 @@ def _new_concepts() -> list[dict]:
 
 
 def _practice_questions(concepts: list[dict], limit: int) -> list[dict]:
-    """练习题：与待学/在学概念相关、今日（按本地自然日统一口径）未做过的题目。"""
+    """练习题：与待学/在学概念相关、今日（按逻辑自然日统一口径）未做过的题目。"""
     from . import exercises
-    today = _date.today().isoformat()
-    since_utc = fsrs._iso(datetime.now(timezone.utc) - timedelta(days=2))
+    today = config.logical_today().isoformat()
+    since_utc = fsrs._iso(config.local_now().astimezone(timezone.utc) - timedelta(days=2))
     raw_recent = db.q("SELECT question_id, created FROM attempts WHERE created >= ?", (since_utc,))
     done_today = {r["question_id"] for r in raw_recent if _iso_to_local_date(r.get("created")) == today}
     wrong_ids = {r["question_id"] for r in db.q("SELECT question_id FROM wrong_book WHERE graduated=0")}
@@ -565,7 +557,7 @@ def _concept_retrievability_map(concepts: list[dict]) -> dict[str, float]:
     """
     if not concepts:
         return {}
-    now_utc = datetime.now(timezone.utc)
+    now_utc = config.local_now().astimezone(timezone.utc)
     cards = db.q(
         "SELECT id, ref_id, stability, last_review, state FROM review_cards WHERE kind='concept'"
     )
@@ -634,7 +626,7 @@ def _resolve_today_anchor(plan_blocks: list[dict] | None = None, anchor_ref: str
         if hit:
             return hit
 
-    today_str = _date.today().isoformat()
+    today_str = config.logical_today().isoformat()
     try:
         srows = db.q(
             "SELECT id, title, topic, meta, updated FROM sessions WHERE archived=0 ORDER BY updated DESC LIMIT 12"
@@ -958,7 +950,7 @@ def _graph_mastery_summary() -> dict:
 
 def _collect_rollover_items(plan: dict) -> list[dict[str, Any]]:
     """收集昨日未完成的顺延任务与今日主动延后项（去重且排除已忽略与已在今日主线中的条目）。"""
-    today_str = plan.get("date") or _date.today().isoformat()
+    today_str = plan.get("date") or config.logical_today().isoformat()
     dismissed = {str(x).strip().lower() for x in (plan.get("dismissed_rollover") or []) if str(x).strip()}
     in_today = {
         re.sub(r"^(?:学习新概念|前置补漏)[：:\s]*", "", str(b.get("title") or "")).strip().lower()
@@ -1007,7 +999,7 @@ def _collect_rollover_items(plan: dict) -> list[dict[str, Any]]:
 def _hydrate_plan_metrics(plan: dict) -> dict:
     """把真实概念掌握度、进行中状态、今日实学与顺延抽屉实时同步到计划对象。"""
     blocks = plan.get("blocks") or []
-    today_str = plan.get("date") or _date.today().isoformat()
+    today_str = plan.get("date") or config.logical_today().isoformat()
     active_topics: set[str] = set()
     today_sessions: list[dict[str, Any]] = []
     try:
@@ -1153,7 +1145,7 @@ def _progress(blocks: list[dict], *, today_minutes: int = 0, actual_explore: lis
 
 def mark_block_in_progress(topic: str | None = None, concept_id: str | None = None) -> dict | None:
     """当学生从主卡或对话开始学习今日计划中的某项任务时，立即标记该块为「进行中」。"""
-    d = _date.today().isoformat()
+    d = config.logical_today().isoformat()
     row = db.q1("SELECT payload FROM plans WHERE date=?", (d,))
     if not row:
         return None
@@ -1243,7 +1235,7 @@ def record_chat_activity(
     - 计划外主题记入今日实学 actual_explore；
     - 沿当前活跃概念逆向查 1–2 跳前置，若有红区前置未入计划且当日自动插队未满 2 项，自动插至首位。
     """
-    d = _date.today().isoformat()
+    d = config.logical_today().isoformat()
     plan = daily_plan(d)
     blocks = plan.get("blocks") or []
     clean_topic = re.sub(r"^(?:学习|补短板|巩固|复习|跨科)\s*[·：:]\s*", "", str(topic or "")).strip()
@@ -2016,7 +2008,7 @@ def vertical_extensions(limit: int = 6) -> list[dict[str, Any]]:
 # ================================================================ 时光日历 & 当日学习账单
 def calendar_month(month: str | None = None) -> dict[str, Any]:
     """整月热力日历聚合接口（GET /api/learn/calendar?month=YYYY-MM）。"""
-    today = _date.today()
+    today = config.logical_today()
     if month and re.match(r"^\d{4}-\d{2}$", str(month).strip()):
         y, m = int(month[:4]), int(month[5:7])
         if not 1 <= m <= 12:
@@ -2260,15 +2252,15 @@ def day_ledger(date_str: str) -> dict[str, Any]:
 
 # ================================================================ 周报
 def weekly_report() -> dict:
-    """最近 7 个自然日学习周报：标题区间、逐日明细与顶部汇总严格按同一本地自然日口径对齐（含真实对话时长）。"""
-    today = _date.today()
+    """最近 7 个自然日学习周报：标题区间、逐日明细与顶部汇总严格按同一本地逻辑自然日口径对齐（含真实对话时长）。"""
+    today = config.logical_today()
     days = [(today - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
     days_set = set(days)
     since_day = days[0]
     until_day = days[-1]
 
-    # 往前多取 1 天 UTC 下界，再按本地自然日精确过滤，杜绝跨时区丢数或表头与逐日不一致
-    query_since_iso = fsrs._iso(datetime.now(timezone.utc) - timedelta(days=8))
+    # 往前多取 1 天 UTC 下界，再按逻辑自然日精确过滤，杜绝跨时区丢数或表头与逐日不一致
+    query_since_iso = fsrs._iso(config.logical_day_bounds_utc(today - timedelta(days=7))[0] - timedelta(days=1))
     raw_attempts = db.q("SELECT correct, cause, created FROM attempts WHERE created >= ?", (query_since_iso,))
     raw_reviews = db.q("SELECT rating, created FROM review_logs WHERE created >= ?", (query_since_iso,))
     chat_by_day, _ = _estimate_chat_activity_by_day(days_set, query_since_iso)

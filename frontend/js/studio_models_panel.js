@@ -6,11 +6,18 @@ import { DIRECT_PROVIDER_PRESETS, findDirectProviderPreset, listDirectModels, li
 class _StudioModelsPanel {
  /* ==================== 11. 模型接入与按任务路由 ==================== */
  async renderModels(box) {
-  const data = await api.get('/api/system/models').catch(() => ({
-   models: [{ id: 'mock', name: '离线内置占位模型', provider: 'mock', model: 'mock', context_window: 32000 }],
-   routes: {},
-   tasks: {},
-  }));
+  const [data, prefsData] = await Promise.all([
+   api.get('/api/system/models').catch(() => ({
+    models: [{ id: 'mock', name: '离线内置占位模型', provider: 'mock', model: 'mock', context_window: 32000 }],
+    routes: {},
+    tasks: {},
+   })),
+   isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/system/preferences').catch(() => null),
+  ]);
+  const privPrefs = prefsData?.privacy || {};
+  let allowLanServices = Boolean(privPrefs.allow_lan_services);
+  let allowLanOllama = Boolean(allowLanServices || privPrefs.allow_lan_ollama);
+  const airgappedOffline = Boolean(privPrefs.airgapped_offline ?? privPrefs.local_only);
   const cleanName = (raw) =>
    String(raw || '')
     .replace(/\s*[\(（]\s*(?:Token\s*Plan|按量接口|均衡主力|主力模型|极速轻量|极速直出|深度思考|轻量极速|主力|极速|轻量)\s*[\)）]/gi, '')
@@ -22,6 +29,15 @@ class _StudioModelsPanel {
   const routes = data.routes || {};
   const tasks = data.tasks || {};
   const routedSet = new Set(Object.values(routes));
+  const rawKeyStorage = data.key_storage || models.find((m) => m.key_storage)?.key_storage || '';
+  const keyStorageMeta =
+   rawKeyStorage === 'keyring'
+    ? { label: '密钥存储：系统钥匙串', cls: 'ok', desc: 'API 密钥由操作系统凭据管理器加密托管，绝不明文落盘' }
+    : rawKeyStorage === 'dpapi'
+    ? { label: '密钥存储：Windows DPAPI 硬件加密', cls: 'ok', desc: 'API 密钥经 Windows DPAPI 加密保存，零明文 secrets.json' }
+    : rawKeyStorage === 'ephemeral'
+    ? { label: '密钥存储：隔离临时内存', cls: 'warn', desc: '受限或测试模式下仅留存当前进程内存，不写入磁盘或系统凭据库' }
+    : { label: isMobView ? '密钥存储：设备本地加密' : '密钥存储：安全托管', cls: 'ok', desc: 'API 密钥仅保存于本机受保护凭据区' };
 
   // 检测是否存在相同 (provider + base_url + model) 的重复注册项
   const seenSig = new Map();
@@ -300,6 +316,30 @@ class _StudioModelsPanel {
    }
 
    ${
+    !isMobileUnconfigured()
+     ? `<div class="card" id="kwModelPrivacyCard" style="margin-bottom:12px;padding:10px 14px;display:grid;gap:8px">
+         <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+           <span class="chip ${keyStorageMeta.cls}" id="kwKeyStorageBadge" title="${esc(keyStorageMeta.desc)}">${esc(keyStorageMeta.label)}</span>
+           ${airgappedOffline ? `<span class="chip warn" id="kwAirgappedModelBadge">纯断网模式已开启 · 云端模型与外部发现已阻断</span>` : ''}
+          </div>
+          <span class="tiny">${esc(keyStorageMeta.desc)}</span>
+         </div>
+         <div class="row-between" style="gap:10px;padding-top:6px;border-top:1px solid var(--line)">
+          <div style="min-width:0;flex:1">
+           <div style="font-size:13px;font-weight:600;color:var(--ink)">允许连接本机 / 局域网 Ollama 模型服务</div>
+           <div class="tiny" style="margin-top:2px">默认遵循 Fail-Closed 安全策略拦截回环与内网发现地址；仅在连接本机或局域网推理服务时开启（云元数据地址始终拦截）。</div>
+          </div>
+          <label class="switch" title="允许本机与局域网模型服务访问">
+           <input type="checkbox" id="chkAllowLanOllama" ${allowLanOllama ? 'checked' : ''}>
+           <span class="track"></span>
+          </label>
+         </div>
+        </div>`
+     : ''
+   }
+
+   ${
     configuredProviders.length
      ? `<div class="card" style="margin-bottom:14px;padding:12px 14px;min-width:0;overflow:hidden">
          <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
@@ -480,6 +520,25 @@ class _StudioModelsPanel {
      : ''
    }
   `;
+
+  box.querySelector('#chkAllowLanOllama')?.addEventListener('change', async (e) => {
+   const chk = e.currentTarget;
+   const nextVal = Boolean(chk.checked);
+   chk.disabled = true;
+   try {
+    const patch = { allow_lan_ollama: nextVal };
+    if (!nextVal && allowLanServices) patch.allow_lan_services = false;
+    await api.put('/api/system/preferences', { privacy: patch });
+    allowLanOllama = nextVal;
+    if (!nextVal) allowLanServices = false;
+    toast(nextVal ? '已开启本机 / 局域网模型服务放行' : '已关闭局域网模型服务放行（恢复 Fail-Closed 拦截）', '✓');
+   } catch (err) {
+    chk.checked = !nextVal;
+    toast(err?.message || '更新局域网模型服务开关失败', '✕');
+   } finally {
+    chk.disabled = false;
+   }
+  });
 
   box.querySelector('#serverModelsDetails')?.addEventListener('toggle', (e) => {
    this._serverModelsOpen = Boolean(e.currentTarget.open);

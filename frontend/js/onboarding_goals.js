@@ -249,15 +249,15 @@ export function validatePositiveIntMinutes(raw) {
   };
  }
  const n = Number(txt);
- if (!Number.isInteger(n) || n < 1 || n > 1440) {
+ if (!Number.isInteger(n) || n < 1 || n > 720) {
   return {
    ok: false,
    error:
     lang === 'en'
-     ? 'Daily study time must be between 1 and 1440 minutes'
+     ? 'Daily study time must be between 1 and 720 minutes'
      : lang === 'ja'
-     ? '1日の学習時間は 1〜1440 分の範囲で設定してください'
-     : '每日学习时长需在 1 ~ 1440 分钟之间',
+     ? '1日の学習時間は 1〜720 分の範囲で設定してください'
+     : '每日学习时长需在 1 ~ 720 分钟之间',
   };
  }
  return { ok: true, value: n };
@@ -415,7 +415,7 @@ export async function openOnboardingModal(app, onFinished) {
           .join('')}
         </div>
         <div style="display:flex;align-items:center;gap:4px">
-         <input class="input" type="number" id="obCustomMinutes" min="1" max="1440" step="1"
+         <input class="input" type="number" id="obCustomMinutes" min="1" max="720" step="1"
              value="${pickedMin}" style="width:76px;height:30px;text-align:center" aria-label="${esc(tx('自定义每日学习时长（分钟）', 'Custom daily study minutes', 'カスタム学習時間（分）'))}">
          <span class="tiny">${esc(tx('分钟', 'min', '分'))}</span>
         </div>
@@ -468,7 +468,7 @@ export async function openOnboardingModal(app, onFinished) {
     const nextLang = b.dataset.obLang;
     setUiLang(nextLang);
     try {
-     await api.put('/api/system/preferences', { profile: { language: nextLang } });
+     await api.put('/api/system/preferences', { appearance: { language: nextLang } });
     } catch {}
     app?.applyLanguage?.(nextLang);
     close();
@@ -687,19 +687,11 @@ export async function openOnboardingModal(app, onFinished) {
       prefs = await saveLocalUserPreferencesForSync({ profile: skipProf });
      } else {
       try {
-       prefs = await api.put('/api/system/preferences', { profile: skipProf });
+       prefs = await api.post('/api/system/onboarding/skip', {});
       } catch (e) {
        if (e?.isOffline) prefs = await saveLocalUserPreferencesForSync({ profile: skipProf });
        else throw e;
       }
-      await api.put('/api/learn/profile', {
-       stage: '',
-       grade: '',
-       major: '',
-       learning_tracks: [],
-       goal: '',
-       seed_starter: false,
-      }).catch(() => {});
      }
      cacheSet('daily_bundle', null);
      app?.applyUserPreferences?.(prefs);
@@ -866,7 +858,7 @@ export async function openGoalPlannerModal(app, onChanged) {
        </div>
        <div>
         <div class="tiny" style="margin-bottom:4px">每日计划时长（分钟）</div>
-        <input class="input" type="number" id="ngMinutes" value="${learnerProf.daily_minutes || 60}" min="1" max="1440" step="1">
+        <input class="input" type="number" id="ngMinutes" value="${learnerProf.daily_minutes || 60}" min="1" max="720" step="1">
         <div class="field-err" id="ngMinErr" style="display:none"></div>
        </div>
       </div>
@@ -1087,7 +1079,7 @@ export async function openGoalPlannerModal(app, onChanged) {
          if (postPromptEl) postPromptEl.style.display = 'none';
          const prefNote = res.applied_prefs?.length ? ` · 已映射教法：${res.applied_prefs.join('、')}` : '';
          stEl.textContent = `已确认写入 ${res.concepts?.length || 0} 个知识节点，${res.drafts_created || 0} 张复习卡已送入待确认草稿箱${prefNote}`;
-         goals = await api.get('/api/learn/goals');
+         goals = await api.get('/api/learn/goals?active_only=false');
          renderGoals();
          cacheSet('daily_bundle', null);
          toast(`学习计划已确认：${res.concepts?.length || 0} 个节点入图，${res.drafts_created || 0} 张草稿卡待审阅`, '✓');
@@ -1147,7 +1139,7 @@ export async function openGoalPlannerModal(app, onChanged) {
     lastSavedGoalDraft = { title, target_date, daily_minutes, background: rawExtra };
     mRoot.querySelector('#ngTitle').value = '';
     mRoot.querySelector('#ngExtra').value = '';
-    goals = await api.get('/api/learn/goals').catch(() => goals);
+    goals = await api.get('/api/learn/goals?active_only=false').catch(() => goals);
     renderGoals();
     cacheSet('daily_bundle', null);
     const stEl = mRoot.querySelector('#ngStatus');

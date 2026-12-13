@@ -41,7 +41,7 @@ class _StudioSyncPanel {
   const lanPolicy = getLanLinkPolicy();
   const sanitizeNoLanIp = (txt) =>
    String(txt || '').replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '局域网主机').trim();
-  const [info, serverDbCfg, bundle, preSnaps, localPreSnap, outboxInfo] = await Promise.all([
+  const [info, serverDbCfg, bundle, preSnaps, localPreSnap, outboxInfo, prefs] = await Promise.all([
    isMobShell && isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/sync/info').catch(() => null),
    isMobShell && isMobileUnconfigured()
     ? Promise.resolve(null)
@@ -50,7 +50,11 @@ class _StudioSyncPanel {
    isMobShell && isMobileUnconfigured() ? Promise.resolve([]) : api.get('/api/sync/pre-restore-snapshots').catch(() => []),
    getLocalPreRestoreSnapshot().catch(() => null),
    getPendingOutboxCount().catch(() => ({ total: 0, dirtyNotes: 0, deletedNotes: 0, cardReviews: 0 })),
+   isMobShell && isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/system/preferences').catch(() => null),
   ]);
+  const privPrefs = prefs?.privacy || {};
+  const isAirgapped = Boolean(privPrefs.airgapped_offline ?? privPrefs.local_only);
+  const allowLanWebdav = Boolean(privPrefs.allow_lan_services || privPrefs.allow_lan_webdav);
   const isMobileDirectCloud = isMobShell && isMobileUnconfigured();
   const dbCfg = isMobileDirectCloud
    ? getMobileCloudSyncConfig()
@@ -192,6 +196,18 @@ class _StudioSyncPanel {
     <button type="button" data-smode="cloud_db" class="${activeMode === 'cloud_db' ? 'on' : ''}">${isMobView ? '云端数据库' : '外部云数据库'}</button>
     <button type="button" data-smode="snapshot" class="${activeMode === 'snapshot' ? 'on' : ''}">${isMobView ? '备份包' : '导出备份包'}</button>
    </div>
+
+   ${isAirgapped ? `
+    <div class="card" id="syncAirgappedBanner" style="margin-bottom:14px;border-color:var(--warn);background:var(--bg-subtle)">
+     <div class="row-between" style="gap:8px;flex-wrap:wrap">
+      <div>
+       <b style="font-size:13.5px;color:var(--warn)">已开启纯断网模式（Airgapped Offline）</b>
+       <div class="tiny" style="margin-top:3px">外部云端数据库、远程 WebDAV、联网搜索与远程资料包拉取均已在本地立即拦截，仅可使用本机离线笔记库、本地学习与便携备份包导入导出。</div>
+      </div>
+      <span class="chip warn">纯断网离线中</span>
+     </div>
+    </div>
+   ` : ''}
 
    ${safeLastErr ? `
     <div class="card" style="margin-bottom:14px;border-color:var(--err);background:var(--err-soft)">
@@ -531,11 +547,19 @@ class _StudioSyncPanel {
            <input class="input mono" type="password" id="cdbSecret" placeholder="${dbCfg.has_secret ? '已加密保存（不改请留空）' : '填入应用密码 / API Token'}">
           </div>
          </div>
+         <label class="switch" style="padding:8px 10px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--line);display:flex;align-items:flex-start;gap:10px;cursor:pointer">
+          <input type="checkbox" id="chkAllowLanWebdav" ${allowLanWebdav ? 'checked' : ''} ${isMobileDirectCloud ? 'disabled' : ''}>
+          <span class="track" style="flex:none;margin-top:2px"></span>
+          <span style="min-width:0">
+           <span style="display:block;font-size:12.5px;font-weight:600">允许连接局域网服务（如家庭 NAS WebDAV）</span>
+           <span class="tiny" style="display:block;margin-top:2px">默认严格拦截内网 IP；仅勾选后放行 10.x / 172.16.x / 192.168.x 私网地址，仍永久拦截 169.254.169.254 云元数据与非 HTTP 协议。</span>
+          </span>
+         </label>
          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
           <button type="button" class="btn" id="btnSaveCdbCfg">保存云端配置</button>
-          <button type="button" class="btn primary" id="btnRunCdbBoth">↻ 立即双向同步${outboxInfo.total > 0 ? ` (${outboxInfo.total})` : ''}</button>
-          <button type="button" class="btn ghost sm" id="btnRunCdbPush">仅推送上云</button>
-          <button type="button" class="btn ghost sm" id="btnRunCdbPull">仅从云拉取</button>
+          <button type="button" class="btn primary" id="btnRunCdbBoth" ${isAirgapped ? 'disabled title="纯断网模式下已禁用外部同步"' : ''}>↻ 立即双向同步${outboxInfo.total > 0 ? ` (${outboxInfo.total})` : ''}</button>
+          <button type="button" class="btn ghost sm" id="btnRunCdbPush" ${isAirgapped ? 'disabled' : ''}>仅推送上云</button>
+          <button type="button" class="btn ghost sm" id="btnRunCdbPull" ${isAirgapped ? 'disabled' : ''}>仅从云拉取</button>
          </div>
         </div>
        </div>
@@ -981,6 +1005,20 @@ class _StudioSyncPanel {
    await this.renderSync(box);
   });
 
+  box.querySelector('#chkAllowLanWebdav')?.addEventListener('change', async (ev) => {
+   if (isMobileDirectCloud) return;
+   const allowLan = Boolean(ev.target.checked);
+   try {
+    await api.put('/api/system/preferences', {
+     privacy: { allow_lan_services: allowLan, allow_lan_webdav: allowLan },
+    });
+    toast(allowLan ? '已允许连接受控局域网服务（如 NAS WebDAV）' : '已关闭局域网服务放行（仅允许公网地址）', '✓');
+   } catch (e) {
+    ev.target.checked = !allowLan;
+    toast(e?.message || '更新局域网放行策略失败', '✕');
+   }
+  });
+
   const saveCloudCfg = async () => {
    const provider = box.querySelector('#cdbProvider')?.value || 'webdav';
    const toru = box.querySelector('#cdbTableOrUser')?.value?.trim() || '';
@@ -1011,6 +1049,10 @@ class _StudioSyncPanel {
   });
 
   const triggerCdbSync = async (dir) => {
+   if (isAirgapped) {
+    toast('当前处于纯断网模式，已拦截外部云同步请求', '△', 3500);
+    return;
+   }
    try {
     await saveCloudCfg();
     toast(isMobileDirectCloud ? '正在通过手机直连云端执行双向同步…' : '正在连接外部云数据库执行数据同步…', '◎');

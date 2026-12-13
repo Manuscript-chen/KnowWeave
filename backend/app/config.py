@@ -1,13 +1,315 @@
-"""全局配置：数据目录、笔记库路径、设置读写。"""
+"""全局配置：数据目录、笔记库路径、Pydantic 单一配置真值（SSOT）、设置读写。"""
 from __future__ import annotations
 
 import json
 import os
+from datetime import date as _date, datetime, time as _time, timedelta, timezone
 from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_DIR = BACKEND_DIR.parent
 APP_VERSION = "0.4.0"
+
+DAILY_MINUTES_MIN = 1
+DAILY_MINUTES_MAX = 720
+ROLLOVER_HOUR_MIN = 0
+ROLLOVER_HOUR_MAX = 12
+DEFAULT_ROLLOVER_HOUR = 0
+
+
+def _reject_bool_int(v: Any) -> Any:
+    if isinstance(v, bool):
+        raise ValueError("布尔值不能作为整数配置项")
+    return v
+
+
+StrictIntField = Annotated[int, BeforeValidator(_reject_bool_int)]
+
+
+class ProfilePrefs(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    display_name: str = ""
+    tutor_name: str = "AI 导师"
+    avatar_image: str = ""
+    stage: str = ""
+    grade: str = ""
+    major: str = ""
+    learning_tracks: list[str] = Field(default_factory=list)
+    symbol: str = "◇"
+    bio: str = ""
+    daily_minutes: StrictIntField = Field(default=60, ge=DAILY_MINUTES_MIN, le=DAILY_MINUTES_MAX)
+    notation: str = "latex"
+    onboarded: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_profile_aliases(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "nickname" in data:
+            copied = dict(data)
+            nick = copied.pop("nickname")
+            if not copied.get("display_name") and nick is not None:
+                copied["display_name"] = str(nick)
+            return copied
+        return data
+
+
+class AppearancePrefs(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    theme: Literal["light", "dark", "auto"] = "light"
+    ui_skin: Literal["atelier", "classic", "pure"] = "atelier"
+    palette: str = "amber"
+    custom_accent: str = ""
+    guide_style: str = "circle"
+    button_style: str = "tactile"
+    accent: str = "#9A521E"
+    font_body: str = "sans"
+    font_size: StrictIntField = Field(default=15, ge=12, le=22)
+    density: Literal["comfortable", "compact"] = "comfortable"
+    motion: StrictIntField = Field(default=2, ge=0, le=3)
+    canvas_motif: str = "inversion_grid"
+    math_scale: float = Field(default=1.04, ge=0.85, le=1.4)
+    language: Literal["zh-CN", "en", "ja"] = "zh-CN"
+
+
+class InteractionPrefs(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    send_on_enter: bool = True
+    slash_autocomplete: bool = True
+    auto_open_inspector: bool = True
+    confirm_note_write: bool = True
+    sound_cue: bool = False
+
+
+class PrivacyPrefs(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    private_vault_enabled: bool = True
+    airgapped_offline: bool = False
+    local_only: bool = False
+    allow_lan_services: bool = False
+    allow_lan_ollama: bool = False
+    allow_lan_webdav: bool = False
+    private_folders: list[str] = Field(default_factory=lambda: ["_private"])
+    redact_traces: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_privacy_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        has_airgap = "airgapped_offline" in copied and copied["airgapped_offline"] is not None
+        has_local = "local_only" in copied and copied["local_only"] is not None
+        if has_airgap and not has_local:
+            copied["local_only"] = bool(copied["airgapped_offline"])
+        elif has_local and not has_airgap:
+            copied["airgapped_offline"] = bool(copied["local_only"])
+        elif has_airgap and has_local:
+            air_val = bool(copied["airgapped_offline"])
+            loc_val = bool(copied["local_only"])
+            if air_val != loc_val:
+                # 兼容 put_preferences 将旧库 dict 与增量变更合并时两键同时出现的情况：
+                # 对比当前持久化值，若仅 local_only 发生变化则采纳 local_only。
+                chosen = air_val
+                prev_air = False
+                prev_loc = False
+                try:
+                    from . import db
+                    saved = db.get_setting("user_preferences", {}) or {}
+                    saved_priv = saved.get("privacy") if isinstance(saved, dict) else None
+                    if isinstance(saved_priv, dict):
+                        prev_air = bool(saved_priv.get("airgapped_offline", saved_priv.get("local_only", False)))
+                        prev_loc = bool(saved_priv.get("local_only", prev_air))
+                except Exception:
+                    pass
+                if loc_val != prev_loc and air_val == prev_air:
+                    chosen = loc_val
+                copied["airgapped_offline"] = chosen
+                copied["local_only"] = chosen
+            else:
+                copied["airgapped_offline"] = air_val
+                copied["local_only"] = loc_val
+        if copied.get("private_folders") is None:
+            copied["private_folders"] = ["_private"]
+        return copied
+
+
+class WebSearchPrefs(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    mode: str = "auto"
+    searxng_url: str = ""
+    budget: str = "medium"
+    fetch_compress: bool = True
+
+
+class SprintConfigPrefs(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    exam_date: str = ""
+    daily_minutes: StrictIntField = Field(default=60, ge=DAILY_MINUTES_MIN, le=DAILY_MINUTES_MAX)
+    buffer_days: StrictIntField = Field(default=3, ge=0, le=14)
+    rollover_hour: StrictIntField = Field(default=DEFAULT_ROLLOVER_HOUR, ge=ROLLOVER_HOUR_MIN, le=ROLLOVER_HOUR_MAX)
+
+    @model_validator(mode="after")
+    def _validate_exam_date(self) -> "SprintConfigPrefs":
+        raw = str(self.exam_date or "").strip()[:10]
+        if raw:
+            try:
+                _date.fromisoformat(raw)
+            except ValueError:
+                raise ValueError("exam_date 格式应为 YYYY-MM-DD") from None
+        self.exam_date = raw
+        return self
+
+
+class AppPreferencesSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    profile: ProfilePrefs = Field(default_factory=ProfilePrefs)
+    appearance: AppearancePrefs = Field(default_factory=AppearancePrefs)
+    interaction: InteractionPrefs = Field(default_factory=InteractionPrefs)
+    privacy: PrivacyPrefs = Field(default_factory=PrivacyPrefs)
+    web_search: WebSearchPrefs = Field(default_factory=WebSearchPrefs)
+    sprint_config: SprintConfigPrefs = Field(default_factory=SprintConfigPrefs)
+
+
+def default_user_preferences() -> dict[str, Any]:
+    return AppPreferencesSchema().model_dump()
+
+
+def _read_privacy_prefs() -> dict[str, Any]:
+    defaults = PrivacyPrefs().model_dump()
+    try:
+        from . import db
+
+        prefs = db.get_setting("user_preferences", {}) or {}
+        raw = prefs.get("privacy") if isinstance(prefs, dict) else None
+        if isinstance(raw, dict):
+            merged = {**defaults, **raw}
+            if "airgapped_offline" in raw and "local_only" not in raw:
+                merged["local_only"] = bool(raw["airgapped_offline"])
+            elif "local_only" in raw and "airgapped_offline" not in raw:
+                merged["airgapped_offline"] = bool(raw["local_only"])
+            return merged
+    except Exception:
+        pass
+    return defaults
+
+
+def is_private_vault_enabled() -> bool:
+    """是否启用私密目录隔离保护（默认开启）。"""
+    return bool(_read_privacy_prefs().get("private_vault_enabled", True))
+
+
+def is_airgapped_offline() -> bool:
+    """是否启用纯断网模式（独立于私密目录开关，默认关闭）。"""
+    priv = _read_privacy_prefs()
+    if "airgapped_offline" in priv:
+        return bool(priv.get("airgapped_offline"))
+    return bool(priv.get("local_only", False))
+
+
+def is_lan_allowed(service: str = "") -> bool:
+    """是否显式允许访问局域网服务（默认拒绝，Fail-Closed）。"""
+    priv = _read_privacy_prefs()
+    if bool(priv.get("allow_lan_services", False)):
+        return True
+    svc = str(service or "").strip().lower()
+    if svc in ("ollama", "llm", "model", "local_llm"):
+        return bool(priv.get("allow_lan_ollama", False))
+    if svc in ("webdav", "sync", "dav"):
+        return bool(priv.get("allow_lan_webdav", False))
+    return False
+
+
+def local_now() -> datetime:
+    """返回当前本地时区感知的 datetime（统一时钟入口，便于测试注入）。"""
+    return datetime.now().astimezone()
+
+
+def get_rollover_hour() -> int:
+    """读取全站统一切日时间（0..12，默认 0 点）。"""
+    from . import db
+
+    for getter in (
+        lambda: (db.get_setting("learn_sprint_config", {}) or {}).get("rollover_hour"),
+        lambda: ((db.get_setting("user_preferences", {}) or {}).get("sprint_config") or {}).get("rollover_hour"),
+        lambda: db.get_setting("rollover_hour", None),
+    ):
+        try:
+            raw = getter()
+            if raw is not None and not isinstance(raw, bool):
+                val = int(raw)
+                if ROLLOVER_HOUR_MIN <= val <= ROLLOVER_HOUR_MAX:
+                    return val
+        except (TypeError, ValueError):
+            continue
+    return DEFAULT_ROLLOVER_HOUR
+
+
+def logical_today(now_dt: datetime | None = None, rollover_hour: int | None = None) -> _date:
+    """按切日时间（rollover_hour）计算逻辑自然日；默认使用本地当前时间与配置切日点。"""
+    cur_local = local_now()
+    tz = cur_local.tzinfo
+    if now_dt is None:
+        dt = cur_local
+    elif now_dt.tzinfo is None:
+        dt = now_dt.replace(tzinfo=tz)
+    else:
+        dt = now_dt.astimezone(tz)
+    rh = get_rollover_hour() if rollover_hour is None else int(rollover_hour)
+    eff = dt - timedelta(days=1) if dt.hour < rh else dt
+    return eff.date()
+
+
+def logical_day_bounds_utc(
+    d: _date | str | None = None,
+    rollover_hour: int | None = None,
+    *,
+    tz=None,
+) -> tuple[datetime, datetime]:
+    """返回逻辑日 d 对应的 [start_utc, end_utc) 左闭右开 UTC 边界。"""
+    rh = get_rollover_hour() if rollover_hour is None else int(rollover_hour)
+    tz_use = tz if tz is not None else local_now().tzinfo
+    if d is None:
+        day_obj = logical_today(rollover_hour=rh)
+    elif isinstance(d, str):
+        day_obj = _date.fromisoformat(d[:10])
+    else:
+        day_obj = d
+    start_local = datetime.combine(day_obj, _time(rh, 0, 0), tzinfo=tz_use)
+    end_local = start_local + timedelta(days=1)
+    return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+
+
+def parse_utc_dt(ts: str | None) -> datetime | None:
+    """解析 ISO 时间戳并归一化为 UTC aware datetime；naive 视为 UTC。"""
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def iso_to_logical_date(ts: str | None, rollover_hour: int | None = None) -> str:
+    """将 ISO 时间戳（含 UTC Z 或偏移量）转为本地逻辑日 YYYY-MM-DD。"""
+    dt_utc = parse_utc_dt(ts)
+    if dt_utc is not None:
+        return logical_today(dt_utc, rollover_hour=rollover_hour).isoformat()
+    raw = str(ts or "").strip()
+    return raw[:10] if len(raw) >= 10 else ""
 
 _ensured_dirs: set[str] = set()
 
