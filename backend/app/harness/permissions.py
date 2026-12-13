@@ -40,8 +40,58 @@ _DANGEROUS_CMD_PATTERNS: tuple[re.Pattern[str], ...] = (
 _FILE_TOOLS = {
     "edit_project_file", "read_project_file", "write_practice_file",
     "read_user_file", "create_note", "update_note", "append_note", "write_note_outline",
+    "patch_note", "delete_note", "write_file", "edit_file", "patch_file", "delete_file",
 }
 _CMD_TOOLS = {"run_project_check"}
+
+# 只读教学场景物理阻断的一切写盘/变更类工具（不可被会话授权或用户 allow 规则绕过）
+WRITE_DISK_TOOLS: frozenset[str] = frozenset({
+    "create_note",
+    "update_note",
+    "append_note",
+    "patch_note",
+    "delete_note",
+    "write_note_outline",
+    "write_practice_file",
+    "edit_project_file",
+    "run_project_check",
+    "write_file",
+    "edit_file",
+    "patch_file",
+    "delete_file",
+    "manage_skill",
+})
+_WRITE_PREFIXES: tuple[str, ...] = ("write_", "edit_", "patch_", "delete_", "append_", "update_note")
+_MEMORY_WRITE_COMMANDS: frozenset[str] = frozenset({
+    "create", "str_replace", "insert", "delete", "rename", "write", "update", "patch", "clear", "append",
+})
+READ_ONLY_TEACHING_MODES: frozenset[str] = frozenset({"reading", "feynman", "quiz", "exam", "quiz_readonly"})
+_MODE_CN_LABELS: dict[str, str] = {
+    "reading": "精读溯源",
+    "feynman": "费曼互换",
+    "quiz": "出题核对",
+    "exam": "考测只读",
+    "quiz_readonly": "测验只读",
+}
+
+
+def is_write_disk_tool(tool_name: str | None, args: dict[str, Any] | None = None) -> bool:
+    tn = str(tool_name or "").strip().lower()
+    if not tn:
+        return False
+    if tn in WRITE_DISK_TOOLS:
+        return True
+    if tn.startswith(_WRITE_PREFIXES):
+        return True
+    if tn in ("memory", "memory_write", "save_memory"):
+        cmd = str((args or {}).get("command") or "").strip().lower()
+        return (not cmd) or (cmd in _MEMORY_WRITE_COMMANDS)
+    return False
+
+
+def is_read_only_teaching_mode(mode: str | None) -> bool:
+    m = str(mode or "").strip().lower()
+    return m in READ_ONLY_TEACHING_MODES
 
 # session_id -> set[normalized_pattern]
 _SESSION_GRANTS: dict[str, set[str]] = {}
@@ -214,6 +264,16 @@ def evaluate_permission(
     if safety_err:
         return "deny", safety_err, "safety_guard"
 
+    # Layer 1.5: 只读教学场景（精读/费曼/出题/考测）物理阻断一切写盘工具，不可被会话授权或 allow 规则绕过
+    norm_mode = str(mode or "").strip().lower()
+    if is_read_only_teaching_mode(norm_mode) and is_write_disk_tool(tool_name, args):
+        lbl = _MODE_CN_LABELS.get(norm_mode, norm_mode)
+        reason = (
+            base_deny_reason
+            or f"当前处于「{lbl}」只读教学场景，已物理阻断写盘工具 `{tool_name}`；如需写入笔记或修改文件请切换至「自由对话」模式。"
+        )
+        return "deny", reason, f"readonly_mode_block:{norm_mode}"
+
     # Layer 2: 显式 Deny（工具/模式级 deny + 参数级 deny）
     if base_policy == "deny":
         return "deny", base_deny_reason or "该工具已被策略禁止。", "base_deny"
@@ -241,6 +301,8 @@ def evaluate_permission(
 
 
 __all__ = [
+    "WRITE_DISK_TOOLS", "READ_ONLY_TEACHING_MODES",
+    "is_write_disk_tool", "is_read_only_teaching_mode",
     "list_rules", "save_rules", "add_rule", "remove_rule",
     "grant_session", "list_session_grants", "clear_session_grants",
     "suggest_grant_pattern", "evaluate_permission",

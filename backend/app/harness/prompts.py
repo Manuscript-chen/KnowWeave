@@ -7,7 +7,9 @@ from __future__ import annotations
 import re
 
 from .. import config, db
-from . import expression
+from . import expression, permissions
+
+_READONLY_WRITE_DENY_MAP: dict[str, str] = {t: "deny" for t in sorted(permissions.WRITE_DISK_TOOLS)}
 
 _WORKSPACE_GUIDANCE_DEFAULT = (
     "主动调用 `list_user_files` / `read_user_file` 阅读原文，用 `verify_code_snippet` 在沙箱中实际编译运行检验后再给出解答，"
@@ -317,16 +319,9 @@ MODE_PRESETS: dict[str, dict] = {
         "label": {"zh-CN": "费曼互换", "en": "Feynman Peer", "ja": "ファインマン学習"},
         "read_only": True,
         "tool_policies": {
-            "create_note": "deny",
-            "update_note": "deny",
-            "append_note": "deny",
-            "write_note_outline": "deny",
-            "write_practice_file": "deny",
-            "edit_project_file": "deny",
-            "run_project_check": "deny",
+            **_READONLY_WRITE_DENY_MAP,
             "create_quiz": "deny",
             "delegate_subsession": "deny",
-            "manage_skill": "deny",
         },
         "denied_subagent_roles": ["solver", "researcher", "critic", "quizmaster"],
         "denial_messages": {
@@ -350,10 +345,11 @@ MODE_PRESETS: dict[str, dict] = {
         "id": "quiz",
         "label": {"zh-CN": "出题核对", "en": "Practice & Quiz Coach", "ja": "演習・クイズ"},
         "read_only": False,
-        "tool_policies": {
-            "write_practice_file": "ask",
-        },
+        "tool_policies": {**_READONLY_WRITE_DENY_MAP},
         "denied_subagent_roles": [],
+        "denial_messages": {
+            "*": "当前处于「出题核对」模式，仅支持查笔记与暂存测验草稿，禁止直接写盘修改笔记或项目文件。",
+        },
         "exit_hint": {
             "zh-CN": "此前「出题核对」模式下的“每次先出一题等作答后再解析”限制已不再适用。",
             "en": "Previous Practice & Quiz Coach restrictions (issuing one quiz block before explaining) no longer apply.",
@@ -369,13 +365,10 @@ MODE_PRESETS: dict[str, dict] = {
         "id": "reading",
         "label": {"zh-CN": "精读溯源", "en": "Deep Reading", "ja": "精読・出典確認"},
         "read_only": True,
-        "tool_policies": {
-            "write_practice_file": "deny",
-            "edit_project_file": "deny",
-            "run_project_check": "deny",
-        },
+        "tool_policies": {**_READONLY_WRITE_DENY_MAP},
         "denied_subagent_roles": ["solver"],
         "denial_messages": {
+            "*": "当前处于「精读溯源」只读模式，物理禁止一切写盘操作（笔记写入、代码修改与命令执行）；如需写盘请切换至「自由对话」模式。",
             "write_practice_file": "当前处于「精读溯源」只读模式，禁止直接修改练习代码工作区文件；如需编写或修改练习代码请切换至「自由对话」模式。",
             "delegate_subsession:solver": "当前处于「精读溯源」模式，请依据原文资料拆解与标注出处，不要委派 solver 脱离原文直接解题。",
         },

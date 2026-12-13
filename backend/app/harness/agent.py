@@ -1009,6 +1009,16 @@ def _mock_chat(req) -> str:
     ) and not re.search(r"原理|推导|证明|算法|公式|代码|笔记|题目|复习|概念|定理|函数|补码", clean_u):
         return "你好！今天状态怎么样？有什么想聊的日常话题，或者待会儿想一起看哪门课的内容，随时告诉我。"
 
+    # 多步骤计划状态机离线响应：围绕当前尾部检查点焦点给出清晰分步指引
+    m_plan = re.search(r"<plan_state_checkpoint>[\s\S]*?当前焦点：([^\n]+)", sys_full)
+    if m_plan and not visual_requested and not code_active:
+        focus_step = m_plan.group(1).strip()
+        return (
+            f"已承接当前多步骤任务进度，聚焦推进：**{focus_step}**。\n\n"
+            f"1. **当前焦点拆解**：先围绕「{focus_step}」明确核心前提与输入输出边界，确保这一步的因果链完全扎稳。\n"
+            f"2. **下一步衔接**：你掌握当前焦点后，可以直接勾选顶部任务进度清单中的这一步，系统会自动推进到下一个待办步骤并保持跨会话续跑。"
+        )
+
     base_txt, _ = _mock_mod._default_reply(req)
     return base_txt
 
@@ -1029,6 +1039,8 @@ async def compact_rows(
     timeout: float = 20.0,
 ) -> str:
     """统一的历史压缩入口（自动压缩与手动 /compact 共用）：结构化模型摘要 + 本地兜底 + 程序化约束锚定。"""
+    from . import plan_state as _plan_state
+    prev_summary = _plan_state.strip_plan_marker(prev_summary)
     dialog = _build_compaction_dialog(old_rows)
     prev_block = f"已有摘要：\n{prev_summary.strip()}\n" if (prev_summary or "").strip() else ""
     try:
@@ -1097,7 +1109,8 @@ def resolve_active_learning_goal(session: dict | None = None) -> str:
 
 def build_checkpoint_message(conv_summary: str, session: dict | None = None) -> Message | None:
     """将对话承接摘要组装为历史开头的检查点 user 消息，避免拼入静态系统前缀破坏提示缓存。"""
-    clean_sum = (conv_summary or "").strip()
+    from . import plan_state as _plan_state
+    clean_sum = _plan_state.strip_plan_marker(conv_summary)
     if not clean_sum:
         return None
     from ..util import truncate_tokens
@@ -1133,7 +1146,8 @@ async def load_history(session: dict, budget: int, hs: dict, run_id: str | None 
         ids = [r["id"] for r in rows]
         if upto in ids:
             rows = rows[ids.index(upto) + 1:]
-    summary = session.get("summary") or ""
+    from . import plan_state as _plan_state
+    summary = _plan_state.strip_plan_marker(session.get("summary") or "")
 
     def total(rs):
         return sum(count_tokens(r.get("content")) + count_tokens(json.dumps(r.get("tool_calls") or "")) for r in rs)
@@ -1188,7 +1202,8 @@ async def load_history(session: dict, budget: int, hs: dict, run_id: str | None 
                 timeout=20.0,
             )
             meta["compacted_upto"] = old[-1]["id"]
-            sessions.update_session(session["id"], {"summary": summary, "meta": meta})
+            stored_sum = _plan_state.preserve_plan_in_summary(session["id"], summary)
+            sessions.update_session(session["id"], {"summary": stored_sum, "meta": meta})
             events.append({"type": "compacted", "messages": len(old), "summary": summary[:200]})
 
     # 硬性上下文窗口防溢出保护：若保留的最近几轮仍超出安全上限，继续按完整 user 轮次向前裁剪并落库推进 compacted_upto
@@ -1203,7 +1218,8 @@ async def load_history(session: dict, budget: int, hs: dict, run_id: str | None 
     if hard_dropped:
         summary = _local_extractive_summary(summary, hard_dropped)
         meta["compacted_upto"] = hard_dropped[-1]["id"]
-        sessions.update_session(session["id"], {"summary": summary, "meta": meta})
+        stored_sum = _plan_state.preserve_plan_in_summary(session["id"], summary)
+        sessions.update_session(session["id"], {"summary": stored_sum, "meta": meta})
         events.append({"type": "compacted", "messages": len(hard_dropped), "summary": summary[:200], "hard_cap": True})
 
     # 缓存友好微压缩（Microcompaction）：
@@ -1746,8 +1762,28 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         except Exception:  # noqa: BLE001
             active_proj = None
 
+        # 计划状态机（Plan State，ADR 0006）：
+        # 1) 单轮或 1-2 步轻巧问答严格保持隐身（零注入、零事件、零额外 Token）；
+        # 2) 仅在 >=3 步复杂多步骤任务中激活，且锚点严格追加于动态尾部上下文（绝不进入 static 冻结系统前缀）。
+        from . import plan_state as _plan_state
+        active_plan = _plan_state.get_plan(session_id)
+        if not active_plan.get("active"):
+            detected_steps = _plan_state.detect_multi_step_task(query)
+            if detected_steps and len(detected_steps) >= _plan_state.MIN_ACTIVE_PLAN_STEPS:
+                active_plan = _plan_state.set_plan(session_id, detected_steps, run_id=run_id)
+                if active_plan.get("active"):
+                    yield {"type": "plan_state", "plan": active_plan}
+        dynamic_base = dynamic
+        plan_tail_anchor = _plan_state.format_plan_tail_anchor(active_plan)
+        if plan_tail_anchor:
+            dynamic = f"{dynamic_base}\n\n{plan_tail_anchor}" if dynamic_base else plan_tail_anchor
+
         baseline_specs = tools.specs(extra=ctx.memory_tools) if mode != "feynman" else tools.specs(["search_notes", "add_to_parking"])
-        denied_names = {t["name"] for t in tools.list_tools() if t.get("policy") == "deny"}
+        denied_names = {
+            t["name"]
+            for t in tools.list_tools()
+            if t.get("policy") == "deny" or tools.get_effective_policy(t["name"], mode=mode, session_id=session_id)[0] == "deny"
+        }
         explicit_unlocked: list = []
         if active_proj and mode != "feynman":
             proj_tool_names = ["list_project_files", "search_project", "read_project_file"]
@@ -1788,6 +1824,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         dynamic_tokens = count_tokens(dynamic)
         history_tokens = sum(count_tokens(m.content or "") for m in history)
         prior_history_tokens = sum(count_tokens(m.content or "") for m in history[:-1]) if len(history) > 1 else 0
+        static_prefix_sha256 = hashlib.sha256((static or "").encode("utf-8")).hexdigest()
         prefix_sig = hashlib.sha1((static + "|" + ",".join(t.name for t in tool_specs)).encode("utf-8", "ignore")).hexdigest()[:16]
         prefix_hit = (_LAST_PREFIX_SIG.get(session_id) == prefix_sig)
         _LAST_PREFIX_SIG[session_id] = prefix_sig
@@ -1796,6 +1833,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         tctx = tools.ToolContext(
             session_id=session_id,
             run_id=run_id,
+            mode=mode,
             sources=list(ctx.sources),
             kb_ids=session.get("kb_ids") or None,
             extra={"active_model": llm.model},
@@ -1966,9 +2004,11 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 tool_call_counts[sig_key] = tool_call_counts.get(sig_key, 0) + 1
                 dup_cnt = tool_call_counts[sig_key]
                 if call.name in memory_tool_names:
-                    policy, deny_reason = "auto", None
+                    policy, deny_reason = tools.get_effective_policy(call.name, mode=mode, args=call.arguments, session_id=session_id)
+                    if policy != "deny":
+                        policy, deny_reason = "auto", None
                 else:
-                    policy, deny_reason = tools.get_effective_policy(call.name, mode=mode, args=call.arguments)
+                    policy, deny_reason = tools.get_effective_policy(call.name, mode=mode, args=call.arguments, session_id=session_id)
                 can_parallel = (
                     tools.is_read_only(call.name)
                     and policy == "auto"
@@ -2127,6 +2167,13 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                         if ut.name not in seen_t:
                             seen_t.add(ut.name)
                             tool_specs.append(ut)
+                if call.name == "update_plan_state" and "plan_state_updated" in tctx.extra:
+                    upd_plan = tctx.extra.pop("plan_state_updated")
+                    if isinstance(upd_plan, dict):
+                        active_plan = upd_plan
+                        plan_tail_anchor = _plan_state.format_plan_tail_anchor(active_plan)
+                        dynamic = f"{dynamic_base}\n\n{plan_tail_anchor}" if (dynamic_base and plan_tail_anchor) else (plan_tail_anchor or dynamic_base)
+                        yield {"type": "plan_state", "plan": active_plan}
                 if st.cancelled:
                     break
             if st.cancelled:
@@ -2184,6 +2231,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             "prefix_reused": bool(prefix_hit),
             "prefix_tokens": reusable_prefix_tokens,
             "static_prefix_tokens": static_tokens,
+            "static_prefix_sha256": static_prefix_sha256,
             "shared_history_tokens": prior_history_tokens if prefix_hit else 0,
             "ctx_cache_hit": local_ctx_hit,
             "delta_mode": bool(isinstance(ctx.report, dict) and ctx.report.get("delta_mode")),

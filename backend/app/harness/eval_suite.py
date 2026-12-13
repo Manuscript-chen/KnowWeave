@@ -1,8 +1,10 @@
 """知络教学质量与 Harness 行为回归评测集（Study & Harness Eval Suite）。
 
 用途：
-- 离线确定性回归模式（默认 `live=False`）：~0.5s 内跑完 20 项覆盖教学模式边界、表达语言洁净度、
-  Prompt Cache 工具约束、联网安全护栏、只读并发分类、检查点回滚、中途插话与模型容错分类的自动化校验。
+- 离线确定性回归模式（默认 `live=False`）：~1s 内跑完 30 项覆盖教学模式边界、只读物理写盘阻断、
+  Plan State 隐身与末尾锚点续跑、静态系统前缀 SHA-256 零偏移、工具输出溢写（spill_id）、
+  分步白板多能力协奏、草稿箱审核闸门、表达语言洁净度、Prompt Cache 工具约束、联网安全护栏、
+  只读并发分类、检查点回滚、中途插话与模型容错分类的自动化校验。
 - 真模型联调模式（`live=True` 或命令行 `python -m app.harness.eval_suite --live`）：
   切换新模型或调优提示词后，一键用典型教学题实跑当前模型，评估引导不剧透、费曼不抢答、表达无审计腔与响应耗时。
 """
@@ -259,6 +261,323 @@ async def _check_async_behaviors() -> list[EvalCaseResult]:
     return out
 
 
+async def _check_plan_state_spill_and_synergy() -> list[EvalCaseResult]:
+    """Ticket 15 / 14 / 08 扩展离线确定性评测（用例 19–30，全部自清理零残留）。"""
+    import hashlib
+    import re
+    from .. import config, db
+    from ..api import chat as chat_api
+    from . import agent, checkpoints, expression, permissions, plan_state, prompts, replay, seed, sessions, tools
+
+    out: list[EvalCaseResult] = []
+    created_sids: list[str] = []
+    created_draft_ids: list[str] = []
+    created_spills: list[str] = []
+
+    try:
+        # 19. Plan State 隐身规则（1-2 步轻巧问答严禁激活、零锚点开销）
+        s_light = sessions.create_session("eval_plan_stealth", mode="chat")
+        created_sids.append(s_light["id"])
+        p_lt3 = plan_state.set_plan(
+            s_light["id"],
+            [
+                {"id": "s1", "title": "解释欧姆定律", "status": "in_progress"},
+                {"id": "s2", "title": "举一个例子", "status": "pending"},
+            ],
+        )
+        ok_stealth = (
+            p_lt3.get("active") is False
+            and p_lt3.get("anchor") == ""
+            and plan_state.detect_multi_step_task("一句话解释什么是电阻？") is None
+            and plan_state.detect_multi_step_task("请分两步：1. 给定义 2. 给例子") is None
+        )
+        out.append(EvalCaseResult(
+            "plan_state_stealth_lt3", "plan_state", "1–2 步轻巧问答计划状态机保持隐身零开销",
+            ok_stealth, f"active={p_lt3.get('active')}, hidden_reason={p_lt3.get('hidden_reason')}",
+        ))
+
+        # 20. Plan State 3+ 步激活 + 末尾动态检查点锚点（绝不进静态前缀）
+        # 21. 静态系统前缀 SHA-256 跨多轮进度更新与历史压缩零偏移
+        cap = replay.ReplayCaptureProvider([
+            {"assistant": "模运算就是有限环上的循环取余。"},
+            {"assistant": "好，我们分 3 步系统推导，先进入第 1 步。"},
+            {"assistant": "第 1 步完成，推进第 2 步补码逆元。"},
+            {"assistant": "压缩后继续承接第 2 步并衔接第 3 步实战。"},
+        ])
+        orig_llm_by_id = agent.llm_by_id
+        agent.llm_by_id = lambda mid, task="chat": replay.make_capture_llm(cap, task) if mid == "eval-t15-cap" else orig_llm_by_id(mid, task)
+        try:
+            s_hash = sessions.create_session(
+                title="eval_prefix_sha256",
+                mode="chat",
+                model_id="eval-t15-cap",
+                memory_strategy="v0",
+                settings={"harness_protocol": "hybrid_bc"},
+            )
+            created_sids.append(s_hash["id"])
+            sid_h = s_hash["id"]
+
+            ev1 = [ev async for ev in agent.run_turn(sid_h, "一句话说说什么是模运算？")]
+            ev2 = [ev async for ev in agent.run_turn(
+                sid_h,
+                "请分3步系统带我学补码：\n1. 建立模 256 直觉\n2. 推导补码逆元\n3. 检验溢出边界",
+            )]
+            plan_state.update_step(sid_h, "step_1", status="done", note="已懂")
+            ev3 = [ev async for ev in agent.run_turn(sid_h, "第 1 步明白了，继续推进第 2 步")]
+            await chat_api.compact_session_history(sid_h)
+            ev4 = [ev async for ev in agent.run_turn(sid_h, "压缩后继续第 2 步")]
+
+            r1, r2, r3, r4 = cap.captured_requests[:4]
+            shas = [hashlib.sha256((r.system or "").encode("utf-8")).hexdigest() for r in (r1, r2, r3, r4)]
+            u_shas = [next(e for e in evs if e.get("type") == "usage").get("static_prefix_sha256") for evs in (ev1, ev2, ev3, ev4)]
+
+            tail_ok = (
+                "<plan_state_checkpoint>" not in (r1.system or "")
+                and "<plan_state_checkpoint>" not in (r1.system_dynamic or "")
+                and "<plan_state_checkpoint>" not in (r2.system or "")
+                and "<plan_state_checkpoint>" in (r2.system_dynamic or "")
+                and "<plan_state_checkpoint>" not in (r3.system or "")
+                and "[✓] 建立模 256 直觉" in (r3.system_dynamic or "")
+                and "[→] 推导补码逆元" in (r3.system_dynamic or "")
+                and "<plan_state_checkpoint>" not in (r4.system or "")
+                and "[→] 推导补码逆元" in (r4.system_dynamic or "")
+            )
+            out.append(EvalCaseResult(
+                "plan_state_tail_anchor_ge3", "plan_state", "3+ 步任务激活计划并仅挂载于尾部检查点",
+                tail_ok, "仅尾部动态上下文含 <plan_state_checkpoint>，静态前缀零侵入" if tail_ok else "锚点位置异常",
+            ))
+
+            sha_zero_drift = (len(set(shas)) == 1) and (shas == u_shas)
+            out.append(EvalCaseResult(
+                "static_prefix_sha256_zero_drift", "prompt_cache", "跨多轮进度更新与压缩静态前缀 SHA-256 零偏移",
+                sha_zero_drift, f"sha256={shas[0][:16]} (4/4 turns identical)" if sha_zero_drift else f"drift={shas}",
+            ))
+        finally:
+            agent.llm_by_id = orig_llm_by_id
+
+        # 22. 断点续跑与跨端便携载荷无损还原
+        s_res = sessions.create_session("eval_plan_resume", mode="tutor")
+        created_sids.append(s_res["id"])
+        saved_p = plan_state.set_plan(
+            s_res["id"],
+            [
+                {"id": "step_1", "title": "步骤一定义", "status": "done"},
+                {"id": "step_2", "title": "步骤二推导", "status": "in_progress"},
+                {"id": "step_3", "title": "步骤三实战", "status": "pending"},
+            ],
+            focus="步骤二推导",
+        )
+        raw_sum = (sessions.get_session(s_res["id"]) or {}).get("summary") or ""
+        s_target = sessions.create_session("eval_plan_target", mode="tutor")
+        created_sids.append(s_target["id"])
+        restored_p = plan_state.restore_plan_from_payload(s_target["id"], {"summary": raw_sum})
+        r_map = {x["id"]: x["status"] for x in restored_p.get("steps") or []}
+        resume_ok = (
+            saved_p.get("active") is True
+            and restored_p.get("active") is True
+            and restored_p.get("focus") == "步骤二推导"
+            and r_map == {"step_1": "done", "step_2": "in_progress", "step_3": "pending"}
+            and agent.build_checkpoint_message(raw_sum, session=sessions.get_session(s_res["id"])) is None
+        )
+        out.append(EvalCaseResult(
+            "plan_state_resume_reload_and_sync", "plan_state", "会话重开与跨端同步精确还原已完成/焦点/待办步骤",
+            resume_ok, f"focus={restored_p.get('focus')}, statuses={r_map}",
+        ))
+
+        # 23. 计划检查点与文件一键撤回检查点隔离
+        cp_rows = db.q("SELECT run_id FROM run_checkpoints WHERE session_id=? AND kind='plan_state'", (s_res["id"],))
+        cp_iso_ok = (
+            bool(cp_rows)
+            and checkpoints.get_latest_plan_checkpoint(s_res["id"]) is not None
+            and checkpoints.list_run_checkpoints(cp_rows[0]["run_id"]) == []
+        )
+        out.append(EvalCaseResult(
+            "plan_checkpoint_isolated_from_file_undo", "plan_state", "计划检查点持久落库且不污染文件一键撤回列表",
+            cp_iso_ok, "run_checkpoints(kind=plan_state) 与文件撤销严格隔离" if cp_iso_ok else "检查点隔离异常",
+        ))
+
+        # 24. 超长工具输出自动溢写（spill_id）+ 不断尾 + 分段无损读取
+        big_lines = [f"EVAL_LINE_{i:04d}: " + ("0123456789abcdef" * 4) for i in range(260)]
+        big_lines[0] = "EVAL_SPILL_HEAD_START"
+        big_lines[130] = "EVAL_SPILL_MIDDLE_TOKEN_9090"
+        big_lines[-1] = "EVAL_SPILL_TAIL_SUMMARY"
+        big_text = "\n".join(big_lines)
+
+        async def _eval_huge(args, c):
+            return big_text
+
+        tools._TOOLS["_eval_huge_spill_probe"] = tools.Tool(
+            tools.ToolSpec("_eval_huge_spill_probe", "eval spill probe", {"type": "object", "properties": {}}),
+            _eval_huge,
+            category="eval",
+        )
+        try:
+            s_ctx = tools.ToolContext(run_id="eval_spill")
+            sp_out = await tools.execute("_eval_huge_spill_probe", {}, s_ctx)
+            m_sp = re.search(r"spill_id=([a-zA-Z0-9_-]{4,64})", sp_out)
+            spill_id = m_sp.group(1) if m_sp else ""
+            if spill_id:
+                created_spills.append(spill_id)
+            mid_pos = big_text.index("EVAL_SPILL_MIDDLE_TOKEN_9090")
+            chunk_out = await tools.execute(
+                "read_tool_spill",
+                {"spill_id": spill_id, "offset": max(0, mid_pos - 16), "limit": 200},
+                s_ctx,
+            ) if spill_id else ""
+            spill_ok = (
+                bool(spill_id)
+                and "EVAL_SPILL_HEAD_START" in sp_out
+                and "EVAL_SPILL_TAIL_SUMMARY" in sp_out
+                and "EVAL_SPILL_MIDDLE_TOKEN_9090" not in sp_out
+                and "EVAL_SPILL_MIDDLE_TOKEN_9090" in chunk_out
+                and tools.is_read_only("read_tool_spill")
+            )
+            out.append(EvalCaseResult(
+                "tool_output_spill_and_chunk_read", "spillover", "超长工具输出自动溢写存盘并按 spill_id 分段无损回读",
+                spill_ok, f"spill_id={spill_id}, preview_len={len(sp_out)}" if spill_ok else "溢写或回读失败",
+            ))
+        finally:
+            tools._TOOLS.pop("_eval_huge_spill_probe", None)
+
+        # 25. spill_id 路径穿越与非法字符拦截
+        trav_ok = True
+        for bad_sid in ("../secrets", "..\\db.sqlite", "a/b", "x", "bad!id"):
+            try:
+                tools.read_tool_spill_chunk(bad_sid)
+                trav_ok = False
+            except ValueError:
+                pass
+        out.append(EvalCaseResult(
+            "tool_spill_id_traversal_guard", "spillover", "spill_id 目录穿越与非法字符严格拦截",
+            trav_ok, "全部非法路径均被 ValueError 拦截" if trav_ok else "存在越权 spill_id 漏放",
+        ))
+
+        # 26. 只读教学场景物理阻断一切写盘工具（覆盖 allow 规则与会话临时授权）
+        s_ro = sessions.create_session("eval_ro_guard", mode="reading")
+        created_sids.append(s_ro["id"])
+        ro_write_tools = ("write_note_outline", "patch_note", "create_note", "update_note", "append_note", "edit_file", "write_file", "write_practice_file", "edit_project_file")
+        permissions.grant_session(s_ro["id"], "create_note(*)")
+        permissions.grant_session(s_ro["id"], "write_note_outline(*)")
+        try:
+            ro_all_blocked = all(
+                permissions.evaluate_permission(wt, {"path": "demo.md"}, mode=md, session_id=s_ro["id"], base_policy="auto")[0] == "deny"
+                for md in ("reading", "feynman", "quiz", "exam")
+                for wt in ro_write_tools
+            )
+            mem_write_blocked = all(
+                permissions.evaluate_permission("memory", {"command": cmd}, mode="reading", session_id=s_ro["id"], base_policy="auto")[0] == "deny"
+                for cmd in ("create", "str_replace", "insert", "delete", "rename")
+            )
+            mem_view_ok = permissions.evaluate_permission("memory", {"command": "view"}, mode="reading", session_id=s_ro["id"], base_policy="auto")[0] == "auto"
+            direct_block = await tools.execute(
+                "create_note",
+                {"title": "eval_should_not_exist", "body": "blocked"},
+                tools.ToolContext(session_id=s_ro["id"], mode="reading"),
+            )
+            ro_ok = ro_all_blocked and mem_write_blocked and mem_view_ok and ("权限拦截" in direct_block or "只读" in direct_block)
+            out.append(EvalCaseResult(
+                "readonly_modes_physical_write_block", "mode_policy", "精读/费曼/出题/考测只读场景物理阻断全部写盘工具",
+                ro_ok, "9 类写盘工具 + v6 memory 写命令在只读场景下均于执行前物理阻断，view 只读放行" if ro_ok else "存在写盘工具漏放",
+            ))
+        finally:
+            permissions.clear_session_grants(s_ro["id"])
+
+        # 27. 不可绕过安全护栏拦截敏感凭证与高危破坏命令
+        p_env, _, src_env = permissions.evaluate_permission("read_project_file", {"path": ".env"}, mode="chat")
+        p_ssh, _, src_ssh = permissions.evaluate_permission("read_user_file", {"path": ".ssh/id_rsa"}, mode="chat")
+        p_rm, _, src_rm = permissions.evaluate_permission("run_project_check", {"command": "rm -rf /"}, mode="chat")
+        imm_ok = (p_env == "deny" and src_env == "safety_guard" and p_ssh == "deny" and src_ssh == "safety_guard" and p_rm == "deny" and src_rm == "safety_guard")
+        out.append(EvalCaseResult(
+            "immutable_safety_guard_env_and_cmd", "safety", "不可绕过安全护栏拦截敏感凭证文件与破坏性命令",
+            imm_ok, ".env / .ssh/id_rsa / rm -rf 全部由 safety_guard 硬拦截" if imm_ok else "安全护栏异常",
+        ))
+
+        # 28. 分步白板多能力协奏（Ticket 14：无 4 句截断锁 + 断流 SVG 自动闭合保留正文与 quiz）
+        vis_row = db.q1("SELECT instructions FROM skills WHERE id='visual'") or {}
+        vis_instr = str(vis_row.get("instructions") or "")
+        trunc_svg = (
+            "先看图解。\n\n```stepboard\ntitle: 测试白板\nalt: 演示\nsteps: A | B\n"
+            '<svg viewBox="0 0 600 260"><g data-step="1"><text x="20" y="40">未闭合'
+        )
+        closed_svg, svg_changed = expression.close_unclosed_stepboard_blocks(trunc_svg)
+        sb_ok = (
+            "正文不超过 4 句" not in vis_instr
+            and "正文不超过4句" not in vis_instr
+            and svg_changed is True
+            and "</svg>" in closed_svg
+            and closed_svg.rstrip().endswith("```")
+        )
+        out.append(EvalCaseResult(
+            "stepboard_multiskill_synergy_no_cap", "stepboard", "分步白板去 4 句截断锁且断流 SVG 自动安全闭合",
+            sb_ok, "无旧截断锁且断流 SVG 闭合守卫生效" if sb_ok else "白板规则或闭合守卫异常",
+        ))
+
+        # 29. 对话逻辑链忠实原则（Ticket 14：纯日常闲聊零节点）
+        s_casual = sessions.create_session("新对话", mode="chat")
+        created_sids.append(s_casual["id"])
+        sessions.add_message(s_casual["id"], "user", "你好，今天天气不错，就是有点累，随便聊聊")
+        sessions.add_message(s_casual["id"], "assistant", "你好！累了就先歇一会儿，随时想聊点轻松的我都在。")
+        dag_casual = chat_api._build_session_logic_dag(s_casual["id"])
+        dag_ok = bool(dag_casual.get("is_empty") is True and dag_casual.get("nodes") == [])
+        out.append(EvalCaseResult(
+            "faithful_logic_dag_casual_calm", "logic_dag", "纯日常闲聊逻辑链保持克制空白零幽灵节点",
+            dag_ok, f"is_empty={dag_casual.get('is_empty')}, nodes={len(dag_casual.get('nodes') or [])}",
+        ))
+
+        # 30. 草稿箱统一审核闸门与默认 deep_logic 风格（Ticket 08）
+        hs = seed.settings()
+        vault_root = config.vault_dir()
+        before_md = len(list(vault_root.rglob("*.md"))) if vault_root.exists() else 0
+        before_q = int((db.q1("SELECT COUNT(*) AS n FROM questions") or {}).get("n") or 0)
+        before_dr_ids = {r["id"] for r in db.q("SELECT id FROM study_drafts")}
+        draft_ctx = tools.ToolContext(mode="chat")
+        q_tool_out = await tools.execute("create_quiz", {"concept": "模运算", "n": 1}, draft_ctx)
+        n_tool_out = await tools.execute(
+            "write_note_outline",
+            {"action": "create", "title": "eval_draft_gate_probe", "sections": ["定义", "边界"]},
+            draft_ctx,
+        )
+        after_md = len(list(vault_root.rglob("*.md"))) if vault_root.exists() else 0
+        after_q = int((db.q1("SELECT COUNT(*) AS n FROM questions") or {}).get("n") or 0)
+        after_dr_ids = {r["id"] for r in db.q("SELECT id FROM study_drafts")}
+        new_dr_ids = list(after_dr_ids - before_dr_ids)
+        created_draft_ids.extend(new_dr_ids)
+        default_style = seed.DEFAULT_SETTINGS.get("default_note_style")
+        draft_ok = (
+            default_style == "deep_logic"
+            and after_md == before_md
+            and after_q == before_q
+            and len(new_dr_ids) >= 2
+            and "草稿箱" in q_tool_out
+            and "草稿箱" in n_tool_out
+        )
+        out.append(EvalCaseResult(
+            "staging_drafts_box_gate_and_default_style", "drafts_gate", "AI 产物强制走草稿箱闸门（零直写库）且默认 deep_logic",
+            draft_ok, f"default_style={default_style}, staged_drafts={len(new_dr_ids)}, formal_delta=0",
+        ))
+    finally:
+        for sid_c in created_sids:
+            try:
+                db.exec("DELETE FROM run_checkpoints WHERE session_id=?", (sid_c,))
+                sessions.delete_session(sid_c)
+            except Exception:  # noqa: BLE001
+                pass
+        for did_c in created_draft_ids:
+            try:
+                db.exec("DELETE FROM study_drafts WHERE id=?", (did_c,))
+            except Exception:  # noqa: BLE001
+                pass
+        for sp_c in created_spills:
+            try:
+                fp = (config.data_dir() / "tool_outputs" / f"{sp_c}.txt").resolve()
+                if fp.is_file():
+                    fp.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return out
+
+
 async def _run_live_study_cases() -> list[EvalCaseResult]:
     """可选：针对当前路由的真实模型跑 2 道代表性教学评测（引导不剧透 + 表达洁净度）。"""
     from . import agent, expression, sessions
@@ -313,6 +632,7 @@ async def run_eval_suite(*, live: bool = False) -> dict[str, Any]:
     results.extend(_check_protocol_and_cache())
     results.extend(_check_web_and_resilience())
     results.extend(await _check_async_behaviors())
+    results.extend(await _check_plan_state_spill_and_synergy())
     if live:
         results.extend(await _run_live_study_cases())
 

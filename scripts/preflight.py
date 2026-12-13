@@ -21,6 +21,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -146,15 +147,25 @@ def check_zero_color_emoji() -> None:
 
 def check_eval_suite() -> None:
     t0 = _step("5/6 Agent Harness 离线确定性评测集 (eval_suite)")
-    env = {**os.environ, "PYTHONPATH": str(ROOT / "backend"), "KW_TESTING": "1"}
-    r = subprocess.run(
-        [sys.executable, "-m", "app.harness.eval_suite"],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+    with tempfile.TemporaryDirectory(prefix="kw-preflight-eval-") as td:
+        td_path = pathlib.Path(td)
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(ROOT / "backend"),
+            "KW_TESTING": "1",
+            "KW_DATA": str(td_path / "data"),
+            "KW_VAULT": str(td_path / "vault"),
+            "NO_PROXY": "127.0.0.1,localhost",
+            "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring",
+        }
+        r = subprocess.run(
+            [sys.executable, "-m", "app.harness.eval_suite"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
     if r.returncode != 0:
         raise SystemExit(f"[FAIL] eval_suite exited {r.returncode}:\n{r.stdout}\n{r.stderr}")
     _ok(t0, "deterministic harness cases passed")

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .. import db
@@ -135,12 +136,64 @@ def record_project_file_before(
     )
 
 
+def record_plan_state_checkpoint(
+    session_id: str | None,
+    state: dict[str, Any] | None,
+    *,
+    run_id: str | None = None,
+) -> None:
+    """持久化一条计划状态机检查点到 run_checkpoints（kind='plan_state'，与文件回滚检查点隔离）。"""
+    if not session_id:
+        return
+    eff_run_id = str(run_id or f"plan_{db.new_id()[:10]}")
+    payload = json.dumps(state, ensure_ascii=False) if isinstance(state, dict) else ""
+    db.insert(
+        "run_checkpoints",
+        {
+            "id": db.new_id(),
+            "run_id": eff_run_id,
+            "session_id": session_id,
+            "kind": "plan_state",
+            "path": f"plan_state:{session_id}",
+            "existed": 1 if isinstance(state, dict) else 0,
+            "before_content": payload,
+            "tool_name": "plan_state",
+            "reverted": 0,
+            "created": db.now(),
+        },
+    )
+    old_rows = db.q(
+        "SELECT id FROM run_checkpoints WHERE session_id=? AND kind='plan_state' ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 10",
+        (session_id,),
+    )
+    for r in old_rows:
+        db.exec("DELETE FROM run_checkpoints WHERE id=?", (r["id"],))
+
+
+def get_latest_plan_checkpoint(session_id: str | None) -> dict[str, Any] | None:
+    """读取指定会话最近一条未清空的计划状态机检查点。"""
+    if not session_id:
+        return None
+    row = db.q1(
+        "SELECT existed, before_content FROM run_checkpoints "
+        "WHERE session_id=? AND kind='plan_state' ORDER BY created DESC, rowid DESC LIMIT 1",
+        (session_id,),
+    )
+    if not row or not row.get("existed") or not row.get("before_content"):
+        return None
+    try:
+        parsed = json.loads(row["before_content"])
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def list_run_checkpoints(run_id: str) -> list[dict[str, Any]]:
     if not run_id:
         return []
     rows = db.q(
         "SELECT id, run_id, session_id, kind, path, existed, tool_name, reverted, created "
-        "FROM run_checkpoints WHERE run_id=? ORDER BY created ASC",
+        "FROM run_checkpoints WHERE run_id=? AND kind != 'plan_state' ORDER BY created ASC",
         (run_id,),
     )
     return [
@@ -162,7 +215,7 @@ def list_run_checkpoints(run_id: str) -> list[dict[str, Any]]:
 def revert_run(run_id: str) -> dict[str, Any]:
     """一键回滚指定 run_id 的全部笔记与练习区代码改动。"""
     rows = db.q(
-        "SELECT * FROM run_checkpoints WHERE run_id=? AND reverted=0 ORDER BY created DESC",
+        "SELECT * FROM run_checkpoints WHERE run_id=? AND reverted=0 AND kind != 'plan_state' ORDER BY created DESC",
         (run_id,),
     )
     if not rows:

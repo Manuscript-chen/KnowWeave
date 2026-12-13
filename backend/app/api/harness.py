@@ -280,6 +280,17 @@ async def run_tool(name: str, body: ToolRunIn):
     return await tools.run_tool_direct(name, body.args)
 
 
+@router.get("/tool-spills/{spill_id}")
+def read_tool_spill_endpoint(spill_id: str, offset: int = 0, limit: int = 3200):
+    """按 spill_id 与 offset/limit 分段无损读取落盘的超长工具原始输出。"""
+    try:
+        return tools.read_tool_spill_chunk(spill_id, offset=offset, limit=limit)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e)) from None
+
+
 # ---------------------------------------------------------------- 插件系统
 @router.get("/plugins")
 def list_plugins():

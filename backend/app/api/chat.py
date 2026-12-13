@@ -575,7 +575,8 @@ def _build_session_logic_dag(sid: str) -> dict:
             digest = (branch_origin.get("summary_digest") or "").strip()
             if not digest:
                 raw_inh = list(branch_origin.get("inherited_propositions") or [])
-                digest = readable_math_txt("；".join(p.lstrip("- ") for p in raw_inh[-2:]))[:170] or readable_math_txt(psess.get("summary") or psess.get("title") or "")[:160]
+                from ..harness import plan_state as _ps_mod
+                digest = readable_math_txt("；".join(p.lstrip("- ") for p in raw_inh[-2:]))[:170] or readable_math_txt(_ps_mod.strip_plan_marker(psess.get("summary")) or psess.get("title") or "")[:160]
             upstream_entries.append({
                 "session_id": psid,
                 "session_title": psess.get("title") or branch_origin.get("parent_session_title") or "上游会话",
@@ -609,7 +610,8 @@ def _build_session_logic_dag(sid: str) -> dict:
         lk_digest = (lk.get("summary_digest") or "").strip()
         if not lk_digest:
             raw_inh = list(lk.get("inherited_propositions") or [])
-            lk_digest = readable_math_txt("；".join(p.lstrip("- ") for p in raw_inh[-2:]))[:170] or readable_math_txt(tsess.get("summary") or tsess.get("title") or "")[:160]
+            from ..harness import plan_state as _ps_mod
+            lk_digest = readable_math_txt("；".join(p.lstrip("- ") for p in raw_inh[-2:]))[:170] or readable_math_txt(_ps_mod.strip_plan_marker(tsess.get("summary")) or tsess.get("title") or "")[:160]
         if direction == "upstream":
             if tsid not in seen_rel_sids:
                 upstream_entries.append({
@@ -2024,11 +2026,97 @@ def update_message_highlights(mid: str, body: MessageHighlightsIn):
     return {"ok": True, "message_id": mid, "highlights": cleaned}
 
 
+class PlanStateIn(BaseModel):
+    steps: list[dict] | None = None
+    focus: str | None = None
+    collapsed: bool | None = None
+
+
+class PlanStepPatchIn(BaseModel):
+    status: str | None = None
+    note: str | None = None
+    title: str | None = None
+    auto_advance: bool = True
+
+
+@router.get("/sessions/{sid}/plan")
+def get_session_plan(sid: str):
+    """获取当前会话的多步骤计划状态（<3 步保持隐身 active=False）。"""
+    from ..harness import plan_state
+
+    if not sessions.get_session(sid):
+        raise HTTPException(404, "会话不存在")
+    return {"session_id": sid, **plan_state.get_plan(sid)}
+
+
+@router.put("/sessions/{sid}/plan")
+def put_session_plan(sid: str, body: PlanStateIn):
+    """设置或更新当前会话计划状态（严格遵守 <3 步隐身规则）。"""
+    from ..harness import plan_state
+
+    if not sessions.get_session(sid):
+        raise HTTPException(404, "会话不存在")
+    try:
+        plan = plan_state.set_plan(
+            sid,
+            steps=body.steps,
+            focus=body.focus,
+            collapsed=body.collapsed,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    return {"session_id": sid, **plan}
+
+
+@router.patch("/sessions/{sid}/plan/steps/{step_id}")
+def patch_session_plan_step(sid: str, step_id: str, body: PlanStepPatchIn):
+    """更新单个计划步骤状态或备注，完成当前步时自动推进焦点到下一个待办步。"""
+    from ..harness import plan_state
+
+    if not sessions.get_session(sid):
+        raise HTTPException(404, "会话不存在")
+    try:
+        plan = plan_state.update_step(
+            sid,
+            step_id,
+            status=body.status,
+            note=body.note,
+            title=body.title,
+            auto_advance=body.auto_advance,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    return {"session_id": sid, **plan}
+
+
+@router.delete("/sessions/{sid}/plan")
+def delete_session_plan(sid: str):
+    """清空并隐藏当前会话的计划状态。"""
+    from ..harness import plan_state
+
+    if not sessions.get_session(sid):
+        raise HTTPException(404, "会话不存在")
+    return {"session_id": sid, **plan_state.clear_plan(sid)}
+
+
+@router.post("/sessions/{sid}/plan/restore")
+def restore_session_plan(sid: str, body: dict):
+    """从跨端同步会话载荷精确还原已完成、当前焦点与待办步骤。"""
+    from ..harness import plan_state
+
+    if not sessions.get_session(sid):
+        raise HTTPException(404, "会话不存在")
+    try:
+        plan = plan_state.restore_plan_from_payload(sid, body or {})
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    return {"session_id": sid, **plan}
+
+
 @router.post("/sessions/{sid}/compact")
 async def compact_session_history(sid: str):
     """手动一键压缩早期对话上下文，释放窗口预算并保持最近核心轮次不断裂。"""
-    import asyncio
-    from ..providers.registry import llm_for
+    from ..harness import plan_state as _plan_state
 
     s = sessions.get_session(sid)
     if not s:
@@ -2041,20 +2129,21 @@ async def compact_session_history(sid: str):
         if upto in ids:
             rows = rows[ids.index(upto) + 1 :]
     if len(rows) < 4:
-        return {"ok": True, "compacted": 0, "summary": s.get("summary") or ""}
+        return {"ok": True, "compacted": 0, "summary": _plan_state.strip_plan_marker(s.get("summary") or "")}
 
     keep_from = max(1, len(rows) - 4)
     while keep_from > 0 and rows[keep_from]["role"] != "user":
         keep_from -= 1
     if keep_from <= 0:
-        return {"ok": True, "compacted": 0, "summary": s.get("summary") or ""}
+        return {"ok": True, "compacted": 0, "summary": _plan_state.strip_plan_marker(s.get("summary") or "")}
 
     old = rows[:keep_from]
-    prev_sum = s.get("summary") or ""
+    prev_sum = _plan_state.strip_plan_marker(s.get("summary") or "")
     summary = await agent.compact_rows(sid, old, prev_summary=prev_sum, timeout=18.0)
 
     meta["compacted_upto"] = old[-1]["id"]
-    sessions.update_session(sid, {"summary": summary, "meta": meta})
+    stored_sum = _plan_state.preserve_plan_in_summary(sid, summary)
+    sessions.update_session(sid, {"summary": stored_sum, "meta": meta})
     ctxeng.invalidate(sid)
     return {"ok": True, "compacted": len(old), "summary": summary}
 

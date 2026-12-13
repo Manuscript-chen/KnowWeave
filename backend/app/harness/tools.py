@@ -6,18 +6,21 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from .. import db
 from ..providers.base import ToolSpec
-from ..util import excerpt_around_query, truncate_tokens
+from ..util import count_tokens, excerpt_around_query, truncate_tokens
+from .diagnostics import SPILL_TOKEN_THRESHOLD
 
 
 @dataclass
 class ToolContext:
     session_id: str | None = None
     run_id: str | None = None
+    mode: str | None = None
     sources: list[dict] = field(default_factory=list)     # [{n, title, text, type, ref}]
     strategy: object | None = None                        # 当前记忆策略（处理记忆工具）
     kb_ids: list[str] | None = None
@@ -63,9 +66,13 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset({
     "learning_path", "get_wrong_questions", "get_logic_dag", "calculate",
     "verify_math", "symbolic_series", "find_isomorphism", "web_search", "web_fetch",
     "list_user_files", "read_user_file", "list_project_files", "search_project", "read_project_file",
-    "search_store_packs", "read_tool_output", "search_past_sessions",
+    "search_store_packs", "read_tool_output", "read_tool_spill", "search_past_sessions",
     "load_skill", "discover_extra_tools", "export_flashcards",
 })
+
+SPILL_CHAR_THRESHOLD = 9600
+_VALID_SPILL_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+_NO_SPILL_TOOLS: frozenset[str] = frozenset({"read_tool_output", "read_tool_spill"})
 
 TOOL_TIMEOUTS: dict[str, float] = {
     "delegate_subsession": 60.0,
@@ -112,19 +119,35 @@ def get_policy(name: str) -> str:
     return t.default_policy if t else "auto"
 
 
-def get_effective_policy(name: str, mode: str | None = None, args: dict | None = None) -> tuple[str, str | None]:
-    """合并用户级工具权限策略与当前对话模式预设策略，返回 (policy, denial_reason)。"""
+def get_effective_policy(
+    name: str,
+    mode: str | None = None,
+    args: dict | None = None,
+    *,
+    session_id: str | None = None,
+) -> tuple[str, str | None]:
+    """合并用户级工具权限策略、当前对话模式预设策略与分层安全/只读权限引擎，返回 (policy, denial_reason)。"""
+    from . import permissions
+
     base_pol = get_policy(name)
-    if base_pol == "deny":
-        return "deny", "该工具已被用户策略禁止。"
-    if mode:
+    cand_pol = base_pol
+    cand_reason: str | None = "该工具已被用户策略禁止。" if base_pol == "deny" else None
+    if mode and cand_pol != "deny":
         from . import prompts
         m_pol, m_reason = prompts.evaluate_mode_tool_policy(mode, name, args)
         if m_pol == "deny":
-            return "deny", m_reason
-        if m_pol == "ask" and base_pol == "auto":
-            return "ask", None
-    return base_pol, None
+            cand_pol, cand_reason = "deny", m_reason
+        elif m_pol == "ask" and cand_pol == "auto":
+            cand_pol = "ask"
+    final_pol, final_reason, _ = permissions.evaluate_permission(
+        name,
+        args,
+        mode=mode,
+        session_id=session_id,
+        base_policy=cand_pol,
+        base_deny_reason=cand_reason,
+    )
+    return final_pol, final_reason
 
 
 def set_policy(name: str, policy: str) -> None:
@@ -284,12 +307,55 @@ def specs(names: list[str] | None = None, extra: list[ToolSpec] | None = None) -
     return out + list(extra or [])
 
 
+def _finalize_tool_output(name: str, raw_out: object, ctx: ToolContext) -> str:
+    """统一收口工具返回：超长输出自动溢写至 KW_DATA/tool_outputs/<spill_id>.txt 并保留头尾预览（不断尾）。"""
+    from . import diagnostics
+
+    text = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, ensure_ascii=False)
+    if not text or name in _NO_SPILL_TOOLS:
+        return text
+    tok_cnt = count_tokens(text)
+    if tok_cnt <= SPILL_TOKEN_THRESHOLD and len(text) <= SPILL_CHAR_THRESHOLD:
+        return text
+    eff_max_tok = SPILL_TOKEN_THRESHOLD
+    if tok_cnt <= SPILL_TOKEN_THRESHOLD and len(text) > SPILL_CHAR_THRESHOLD:
+        eff_max_tok = max(1, int(tok_cnt * (SPILL_CHAR_THRESHOLD / max(1, len(text))) * 0.85))
+    preview, spill_id = diagnostics.spill_if_large(
+        text,
+        run_id=ctx.run_id,
+        tool_name=name,
+        max_tokens=eff_max_tok,
+    )
+    if spill_id and isinstance(ctx.extra, dict):
+        ctx.extra.setdefault("spill_ids", []).append({"spill_id": spill_id, "tool": name})
+    return preview
+
+
+def read_tool_spill_chunk(spill_id: str, offset: int = 0, limit: int = 3200) -> dict:
+    """按 spill_id 分段无损读取溢写存盘的工具输出（严格校验 spill_id 防目录穿越）。"""
+    from . import diagnostics
+
+    sid = str(spill_id or "").strip()
+    if not _VALID_SPILL_ID_RE.match(sid):
+        raise ValueError(f"无效的 spill_id：{sid!r}（仅允许 4–64 位字母、数字、下划线或短横线）")
+    start = max(0, int(offset or 0))
+    span = min(6000, max(1, int(limit or 3200)))
+    res = diagnostics.read_spill_output(sid, offset=start, limit=max(200, span))
+    if res is None:
+        raise FileNotFoundError(f"未找到溢写记录：spill_id={sid}")
+    if len(res["chunk"]) > span:
+        res["chunk"] = res["chunk"][:span]
+        res["end"] = start + len(res["chunk"])
+        res["remaining"] = max(0, res["total"] - res["end"])
+    return res
+
+
 async def _execute_inner(name: str, args: dict, ctx: ToolContext) -> str:
     t = _TOOLS.get(name)
     if t is not None:
         try:
             out = await t.handler(args or {}, ctx)
-            return truncate_tokens(out if isinstance(out, str) else json.dumps(out, ensure_ascii=False), 2500)
+            return _finalize_tool_output(name, out, ctx)
         except Exception as e:  # noqa: BLE001
             return f"工具执行出错：{e}"
     try:
@@ -297,30 +363,43 @@ async def _execute_inner(name: str, args: dict, ctx: ToolContext) -> str:
         pt = next((x for x in plugins.active_plugin_tools() if x["name"] == name), None)
         if pt is not None:
             out = await plugins.run_plugin_tool(pt, args or {}, ctx)
-            return truncate_tokens(out, 2500)
+            return _finalize_tool_output(name, out, ctx)
     except Exception as e:  # noqa: BLE001
         return f"插件工具执行出错：{e}"
     ct = next((x for x in _custom_rows(enabled_only=True) if x["name"] == name), None)
     if ct is not None:
         try:
             out = await run_declarative_tool(ct, args or {}, ctx)
-            return truncate_tokens(out, 2500)
+            return _finalize_tool_output(name, out, ctx)
         except Exception as e:  # noqa: BLE001
             return f"自定义工具执行出错：{e}"
     if str(name or "").startswith("mcp:"):
         try:
             from . import mcp_client
             out = await mcp_client.call_mcp_tool(name, args or {})
-            return truncate_tokens(out, 2500)
+            return _finalize_tool_output(name, out, ctx)
         except Exception as e:  # noqa: BLE001
             return f"MCP 工具执行出错：{e}"
     if ctx.strategy is not None and hasattr(ctx.strategy, "call_tool"):
-        return await ctx.strategy.call_tool(name, args or {})
+        out = await ctx.strategy.call_tool(name, args or {})
+        return _finalize_tool_output(name, out, ctx)
     return f"错误：未知工具 {name}"
 
 
 async def execute(name: str, args: dict, ctx: ToolContext, *, timeout: float | None = None) -> str:
     import asyncio
+    from . import permissions
+
+    eff_mode = ctx.mode or (ctx.extra.get("mode") if isinstance(ctx.extra, dict) else None)
+    if not eff_mode and ctx.session_id and permissions.is_write_disk_tool(name, args):
+        try:
+            row = db.q1("SELECT mode FROM sessions WHERE id=?", (ctx.session_id,))
+            eff_mode = (row or {}).get("mode")
+        except Exception:  # noqa: BLE001
+            eff_mode = None
+    pol, deny_reason = get_effective_policy(name, mode=eff_mode, args=args, session_id=ctx.session_id)
+    if pol == "deny":
+        return f"[权限拦截] {deny_reason or f'工具 `{name}` 在当前策略下已被物理禁止。'}"
     eff_timeout = float(timeout if timeout is not None else get_tool_timeout(name))
     try:
         return await asyncio.wait_for(_execute_inner(name, args, ctx), timeout=eff_timeout)
@@ -1097,10 +1176,11 @@ async def _search_store_packs(args, ctx):
 
 @tool(
     "read_tool_output",
-    "按会话日志定位符（msg_id 或 call_id）分段回读本会话早期被微压缩/修剪过的工具完整原始输出，避免重复调用写入类或高耗时工具。",
+    "按溢写标识 (spill_id) 或会话日志定位符 (msg_id / call_id) 分段无损回读超长工具完整原始输出，避免重复调用写入类或高耗时工具。",
     {
+        "spill_id": {"type": "string", "description": "超长输出溢写提示中的 spill_id"},
         "msg_id": {"type": "string", "description": "修剪提示中的 msg_id"},
-        "call_id": {"type": "string", "description": "可选：修剪提示中的 call_id（与 msg_id 二选一即可）"},
+        "call_id": {"type": "string", "description": "可选：修剪提示中的 call_id（与 msg_id/spill_id 任选其一）"},
         "offset": {"type": "integer", "description": "可选：起始字符偏移量，默认 0"},
         "limit": {"type": "integer", "description": "可选：读取字符数，默认 3200，上限 6000"},
     },
@@ -1108,12 +1188,33 @@ async def _search_store_packs(args, ctx):
     "harness",
 )
 async def _read_tool_output(args, ctx):
+    spill_id = str(args.get("spill_id") or "").strip()
+    if spill_id:
+        try:
+            res = read_tool_spill_chunk(
+                spill_id,
+                offset=int(args.get("offset") or 0),
+                limit=int(args.get("limit") or 3200),
+            )
+        except (ValueError, FileNotFoundError) as e:
+            return str(e)
+        header = (
+            f"[工具溢写原文回读 · spill_id={res['spill_id']} · "
+            f"总长={res['total']} 字 · 区间={res['start']}..{res['end']}]"
+        )
+        tail_hint = (
+            f"\n...[后续还有 {res['remaining']} 字，可传 offset={res['end']} 继续读取]"
+            if res["remaining"] > 0
+            else ""
+        )
+        return f"{header}\n{res['chunk']}{tail_hint}"
+
     if not ctx.session_id:
-        return "当前没有活跃会话，无法回读工具日志。"
+        return "当前没有活跃会话，无法回读工具日志（若已有 spill_id 请直接传入 spill_id）。"
     msg_id = str(args.get("msg_id") or "").strip()
     call_id = str(args.get("call_id") or "").strip()
     if not msg_id and not call_id:
-        return "请提供修剪标记中给出的 msg_id 或 call_id。"
+        return "请提供 spill_id、msg_id 或 call_id。"
     row = None
     if msg_id:
         row = db.q1(
@@ -1130,12 +1231,34 @@ async def _read_tool_output(args, ctx):
     full_txt = str(row.get("content") or "")
     total = len(full_txt)
     start = max(0, int(args.get("offset") or 0))
-    span = min(6000, max(200, int(args.get("limit") or 3200)))
+    span = min(6000, max(1, int(args.get("limit") or 3200)))
     end = min(total, start + span)
     chunk = full_txt[start:end]
     header = f"[工具原始输出回读 · 工具={row.get('name') or 'tool'} · msg_id={row['id']} · 总长={total} 字 · 区间={start}..{end}]"
     tail_hint = f"\n...[后续还有 {total - end} 字，可传 offset={end} 继续读取]" if end < total else ""
     return f"{header}\n{chunk}{tail_hint}"
+
+
+@tool(
+    "read_tool_spill",
+    "按 spill_id 与 offset/limit 分段无损读取落盘的超长工具原始输出。",
+    {
+        "spill_id": {"type": "string", "description": "超长工具输出提示中的 spill_id"},
+        "offset": {"type": "integer", "description": "起始字符偏移量，默认 0"},
+        "limit": {"type": "integer", "description": "读取字符数（1-6000，默认 3200）"},
+    },
+    ["spill_id"],
+    "harness",
+)
+async def _read_tool_spill(args, ctx):
+    return await _read_tool_output(
+        {
+            "spill_id": args.get("spill_id") or "",
+            "offset": args.get("offset", 0),
+            "limit": args.get("limit", 3200),
+        },
+        ctx,
+    )
 
 
 @tool(
@@ -1364,3 +1487,59 @@ async def _run_project_check(args, ctx):
     if res.get("stderr"):
         parts.append(f"错误/告警输出：\n{res['stderr']}")
     return "\n".join(parts)
+
+
+@tool(
+    "update_plan_state",
+    "仅在 3 步及以上复杂多步骤学习或实战任务中维护会话级任务进度清单与当前焦点（1–2 步轻巧问答严禁调用，保持隐身零开销）。",
+    {
+        "steps": {
+            "type": "array",
+            "description": "完整有序步骤列表（>=3 步激活，最多 12 步；传空数组可清空）",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]},
+                    "note": {"type": "string"},
+                },
+                "required": ["title", "status"],
+            },
+        },
+        "focus": {"type": "string", "description": "可选：当前聚焦步骤名称或简短说明"},
+        "step_id": {"type": "string", "description": "可选：仅更新单个步骤状态时传入该步骤 ID"},
+        "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"], "description": "配合 step_id 使用"},
+        "note": {"type": "string", "description": "配合 step_id 使用的步骤备注"},
+    },
+    [],
+    "harness",
+)
+async def _update_plan_state(args, ctx):
+    from . import plan_state
+
+    if not ctx.session_id:
+        return "当前没有活跃会话，无法更新计划状态。"
+    step_id = str(args.get("step_id") or "").strip()
+    if step_id and args.get("steps") is None:
+        res = plan_state.update_step(
+            ctx.session_id,
+            step_id,
+            status=args.get("status"),
+            note=args.get("note"),
+            run_id=ctx.run_id,
+        )
+    else:
+        res = plan_state.set_plan(
+            ctx.session_id,
+            steps=args.get("steps"),
+            focus=args.get("focus"),
+            run_id=ctx.run_id,
+        )
+    ctx.extra["plan_state_updated"] = res
+    if not res.get("active"):
+        return "任务步骤少于 3 步，计划状态机保持隐身（未激活，零额外上下文开销）。"
+    sm = res.get("summary") or {}
+    return (
+        f"已更新计划状态（完成 {sm.get('done', 0)}/{sm.get('total', 0)} · 当前焦点：{res.get('focus') or '按步骤推进'}）。"
+    )

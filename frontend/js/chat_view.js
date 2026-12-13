@@ -620,6 +620,7 @@ export class ChatController {
     subsessions: [],
     traces: [],
     streaming: null,
+    planState: null,
     pinnedSkills: [],
     activeSkills: [],
     userScrolledUp: false,
@@ -684,14 +685,21 @@ export class ChatController {
      this._saveLocalSessionState(sid);
     }
    }
+   const sLoc = this.getSession(sid);
+   const localPlan = this.getSessionPlanState(sid);
+   if (localPlan) {
+    st.planState = localPlan;
+    if (sLoc) sLoc.meta = { ...(sLoc.meta || {}), plan_state: localPlan };
+   }
    st._loaded = true;
    return;
   }
-  const [msgs, ctx, subs, logic] = await Promise.all([
+  const [msgs, ctx, subs, logic, planRes] = await Promise.all([
    api.get(`/api/chat/sessions/${sid}/messages`).catch(() => null),
    api.get(`/api/chat/sessions/${sid}/context`).catch(() => ({})),
    api.get(`/api/chat/sessions/${sid}/subsessions`).catch(() => []),
    api.get(`/api/chat/sessions/${sid}/logic-chain`).catch(() => null),
+   api.get(`/api/chat/sessions/${sid}/plan`).catch(() => null),
   ]);
   if (Array.isArray(msgs)) {
    st.messages = msgs;
@@ -704,6 +712,13 @@ export class ChatController {
   if (logic) {
    st.logicChain = logic;
    if (logic.context_usage) st.contextUsage = logic.context_usage;
+  }
+  if (planRes && typeof planRes === 'object') {
+   st.planState = planRes.active && Array.isArray(planRes.steps) && planRes.steps.length >= 3 ? planRes : null;
+   const sForPlan = this.getSession(sid);
+   if (sForPlan) {
+    sForPlan.meta = { ...(sForPlan.meta || {}), plan_state: st.planState };
+   }
   }
   if (!st.contextUsage) {
    const s = this.getSession(sid);
@@ -1722,6 +1737,210 @@ export class ChatController {
   };
  }
 
+ _stripPlanSummaryMarker(raw) {
+  return String(raw || '').replace(/\n?<!--kw_plan:\{[\s\S]*?\}-->/g, '').trim();
+ }
+
+ _decodePlanFromSummary(summaryText) {
+  const m = String(summaryText || '').match(/<!--kw_plan:(\{[\s\S]*?\})-->/);
+  if (!m) return null;
+  try {
+   const obj = JSON.parse(m[1]);
+   if (!obj || !Array.isArray(obj.s)) return null;
+   const codeMap = { p: 'pending', i: 'in_progress', d: 'done', k: 'skipped', f: 'failed' };
+   const steps = obj.s
+    .filter((row) => Array.isArray(row) && row.length >= 3 && String(row[1] || '').trim())
+    .slice(0, 12)
+    .map((row, idx) => ({
+     id: String(row[0] || `step_${idx + 1}`).slice(0, 24),
+     title: String(row[1] || '').trim().slice(0, 80),
+     status: codeMap[String(row[2] || 'p').toLowerCase()] || 'pending',
+     note: String(row[3] || '').trim().slice(0, 140),
+    }));
+   if (steps.length < 3) return null;
+   return {
+    version: Number(obj.v || 1),
+    active: true,
+    steps,
+    focus: String(obj.f || '').slice(0, 100),
+    collapsed: Boolean(obj.c),
+    updated: String(obj.u || ''),
+   };
+  } catch {
+   return null;
+  }
+ }
+
+ getSessionPlanState(sid) {
+  const s = this.getSession(sid);
+  const st = sid ? this.cache.get(sid) : null;
+  const raw =
+   (st?.planState && Array.isArray(st.planState.steps) && st.planState.steps.length >= 3 ? st.planState : null) ||
+   (s?.meta?.plan_state && Array.isArray(s.meta.plan_state.steps) && s.meta.plan_state.steps.length >= 3 ? s.meta.plan_state : null) ||
+   this._decodePlanFromSummary(s?.summary);
+  if (!raw || raw.active === false) return null;
+  const steps = (raw.steps || []).filter((x) => x && String(x.title || '').trim());
+  if (steps.length < 3) return null;
+  return {
+   ...raw,
+   active: true,
+   steps,
+   collapsed: Boolean(raw.collapsed),
+   focus: String(raw.focus || '').trim() || steps.find((x) => x.status === 'in_progress')?.title || steps.find((x) => x.status === 'pending')?.title || steps[0].title,
+  };
+ }
+
+ renderPlanStateBarHTML(sid) {
+  const plan = this.getSessionPlanState(sid);
+  if (!plan || !plan.active || !Array.isArray(plan.steps) || plan.steps.length < 3) return '';
+  const total = plan.steps.length;
+  const doneCnt = plan.steps.filter((x) => x.status === 'done').length;
+  const pct = Math.round((doneCnt / Math.max(1, total)) * 100);
+  const labels = { done: '已完成', in_progress: '进行中', pending: '待办', skipped: '已跳过', failed: '待排查' };
+  const rowsHTML = plan.steps
+   .map((step, idx) => {
+    const stCode = step.status || 'pending';
+    const isDone = stCode === 'done';
+    const isCur = stCode === 'in_progress';
+    const isFail = stCode === 'failed';
+    const markState = isDone ? 'done' : isCur ? 'running' : 'pending';
+    const numStr = String(idx + 1).padStart(2, '0');
+    const stateColor = isDone ? 'var(--ok)' : isCur ? 'var(--accent)' : isFail ? 'var(--danger)' : 'var(--ink-3)';
+    const rowBg = isCur
+     ? 'color-mix(in srgb, var(--accent-soft) 56%, transparent)'
+     : 'transparent';
+    const titleStyle = isDone
+     ? 'text-decoration:line-through;color:var(--ink-3);'
+     : isCur
+     ? 'font-weight:600;color:var(--ink);'
+     : 'color:var(--ink-2);';
+    const noteHTML = step.note
+     ? `<span style="font-size:12px;color:var(--ink-3);margin-left:6px;word-break:break-word">· ${esc(step.note)}</span>`
+     : '';
+    return `<button type="button" data-plan-step-item="${esc(step.id)}" data-plan-step-toggle="${esc(step.id)}" data-plan-sid="${esc(sid)}" data-step-status="${esc(stCode)}" title="点击切换该步骤状态（当前：${labels[stCode] || '待办'}）" style="display:flex;align-items:center;gap:8px;width:100%;max-width:100%;box-sizing:border-box;text-align:left;padding:7px 8px;min-height:36px;border:0;border-top:1px solid var(--line);border-radius:${isCur ? '6px' : '0'};background:${rowBg};cursor:pointer;font-size:13px;line-height:1.45;min-width:0">
+      <span style="flex:none;display:inline-flex;align-items:center">${renderStatusMark(markState, labels[stCode] || '待办')}</span>
+      <span class="mono" style="flex:none;font-size:12px;font-variant-numeric:tabular-nums;color:${isCur ? 'var(--accent)' : 'var(--ink-3)'}">${numStr}</span>
+      <span style="flex:1 1 auto;min-width:0;word-break:break-word;${titleStyle}">${esc(step.title)}${noteHTML}</span>
+      <span style="flex:none;white-space:nowrap;font-size:12px;color:${stateColor}">${labels[stCode] || '待办'}</span>
+     </button>`;
+   })
+   .join('');
+
+  return `<details class="chat-handoff-bar" data-plan-state-bar="${esc(sid)}" data-plan-steps="${total}" ${plan.collapsed ? '' : 'open'} style="padding:8px 14px;border-bottom:1px solid var(--line);background:color-mix(in srgb, var(--accent-soft) 22%, var(--bg-elev));max-width:100%;box-sizing:border-box">
+    <summary data-plan-toggle-summary="${esc(sid)}" style="cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;max-width:100%">
+     <span style="flex:none;font-size:12px;font-weight:600;color:var(--accent)">任务进度</span>
+     <span class="mono" data-plan-progress-badge="${esc(sid)}" style="flex:none;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--accent)">${doneCnt}/${total}</span>
+     <span data-plan-focus-text="${esc(sid)}" style="flex:1 1 120px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:var(--ink)">焦点：${esc(plan.focus)}</span>
+     <span data-plan-fold-label="${esc(sid)}" style="flex:none;white-space:nowrap;font-size:12px;color:var(--ink-3);margin-left:auto">${plan.collapsed ? '展开清单 ▸' : '收起清单 ▾'}</span>
+    </summary>
+    <div data-plan-step-list="${esc(sid)}" style="margin-top:8px;display:flex;flex-direction:column;max-width:100%;box-sizing:border-box">
+     <div style="height:2px;border-radius:6px;background:var(--line);overflow:hidden;margin-bottom:4px">
+      <div style="height:100%;width:${pct}%;background:var(--accent);transition:width 0.2s ease"></div>
+     </div>
+     ${rowsHTML}
+    </div>
+   </details>`;
+ }
+
+ _bindPlanStateBar(pane, sid) {
+  if (!pane || !sid) return;
+  const bar = pane.querySelector(`details[data-plan-state-bar="${CSS.escape(sid)}"]`);
+  if (!bar || bar.dataset.planBound === '1') return;
+  bar.dataset.planBound = '1';
+
+  bar.addEventListener('toggle', () => {
+   const isCollapsed = !bar.open;
+   const lbl = bar.querySelector('[data-plan-fold-label]');
+   if (lbl) lbl.textContent = isCollapsed ? '展开清单 ▸' : '收起清单 ▾';
+   const st = this.slotState(sid);
+   const s = this.getSession(sid);
+   const curPlan = this.getSessionPlanState(sid);
+   if (curPlan) {
+    const nextPlan = { ...curPlan, collapsed: isCollapsed };
+    st.planState = nextPlan;
+    if (s) s.meta = { ...(s.meta || {}), plan_state: nextPlan };
+   }
+   if (!String(sid).startsWith('local-') && !isMobileUnconfigured()) {
+    api.put(`/api/chat/sessions/${sid}/plan`, { collapsed: isCollapsed }).catch(() => null);
+   }
+  });
+
+  bar.querySelectorAll('[data-plan-step-toggle]').forEach((btn) => {
+   btn.addEventListener('click', async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const stepId = btn.dataset.planStepToggle;
+    const curStatus = btn.dataset.stepStatus || 'pending';
+    const nextStatus =
+     curStatus === 'in_progress'
+      ? 'done'
+      : curStatus === 'pending'
+      ? 'in_progress'
+      : curStatus === 'done'
+      ? 'pending'
+      : 'in_progress';
+    const st = this.slotState(sid);
+    const s = this.getSession(sid);
+    if (!String(sid).startsWith('local-') && !isMobileUnconfigured()) {
+     try {
+      const updated = await api.patch(`/api/chat/sessions/${sid}/plan/steps/${encodeURIComponent(stepId)}`, {
+       status: nextStatus,
+       auto_advance: true,
+      });
+      if (updated && typeof updated === 'object') {
+       st.planState = updated.active ? updated : null;
+       if (s) s.meta = { ...(s.meta || {}), plan_state: st.planState };
+       this._refreshPanePlanBar(sid);
+      }
+     } catch (err) {
+      toast(err.message || '更新步骤进度失败', '△');
+     }
+    } else {
+     const curPlan = this.getSessionPlanState(sid);
+     if (!curPlan) return;
+     const targetIdx = curPlan.steps.findIndex((x) => x.id === stepId);
+     const nextSteps = curPlan.steps.map((x) => (x.id === stepId ? { ...x, status: nextStatus } : { ...x }));
+     if ((nextStatus === 'done' || nextStatus === 'skipped') && !nextSteps.some((x) => x.status === 'in_progress')) {
+      const nxt =
+       (targetIdx >= 0 ? nextSteps.slice(targetIdx + 1).find((x) => x.status === 'pending') : null) ||
+       nextSteps.find((x) => x.status === 'pending');
+      if (nxt) nxt.status = 'in_progress';
+     }
+     const nextFocus = nextSteps.find((x) => x.status === 'in_progress')?.title || nextSteps.find((x) => x.status === 'pending')?.title || '全部步骤已完成';
+     const nextPlan = { ...curPlan, steps: nextSteps, focus: nextFocus };
+     st.planState = nextPlan;
+     if (s) s.meta = { ...(s.meta || {}), plan_state: nextPlan };
+     this._persistOfflineSessionsCache();
+     this._refreshPanePlanBar(sid);
+    }
+   });
+  });
+ }
+
+ _refreshPanePlanBar(sid) {
+  if (!this.root || !sid) return;
+  const pane = this.root.querySelector(`.chat-pane[data-pane-sid="${CSS.escape(sid)}"]`);
+  if (!pane) return;
+  const existing = pane.querySelector(`details[data-plan-state-bar="${CSS.escape(sid)}"]`);
+  const html = this.renderPlanStateBarHTML(sid);
+  if (!html) {
+   existing?.remove();
+   return;
+  }
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html.trim();
+  const nextEl = tpl.content.firstElementChild;
+  if (!nextEl) return;
+  if (existing) {
+   existing.replaceWith(nextEl);
+  } else {
+   const scrollEl = pane.querySelector('.messages-scroll');
+   if (scrollEl) pane.insertBefore(nextEl, scrollEl);
+   else pane.prepend(nextEl);
+  }
+  this._bindPlanStateBar(pane, sid);
+ }
+
  renderPaneHTML(sid, slotIdx) {
   const s = this.getSession(sid);
   if (!s) return `<div class="chat-pane"></div>`;
@@ -1826,7 +2045,7 @@ export class ChatController {
     }
 
     ${(() => {
-     const hDigest = String(s.meta?.branch_origin?.summary_digest || s.meta?.carried_summary || s.summary || '').trim();
+     const hDigest = this._stripPlanSummaryMarker(s.meta?.branch_origin?.summary_digest || s.meta?.carried_summary || s.summary || '');
      if (!hDigest || (!s.meta?.compact_fork && !s.meta?.logic_clarify_mode)) return '';
      const savedHint = s.meta?.handoff_saved_chars ? ` · 已省约 ${Math.round(Number(s.meta.handoff_saved_chars) / 100) / 10}k 字冗长原文` : '';
      return `<details class="chat-handoff-bar" data-handoff-bar="${sid}">
@@ -1834,6 +2053,7 @@ export class ChatController {
        <div class="chat-handoff-body">${esc(hDigest)}</div>
       </details>`;
     })()}
+    ${this.renderPlanStateBarHTML(sid)}
     <div class="messages-scroll" id="scroll-${slotIdx}">
      <div class="messages-inner" id="msgs-${slotIdx}"></div>
     </div>
@@ -3902,7 +4122,7 @@ export class ChatController {
     }
    } catch {}
   }
-  const hasLayer2Summary = Boolean(curS?.summary && String(curS.summary).trim());
+  const hasLayer2Summary = Boolean(this._stripPlanSummaryMarker(curS?.summary || ''));
   const carried = !hasLayer2Summary && curS?.meta?.carried_summary && !st._carriedInjected ? String(curS.meta.carried_summary).trim() : '';
   const uploads = st.pendingUploads || [];
   const images = uploads.filter((u) => u.kind === 'image' && u.data_url).map((u) => u.data_url);
@@ -4122,6 +4342,12 @@ export class ChatController {
      } else if (type === 'skills_active') {
       st.activeSkills = Array.isArray(ev.skills) ? ev.skills : [];
       this.syncSkillToolbarUI(sid, slotIdx);
+     } else if (type === 'plan_state') {
+      const nextPlan = ev.plan && ev.plan.active && Array.isArray(ev.plan.steps) && ev.plan.steps.length >= 3 ? ev.plan : null;
+      st.planState = nextPlan;
+      const sPlanObj = this.getSession(sid);
+      if (sPlanObj) sPlanObj.meta = { ...(sPlanObj.meta || {}), plan_state: nextPlan };
+      this._refreshPanePlanBar(sid);
      } else if (type === 'context') {
       st.context = ev.report;
       st.streaming.stageText = `知识包就绪 (${ev.report?.ms || 0} ms)`;
@@ -4293,8 +4519,9 @@ export class ChatController {
      const uMsgId = `local-u-${Date.now()}`;
      if (uIdx >= 0) st.messages[uIdx] = { ...st.messages[uIdx], id: uMsgId, created: new Date().toISOString() };
      const effortId = getRememberedModelEffort(activeModel, curSess?.settings || {});
+     const directSess = curSess ? { ...curSess, summary: this._stripPlanSummaryMarker(curSess.summary || '') } : curSess;
      const directRes = await streamDirectChatTurn({
-      session: curSess,
+      session: directSess,
       historyMessages: st.messages.slice(0, -1),
       userContent: payload.content || '',
       images: payload.images || [],
@@ -4365,8 +4592,9 @@ export class ChatController {
        const uMsgId = `local-u-${Date.now()}`;
        if (uIdx >= 0) st.messages[uIdx] = { ...st.messages[uIdx], id: uMsgId, created: new Date().toISOString() };
        const effortId = getRememberedModelEffort(fallbackDirect, curSess?.settings || {});
+       const fallbackSess = curSess ? { ...curSess, summary: this._stripPlanSummaryMarker(curSess.summary || '') } : curSess;
        const directRes = await streamDirectChatTurn({
-        session: curSess,
+        session: fallbackSess,
         historyMessages: st.messages.slice(0, -1),
         userContent: payload.content || '',
         images: payload.images || [],
@@ -4562,6 +4790,7 @@ export class ChatController {
    const s = this.getSession(sid);
    if (!s) return;
    const st = this.slotState(sid);
+   this._bindPlanStateBar(pane, sid);
 
    // 流式输出自由向上滚动检测：用户向上滚轮、触控上滑或拖动滚动条离开底部时立即解除自动贴底锁定
    const scrollEl = pane.querySelector(`#scroll-${slot}`);
