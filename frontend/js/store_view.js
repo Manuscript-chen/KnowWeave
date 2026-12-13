@@ -15,6 +15,7 @@ const KIND_LABELS = {
  'code-practice': '编程练习',
  notes: '开放讲义',
  worksheet: 'PDF 练习册',
+ reference: '文献参考箱',
  'link-only': '外部站点',
 };
 
@@ -23,6 +24,7 @@ const KIND_TONES = {
  'code-practice': 'ok',
  notes: '',
  worksheet: 'warn',
+ reference: 'accent',
  'link-only': '',
 };
 
@@ -81,9 +83,138 @@ export class StoreController {
   this._miniCloseTimer = 0;
   this._miniKeyHandler = null;
   this._miniResizeHandler = null;
+  this._upgradeStatus = null;
  }
 
- _evaluateImportResult(res, { unit = '道题', dest = '学习页题库', targetName = '' } = {}) {
+ _ensureScopedStyles() {
+  if (typeof document === 'undefined' || document.getElementById('kw-store-t12-styles')) return;
+  const st = document.createElement('style');
+  st.id = 'kw-store-t12-styles';
+  st.textContent = `
+   .kw-mini-store-panel {
+     width: 440px;
+     max-width: calc(100vw - 24px);
+   }
+   .kw-mini-store-head {
+     flex-wrap: nowrap !important;
+     align-items: center !important;
+     justify-content: space-between !important;
+     gap: 8px !important;
+     padding: 10px 12px 8px !important;
+   }
+   .kw-mini-store-head-left {
+     min-width: 0;
+     flex: 1 1 auto;
+     display: flex;
+     align-items: baseline;
+     gap: 8px;
+     overflow: hidden;
+     white-space: nowrap;
+   }
+   .kw-mini-store-head-right {
+     flex: 0 0 auto;
+     display: inline-flex;
+     align-items: center;
+     gap: 6px;
+     flex-wrap: nowrap;
+     position: relative;
+     z-index: 3;
+   }
+   .kw-mini-store-quickbar {
+     display: flex;
+     align-items: center;
+     gap: 5px;
+     padding: 6px 12px;
+     border-bottom: 1px solid var(--line);
+     background: var(--bg-subtle);
+     overflow-x: auto;
+     scrollbar-width: none;
+     flex: none;
+     white-space: nowrap;
+   }
+   .kw-mini-store-quickbar::-webkit-scrollbar {
+     display: none;
+   }
+   .kw-mini-store-quickbar .btn {
+     flex: 0 0 auto;
+     white-space: nowrap;
+     height: 26px;
+     padding: 0 8px;
+     font-size: 11.5px;
+   }
+   .kw-mini-store-toolbar .kw-store-tabs {
+     width: 100% !important;
+     display: grid !important;
+     grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
+     gap: 2px !important;
+     padding: 3px !important;
+     overflow: hidden !important;
+     box-sizing: border-box !important;
+   }
+   .kw-mini-store-toolbar .kw-store-tabs > button {
+     min-width: 0 !important;
+     padding: 5px 2px !important;
+     font-size: 11.5px !important;
+     line-height: 1.25 !important;
+     white-space: nowrap !important;
+     overflow: hidden !important;
+     text-overflow: ellipsis !important;
+     text-align: center !important;
+     justify-content: center !important;
+   }
+   .kw-mini-stage-chips {
+     display: flex;
+     flex-wrap: nowrap;
+     overflow-x: auto;
+     gap: 5px;
+     scrollbar-width: none;
+   }
+   .kw-mini-stage-chips::-webkit-scrollbar {
+     display: none;
+   }
+   .kw-store-card a.btn {
+     max-width: 100%;
+     white-space: nowrap;
+   }
+   @media (max-width: 860px) {
+     .kw-mini-store-panel {
+       width: auto !important;
+       max-width: none !important;
+       left: 10px !important;
+       right: 10px !important;
+     }
+     .kw-mini-store-head {
+       padding: 4px 10px 7px !important;
+     }
+     .kw-mini-store-head .icon-btn {
+       width: 34px !important;
+       height: 34px !important;
+       flex: 0 0 34px !important;
+     }
+     .kw-mini-store-toolbar {
+       padding: 7px 10px !important;
+       gap: 6px !important;
+     }
+     .kw-mini-store-toolbar .kw-store-tabs {
+       display: grid !important;
+       grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
+       flex-wrap: nowrap !important;
+       height: auto !important;
+       padding: 3px !important;
+       gap: 2px !important;
+     }
+     .kw-mini-store-toolbar .kw-store-tabs > button {
+       flex: none !important;
+       padding: 5px 1px !important;
+       font-size: 11px !important;
+       white-space: nowrap !important;
+     }
+   }
+  `;
+  document.head.appendChild(st);
+ }
+
+ _evaluateImportResult(res, { unit = '道题', dest = '练习题库', targetName = '' } = {}) {
   const imported = Math.max(0, Number(res?.imported ?? res?.added ?? 0));
   const skipped = Math.max(0, Number(res?.skipped ?? 0));
   const failed = Math.max(0, Number(res?.failed ?? 0));
@@ -258,14 +389,24 @@ export class StoreController {
    const res = await api.get(`/api/store/catalog?${qs.toString()}`);
    if (seq !== this._reqSeq) return;
    if (this.tab === 'docs' && Array.isArray(res?.items)) {
-    res.items = res.items.filter((x) => x.kind === 'notes' || x.kind === 'worksheet');
+    res.items = res.items.filter((x) => x.kind === 'notes' || x.kind === 'worksheet' || x.kind === 'reference');
     res.filtered_count = res.items.length;
    }
    this.data = res;
+   if (!preserveShell) {
+    api.get('/api/store/packs/upgrade-status').then((upSt) => {
+     this._upgradeStatus = upSt || null;
+     const bh = this.root?.querySelector('#storeBannersHost');
+     if (bh && this.data && (upSt?.pending_upgrades || []).length) {
+      bh.innerHTML = this._buildBannersHTML(this.data);
+      this._bindUpgradeBannerEvents();
+     }
+    }).catch(() => {});
+   }
   } catch (err) {
    if (seq !== this._reqSeq) return;
    this.data = {
-    error: err?.message || '暂时打不开资料广场目录，看看本地后台有没有运行，或刷新再试',
+    error: err?.message || '暂时打不开资料商城目录，看看本地后台有没有运行，或刷新再试',
     items: [],
     facets: {},
     stats: {},
@@ -294,12 +435,23 @@ export class StoreController {
  }
 
  _buildBannersHTML(d) {
+  const pendingUp = Array.isArray(this._upgradeStatus?.pending_upgrades) ? this._upgradeStatus.pending_upgrades : [];
   return `
    ${
     d.error
      ? `<div class="card" style="padding:14px 16px;border-color:var(--warn);margin-bottom:12px">
          <div style="font-size:13px;color:var(--warn)">${esc(d.error)}</div>
-         <div class="tiny" style="margin-top:4px">如果后台刚启动或还没连上，稍等一下刷新就能看到完整资料广场。</div>
+         <div class="tiny" style="margin-top:4px">如果后台刚启动或还没连上，稍等一下刷新就能看到完整资料商城。</div>
+        </div>`
+     : ''
+   }
+   ${
+    pendingUp.length
+     ? `<div class="card" style="padding:10px 14px;margin-bottom:10px;border-color:var(--accent);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+         <div style="font-size:12.5px;line-height:1.5">
+          检测到 <b>${pendingUp.length}</b> 个旧版长篇合集资料包待按小节安全拆卡（保留代码围栏、SPDX 署名及已有概念与复习关联）。
+         </div>
+         <button type="button" class="btn sm primary" id="btnUpgradeLegacySplit">安全拆卡升级</button>
         </div>`
      : ''
    }
@@ -311,6 +463,25 @@ export class StoreController {
      : ''
    }
   `;
+ }
+
+ _bindUpgradeBannerEvents() {
+  const btn = this.root?.querySelector('#btnUpgradeLegacySplit');
+  if (!btn) return;
+  btn.onclick = async () => {
+   btn.disabled = true;
+   btn.textContent = '正在安全拆卡…';
+   try {
+    const res = await api.post('/api/store/packs/upgrade-split', {});
+    this._upgradeStatus = { pending_upgrades: [], upgraded_packs: res?.upgraded_packs || [] };
+    toast(`已完成旧包版本化拆卡（新增 ${res?.cards_created || 0} 张小节卡，原有学习关联完整保留）`, '✓', 4200);
+    await this.loadCatalog();
+   } catch (err) {
+    btn.disabled = false;
+    btn.textContent = '安全拆卡升级';
+    toast(err?.message || '拆卡升级失败', '✕');
+   }
+  };
  }
 
  _buildResultsAreaHTML(d) {
@@ -373,6 +544,7 @@ export class StoreController {
 
  render() {
   if (!this.root) return;
+  this._ensureScopedStyles();
   const d = this.data;
   const isMob = this._isMob();
 
@@ -508,10 +680,12 @@ export class StoreController {
         <span id="storeHeadBadges" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">${this._buildHeadBadgesHTML(d, items, stats)}</span>
        </div>
        <div class="tiny" style="margin-top:5px;line-height:1.55">
-        ${esc(t('store.subtitle'))}
+        ${esc(t('store.subtitle').includes('覆盖高中、大学') ? '收录幼儿园至考研竞赛全学段离线种子、开源题库讲义与基础文献参考箱，一键下载导入并完整保留许可证与署名。' : t('store.subtitle'))}
        </div>
       </div>
       <div class="kw-store-head-acts">
+       <button type="button" class="btn sm ghost" id="btnOpenMiniStore" title="打开紧凑悬浮小窗快速浏览与下载">紧凑小窗</button>
+       <button type="button" class="btn sm" id="btnOpenPublicExtract" title="从免登录公开教育网页或公开 PDF 合法抽题送入草稿箱">公开网页/PDF 抽题</button>
        <button type="button" class="btn sm" id="btnOpenSelectPicker" title="跨包按学科、难度、题型挑题合成一份题库">${esc(t('store.pick_questions'))}</button>
        <button type="button" class="btn sm primary" id="btnOpenUserImport">${esc(t('store.import_mine'))}</button>
        <button type="button" class="btn sm ghost" id="btnOpenRemoteCfg" title="配置远程目录索引 JSON 地址以扩展商城">${esc(t('store.remote_cfg'))}${(d.remote_indexes || []).length ? ` (${d.remote_indexes.length})` : ''}</button>
@@ -571,14 +745,17 @@ export class StoreController {
  _renderCardHTML(it) {
   const isLink = it.kind === 'link-only' || it.delivery === 'link-only';
   const isQuiz = it.kind === 'quiz' || it.kind === 'code-practice';
+  const canTranslate = !isLink && (it.delivery === 'builtin-seed' || it.delivery === 'builtin-app' || it.installed);
   const busy = this.busyPackIds.has(it.id);
   const countTxt = isQuiz
    ? it.question_count
      ? `${it.question_count} 题`
      : '远程题库'
-   : it.kind === 'notes' || it.kind === 'worksheet'
+   : it.kind === 'notes' || it.kind === 'worksheet' || it.kind === 'reference'
    ? it.doc_count
      ? `${it.doc_count} 篇`
+     : isLink
+     ? '文献直达'
      : '开放资料'
    : '外部站点';
   const sizeTxt = fmtSize(it.size_bytes);
@@ -614,7 +791,8 @@ export class StoreController {
 
    <div class="kw-sc-acts">
     <button type="button" class="btn sm ghost" data-open-detail="${esc(it.id)}">${esc(t('btn.details'))}</button>
-    <div style="display:flex;gap:6px;align-items:center;margin-left:auto">
+    ${canTranslate ? `<button type="button" class="btn sm ghost" data-translate-pack="${esc(it.id)}" title="支持跟随偏好语言或任意自定义目标语言翻译">多语翻译</button>` : ''}
+    <div style="display:flex;gap:6px;align-items:center;margin-left:auto;flex-wrap:wrap">
      ${
       isLink
        ? `<a class="btn sm primary" href="${esc(it.source_url || '#')}" target="_blank" rel="noopener noreferrer">${esc(t('btn.visit_site'))}</a>`
@@ -644,6 +822,10 @@ export class StoreController {
 
   scope.querySelectorAll('[data-open-detail]').forEach((el) => {
    el.onclick = () => this.openPackDetailModal(el.dataset.openDetail);
+  });
+
+  scope.querySelectorAll('[data-translate-pack]').forEach((el) => {
+   el.onclick = () => this.openTranslatePackModal(el.dataset.translatePack);
   });
 
   scope.querySelectorAll('[data-install-pack]').forEach((btn) => {
@@ -775,7 +957,7 @@ export class StoreController {
    panel.style.removeProperty('max-height');
    return;
   }
-  const w = 368;
+  const w = Math.min(440, Math.max(320, vw - 24));
   const anchor = this._miniAnchorEl && document.body.contains(this._miniAnchorEl) ? this._miniAnchorEl : document.getElementById('btnLearnOpenStore');
   let top = 58;
   let left = vw - w - 16;
@@ -842,9 +1024,10 @@ export class StoreController {
   </span>`;
  }
 
- _miniKindIconHTML(kind) {
+ _miniKindIconHTML(kind, isLink = false) {
   if (kind === 'code-practice') return ICONS.code || '';
   if (kind === 'notes' || kind === 'worksheet') return ICONS.navNotes || '';
+  if (kind === 'reference') return isLink ? (ICONS.link || '') : (ICONS.navNotes || '');
   if (kind === 'link-only') return ICONS.link || '';
   return ICONS.modeQuiz || ICONS.navLearn || '';
  }
@@ -861,9 +1044,11 @@ export class StoreController {
    ? it.question_count
      ? `${it.question_count} 题`
      : '远程题库'
-   : it.kind === 'notes' || it.kind === 'worksheet'
+   : it.kind === 'notes' || it.kind === 'worksheet' || it.kind === 'reference'
    ? it.doc_count
      ? `${it.doc_count} 篇`
+     : isLink
+     ? '文献直达'
      : '开放资料'
    : '外链';
   const sizeTxt = fmtSize(it.size_bytes);
@@ -878,7 +1063,7 @@ export class StoreController {
 
   return `<div class="kw-ms-row ${isExp ? 'is-expanded' : ''} ${hasValidInstall ? 'is-installed' : ''}" data-pack-id="${esc(it.id)}" data-row-idx="${idx}" ${enterAttr}>
    <button type="button" class="kw-ms-row-btn" aria-expanded="${isExp ? 'true' : 'false'}" data-ms-toggle="${esc(it.id)}">
-    <span class="kw-ms-ico" aria-hidden="true">${this._miniKindIconHTML(it.kind)}</span>
+    <span class="kw-ms-ico" aria-hidden="true">${this._miniKindIconHTML(it.kind, isLink)}</span>
     <span class="kw-ms-main">
      <span class="kw-ms-title">${esc(it.title)}</span>
      <span class="kw-ms-meta">${esc(KIND_LABELS[it.kind] || it.kind)} · <span class="kw-num">${esc(countTxt)}</span>${originTxt ? ` · ${esc(originTxt)}` : ''}</span>
@@ -950,45 +1135,95 @@ export class StoreController {
   return host;
  }
 
+ _miniTabLabels(installedCount = 0) {
+  const isZh = t('store.tab_all') === '全部';
+  if (isZh) {
+   return {
+    all: '全部',
+    quiz: '题库',
+    'code-practice': '编程',
+    docs: '讲义',
+    'link-only': '外链',
+    installed: `已下(${installedCount})`,
+   };
+  }
+  return {
+   all: t('store.tab_all'),
+   quiz: t('store.tab_quiz'),
+   'code-practice': t('store.tab_code'),
+   docs: t('store.tab_docs'),
+   'link-only': t('store.tab_links'),
+   installed: `${t('store.tab_installed')}(${installedCount})`,
+  };
+ }
+
+ _renderMiniStageChips(stageHost, stages) {
+  if (!stageHost) return;
+  if (!stages.length) {
+   stageHost.style.display = 'none';
+   return;
+  }
+  stageHost.style.display = '';
+  stageHost.innerHTML = `
+   <button type="button" class="kw-sf-chip ${!this.filters.stage ? 'on' : ''}" data-ms-stage="">全学段</button>
+   ${stages.map((st) => `<button type="button" class="kw-sf-chip ${this.filters.stage === st ? 'on' : ''}" data-ms-stage="${esc(st)}">${esc(st)}</button>`).join('')}
+  `;
+  stageHost.querySelectorAll('[data-ms-stage]').forEach((btn) => {
+   btn.onclick = () => {
+    const v = btn.dataset.msStage || '';
+    this.filters.stage = this.filters.stage === v ? '' : v;
+    this.loadCatalog({ preserveShell: true });
+   };
+  });
+ }
+
  _renderMiniShell() {
+  this._ensureScopedStyles();
   const host = this._ensureMiniHost();
   const d = this.data || { items: [], facets: {}, stats: {} };
+  const stages = d.facets?.stages || [];
   const subjects = d.facets?.subjects || [];
+  const tabLbls = this._miniTabLabels(d.installed_count || 0);
   host.innerHTML = `
    <div class="kw-mini-store-backdrop" id="miniStoreBackdrop"></div>
-   <aside class="kw-mini-store-panel" id="miniStorePanel" role="dialog" aria-label="资料小窗">
+   <aside class="kw-mini-store-panel" id="miniStorePanel" role="dialog" aria-label="${esc(t('store.title'))}">
     <div class="kw-mini-store-handle" id="miniStoreHandle"><span class="handle-bar"></span></div>
     <div class="kw-mini-store-head">
-     <div style="min-width:0;flex:1;display:flex;align-items:baseline;gap:8px">
-      <b style="font-size:14px">资料</b>
+     <div class="kw-mini-store-head-left">
+      <b style="font-size:14px">${esc(t('store.title'))}</b>
       <span class="tiny kw-num" id="miniStoreCountTxt">${(d.items || []).length ? `${(d.items || []).length} 项` : ''}</span>
      </div>
-     <div style="display:flex;align-items:center;gap:4px;flex:none;flex-wrap:wrap">
-      <button type="button" class="btn sm ghost" id="btnMiniStoreSelect" title="跨包按学科/题型/难度挑题">${esc(t('store.pick_questions'))}</button>
-      <button type="button" class="btn sm ghost" id="btnMiniStoreRemote" title="配置远程题库目录地址">${esc(t('store.remote_cfg'))}</button>
-      <button type="button" class="btn sm ghost" id="btnMiniStoreUserImp" title="导入本地题库或讲义">${esc(t('learn.import_q'))}</button>
-      <button type="button" class="btn sm ghost" id="btnMiniStoreFull" title="展开完整资料广场（支持多维筛选）">完整 ↗</button>
+     <div class="kw-mini-store-head-right">
+      <button type="button" class="btn sm ghost" id="btnMiniStoreFull" title="展开完整资料商城（支持全学段与多维筛选）">完整 ↗</button>
       <button type="button" class="icon-btn" id="btnMiniStoreClose" aria-label="关闭资料小窗" title="关闭 (Esc)">${ICONS.close || '✕'}</button>
      </div>
     </div>
 
+    <div class="kw-mini-store-quickbar">
+     <button type="button" class="btn sm ghost" id="btnMiniStoreExtract" title="免登录公开网页或公开 PDF 抽题入草稿箱">网页/PDF抽题</button>
+     <button type="button" class="btn sm ghost" id="btnMiniStoreSelect" title="跨包按学科/题型/难度挑题">${esc(t('store.pick_questions'))}</button>
+     <button type="button" class="btn sm ghost" id="btnMiniStoreUserImp" title="导入本地题库或讲义">${esc(t('learn.import_q'))}</button>
+     <button type="button" class="btn sm ghost" id="btnMiniStoreRemote" title="配置远程目录地址">${esc(t('store.remote_cfg'))}</button>
+    </div>
+
     <div class="kw-mini-store-toolbar">
-     <div class="seg kw-store-tabs" id="miniStoreTabSeg">
-      <button type="button" data-mst="all" class="${this.tab === 'all' ? 'on' : ''}">${esc(t('store.tab_all'))}</button>
-      <button type="button" data-mst="quiz" class="${this.tab === 'quiz' ? 'on' : ''}">${esc(t('store.tab_quiz'))}</button>
-      <button type="button" data-mst="code-practice" class="${this.tab === 'code-practice' ? 'on' : ''}">${esc(t('store.tab_code'))}</button>
-      <button type="button" data-mst="docs" class="${this.tab === 'docs' ? 'on' : ''}">${esc(t('store.tab_docs'))}</button>
-      <button type="button" data-mst="link-only" class="${this.tab === 'link-only' ? 'on' : ''}">${esc(t('store.tab_links'))}</button>
-      <button type="button" data-mst="installed" class="${this.tab === 'installed' ? 'on' : ''}">${esc(t('store.tab_installed'))} (${d.installed_count || 0})</button>
+     <div class="seg kw-store-tabs" id="miniStoreTabSeg" role="tablist">
+      <button type="button" data-mst="all" class="${this.tab === 'all' ? 'on' : ''}">${esc(tabLbls.all)}</button>
+      <button type="button" data-mst="quiz" class="${this.tab === 'quiz' ? 'on' : ''}">${esc(tabLbls.quiz)}</button>
+      <button type="button" data-mst="code-practice" class="${this.tab === 'code-practice' ? 'on' : ''}">${esc(tabLbls['code-practice'])}</button>
+      <button type="button" data-mst="docs" class="${this.tab === 'docs' ? 'on' : ''}">${esc(tabLbls.docs)}</button>
+      <button type="button" data-mst="link-only" class="${this.tab === 'link-only' ? 'on' : ''}">${esc(tabLbls['link-only'])}</button>
+      <button type="button" data-mst="installed" class="${this.tab === 'installed' ? 'on' : ''}">${esc(tabLbls.installed)}</button>
      </div>
      <div class="kw-mini-store-search">
-      <input class="input" id="miniStoreSearchInp" value="${esc(this.filters.q)}" placeholder="搜题库、学科或讲义…" autocomplete="off">
-      ${this.filters.q || this.filters.subject ? `<button type="button" class="btn sm ghost" id="btnMiniStoreReset">重置</button>` : ''}
+      <input class="input" id="miniStoreSearchInp" value="${esc(this.filters.q)}" placeholder="搜全学段题库、文献参考箱或讲义…" autocomplete="off">
+      ${this.filters.q || this.filters.subject || this.filters.stage ? `<button type="button" class="btn sm ghost" id="btnMiniStoreReset">重置</button>` : ''}
      </div>
+     <div class="kw-sf-chips kw-mini-stage-chips" id="miniStoreStageChips" style="display:none"></div>
      ${
       subjects.length
        ? `<div class="kw-sf-chips kw-mini-subj-chips" id="miniStoreSubjChips">
-          <button type="button" class="kw-sf-chip ${!this.filters.subject ? 'on' : ''}" data-ms-subj="">全部</button>
+          <button type="button" class="kw-sf-chip ${!this.filters.subject ? 'on' : ''}" data-ms-subj="">全部学科</button>
           ${subjects.map((sb) => `<button type="button" class="kw-sf-chip ${this.filters.subject === sb ? 'on' : ''}" data-ms-subj="${esc(sb)}">${esc(sb)}</button>`).join('')}
          </div>`
        : `<div class="kw-sf-chips kw-mini-subj-chips" id="miniStoreSubjChips" style="display:none"></div>`
@@ -1002,6 +1237,7 @@ export class StoreController {
     </div>
    </aside>
   `;
+  this._renderMiniStageChips(host.querySelector('#miniStoreStageChips'), stages);
   if (this.data?.items?.length) this._miniHasEntered = true;
   this._bindMiniShellEvents();
  }
@@ -1032,17 +1268,19 @@ export class StoreController {
   const cntTxt = host.querySelector('#miniStoreCountTxt');
   if (cntTxt) cntTxt.textContent = (d.items || []).length ? `${(d.items || []).length} 项` : '';
   const instBtn = host.querySelector('#miniStoreTabSeg [data-mst="installed"]');
-  if (instBtn) instBtn.textContent = `已下 (${d.installed_count || 0})`;
+  const tabLbls = this._miniTabLabels(d.installed_count || 0);
+  if (instBtn) instBtn.textContent = tabLbls.installed;
   host.querySelectorAll('#miniStoreTabSeg [data-mst]').forEach((b) => {
    b.classList.toggle('on', b.dataset.mst === this.tab);
   });
+  this._renderMiniStageChips(host.querySelector('#miniStoreStageChips'), d.facets?.stages || []);
   const subjHost = host.querySelector('#miniStoreSubjChips');
   const subjects = d.facets?.subjects || [];
   if (subjHost) {
    if (subjects.length) {
     subjHost.style.display = '';
     subjHost.innerHTML = `
-     <button type="button" class="kw-sf-chip ${!this.filters.subject ? 'on' : ''}" data-ms-subj="">全部</button>
+     <button type="button" class="kw-sf-chip ${!this.filters.subject ? 'on' : ''}" data-ms-subj="">全部学科</button>
      ${subjects.map((sb) => `<button type="button" class="kw-sf-chip ${this.filters.subject === sb ? 'on' : ''}" data-ms-subj="${esc(sb)}">${esc(sb)}</button>`).join('')}
     `;
     subjHost.querySelectorAll('[data-ms-subj]').forEach((btn) => {
@@ -1119,6 +1357,9 @@ export class StoreController {
   if (!host) return;
   host.querySelector('#miniStoreBackdrop')?.addEventListener('click', () => this.closeMiniWindow());
   host.querySelector('#btnMiniStoreClose')?.addEventListener('click', () => this.closeMiniWindow());
+  host.querySelector('#btnMiniStoreExtract')?.addEventListener('click', () => {
+   this.openPublicExtractModal();
+  });
   host.querySelector('#btnMiniStoreSelect')?.addEventListener('click', () => {
    this.openSelectModal();
   });
@@ -1291,9 +1532,14 @@ export class StoreController {
 
   this.root.querySelector('#btnResetStoreFilters')?.addEventListener('click', () => this._resetStoreFilters());
 
+  this.root.querySelector('#btnOpenMiniStore')?.addEventListener('click', (e) => {
+   this.openMiniWindow({ initialTab: this.tab || 'all', anchorEl: e.currentTarget });
+  });
+  this.root.querySelector('#btnOpenPublicExtract')?.addEventListener('click', () => this.openPublicExtractModal());
   this.root.querySelector('#btnOpenSelectPicker')?.addEventListener('click', () => this.openSelectModal());
   this.root.querySelector('#btnOpenUserImport')?.addEventListener('click', () => this.openUserImportModal());
   this.root.querySelector('#btnOpenRemoteCfg')?.addEventListener('click', () => this.openRemoteConfigModal());
+  this._bindUpgradeBannerEvents();
 
   this._bindResultCardEvents(this.root.querySelector('#storeResultsHost') || this.root);
  }
@@ -1306,7 +1552,7 @@ export class StoreController {
   try {
    const res = await api.post(`/api/store/packs/${encodeURIComponent(packId)}/install`, {});
    const unit = res.target_type === 'kb' ? '篇资料' : '道题';
-   const dest = res.target_type === 'kb' ? '工坊知识库' : '学习页题库';
+   const dest = res.target_type === 'kb' ? '参考资料库' : '练习题库';
    const outcome = this._evaluateImportResult(res, {
     unit,
     dest,
@@ -1326,7 +1572,7 @@ export class StoreController {
  openRemoveConfirmModal(packId) {
   const item = (this.data?.items || []).find((x) => x.id === packId);
   const title = item?.title || packId;
-  const isKb = item?.installed_info?.target_type === 'kb' || item?.kind === 'notes' || item?.kind === 'worksheet';
+  const isKb = item?.installed_info?.target_type === 'kb' || item?.kind === 'notes' || item?.kind === 'worksheet' || item?.kind === 'reference';
   openModal({
    title: `移除已下载内容 · ${esc(title.slice(0, 26))}`,
    width: 460,
@@ -1445,16 +1691,21 @@ export class StoreController {
     </div>`,
    footHTML: `
     <button type="button" class="btn" id="btnDetClose">关闭</button>
+    ${!isLink && (detail.delivery === 'builtin-seed' || detail.delivery === 'builtin-app' || detail.installed) ? `<button type="button" class="btn" id="btnDetTranslate">多语翻译预览</button>` : ''}
     ${
      isLink
       ? `<a class="btn primary" href="${esc(detail.source_url || '#')}" target="_blank" rel="noopener noreferrer">前往原站浏览 ↗</a>`
       : detail.installed
       ? `<button type="button" class="btn danger ghost" id="btnDetRemove">移除已导入内容</button>
-         <button type="button" class="btn primary" id="btnDetJump">${isQuiz ? '前往学习页刷题 →' : '前往工坊知识库 →'}</button>`
-      : `<button type="button" class="btn primary" id="btnDetInstall">${isQuiz ? '一键下载导入题库' : '一键下载导入知识库'}</button>`
+         <button type="button" class="btn primary" id="btnDetJump">${isQuiz ? '前往练习题库 →' : '前往参考资料库 →'}</button>`
+      : `<button type="button" class="btn primary" id="btnDetInstall">${isQuiz ? '一键下载导入题库' : '一键下载导入参考资料库'}</button>`
     }`,
    onMount: (mRoot, close) => {
     mRoot.querySelector('#btnDetClose').onclick = close;
+    mRoot.querySelector('#btnDetTranslate')?.addEventListener('click', () => {
+     close();
+     this.openTranslatePackModal(packId, detail.title);
+    });
     mRoot.querySelector('#btnDetInstall')?.addEventListener('click', async () => {
      const btn = mRoot.querySelector('#btnDetInstall');
      if (btn) {
@@ -1715,7 +1966,7 @@ export class StoreController {
        });
        const outcome = this._evaluateImportResult(res, {
         unit: '道题',
-        dest: '学习页题库',
+        dest: '练习题库',
         targetName: res.set_name || '',
        });
        const colorVar = outcome.tone === 'ok' ? 'var(--ok)' : outcome.tone === 'err' ? 'var(--err)' : 'var(--warn)';
@@ -1740,7 +1991,7 @@ export class StoreController {
        const res = await api.upload('/api/store/import/documents', fd);
        const outcome = this._evaluateImportResult(res, {
         unit: '篇资料',
-        dest: '工坊知识库',
+        dest: '参考资料库',
         targetName: res.kb_name || '',
        });
        const colorVar = outcome.tone === 'ok' ? 'var(--ok)' : outcome.tone === 'err' ? 'var(--err)' : 'var(--warn)';
@@ -1799,6 +2050,347 @@ export class StoreController {
       await this.loadCatalog();
      } catch (err) {
       toast(err?.message || '保存失败', '✕');
+     }
+    };
+   },
+  });
+ }
+
+ openPublicExtractModal() {
+  const facets = this.data?.facets || {};
+  const stages = facets.stages?.length ? facets.stages : ['幼儿园', '小学', '初中', '高中', '大学', '考研', '竞赛'];
+  const subjects = facets.subjects?.length ? facets.subjects : ['数学', '物理', '数据结构与算法', '数字电路', '英语与外语'];
+  let mode = 'web';
+  openModal({
+   title: '免登录公开网页 / 公开 PDF 抽题（先入草稿箱）',
+   width: 620,
+   bodyHTML: `
+    <div style="display:grid;gap:12px">
+     <div class="tiny" style="padding:9px 11px;border-radius:10px;background:var(--bg-subtle);line-height:1.6">
+      仅支持免登录公开教育网页与公开许可试卷/练习册 PDF，严禁绕过登录、验证码或付费墙；所有抽取题目 100% 先暂存至「练习 → 草稿箱」，经你核对确认后再进入正式题库。
+     </div>
+     <div class="seg" id="extModeSeg">
+      <button type="button" data-extm="web" class="on">免登录公开网页</button>
+      <button type="button" data-extm="pdf">公开试卷 / 练习册 PDF</button>
+     </div>
+
+     <div id="extWebPane" style="display:grid;gap:9px">
+      <div class="m-field">
+       <label>公开教育网页链接（HTTPS）</label>
+       <input class="input" id="extWebUrl" placeholder="https://example.org/open-physics-quiz.html" autocomplete="off">
+      </div>
+     </div>
+
+     <div id="extPdfPane" style="display:none;gap:9px">
+      <div class="m-field">
+       <label>选择公开许可 PDF 试卷或练习册（上限 32MB）</label>
+       <input type="file" id="extPdfFile" accept=".pdf,application/pdf">
+      </div>
+     </div>
+
+     <div class="grid-2" style="gap:10px">
+      <div class="m-field">
+       <label>来源标题（选填）</label>
+       <input class="input" id="extTitle" placeholder="留空则自动识别网页标题或文件名">
+      </div>
+      <div class="m-field">
+       <label>最大抽取题数（1–30）</label>
+       <input class="input mono" type="number" id="extMaxItems" value="8" min="1" max="30">
+      </div>
+      <div class="m-field">
+       <label>归属学段</label>
+       <select class="input" id="extStage">
+        <option value="">不限学段</option>
+        ${stages.map((st) => `<option value="${esc(st)}">${esc(st)}</option>`).join('')}
+       </select>
+      </div>
+      <div class="m-field">
+       <label>归属学科</label>
+       <select class="input" id="extSubject">
+        <option value="">不限学科</option>
+        ${subjects.map((sb) => `<option value="${esc(sb)}">${esc(sb)}</option>`).join('')}
+       </select>
+      </div>
+     </div>
+
+     <label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer">
+      <input type="checkbox" id="extCardsChk">
+      <span>同时生成待确认复习闪卡草稿</span>
+     </label>
+
+     <div id="extResultBox" class="tiny"></div>
+    </div>`,
+   footHTML: `
+    <button type="button" class="btn" id="btnExtCancel">关闭</button>
+    <button type="button" class="btn primary" id="btnExtRun">抽取并送入草稿箱 →</button>`,
+   onMount: (mRoot, close) => {
+    enhanceSelects(mRoot);
+    const webPane = mRoot.querySelector('#extWebPane');
+    const pdfPane = mRoot.querySelector('#extPdfPane');
+    const resBox = mRoot.querySelector('#extResultBox');
+    mRoot.querySelector('#extModeSeg').onclick = (e) => {
+     const b = e.target.closest('[data-extm]');
+     if (!b) return;
+     mode = b.dataset.extm;
+     mRoot.querySelectorAll('#extModeSeg button').forEach((x) => x.classList.toggle('on', x === b));
+     webPane.style.display = mode === 'web' ? 'grid' : 'none';
+     pdfPane.style.display = mode === 'pdf' ? 'grid' : 'none';
+     resBox.innerHTML = '';
+    };
+    mRoot.querySelector('#btnExtCancel').onclick = close;
+    mRoot.querySelector('#btnExtRun').onclick = async () => {
+     const btn = mRoot.querySelector('#btnExtRun');
+     btn.disabled = true;
+     resBox.textContent = '正在合规抽取并暂存至草稿箱…';
+     try {
+      const title = mRoot.querySelector('#extTitle').value.trim();
+      const stage = mRoot.querySelector('#extStage').value;
+      const subject = mRoot.querySelector('#extSubject').value;
+      const maxItems = Math.max(1, Math.min(30, Number(mRoot.querySelector('#extMaxItems').value || 8)));
+      const extractCards = Boolean(mRoot.querySelector('#extCardsChk').checked);
+      let res;
+      if (mode === 'web') {
+       const url = mRoot.querySelector('#extWebUrl').value.trim();
+       if (!url) throw new Error('请输入公开教育网页链接');
+       res = await api.post('/api/store/extract/public-web', {
+        url,
+        title,
+        stage,
+        subject,
+        max_items: maxItems,
+        extract_cards: extractCards,
+       });
+      } else {
+       const f = mRoot.querySelector('#extPdfFile').files?.[0];
+       if (!f) throw new Error('请先选择一个公开 PDF 文件');
+       const fd = new FormData();
+       fd.append('file', f);
+       fd.append('title', title);
+       fd.append('stage', stage);
+       fd.append('subject', subject);
+       fd.append('max_items', String(maxItems));
+       fd.append('extract_cards', extractCards ? 'true' : 'false');
+       res = await api.upload('/api/store/extract/public-pdf', fd);
+      }
+      const n = Number(res?.drafts_created || 0);
+      resBox.innerHTML = `
+       <div style="padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--ok);display:grid;gap:7px">
+        <div style="color:var(--ok);font-weight:600">已暂存 ${n} 条待审核草稿（正式题库写入 0 条）</div>
+        <div class="tiny">来源：${esc(res?.title || res?.source_ref || '')} · 请前往「练习 → 草稿箱」核对题干与答案后确认入库。</div>
+        <div><button type="button" class="btn sm primary" id="btnExtGoDrafts">前往草稿箱核对确认 →</button></div>
+       </div>`;
+      resBox.querySelector('#btnExtGoDrafts')?.addEventListener('click', () => {
+       close();
+       this.closeMiniWindow();
+       if (this.app.learn) this.app.learn.tab = 'drafts';
+       this.app.switchView('learn', 'drafts');
+      });
+      toast(`已抽取 ${n} 条暂存草稿，请前往草稿箱核对`, '✓', 4000);
+     } catch (err) {
+      resBox.innerHTML = `<div style="padding:8px 10px;border-radius:9px;border:1px solid var(--err);color:var(--err)">${esc(err?.message || '抽取失败')}</div>`;
+     } finally {
+      btn.disabled = false;
+     }
+    };
+   },
+  });
+ }
+
+ openTranslatePackModal(packId, packTitle = '') {
+  const item = (this.data?.items || []).find((x) => x.id === packId);
+  const title = packTitle || item?.title || packId;
+  const cleanTitle = String(title).length > 30 ? `${String(title).slice(0, 30).replace(/[（([\s:：-]+$/, '')}…` : String(title);
+  openModal({
+   title: `多语翻译 · ${esc(cleanTitle)}`,
+   width: 680,
+   bodyHTML: `
+    <div style="display:grid;gap:12px" id="kwPackTranslateModalBody">
+     <div class="tiny" style="padding:8px 10px;border-radius:10px;background:var(--bg-subtle);line-height:1.55">
+      支持默认跟随界面偏好语言，或任意自定义目标语言（如法语、德语、西班牙语、pt-BR、Esperanto 等）。仅缓存真实在线模型译文，绝不缓存离线/异常回退；单次未缓存超过 5 项时将先弹出预估额度确认并接入预算双轨闸门。
+     </div>
+     <div class="grid-2" style="gap:10px">
+      <div class="m-field">
+       <label>预设目标语言</label>
+       <select class="input" id="trLangPreset">
+        <option value="">跟随当前界面偏好语言</option>
+        <option value="zh-CN">简体中文 (zh-CN)</option>
+        <option value="en">English (en)</option>
+        <option value="ja">日本語 (ja)</option>
+        <option value="fr">Français 法语 (fr)</option>
+        <option value="de">Deutsch 德语 (de)</option>
+        <option value="es">Español 西班牙语 (es)</option>
+        <option value="ko">한국어 韩语 (ko)</option>
+       </select>
+      </div>
+      <div class="m-field">
+       <label>自定义任意目标语言（优先采用）</label>
+       <input class="input" id="trCustomLangInp" placeholder="如：fr、法语、pt-BR、Esperanto、古汉语" autocomplete="off">
+      </div>
+     </div>
+     <div style="display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap">
+      <div class="m-field" style="width:140px">
+       <label>翻译数量（1–60）</label>
+       <input class="input mono" type="number" id="trLimitInp" value="3" min="1" max="60">
+      </div>
+      <button type="button" class="btn sm" id="btnTrEstimate">预估额度</button>
+      <button type="button" class="btn sm primary" id="btnTrRun">开始翻译</button>
+     </div>
+     <div id="trEstimateBox" class="tiny"></div>
+     <div id="trConfirmHost"></div>
+     <div id="trResultsHost" style="display:grid;gap:10px;max-height:360px;overflow:auto"></div>
+    </div>`,
+   footHTML: `<button type="button" class="btn" id="btnTrClose">关闭</button>`,
+   onMount: (mRoot, close) => {
+    enhanceSelects(mRoot);
+    const estBox = mRoot.querySelector('#trEstimateBox');
+    const confirmHost = mRoot.querySelector('#trConfirmHost');
+    const resultsHost = mRoot.querySelector('#trResultsHost');
+    mRoot.querySelector('#btnTrClose').onclick = close;
+
+    const readArgs = () => {
+     const customLang = mRoot.querySelector('#trCustomLangInp').value.trim();
+     const presetLang = mRoot.querySelector('#trLangPreset').value;
+     const limit = Math.max(1, Math.min(60, Number(mRoot.querySelector('#trLimitInp').value || 3)));
+     return { target_lang: customLang || presetLang, limit };
+    };
+
+    const renderEstimateSummary = (est) => {
+     const trackTxt = est.show_usd
+      ? `按量计费轨 · 预估参考费用 ~$${Number(est.estimated_cost_usd || 0).toFixed(4)} USD`
+      : `配额/免费/演示轨（${esc(est.billing_mode || 'quota')}，无虚拟美元账单）`;
+     const blockHtml = est.budget_blocked
+      ? `<div style="color:var(--err);margin-top:4px;font-weight:600">预算双轨闸门已熔断：${esc(est.budget_reason || '已触达今日配额上限')}</div>`
+      : '';
+     estBox.innerHTML = `
+      <div class="card" style="padding:9px 11px;background:var(--bg-subtle);line-height:1.55">
+       <div>目标语言：<b>${esc(est.target_lang_name || est.target_lang)}</b>（<code>${esc(est.target_lang)}</code>） · 共 <b>${est.total}</b> 项（命中缓存 <b>${est.cached_count}</b> · 待新译 <b>${est.uncached_count}</b>）</div>
+       <div>模型：${esc(est.model_name || est.model_id)} · ${trackTxt} · 预估调用 <b>${est.estimated_calls}</b> 次 · 约 <b>${est.estimated_tokens_total}</b> Tokens</div>
+       ${blockHtml}
+      </div>`;
+    };
+
+    const renderTranslationResults = (res) => {
+     const items = res?.items || [];
+     if (!items.length) {
+      resultsHost.innerHTML = `<div class="tiny">暂无可展示的译文条目。</div>`;
+      return;
+     }
+     resultsHost.innerHTML = items
+      .map(
+       (it, i) => `
+       <div class="card" style="padding:10px 12px;display:grid;gap:6px">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+         <span class="chip">#${i + 1}</span>
+         <span class="chip accent">${esc(it.target_lang || res.target_lang)}</span>
+         ${it.cached ? `<span class="chip ok">缓存命中</span>` : it.untranslated ? `<span class="chip warn">未译回退（不入缓存）</span>` : it.mock_fallback ? `<span class="chip">离线示例（不入缓存）</span>` : `<span class="chip ok">实时新译</span>`}
+        </div>
+        <div class="prose" style="font-size:13px">${renderMarkdown(String(it.stem || '').slice(0, 900))}</div>
+        ${
+         (it.options || []).length
+          ? `<div class="tiny" style="display:grid;gap:3px;padding-left:6px">${it.options.slice(0, 6).map((o, oi) => `<div>${'ABCDEFGH'[oi]}. ${renderInlineMath(o)}</div>`).join('')}</div>`
+          : ''
+        }
+        ${it.notice ? `<div class="tiny" style="color:var(--warn)">${esc(it.notice)}</div>` : ''}
+        <div class="tiny" style="color:var(--ink-3)">${it.attribution ? `署名：${esc(String(it.attribution).slice(0, 72))}` : ''}${it.license ? ` · 许可：${esc(it.license)}` : ''}</div>
+       </div>`
+      )
+      .join('');
+    };
+
+    const executeTranslate = async (confirmBatch) => {
+     const args = readArgs();
+     const runBtn = mRoot.querySelector('#btnTrRun');
+     runBtn.disabled = true;
+     confirmHost.innerHTML = '';
+     resultsHost.innerHTML = `<div class="tiny">正在翻译（保留公式、代码块与配图）…</div>`;
+     try {
+      const res = await api.post(`/api/store/packs/${encodeURIComponent(packId)}/translate`, {
+       target_lang: args.target_lang,
+       limit: args.limit,
+       confirm_batch: Boolean(confirmBatch),
+      });
+      if (res?.estimate) renderEstimateSummary(res.estimate);
+      if (res?.needs_confirmation) {
+       showBatchConfirmBox(res.estimate);
+       resultsHost.innerHTML = '';
+       return;
+      }
+      renderTranslationResults(res);
+      const okCnt = (res?.items || []).filter((x) => !x.untranslated).length;
+      if (okCnt > 0) {
+       toast(
+        `翻译完成：共 ${res?.total || 0} 项（命中缓存 ${res?.cached_count || 0} · 新译 ${res?.translated_count || 0}）`,
+        '✓',
+        3200
+       );
+      } else {
+       toast(
+        `当前离线演示模式未译 ${res?.untranslated_count || res?.total || 0} 项（不写入缓存），配置在线模型后可实时翻译`,
+        '△',
+        3600
+       );
+      }
+     } catch (err) {
+      resultsHost.innerHTML = `<div style="padding:8px 10px;border-radius:9px;border:1px solid var(--err);color:var(--err)">${esc(err?.message || '翻译失败')}</div>`;
+      toast(err?.message || '翻译失败', '✕', 3600);
+     } finally {
+      runBtn.disabled = false;
+     }
+    };
+
+    const showBatchConfirmBox = (est) => {
+     const costLine = est.show_usd
+      ? `按量轨预估参考费用：<b>$${Number(est.estimated_cost_usd || 0).toFixed(4)} USD</b>`
+      : `计费轨道：<b>${esc(est.billing_track === 'payg' ? '按量轨' : '包月/配额轨')}</b>（不产生虚拟美元账单）`;
+     confirmHost.innerHTML = `
+      <div class="card" id="kwBatchTranslateConfirmBox" role="alertdialog" aria-label="批量翻译预估额度确认" style="padding:12px 14px;border-color:var(--warn);background:color-mix(in srgb, var(--warn) 8%, var(--bg-elev));display:grid;gap:8px">
+       <div style="font-size:13.5px;font-weight:600;color:var(--warn)">批量翻译预估额度确认（待新译 ${est.uncached_count} 项 > ${est.threshold || 5} 题阈值）</div>
+       <div class="tiny" style="line-height:1.6">
+        本次目标语言为 <b>${esc(est.target_lang_name || est.target_lang)}</b>，共 ${est.total} 项，其中 <b>${est.cached_count}</b> 项已命中缓存（0 额外消耗），<b>${est.uncached_count}</b> 项需要发起模型调用（预估 <b>${est.estimated_calls}</b> 次调用，约 <b>${est.estimated_tokens_in}</b> 输入 / <b>${est.estimated_tokens_out}</b> 输出 Tokens）。<br>
+        ${costLine}
+       </div>
+       <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button type="button" class="btn sm" id="btnTrConfirmCancel">取消</button>
+        <button type="button" class="btn sm primary" id="btnTrConfirmProceed" ${est.budget_blocked ? 'disabled' : ''}>确认额度并开始翻译</button>
+       </div>
+      </div>`;
+     confirmHost.querySelector('#btnTrConfirmCancel').onclick = () => {
+      confirmHost.innerHTML = '';
+     };
+     confirmHost.querySelector('#btnTrConfirmProceed').onclick = () => {
+      executeTranslate(true);
+     };
+    };
+
+    mRoot.querySelector('#btnTrEstimate').onclick = async () => {
+     const args = readArgs();
+     estBox.textContent = '正在统计缓存命中与预估额度…';
+     try {
+      const est = await api.post(`/api/store/packs/${encodeURIComponent(packId)}/translate/estimate`, args);
+      renderEstimateSummary(est);
+     } catch (err) {
+      estBox.innerHTML = `<span style="color:var(--err)">${esc(err?.message || '预估失败')}</span>`;
+     }
+    };
+
+    mRoot.querySelector('#btnTrRun').onclick = async () => {
+     const args = readArgs();
+     confirmHost.innerHTML = '';
+     estBox.textContent = '正在核对缓存命中与双轨额度…';
+     try {
+      const est = await api.post(`/api/store/packs/${encodeURIComponent(packId)}/translate/estimate`, args);
+      renderEstimateSummary(est);
+      if (est.budget_blocked && est.uncached_count > 0) {
+       toast(est.budget_reason || '已触发预算双轨闸门熔断', '✕', 3800);
+       return;
+      }
+      if (est.needs_confirmation) {
+       showBatchConfirmBox(est);
+       return;
+      }
+      await executeTranslate(false);
+     } catch (err) {
+      estBox.innerHTML = `<span style="color:var(--err)">${esc(err?.message || '翻译预检失败')}</span>`;
      }
     };
    },

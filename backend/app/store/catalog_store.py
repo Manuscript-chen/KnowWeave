@@ -23,8 +23,10 @@ from urllib.parse import quote
 
 import httpx
 
-from .. import config, db, net_guard
+from .. import config, db, net_guard, util
 from ..learn import exercises
+from ..providers import registry as provider_registry
+from ..providers.base import BudgetExceededError, Usage
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
 from ..rag import catalog as kb_catalog, ingest, kb
@@ -170,6 +172,10 @@ def _seed_packs_root() -> Path:
     return _project_root() / "knowweave-content-packs"
 
 
+def _tracked_index_file() -> Path:
+    return _seed_packs_root() / "store_catalog_index.json"
+
+
 def _index_file() -> Path:
     return _project_root() / "backend" / "data" / "store_catalog_index.json"
 
@@ -179,10 +185,47 @@ def _downloaded_kbs_dir() -> Path:
 
 
 def _load_index_json() -> dict[str, Any]:
-    p = _index_file()
-    if not p.exists():
-        return {"schema_version": "1.0", "stages": [], "subjects": [], "seed_enrichment": {}, "remote_packs": [], "link_only_entries": []}
-    return json.loads(p.read_text(encoding="utf-8"))
+    base: dict[str, Any] = {
+        "schema_version": "2.0",
+        "stages": [],
+        "subjects": [],
+        "seed_enrichment": {},
+        "curated_stage_packs": [],
+        "remote_packs": [],
+        "link_only_entries": [],
+    }
+    tracked = _tracked_index_file()
+    if tracked.exists():
+        loaded = json.loads(tracked.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            base.update(loaded)
+    local_override = _index_file()
+    if local_override.exists():
+        try:
+            ov = json.loads(local_override.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            ov = {}
+        if isinstance(ov, dict):
+            for list_key in ("stages", "subjects"):
+                merged = list(base.get(list_key) or [])
+                for val in ov.get(list_key) or []:
+                    if val not in merged:
+                        merged.append(val)
+                base[list_key] = merged
+            enr = dict(base.get("seed_enrichment") or {})
+            for k, v in (ov.get("seed_enrichment") or {}).items():
+                if k not in enr:
+                    enr[k] = v
+            base["seed_enrichment"] = enr
+            for item_key in ("curated_stage_packs", "remote_packs", "link_only_entries"):
+                existing = list(base.get(item_key) or [])
+                seen = {str(x.get("id") or "") for x in existing if isinstance(x, dict)}
+                for x in ov.get(item_key) or []:
+                    if isinstance(x, dict) and str(x.get("id") or "") not in seen:
+                        existing.append(x)
+                        seen.add(str(x.get("id") or ""))
+                base[item_key] = existing
+    return base
 
 
 def _difficulty_band(d: Any) -> str:
@@ -216,8 +259,27 @@ def _rewrite_relative_images(text: str, pack_id: str) -> str:
     return _IMG_MD_RE.sub(_rep, text)
 
 
+_BACKGROUND_TASKS: set[Any] = set()
+
+
 def repair_empty_asset_image_alts() -> int:
-    """修复历史上已导入题库里 alt 为空的 `![](/api/store/assets/...)`，避免被任何前端解析误判为空格填空。"""
+    """修复历史上已导入题库里 alt 为空的 `![](/api/store/assets/...)`，清理历史 mock_fallback=1 毒化译文缓存，并按需触发历史整篇旧包版本化拆卡升级。"""
+    purge_poisoned_translation_cache()
+    try:
+        import asyncio
+        from . import pack_splitter as _ps
+
+        status = _ps.get_upgrade_status()
+        if status.get("pending_upgrades"):
+            try:
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(_ps.upgrade_legacy_monolithic_packs())
+                _BACKGROUND_TASKS.add(task)
+                task.add_done_callback(_BACKGROUND_TASKS.discard)
+            except RuntimeError:
+                pass
+    except Exception:  # noqa: BLE001
+        log.debug("跳过启动期旧包版本化拆卡检查", exc_info=True)
     rows = db.q("SELECT id, stem, explanation FROM questions WHERE stem LIKE '%![](/api/store/assets/%' OR explanation LIKE '%![](/api/store/assets/%'")
     fixed = 0
     for r in rows:
@@ -524,6 +586,16 @@ def _builtin_app_entries() -> list[dict[str, Any]]:
 
 
 def _normalize_remote_or_link_item(raw: dict[str, Any], default_delivery: str) -> dict[str, Any]:
+    rfiles = list(raw.get("remote_files") or [])
+    if raw.get("download_url") and not rfiles:
+        rf_entry: dict[str, Any] = {
+            "title": str(raw.get("title") or "").strip() or str(raw.get("id") or "").strip(),
+            "url": str(raw["download_url"]),
+            "fmt": str(raw.get("format") or "json"),
+        }
+        if raw.get("sha256"):
+            rf_entry["sha256"] = str(raw["sha256"]).strip()
+        rfiles = [rf_entry]
     return {
         "id": str(raw.get("id") or "").strip(),
         "title": str(raw.get("title") or "").strip(),
@@ -545,9 +617,9 @@ def _normalize_remote_or_link_item(raw: dict[str, Any], default_delivery: str) -
         "source_url": str(raw.get("source_url") or ""),
         "import_formats": list(raw.get("import_formats") or (["link-only"] if default_delivery == "link-only" else [])),
         "question_count": int(raw.get("question_count") or 0),
-        "doc_count": int(raw.get("doc_count") or len(raw.get("remote_files") or [])),
+        "doc_count": int(raw.get("doc_count") or len(rfiles)),
         "size_bytes": int(raw.get("size_bytes") or 0),
-        "remote_files": list(raw.get("remote_files") or []),
+        "remote_files": rfiles,
         "sample_questions": list(raw.get("sample_questions") or []),
         "sample_docs": list(raw.get("sample_docs") or []),
         "offline_ready": False,
@@ -612,8 +684,6 @@ async def _fetch_custom_remote_index_entries() -> tuple[list[dict[str, Any]], li
                     if not isinstance(raw, dict) or not raw.get("id") or not raw.get("title"):
                         continue
                     item = _normalize_remote_or_link_item(raw, "remote-fetch" if raw.get("remote_files") or raw.get("download_url") else "link-only")
-                    if raw.get("download_url") and not item["remote_files"]:
-                        item["remote_files"] = [{"title": item["title"], "url": str(raw["download_url"]), "fmt": str(raw.get("format") or "json")}]
                     item["remote_index_url"] = url
                     entries.append(item)
             except Exception as e:  # noqa: BLE001
@@ -636,6 +706,19 @@ def _load_all_entries_sync() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         _add(it)
     for it in _builtin_app_entries():
         _add(it)
+    for raw in idx_cfg.get("curated_stage_packs") or []:
+        if not isinstance(raw, dict) or not raw.get("id"):
+            continue
+        bdocs = list(raw.get("builtin_docs") or [])
+        total_b = sum(len(str(d.get("text") or "").encode("utf-8")) for d in bdocs if isinstance(d, dict))
+        item = _normalize_remote_or_link_item(raw, "builtin-app")
+        item["delivery"] = "builtin-app"
+        item["offline_ready"] = True
+        item["doc_count"] = int(raw.get("doc_count") or len(bdocs))
+        item["size_bytes"] = int(raw.get("size_bytes") or total_b)
+        item["builtin_docs"] = bdocs
+        item["pack_version"] = int(raw.get("pack_version") or 2)
+        _add(item)
     for raw in idx_cfg.get("remote_packs") or []:
         _add(_normalize_remote_or_link_item(raw, "remote-fetch"))
     for raw in idx_cfg.get("link_only_entries") or []:
@@ -659,6 +742,7 @@ def _profile_keywords() -> tuple[set[str], str]:
     joined = " ".join(tokens).lower()
     kws: set[str] = set()
     mapping = [
+        (("幼儿园", "学前", "启蒙"), "幼儿园"),
         (("小学",), "小学"),
         (("初中", "中考"), "初中"),
         (("高中", "高考", "高一", "高二", "高三"), "高中"),
@@ -834,6 +918,7 @@ async def list_catalog(
             "catalog_questions": total_all_questions,
             "catalog_docs": total_all_docs,
             "link_only_count": sum(1 for e in enriched if e.get("kind") == "link-only"),
+            "reference_count": sum(1 for e in enriched if e.get("kind") == "reference"),
         },
         "facets": {
             "stages": all_stages,
@@ -843,6 +928,7 @@ async def list_catalog(
                 {"id": "code-practice", "label": "编程练习"},
                 {"id": "notes", "label": "开放讲义与资料"},
                 {"id": "worksheet", "label": "PDF 练习册"},
+                {"id": "reference", "label": "基础文献参考箱"},
                 {"id": "link-only", "label": "外部优质站点"},
             ],
             "difficulties": [
@@ -1032,6 +1118,14 @@ async def get_pack_detail(pack_id: str) -> dict[str, Any]:
             if c:
                 for d in (c.get("docs") or [])[:5]:
                     sample_docs.append({"title": d["title"], "filename": d["source"], "excerpt": str(d.get("text") or "")[:220]})
+        elif item.get("builtin_docs"):
+            for d in (item.get("builtin_docs") or [])[:5]:
+                if isinstance(d, dict):
+                    sample_docs.append({
+                        "title": str(d.get("title") or "文档"),
+                        "filename": str(d.get("source") or ""),
+                        "excerpt": str(d.get("text") or "")[:220],
+                    })
         elif pack_id == "local-kb-downloaded-cs-core":
             dl_dir = _downloaded_kbs_dir()
             if dl_dir.exists():
@@ -1158,6 +1252,19 @@ def _candidate_remote_urls(url: str) -> list[str]:
     return urls
 
 
+def _verify_remote_sha256(content: bytes, expected_sha: str, label: str) -> None:
+    """校验远程扩展内容包可选 SHA-256 摘要，不匹配即拦截入库并返回 422。"""
+    exp = str(expected_sha or "").strip().lower()
+    if not exp:
+        return
+    actual = hashlib.sha256(content or b"").hexdigest().lower()
+    if actual != exp:
+        raise RemoteFetchError(
+            f"内容包「{label}」SHA-256 哈希校验不匹配（期望 {exp[:12]}…，实际 {actual[:12]}…），已中止导入以保障完整性。",
+            status_code=422,
+        )
+
+
 async def _fetch_remote_with_mirror(cli: httpx.AsyncClient, url: str) -> httpx.Response:
     """依次尝试原始地址与镜像地址拉取公开开放内容（带逐跳 Fail-Closed SSRF 防护）。"""
     flags = net_guard.get_privacy_flags()
@@ -1254,6 +1361,9 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                             fetch_errors.append(f"{rf_title}（网络不可达或超时：{type(last_exc).__name__}）")
                         continue
                     src_label = f"{item['title']}（{item['license']}）"
+                    expected_sha = str(rf.get("sha256") or "").strip()
+                    if expected_sha:
+                        _verify_remote_sha256(resp.content, expected_sha, rf_title)
                     try:
                         if fmt == "open_quiz_commons":
                             q_rows.extend(_parse_open_quiz_commons(resp.json(), src_label, item.get("source_url") or url))
@@ -1407,13 +1517,50 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                 raise ValueError("未找到内置知识库")
             for d in c.get("docs") or []:
                 docs_to_add.append({"title": d["title"], "text": d["text"], "source": d["source"]})
+        elif item.get("builtin_docs"):
+            for d in item.get("builtin_docs") or []:
+                if isinstance(d, dict) and str(d.get("text") or "").strip():
+                    docs_to_add.append({
+                        "title": str(d.get("title") or item["title"]),
+                        "text": str(d.get("text") or ""),
+                        "source": str(d.get("source") or f"store:{pack_id}"),
+                    })
         elif pack_id == "local-kb-downloaded-cs-core":
+            from . import pack_splitter as _ps
+
             dl_dir = _downloaded_kbs_dir()
             if dl_dir.exists():
                 for f in sorted(dl_dir.rglob("*.md")):
                     txt = f.read_text(encoding="utf-8", errors="replace")
-                    if txt.strip():
-                        docs_to_add.append({"title": f.stem, "text": txt, "source": f"store:{pack_id}/{f.relative_to(dl_dir).as_posix()}"})
+                    if not txt.strip():
+                        continue
+                    rel_src = f"store:{pack_id}/{f.relative_to(dl_dir).as_posix()}"
+                    spdx = _ps.resolve_spdx_attribution(
+                        rel_src,
+                        txt,
+                        fallback_license=str(item.get("license") or ""),
+                        fallback_attribution=str(item.get("attribution") or ""),
+                    )
+                    sections = _ps.split_markdown_sections(txt, min_sections=2)
+                    if len(sections) >= 2:
+                        for sec in sections:
+                            docs_to_add.append({
+                                "title": f"{f.stem} · {sec['title']}"[:160],
+                                "text": sec["body"],
+                                "source": f"{rel_src}#sec-{sec['index']}",
+                                "spdx_license": spdx["spdx_license"],
+                                "attribution": spdx["attribution"],
+                                "source_url": spdx["source_url"],
+                            })
+                    else:
+                        docs_to_add.append({
+                            "title": f.stem,
+                            "text": txt,
+                            "source": rel_src,
+                            "spdx_license": spdx["spdx_license"],
+                            "attribution": spdx["attribution"],
+                            "source_url": spdx["source_url"],
+                        })
     elif item["delivery"] == "remote-fetch":
         if net_guard.get_privacy_flags()["airgapped"]:
             raise RemoteFetchError(
@@ -1445,6 +1592,9 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                         last_status = 503
                         fetch_errors.append(f"{title}（网络不可达或超时：{type(last_exc).__name__}）")
                     continue
+                expected_sha = str(rf.get("sha256") or "").strip()
+                if expected_sha:
+                    _verify_remote_sha256(resp.content, expected_sha, title)
                 if fmt == "mediawiki_api":
                     try:
                         j = resp.json()
@@ -1513,19 +1663,16 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
             skipped += 1
             continue
         try:
+            from . import pack_splitter as _ps
+
             doc_text = str(doc["text"] or "")
-            lic_str = str(item.get("license") or "").strip()
-            attr_str = str(item.get("attribution") or "").strip()
-            src_u = str(item.get("source_url") or "").strip()
-            if (lic_str or attr_str) and "许可协议：" not in doc_text[-260:]:
-                footer_parts = []
-                if attr_str:
-                    footer_parts.append(f"署名：{attr_str}")
-                if lic_str:
-                    footer_parts.append(f"许可协议：{lic_str}")
-                if src_u:
-                    footer_parts.append(f"来源：{src_u}")
-                doc_text = f"{doc_text.rstrip()}\n\n---\n> {' · '.join(footer_parts)}\n"
+            lic_str = str(doc.get("spdx_license") or item.get("license") or "").strip()
+            attr_str = str(doc.get("attribution") or item.get("attribution") or "").strip()
+            src_u = str(doc.get("source_url") or item.get("source_url") or "").strip()
+            doc_text = _ps.append_spdx_footer(
+                doc_text,
+                {"spdx_license": lic_str, "attribution": attr_str, "source_url": src_u},
+            )
             added = await kb.add_document(
                 target_kb["id"],
                 title=t_key[:160],
@@ -1533,6 +1680,16 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                 filename=doc.get("filename") or f"{t_key[:60]}.md",
                 source=s_key[:400],
             )
+            if doc.get("spdx_license"):
+                doc_meta = {
+                    **(added.get("meta") if isinstance(added.get("meta"), dict) else {}),
+                    "spdx_license": doc["spdx_license"],
+                    "attribution": attr_str,
+                    "source_url": src_u,
+                    "pack_id": pack_id,
+                    "pack_version": 2,
+                }
+                db.update("documents", "id", added["id"], {"meta": config.dumps(doc_meta)})
             imported_doc_ids.append(added["id"])
             existing_titles.add(t_key)
         except Exception as e:  # noqa: BLE001
@@ -1551,6 +1708,7 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
         "created_container": created_container,
         "item_ids": all_ids,
         "imported_count": len(all_ids),
+        "pack_version": int(item.get("pack_version") or 2),
         "installed_at": now,
         "license": item["license"],
         "attribution": item["attribution"],
@@ -1940,24 +2098,124 @@ _PROT_TOKEN_PATTERNS = [
     re.compile(r"\\\([\s\S]*?\\\)"),
 ]
 
+# 离线演示参考译文仅作进程内临时展示缓存（绝不持久化写入 SQLite store_question_translations 表）
+_MOCK_REF_MEMORY_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def purge_poisoned_translation_cache() -> int:
+    """自动清理历史残留的 mock_fallback=1 毒化译文记录，确保正式译文缓存表仅存真实模型译文。"""
+    try:
+        return int(db.exec("DELETE FROM store_question_translations WHERE mock_fallback != 0") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def _ensure_translation_table() -> None:
     """Deprecated compatibility no-op: store_question_translations is managed in app.db.MIGRATIONS."""
     db.conn()
 
 
+_LANG_ALIASES: dict[str, str] = {
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "zh-hans": "zh-CN",
+    "cn": "zh-CN",
+    "chinese": "zh-CN",
+    "中文": "zh-CN",
+    "简体中文": "zh-CN",
+    "zh-tw": "zh-TW",
+    "zh-hant": "zh-TW",
+    "繁体中文": "zh-TW",
+    "繁體中文": "zh-TW",
+    "en": "en",
+    "en-us": "en",
+    "en-gb": "en",
+    "english": "en",
+    "英文": "en",
+    "英语": "en",
+    "ja": "ja",
+    "jp": "ja",
+    "ja-jp": "ja",
+    "japanese": "ja",
+    "日文": "ja",
+    "日语": "ja",
+    "日本語": "ja",
+    "fr": "fr",
+    "fr-fr": "fr",
+    "french": "fr",
+    "法语": "fr",
+    "法文": "fr",
+    "français": "fr",
+    "de": "de",
+    "de-de": "de",
+    "german": "de",
+    "德语": "de",
+    "德文": "de",
+    "deutsch": "de",
+    "es": "es",
+    "es-es": "es",
+    "spanish": "es",
+    "西班牙语": "es",
+    "español": "es",
+    "ko": "ko",
+    "ko-kr": "ko",
+    "korean": "ko",
+    "韩语": "ko",
+    "韩文": "ko",
+    "한국어": "ko",
+    "ru": "ru",
+    "russian": "ru",
+    "俄语": "ru",
+    "俄文": "ru",
+    "pt": "pt",
+    "portuguese": "pt",
+    "葡萄牙语": "pt",
+    "it": "it",
+    "italian": "it",
+    "意大利语": "it",
+    "ar": "ar",
+    "arabic": "ar",
+    "阿拉伯语": "ar",
+}
+
+_LANG_DISPLAY_NAMES: dict[str, str] = {
+    "zh-CN": "简体中文",
+    "zh-TW": "繁體中文",
+    "en": "English",
+    "ja": "日本語",
+    "fr": "Français（法语）",
+    "de": "Deutsch（德语）",
+    "es": "Español（西班牙语）",
+    "ko": "한국어（韩语）",
+    "ru": "Русский（俄语）",
+    "pt": "Português（葡萄牙语）",
+    "it": "Italiano（意大利语）",
+    "ar": "العربية（阿拉伯语）",
+}
+
+
+def _resolve_preferred_target_lang() -> str:
+    """读取用户界面偏好语言（appearance.language），默认简体中文。"""
+    prefs = db.get_setting("user_preferences", {}) or {}
+    app_cfg = prefs.get("appearance") if isinstance(prefs, dict) else {}
+    raw = str((app_cfg or {}).get("language") or "zh-CN").strip()
+    return _LANG_ALIASES.get(raw.lower(), raw or "zh-CN")
+
+
 def _normalize_target_lang(lang: str | None) -> str:
-    raw = str(lang or "zh-CN").strip().lower()
-    if raw in ("zh", "zh-cn", "zh-hans", "cn", "chinese", "中文"):
-        return "zh-CN"
-    if raw in ("en", "en-us", "en-gb", "english", "英文"):
-        return "en"
-    if raw in ("ja", "jp", "ja-jp", "japanese", "日文", "日本語"):
-        return "ja"
-    return "zh-CN"
+    raw = re.sub(r"[\r\n\t]+", " ", str(lang or "")).strip()
+    low = raw.lower()
+    if not raw or low in ("auto", "preferred", "follow", "default"):
+        return _resolve_preferred_target_lang()
+    if low in _LANG_ALIASES:
+        return _LANG_ALIASES[low]
+    # 透传任意自定义目标语言（如 pt-BR / Esperanto / 古汉语 / 粤语），防注入换行且限长 40
+    cleaned = re.sub(r"[^\w\-\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u00c0-\u024f ]+", "", raw).strip()[:40]
+    return cleaned or _resolve_preferred_target_lang()
 
 
 def _lang_display_name(code: str) -> str:
-    return {"zh-CN": "简体中文", "en": "English", "ja": "日本語"}.get(code, "简体中文")
+    return _LANG_DISPLAY_NAMES.get(code, code or "简体中文")
 
 
 def _stash_protected_segments(text: str) -> tuple[str, list[str]]:
@@ -2125,9 +2383,69 @@ def _mock_store_translate(req) -> str:
 register_mock("store_translate", _mock_store_translate)
 
 
+def _load_material_items_for_pack(catalog_item: dict[str, Any] | None, target_kb: dict[str, Any] | None, pack_meta: dict[str, Any], wanted: set[str], limit: int) -> list[dict[str, Any]]:
+    """提取讲义/资料包或已导入知识库文档条目，支持与题目同一管线按目标语言翻译与缓存。"""
+    docs: list[tuple[str, str, str]] = []  # (doc_id, title, body)
+    if target_kb:
+        for d in kb.list_documents(target_kb["id"]):
+            chunks = db.q("SELECT text FROM chunks WHERE doc_id=? ORDER BY ord ASC", (d["id"],))
+            body = "\n\n".join(str(c.get("text") or "") for c in chunks if str(c.get("text") or "").strip())
+            if body.strip():
+                docs.append((str(d["id"]), str(d.get("title") or "资料"), body))
+    elif catalog_item:
+        pid = catalog_item["id"]
+        if catalog_item.get("delivery") == "builtin-seed" and catalog_item.get("local_path"):
+            pdir = _seed_packs_root() / catalog_item["local_path"]
+            if pdir.exists():
+                files = sorted(
+                    f for f in pdir.rglob("*")
+                    if f.is_file()
+                    and f.suffix.lower() in (".md", ".markdown", ".txt", ".wiki", ".html", ".htm")
+                    and f.name.upper() != "LICENSE"
+                )
+                for idx, f in enumerate(files):
+                    raw = f.read_text(encoding="utf-8", errors="replace")
+                    if f.suffix.lower() == ".wiki":
+                        raw = _wikitext_to_markdown(raw, f.stem.replace("_", " "))
+                    else:
+                        raw = _rewrite_relative_images(raw, pid)
+                    if raw.strip():
+                        docs.append((f"{pid}:doc:{idx}", f.stem.replace("_", " "), raw))
+        elif catalog_item.get("builtin_kb_id"):
+            c = next((x for x in kb_catalog.FOUNDATION_KBS if x["catalog_id"] == catalog_item["builtin_kb_id"]), None)
+            for idx, d in enumerate((c or {}).get("docs") or []):
+                if str(d.get("text") or "").strip():
+                    docs.append((f"{pid}:doc:{idx}", str(d.get("title") or f"文档 {idx + 1}"), str(d.get("text") or "")))
+        elif catalog_item.get("builtin_docs"):
+            for idx, d in enumerate(catalog_item.get("builtin_docs") or []):
+                if isinstance(d, dict) and str(d.get("text") or "").strip():
+                    docs.append((f"{pid}:doc:{idx}", str(d.get("title") or f"文档 {idx + 1}"), str(d.get("text") or "")))
+
+    out: list[dict[str, Any]] = []
+    for doc_id, title, body in docs:
+        if wanted and doc_id not in wanted:
+            continue
+        out.append({
+            "id": doc_id,
+            "item_kind": "material",
+            "title": title,
+            "stem": body[:3200],
+            "qtype": "material",
+            "options": [],
+            "answer": "",
+            "explanation": "",
+            "source": pack_meta.get("attribution") or pack_meta.get("title") or "",
+            "source_url": pack_meta.get("source_url") or "",
+        })
+        if not wanted and len(out) >= limit:
+            break
+    return out
+
+
 def _resolve_pack_and_questions(pack_id: str, question_ids: list[str] | None, limit: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """将 pack_id 解析为已安装题集或种子包，并提取来源许可证与署名元数据。"""
+    """将 pack_id 解析为已安装题集、知识库或种子/内置资料包，并提取来源许可证与署名元数据。"""
     qset = exercises.get_set(pack_id)
+    target_kb = None
     catalog_item = None
     if qset:
         src = str(qset.get("source") or "")
@@ -2136,41 +2454,48 @@ def _resolve_pack_and_questions(pack_id: str, question_ids: list[str] | None, li
         if cand_pid:
             catalog_item = _find_entry_sync(cand_pid)
     else:
+        target_kb = kb.get_kb(pack_id)
         catalog_item = _find_entry_sync(pack_id)
         installed_map = _get_installed_map()
         inst = installed_map.get(pack_id)
         if inst and inst.get("target_type") == "question_set" and inst.get("target_id"):
             qset = exercises.get_set(inst["target_id"])
+        elif inst and inst.get("target_type") == "kb" and inst.get("target_id") and not target_kb:
+            target_kb = kb.get_kb(inst["target_id"])
         if not qset:
             row = db.q1("SELECT id FROM question_sets WHERE source=?", (f"store:{pack_id}",))
             if row:
                 qset = exercises.get_set(row["id"])
 
-    if not qset and not catalog_item:
-        raise KeyError(f"未找到题包或题集：{pack_id}")
+    if not qset and not target_kb and not catalog_item:
+        raise KeyError(f"未找到题包、资料包或题集：{pack_id}")
 
     qset_meta = (qset.get("meta") if qset and isinstance(qset.get("meta"), dict) else {}) or {}
-    license_str = str(qset_meta.get("license") or (catalog_item or {}).get("license") or "")
-    attribution_str = str(qset_meta.get("attribution") or (catalog_item or {}).get("attribution") or "")
-    source_url = str(qset_meta.get("source_url") or (catalog_item or {}).get("source_url") or "")
+    kb_meta = (target_kb.get("meta") if target_kb and isinstance(target_kb.get("meta"), dict) else {}) or {}
+    license_str = str(qset_meta.get("license") or kb_meta.get("license") or (catalog_item or {}).get("license") or "")
+    attribution_str = str(qset_meta.get("attribution") or kb_meta.get("attribution") or (catalog_item or {}).get("attribution") or "")
+    source_url = str(qset_meta.get("source_url") or kb_meta.get("source_url") or (catalog_item or {}).get("source_url") or "")
     pack_meta = {
-        "pack_id": str(qset_meta.get("pack_id") or (catalog_item or {}).get("id") or pack_id),
+        "pack_id": str(qset_meta.get("pack_id") or kb_meta.get("pack_id") or (catalog_item or {}).get("id") or pack_id),
         "set_id": qset["id"] if qset else "",
-        "title": (qset or catalog_item or {}).get("name") or (catalog_item or {}).get("title") or pack_id,
+        "kb_id": target_kb["id"] if target_kb else "",
+        "content_kind": "material" if (target_kb or (catalog_item and catalog_item.get("kind") in ("notes", "worksheet", "reference"))) else "question",
+        "title": (qset or target_kb or catalog_item or {}).get("name") or (catalog_item or {}).get("title") or pack_id,
         "license": license_str,
         "attribution": attribution_str,
         "source_url": source_url,
     }
 
     items: list[dict[str, Any]] = []
+    wanted = set(question_ids or [])
     if qset:
         qs = exercises.list_questions(set_id=qset["id"])
-        wanted = set(question_ids or [])
         for q in qs:
             if wanted and q["id"] not in wanted:
                 continue
             items.append({
                 "id": q["id"],
+                "item_kind": "question",
                 "stem": str(q.get("stem") or ""),
                 "qtype": str(q.get("qtype") or "short"),
                 "options": list(q.get("options") or []),
@@ -2181,15 +2506,15 @@ def _resolve_pack_and_questions(pack_id: str, question_ids: list[str] | None, li
             })
             if not wanted and len(items) >= limit:
                 break
-    elif catalog_item and catalog_item.get("delivery") == "builtin-seed":
+    elif catalog_item and catalog_item.get("delivery") == "builtin-seed" and catalog_item.get("questions_file"):
         qs = _load_seed_questions(catalog_item)
-        wanted = set(question_ids or [])
         for idx, q in enumerate(qs):
             qid = f"{catalog_item['id']}:{idx}"
             if wanted and qid not in wanted:
                 continue
             items.append({
                 "id": qid,
+                "item_kind": "question",
                 "stem": str(q.get("stem") or ""),
                 "qtype": str(q.get("qtype") or "short"),
                 "options": list(q.get("options") or []),
@@ -2200,6 +2525,27 @@ def _resolve_pack_and_questions(pack_id: str, question_ids: list[str] | None, li
             })
             if not wanted and len(items) >= limit:
                 break
+    elif catalog_item and catalog_item.get("delivery") == "builtin-app" and catalog_item.get("builtin_bank_id"):
+        bank = next((b for b in exercises.FOUNDATION_QUESTION_BANKS if b["id"] == catalog_item["builtin_bank_id"]), None)
+        for idx, q in enumerate((bank or {}).get("items") or []):
+            qid = f"{catalog_item['id']}:{idx}"
+            if wanted and qid not in wanted:
+                continue
+            items.append({
+                "id": qid,
+                "item_kind": "question",
+                "stem": str(q.get("stem") or ""),
+                "qtype": str(q.get("qtype") or "short"),
+                "options": list(q.get("options") or []),
+                "answer": str(q.get("answer") or ""),
+                "explanation": str(q.get("explanation") or ""),
+                "source": str((bank or {}).get("title") or ""),
+                "source_url": source_url,
+            })
+            if not wanted and len(items) >= limit:
+                break
+    else:
+        items = _load_material_items_for_pack(catalog_item, target_kb, pack_meta, wanted, limit)
 
     if not pack_meta["license"] or not pack_meta["attribution"]:
         first_src = next((it.get("source") for it in items if it.get("source")), "")
@@ -2215,25 +2561,251 @@ def _resolve_pack_and_questions(pack_id: str, question_ids: list[str] | None, li
     return pack_meta, items
 
 
-async def translate_pack_questions(
+BATCH_TRANSLATE_CONFIRM_THRESHOLD = 5
+
+
+def _resolve_translate_provider() -> tuple[provider_registry.LLM, bool]:
+    """解析翻译任务模型句柄：遵循 aux_use_paid_model 与后台本地模型锁，并在已配置真实在线模型时显式暴露给双轨预算硬闸门。"""
+    routes = provider_registry.get_routes()
+    mid = routes.get("summarize") or "mock"
+    m = provider_registry.get_model(mid)
+    if not m or not m.get("enabled", 1) or m.get("provider") == "mock":
+        budget = provider_registry.get_budget_status()
+        if budget.get("aux_use_paid_model", True):
+            for pref_t in ("chat", "tutor", "quiz"):
+                cmid = routes.get(pref_t)
+                if cmid and cmid != "mock":
+                    cm = provider_registry.get_model(cmid)
+                    if cm and cm.get("enabled", 1) and cm.get("provider") != "mock" and not provider_registry.is_local_model(cm):
+                        m = cm
+                        break
+    if m and m.get("enabled", 1) and m.get("provider") != "mock":
+        if provider_registry.is_airgapped_offline() and provider_registry.is_cloud_model(m):
+            mock_m = provider_registry.get_model("mock") or {"id": "mock", "provider": "mock", "model": "mock-1"}
+            return provider_registry.LLM(mock_m, "summarize"), True
+        return provider_registry.LLM(m, "summarize", explicit_override=False), False
+    prov = llm_for("summarize")
+    return prov, (prov.model or {}).get("provider") == "mock"
+
+
+def _enforce_translate_budget_gate(provider: provider_registry.LLM, is_mock: bool) -> None:
+    """接入预算双轨闸门（包月/免费/本地配额轨 + 按量 USD 轨 + 辅助调用次数上限）。"""
+    if is_mock:
+        return
+    provider_registry.check_budget_gate(provider.model, purpose="store_translate")
+    st = provider_registry.get_budget_status()
+    if st.get("calls_exceeded"):
+        raise BudgetExceededError(
+            f"今日辅助任务调用次数已达上限（{st.get('today_aux_calls', 0)}/{st.get('daily_call_limit', 0)} 次），"
+            f"预算双轨闸门已熔断，将于 {st['rollover_hour']:02d}:00 自动清零重算。",
+            track="subscription",
+            reason="aux_call_limit",
+            budget_status=st,
+        )
+
+
+def _compute_translation_plan(
     pack_id: str,
     *,
-    target_lang: str = "zh-CN",
+    target_lang: str = "",
     question_ids: list[str] | None = None,
     limit: int = 20,
     force: bool = False,
 ) -> dict[str, Any]:
-    """按题或按包翻译外语题目并缓存结果；严格保留公式、代码、图片、选项顺序/答案对错以及许可署名。"""
     tlang = _normalize_target_lang(target_lang)
     lim = max(1, min(int(limit or 20), 60))
+    purge_poisoned_translation_cache()
     pack_meta, questions = _resolve_pack_and_questions(pack_id, question_ids, lim)
     if not questions:
-        raise ValueError("未找到可翻译的题目")
+        raise ValueError("未找到可翻译的题目或资料")
 
-    provider = llm_for("summarize")
-    is_mock = (provider.model or {}).get("provider") == "mock"
+    provider, is_mock = _resolve_translate_provider()
+    db_scope = str(config.db_path())
+
+    cached_items: dict[str, tuple[dict[str, Any], bool]] = {}  # qid -> (row, from_mem_mock)
+    uncached_questions: list[dict[str, Any]] = []
+    cache_keys: dict[str, tuple[str, str]] = {}  # qid -> (src_hash, cache_key)
+
+    for q in questions:
+        qid = q["id"]
+        orig_stem = q["stem"]
+        orig_opts = list(q["options"] or [])
+        orig_exp = q["explanation"]
+        src_hash = hashlib.sha256(
+            json.dumps({"s": orig_stem, "o": orig_opts, "e": orig_exp}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:16]
+        cache_key = hashlib.sha256(f"{pack_meta['pack_id']}|{qid}|{tlang}|{src_hash}".encode("utf-8")).hexdigest()[:32]
+        cache_keys[qid] = (src_hash, cache_key)
+
+        hit = None
+        from_mem = False
+        if not force:
+            hit = db.q1(
+                "SELECT * FROM store_question_translations WHERE cache_key=? AND mock_fallback=0",
+                (cache_key,),
+            )
+            if hit is None and is_mock and (db_scope, cache_key) in _MOCK_REF_MEMORY_CACHE:
+                hit = _MOCK_REF_MEMORY_CACHE[(db_scope, cache_key)]
+                from_mem = True
+        if hit is not None:
+            cached_items[qid] = (hit, from_mem)
+        else:
+            uncached_questions.append(q)
+
+    est_in = 0
+    est_out = 0
+    for q in uncached_questions:
+        body_toks = max(
+            40,
+            util.count_tokens(q["stem"])
+            + sum(util.count_tokens(o) for o in (q.get("options") or []))
+            + util.count_tokens(q.get("explanation") or ""),
+        )
+        est_in += body_toks + 160  # 含系统提示与约束指令
+        est_out += max(48, int(body_toks * 1.15))
+
+    billing_mode = provider_registry.infer_model_billing_mode(provider.model)
+    billing_track = provider_registry.model_billing_track(provider.model)
+    est_cost = (
+        0.0
+        if (is_mock or not uncached_questions)
+        else round(
+            provider_registry.compute_usage_cost_for_model(
+                provider.model,
+                Usage(input=est_in, output=est_out),
+                kind="llm",
+            ),
+            6,
+        )
+    )
+    budget_status = provider_registry.get_budget_status()
+    budget_blocked = False
+    budget_reason = ""
+    if uncached_questions and not is_mock:
+        try:
+            _enforce_translate_budget_gate(provider, is_mock)
+        except BudgetExceededError as e:
+            budget_blocked = True
+            budget_reason = str(e)
+
+    uncached_count = len(uncached_questions)
+    estimate = {
+        "ok": True,
+        "pack_id": pack_meta["pack_id"],
+        "set_id": pack_meta["set_id"],
+        "title": pack_meta["title"],
+        "target_lang": tlang,
+        "target_lang_name": _lang_display_name(tlang),
+        "total": len(questions),
+        "cached_count": len(cached_items),
+        "uncached_count": uncached_count,
+        "threshold": BATCH_TRANSLATE_CONFIRM_THRESHOLD,
+        "needs_confirmation": uncached_count > BATCH_TRANSLATE_CONFIRM_THRESHOLD,
+        "estimated_calls": uncached_count,
+        "estimated_tokens_in": est_in,
+        "estimated_tokens_out": est_out,
+        "estimated_tokens_total": est_in + est_out,
+        "model_id": str((provider.model or {}).get("id") or "mock"),
+        "model_name": str((provider.model or {}).get("name") or (provider.model or {}).get("model") or "离线演示模型"),
+        "is_mock": is_mock,
+        "billing_mode": billing_mode,
+        "billing_track": billing_track,
+        "show_usd": billing_track == "payg" and not is_mock,
+        "estimated_cost_usd": est_cost,
+        "budget_blocked": budget_blocked,
+        "budget_reason": budget_reason,
+        "budget": budget_status,
+    }
+    return {
+        "tlang": tlang,
+        "pack_meta": pack_meta,
+        "questions": questions,
+        "provider": provider,
+        "is_mock": is_mock,
+        "db_scope": db_scope,
+        "cached_items": cached_items,
+        "uncached_questions": uncached_questions,
+        "cache_keys": cache_keys,
+        "estimate": estimate,
+    }
+
+
+def estimate_pack_translation(
+    pack_id: str,
+    *,
+    target_lang: str = "",
+    question_ids: list[str] | None = None,
+    limit: int = 20,
+    force: bool = False,
+) -> dict[str, Any]:
+    """预估翻译批量题目/资料的缓存命中数、未缓存调用数、Token 与双轨额度状态（零模型调用）。"""
+    plan = _compute_translation_plan(
+        pack_id,
+        target_lang=target_lang,
+        question_ids=question_ids,
+        limit=limit,
+        force=force,
+    )
+    return plan["estimate"]
+
+
+async def translate_pack_questions(
+    pack_id: str,
+    *,
+    target_lang: str = "",
+    question_ids: list[str] | None = None,
+    limit: int = 20,
+    force: bool = False,
+    confirm_batch: bool = False,
+) -> dict[str, Any]:
+    """按题或按包翻译外语题目/资料并缓存真实译文；支持任意目标语言、>5 未缓存额度确认与预算双轨闸门。"""
+    plan = _compute_translation_plan(
+        pack_id,
+        target_lang=target_lang,
+        question_ids=question_ids,
+        limit=limit,
+        force=force,
+    )
+    tlang = plan["tlang"]
+    pack_meta = plan["pack_meta"]
+    questions = plan["questions"]
+    provider = plan["provider"]
+    is_mock = plan["is_mock"]
+    db_scope = plan["db_scope"]
+    cached_items = plan["cached_items"]
+    uncached_questions = plan["uncached_questions"]
+    cache_keys = plan["cache_keys"]
+    estimate = plan["estimate"]
     model_id = str((provider.model or {}).get("id") or "mock")
     lang_name = _lang_display_name(tlang)
+
+    if len(uncached_questions) > BATCH_TRANSLATE_CONFIRM_THRESHOLD and not confirm_batch:
+        return {
+            "ok": True,
+            "pack_id": pack_meta["pack_id"],
+            "set_id": pack_meta["set_id"],
+            "title": pack_meta["title"],
+            "target_lang": tlang,
+            "license": pack_meta["license"],
+            "attribution": pack_meta["attribution"],
+            "source_url": pack_meta["source_url"],
+            "needs_confirmation": True,
+            "confirmed": False,
+            "threshold": BATCH_TRANSLATE_CONFIRM_THRESHOLD,
+            "total": len(questions),
+            "cached_count": len(cached_items),
+            "uncached_count": len(uncached_questions),
+            "translated_count": 0,
+            "mock_fallback_count": 0,
+            "untranslated_count": 0,
+            "estimate": estimate,
+            "budget": estimate["budget"],
+            "items": [],
+        }
+
+    # 仅在存在未缓存条目且使用真实模型时触发预算双轨硬闸门（100% 缓存命中始终零调用放行）
+    if uncached_questions and not is_mock:
+        _enforce_translate_budget_gate(provider, is_mock)
 
     results: list[dict[str, Any]] = []
     cached_hits = 0
@@ -2246,15 +2818,29 @@ async def translate_pack_questions(
         orig_stem = q["stem"]
         orig_opts = list(q["options"] or [])
         orig_exp = q["explanation"]
-        src_hash = hashlib.sha256(
-            json.dumps({"s": orig_stem, "o": orig_opts, "e": orig_exp}, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        ).hexdigest()[:16]
-        cache_key = hashlib.sha256(f"{pack_meta['pack_id']}|{qid}|{tlang}|{src_hash}".encode("utf-8")).hexdigest()[:32]
+        src_hash, cache_key = cache_keys[qid]
 
-        if not force:
-            cached = db.q1("SELECT * FROM store_question_translations WHERE cache_key=?", (cache_key,))
-            if cached:
-                cached_hits += 1
+        if qid in cached_items:
+            cached, from_mem = cached_items[qid]
+            cached_hits += 1
+            if from_mem:
+                mock_fallback_count += 1
+                results.append({
+                    "question_id": qid,
+                    "target_lang": tlang,
+                    "stem": cached["stem"],
+                    "options": list(cached.get("options") or orig_opts),
+                    "explanation": cached["explanation"],
+                    "answer": q["answer"],
+                    "cached": True,
+                    "mock_fallback": True,
+                    "untranslated": False,
+                    "notice": "离线示例译文（仅内存态展示，未写入正式译文缓存）",
+                    "license": pack_meta["license"],
+                    "attribution": pack_meta["attribution"] or q["source"],
+                    "source_url": q["source_url"] or pack_meta["source_url"],
+                })
+            else:
                 results.append({
                     "question_id": qid,
                     "target_lang": tlang,
@@ -2263,28 +2849,26 @@ async def translate_pack_questions(
                     "explanation": cached["explanation"],
                     "answer": q["answer"],
                     "cached": True,
-                    "mock_fallback": bool(cached.get("mock_fallback")),
+                    "mock_fallback": False,
                     "untranslated": False,
                     "license": pack_meta["license"],
                     "attribution": pack_meta["attribution"] or q["source"],
                     "source_url": q["source_url"] or pack_meta["source_url"],
                 })
-                continue
+            continue
 
-        # 离线演示模式：优先命中内建高保真参考译文，未收录题目诚实提示配置在线模型（绝不乱译）
+        # 离线演示模式：优先命中内建高保真参考译文（仅内存态返回，绝不写入 SQLite 缓存表），其余诚实提示配置在线模型
         if is_mock:
             ref = _builtin_reference_translation(orig_stem, orig_exp, tlang)
             if ref is not None:
                 tr_stem, tr_exp = ref
                 mock_fallback_count += 1
                 translated_now += 1
-                db.exec(
-                    """INSERT OR REPLACE INTO store_question_translations
-                       (cache_key, pack_id, question_id, source_hash, target_lang, stem, options, explanation, model_id, mock_fallback, created)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                    (cache_key, pack_meta["pack_id"], qid, src_hash, tlang, tr_stem,
-                     config.dumps(orig_opts), tr_exp, model_id, 1, db.now()),
-                )
+                _MOCK_REF_MEMORY_CACHE[(db_scope, cache_key)] = {
+                    "stem": tr_stem,
+                    "options": list(orig_opts),
+                    "explanation": tr_exp,
+                }
                 results.append({
                     "question_id": qid,
                     "target_lang": tlang,
@@ -2295,7 +2879,7 @@ async def translate_pack_questions(
                     "cached": False,
                     "mock_fallback": True,
                     "untranslated": False,
-                    "notice": "离线示例译文（配置在线模型后可实时翻译整包题目）",
+                    "notice": "离线示例译文（配置在线模型后可实时翻译整包题目，不会污染正式译文缓存）",
                     "license": pack_meta["license"],
                     "attribution": pack_meta["attribution"] or q["source"],
                     "source_url": q["source_url"] or pack_meta["source_url"],
@@ -2312,12 +2896,15 @@ async def translate_pack_questions(
                 "cached": False,
                 "mock_fallback": True,
                 "untranslated": True,
-                "notice": "当前为离线演示模型，暂不支持自动翻译该题；请在「设置 → 模型服务」配置在线模型后重试。",
+                "notice": "当前为离线演示模型，暂不支持自动翻译该项；请在「设置 → 模型服务」配置在线模型后重试。",
                 "license": pack_meta["license"],
                 "attribution": pack_meta["attribution"] or q["source"],
                 "source_url": q["source_url"] or pack_meta["source_url"],
             })
             continue
+
+        # 逐题发出模型请求前复检预算双轨硬闸门，防止批译中途突破 aux_daily_call_limit 或金额/配额红线
+        _enforce_translate_budget_gate(provider, is_mock)
 
         # 在线模型翻译：无损暂存代码/公式/图片 → 严格 JSON 输出 → 校验占位符与选项数 → 写入缓存
         st_stem, saved_stem = _stash_protected_segments(orig_stem)
@@ -2329,21 +2916,28 @@ async def translate_pack_questions(
             st_opts.append(so)
             saved_opts.append(sv)
 
+        is_mat = q.get("item_kind") == "material"
         prompt = (
-            f"请把下面这道习题准确翻译为{lang_name}。\n"
+            f"请把下面这篇{'学习资料' if is_mat else '习题'}准确翻译为{lang_name}。\n"
             "严格要求：\n"
-            "1. 文本中所有形如 @@KWPROT0@@、@@KWPROT1@@ 的占位符代表数学公式、代码块或题目配图，必须原样保留且不要改写或删除。\n"
+            "1. 文本中所有形如 @@KWPROT0@@、@@KWPROT1@@ 的占位符代表数学公式、代码块或配图，必须原样保留且不要改写或删除。\n"
             "2. 不要改变选项的数量、顺序或语义对错关系。\n"
-            "3. 不要增删题目条件、数值或输入输出样例；译文自然清晰，不要加多余寒暄或【】装饰括号。\n"
+            "3. 不要增删原有条件、数值或输入输出样例；译文自然清晰，不要加多余寒暄或装饰括号。\n"
             f"目标语言：{tlang}\n"
-            f"原题 JSON：\n{json.dumps({'stem': st_stem, 'options': st_opts, 'explanation': st_exp}, ensure_ascii=False)}\n"
-            "只输出 JSON：{\"stem\": \"译后题干\", \"options\": [\"译后选项...\"], \"explanation\": \"译后解析\"}"
+            f"{'原文' if is_mat else '原题'} JSON：\n{json.dumps({'stem': st_stem, 'options': st_opts, 'explanation': st_exp}, ensure_ascii=False)}\n"
+            "只输出 JSON：{\"stem\": \"译后正文或题干\", \"options\": [\"译后选项...\"], \"explanation\": \"译后解析\"}"
         )
         sys_msg = (
-            "你是严谨的学科习题翻译助手。只输出合法 JSON，严格保留所有 @@KWPROT*@@ 占位符，"
+            "你是严谨的学科翻译助手。只输出合法 JSON，严格保留所有 @@KWPROT*@@ 占位符，"
             "绝不改动数学公式、程序代码、配图引用与选项对错关系。"
         )
-        data = await provider.json(prompt, system=sys_msg, purpose="store_translate", default={})
+        try:
+            data = await provider.json(prompt, system=sys_msg, purpose="store_translate", default={})
+        except BudgetExceededError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("在线翻译调用失败（不写入缓存）：%s", type(e).__name__)
+            data = {}
         if not isinstance(data, dict) or not str(data.get("stem") or "").strip():
             tr_stem, tr_opts, tr_exp = orig_stem, orig_opts, orig_exp
             untranslated_count += 1
@@ -2357,7 +2951,7 @@ async def translate_pack_questions(
                 "cached": False,
                 "mock_fallback": False,
                 "untranslated": True,
-                "notice": "本次翻译响应异常，已保留原题文本。",
+                "notice": "本次翻译响应异常，已保留原文（未写入译文缓存）。",
                 "license": pack_meta["license"],
                 "attribution": pack_meta["attribution"] or q["source"],
                 "source_url": q["source_url"] or pack_meta["source_url"],
@@ -2367,7 +2961,10 @@ async def translate_pack_questions(
         tr_stem = _restore_protected_segments(str(data.get("stem") or ""), saved_stem)
         tr_exp = _restore_protected_segments(str(data.get("explanation") or ""), saved_exp) if orig_exp else ""
         raw_tr_opts = data.get("options") if isinstance(data.get("options"), list) else []
-        if len(raw_tr_opts) == len(orig_opts):
+        options_mismatched = bool(orig_opts) and len(raw_tr_opts) != len(orig_opts)
+        if not orig_opts:
+            tr_opts = []
+        elif not options_mismatched:
             tr_opts = [
                 _restore_protected_segments(str(ro or orig_opts[i]), saved_opts[i])
                 for i, ro in enumerate(raw_tr_opts)
@@ -2376,13 +2973,15 @@ async def translate_pack_questions(
             tr_opts = orig_opts
 
         translated_now += 1
-        db.exec(
-            """INSERT OR REPLACE INTO store_question_translations
-               (cache_key, pack_id, question_id, source_hash, target_lang, stem, options, explanation, model_id, mock_fallback, created)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (cache_key, pack_meta["pack_id"], qid, src_hash, tlang, tr_stem,
-             config.dumps(tr_opts), tr_exp, model_id, 0, db.now()),
-        )
+        # 仅当选项结构完全保真时才写入持久化译文缓存；选项数异常回退绝不污染缓存表
+        if not options_mismatched:
+            db.exec(
+                """INSERT OR REPLACE INTO store_question_translations
+                   (cache_key, pack_id, question_id, source_hash, target_lang, stem, options, explanation, model_id, mock_fallback, created)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (cache_key, pack_meta["pack_id"], qid, src_hash, tlang, tr_stem,
+                 config.dumps(tr_opts), tr_exp, model_id, 0, db.now()),
+            )
         results.append({
             "question_id": qid,
             "target_lang": tlang,
@@ -2393,6 +2992,7 @@ async def translate_pack_questions(
             "cached": False,
             "mock_fallback": False,
             "untranslated": False,
+            "notice": "译后选项数异常已回退原选项（未写入持久译文缓存）" if options_mismatched else "",
             "license": pack_meta["license"],
             "attribution": pack_meta["attribution"] or q["source"],
             "source_url": q["source_url"] or pack_meta["source_url"],
@@ -2407,10 +3007,15 @@ async def translate_pack_questions(
         "license": pack_meta["license"],
         "attribution": pack_meta["attribution"],
         "source_url": pack_meta["source_url"],
+        "needs_confirmation": False,
+        "confirmed": True,
+        "threshold": BATCH_TRANSLATE_CONFIRM_THRESHOLD,
         "total": len(results),
         "cached_count": cached_hits,
+        "uncached_count": len(uncached_questions),
         "translated_count": translated_now,
         "mock_fallback_count": mock_fallback_count,
         "untranslated_count": untranslated_count,
+        "estimate": estimate,
         "items": results,
     }
