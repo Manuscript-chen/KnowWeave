@@ -1131,8 +1131,8 @@ def _extract_js_function_bodies(cleaned_src: str) -> list[tuple[str, int, int, i
     return out
 
 
-# Toggle for @@KWBLANK_ raw .replace( ban in markdown.js (Root Integrator flips to True right after C2 merges TreeWalker fix)
-_ENFORCE_KWBLANK_RAW_REPLACE = False
+# Enforce @@KWBLANK_ raw .replace( ban in markdown.js (active after TreeWalker migration)
+_ENFORCE_KWBLANK_RAW_REPLACE = True
 
 
 def _split_top_level_js_statements(code: str) -> list[str]:
