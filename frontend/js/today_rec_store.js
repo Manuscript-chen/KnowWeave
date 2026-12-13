@@ -299,7 +299,11 @@ export function buildUnifiedTodayRecs({ dailyData = null, session = null, kbs = 
     if (/tcp|udp|http|网络|ip|路由/.test(t)) return '计算机网络';
     if (/sql|数据库|索引|事务|b\+/.test(t)) return '数据库';
     if (/数字电路|逻辑门|卡诺图|锁存器|触发器|状态机|嵌入式|stm32|gpio|中断|指针/.test(t)) return '硬件与嵌入式';
-    if (/傅里叶|微积分|导数|积分|矩阵|线性代数|概率|离散数学/.test(t)) return '数学基础';
+    if (/傅里叶|拉普拉斯|微积分|导数|积分|矩阵|线性代数|特征值|概率|离散数学/.test(t)) return '数学基础';
+    if (/日语|英语|英文|法语|德语|外语|假名|五段动词|一段动词|て形|助词|时态|词汇|语法/.test(t)) return '外语学习';
+    if (/化学|分子|反应|有机|无机/.test(t)) return '化学';
+    if (/物理|力学|电磁|光学|量子/.test(t)) return '物理';
+    if (/经济|金融|会计|博弈论/.test(t)) return '经管与金融';
     return '延伸专题';
   };
   const inferNodeReason = (it) => {
@@ -426,7 +430,7 @@ export function buildUnifiedTodayRecs({ dailyData = null, session = null, kbs = 
     hasReviewBeforeNew: Boolean(primaryReview),
     contextHint:
       primaryNew?.subject ||
-      (d.goals || []).find((g) => g.active !== false)?.title ||
+      (activeGoalsList.length ? activeGoalsList[activeGoalsList.length - 1]?.title : '') ||
       '今日目标与复习进度',
   };
 }

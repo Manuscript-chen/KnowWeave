@@ -1556,6 +1556,39 @@ def _starter_prompts_for_profile(stage_key: str, major: str, goal: str) -> list[
     ]
 
 
+def _has_real_learning_behavior() -> bool:
+    """零 LLM 检查是否已产生真实学习行为或非私密知识资料（空库或仅有私密笔记时严格返回 False）。"""
+    try:
+        from ..vault import store as _vstore
+        is_iso = _vstore.is_isolated_path
+    except Exception:  # noqa: BLE001
+        is_iso = lambda p: str(p or "").replace("\\", "/").lstrip("/").startswith(("_private/", "_memories/", "_inbox/")) or ".conflict-" in str(p or "")
+    try:
+        for cr in db.q("SELECT note_path FROM concepts WHERE COALESCE(kind, 'concept') != 'idea'"):
+            np_val = str(cr.get("note_path") or "").strip()
+            if not np_val or not is_iso(np_val):
+                return True
+        for evr in db.q(
+            "SELECT c.note_path FROM concept_behavior_events e LEFT JOIN concepts c ON c.id = e.concept_id LIMIT 50"
+        ):
+            np_val = str(evr.get("note_path") or "").strip()
+            if not np_val or not is_iso(np_val):
+                return True
+        if db.q1("SELECT 1 FROM messages WHERE COALESCE(hidden, 0)=0 AND role='user' LIMIT 1"):
+            return True
+        if db.q1("SELECT 1 FROM review_cards LIMIT 1") or db.q1("SELECT 1 FROM attempts LIMIT 1"):
+            return True
+        if db.q1("SELECT 1 FROM goals WHERE active=1 LIMIT 1"):
+            return True
+        for nr in db.q("SELECT path FROM notes"):
+            p = str(nr.get("path") or "").strip()
+            if p and not is_iso(p):
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def build_adaptive_home_blueprint(profile: dict | None = None) -> dict[str, Any]:
     """根据当前学习者画像、近期信号与老虎机策略，生成初始界面与今日页的自适应蓝图。"""
     prof = profile if isinstance(profile, dict) else get_profile()
@@ -1566,6 +1599,7 @@ def build_adaptive_home_blueprint(profile: dict | None = None) -> dict[str, Any]
     prefs = dict(prof.get("prefs") or {})
     stage_key = _detect_stage_key(stage)
     has_identity = bool(stage or grade or major)
+    has_real = _has_real_learning_behavior()
 
     stage_meta: dict[str, dict[str, Any]] = {
         "elementary": {
@@ -1651,9 +1685,20 @@ def build_adaptive_home_blueprint(profile: dict | None = None) -> dict[str, Any]
         for k, v in CALIBRATION_PRESETS.items()
     ]
 
+    real_recs: list[dict[str, Any]] = []
+    if has_real:
+        try:
+            from . import planner as _planner
+            real_recs = _planner.recommendations()
+        except Exception:  # noqa: BLE001
+            real_recs = []
+
     return {
         "stage_key": stage_key,
         "has_identity": has_identity,
+        "has_real_learning": has_real,
+        "recommendations_source": "graph" if real_recs else "empty",
+        "recommendations": real_recs,
         "stage_label": meta["stage_label"],
         "headline": meta["headline"],
         "tagline": meta["tagline"],

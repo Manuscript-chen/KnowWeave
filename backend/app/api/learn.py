@@ -226,6 +226,18 @@ def card_review(card_id: str, body: ReviewIn):
             learner.record_signal(sig, concept_id=str(card["ref_id"]))
     except Exception:  # noqa: BLE001
         pass
+    # 立即同步今日已复习计数、review 计划块状态与顶部计划进度
+    try:
+        updated_plan = _apply_manual_uncheck_guard(planner.daily_plan())
+        planner._save_plan(updated_plan)
+        card = {
+            **card,
+            "today_reviews": int(updated_plan.get("today_reviews") or 0),
+            "plan_progress": updated_plan.get("progress") or {},
+            "plan": updated_plan,
+        }
+    except Exception:  # noqa: BLE001
+        pass
     return card
 
 
@@ -476,7 +488,8 @@ async def post_ai_arrange(body: AIArrangeIn):
                         source_ref=ref,
                     )
                 )
-        new_plan = planner.daily_plan(regenerate=True)
+        # 草稿箱暂存未改写正式 review_cards，保留当前计划（不破坏已锁定主线或已打卡状态）
+        new_plan = _apply_manual_uncheck_guard(planner.daily_plan())
         return {
             "kind": "review",
             "staged": True,
@@ -709,6 +722,7 @@ def _apply_manual_uncheck_guard(plan_obj: dict[str, Any], *, recalc: bool = True
             blocks,
             today_minutes=int(plan_obj.get("today_minutes") or 0),
             actual_explore=plan_obj.get("actual_explore"),
+            today_reviews=int(plan_obj.get("today_reviews") or 0),
         )
     return plan_obj
 
@@ -727,26 +741,28 @@ class CompleteIn(BaseModel):
 @router.post("/plan/complete")
 def plan_complete(body: CompleteIn):
     try:
-        plan_obj = planner.complete_block(body.date, body.index, body.done)
+        return _apply_manual_uncheck_guard(planner.complete_block(body.date, body.index, body.done))
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
-    blocks = plan_obj.get("blocks") or []
-    if 0 <= body.index < len(blocks) and isinstance(blocks[body.index], dict):
-        blk = blocks[body.index]
-        if not body.done:
-            blk["manual_unchecked"] = True
-            blk["done"] = False
-        else:
-            blk.pop("manual_unchecked", None)
-            blk["done"] = True
-        _apply_manual_uncheck_guard(plan_obj, recalc=False)
-        plan_obj["progress"] = planner._progress(
-            blocks,
-            today_minutes=int(plan_obj.get("today_minutes") or 0),
-            actual_explore=plan_obj.get("actual_explore"),
-        )
-        planner._save_plan(plan_obj)
-    return plan_obj
+
+
+class PlanPinIn(BaseModel):
+    pinned: bool = True
+    date: str | None = None
+
+
+@router.post("/plan/pin")
+def plan_pin(body: PlanPinIn):
+    try:
+        updated = _apply_manual_uncheck_guard(planner.set_mainline_pin(body.pinned, date=body.date))
+        return {
+            "ok": True,
+            "pinned": bool(updated.get("pinned", False)),
+            "date": updated.get("date"),
+            "plan": updated,
+        }
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
 
 
 class PlanAdjustIn(BaseModel):

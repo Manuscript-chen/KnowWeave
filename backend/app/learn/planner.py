@@ -153,8 +153,21 @@ def _estimate_chat_activity_by_day(days_set: set[str], since_utc_iso: str, until
     return day_mins, day_sess
 
 
+def _is_isolated_note_path(path: str | None) -> bool:
+    """复用 Vault 隔离墙判定（含 _private/、_memories/、_inbox/ 及用户自定义 private_folders）。"""
+    p = str(path or "").strip()
+    if not p:
+        return False
+    try:
+        from ..vault import store as _vstore
+        return bool(_vstore.is_isolated_path(p))
+    except Exception:  # noqa: BLE001
+        norm = p.replace("\\", "/").lstrip("/")
+        return norm.startswith(("_private/", "_memories/", "_inbox/")) or "/_private/" in norm or ".conflict-" in norm
+
+
 def estimate_day_study_minutes(d: str | None = None) -> dict[str, int]:
-    """估算指定本地自然日的真实学习分钟数（对话活跃窗口 + 做题/复习 + 计划已勾项）。"""
+    """估算指定本地自然日的真实学习分钟数（对话活跃窗口 + 做题/复习 + 计划已勾项 + 当日非私密笔记）。"""
     day_str = _check_date(d)
     d_obj = _date.fromisoformat(day_str)
     since_iso = fsrs._iso(datetime.combine(d_obj - timedelta(days=1), time(0, 0, 0), tzinfo=timezone.utc))
@@ -172,6 +185,18 @@ def estimate_day_study_minutes(d: str | None = None) -> dict[str, int]:
     plan_obj = config.loads(row["payload"], None) if row else None
     plan_m = int(((plan_obj or {}).get("progress") or {}).get("minutes_done") or 0)
     total_m = max(plan_m, chat_m + act_m)
+    if total_m == 0:
+        # 与 calendar_month / day_ledger 统一口径：当日有非私密笔记写作/编辑时计 5 分钟有效学习
+        try:
+            for nr in db.q("SELECT path, updated FROM notes WHERE updated >= ? AND updated <= ?", (since_iso, until_iso)):
+                p = str(nr.get("path") or "")
+                if not p or _is_isolated_note_path(p):
+                    continue
+                if _iso_to_local_date(nr.get("updated")) == day_str:
+                    total_m = 5
+                    break
+        except Exception:  # noqa: BLE001
+            pass
     return {
         "minutes": total_m,
         "chat_minutes": chat_m,
@@ -226,10 +251,88 @@ def _goal_fields(fields: dict) -> dict:
     return out
 
 
-def _invalidate_today_plan() -> None:
-    """目标增删改后清理今日计划缓存，确保首页今日计划立刻反映真实目标。"""
+def _learner_get(key: str, default: Any = None) -> Any:
+    row = db.q1("SELECT value FROM learner WHERE key=?", (key,))
+    return config.loads(row["value"], default) if row else default
+
+
+def _learner_set(key: str, value: Any) -> None:
+    db.exec("INSERT OR REPLACE INTO learner (key, value) VALUES (?, ?)", (key, config.dumps(value)))
+
+
+def _max_activity_rowids() -> tuple[int, int]:
+    """返回当前 concept_behavior_events 与 user messages 的最大 rowid，用于单调水印判断实时跨科活动。"""
+    ev_row = db.q1("SELECT COALESCE(MAX(rowid), 0) AS m FROM concept_behavior_events") or {}
+    msg_row = db.q1("SELECT COALESCE(MAX(rowid), 0) AS m FROM messages WHERE COALESCE(hidden, 0)=0 AND role='user'") or {}
+    return int(ev_row.get("m") or 0), int(msg_row.get("m") or 0)
+
+
+def _mark_goal_epoch(d: str | None = None) -> None:
+    """目标显式增删改时记录当前事件/消息单调水印，防止更早的演示/旧事件立即覆盖新设定目标。"""
+    day_str = _check_date(d)
     try:
-        db.exec("DELETE FROM plans WHERE date=?", (config.logical_today().isoformat(),))
+        ev_id, msg_id = _max_activity_rowids()
+        _learner_set(f"plan_goal_epoch.{day_str}", {"event_rowid": ev_id, "msg_rowid": msg_id, "ts": db.now()})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _get_goal_epoch(d: str) -> tuple[int, int]:
+    try:
+        ep = _learner_get(f"plan_goal_epoch.{d}", {}) or {}
+        if isinstance(ep, dict):
+            return int(ep.get("event_rowid") or 0), int(ep.get("msg_rowid") or 0)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0, 0
+
+
+def get_mainline_pin(date: str | None = None) -> dict[str, Any]:
+    """读取指定逻辑自然日的「锁定今日主线」图钉状态（存储在 learner 表，随重置清空，跨刷新持久）。"""
+    d = _check_date(date)
+    saved = _learner_get(f"plan_pin.{d}", None)
+    if isinstance(saved, dict):
+        return {
+            "date": d,
+            "pinned": bool(saved.get("pinned", False)),
+            "updated": saved.get("updated"),
+        }
+    row = db.q1("SELECT payload FROM plans WHERE date=?", (d,))
+    old = config.loads(row["payload"], None) if row else None
+    return {
+        "date": d,
+        "pinned": bool((old or {}).get("pinned", False)),
+        "updated": None,
+    }
+
+
+def set_mainline_pin(pinned: bool, date: str | None = None) -> dict[str, Any]:
+    """切换指定逻辑自然日的「锁定今日主线」图钉状态并返回更新后的计划。"""
+    d = _check_date(date)
+    flag = bool(pinned)
+    now_iso = db.now()
+    # 先确保当日计划已落库（使用变更前状态读取，防止先写 False 触发旧活动立即改道）
+    plan = daily_plan(d)
+    _learner_set(f"plan_pin.{d}", {"date": d, "pinned": flag, "updated": now_iso})
+    plan["pinned"] = flag
+    plan.setdefault("mainline", {})
+    plan["mainline"]["pinned"] = flag
+    plan["mainline"]["updated_at"] = now_iso
+    # 锁定或解锁当下推进单调水印，使解锁后仅对之后新产生的实质学习触发实时改道
+    ev_max, msg_max = _max_activity_rowids()
+    plan["mainline"]["seen_event_rowid"] = max(int(plan["mainline"].get("seen_event_rowid") or 0), ev_max)
+    plan["mainline"]["seen_msg_rowid"] = max(int(plan["mainline"].get("seen_msg_rowid") or 0), msg_max)
+    _hydrate_plan_metrics(plan)
+    _save_plan(plan)
+    return plan
+
+
+def _invalidate_today_plan() -> None:
+    """目标增删改后清理今日计划缓存并推进目标水印，确保首页今日计划立刻反映真实目标。"""
+    try:
+        today_str = config.logical_today().isoformat()
+        _mark_goal_epoch(today_str)
+        db.exec("DELETE FROM plans WHERE date=?", (today_str,))
     except Exception:  # noqa: BLE001
         pass
 
@@ -413,7 +516,7 @@ def _new_concepts() -> list[dict]:
         out.append(c)
 
     active_goals = list_goals(active_only=True)
-    for g in active_goals:
+    for g in reversed(active_goals):
         added_for_goal = 0
         for ref in g.get("concepts") or []:
             target = _resolve(ref)
@@ -453,7 +556,7 @@ def _new_concepts() -> list[dict]:
     return out
 
 
-def _practice_questions(concepts: list[dict], limit: int) -> list[dict]:
+def _practice_questions(concepts: list[dict], limit: int, *, allow_fallback: bool = True) -> list[dict]:
     """练习题：与待学/在学概念相关、今日（按逻辑自然日统一口径）未做过的题目。"""
     from . import exercises
     today = config.logical_today().isoformat()
@@ -464,13 +567,16 @@ def _practice_questions(concepts: list[dict], limit: int) -> list[dict]:
     picked: list[dict] = []
     ids: set[str] = set()
     for c in concepts:
-        for q in exercises.list_questions(concept=c.get("name")):
+        cname = str(c.get("name") or "").strip()
+        if not cname:
+            continue
+        for q in exercises.list_questions(concept=cname):
             if q["id"] not in done_today and q["id"] not in wrong_ids and q["id"] not in ids:
                 picked.append(q)
                 ids.add(q["id"])
             if len(picked) >= limit:
                 return picked
-    if not picked:
+    if allow_fallback and not picked:
         rows = db.q("SELECT id FROM questions ORDER BY created LIMIT ?", (limit * 3,))
         for r in rows:
             if r["id"] not in done_today and r["id"] not in wrong_ids:
@@ -614,10 +720,250 @@ def _concept_retrievability_map(concepts: list[dict]) -> dict[str, float]:
     return out
 
 
+_GENERIC_SESSION_RE = re.compile(
+    r"^(?:新对话|新的学习|学习会话|导师会话|费曼会话|出题会话|精读会话|对照推演会话|AI\s*对话|对话|New\s+Chat|新しいチャット)$",
+    re.I,
+)
+_SUBSTANTIVE_EVENT_TYPES = (
+    "dialogue_learning",
+    "dialogue_understood",
+    "note_written",
+    "quiz_passed",
+    "usable_verified",
+    "wrong_debt",
+)
+
+
+def _clean_topic_label(raw: str | None) -> str:
+    txt = re.sub(r"^(?:学习新概念|前置补漏|学习|补短板|巩固|复习|跨科)\s*[·：:]\s*", "", str(raw or "")).strip()
+    return _concise_concept_label(txt)[:40].strip()
+
+
+def _related_concepts_for_focus(main_c: dict | None) -> list[dict]:
+    """基于真实知识图谱邻域与同篇笔记章节收集与当前焦点直接相关的未掌握概念（0 LLM 调用）。"""
+    if not main_c or not main_c.get("id"):
+        return []
+    cid = str(main_c["id"])
+    seen: set[str] = {cid}
+    out: list[dict] = []
+
+    def _add(cand: dict | None) -> None:
+        if not cand or not cand.get("id"):
+            return
+        cand_id = str(cand["id"])
+        if cand_id in seen or (cand.get("kind") or "concept") == "idea":
+            return
+        if _is_isolated_note_path(cand.get("note_path")):
+            return
+        if cand.get("status") == "mastered" or float(cand.get("mastery") or 0.0) >= 0.8:
+            return
+        seen.add(cand_id)
+        out.append(cand)
+
+    # 1) 同篇笔记提取出的章节子概念（优先，严格尊重私密目录隔离墙）
+    note_p = str(main_c.get("note_path") or "").strip()
+    if note_p and not _is_isolated_note_path(note_p):
+        try:
+            for row in db.q(
+                "SELECT * FROM concepts WHERE note_path=? AND id!=? AND COALESCE(kind,'concept')!='idea' ORDER BY rowid ASC LIMIT 4",
+                (note_p, cid),
+            ):
+                _add(row)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2) 1 跳出向 extend / apply / part 关联概念
+    try:
+        links = db.q(
+            "SELECT src, dst, type FROM concept_links "
+            "WHERE (src=? OR dst=?) AND type IN ('extend', 'apply', 'part') AND valid_to IS NULL LIMIT 8",
+            (cid, cid),
+        )
+        for lk in links:
+            other_id = str(lk["dst"] if str(lk["src"]) == cid else lk["src"])
+            if other_id and other_id not in seen:
+                _add(_gcall("get_concept", other_id))
+    except Exception:  # noqa: BLE001
+        pass
+    return out[:2]
+
+
+def _detect_today_live_focus(
+    d: str,
+    *,
+    min_event_rowid: int = 0,
+    min_msg_rowid: int = 0,
+    exclude_plan: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """零额外 LLM 成本检测逻辑自然日 d 内最新实质学习焦点（行为事件 / 笔记写入 / 对话活跃会话）。
+    - 严格跳过私密目录（_private 及用户自定义 private_folders）关联概念；
+    - 若传入 exclude_plan，优先返回未被当前计划块覆盖的最新跨主题焦点，避免同秒已覆盖消息吞掉跨科笔记事件。
+    """
+    d_obj = _date.fromisoformat(d)
+    since_iso = fsrs._iso(datetime.combine(d_obj - timedelta(days=1), time(0, 0, 0), tzinfo=timezone.utc))
+    until_iso = fsrs._iso(datetime.combine(d_obj + timedelta(days=2), time(0, 0, 0), tzinfo=timezone.utc))
+
+    candidates: list[dict[str, Any]] = []
+
+    # 1) 实质性概念行为事件（dialogue_learning / dialogue_understood / note_written / quiz_passed / usable_verified / wrong_debt）
+    try:
+        ph = ",".join("?" for _ in _SUBSTANTIVE_EVENT_TYPES)
+        ev_rows = db.q(
+            f"SELECT e.rowid AS erowid, e.id AS eid, e.concept_id, e.event_type, e.payload, e.created, "
+            f"c.name, c.subject, c.summary, c.status, c.mastery, c.note_path, c.kind "
+            f"FROM concept_behavior_events e JOIN concepts c ON c.id = e.concept_id "
+            f"WHERE e.rowid > ? AND e.event_type IN ({ph}) AND e.created >= ? AND e.created <= ? "
+            f"AND COALESCE(c.kind, 'concept') != 'idea' "
+            f"ORDER BY e.rowid DESC LIMIT 20",
+            (min_event_rowid, *_SUBSTANTIVE_EVENT_TYPES, since_iso, until_iso),
+        )
+        for er in ev_rows:
+            if _iso_to_local_date(er.get("created")) != d:
+                continue
+            main_c = _gcall("get_concept", str(er["concept_id"])) or {
+                "id": er["concept_id"],
+                "name": er.get("name") or "",
+                "subject": er.get("subject") or "",
+                "summary": er.get("summary") or "",
+                "status": er.get("status") or "learning",
+                "mastery": er.get("mastery") or 0.0,
+                "note_path": er.get("note_path") or "",
+            }
+            pl = config.loads(er.get("payload"), {}) or {}
+            note_p = str(pl.get("note_path") or main_c.get("note_path") or "").strip()
+            if _is_isolated_note_path(note_p) or _is_isolated_note_path(main_c.get("note_path")):
+                continue
+            # 若同一篇笔记同时触发主概念与章节子概念的 note_written，自动归并提升到该笔记的主概念
+            if er.get("event_type") == "note_written" and note_p:
+                nrow = db.q1("SELECT title FROM notes WHERE path=?", (note_p,))
+                note_title = str((nrow or {}).get("title") or "").strip()
+                if note_title:
+                    parent_c = db.q1(
+                        "SELECT * FROM concepts WHERE note_path=? AND lower(name)=lower(?) AND COALESCE(kind,'concept')!='idea' LIMIT 1",
+                        (note_p, note_title),
+                    )
+                    if parent_c and not _is_isolated_note_path(parent_c.get("note_path")):
+                        main_c = parent_c
+                else:
+                    p_link = db.q1(
+                        "SELECT dst FROM concept_links WHERE src=? AND type='part' AND valid_to IS NULL LIMIT 1",
+                        (main_c["id"],),
+                    )
+                    if p_link and p_link.get("dst"):
+                        pc = _gcall("get_concept", str(p_link["dst"]))
+                        if pc and str(pc.get("note_path") or "") == note_p and not _is_isolated_note_path(pc.get("note_path")):
+                            main_c = pc
+
+            topic = _clean_topic_label(main_c.get("name") or "")
+            if not topic:
+                continue
+            subj = str(main_c.get("subject") or "").strip() or _infer_discipline(topic, "")
+            cand = {
+                "stream": "event",
+                "sig": f"ev:{er['erowid']}:{main_c['id']}",
+                "ts": str(er.get("created") or ""),
+                "priority": 1,
+                "rowid": int(er["erowid"]),
+                "topic": topic,
+                "concept_id": str(main_c["id"]),
+                "subject": subj,
+                "summary": str(main_c.get("summary") or ""),
+                "source_kind": str(er.get("event_type") or "event"),
+                "related_concepts": _related_concepts_for_focus(main_c),
+            }
+            candidates.append(cand)
+            if exclude_plan is None or not _is_focus_covered_by_plan(cand, exclude_plan):
+                break
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 2) 今日真实活跃对话会话（至少包含 1 条有效用户消息且标题/主题非空非泛型）
+    try:
+        msg_rows = db.q(
+            "SELECT m.rowid AS mrowid, m.session_id, m.created, s.title, s.topic, s.meta "
+            "FROM messages m JOIN sessions s ON s.id = m.session_id "
+            "WHERE m.rowid > ? AND COALESCE(m.hidden, 0)=0 AND m.role='user' AND COALESCE(s.archived, 0)=0 "
+            "AND m.created >= ? AND m.created <= ? "
+            "ORDER BY m.rowid DESC LIMIT 20",
+            (min_msg_rowid, since_iso, until_iso),
+        )
+        for mr in msg_rows:
+            if _iso_to_local_date(mr.get("created")) != d:
+                continue
+            smeta = config.loads(mr.get("meta"), {}) or {}
+            hit_c = _resolve(str(smeta.get("last_active_concept_id") or "")) if smeta.get("last_active_concept_id") else None
+            if hit_c and _is_isolated_note_path(hit_c.get("note_path")):
+                hit_c = None
+            raw_t = _clean_topic_label(mr.get("topic") or mr.get("title") or "")
+            if not hit_c and raw_t and not _GENERIC_SESSION_RE.match(raw_t):
+                c_try = _resolve(raw_t)
+                if c_try and not _is_isolated_note_path(c_try.get("note_path")):
+                    hit_c = c_try
+            topic = _clean_topic_label(hit_c.get("name") if hit_c else raw_t)
+            if not topic or _GENERIC_SESSION_RE.match(topic):
+                continue
+            subj = str((hit_c or {}).get("subject") or "").strip() or _infer_discipline(topic, "")
+            cand = {
+                "stream": "chat",
+                "sig": f"sess:{mr['session_id']}:{mr['mrowid']}:{topic.lower()}",
+                "ts": str(mr.get("created") or ""),
+                "priority": 2,
+                "rowid": int(mr["mrowid"]),
+                "topic": topic,
+                "concept_id": str((hit_c or {}).get("id") or ""),
+                "subject": subj,
+                "summary": str((hit_c or {}).get("summary") or ""),
+                "source_kind": "chat",
+                "session_id": str(mr["session_id"]),
+                "related_concepts": _related_concepts_for_focus(hit_c) if hit_c else [],
+            }
+            candidates.append(cand)
+            if exclude_plan is None or not _is_focus_covered_by_plan(cand, exclude_plan):
+                break
+    except Exception:  # noqa: BLE001
+        pass
+
+    if not candidates:
+        return None
+    if exclude_plan is not None:
+        uncovered = [c for c in candidates if not _is_focus_covered_by_plan(c, exclude_plan)]
+        if uncovered:
+            uncovered.sort(key=lambda x: (x["ts"], x["priority"], x["rowid"]), reverse=True)
+            return uncovered[0]
+    candidates.sort(key=lambda x: (x["ts"], x["priority"], x["rowid"]), reverse=True)
+    return candidates[0]
+
+
+def _is_focus_covered_by_plan(focus: dict[str, Any], plan: dict[str, Any] | None) -> bool:
+    """判断实时焦点主题是否已存在于当前计划块中（同主题/同概念不触发无谓重排，保护既有块序与勾选状态）。"""
+    if not focus or not isinstance(plan, dict):
+        return False
+    blocks = plan.get("blocks") or []
+    if not blocks:
+        return False
+    f_cid = str(focus.get("concept_id") or "").strip()
+    f_topic = _clean_topic_label(focus.get("topic") or "").lower()
+    if not f_topic and not f_cid:
+        return False
+    for b in blocks:
+        b_refs = [str(x) for x in (b.get("refs") or [])]
+        b_cid = str(b.get("concept_id") or "")
+        if f_cid and (f_cid == b_cid or f_cid in b_refs):
+            return True
+        b_name = _clean_topic_label(b.get("concept_name") or b.get("title") or "").lower()
+        if f_topic and b_name:
+            if f_topic == b_name or (min(len(f_topic), len(b_name)) >= 2 and (f_topic in b_name or b_name in f_topic)):
+                return True
+        # 练习块关联的概念也检查，避免作答已有练习块中的题目导致块序抖动
+        if b.get("kind") == "practice" and len(f_topic) >= 2 and f_topic in str(b.get("detail") or "").lower():
+            return True
+    return False
+
+
 def _resolve_today_anchor(plan_blocks: list[dict] | None = None, anchor_ref: str | None = None) -> dict | None:
     """确定今日学习路径与前置体检的动态锚点：
     1) 显式指定的 anchor_ref；
-    2) 今日最新活跃会话命中的概念（meta.last_active_concept_id / topic / title）；
+    2) 今日计划中的活跃主线焦点（锁定模式下严格尊重已锁计划块，未锁定时优先最新实质学习活动）；
     3) 今日计划中进行中或首个新概念块；
     4) 最近活跃的 learning 概念或活跃目标概念。
     """
@@ -627,34 +973,27 @@ def _resolve_today_anchor(plan_blocks: list[dict] | None = None, anchor_ref: str
             return hit
 
     today_str = config.logical_today().isoformat()
-    try:
-        srows = db.q(
-            "SELECT id, title, topic, meta, updated FROM sessions WHERE archived=0 ORDER BY updated DESC LIMIT 12"
-        )
-        for sr in srows:
-            if _iso_to_local_date(sr.get("updated")) != today_str:
-                continue
-            smeta = config.loads(sr.get("meta"), {}) or {}
-            last_cid = smeta.get("last_active_concept_id")
-            if last_cid:
-                hit = _resolve(str(last_cid))
-                if hit:
-                    return hit
-            for cand in (sr.get("topic"), sr.get("title")):
-                txt = re.sub(r"^(?:学习|补短板|巩固|复习|跨科)\s*[·：:]\s*", "", str(cand or "")).strip()
-                if txt:
-                    hit = _resolve(txt)
+    row = db.q1("SELECT payload FROM plans WHERE date=?", (today_str,))
+    saved_plan = config.loads(row["payload"], {}) if row else {}
+    blocks = plan_blocks if plan_blocks is not None else (saved_plan.get("blocks") or [])
+
+    if not bool(get_mainline_pin(today_str)["pinned"]):
+        ml = (saved_plan or {}).get("mainline") or {}
+        if ml.get("source") == "activity":
+            for cand in (ml.get("concept_id"), ml.get("topic")):
+                if cand:
+                    hit = _resolve(str(cand))
                     if hit:
                         return hit
-    except Exception:  # noqa: BLE001
-        pass
+        ev_ep, msg_ep = _get_goal_epoch(today_str)
+        live = _detect_today_live_focus(today_str, min_event_rowid=ev_ep, min_msg_rowid=msg_ep)
+        if live:
+            for cand in (live.get("concept_id"), live.get("topic")):
+                if cand:
+                    hit = _resolve(str(cand))
+                    if hit:
+                        return hit
 
-    blocks = plan_blocks
-    if blocks is None:
-        row = db.q1("SELECT payload FROM plans WHERE date=?", (today_str,))
-        if row:
-            pobj = config.loads(row["payload"], {}) or {}
-            blocks = pobj.get("blocks") or []
     for want_prog in (True, False):
         for b in (blocks or []):
             if b.get("done"):
@@ -669,8 +1008,8 @@ def _resolve_today_anchor(plan_blocks: list[dict] | None = None, anchor_ref: str
                 if hit:
                     return hit
 
-    # 优先取活跃目标的明确目标概念（倒查其 1–2 跳薄弱前置）
-    for g in list_goals(active_only=True):
+    # 优先取最新活跃目标的明确目标概念（倒查其 1–2 跳薄弱前置）
+    for g in reversed(list_goals(active_only=True)):
         for ref in g.get("concepts") or []:
             hit = _resolve(str(ref))
             if hit and hit.get("status") != "mastered":
@@ -906,12 +1245,27 @@ def _build_plan(d: str) -> dict:
         b["done"] = False
         b.setdefault("in_progress", False)
     is_empty = len(blocks) == 0
+    first_new = next((b for b in blocks if b.get("kind") == "new"), None)
+    ev_max, msg_max = _max_activity_rowids()
     plan = {
         "date": d,
         "total_minutes": total,
         "blocks": blocks,
         "actual_explore": [],
         "dismissed_rollover": [],
+        "pinned": False,
+        "mainline": {
+            "topic": _clean_topic_label((first_new or {}).get("concept_name") or (first_new or {}).get("title") or ""),
+            "subject": str((first_new or {}).get("subject") or ""),
+            "concept_id": str((first_new or {}).get("concept_id") or ""),
+            "source": "empty" if is_empty else "goal",
+            "activity_sig": "",
+            "switched_from": "",
+            "seen_event_rowid": ev_max,
+            "seen_msg_rowid": msg_max,
+            "pinned": False,
+            "updated_at": db.now(),
+        },
         "empty": is_empty,
         "is_placeholder": False,
         "empty_reason": "还没有学习目标、笔记或题库，设定目标或导入资料后将自动编排今日计划" if is_empty else "",
@@ -1014,10 +1368,39 @@ def _hydrate_plan_metrics(plan: dict) -> dict:
     except Exception:  # noqa: BLE001
         pass
 
+    # 同步当日真实闪卡复习日志（按时间升序取最新评分口径，仅统计非错题卡 kind != 'question'）
+    today_reviews = 0
+    latest_rating_by_card: dict[str, int] = {}
+    attempted_card_ids: set[str] = set()
+    try:
+        d_obj_rev = _date.fromisoformat(today_str)
+        rev_since = fsrs._iso(datetime.combine(d_obj_rev - timedelta(days=1), time(0, 0, 0), tzinfo=timezone.utc))
+        rev_until = fsrs._iso(datetime.combine(d_obj_rev + timedelta(days=2), time(0, 0, 0), tzinfo=timezone.utc))
+        for rl in db.q(
+            "SELECT rl.card_id, rl.rating, rl.created "
+            "FROM review_logs rl LEFT JOIN review_cards c ON c.id = rl.card_id "
+            "WHERE COALESCE(c.kind, 'concept') != 'question' AND rl.created >= ? AND rl.created <= ? "
+            "ORDER BY rl.created ASC, rl.rowid ASC",
+            (rev_since, rev_until),
+        ):
+            if _iso_to_local_date(rl.get("created")) != today_str:
+                continue
+            today_reviews += 1
+            cid_r = str(rl.get("card_id") or "")
+            if cid_r:
+                attempted_card_ids.add(cid_r)
+                latest_rating_by_card[cid_r] = int(rl.get("rating") or 0)
+    except Exception:  # noqa: BLE001
+        pass
+    passed_card_ids = {cid_r for cid_r, rt in latest_rating_by_card.items() if rt >= 2}
+    plan["today_reviews"] = today_reviews
+
     plan_concept_needles: set[str] = set()
     for b in blocks:
         b.setdefault("done", False)
         b.setdefault("in_progress", False)
+        if b.get("manual_unchecked") and b.get("done"):
+            b["done"] = False
         if b.get("kind") in ("new", "prereq"):
             ref = (b.get("refs") or [None])[0]
             cname = b.get("concept_name") or re.sub(r"^(?:学习新概念|前置补漏)[：:\s]*", "", str(b.get("title") or "")).strip()
@@ -1040,6 +1423,18 @@ def _hydrate_plan_metrics(plan: dict) -> dict:
                 b.setdefault("concept_status", "new")
                 if cname:
                     plan_concept_needles.add(cname.lower())
+        elif b.get("kind") == "review":
+            refs = [str(x) for x in (b.get("refs") or []) if str(x)]
+            passed = [cid_r for cid_r in refs if cid_r in passed_card_ids]
+            attempted = [cid_r for cid_r in refs if cid_r in attempted_card_ids]
+            b["reviewed_count"] = len(passed)
+            b["attempted_count"] = len(attempted)
+            b["total_count"] = len(refs)
+            if not b["done"]:
+                if attempted:
+                    b["in_progress"] = True
+                if refs and len(passed) >= len(refs) and not b.get("manual_unchecked"):
+                    b["done"] = True
         elif b.get("kind") == "practice" and not b["done"]:
             refs = b.get("refs") or []
             if refs:
@@ -1049,7 +1444,7 @@ def _hydrate_plan_metrics(plan: dict) -> dict:
                     done_today = {r["question_id"] for r in att_rows if _iso_to_local_date(r.get("created")) == today_str}
                     if done_today:
                         b["in_progress"] = True
-                        if len(done_today) >= len(refs):
+                        if len(done_today) >= len(refs) and not b.get("manual_unchecked"):
                             b["done"] = True
                 except Exception:  # noqa: BLE001
                     pass
@@ -1111,25 +1506,45 @@ def _hydrate_plan_metrics(plan: dict) -> dict:
         "total": len(rollover_items) + len(parking_items),
     }
 
-    plan["progress"] = _progress(blocks, today_minutes=plan["today_minutes"], actual_explore=plan["actual_explore"])
+    plan["progress"] = _progress(
+        blocks,
+        today_minutes=plan["today_minutes"],
+        actual_explore=plan["actual_explore"],
+        today_reviews=today_reviews,
+    )
     plan["mastery_summary"] = _graph_mastery_summary()
     return plan
 
 
-def _progress(blocks: list[dict], *, today_minutes: int = 0, actual_explore: list[dict] | None = None) -> dict:
+def _progress(
+    blocks: list[dict],
+    *,
+    today_minutes: int = 0,
+    actual_explore: list[dict] | None = None,
+    today_reviews: int = 0,
+) -> dict:
     done = [b for b in blocks if b.get("done")]
     in_prog = [b for b in blocks if not b.get("done") and b.get("in_progress")]
     total_min = sum(int(b.get("minutes") or 0) for b in blocks)
     done_min = sum(int(b.get("minutes") or 0) for b in done)
+    partial_min = 0.0
+    for b in blocks:
+        if b.get("done") or b.get("manual_unchecked"):
+            continue
+        if b.get("kind") == "review":
+            tot_c = int(b.get("total_count") or len(b.get("refs") or []))
+            rev_c = int(b.get("reviewed_count") or 0)
+            if tot_c > 0 and rev_c > 0:
+                partial_min += float(b.get("minutes") or 0) * min(1.0, rev_c / tot_c)
     explore_min = sum(int(x.get("minutes") or 0) for x in (actual_explore or []))
     has_explore = bool(actual_explore)
     status = (
         "done"
         if blocks and len(done) == len(blocks)
-        else ("in_progress" if (done or in_prog or has_explore) else "pending")
+        else ("in_progress" if (done or in_prog or has_explore or int(today_reviews or 0) > 0) else "pending")
     )
     eff_done_min = max(done_min, int(today_minutes or 0))
-    ratio = round(min(1.0, done_min / total_min), 3) if total_min else (1.0 if eff_done_min > 0 else 0.0)
+    ratio = round(min(1.0, (done_min + partial_min) / total_min), 3) if total_min else (1.0 if eff_done_min > 0 else 0.0)
     return {
         "done": len(done),
         "in_progress": len(in_prog),
@@ -1137,6 +1552,7 @@ def _progress(blocks: list[dict], *, today_minutes: int = 0, actual_explore: lis
         "minutes_done": done_min,
         "minutes_total": total_min,
         "today_minutes": int(today_minutes or 0),
+        "today_reviews": int(today_reviews or 0),
         "actual_explore_minutes": explore_min,
         "ratio": ratio,
         "status": status,
@@ -1223,6 +1639,244 @@ def insert_prereq_block(concept_ref: str, anchor_name: str = "", date: str | Non
     return plan
 
 
+def _reroute_plan_to_focus(
+    d: str,
+    old_plan: dict[str, Any] | None,
+    focus: dict[str, Any],
+) -> dict[str, Any]:
+    """跨专业/跨主题实时改道（0 LLM 调用）：
+    - 完整保留所有当日已完成打卡块（done=True）；
+    - 清除旧缓存中的未完成计划块，围绕最新实质在学主题与真实图谱邻域/遗忘曲线重建剩余计划块。
+    """
+    old = old_plan if isinstance(old_plan, dict) else {}
+    total = int(old.get("total_minutes") or 0) if old.get("budget_override") else _daily_minutes()
+    if total <= 0:
+        total = _daily_minutes()
+    done_blocks = [dict(b) for b in (old.get("blocks") or []) if b.get("done")]
+    done_titles = {str(b.get("title") or "").strip().lower() for b in done_blocks}
+    done_cids = {
+        str(b.get("concept_id") or (b.get("refs") or [""])[0] or "").strip()
+        for b in done_blocks
+        if b.get("concept_id") or b.get("refs")
+    }
+    done_kinds = {str(b.get("kind") or "") for b in done_blocks}
+    done_minutes = sum(int(b.get("minutes") or 0) for b in done_blocks)
+    remaining = max(float(MIN_PER_NEW), float(total - done_minutes))
+
+    topic = _clean_topic_label(focus.get("topic") or "")
+    focus_cid = str(focus.get("concept_id") or "").strip()
+    focus_c = _resolve(focus_cid) if focus_cid else (_resolve(topic) if topic else None)
+    if focus_c:
+        focus_cid = str(focus_c["id"])
+        topic = _clean_topic_label(focus_c.get("name") or topic)
+    focus_subj = str(focus.get("subject") or (focus_c or {}).get("subject") or _infer_discipline(topic, "")).strip()
+    focus_summary = str(focus.get("summary") or (focus_c or {}).get("summary") or "").strip()
+
+    prev_ml = old.get("mainline") or {}
+    prev_topic = str(prev_ml.get("topic") or "").strip()
+    if not prev_topic:
+        first_old = next((b for b in (old.get("blocks") or []) if not b.get("done") and b.get("kind") == "new"), None)
+        prev_topic = _clean_topic_label((first_old or {}).get("concept_name") or (first_old or {}).get("title") or "")
+
+    end = _end_of_day_utc(d)
+    new_blocks: list[dict[str, Any]] = []
+    auto_prereq_ids: set[str] = set()
+
+    # 0) 围绕新主线焦点做 1–2 跳前置体检，红区薄弱前置优先插队（<=2 项）
+    if focus_c and remaining >= 8:
+        diag = prereq_diagnostics(anchor_ref=focus_c["id"], plan_blocks=[])
+        anchor_name = (diag.get("anchor") or {}).get("name") or topic
+        for pn in (diag.get("red_nodes") or [])[:MAX_AUTO_PREREQ]:
+            if remaining < 8:
+                break
+            pid = str(pn["id"])
+            if pid in done_cids or f"前置补漏：{pn['name']}".lower() in done_titles:
+                continue
+            m = int(min(MIN_PER_PREREQ, max(8, remaining)))
+            new_blocks.append({
+                "kind": "prereq",
+                "title": f"前置补漏：{pn['name']}",
+                "detail": (f"学「{anchor_name}」前建议先补 · " if anchor_name else "前置薄弱预警 · ") + pn["reason"],
+                "minutes": m,
+                "refs": [pid],
+                "concept_id": pid,
+                "concept_name": pn["full_name"] or pn["name"],
+                "mastery": pn["mastery"],
+                "retrievability": pn["retrievability"],
+                "risk": pn["risk"],
+                "zone": "red",
+                "auto_inserted": True,
+                "concept_status": pn.get("status") or "review",
+                "done": False,
+                "in_progress": False,
+            })
+            auto_prereq_ids.add(pid)
+            remaining -= m
+
+    # 1) FSRS 到期复习（若今日尚未打卡完成 review 块且有到期卡）
+    review_cards = [c for c in fsrs.due_cards(now=end, limit=500) if c["kind"] != "question"]
+    if review_cards and "review" not in done_kinds and remaining >= MIN_PER_NEW + 4:
+        cap = min(max(5.0, total * REVIEW_SHARE), max(5.0, remaining - MIN_PER_NEW))
+        minutes = min(math.ceil(len(review_cards) * MIN_PER_REVIEW), cap)
+        n = max(1, min(len(review_cards), int(minutes // MIN_PER_REVIEW) or 1))
+        sel = review_cards[:n]
+        new_blocks.append({
+            "kind": "review",
+            "title": f"复习 {n} 张到期卡片",
+            "detail": "FSRS 到期：" + "、".join(truncate_math_safe(c.get("front") or c["ref_id"], 28) for c in sel[:5]) + ("…" if n > 5 else ""),
+            "minutes": int(math.ceil(minutes)),
+            "refs": [c["id"] for c in sel],
+            "done": False,
+            "in_progress": False,
+        })
+        remaining -= math.ceil(minutes)
+
+    # 2) 错题重做（仅保留已到期错题且不挤占新主线核心块）
+    wrong_rows = db.q(
+        "SELECT w.question_id, w.cause, w.count, c.due FROM wrong_book w "
+        "LEFT JOIN review_cards c ON c.id=w.card_id WHERE w.graduated=0 ORDER BY c.due, w.count DESC"
+    )
+    end_iso = fsrs._iso(end)
+    wrong_due = [r for r in wrong_rows if not r.get("due") or r["due"] <= end_iso]
+    if wrong_due and "wrong" not in done_kinds and remaining >= MIN_PER_NEW + 5:
+        cap = min(max(6.0, total * WRONG_SHARE), max(6.0, remaining - MIN_PER_NEW))
+        minutes = min(math.ceil(len(wrong_due) * MIN_PER_WRONG), cap)
+        n = max(1, min(len(wrong_due), int(minutes // MIN_PER_WRONG) or 1))
+        sel = wrong_due[:n]
+        causes = sorted({r["cause"] for r in sel if r.get("cause")})
+        new_blocks.append({
+            "kind": "wrong",
+            "title": f"重做 {n} 道错题",
+            "detail": "错因：" + ("、".join(causes) if causes else "还没分类") + "；连对 3 次就过关",
+            "minutes": int(math.ceil(minutes)),
+            "refs": [r["question_id"] for r in sel],
+            "done": False,
+            "in_progress": False,
+        })
+        remaining -= math.ceil(minutes)
+
+    # 3) 新主线焦点块 + 同主题图谱邻域未掌握延伸块（彻底替换旧专业未完成块）
+    focus_concepts: list[dict[str, Any]] = []
+    if topic and (not focus_cid or focus_cid not in auto_prereq_ids) and f"学习新概念：{topic}".lower() not in done_titles:
+        m = int(max(10, min(MIN_PER_NEW, remaining)))
+        subj_tag = f"{focus_subj} · " if focus_subj else ""
+        detail_txt = focus_summary[:120] if focus_summary else f"{subj_tag}已随当前学习动态切换主线：先理清核心概念，再做随堂巩固"
+        new_blocks.append({
+            "kind": "new",
+            "title": f"学习新概念：{topic}",
+            "detail": detail_txt,
+            "minutes": m,
+            "refs": [focus_cid or topic],
+            "concept_id": focus_cid,
+            "concept_name": topic,
+            "subject": focus_subj,
+            "mastery": round(float((focus_c or {}).get("mastery") or 0.0), 3),
+            "concept_status": (focus_c or {}).get("status") or "learning",
+            "done": False,
+            "in_progress": True,
+            "mainline_switched": True,
+        })
+        focus_concepts.append(focus_c or {"id": focus_cid or topic, "name": topic, "subject": focus_subj})
+        remaining = max(0.0, remaining - m)
+
+    related = list(focus.get("related_concepts") or [])
+    if not related and focus_c:
+        related = _related_concepts_for_focus(focus_c)
+    added_rel = 0
+    for rc in related:
+        if remaining < 10 or added_rel >= 2:
+            break
+        rc_id = str(rc.get("id") or "")
+        rc_name = _clean_topic_label(rc.get("name") or "")
+        if not rc_name or rc_id in auto_prereq_ids or rc_id in done_cids or rc_id == focus_cid:
+            continue
+        if f"学习新概念：{rc_name}".lower() in done_titles:
+            continue
+        m = int(min(MIN_PER_NEW, remaining))
+        new_blocks.append({
+            "kind": "new",
+            "title": f"学习新概念：{rc_name}",
+            "detail": (rc.get("summary") or f"围绕「{topic}」的同主题延伸节点")[:120],
+            "minutes": m,
+            "refs": [rc_id or rc_name],
+            "concept_id": rc_id,
+            "concept_name": rc_name,
+            "subject": str(rc.get("subject") or focus_subj),
+            "mastery": round(float(rc.get("mastery") or 0.0), 3),
+            "concept_status": rc.get("status") or "new",
+            "done": False,
+            "in_progress": False,
+            "mainline_switched": True,
+        })
+        focus_concepts.append(rc)
+        remaining = max(0.0, remaining - m)
+        added_rel += 1
+
+    # 4) 仅匹配新主线主题的练习题（不拉入旧专业练习题）
+    if remaining >= 5 and focus_concepts:
+        practice_pool = _practice_questions(focus_concepts, 10, allow_fallback=False)
+        if practice_pool:
+            practice_cap = min(30, max(10, int(round(total * 0.35))))
+            budget_for_practice = min(int(remaining), practice_cap)
+            n = max(1, min(len(practice_pool), max(1, int(budget_for_practice // MIN_PER_PRACTICE))))
+            sel = practice_pool[:n]
+            est_m = max(10, min(budget_for_practice, int(math.ceil(len(sel) * MIN_PER_PRACTICE))))
+            new_blocks.append({
+                "kind": "practice",
+                "title": f"练习 {len(sel)} 道题",
+                "detail": f"巩固当前主线：{topic}"[:60],
+                "minutes": est_m,
+                "refs": [q["id"] for q in sel],
+                "done": False,
+                "in_progress": False,
+            })
+
+    merged_blocks = [*done_blocks, *new_blocks]
+    ev_max, msg_max = _max_activity_rowids()
+    # 移除已晋升为主线的新主题，避免同主题重复出现在 actual_explore
+    cleaned_explore = [
+        ex for ex in (old.get("actual_explore") or [])
+        if isinstance(ex, dict) and _clean_topic_label(ex.get("topic") or "").lower() != topic.lower()
+    ]
+    plan: dict[str, Any] = {
+        "date": d,
+        "total_minutes": total,
+        "blocks": merged_blocks,
+        "actual_explore": cleaned_explore[:5],
+        "dismissed_rollover": list(old.get("dismissed_rollover") or []),
+        "deferred_blocks": list(old.get("deferred_blocks") or []),
+        "pinned": False,
+        "mainline": {
+            "topic": topic,
+            "subject": focus_subj,
+            "concept_id": focus_cid,
+            "summary": focus_summary[:140],
+            "source": "activity",
+            "source_kind": str(focus.get("source_kind") or "activity"),
+            "activity_sig": str(focus.get("sig") or f"focus:{topic.lower()}"),
+            "switched_from": prev_topic if prev_topic and prev_topic.lower() != topic.lower() else str(prev_ml.get("switched_from") or ""),
+            "seen_event_rowid": ev_max,
+            "seen_msg_rowid": msg_max,
+            "pinned": False,
+            "updated_at": db.now(),
+        },
+        "empty": len(merged_blocks) == 0,
+        "is_placeholder": False,
+        "empty_reason": "" if merged_blocks else "还没有学习目标、笔记或题库，设定目标或导入资料后将自动编排今日计划",
+        "due_counts": {
+            "prereq": len(auto_prereq_ids),
+            "review": len(review_cards),
+            "wrong": len(wrong_due),
+            "new": len(focus_concepts),
+        },
+    }
+    if old.get("budget_override"):
+        plan["budget_override"] = True
+    _hydrate_plan_metrics(plan)
+    _save_plan(plan)
+    return plan
+
+
 def record_chat_activity(
     session_id: str,
     topic: str = "",
@@ -1232,56 +1886,89 @@ def record_chat_activity(
 ) -> dict[str, Any]:
     """零额外小模型聊天联动：对话每轮结束由纯函数调用。
     - 命中今日计划块则标为进行中；
-    - 计划外主题记入今日实学 actual_explore；
-    - 沿当前活跃概念逆向查 1–2 跳前置，若有红区前置未入计划且当日自动插队未满 2 项，自动插至首位。
+    - 未锁定主线时，跨专业/计划外实质主题立即切换今日主线与未完成计划块（保留已完成打卡项）；
+    - 已锁定主线时，跨科探索仅记入今日实学 actual_explore 与真实时长，不改写剩余计划块；
+    - 未锁定主线时，沿当前活跃概念逆向查 1–2 跳前置，若有红区前置未入计划且当日自动插队未满 2 项，自动插至首位。
     """
     d = config.logical_today().isoformat()
+    prev_row = db.q1("SELECT payload FROM plans WHERE date=?", (d,))
+    prev_plan = config.loads(prev_row["payload"], {}) if prev_row else {}
+    prev_sig = str((prev_plan.get("mainline") or {}).get("activity_sig") or "")
     plan = daily_plan(d)
+    new_sig = str((plan.get("mainline") or {}).get("activity_sig") or "")
     blocks = plan.get("blocks") or []
-    clean_topic = re.sub(r"^(?:学习|补短板|巩固|复习|跨科)\s*[·：:]\s*", "", str(topic or "")).strip()
+    clean_topic = _clean_topic_label(topic)
     cids = [str(x) for x in (concept_ids or []) if str(x).strip()]
     cnames = [str(x).strip() for x in (concept_names or []) if str(x).strip()]
+    is_pinned = bool(plan.get("pinned"))
 
     matched = False
+    matched_any_block = False
     changed = False
     for b in blocks:
+        b_refs = [str(x) for x in (b.get("refs") or [])]
+        b_cid = str(b.get("concept_id") or "")
+        b_name = _clean_topic_label(b.get("concept_name") or b.get("title") or "").lower()
+        is_hit = any(cid == b_cid or cid in b_refs for cid in cids) or any(
+            cn.lower() == b_name or (b_name and min(len(b_name), len(cn)) >= 2 and (b_name in cn.lower() or cn.lower() in b_name))
+            for cn in ([clean_topic] + cnames)
+            if cn
+        )
+        if not is_hit:
+            continue
+        matched_any_block = True
         if b.get("done"):
             continue
-        b_refs = [str(x) for x in (b.get("refs") or [])]
-        b_name = str(b.get("concept_name") or re.sub(r"^(?:学习新概念|前置补漏)[：:\s]*", "", str(b.get("title") or ""))).strip().lower()
-        if any(cid in b_refs for cid in cids) or any(cn.lower() == b_name or (b_name and b_name in cn.lower()) for cn in ([clean_topic] + cnames) if cn):
-            matched = True
-            if not b.get("in_progress"):
-                b["in_progress"] = True
-                changed = True
+        matched = True
+        if not b.get("in_progress"):
+            b["in_progress"] = True
+            changed = True
 
     explore_added = False
-    generic_re = re.compile(r"^(?:新对话|学习会话|导师会话|费曼会话|出题会话|精读会话|AI\s*对话|对话)$", re.I)
-    if not matched and clean_topic and not generic_re.match(clean_topic):
-        expl = list(plan.get("actual_explore") or [])
-        low = clean_topic.lower()
-        hit = next((x for x in expl if str(x.get("topic") or "").strip().lower() == low or str(x.get("session_id") or "") == session_id), None)
-        if hit is None:
-            expl.insert(0, {
-                "topic": _concise_concept_label(clean_topic)[:28],
+    rerouted = bool(new_sig and new_sig != prev_sig and (plan.get("mainline") or {}).get("source") == "activity")
+    focus_topic = clean_topic or (cnames[0] if cnames else "")
+    if not matched_any_block and focus_topic and not _GENERIC_SESSION_RE.match(focus_topic):
+        if not is_pinned:
+            focus_c = _resolve(cids[0]) if cids else _resolve(focus_topic)
+            _, msg_max = _max_activity_rowids()
+            focus_obj = {
+                "sig": f"chat:{session_id}:{msg_max}:{focus_topic.lower()}",
+                "topic": _clean_topic_label((focus_c or {}).get("name") or focus_topic),
+                "concept_id": str((focus_c or {}).get("id") or (cids[0] if cids else "")),
+                "subject": str((focus_c or {}).get("subject") or _infer_discipline(focus_topic, "")),
+                "summary": str((focus_c or {}).get("summary") or ""),
+                "source_kind": "chat",
                 "session_id": session_id,
-                "concept_id": cids[0] if cids else "",
-                "minutes": 2,
-                "updated": db.now(),
-            })
-            plan["actual_explore"] = expl[:5]
-            explore_added = True
-            changed = True
+                "related_concepts": _related_concepts_for_focus(focus_c) if focus_c else [],
+            }
+            plan = _reroute_plan_to_focus(d, plan, focus_obj)
+            rerouted = True
+            changed = False
         else:
-            hit["updated"] = db.now()
-            if cids and not hit.get("concept_id"):
-                hit["concept_id"] = cids[0]
-            changed = True
+            expl = list(plan.get("actual_explore") or [])
+            low = focus_topic.lower()
+            hit = next((x for x in expl if str(x.get("topic") or "").strip().lower() == low or str(x.get("session_id") or "") == session_id), None)
+            if hit is None:
+                expl.insert(0, {
+                    "topic": _concise_concept_label(focus_topic)[:28],
+                    "session_id": session_id,
+                    "concept_id": cids[0] if cids else "",
+                    "minutes": 2,
+                    "updated": db.now(),
+                })
+                plan["actual_explore"] = expl[:5]
+                explore_added = True
+                changed = True
+            else:
+                hit["updated"] = db.now()
+                if cids and not hit.get("concept_id"):
+                    hit["concept_id"] = cids[0]
+                changed = True
 
-    # 红区前置阈值自动检查（受每日 MAX_AUTO_PREREQ 硬上限约束）
+    # 红区前置阈值自动检查（受每日 MAX_AUTO_PREREQ 硬上限约束；主线锁定时仅对已命中计划内主题生效）
     auto_prereqs_added: list[str] = []
     anchor_ref = cids[0] if cids else (cnames[0] if cnames else clean_topic)
-    if anchor_ref:
+    if anchor_ref and (not is_pinned or matched):
         auto_cnt = sum(1 for b in (plan.get("blocks") or []) if b.get("kind") == "prereq" and b.get("auto_inserted"))
         if auto_cnt < MAX_AUTO_PREREQ:
             diag = prereq_diagnostics(anchor_ref=anchor_ref, plan_blocks=plan.get("blocks") or [])
@@ -1303,6 +1990,8 @@ def record_chat_activity(
         _save_plan(plan)
     return {
         "matched_plan": matched,
+        "rerouted": rerouted,
+        "pinned": is_pinned,
         "actual_explore_added": explore_added,
         "auto_prereqs_added": auto_prereqs_added,
         "today_minutes": int(plan.get("today_minutes") or 0),
@@ -1327,6 +2016,13 @@ def adjust_plan(
     blocks = list(plan.get("blocks") or [])
     tgt = str(target or "").strip()
     low_tgt = tgt.lower()
+
+    if act in ("pin", "unpin", "toggle_pin"):
+        cur_pin = bool(get_mainline_pin(d)["pinned"])
+        next_pin = True if act == "pin" else (False if act == "unpin" else (not cur_pin))
+        updated = set_mainline_pin(next_pin, date=d)
+        msg = "已锁定今日主线，跨科探索仅记录学习时长与概念事件，不再改写当日剩余计划块。" if next_pin else "已解除今日主线锁定，后续新学习主题可实时联动更新今日计划。"
+        return {"ok": True, "action": act, "pinned": next_pin, "summary": msg, "plan": updated}
 
     if act == "insert_prereq":
         if not tgt:
@@ -1496,15 +2192,18 @@ def _has_plan_sources() -> bool:
 
 
 def daily_plan(date: str | None = None, regenerate: bool = False) -> dict:
-    """某天的学习计划（确定性编排，缓存到 plans 表）。
+    """某天的学习计划（确定性编排，缓存到 plans 表，支持实时跨专业主线改道与主线锁定）。
 
     - 全新空库不生成默认「起步导学/起步热身」占位任务，返回空 blocks 并附带 empty=True。
     - 若 plans 表中残存旧版占位计划缓存，自动清洗重算（空库返回空计划，有真实资料则返回真实计划）。
     - 若缓存为空计划但用户已新增目标/题库/概念/复习卡，自动刷新生成计划。
+    - 当日未锁定主线时，若检测到新的跨专业实质学习活动（笔记/对话/概念事件），立即清除旧未完成缓存块并切换主线（完整保留已完成打卡项，0 LLM 调用）。
     """
     d = _check_date(date)
+    is_today = (d == config.logical_today().isoformat())
     row = db.q1("SELECT payload FROM plans WHERE date=?", (d,))
     old = config.loads(row["payload"], None) if row else None
+    is_pinned = bool(get_mainline_pin(d)["pinned"])
 
     has_legacy_placeholder = bool(old and _has_placeholder_blocks(old))
     old_is_empty = bool(old and not (old.get("blocks") or []))
@@ -1525,9 +2224,41 @@ def daily_plan(date: str | None = None, regenerate: bool = False) -> dict:
             should_refresh_stale = True
 
     if old and not regenerate and not should_refresh_stale:
+        # 实时跨专业主线检测（仅当日且未锁定时生效，严格 0 LLM 调用）
+        if is_today and not is_pinned:
+            ev_ep, msg_ep = _get_goal_epoch(d)
+            old_ml = old.get("mainline") or {}
+            min_ev = max(ev_ep, int(old_ml.get("seen_event_rowid") or 0))
+            min_msg = max(msg_ep, int(old_ml.get("seen_msg_rowid") or 0))
+            live_focus = _detect_today_live_focus(d, min_event_rowid=min_ev, min_msg_rowid=min_msg, exclude_plan=old)
+            if live_focus and live_focus["sig"] != old_ml.get("activity_sig"):
+                if not _is_focus_covered_by_plan(live_focus, old):
+                    return _reroute_plan_to_focus(d, old, live_focus)
+                # 仅推进已确认覆盖的那个数据流水印，绝不吞掉同秒另一条流的新跨科事件
+                old.setdefault("mainline", {})
+                if live_focus.get("stream") == "event":
+                    old["mainline"]["seen_event_rowid"] = max(min_ev, int(live_focus.get("rowid") or 0))
+                elif live_focus.get("stream") == "chat":
+                    old["mainline"]["seen_msg_rowid"] = max(min_msg, int(live_focus.get("rowid") or 0))
+                _save_plan(old)
+
         is_empty = len(old.get("blocks") or []) == 0
         old.setdefault("empty", is_empty)
         old.setdefault("is_placeholder", False)
+        old["pinned"] = is_pinned
+        old.setdefault("mainline", {
+            "topic": _clean_topic_label(
+                next((b.get("concept_name") or b.get("title") for b in (old.get("blocks") or []) if not b.get("done") and b.get("kind") == "new"), "")
+            ),
+            "subject": "",
+            "concept_id": "",
+            "source": "empty" if is_empty else "goal",
+            "activity_sig": "",
+            "switched_from": "",
+            "pinned": is_pinned,
+            "updated_at": db.now(),
+        })
+        old["mainline"]["pinned"] = is_pinned
         if is_empty and not old.get("empty_reason"):
             old["empty_reason"] = "还没有学习目标、笔记或题库，设定目标或导入资料后将自动编排今日计划"
         _hydrate_plan_metrics(old)
@@ -1537,12 +2268,26 @@ def daily_plan(date: str | None = None, regenerate: bool = False) -> dict:
     if old and (regenerate or should_refresh_stale) and not has_legacy_placeholder:
         done_keys = {(b["kind"], b["title"]) for b in old.get("blocks", []) if b.get("done")}
         prog_keys = {(b["kind"], b["title"]) for b in old.get("blocks", []) if b.get("in_progress")}
+        uncheck_keys = {(b["kind"], b["title"]) for b in old.get("blocks", []) if b.get("manual_unchecked")}
         for b in plan["blocks"]:
-            if (b["kind"], b["title"]) in done_keys:
+            k = (b["kind"], b["title"])
+            if k in uncheck_keys:
+                b["done"] = False
+                b["manual_unchecked"] = True
+            elif k in done_keys:
                 b["done"] = True
-            elif (b["kind"], b["title"]) in prog_keys:
+            elif k in prog_keys:
                 b["in_progress"] = True
         _hydrate_plan_metrics(plan)
+    # 若为当日首次构建且未锁定，检查在目标之后是否已有新的实质学习焦点
+    if is_today and not is_pinned and not regenerate:
+        ev_ep, msg_ep = _get_goal_epoch(d)
+        live_focus = _detect_today_live_focus(d, min_event_rowid=ev_ep, min_msg_rowid=msg_ep)
+        if live_focus and not _is_focus_covered_by_plan(live_focus, plan):
+            return _reroute_plan_to_focus(d, plan, live_focus)
+    plan["pinned"] = is_pinned
+    if isinstance(plan.get("mainline"), dict):
+        plan["mainline"]["pinned"] = is_pinned
     _save_plan(plan)
     return plan
 
@@ -1556,7 +2301,13 @@ def complete_block(date: str | None, index: int, done: bool = True) -> dict:
         raise ValueError("index 必须是整数") from None
     if not 0 <= index < len(plan["blocks"]):
         raise ValueError(f"index 越界（共 {len(plan['blocks'])} 个任务块）")
-    plan["blocks"][index]["done"] = bool(done)
+    blk = plan["blocks"][index]
+    if done:
+        blk.pop("manual_unchecked", None)
+        blk["done"] = True
+    else:
+        blk["manual_unchecked"] = True
+        blk["done"] = False
     _hydrate_plan_metrics(plan)
     _save_plan(plan)
     return plan
@@ -1582,55 +2333,122 @@ def _concise_concept_label(raw: str) -> str:
 
 
 def recommendations() -> list[dict]:
-    """推荐：补短板（在学概念的未掌握前置）+ 跨学科关联（graph.insights）+ 稍后待学条目（自动去重并附中文类型标签）。"""
+    """推荐：100% 源自真实概念图谱邻域与 FSRS 遗忘曲线（空库返回空列表，零写死模板）：
+    - 前置补漏（gap）：在学/待复习概念的未掌握或记忆衰减前置
+    - 到期复习（review）：FSRS 到期非错题记忆卡
+    - 纵向延伸（extension）：基于已学/在学概念的 1 跳图谱延伸邻域
+    - 跨学科关联（insight）：基于真实跨科边/语义桥接的异学科同构
+    - 暂存待学（parking）：学习者主动暂存条目
+    """
     out: list[dict] = []
     seen: set[str] = set()
     seen_titles: set[str] = set()
 
+    def _clean(raw: Any) -> str:
+        return str(raw or "").replace("「", "").replace("」", "").strip()
+
     def _emit(item: dict) -> None:
-        tk = re.sub(r"\s+", "", str(item.get("title") or "")).lower()
+        item["title"] = _clean(item.get("title"))
+        item["detail"] = _clean(item.get("detail"))
+        tk = re.sub(r"\s+", "", item["title"]).lower()
         if not tk or tk in seen_titles:
             return
         seen_titles.add(tk)
         out.append(item)
 
-    for c in (_gcall("list_concepts", status="learning", default=[]) or [])[:30]:
+    # 1) 前置补漏（严格来自真实 concept_links prereq 边 + 批量 C++17 FSRS 遗忘曲线，零 N+1 查询）
+    active_c = (
+        (_gcall("list_concepts", status="learning", default=[]) or [])[:20]
+        + (_gcall("list_concepts", status="review", default=[]) or [])[:10]
+    )
+    prereq_pairs: list[tuple[dict, dict]] = []
+    prereq_nodes_by_id: dict[str, dict] = {}
+    for c in active_c:
         for nb in _gcall("neighbors", c["id"], types=["prereq"], hops=1, default=[]) or []:
             pc, link = nb.get("concept") or {}, nb.get("link") or {}
-            # 只要"指向当前概念"的前置边（src 是前置，dst 是当前概念）；缺方向信息时也接受
             if link.get("dst") not in (None, c["id"]) or pc.get("id") == c["id"]:
                 continue
-            if not pc.get("id") or float(pc.get("mastery") or 0) >= 0.6 or pc["id"] in seen:
+            pid = str(pc.get("id") or "")
+            if not pid or pid in seen or _is_isolated_note_path(pc.get("note_path")):
                 continue
-            seen.add(pc["id"])
-            _emit({
-                "kind": "gap",
-                "kind_label": "补短板",
-                "title": f"补短板：{_concise_concept_label(pc.get('name'))}",
-                "detail": f"{_concise_concept_label(c.get('name'))} 的前置基础 · 当前掌握 {float(pc.get('mastery') or 0):.0%}",
-                "refs": [pc["id"], c["id"]],
-            })
-    for ins in (_gcall("insights", limit=3, default=[]) or [])[:3]:
-        if not isinstance(ins, dict):
+            seen.add(pid)
+            prereq_nodes_by_id[pid] = pc
+            prereq_pairs.append((c, pc))
+    ret_map = _concept_retrievability_map(list(prereq_nodes_by_id.values())) if prereq_nodes_by_id else {}
+    for c, pc in prereq_pairs:
+        pid = str(pc["id"])
+        m_val = float(pc.get("mastery") or 0)
+        r_val = float(ret_map.get(pid, 1.0))
+        if m_val >= 0.6 and not (m_val > 0 and r_val < 0.65):
             continue
-        aid, an = _name_of(ins.get("a"))
-        bid, bn = _name_of(ins.get("b"))
-        short_a = _concise_concept_label(an)
-        short_b = _concise_concept_label(bn)
-        clean_reason = str(ins.get("reason") or "").replace("「", "").replace("」", "")
         _emit({
-            "kind": "insight",
-            "kind_label": "跨学科关联",
-            "title": f"{short_a} ↔ {short_b}",
-            "detail": clean_reason,
-            "refs": [x for x in (aid, bid) if x],
+            "kind": "gap",
+            "kind_label": "补短板",
+            "title": f"补短板：{_concise_concept_label(pc.get('name'))}",
+            "detail": f"{_concise_concept_label(c.get('name'))} 的前置基础 · 当前掌握 {m_val:.0%}",
+            "refs": [pid, c["id"]],
         })
+
+    # 2) 到期复习（严格来自真实 FSRS 到期非错题记忆卡；先拉足量再过滤 kind!='question' 防止错题卡饿死闪卡推荐）
+    due_flash = [c for c in fsrs.due_cards(limit=80) if c.get("kind") != "question"][:4]
+    for card in due_flash:
+        front = truncate_math_safe(card.get("front") or card.get("ref_id") or "", 36)
+        if not front:
+            continue
+        ret_pct = int(round(float(card.get("retrievability") or 0.0) * 100))
+        detail = f"遗忘曲线到期提醒 · 当前保持率 {ret_pct}%" if int(card.get("reps") or 0) > 0 else "新建复习卡 · 待首次回忆检验"
+        _emit({
+            "kind": "review",
+            "kind_label": "到期复习",
+            "title": front,
+            "detail": detail,
+            "refs": [card["id"]],
+        })
+
+    # 3) 纵向延伸（严格来自真实概念图谱 1 跳 extend/apply/prereq 邻域）
+    for ext in vertical_extensions(limit=3):
+        _emit({
+            "kind": "extension",
+            "kind_label": "纵向延伸",
+            "title": ext.get("target_concept") or "",
+            "detail": ext.get("cut_in_reason") or "",
+            "refs": [x for x in (ext.get("target_id"), ext.get("anchor_id")) if x],
+        })
+
+    # 4) 跨学科关联（优先真实异学科 cross_insights，回退 graph.insights）
+    cross_items = cross_insights(limit=3)
+    if cross_items:
+        for ci in cross_items:
+            _emit({
+                "kind": "insight",
+                "kind_label": "跨学科关联",
+                "title": ci.get("title") or "",
+                "detail": ci.get("bridge_insight") or "",
+                "refs": [x for x in (ci.get("anchor_id"), ci.get("target_id")) if x],
+            })
+    else:
+        for ins in (_gcall("insights", limit=3, default=[]) or [])[:3]:
+            if not isinstance(ins, dict):
+                continue
+            aid, an = _name_of(ins.get("a"))
+            bid, bn = _name_of(ins.get("b"))
+            short_a = _concise_concept_label(an)
+            short_b = _concise_concept_label(bn)
+            _emit({
+                "kind": "insight",
+                "kind_label": "跨学科关联",
+                "title": f"{short_a} ↔ {short_b}",
+                "detail": ins.get("reason") or "",
+                "refs": [x for x in (aid, bid) if x],
+            })
+
+    # 5) 暂存待学（学习者主动放入停车场）
     for p in list_parking(False)[:5]:
         _emit({
             "kind": "parking",
             "kind_label": "暂存待学",
             "title": _concise_concept_label(p["name"]),
-            "detail": (p.get("reason") or "暂存进阶概念，基础稳固后展开").replace("「", "").replace("」", ""),
+            "detail": p.get("reason") or "暂存进阶概念，基础稳固后展开",
             "refs": [p["id"]],
         })
     return out
@@ -1648,6 +2466,11 @@ _DISCIPLINE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"Dijkstra|迪杰斯特拉|Kruskal|Prim|AOV|拓扑排序|最短路|\bBFS\b|\bDFS\b|图的遍历|邻接表|邻接矩阵|二叉树|红黑树|二分查找|动态规划|贪心|分治", re.I), "算法与图论"),
     (re.compile(r"离散数学|二元关系|命题逻辑|谓词|群论|等价关系|偏序|布尔格", re.I), "离散数学"),
     (re.compile(r"vptr|vtable|虚函数|多态|封装|继承|SOLID|面向对象|RAII|智能指针|asyncio|协程|生成器|装饰器|指针内存", re.I), "编程语言机理"),
+    (re.compile(r"日语|英语|英文|法语|德语|西班牙语|韩语|外语|假名|五段动词|一段动词|て形|助词|时态|虚拟语气|从句|词汇|语法|雅思|托福|JLPT|N[1-5]\b|英文写作", re.I), "外语学习"),
+    (re.compile(r"物理|力学|电磁|麦克斯韦|热力学|光学|量子|相对论|牛顿|拉格朗日|哈密顿", re.I), "物理"),
+    (re.compile(r"有机化学|无机化学|物理化学|化学反应|分子轨道|电化学|化学键|酸碱平衡", re.I), "化学"),
+    (re.compile(r"生物学|细胞|基因|DNA|RNA|蛋白质|代谢|免疫|神经科学|解剖|生理", re.I), "生物与医学"),
+    (re.compile(r"经济学|宏观经济|微观经济|供需|边际效用|博弈论|金融|会计|资产定价|货币政策", re.I), "经管与金融"),
 )
 
 
@@ -1664,6 +2487,13 @@ _DISCIPLINE_FAMILY: dict[str, str] = {
     "离散数学": "math",
     "运筹与建模": "math",
     "物理": "physics",
+    "化学": "chem",
+    "生物与医学": "bio",
+    "经管与金融": "econ",
+    "外语": "lang",
+    "外语学习": "lang",
+    "日语": "lang",
+    "英语": "lang",
     "计算机": "cs",
     "计算机科学": "cs",
     "算法与图论": "cs",
@@ -1686,6 +2516,14 @@ def _discipline_family(domain: str) -> str:
         return "math"
     if any(k in d for k in ("物理", "力学", "电磁", "热力学")):
         return "physics"
+    if any(k in d for k in ("外语", "日语", "英语", "法语", "德语", "韩语", "语言", "词汇", "语法")):
+        return "lang"
+    if any(k in d for k in ("化学", "分子", "反应")):
+        return "chem"
+    if any(k in d for k in ("生物", "医学", "细胞", "基因")):
+        return "bio"
+    if any(k in d for k in ("经济", "金融", "会计", "管理")):
+        return "econ"
     if any(k in d for k in ("嵌入", "电路", "电子", "硬件", "芯片", "单片机")):
         return "ee"
     if any(k in d for k in ("计算机", "算法", "编程", "系统", "网络", "数据库", "软件")):
@@ -1914,19 +2752,27 @@ def vertical_extensions(limit: int = 6) -> list[dict[str, Any]]:
         if (r.get("status") in ("mastered", "learning", "review") or float(r.get("mastery") or 0) >= 0.15)
     ]
     engaged_ids = _real_engaged_concept_ids()
-    # 活跃目标关键词，用于优先呈现与用户当前主线相关的学科延伸，并对单一学科限流防刷屏
-    goal_blob = " ".join(
-        str(g.get("title") or "") + " " + " ".join(str(x) for x in (g.get("concepts") or []))
-        for g in list_goals(active_only=True)
-    ).lower()
-    goal_fam = _discipline_family(_infer_discipline(goal_blob, goal_blob)) if goal_blob.strip() else ""
+    # 优先以当下实时主线（未锁定且已实时改道）作为延伸学科焦距，其次取最新活跃目标，绝不被旧预设专业绑死
+    ml = today_plan.get("mainline") or {}
+    focus_fam = ""
+    if ml.get("source") == "activity" and not today_plan.get("pinned"):
+        ml_blob = f"{ml.get('subject') or ''} {ml.get('topic') or ''}".strip()
+        if ml_blob:
+            focus_fam = _discipline_family(_infer_discipline(ml_blob, ml.get("subject") or ""))
+    if not focus_fam:
+        active_gs = list(reversed(list_goals(active_only=True)))
+        goal_blob = " ".join(
+            str(g.get("title") or "") + " " + " ".join(str(x) for x in (g.get("concepts") or []))
+            for g in active_gs[:1]
+        ).lower()
+        focus_fam = _discipline_family(_infer_discipline(goal_blob, goal_blob)) if goal_blob.strip() else ""
 
     def _anchor_rank(c: dict[str, Any]) -> tuple[int, int, float, float]:
         dom = _infer_discipline(c.get("name") or "", c.get("subject") or "")
         fam = _discipline_family(dom)
         eng_rank = 0 if str(c["id"]) in engaged_ids else 1
-        goal_hit = 0 if (goal_fam and fam == goal_fam) else 1
-        return (eng_rank, goal_hit, -float(c.get("mastery") or 0), -float(c.get("importance") or 0))
+        focus_hit = 0 if (focus_fam and fam == focus_fam) else 1
+        return (eng_rank, focus_hit, -float(c.get("mastery") or 0), -float(c.get("importance") or 0))
 
     anchors.sort(key=_anchor_rank)
 
@@ -2390,6 +3236,7 @@ def weekly_report() -> dict:
 __all__ = [
     "create_goal", "get_goal", "list_goals", "update_goal", "delete_goal",
     "daily_plan", "complete_block", "mark_block_in_progress", "insert_prereq_block",
+    "get_mainline_pin", "set_mainline_pin",
     "record_chat_activity", "adjust_plan", "prereq_diagnostics",
     "cross_insights", "vertical_extensions", "calendar_month", "day_ledger",
     "estimate_day_study_minutes", "days_remaining_to", "recommendations", "weekly_report",

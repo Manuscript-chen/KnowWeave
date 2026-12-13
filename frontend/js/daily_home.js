@@ -85,6 +85,11 @@ function inferTrueDiscipline(rawName, rawSubject = '') {
   [/Dijkstra|迪杰斯特拉|Kruskal|Prim|AOV|拓扑排序|最短路|\bBFS\b|\bDFS\b|图的遍历|图的存储|邻接表|邻接矩阵|二叉树|红黑树|二分查找|动态规划|贪心|分治/, '算法与图论'],
   [/离散数学|二元关系|命题逻辑|谓词|群论|等价关系|偏序|布尔格/, '离散数学'],
   [/vptr|vtable|虚函数|运行时多态|封装|继承|SOLID|面向对象|RAII|智能指针|asyncio|协程|生成器|装饰器|指针内存|可变默认参数/, '编程语言机理'],
+  [/日语|英语|英文|法语|德语|西班牙语|韩语|外语|假名|五段动词|一段动词|て形|助词|时态|虚拟语气|从句|词汇|语法|雅思|托福|JLPT|N[1-5]\b|英文写作/, '外语学习'],
+  [/物理|力学|电磁|麦克斯韦|热力学|光学|量子|相对论|牛顿|拉格朗日|哈密顿/, '物理'],
+  [/有机化学|无机化学|物理化学|化学反应|分子轨道|电化学|化学键|酸碱平衡/, '化学'],
+  [/生物学|细胞|基因|DNA|RNA|蛋白质|代谢|免疫|神经科学|解剖|生理/, '生物与医学'],
+  [/经济学|宏观经济|微观经济|供需|边际效用|博弈论|金融|会计|资产定价|货币政策/, '经管与金融'],
  ];
  // 优先仅按概念名本身判定真实学科，绝不被合集包名（如「数据库、OS与网络」）串扰
  for (const [re, label] of rules) {
@@ -490,21 +495,58 @@ export class DailyHomeController {
  }
 
  _pickHeroConcept(plan, concepts, goals) {
+  const realConcepts = (concepts || []).filter((c) => c && c.kind !== 'idea');
+  const findReal = (idOrName) => {
+   const raw = String(idOrName || '').trim();
+   if (!raw) return null;
+   const low = raw.toLowerCase();
+   return realConcepts.find((c) => String(c.id || '') === raw || String(c.name || '').trim().toLowerCase() === low) || null;
+  };
   const newBlock =
    (plan?.blocks || []).find((b) => b.kind === 'new' && !b.done) ||
    (plan?.blocks || []).find((b) => b.kind === 'new');
-  if (newBlock?.refs?.[0]) {
-   const hit = (concepts || []).find((c) => c.id === newBlock.refs[0]);
-   if (hit) return hit;
+
+  // 1) 若今日主线已实时切换到当前实质学习主题，优先返回该主题（即便概念尚未入图也绝不回退到旧预设专业）
+  const ml = plan?.mainline || null;
+  if (ml?.topic && ml.source === 'activity' && !plan?.pinned) {
+   const mlHit = findReal(ml.concept_id) || findReal(ml.topic);
+   if (mlHit) return mlHit;
+   return {
+    id: ml.concept_id || '',
+    name: ml.topic,
+    subject: ml.subject || newBlock?.subject || '',
+    summary: ml.summary || newBlock?.detail || '已随当前学习主题实时切换今日主线',
+    mastery: Number(newBlock?.mastery || 0),
+    status: 'learning',
+    _fromMainline: true,
+   };
   }
-  const learning = (concepts || []).filter((c) => c.kind !== 'idea' && c.status === 'learning');
+  if (newBlock) {
+   const refHit = findReal(newBlock.concept_id || newBlock.refs?.[0]) || findReal(newBlock.concept_name);
+   if (refHit) return refHit;
+   const cleanName = String(newBlock.concept_name || newBlock.title || '')
+    .replace(/^(?:学习新概念|前置补漏)[：:\s]*/, '')
+    .trim();
+   if (cleanName) {
+    return {
+     id: newBlock.concept_id || '',
+     name: cleanName,
+     subject: newBlock.subject || '',
+     summary: newBlock.detail || '',
+     mastery: Number(newBlock.mastery || 0),
+     status: newBlock.concept_status || 'learning',
+    };
+   }
+  }
+  const learning = realConcepts.filter((c) => c.status === 'learning');
   if (learning.length) return learning[0];
-  const goalConceptName = goals?.[0]?.concepts?.[0];
+  const latestGoal = goals?.length ? goals[goals.length - 1] : null;
+  const goalConceptName = latestGoal?.concepts?.[0];
   if (goalConceptName) {
-   const hit = (concepts || []).find((c) => c.name === goalConceptName || c.id === goalConceptName);
+   const hit = findReal(goalConceptName);
    if (hit) return hit;
   }
-  return (concepts || []).find((c) => c.kind !== 'idea') || null;
+  return realConcepts[0] || null;
  }
 
  renderInto(container) {
@@ -601,7 +643,7 @@ export class DailyHomeController {
     : greetWord;
 
   const activeGoals = (goals || []).filter((g) => g.active);
-  const goal = activeGoals[0] || goals[0] || null;
+  const goal = activeGoals[activeGoals.length - 1] || goals[goals.length - 1] || null;
   const remDays =
    goal && goal.days_remaining !== undefined && goal.days_remaining !== null
     ? Number(goal.days_remaining)
@@ -612,6 +654,13 @@ export class DailyHomeController {
   const progPct = Math.round(progRatio * 100);
   const planInProg = Number(plan.progress?.in_progress || 0);
   const planDone = Number(plan.progress?.done || 0);
+  const localIsoFallback = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const todayIsoKey = plan.date || report?.until || localIsoFallback;
+  const reportTodayRow = (report?.daily || []).find((r) => r?.date === todayIsoKey) || null;
+  const todayReviewsCnt = Number(plan.today_reviews ?? plan.progress?.today_reviews ?? reportTodayRow?.reviews ?? 0);
+  const distinctCardsCount = new Set((cards || []).map((c) => c?.id).filter(Boolean)).size || cards.length;
+  const planPinned = Boolean(plan.pinned);
+  const mainlineInfo = plan.mainline || null;
   try {
    // 手机功能球外圈细环显示今日计划进度
    window.__kwPlanProgress = plan.progress || null;
@@ -854,35 +903,10 @@ export class DailyHomeController {
            <button type="button" class="btn sm ghost" id="btnHeroSetGoal">◎ ${esc(t('home.set_goal'))}</button>
            <button type="button" class="btn sm ghost" id="btnHeroInitGuide">${adaptive.has_identity ? '切换学段与方向' : '告诉 AI 我的学段'}</button>
           </div>
+          <div class="tiny" id="dailyEmptyHonestHint" style="margin-top:10px;color:var(--ink-3);line-height:1.6">
+           尚未产生真实学习记录，不展示预设模板推荐；在对话、笔记或题库开始学习后，今日主线、前置补漏、遗忘复习与跨学科关联将由真实知识图谱与遗忘曲线自动生成。
+          </div>
          </article>
-         ${
-          (adaptive.starter_prompts || []).length
-           ? `<section class="card kw-adaptive-starters" id="dailyAdaptiveStarters" data-stage-key="${esc(adaptive.stage_key || 'neutral')}">
-              <div class="row-between" style="margin-bottom:8px;gap:8px;flex-wrap:wrap">
-               <div>
-                <b style="font-size:13.5px">为 ${esc(adaptive.stage_label || '当前学习者')} 定制的起步切入</b>
-                <span class="tiny" style="margin-left:6px">点击直接进入对应模式 · 随学习阶段自动调整</span>
-               </div>
-               <span class="tiny mono">策略：${esc(adaptive.active_strategy?.name || '例子先行+类比')}</span>
-              </div>
-              <div class="daily-rec-grid is-2x2">
-               ${(adaptive.starter_prompts || [])
-                .slice(0, 4)
-                .map(
-                 (sp) => `<button type="button" class="daily-rec-card" data-adaptive-starter="${esc(sp.id)}" data-sp-mode="${esc(sp.mode || 'tutor')}" data-sp-title="${esc(sp.title)}" data-sp-prompt="${esc(sp.prompt)}">
-                  <div class="row-between" style="gap:6px;margin-bottom:3px;width:100%">
-                   <span class="kw-meta-tag">${esc(sp.tag || '起步')}</span>
-                   <span class="tiny" style="color:var(--ink-3)">开始 →</span>
-                  </div>
-                  <div class="daily-rec-title">${esc(sp.title)}</div>
-                  <div class="tiny daily-rec-reason">${esc(sp.reason || '')}</div>
-                 </button>`
-                )
-                .join('')}
-              </div>
-             </section>`
-           : ''
-         }
          ${this._renderAdaptiveCalibrationStrip(adaptive)}`
        : `
      <header class="daily-head">
@@ -933,8 +957,10 @@ export class DailyHomeController {
              <span class="daily-hero-kicker">
               <span>${recBundle.hasReviewBeforeNew ? tx('今日主线 · 先复习再学新', "Today's Focus · Review First", '今日のメイン · 復習してから新学習') : tx('今日主线', "Today's Focus", '今日のメイン')}</span>
              </span>
+             ${planPinned ? `<span class="kw-meta-tag is-warn" id="dailyHeroPinnedTag" title="今日主线已锁定：跨科探索仅记录学习时长与概念事件">主线已锁定</span>` : mainlineInfo?.source === 'activity' ? `<span class="kw-meta-tag is-ok" id="dailyHeroLiveTag" title="${esc(mainlineInfo.switched_from ? `已由「${mainlineInfo.switched_from}」实时切换` : '随当前学习实时切换')}">实时主线</span>` : ''}
              ${heroSubjClean ? `<span class="kw-meta-tag">${esc(heroSubjClean)}</span>` : ''}
              ${Number(plan.today_minutes || 0) > 0 ? `<span class="kw-meta-tag kw-num" title="今日累计真实学习时长（含对话、做题与复习）">今日已学 ${Number(plan.today_minutes || 0)} 分钟</span>` : ''}
+             ${todayReviewsCnt > 0 ? `<span class="kw-meta-tag kw-num" id="dailyHeroReviewsBadge" data-today-reviews="${todayReviewsCnt}" title="今日已完成记忆卡复习次数">今日已复习 ${todayReviewsCnt} 次</span>` : ''}
              ${hero ? `<span class="kw-meta-tag kw-num" title="仅代表当前知识点 ${esc(heroTitle)} 的掌握度">${tx(`本节点掌握 ${Math.round(Number(hero.mastery || 0) * 100)}%`, `Node Mastery ${Math.round(Number(hero.mastery || 0) * 100)}%`, `習得度 ${Math.round(Number(hero.mastery || 0) * 100)}%`)}</span>` : ''}
              ${tutorIsDemo ? `<button type="button" class="kw-text-link tiny" id="btnHeroModelHint" title="当前未配置在线模型，正以离线演示模式运行">${tx('◇ 离线演示模式 · 去配置模型 →', '◇ Offline Demo Mode · Setup Model →', '◇ オフラインデモ · モデル設定 →')}</button>` : ''}
             </div>
@@ -1042,7 +1068,10 @@ export class DailyHomeController {
          <b>${esc(t('home.today_plan'))} (${planHeaderMinutes} ${esc(t('unit.min'))})</b>
          <div class="tiny">勾选完成 · 点击直接进入</div>
         </div>
-        <div style="display:flex;gap:4px;align-items:center">
+        <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+         <button type="button" class="btn sm ${planPinned ? 'primary' : 'ghost'}" id="btnDailyPinMainline" data-pinned="${planPinned ? '1' : '0'}" aria-pressed="${planPinned ? 'true' : 'false'}" title="${planPinned ? '已锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写剩余计划块（点击解锁）' : '锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写当日剩余计划块'}">
+          <span style="display:inline-flex;align-items:center;gap:4px">${planPinned ? ICONS.pinFilled : ICONS.pin}<span>${planPinned ? '已锁主线' : '锁主线'}</span></span>
+         </button>
          <button type="button" class="btn sm ghost" id="btnDailyAiPlan" title="让 AI 结合多任务目标与题库智能编排">AI 编排</button>
          <button type="button" class="btn sm ghost" data-expand-card="plan">放大</button>
         </div>
@@ -1233,6 +1262,9 @@ export class DailyHomeController {
           const seenT = new Set(extMapped.map((x) => String(x.title || '').trim().toLowerCase()));
           const backfill = (recBundle.top4 || []).filter((x) => !seenT.has(String(x.title || '').trim().toLowerCase()));
           const cardsToShow = [...extMapped, ...backfill].slice(0, 4);
+          if (!cardsToShow.length) {
+           return `<div class="tiny" style="grid-column:1/-1;padding:12px 2px;color:var(--ink-3);line-height:1.55">当前尚未形成可延伸的知识图谱邻域；继续学习新概念或建立关联笔记后，将自动呈现 1 跳延伸专题。</div>`;
+          }
           return cardsToShow
            .map(
             (rc) => `<button type="button" class="daily-rec-card ${rc.claimed ? 'is-claimed' : ''}" data-claim-rec-id="${esc(rc.id)}" data-claim-rec-title="${esc(rc.title)}" data-claim-rec-mode="${esc(rc.mode)}" data-claim-rec-concept="${esc(rc.conceptId || '')}" data-claim-rec-prompt="${esc(rc.prompt)}">
@@ -1270,9 +1302,12 @@ export class DailyHomeController {
        <!-- 右列 2：今日复习 + 可点击时光日历（下方原地展开账单，绝不拉伸左列） -->
        <article class="card daily-expandable" id="dailyFlashCard">
         <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-         <b>${curCard ? `${esc(t('home.flashcards'))} (${this.cardIdx + 1}/${cards.length})` : wrong.length ? `${esc(t('home.mistakes'))} (${wrong.length})` : esc(t('home.rhythm'))}</b>
+         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <b>${curCard ? `${esc(t('home.flashcards'))} (${this.cardIdx + 1}/${cards.length})` : wrong.length ? `${esc(t('home.mistakes'))} (${wrong.length})` : esc(t('home.rhythm'))}</b>
+          <span class="kw-meta-tag kw-num" id="dailyTodayReviewsBadge" data-today-reviews="${todayReviewsCnt}" title="今日已完成的记忆卡复习次数">今日已复习 ${todayReviewsCnt} 次</span>
+         </div>
          <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
-          <button type="button" class="btn sm ghost" data-expand-card="flash">${esc(t('home.flashcards'))} (${cards.length})</button>
+          <button type="button" class="btn sm ghost" data-expand-card="flash">${esc(t('home.flashcards'))} (${distinctCardsCount})</button>
           <button type="button" class="btn sm ghost" id="btnDailyToWrong">${esc(t('home.mistakes'))} (${wrong.length})</button>
           <button type="button" class="btn sm ghost" data-expand-card="report">${esc(t('home.report_btn'))}</button>
          </div>
@@ -1280,10 +1315,13 @@ export class DailyHomeController {
         ${
          curCard
           ? `
-          <div class="flash-stage is-compact" id="dailyFlashStage">
+          <div class="flash-stage is-compact" id="dailyFlashStage" data-card-id="${esc(curCard.id || '')}" data-requeued="${curCard._requeued ? '1' : '0'}">
            <div class="flash-inner" id="dailyFlashInner">
             <div class="flash-face front">
-             <div class="tiny" style="margin-bottom:3px">正面提问 · 点击翻面</div>
+             <div class="tiny" style="margin-bottom:3px;display:flex;align-items:center;gap:6px">
+              <span>正面提问 · 点击翻面</span>
+              ${curCard._requeued ? '<span class="kw-meta-tag is-warn">本轮重现</span>' : ''}
+             </div>
              <div class="prose">${renderMarkdown(curCard.front || '')}</div>
             </div>
             <div class="flash-face back">
@@ -1739,81 +1777,6 @@ export class DailyHomeController {
      : null;
    const cleanReason = `${nodeA.domain} × ${nodeB.domain} · 底层模型与推导结构可跨领域相互迁移印证`;
    pushUniquePair(nodeA, nodeB, scorePct, '跨科关联', cleanReason);
-  }
-
-  // 2. 基于用户知识库中真实存在的多学科概念，提炼深层结构同构对（仅当两侧概念均存在于当前图谱时触发）
-  if (validConcepts.length >= 2) {
-   const archetypes = [
-    {
-     reA: /同步有限状态机|\bFSM\b|触发器特性方程|时序约束与同步状态机/,
-     reB: /TCP\s*可靠传输与连接管理|TCP可靠传输/,
-     tag: '状态机同构',
-     score: 91,
-     why: '时序电路状态转移表与 TCP 协议机共享 现态 + 事件 → 次态 的形式化验证模型',
-    },
-    {
-     reA: /虚拟内存、多级页表与缺页中断|多级页表/,
-     reB: /B\+\s*树复合索引|为什么数据库索引选\s*B\+\s*树|B\+树索引/,
-     tag: '分层寻址',
-     score: 89,
-     why: 'OS 多级页表与数据库高扇出 B+ 树同为面向存储局部性的分层块寻址树',
-    },
-    {
-     reA: /Dijkstra|图的遍历[：:]广度优先搜索|Kruskal/,
-     reB: /图与网络优化模型|线性规划（LP）|数学建模核心方法/,
-     tag: '松弛寻优',
-     score: 92,
-     why: '算法图论的边松弛算子与运筹网络流对偶寻优共享最优子结构不动点',
-    },
-    {
-     reA: /EXTI\s*外部中断与\s*NVIC|STM32\s*核心外设/,
-     reB: /生成器惰性求值与\s*asyncio\s*协程|RAII\s*与智能指针/,
-     tag: '抢占调度',
-     score: 87,
-     why: '硬件中断向量压栈仲裁与软件协程事件循环在上下文快照切换上高度同构',
-    },
-    {
-     reA: /布尔代数公理与卡诺图化简|卡诺图格雷码/,
-     reB: /SQL\s*查询执行顺序|SQL\s*逻辑执行顺序/,
-     tag: '布尔化简',
-     score: 85,
-     why: '硬件卡诺图逻辑项消元与数据库关系代数谓词下推共享布尔格等价化简公理',
-    },
-    {
-     reA: /傅里叶|正交|级数/,
-     reB: /二叉树结构、遍历|图的存储结构/,
-     tag: '正交解耦',
-     score: 88,
-     why: '频域正交基分解与数据结构递归分治都将复杂耦合系统解耦为独立子空间',
-    },
-   ];
-
-   for (const arc of archetypes) {
-    if (pairs.length >= 6) break;
-    const hitA = validConcepts.find((c) => arc.reA.test(c.name));
-    const hitB = validConcepts.find((c) => c !== hitA && arc.reB.test(c.name));
-    if (hitA && hitB) {
-     const nA = resolveNode(hitA);
-     const nB = resolveNode(hitB);
-     pushUniquePair(nA, nB, null, arc.tag, `${nA.domain} × ${nB.domain} · ${arc.why}`);
-    }
-   }
-  }
-
-  // 3. 通用兜底：若任意自定义学科知识库尚不足 2 组，从不同学科节点中动态配对
-  if (pairs.length < 2 && validConcepts.length >= 2) {
-   const byDom = new Map();
-   for (const c of validConcepts) {
-    const n = resolveNode(c);
-    if (!byDom.has(n.domain)) byDom.set(n.domain, []);
-    byDom.get(n.domain).push(n);
-   }
-   const domList = [...byDom.keys()];
-   for (let i = 0; i < domList.length && pairs.length < 3; i++) {
-    for (let j = i + 1; j < domList.length && pairs.length < 3; j++) {
-     pushUniquePair(byDom.get(domList[i])[0], byDom.get(domList[j])[0], null, '跨科关联');
-    }
-   }
   }
   return pairs.slice(0, 6);
  }
@@ -2623,6 +2586,28 @@ export class DailyHomeController {
    }
   });
 
+  container.querySelector('#btnDailyPinMainline')?.addEventListener('click', async (ev) => {
+   const btn = ev.currentTarget;
+   const nextPin = !Boolean(this.data?.plan?.pinned);
+   btn.disabled = true;
+   try {
+    const res = await api.post('/api/learn/plan/pin', { pinned: nextPin });
+    if (res?.plan) this.data.plan = res.plan;
+    else if (this.data?.plan) this.data.plan.pinned = nextPin;
+    this.renderInto(container);
+    toast(
+     nextPin
+      ? '已锁定今日主线：跨科探索仅记录学习时长与概念事件，不再改写剩余计划块'
+      : '已解除主线锁定：后续跨科新主题将实时切换今日主线',
+     '✓',
+     3600
+    );
+   } catch (e) {
+    btn.disabled = false;
+    toast(e.message || '切换主线锁定失败', '✕');
+   }
+  });
+
   container.querySelector('#btnDailyAiPlan')?.addEventListener('click', async () => {
    toast('AI 正在结合你的多任务目标与题库重新编排今日计划…', '✓');
    try {
@@ -2635,16 +2620,7 @@ export class DailyHomeController {
    }
   });
 
-  const runAiGenFlash = async () => {
-   toast('AI 正在为你提炼今日复习记忆卡…', '✓');
-   try {
-    const res = await api.post('/api/learn/ai-arrange', { kind: 'review' });
-    await refreshAll();
-    toast(`AI 已为你生成 ${res.created_cards || 3} 张复习记忆卡`, '✓');
-   } catch (e) {
-    toast(e.message || '生成记忆卡失败', '✕');
-   }
-  };
+  const runAiGenFlash = () => this._triggerAiGenFlashCards(refreshAll);
   container.querySelector('#btnAiGenFlash')?.addEventListener('click', runAiGenFlash);
   container.querySelector('#btnEmptyAiFlash')?.addEventListener('click', runAiGenFlash);
   container.querySelector('#btnAiQuizReview')?.addEventListener('click', (e) => {
@@ -2945,11 +2921,13 @@ export class DailyHomeController {
    flashInner?.classList.add('flipping');
   });
 
-  container.querySelectorAll('[data-daily-rate]').forEach((btn) => {
+  const rateBtns = Array.from(container.querySelectorAll('[data-daily-rate]'));
+  rateBtns.forEach((btn) => {
    btn.onclick = async () => {
     const card = this.data?.cards?.[this.cardIdx];
     if (!card) return;
     const rating = Number(btn.dataset.dailyRate);
+    rateBtns.forEach((b) => { b.disabled = true; });
     try {
      let r;
      if (isMobileUnconfigured()) {
@@ -2965,16 +2943,36 @@ export class DailyHomeController {
      if (rating === 1 && Array.isArray(this.data?.cards)) {
       // 选「没想起来 (1)」时把该卡排回本轮队尾稍后重现，强化短期巩固
       this.data.cards.push({ ...card, _requeued: true });
-      toast('已安排稍后在本轮重现这张卡片', '↻');
+      toast('已排入本轮尾部稍后重现这张卡片', '↻');
      } else {
       toast(r?.offline_queued ? '复习进度已暂存本机，下次同步自动更新到电脑' : `复习进度已更新 · 下次复习 ${(r?.due || '').slice(0, 10)}`, '✓');
      }
+     if (r?.plan && Array.isArray(r.plan.blocks)) {
+      this.data.plan = r.plan;
+     } else if (this.data?.plan) {
+      const nextRev = Number(r?.today_reviews ?? (Number(this.data.plan.today_reviews || 0) + 1));
+      this.data.plan.today_reviews = nextRev;
+      if (this.data.plan.progress) {
+       this.data.plan.progress.today_reviews = nextRev;
+       if (this.data.plan.progress.status === 'pending') this.data.plan.progress.status = 'in_progress';
+      }
+     }
      if (this.data?.report) {
       this.data.report.reviews = Number(this.data.report.reviews || 0) + 1;
+      const nowD = new Date();
+      const localFallback = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, '0')}-${String(nowD.getDate()).padStart(2, '0')}`;
+      const todayKey = this.data?.plan?.date || this.data?.report?.until || localFallback;
+      const rowToday = (this.data.report.daily || []).find((row) => row?.date === todayKey);
+      if (rowToday) rowToday.reviews = Number(rowToday.reviews || 0) + 1;
      }
+     try {
+      window.__kwPlanProgress = this.data?.plan?.progress || null;
+      window.dispatchEvent(new CustomEvent('kw:plan-progress', { detail: this.data?.plan?.progress || null }));
+     } catch {}
      this.cardIdx++;
      this.renderInto(container);
     } catch (e) {
+     rateBtns.forEach((b) => { b.disabled = false; });
      toast(e.message || '提交评分失败', '✕');
     }
    };
@@ -3017,6 +3015,19 @@ export class DailyHomeController {
     }
    };
   });
+ }
+
+ async _triggerAiGenFlashCards(refreshAll, { onBeforeClose = null } = {}) {
+  const res = await api.post('/api/learn/ai-arrange', { kind: 'review' });
+  onBeforeClose?.();
+  await refreshAll();
+  const stagedCnt = Number(res?.drafts_created ?? 0);
+  if (res?.staged || stagedCnt > 0) {
+   toast(`已生成 ${stagedCnt} 张复习卡草稿，已暂存至草稿箱待审阅`, '✓', 4200);
+  } else {
+   toast(`AI 已为你生成 ${Number(res?.created_cards || 0)} 张复习记忆卡`, '✓');
+  }
+  return res;
  }
 
  openCardDetailModal(kind, container, refreshAll, originEl = null) {
@@ -3263,8 +3274,17 @@ export class DailyHomeController {
   }
 
   if (kind === 'flash') {
+   const uniqueCards = [];
+   const seenCardIds = new Set();
+   for (const c of cards || []) {
+    if (!c) continue;
+    const cid = c.id || '';
+    if (cid && seenCardIds.has(cid)) continue;
+    if (cid) seenCardIds.add(cid);
+    uniqueCards.push(c);
+   }
    openModalFlip({
-    title: `到期复习记忆卡详情（共 ${cards.length} 张）`,
+    title: `到期复习记忆卡详情（共 ${uniqueCards.length} 张）`,
     width: 720,
     bodyHTML: `
      <div style="display:grid;gap:12px">
@@ -3277,8 +3297,8 @@ export class DailyHomeController {
       </div>
       <div style="display:grid;gap:10px;max-height:58vh;overflow-y:auto">
        ${
-        cards.length
-         ? cards
+        uniqueCards.length
+         ? uniqueCards
            .map(
             (c, i) => `<details class="card" style="padding:12px 14px" ${i === 0 ? 'open' : ''}>
              <summary style="cursor:pointer;font-weight:600;font-size:14px">${i + 1}. ${renderInlineMath(truncateMathSafe(c.front || '', 84))}</summary>
@@ -3291,17 +3311,26 @@ export class DailyHomeController {
       </div>
      </div>
     `,
-    footHTML: `<button type="button" class="btn primary" id="btnCloseFlashModal">关闭</button>`,
+    footHTML: `
+     <button type="button" class="btn" id="btnModalOpenDrafts">去草稿箱审阅 →</button>
+     <button type="button" class="btn primary" id="btnCloseFlashModal">关闭</button>
+    `,
     onMount: (mRoot, close) => {
      mRoot.querySelector('#btnCloseFlashModal').onclick = close;
-     mRoot.querySelector('#btnModalGenCards').onclick = async () => {
+     mRoot.querySelector('#btnModalOpenDrafts').onclick = () => {
       close();
-      toast('AI 正在为你提炼今日复习记忆卡…', '✓');
+      this.app.learn.tab = 'drafts';
+      this.app.switchView('learn', 'drafts');
+     };
+     mRoot.querySelector('#btnModalGenCards').onclick = async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = '正在生成草稿…';
       try {
-       const res = await api.post('/api/learn/ai-arrange', { kind: 'review' });
-       await refreshAll();
-       toast(`AI 已为你生成 ${res.created_cards || 3} 张复习记忆卡`, '✓');
+       await this._triggerAiGenFlashCards(refreshAll, { onBeforeClose: close });
       } catch (e) {
+       btn.disabled = false;
+       btn.textContent = 'AI 生成新记忆卡';
        toast(e.message || '生成记忆卡失败', '✕');
       }
      };
