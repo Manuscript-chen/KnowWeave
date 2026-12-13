@@ -1218,7 +1218,7 @@ export class StudioController {
    this.root.querySelectorAll('#studioNavBar [data-st-tab]').forEach((btn) => {
     const sec = SECTIONS.find((s) => s.id === btn.dataset.stTab);
     const hay = `${sec?.label || ''} ${sec?.hint || ''} ${sec?.group || ''}`.toLowerCase();
-    btn.style.display = !q || hay.includes(q) ? '' : 'none';
+    btn.classList.toggle('hidden', Boolean(q) && !hay.includes(q));
    });
   });
 
@@ -1577,9 +1577,9 @@ export class StudioController {
           (em) => `<button type="button" class="emblem-tile is-mini ${!p.avatar_image && (p.symbol || '◇') === em.id ? 'on' : ''}" data-sym="${em.id}" title="${esc(em.label)}">${em.svg}</button>`
          ).join('')}
         </div>
-        <input type="file" id="pfAvatarFile" accept="image/*" style="display:none">
+        <input type="file" id="pfAvatarFile" accept="image/*" class="hidden">
         <button type="button" class="btn sm" id="btnUploadAvatar">上传图片</button>
-        <button type="button" class="btn sm ghost" id="btnClearAvatar" style="${p.avatar_image ? '' : 'display:none'}">恢复徽记</button>
+        <button type="button" class="btn sm ghost${p.avatar_image ? '' : ' hidden'}" id="btnClearAvatar">恢复徽记</button>
        </div>
       </div>
 
@@ -1594,7 +1594,7 @@ export class StudioController {
       <div class="kw-set-row">
        <div class="kw-set-meta">
         <span class="kw-set-lbl">每日计划时长</span>
-        <div class="field-err" id="pfDailyErr" style="display:none"></div>
+        <div class="field-err hidden" id="pfDailyErr"></div>
        </div>
        <div style="display:flex;align-items:center;gap:6px">
         <input class="input" type="number" id="pfDaily" style="width:88px;text-align:right" min="1" max="720" step="5" value="${p.daily_minutes || profile.daily_minutes || 60}">
@@ -1664,7 +1664,7 @@ export class StudioController {
         <button type="button" class="btn sm ghost" id="btnClearWebCache">清缓存</button>
        </div>
       </div>
-      <div id="wsTestStatus" class="tiny" style="display:none;padding:0 16px 12px;color:var(--ink-2)"></div>
+      <div id="wsTestStatus" class="tiny hidden" style="padding:0 16px 12px;color:var(--ink-2)"></div>
 
       <div class="kw-set-row">
        <div class="kw-set-meta">
@@ -1733,7 +1733,7 @@ export class StudioController {
    const res = validatePositiveIntMinutes(pfDailyInp?.value);
    if (pfDailyErr) {
     pfDailyErr.textContent = res.ok ? '' : res.error;
-    pfDailyErr.style.display = res.ok ? 'none' : 'block';
+    pfDailyErr.classList.toggle('hidden', res.ok);
    }
    if (pfDailyInp) pfDailyInp.style.borderColor = res.ok ? '' : 'var(--err)';
    return res;
@@ -1831,7 +1831,7 @@ export class StudioController {
    const prevEl = box.querySelector('#pfAvatarLivePrev');
    if (prevEl) prevEl.innerHTML = renderAvatarEmblemHTML(pickedSym, pickedAvatarImg);
    const clrBtn = box.querySelector('#btnClearAvatar');
-   if (clrBtn) clrBtn.style.display = pickedAvatarImg ? '' : 'none';
+   if (clrBtn) clrBtn.classList.toggle('hidden', !pickedAvatarImg);
    box.querySelectorAll('#pfSymSeg .emblem-tile').forEach((b) => {
     b.classList.toggle('on', !pickedAvatarImg && b.dataset.sym === pickedSym);
    });
@@ -1912,7 +1912,7 @@ export class StudioController {
    const curUrl = box.querySelector('#wsSearxngUrl')?.value?.trim() || '';
    if (btn) btn.disabled = true;
    if (stEl) {
-    stEl.style.display = 'block';
+    stEl.classList.remove('hidden');
     stEl.style.color = 'var(--ink-2)';
     stEl.textContent = '正在测试联网检索速度与连通性…';
    }

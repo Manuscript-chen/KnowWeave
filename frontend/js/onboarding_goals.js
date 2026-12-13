@@ -612,7 +612,7 @@ export async function openOnboardingModal(app, onFinished) {
         .join('')}
       </div>
      </div>
-     <div id="obQuickModelBox" style="display:none;padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--line);gap:8px">
+     <div id="obQuickModelBox" class="kw-u-grid hidden" style="padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--line);gap:8px">
       <div class="row-between" style="flex-wrap:wrap;gap:6px">
        <span class="tiny" id="obQuickPresetMeta" style="color:var(--ink-2)"></span>
        <a id="obQuickConsoleLink" class="btn sm ghost" href="#" target="_blank" rel="noopener noreferrer">${esc(tx('去控制台获取 Key ↗', 'Get API Key ↗', 'キー取得 ↗'))}</a>
@@ -665,7 +665,7 @@ export async function openOnboardingModal(app, onFinished) {
      <div>
       <div class="row-between" style="margin-bottom:6px">
        <div class="tiny">${esc(tx('3. 主修背景或当前主线方向', '3. Major or Main Study Focus', '3. 専攻・メイン学習テーマ'))}</div>
-       <span class="tiny" id="obCustomMajorHint" style="color:var(--accent);display:none">${esc(tx('当前使用自定义主方向', 'Using custom focus', 'カスタム設定中'))}</span>
+       <span class="tiny kw-u-inline hidden" id="obCustomMajorHint" style="color:var(--accent)">${esc(tx('当前使用自定义主方向', 'Using custom focus', 'カスタム設定中'))}</span>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px" id="obMajorBox"></div>
       <input class="input" id="obCustomMajor" placeholder="${esc(tx('也可直接填写任意主线方向，如通信工程、数学建模、前端开发、自由探索', 'Or type any custom focus, e.g. Computer Science, Embedded Systems, Calculus', '自由入力も可能（例：情報工学、微積分、組み込み開発）'))}" autocomplete="off">
@@ -696,7 +696,7 @@ export async function openOnboardingModal(app, onFinished) {
          <span class="tiny">${esc(tx('分钟', 'min', '分'))}</span>
         </div>
        </div>
-       <div class="field-err" id="obMinErr" style="display:none"></div>
+       <div class="field-err hidden" id="obMinErr"></div>
       </div>
      </div>
 
@@ -730,7 +730,7 @@ export async function openOnboardingModal(app, onFinished) {
     mRoot.querySelectorAll('[data-ob-cloud-preset]').forEach((b) => {
      b.classList.toggle('on', cloudSetupOpen && b.dataset.obCloudPreset === pr.id);
     });
-    if (quickBox) quickBox.style.display = cloudSetupOpen ? 'grid' : 'none';
+    quickBox?.classList.toggle('hidden', !cloudSetupOpen);
     if (quickMeta) quickMeta.textContent = `${pr.label} · ${pr.hint}`;
     if (quickConsole) quickConsole.href = pr.console_url;
    };
@@ -924,7 +924,7 @@ export async function openOnboardingModal(app, onFinished) {
 
     const typed = customMajorInp.value.trim();
     const customHint = mRoot.querySelector('#obCustomMajorHint');
-    if (customHint) customHint.style.display = typed ? 'inline' : 'none';
+    customHint?.classList.toggle('hidden', !typed);
     customMajorInp.style.borderColor = typed ? 'var(--accent)' : '';
     majorBox.innerHTML = stObj.majors
      .map(
@@ -994,14 +994,14 @@ export async function openOnboardingModal(app, onFinished) {
     minValid = res.ok;
     if (res.ok) {
      pickedMin = res.value;
-     minErr.style.display = 'none';
+     minErr.classList.add('hidden');
      minInp.style.borderColor = '';
      mRoot.querySelectorAll('#obMinSeg button').forEach((x) => {
       x.classList.toggle('on', Number(x.dataset.min) === pickedMin);
      });
     } else {
      minErr.textContent = res.error;
-     minErr.style.display = 'block';
+     minErr.classList.remove('hidden');
      minInp.style.borderColor = 'var(--err)';
      if (!fromChip) {
       mRoot.querySelectorAll('#obMinSeg button').forEach((x) => x.classList.remove('on'));
@@ -1279,7 +1279,7 @@ export async function openGoalPlannerModal(app, onChanged) {
        <div>
         <div class="tiny" style="margin-bottom:4px">每日计划时长（分钟）</div>
         <input class="input" type="number" id="ngMinutes" value="${learnerProf.daily_minutes || 60}" min="1" max="720" step="1">
-        <div class="field-err" id="ngMinErr" style="display:none"></div>
+        <div class="field-err hidden" id="ngMinErr"></div>
        </div>
       </div>
       <div>
@@ -1287,7 +1287,7 @@ export async function openGoalPlannerModal(app, onChanged) {
        <input class="input" id="ngExtra" placeholder="例如：先机制推导再刷题；重点突破定时器与中断管理">
       </div>
       <div class="tiny" id="ngStatus" style="color:var(--accent)"></div>
-      <div id="ngPostSavePrompt" style="display:none;padding:10px 12px;border-radius:10px;border:1px solid var(--accent);background:var(--accent-soft);align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <div id="ngPostSavePrompt" class="kw-u-flex hidden" style="padding:10px 12px;border-radius:10px;border:1px solid var(--accent);background:var(--accent-soft);align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
        <span style="font-size:13px">目标已记下。要不要现在让 AI 拆成今日任务与前置节点？</span>
        <button type="button" class="btn sm primary" id="btnNgQuickAiSplit">立即让 AI 拆解 →</button>
       </div>
@@ -1377,7 +1377,7 @@ export async function openGoalPlannerModal(app, onChanged) {
     const res = validatePositiveIntMinutes(ngMinInp?.value);
     if (ngMinErr) {
      ngMinErr.textContent = res.ok ? '' : res.error;
-     ngMinErr.style.display = res.ok ? 'none' : 'block';
+     ngMinErr.classList.toggle('hidden', res.ok);
     }
     if (ngMinInp) ngMinInp.style.borderColor = res.ok ? '' : 'var(--err)';
     return res;
@@ -1496,7 +1496,7 @@ export async function openGoalPlannerModal(app, onChanged) {
          pClose();
          mRoot.querySelector('#ngTitle').value = '';
          mRoot.querySelector('#ngExtra').value = '';
-         if (postPromptEl) postPromptEl.style.display = 'none';
+         postPromptEl?.classList.add('hidden');
          const prefNote = res.applied_prefs?.length ? ` · 已映射教法：${res.applied_prefs.join('、')}` : '';
          stEl.textContent = `已确认写入 ${res.concepts?.length || 0} 个知识节点，${res.drafts_created || 0} 张复习卡已送入待确认草稿箱${prefNote}`;
          goals = await api.get('/api/learn/goals?active_only=false');
@@ -1570,7 +1570,7 @@ export async function openGoalPlannerModal(app, onChanged) {
       ? '学习目标已保存在本机，下次点击同步时会自动合并到电脑并更新今日计划。'
       : `${prefHint}已为知识树预生成 ${skelCnt} 个骨架节点并更新今日计划。`;
     }
-    if (postPromptEl && !savedOffline) postPromptEl.style.display = 'flex';
+    if (postPromptEl && !savedOffline) postPromptEl.classList.remove('hidden');
     toast(savedOffline ? '目标已暂存本机，下次同步自动合并到电脑' : '目标已记下，已预生成知识树骨架', '✓');
     await onChanged?.();
    };

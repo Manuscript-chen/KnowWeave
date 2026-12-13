@@ -742,10 +742,10 @@ export function mountEmbeddedSpiroHero(mountEl, app, { size = 238 } = {}) {
   mountEl.innerHTML = '';
   // 手机端已有中下方居中动画功能选择器，不再在首屏卡片重复运行第二个旋轮画布，节省 GPU 并避免窄屏撑宽
   if (isMobileViewport()) {
-    mountEl.style.display = 'none';
+    mountEl.classList.add('hidden');
     return { sync() {}, destroy() {} };
   }
-  mountEl.style.display = '';
+  mountEl.classList.remove('hidden');
   const box = document.createElement('div');
   box.className = 'spiro-embed-box';
   const w = Math.round(size * 1.18);
@@ -758,7 +758,7 @@ export function mountEmbeddedSpiroHero(mountEl, app, { size = 238 } = {}) {
   const cv = document.createElement('canvas');
   cv.style.width = '100%';
   cv.style.height = '100%';
-  cv.style.display = 'block';
+  cv.classList.add('kw-u-block');
   cv.style.cursor = 'pointer';
   box.appendChild(cv);
   mountEl.appendChild(box);

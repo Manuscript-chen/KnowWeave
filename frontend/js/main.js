@@ -641,9 +641,12 @@ class KnowWeaveApp {
    if (metaTheme) metaTheme.content = (skinBgMap[sk] && skinBgMap[sk][theme]) || (theme === 'dark' ? '#15120F' : '#F6F2E9');
    const l = document.getElementById('hljsLight');
    const d = document.getElementById('hljsDark');
+   const isDark = theme === 'dark';
    if (l && d) {
-    l.disabled = theme === 'dark';
-    d.disabled = theme !== 'dark';
+    l.media = isDark ? 'not all' : 'all';
+    d.media = isDark ? 'all' : 'not all';
+    if (l.sheet) l.sheet.disabled = isDark;
+    if (d.sheet) d.sheet.disabled = !isDark;
    }
    this.shader.syncTheme();
    this.syncHostChrome();

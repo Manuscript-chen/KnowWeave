@@ -203,7 +203,7 @@ export function openFeynmanOralRecallModal({ app, topic = '当前知识点', ref
         <div style="display:flex;justify-content:flex-end;gap:8px">
           <button type="button" class="btn primary" id="btnRunFeynmanEval">对照原文体检复述 →</button>
         </div>
-        <div id="feynmanEvalOut" style="display:none"></div>
+        <div id="feynmanEvalOut" class="kw-u-grid hidden"></div>
       </div>
     `,
     onMount: (mRoot, close) => {
@@ -271,7 +271,7 @@ export function openFeynmanOralRecallModal({ app, topic = '当前知识点', ref
 
         btn.disabled = false;
         btn.textContent = '对照原文体检复述 →';
-        outEl.style.display = 'grid';
+        outEl.classList.remove('hidden');
         outEl.style.gap = '10px';
         outEl.innerHTML = `
           ${res.score_hint ? `<div class="tiny" style="color:var(--accent);font-weight:500">${esc(res.score_hint)}</div>` : ''}
@@ -759,7 +759,7 @@ export class MediaController {
                         ${L.notes_path ? `<button type="button" class="btn sm ghost" id="btnOpenLessonVaultNote">打开笔记库文档</button>` : ''}
                       </div>
 
-                      <div id="quickTsNoteBar" style="display:none;margin-top:10px;gap:6px;align-items:center">
+                      <div id="quickTsNoteBar" class="kw-u-flex hidden" style="margin-top:10px;gap:6px;align-items:center">
                         <span class="chip accent mono" id="quickTsNoteLbl">[${esc(fmtTs(this.activeSec))}]</span>
                         <input class="input" id="quickTsNoteInp" placeholder="记下这一秒的关键理解（回车保存）…" style="flex:1;height:32px">
                         <button type="button" class="btn sm" id="btnSaveQuickTsNote">保存</button>
@@ -860,7 +860,7 @@ export class MediaController {
             <button type="button" class="kw-utab" data-imode="url">网络课程链接（合规双模）</button>
           </div>
 
-          <div id="mediaImportLocalPane" style="display:grid;gap:10px">
+          <div id="mediaImportLocalPane" class="kw-u-grid" style="gap:10px">
             <div class="tiny">${
               isMob
                 ? '可选手机里的 <code class="mono">.mp4/.webm/.mp3/.m4a/.wav</code> 音视频和 <code class="mono">.srt/.vtt</code> 字幕，或直接粘贴带 <code class="mono">[00:30]</code> 时间点的讲稿文字（需配对同一网络电脑处理）。'
@@ -886,7 +886,7 @@ export class MediaController {
             </div>
           </div>
 
-          <div id="mediaImportUrlPane" style="display:none;gap:10px">
+          <div id="mediaImportUrlPane" class="kw-u-grid hidden" style="gap:10px">
             <div class="tiny" style="line-height:1.6">
               <b>合规双模说明：</b>公开免登录且带字幕的课程链接，经安全网关合规提取时间轴字幕；遇到需登录、付费或加密防盗的商业网课，严禁破解或盗取视频源，将自动进入<b>内置分屏浏览原网页 + 本地实时听写/速记</b>伴学模式。
             </div>
@@ -910,7 +910,7 @@ export class MediaController {
       `,
       footHTML: `
         <button type="button" class="btn primary" id="btnDoMediaUpload" data-desktop-required="1" ${desktopUnavailable ? 'disabled aria-disabled="true"' : ''}>导入本地课程 →</button>
-        <button type="button" class="btn primary" id="btnDoMediaUrlImport" style="display:none" data-desktop-required="1" ${desktopUnavailable ? 'disabled aria-disabled="true"' : ''}>合规导入网络课程 →</button>
+        <button type="button" class="btn primary hidden" id="btnDoMediaUrlImport" data-desktop-required="1" ${desktopUnavailable ? 'disabled aria-disabled="true"' : ''}>合规导入网络课程 →</button>
       `,
       onMount: (mRoot, close) => {
         const localPane = mRoot.querySelector('#mediaImportLocalPane');
@@ -923,10 +923,10 @@ export class MediaController {
           if (!tab) return;
           const mode = tab.dataset.imode;
           mRoot.querySelectorAll('#mediaImportModeTabs .kw-utab').forEach((b) => b.classList.toggle('on', b === tab));
-          if (localPane) localPane.style.display = mode === 'local' ? 'grid' : 'none';
-          if (urlPane) urlPane.style.display = mode === 'url' ? 'grid' : 'none';
-          if (btnLocal) btnLocal.style.display = mode === 'local' ? '' : 'none';
-          if (btnUrl) btnUrl.style.display = mode === 'url' ? '' : 'none';
+          localPane?.classList.toggle('hidden', mode !== 'local');
+          urlPane?.classList.toggle('hidden', mode !== 'url');
+          btnLocal?.classList.toggle('hidden', mode !== 'local');
+          btnUrl?.classList.toggle('hidden', mode !== 'url');
         });
 
         if (prefillFiles && prefillFiles.length) {
@@ -1179,7 +1179,7 @@ export class MediaController {
       const bar = this.root.querySelector('#quickTsNoteBar');
       const lbl = this.root.querySelector('#quickTsNoteLbl');
       const inp = this.root.querySelector('#quickTsNoteInp');
-      if (bar) bar.style.display = 'flex';
+      if (bar) bar.classList.remove('hidden');
       if (lbl) {
         lbl.textContent = `[${fmtTs(curSec)}]`;
         lbl.dataset.sec = String(curSec);

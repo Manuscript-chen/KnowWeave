@@ -1353,7 +1353,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
           })
          : ''
        }
-       <div class="qa-answer-box" id="redoFbBox" style="display:none"></div>
+       <div class="qa-answer-box hidden" id="redoFbBox"></div>
       </div>
      `,
      footHTML: `<button type="button" class="btn primary" id="btnSubmitRedo">提交校验并查看解析</button>`,
@@ -1390,7 +1390,6 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
        }
        const res = await api.post('/api/learn/grade', { question_id: qid, answer: ans });
        const fb = mRoot.querySelector('#redoFbBox');
-       fb.style.display = 'block';
        fb.className = `qa-answer-box ${res.correct ? 'is-ok' : 'is-warn'}`;
        fb.innerHTML =
         buildSolutionBreakdownHTML({
@@ -1564,7 +1563,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
        }
        ${qCodeCtx.isCodeQuestion ? `<button type="button" class="btn sm ghost" data-open-unified-code-q="${q.id}">${esc(t('btn.open_code'))}</button>` : ''}
       </div>
-      <div class="qa-answer-box" id="qfb-${q.id}" style="display:none"></div>
+      <div class="qa-answer-box hidden" id="qfb-${q.id}"></div>
      </article>`;
     })
     .join('')}
@@ -1739,7 +1738,6 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     });
    }
    const fb = arena.querySelector(`#qfb-${qid}`);
-   fb.style.display = 'block';
    fb.className = `qa-answer-box ${res.correct ? 'is-ok' : 'is-warn'}`;
    fb.innerHTML =
     buildSolutionBreakdownHTML({

@@ -91,6 +91,7 @@ export class StoreController {
   const st = document.createElement('style');
   st.id = 'kw-store-t12-styles';
   st.textContent = `
+   @layer views {
    .kw-mini-store-panel {
      width: 440px;
      max-width: calc(100vw - 24px);
@@ -209,6 +210,7 @@ export class StoreController {
        font-size: 11px !important;
        white-space: nowrap !important;
      }
+   }
    }
   `;
   document.head.appendChild(st);
@@ -1160,10 +1162,10 @@ export class StoreController {
  _renderMiniStageChips(stageHost, stages) {
   if (!stageHost) return;
   if (!stages.length) {
-   stageHost.style.display = 'none';
+   stageHost.classList.add('hidden');
    return;
   }
-  stageHost.style.display = '';
+  stageHost.classList.remove('hidden');
   stageHost.innerHTML = `
    <button type="button" class="kw-sf-chip ${!this.filters.stage ? 'on' : ''}" data-ms-stage="">全学段</button>
    ${stages.map((st) => `<button type="button" class="kw-sf-chip ${this.filters.stage === st ? 'on' : ''}" data-ms-stage="${esc(st)}">${esc(st)}</button>`).join('')}
@@ -1219,14 +1221,14 @@ export class StoreController {
       <input class="input" id="miniStoreSearchInp" value="${esc(this.filters.q)}" placeholder="搜全学段题库、文献参考箱或讲义…" autocomplete="off">
       ${this.filters.q || this.filters.subject || this.filters.stage ? `<button type="button" class="btn sm ghost" id="btnMiniStoreReset">重置</button>` : ''}
      </div>
-     <div class="kw-sf-chips kw-mini-stage-chips" id="miniStoreStageChips" style="display:none"></div>
+     <div class="kw-sf-chips kw-mini-stage-chips hidden" id="miniStoreStageChips"></div>
      ${
       subjects.length
        ? `<div class="kw-sf-chips kw-mini-subj-chips" id="miniStoreSubjChips">
           <button type="button" class="kw-sf-chip ${!this.filters.subject ? 'on' : ''}" data-ms-subj="">全部学科</button>
           ${subjects.map((sb) => `<button type="button" class="kw-sf-chip ${this.filters.subject === sb ? 'on' : ''}" data-ms-subj="${esc(sb)}">${esc(sb)}</button>`).join('')}
          </div>`
-       : `<div class="kw-sf-chips kw-mini-subj-chips" id="miniStoreSubjChips" style="display:none"></div>`
+       : `<div class="kw-sf-chips kw-mini-subj-chips hidden" id="miniStoreSubjChips"></div>`
      }
     </div>
 
@@ -1278,7 +1280,7 @@ export class StoreController {
   const subjects = d.facets?.subjects || [];
   if (subjHost) {
    if (subjects.length) {
-    subjHost.style.display = '';
+    subjHost.classList.remove('hidden');
     subjHost.innerHTML = `
      <button type="button" class="kw-sf-chip ${!this.filters.subject ? 'on' : ''}" data-ms-subj="">全部学科</button>
      ${subjects.map((sb) => `<button type="button" class="kw-sf-chip ${this.filters.subject === sb ? 'on' : ''}" data-ms-subj="${esc(sb)}">${esc(sb)}</button>`).join('')}
@@ -1291,7 +1293,7 @@ export class StoreController {
      };
     });
    } else {
-    subjHost.style.display = 'none';
+    subjHost.classList.add('hidden');
    }
   }
   const resultsHost = host.querySelector('#miniStoreResultsHost');
@@ -1880,7 +1882,7 @@ export class StoreController {
       <button type="button" data-uim="docs">导入资料进知识库（MD / PDF / DOCX / TXT）</button>
      </div>
 
-     <div id="uiQuizPane" style="display:grid;gap:10px">
+     <div id="uiQuizPane" class="kw-u-grid" style="gap:10px">
       <div class="grid-2" style="gap:10px">
        <div class="m-field">
         <label>目标题库名称</label>
@@ -1896,14 +1898,14 @@ export class StoreController {
        </div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-       <input type="file" id="uiQuizFile" accept=".json,.md,.markdown,.csv,.txt" style="display:none">
+       <input type="file" id="uiQuizFile" accept=".json,.md,.markdown,.csv,.txt" class="hidden">
        <button type="button" class="btn sm" id="btnPickQuizFile">从本地选择文件…</button>
        <span class="tiny" id="uiQuizFileHint">也可以直接把题目文本粘贴到下方文本框</span>
       </div>
       <textarea class="textarea mono" id="uiQuizText" rows="7" placeholder='[{"stem":"二进制 1010 转为十进制是？","qtype":"numeric","answer":"10","explanation":"8+2=10"}]'></textarea>
      </div>
 
-     <div id="uiDocsPane" style="display:none;gap:10px">
+     <div id="uiDocsPane" class="kw-u-grid hidden" style="gap:10px">
       <div class="m-field">
        <label>目标知识库名称</label>
        <input class="input" id="uiKbName" value="我的本地学习资料" placeholder="新建或追加到同名知识库">
@@ -1930,8 +1932,8 @@ export class StoreController {
      if (!b) return;
      mode = b.dataset.uim;
      mRoot.querySelectorAll('#uiModeSeg button').forEach((x) => x.classList.toggle('on', x === b));
-     quizPane.style.display = mode === 'quiz' ? 'grid' : 'none';
-     docsPane.style.display = mode === 'docs' ? 'grid' : 'none';
+     quizPane?.classList.toggle('hidden', mode !== 'quiz');
+     docsPane?.classList.toggle('hidden', mode !== 'docs');
      resBox.textContent = '';
     };
 
@@ -2074,14 +2076,14 @@ export class StoreController {
       <button type="button" data-extm="pdf">公开试卷 / 练习册 PDF</button>
      </div>
 
-     <div id="extWebPane" style="display:grid;gap:9px">
+     <div id="extWebPane" class="kw-u-grid" style="gap:9px">
       <div class="m-field">
        <label>公开教育网页链接（HTTPS）</label>
        <input class="input" id="extWebUrl" placeholder="https://example.org/open-physics-quiz.html" autocomplete="off">
       </div>
      </div>
 
-     <div id="extPdfPane" style="display:none;gap:9px">
+     <div id="extPdfPane" class="kw-u-grid hidden" style="gap:9px">
       <div class="m-field">
        <label>选择公开许可 PDF 试卷或练习册（上限 32MB）</label>
        <input type="file" id="extPdfFile" accept=".pdf,application/pdf">
@@ -2133,8 +2135,8 @@ export class StoreController {
      if (!b) return;
      mode = b.dataset.extm;
      mRoot.querySelectorAll('#extModeSeg button').forEach((x) => x.classList.toggle('on', x === b));
-     webPane.style.display = mode === 'web' ? 'grid' : 'none';
-     pdfPane.style.display = mode === 'pdf' ? 'grid' : 'none';
+     webPane?.classList.toggle('hidden', mode !== 'web');
+     pdfPane?.classList.toggle('hidden', mode !== 'pdf');
      resBox.innerHTML = '';
     };
     mRoot.querySelector('#btnExtCancel').onclick = close;

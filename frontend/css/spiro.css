@@ -4,20 +4,13 @@
  * - 原则：无黑底填充、无粗黑描边、轻盈通透、局部画布零卡顿
  */
 
-:root {
-  --kw-safe-top: env(safe-area-inset-top, 0px);
-  --kw-safe-bottom: env(safe-area-inset-bottom, 0px);
-  /* 功能球展开：按钮从球心依次弹出，7 项整段 ≤ 300ms（220ms + 6×12ms）；轻柔 / 关闭档间隔归零 */
-  --kw-ball-stagger: calc(var(--stagger, 30ms) * 0.4);
-  --kw-ball-stagger-out: calc(var(--stagger, 30ms) * 0.333);
-  --kw-ball-in: 220ms;
-  --kw-ball-out: 170ms;
-}
+@layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
 
+@layer spiro {
 .spiro-float-root {
   position: fixed;
   inset: 0;
-  z-index: 140;
+  z-index: var(--z-ball, 140);
   pointer-events: none;
   transition: opacity 0.25s cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -261,13 +254,6 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
   transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 0px))) scale(1);
   transition: opacity 120ms ease-out, border-color 120ms ease, color 120ms ease, background-color 120ms ease;
 }
-@media (prefers-reduced-motion: reduce) {
-  .spiro-dial-item,
-  .spiro-dial-ring.is-open .spiro-dial-item {
-    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 0px))) scale(1);
-    transition: opacity 120ms ease-out, border-color 120ms ease, color 120ms ease, background-color 120ms ease;
-  }
-}
 
 .spiro-dial-item .dial-ico {
   display: none;
@@ -393,13 +379,6 @@ body:has(.modal-backdrop:not(.hidden)) .spiro-float-root {
   html[data-motion="0"] .spiro-local-canvas {
     transition: opacity 120ms ease-out;
     animation-duration: 120ms;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    html .spiro-dismiss-layer,
-    html .spiro-local-canvas {
-      transition: opacity 120ms ease-out;
-      animation-duration: 120ms;
-    }
   }
   .spiro-core-hit,
   .spiro-core-hit:hover {
@@ -589,5 +568,23 @@ body:has(.modal-backdrop:not(.hidden)) .spiro-float-root {
 @keyframes kwBallVeilIn {
   from {
     opacity: 0;
+  }
+}
+}
+
+@layer a11y {
+  @media (prefers-reduced-motion: reduce) {
+    .spiro-dial-item,
+    .spiro-dial-ring.is-open .spiro-dial-item {
+      transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 0px))) scale(1);
+      transition: opacity 120ms ease-out, border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+    }
+  }
+  @media (max-width: 860px) and (prefers-reduced-motion: reduce) {
+    html .spiro-dismiss-layer,
+    html .spiro-local-canvas {
+      transition: opacity 120ms ease-out;
+      animation-duration: 120ms;
+    }
   }
 }

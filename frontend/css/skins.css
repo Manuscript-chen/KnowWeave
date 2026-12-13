@@ -6,6 +6,9 @@
    3. atelier  — 书卷：暖棉纸底色、出版级双细线与书卷衬线阅读排版
    ========================================================================== */
 
+@layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+
+@layer skins {
 /* ==========================================================================
    一、三套皮肤共享底座（统一四档圆角 6 / 10 / 16 / 999、单一焦点、无玻璃模糊）
    ========================================================================== */
@@ -98,11 +101,19 @@ html[data-skin] .chip[role="button"]:active {
 
 html[data-skin] span.chip:not([role="button"]):not([data-act]),
 html[data-skin] .kw-meta-tag,
-html[data-skin] .gms-badge,
 html[data-skin] .vsc-problem-tag,
 html[data-skin] .kw-sc-tag,
 html[data-skin] .pop-badge {
   display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+html[data-skin] span.chip:not([role="button"]):not([data-act]),
+html[data-skin] .kw-meta-tag,
+html[data-skin] .gms-badge,
+html[data-skin] .vsc-problem-tag,
+html[data-skin] .kw-sc-tag,
+html[data-skin] .pop-badge {
   align-items: center;
   gap: 5px;
   background: transparent !important;
@@ -169,14 +180,12 @@ html[data-skin] .tree-file {
   border-radius: var(--skin-btn-radius);
 }
 
-html[data-skin] .nav-btn.active,
 html[data-skin] .studio-tab.active {
   background: var(--accent-soft);
   color: var(--ink);
   font-weight: 600;
   border: 1px solid transparent;
 }
-html[data-skin] .nav-btn.active svg,
 html[data-skin] .studio-tab.active .sym {
   color: var(--accent-text, var(--accent));
 }
@@ -249,26 +258,6 @@ html[data-skin] .new-chat-group:active {
 }
 html[data-skin][data-theme="dark"] .btn:active {
   box-shadow: 0 0 0 transparent !important;
-}
-@media (prefers-reduced-motion: reduce) {
-  html[data-skin] .btn,
-  html[data-skin] button.chip,
-  html[data-skin] a.chip,
-  html[data-skin] .icon-btn,
-  html[data-skin] .pill-select,
-  html[data-skin] .new-chat-group,
-  html[data-skin] .kw-btn-style-card {
-    transition: border-color 80ms ease, background 80ms ease !important;
-  }
-  html[data-skin] .btn:active,
-  html[data-skin] button.chip:active,
-  html[data-skin] a.chip:active,
-  html[data-skin] .icon-btn:active,
-  html[data-skin] .pill-select:active,
-  html[data-skin] .new-chat-group:active,
-  html[data-skin] .kw-btn-style-card:active {
-    transform: none !important;
-  }
 }
 html[data-motion="0"] .btn:active,
 html[data-motion="0"] button.chip:active,
@@ -442,44 +431,10 @@ html[data-skin] .daily-hero-title {
 
 
 /* ==========================================================================
-   风格 1：[data-skin="pure"] · 素白（中性冷白无染底色 · 次级控件幽灵无框）
-   仅覆盖色彩令牌与极简次级控件边框，不改布局/圆角/强调色
+   风格 1：[data-skin="pure"] · 素白（色彩令牌已统一迁入 tokens.css @layer tokens）
    ========================================================================== */
-html[data-skin="pure"] {
-  --bg: #FAFAFA;
-  --bg-elev: #FFFFFF;
-  --bg-subtle: #F3F4F6;
-  --bg-hover: rgba(15, 23, 42, 0.04);
-  --panel: #FAFAFA;
-  --ink: #0F172A;
-  --ink-2: #475569;
-  --ink-3: #5C6F8A; /* a11y: ≥4.66:1 */
-  --line: rgba(15, 23, 42, 0.08);
-  --line-2: rgba(15, 23, 42, 0.14);
-  --ok: #22785C;
-  --ok-soft: rgba(34, 120, 92, 0.08);
-  --warn: #9E631B;
-  --warn-soft: rgba(158, 99, 27, 0.08);
-  --err: #BE3E3E;
-  --err-soft: rgba(190, 62, 62, 0.08);
-  --idea: #5E47B8;
-  --idea-soft: rgba(94, 71, 184, 0.08);
-}
 html[data-skin="pure"]:not([data-theme="dark"]) #shaderBg {
   opacity: 0.24;
-}
-
-html[data-skin="pure"][data-theme="dark"] {
-  --bg: #0B0C0F;
-  --bg-elev: #13151A;
-  --bg-subtle: #1B1E26;
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --panel: #0B0C0F;
-  --ink: #F1F5F9;
-  --ink-2: #A6B6CC;
-  --ink-3: #8FA0B8; /* a11y: >= 6.0:1 on dark pure skin */
-  --line: rgba(255, 255, 255, 0.08);
-  --line-2: rgba(255, 255, 255, 0.14);
 }
 
 /* 素白：顶栏次级工具按钮去框幽灵化，悬停显形 */
@@ -508,56 +463,10 @@ html[data-skin="pure"] .msg-user-bubble {
 
 
 /* ==========================================================================
-   风格 2：[data-skin="atelier"] · 书卷（暖棉纸底色 · 出版级双细线 · 衬线阅读）
-   仅覆盖底色/墨色/语义色与阅读衬线，尊重用户所选强调色，禁止单侧粗框
+   风格 2：[data-skin="atelier"] · 书卷（色彩令牌已统一迁入 tokens.css @layer tokens）
    ========================================================================== */
-html[data-skin="atelier"] {
-  --accent-ink: #FFFDF9;
-  --accent-text: color-mix(in srgb, var(--accent) 88%, var(--ink));
-  --bg: #F6F2E9;
-  --bg-elev: #FCF9F4;
-  --bg-subtle: #EDE7DA;
-  --bg-hover: rgba(56, 42, 28, 0.05);
-  --panel: #F6F2E9;
-  --ink: #231D17;
-  --ink-2: #5F5447;
-  --ink-3: #776B5D; /* a11y: ≥4.65:1 */
-  --line: #E2DACB;
-  --line-2: #CFC3AE;
-  --ok: #3E7256;
-  --ok-soft: rgba(62, 114, 86, 0.10);
-  --warn: #9B6428;
-  --warn-soft: rgba(155, 100, 40, 0.10);
-  --err: #B0493F;
-  --err-soft: rgba(176, 73, 63, 0.10);
-  --idea: #70558A;
-  --idea-soft: rgba(112, 85, 138, 0.10);
-}
 html[data-skin="atelier"]:not([data-theme="dark"]) #shaderBg {
   opacity: 0.30;
-}
-
-html[data-skin="atelier"][data-theme="dark"] {
-  --accent-ink: #14120F;
-  --accent-text: var(--accent);
-  --bg: #15120F;
-  --bg-elev: #1E1A16;
-  --bg-subtle: #28221C;
-  --bg-hover: rgba(245, 232, 212, 0.06);
-  --panel: #15120F;
-  --ink: #EFE9DF;
-  --ink-2: #C2B6A6;
-  --ink-3: #A69A89; /* a11y: >= 5.9:1 on dark atelier skin */
-  --line: rgba(235, 220, 198, 0.10);
-  --line-2: rgba(235, 220, 198, 0.18);
-  --ok: #6BA685;
-  --ok-soft: rgba(107, 166, 133, 0.14);
-  --warn: #D19858;
-  --warn-soft: rgba(209, 152, 88, 0.14);
-  --err: #D6766D;
-  --err-soft: rgba(214, 118, 109, 0.14);
-  --idea: #B097CA;
-  --idea-soft: rgba(176, 151, 202, 0.14);
 }
 
 /* 侧栏暖纸衬底 */
@@ -679,7 +588,31 @@ html[data-skin="atelier"][data-theme="dark"] .btn.primary {
   font-weight: 600;
 }
 
+/* Reduced-motion overrides remain in @layer skins after active-press !important rules
+   so CSS Cascade Level 5 !important layer inversion cannot defeat prefers-reduced-motion. */
+@media (prefers-reduced-motion: reduce) {
+  html[data-skin] .btn,
+  html[data-skin] button.chip,
+  html[data-skin] a.chip,
+  html[data-skin] .icon-btn,
+  html[data-skin] .pill-select,
+  html[data-skin] .new-chat-group,
+  html[data-skin] .kw-btn-style-card {
+    transition: border-color 80ms ease, background 80ms ease !important;
+  }
+  html[data-skin] .btn:active,
+  html[data-skin] button.chip:active,
+  html[data-skin] a.chip:active,
+  html[data-skin] .icon-btn:active,
+  html[data-skin] .pill-select:active,
+  html[data-skin] .new-chat-group:active,
+  html[data-skin] .kw-btn-style-card:active {
+    transform: none !important;
+  }
+}
+}
 
+@layer components {
 /* ==========================================================================
    三、界面风格选择器卡片样式（3 套：纸墨 / 素白 / 书卷）
    ========================================================================== */
@@ -743,4 +676,5 @@ html[data-skin="atelier"][data-theme="dark"] .btn.primary {
   font-size: 12px;
   line-height: 1.42;
   color: var(--ink-3);
+}
 }

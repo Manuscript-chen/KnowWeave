@@ -180,14 +180,14 @@ export class GraphController {
        <button type="button" class="btn sm primary" id="btnAddConcept" title="新建概念" aria-label="新建概念">${ICONS.plus}<span>概念</span></button>
        <button type="button" class="icon-btn" id="btnGraphMoreMenu" title="易混辨析、资料同步与摘要重建">${ICONS.more}</button>
       </div>
-      <div style="display:none" aria-hidden="true">
+      <div class="hidden" aria-hidden="true">
        <button type="button" id="btnFitGraph"></button>
        <button type="button" id="btnConfusablePairs"></button>
        <button type="button" id="btnSyncGraphSources"></button>
        <button type="button" id="btnBuildPyramid"></button>
       </div>
      </div>
-     <div class="graph-mastery-strip" id="graphMasteryStrip"></div>
+     <div class="graph-mastery-strip hidden" id="graphMasteryStrip"></div>
     </div>
 
     <div class="graph-empty-card hidden" id="graphEmptyState">
@@ -207,13 +207,13 @@ export class GraphController {
      </div>
     </div>
 
-    <div class="graph-zoom-ctrl" ${this.viewMode === 'list' ? 'style="display:none"' : ''}>
+    <div class="graph-zoom-ctrl${this.viewMode === 'list' ? ' hidden' : ''}">
      <button type="button" class="icon-btn" id="btnGraphZoomIn" title="放大">${ICONS.plus}</button>
      <button type="button" class="icon-btn" id="btnGraphZoomOut" title="缩小"><svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M4.5 10h11"/></svg></button>
      <button type="button" class="icon-btn" id="btnGraphZoomFit" title="适应视图">${ICONS.expandWin}</button>
     </div>
 
-    <div class="graph-legend-box" id="graphLegendBox" ${this.viewMode === 'list' ? 'style="display:none"' : ''}>
+    <div class="graph-legend-box${this.viewMode === 'list' ? ' hidden' : ''}" id="graphLegendBox">
      <button type="button" class="graph-legend-toggle" id="btnGraphLegendToggle" data-open-dir="up" aria-expanded="false" title="查看节点状态图例">
       <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2.2" fill="currentColor" stroke="none"/></svg>
       <span>图例</span>
@@ -231,9 +231,9 @@ export class GraphController {
     </div>
     <div class="graph-list-layer ${this.viewMode === 'list' ? '' : 'hidden'}" id="graphListLayer"></div>
     <div class="graph-achieve-toast hidden" id="graphAchievementBadge" role="status" aria-live="polite"></div>
-    <div class="graph-note-overlay" id="graphNoteOverlay" style="display:none"></div>
+    <div class="graph-note-overlay hidden" id="graphNoteOverlay"></div>
     <div class="graph-drawer-backdrop hidden" id="graphDrawerBackdrop"></div>
-    <div class="graph-drawer" id="graphDrawer" style="display:none"></div>
+    <div class="graph-drawer hidden" id="graphDrawer"></div>
    </div>
   `;
 
@@ -675,7 +675,7 @@ export class GraphController {
   const st = this._computeMasteryStats();
   const noteCount = this.nodes.filter((n) => n.kind === 'note' || n.source_kind === 'note' || Boolean(n.note_path)).length;
   if (!st.total && !this.hiddenUnlearnedCount) {
-   strip.style.display = 'none';
+   strip.classList.add('hidden');
    strip.innerHTML = '';
    return;
   }
@@ -685,7 +685,7 @@ export class GraphController {
   const showCollapseExpandedBtn = inForceMode && this.collapsedSubjects && this.expandedSubjects.size > 0;
   const showExpandAllBtn = inForceMode && this.collapsedSubjects;
   const showFoldAllBtn = inForceMode && !this.collapsedSubjects && this.nodes.length > 16;
-  strip.style.display = 'flex';
+  strip.classList.remove('hidden');
   strip.innerHTML = `
    <div class="gms-counts">
     <span class="gms-badge">${esc(this.showUnlearned ? st.badge : '聚焦已学与笔记')}</span>
@@ -2543,17 +2543,17 @@ export class GraphController {
   this.pathIds = [];
   this._branchAnim = null;
   this.requestRender();
-  if (overlay) overlay.style.display = 'none';
+  if (overlay) overlay.classList.add('hidden');
   if (backdrop) {
    backdrop.style.setProperty('--overlay-alpha', '0');
    setTimeout(() => backdrop.classList.add('hidden'), 180);
   }
-  if (!drawer || drawer.style.display === 'none') return;
+  if (!drawer || drawer.classList.contains('hidden')) return;
   drawer.classList.remove('is-open');
   const motion = Number(document.documentElement.dataset.motion ?? 2);
   const reduced = motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
   if (reduced) {
-   drawer.style.display = 'none';
+   drawer.classList.add('hidden');
    return;
   }
   const anim = drawer.animate(
@@ -2561,7 +2561,7 @@ export class GraphController {
    { duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' }
   );
   anim.onfinish = () => {
-   drawer.style.display = 'none';
+   drawer.classList.add('hidden');
    anim.cancel();
   };
  }
@@ -2576,8 +2576,8 @@ export class GraphController {
    return;
   }
   const isMob = (window.innerWidth || 1280) <= 860;
-  const wasHidden = drawer.style.display === 'none';
-  drawer.style.display = 'block';
+  const wasHidden = drawer.classList.contains('hidden');
+  drawer.classList.remove('hidden');
   drawer.classList.add('is-open');
   if (backdrop) {
    if (isMob) {
@@ -2591,7 +2591,7 @@ export class GraphController {
   if (this.noteOverlayOpen) {
    this.openNoteOverlay(node);
   } else if (overlay) {
-   overlay.style.display = 'none';
+   overlay.classList.add('hidden');
   }
   const stage = this.root.querySelector('.graph-stage');
   const stageR = stage?.getBoundingClientRect() || { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
@@ -2920,14 +2920,14 @@ export class GraphController {
  async openNoteOverlay(node) {
   const overlay = this.root.querySelector('#graphNoteOverlay');
   if (!overlay || !node) return;
-  overlay.style.display = 'flex';
+  overlay.classList.remove('hidden');
   overlay.innerHTML = `<div class="gno-head"><b>${esc(node.name)}</b><span class="tiny">正在载入关联笔记与资料…</span></div>`;
   let res;
   try {
    res = await api.get(`/api/graph/concepts/${encodeURIComponent(node.id)}/source`);
   } catch (e) {
    overlay.innerHTML = `<div class="gno-head"><b>${esc(node.name)}</b><button type="button" class="icon-btn" id="btnCloseGno">✕</button></div><div class="gno-body tiny">${esc(e.message || '读取失败')}</div>`;
-   overlay.querySelector('#btnCloseGno')?.addEventListener('click', () => { overlay.style.display = 'none'; });
+   overlay.querySelector('#btnCloseGno')?.addEventListener('click', () => { overlay.classList.add('hidden'); });
    return;
   }
   this.overlayData = res.source || { kind: 'empty', title: node.name };
@@ -2998,7 +2998,7 @@ export class GraphController {
   `;
 
   overlay.querySelector('#btnCloseGno')?.addEventListener('click', () => {
-   overlay.style.display = 'none';
+   overlay.classList.add('hidden');
   });
   overlay.querySelector('#btnGnoEdit')?.addEventListener('click', () => {
    this.overlayEditing = true;
@@ -3351,14 +3351,14 @@ export class GraphController {
    if (target === 'list') {
     this.viewMode = 'list';
     listLayer?.classList.remove('hidden');
-    if (zoomEl) zoomEl.style.display = 'none';
-    if (legendEl) legendEl.style.display = 'none';
+    zoomEl?.classList.add('hidden');
+    legendEl?.classList.add('hidden');
     this.renderListView();
    } else {
     this.viewMode = 'graph';
     listLayer?.classList.add('hidden');
-    if (zoomEl) zoomEl.style.display = '';
-    if (legendEl) legendEl.style.display = '';
+    zoomEl?.classList.remove('hidden');
+    legendEl?.classList.remove('hidden');
     this.applyLayout(target);
    }
   });
@@ -3426,7 +3426,7 @@ export class GraphController {
   this.root.querySelector('#gNoteOverlayChk')?.addEventListener('change', (e) => {
    this.noteOverlayOpen = e.target.checked;
    const overlay = this.root.querySelector('#graphNoteOverlay');
-   if (!this.noteOverlayOpen && overlay) overlay.style.display = 'none';
+   if (!this.noteOverlayOpen && overlay) overlay.classList.add('hidden');
    else if (this.noteOverlayOpen && this.selected) this.openNoteOverlay(this.selected);
   });
   this.root.querySelector('#btnSyncGraphSources')?.addEventListener('click', async () => {

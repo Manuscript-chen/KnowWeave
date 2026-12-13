@@ -818,7 +818,7 @@ export class NotesController {
        </button>
        <button type="button" class="btn sm primary" id="btnSaveNote" title="保存修改 (Ctrl+S)">${note._hasUnsavedDraft ? '保存 •' : '保存'}</button>
        <button type="button" class="icon-btn" id="btnMobileVaultMore" title="更多笔记操作（脉络叠览、反向链接、移动、复制、删除）">${ICONS.more}</button>
-       <div style="display:none" aria-hidden="true">
+       <div class="hidden" aria-hidden="true">
         <button type="button" id="btnToggleVaultGraph"></button>
         <button type="button" id="btnInsertNoteLogicDag"></button>
         <button type="button" id="btnMoveCurNote"></button>

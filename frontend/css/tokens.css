@@ -1,0 +1,451 @@
+/* ==========================================================================
+   知络 KnowWeave · Single DTCG-Aligned Design Token Source (tokens.css)
+   - Canonical CSS @layer cascade order (shared across all stylesheets)
+   - Complete surface / ink / border / status / shadow / typography / radius /
+     spacing / motion / z-index tokens across 3 skins (classic, pure, atelier)
+     × 2 themes (light, dark) and 7 mineral-ink palettes (WCAG AA >= 4.5:1)
+   - Zero !important, zero backdrop-filter, zero colorful system Emoji
+   ========================================================================== */
+
+@layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+
+@layer tokens {
+  /* ------------------------------------------------------------------------
+     1. Base Foundation & Classic Skin Tokens (default: classic / light + amber)
+     ------------------------------------------------------------------------ */
+  :root,
+  html[data-skin="classic"] {
+    /* Surfaces */
+    --bg: #F9F9F6;
+    --bg-elev: #FFFFFF;
+    --bg-subtle: #F1F1EC;
+    --bg-hover: rgba(22, 22, 26, 0.045);
+    --panel: rgba(255, 255, 255, 0.84);
+
+    /* Ink hierarchy (WCAG AA >= 4.5:1 on --bg, --bg-elev, --bg-subtle) */
+    --ink: #151519;
+    --ink-2: #5C5C66;
+    --ink-3: #6B6B76;
+
+    /* Structural hairlines */
+    --line: #E5E5DF;
+    --line-2: #CFCFC7;
+
+    /* Default accent (amber ink) */
+    --accent: #9A521E;
+    --accent-text: var(--accent);
+    --accent-ink: #FFFDF9;
+    --accent-soft: rgba(154, 82, 30, 0.10);
+
+    /* Semantic status */
+    --ok: #1B7F5E;
+    --ok-soft: rgba(27, 127, 94, 0.09);
+    --warn: #94530A;
+    --warn-soft: rgba(148, 83, 10, 0.10);
+    --err: #C43E3E;
+    --err-soft: rgba(196, 62, 62, 0.09);
+    --idea: #6746C8;
+    --idea-soft: rgba(103, 70, 200, 0.09);
+    --danger: #C62828;
+    --danger-soft: #FDECEC;
+
+    /* Stepboard & whiteboard semantic palette */
+    --sheet: var(--bg-elev);
+    --paper: var(--bg-subtle);
+    --rule: var(--line-2);
+    --code-bg: var(--bg-subtle);
+    --marker: #F2C338;
+    --marker-ink: #352A00;
+    --marker-soft: #FFF6D4;
+    --r-contains: #2E44C6;
+    --r-isa: #6B4FBB;
+    --r-needs: #0F7B8A;
+    --r-causes: #C06010;
+    --r-causes-soft: #FDF0E3;
+    --r-contrast: #C62828;
+    --r-contrast-soft: #FDECEC;
+    --r-extends: #1C7A51;
+    --r-example: #7A8491;
+
+    /* AI Thought Line & calendar/insight accents */
+    --think-bg: #EAECEF;
+    --think-bg-inner: rgba(112, 118, 134, 0.09);
+    --think-border: #D5D8E0;
+    --think-ink: #596070;
+    --kw-cal-today: #A45023;
+    --kw-ins-copper: #A45023;
+
+    /* Spacing scale (4px rhythm) */
+    --space-xs: 4px;
+    --space-sm: 8px;
+    --space-md: 12px;
+    --space-lg: 16px;
+    --space-xl: 24px;
+
+    /* 4-step corner radius scale (6 / 10 / 16 / 999) */
+    --radius-sm: 6px;
+    --radius: 10px;
+    --radius-lg: 16px;
+    --radius-pill: 999px;
+
+    /* Elevation shadows */
+    --shadow-sm: 0 1px 2px rgba(15, 15, 20, 0.04);
+    --shadow-pop: 0 12px 36px rgba(15, 15, 25, 0.11), 0 1px 3px rgba(15, 15, 25, 0.06);
+
+    /* Typography families & 6-step size scale */
+    --font-sans: "KW Sans Latin", "Inter", "HarmonyOS Sans SC", "MiSans", "OPPO Sans", "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI", sans-serif;
+    --font-serif: "KW Editorial Latin", "KW Serif SC", "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "NSimSun", Georgia, "Times New Roman", serif;
+    --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    --fs-xs: 12px;
+    --fs-sm: 13px;
+    --fs-base: 14.5px;
+    --fs-md: 16px;
+    --fs-lg: 19px;
+    --fs-xl: 24px;
+    --math-scale: 1.04;
+
+    /* Canonical monotonic z-index scale (--z-drawer-backdrop < --z-drawer < --z-modal) */
+    --z-base: 1;
+    --z-sticky: 20;
+    --z-sidebar: 40;
+    --z-sheet: 100;
+    --z-ball: 140;
+    --z-overlay: 180;
+    --z-drawer-backdrop: 195;
+    --z-drawer: 200;
+    --z-modal: 220;
+    --z-popover: 280;
+    --z-toast: 340;
+
+    /* Motion scale (120 / 240 / 320 / 480ms) */
+    --dur-micro: 120ms;
+    --dur-fast: 120ms;
+    --dur-comp: 240ms;
+    --dur-layout: 320ms;
+    --dur-story: 480ms;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --ease-micro: cubic-bezier(0.2, 0, 0, 1);
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+    --ease-spring: cubic-bezier(0.3, 1.12, 0.6, 1);
+    --stagger: 30ms;
+
+    /* Safe-area & function ball timing tokens */
+    --kw-safe-top: env(safe-area-inset-top, 0px);
+    --kw-safe-bottom: env(safe-area-inset-bottom, 0px);
+    --kw-ball-stagger: calc(var(--stagger, 30ms) * 0.4);
+    --kw-ball-stagger-out: calc(var(--stagger, 30ms) * 0.333);
+    --kw-ball-in: 220ms;
+    --kw-ball-out: 170ms;
+
+    /* VS Code dark modern editor syntax tokens */
+    --vsc-bg: #1E1F29;
+    --vsc-chrome: #181922;
+    --vsc-gutter-bg: #1A1B24;
+    --vsc-gutter-ink: #626880;
+    --vsc-gutter-cur: #C6D0F5;
+    --vsc-fg: #E6E9F4;
+    --vsc-caret: #8CAAEE;
+    --vsc-border: rgba(255, 255, 255, 0.11);
+    --vsc-term-bg: #15161E;
+    --vsc-kw: #C792EA;
+    --vsc-type: #4EC9B0;
+    --vsc-fn: #FFCB6B;
+    --vsc-str: #C3E88D;
+    --vsc-num: #F78C6C;
+    --vsc-cmt: #697098;
+    --vsc-var: #89DDFF;
+    --vsc-builtin: #82AAFF;
+
+    color-scheme: light;
+  }
+
+  /* Motion tiers: 0 off / 1 gentle / 2 standard flow / 3 follow pointer */
+  html[data-motion="1"] {
+    --ease-spring: var(--ease-out);
+    --stagger: 0ms;
+  }
+  html[data-motion="0"] {
+    --dur-comp: 120ms;
+    --dur-layout: 120ms;
+    --dur-story: 120ms;
+    --ease-spring: var(--ease-out);
+    --stagger: 0ms;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :root,
+    html[data-motion] {
+      --dur-comp: 120ms;
+      --dur-layout: 120ms;
+      --dur-story: 120ms;
+      --ease-spring: var(--ease-out);
+      --stagger: 0ms;
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     2. Dark Theme & Classic Dark Skin Tokens (classic / dark)
+     ------------------------------------------------------------------------ */
+  [data-theme="dark"],
+  html[data-skin="classic"][data-theme="dark"] {
+    --bg: #12141B;
+    --bg-elev: #191D27;
+    --bg-subtle: #212633;
+    --bg-hover: rgba(255, 255, 255, 0.065);
+    --panel: rgba(23, 27, 37, 0.80);
+    --ink: #ECEFF6;
+    --ink-2: #B3BAC9;
+    --ink-3: #9BA4B7;
+    --line: rgba(255, 255, 255, 0.09);
+    --line-2: rgba(255, 255, 255, 0.16);
+    --accent: #DFA05B;
+    --accent-text: var(--accent);
+    --accent-ink: #141210;
+    --accent-soft: rgba(223, 160, 87, 0.15);
+    --ok: #34D399;
+    --ok-soft: rgba(52, 211, 153, 0.14);
+    --warn: #FBBF24;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --err: #F87171;
+    --err-soft: rgba(248, 113, 113, 0.14);
+    --idea: #C4B5FD;
+    --idea-soft: rgba(196, 181, 253, 0.15);
+    --sheet: var(--bg-elev);
+    --paper: var(--bg-subtle);
+    --rule: #2D3746;
+    --code-bg: var(--bg-subtle);
+    --marker: #E4C04A;
+    --marker-ink: #171200;
+    --marker-soft: rgba(228, 192, 74, 0.16);
+    --r-contains: #8D9CFF;
+    --r-isa: #B9A4F5;
+    --r-needs: #5CC3D1;
+    --r-causes: #F0A35E;
+    --r-causes-soft: rgba(240, 163, 94, 0.15);
+    --r-contrast: #F2867C;
+    --r-contrast-soft: rgba(242, 134, 124, 0.16);
+    --r-extends: #5BC693;
+    --r-example: #9AA4B0;
+    --danger: #F2867C;
+    --danger-soft: rgba(242, 134, 124, 0.16);
+    --think-bg: #1E222E;
+    --think-bg-inner: rgba(255, 255, 255, 0.045);
+    --think-border: rgba(255, 255, 255, 0.10);
+    --think-ink: #9AA3B5;
+    --kw-cal-today: #C46936;
+    --kw-ins-copper: #DF8E60;
+    --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32);
+    --shadow-pop: 0 18px 48px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.07);
+    color-scheme: dark;
+  }
+
+  /* ------------------------------------------------------------------------
+     3. Pure & Atelier Skin Token Sets (classic light/dark unified above)
+     ------------------------------------------------------------------------ */
+
+  /* 3.1 pure — 素白 (Neutral Cool White / Deep Slate) */
+  html[data-skin="pure"] {
+    --bg: #FAFAFA;
+    --bg-elev: #FFFFFF;
+    --bg-subtle: #F3F4F6;
+    --bg-hover: rgba(15, 23, 42, 0.04);
+    --panel: #FAFAFA;
+    --ink: #0F172A;
+    --ink-2: #475569;
+    --ink-3: #5C6F8A;
+    --line: rgba(15, 23, 42, 0.08);
+    --line-2: rgba(15, 23, 42, 0.14);
+    --accent-text: var(--accent);
+    --ok: #22785C;
+    --ok-soft: rgba(34, 120, 92, 0.08);
+    --warn: #9E631B;
+    --warn-soft: rgba(158, 99, 27, 0.08);
+    --err: #BE3E3E;
+    --err-soft: rgba(190, 62, 62, 0.08);
+    --idea: #5E47B8;
+    --idea-soft: rgba(94, 71, 184, 0.08);
+    --danger: #BE3E3E;
+    --danger-soft: rgba(190, 62, 62, 0.09);
+    --think-bg: #EEF0F4;
+    --think-bg-inner: rgba(15, 23, 42, 0.05);
+    --think-border: rgba(15, 23, 42, 0.10);
+    --think-ink: #475569;
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-pop: 0 12px 36px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.05);
+    color-scheme: light;
+  }
+  html[data-skin="pure"][data-theme="dark"] {
+    --bg: #0B0C0F;
+    --bg-elev: #13151A;
+    --bg-subtle: #1B1E26;
+    --bg-hover: rgba(255, 255, 255, 0.055);
+    --panel: #0B0C0F;
+    --ink: #F1F5F9;
+    --ink-2: #A6B6CC;
+    --ink-3: #8FA0B8;
+    --line: rgba(255, 255, 255, 0.08);
+    --line-2: rgba(255, 255, 255, 0.14);
+    --accent-text: var(--accent);
+    --ok: #34D399;
+    --ok-soft: rgba(52, 211, 153, 0.14);
+    --warn: #FBBF24;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --err: #F87171;
+    --err-soft: rgba(248, 113, 113, 0.14);
+    --idea: #C4B5FD;
+    --idea-soft: rgba(196, 181, 253, 0.15);
+    --danger: #F87171;
+    --danger-soft: rgba(248, 113, 113, 0.15);
+    --think-bg: #161922;
+    --think-bg-inner: rgba(255, 255, 255, 0.045);
+    --think-border: rgba(255, 255, 255, 0.09);
+    --think-ink: #A6B6CC;
+    --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.36);
+    --shadow-pop: 0 18px 48px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.07);
+    color-scheme: dark;
+  }
+
+  /* 3.3 atelier — 书卷 (Warm Cotton Paper / Espresso Ink) */
+  html[data-skin="atelier"] {
+    --bg: #F6F2E9;
+    --bg-elev: #FCF9F4;
+    --bg-subtle: #EDE7DA;
+    --bg-hover: rgba(56, 42, 28, 0.05);
+    --panel: #F6F2E9;
+    --ink: #231D17;
+    --ink-2: #5F5447;
+    --ink-3: #6D6153;
+    --line: #E2DACB;
+    --line-2: #CFC3AE;
+    --accent-ink: #FFFDF9;
+    --accent-text: color-mix(in srgb, var(--accent) 88%, var(--ink));
+    --ok: #3E7256;
+    --ok-soft: rgba(62, 114, 86, 0.10);
+    --warn: #925B20;
+    --warn-soft: rgba(146, 91, 32, 0.10);
+    --err: #B0493F;
+    --err-soft: rgba(176, 73, 63, 0.10);
+    --idea: #70558A;
+    --idea-soft: rgba(112, 85, 138, 0.10);
+    --danger: #B0493F;
+    --danger-soft: rgba(176, 73, 63, 0.11);
+    --think-bg: #EAE3D5;
+    --think-bg-inner: rgba(56, 42, 28, 0.06);
+    --think-border: #D8CEBC;
+    --think-ink: #5F5447;
+    --shadow-sm: 0 1px 2px rgba(35, 29, 23, 0.04);
+    --shadow-pop: 0 12px 36px rgba(35, 29, 23, 0.11), 0 1px 3px rgba(35, 29, 23, 0.06);
+    color-scheme: light;
+  }
+  html[data-skin="atelier"][data-theme="dark"] {
+    --bg: #15120F;
+    --bg-elev: #1E1A16;
+    --bg-subtle: #28221C;
+    --bg-hover: rgba(245, 232, 212, 0.06);
+    --panel: #15120F;
+    --ink: #EFE9DF;
+    --ink-2: #C2B6A6;
+    --ink-3: #A69A89;
+    --line: rgba(235, 220, 198, 0.10);
+    --line-2: rgba(235, 220, 198, 0.18);
+    --accent-ink: #14120F;
+    --accent-text: var(--accent);
+    --ok: #6BA685;
+    --ok-soft: rgba(107, 166, 133, 0.14);
+    --warn: #D19858;
+    --warn-soft: rgba(209, 152, 88, 0.14);
+    --err: #D6766D;
+    --err-soft: rgba(214, 118, 109, 0.14);
+    --idea: #B097CA;
+    --idea-soft: rgba(176, 151, 202, 0.14);
+    --danger: #D6766D;
+    --danger-soft: rgba(214, 118, 109, 0.15);
+    --think-bg: #221D18;
+    --think-bg-inner: rgba(245, 232, 212, 0.055);
+    --think-border: rgba(235, 220, 198, 0.11);
+    --think-ink: #C2B6A6;
+    --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.36);
+    --shadow-pop: 0 18px 48px rgba(0, 0, 0, 0.66), 0 0 0 1px rgba(235, 220, 198, 0.08);
+    color-scheme: dark;
+  }
+
+  /* ------------------------------------------------------------------------
+     4. Seven Mineral-Ink Accent Palettes (light & dark, WCAG AA >= 4.7:1)
+     ------------------------------------------------------------------------ */
+  :root[data-palette="amber"] {
+    --accent: #9A521E;
+    --accent-soft: rgba(154, 82, 30, 0.10);
+    --accent-ink: #FFFDF9;
+  }
+  :root[data-theme="dark"][data-palette="amber"] {
+    --accent: #DFA05B;
+    --accent-soft: rgba(223, 160, 87, 0.15);
+    --accent-ink: #141210;
+  }
+
+  :root[data-palette="indigo"] {
+    --accent: #3B52A4;
+    --accent-soft: rgba(59, 82, 164, 0.10);
+    --accent-ink: #FFFDF9;
+  }
+  :root[data-theme="dark"][data-palette="indigo"] {
+    --accent: #8BA1F2;
+    --accent-soft: rgba(139, 161, 242, 0.15);
+    --accent-ink: #10131C;
+  }
+
+  :root[data-palette="emerald"] {
+    --accent: #1F6E54;
+    --accent-soft: rgba(31, 110, 84, 0.10);
+    --accent-ink: #FFFDF9;
+  }
+  :root[data-theme="dark"][data-palette="emerald"] {
+    --accent: #58BF97;
+    --accent-soft: rgba(88, 191, 151, 0.15);
+    --accent-ink: #0D1613;
+  }
+
+  :root[data-palette="cyan"] {
+    --accent: #186980;
+    --accent-soft: rgba(24, 105, 128, 0.10);
+    --accent-ink: #FFFDF9;
+  }
+  :root[data-theme="dark"][data-palette="cyan"] {
+    --accent: #60B8CE;
+    --accent-soft: rgba(96, 184, 206, 0.15);
+    --accent-ink: #0D1518;
+  }
+
+  :root[data-palette="violet"] {
+    --accent: #6B469B;
+    --accent-soft: rgba(107, 70, 155, 0.10);
+    --accent-ink: #FFFDF9;
+  }
+  :root[data-theme="dark"][data-palette="violet"] {
+    --accent: #B79CE3;
+    --accent-soft: rgba(183, 156, 227, 0.15);
+    --accent-ink: #14101A;
+  }
+
+  :root[data-palette="rose"] {
+    --accent: #A83E4B;
+    --accent-soft: rgba(168, 62, 75, 0.10);
+    --accent-ink: #FFFDF9;
+  }
+  :root[data-theme="dark"][data-palette="rose"] {
+    --accent: #E48590;
+    --accent-soft: rgba(228, 133, 144, 0.15);
+    --accent-ink: #1A1012;
+  }
+
+  :root[data-palette="graphite"] {
+    --accent: #33302C;
+    --accent-soft: rgba(51, 48, 44, 0.08);
+    --accent-ink: #FFFDF9;
+  }
+  :root[data-theme="dark"][data-palette="graphite"] {
+    --accent: #D2CEC6;
+    --accent-soft: rgba(210, 206, 198, 0.14);
+    --accent-ink: #141311;
+  }
+}
