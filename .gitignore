@@ -1,0 +1,49 @@
+# === 隐私数据与运行库（严禁提交个人知识库与密钥） ===
+backend/data/
+backend/vault/
+vault/
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db
+*.bak-*
+secrets.json
+.env
+.env.*
+*.pem
+*.key
+*.jks
+*.keystore
+
+# === 运行环境与构建缓存 ===
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+mobile/node_modules/
+node_modules/
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/.idea/
+mobile/android/local.properties
+
+# === 大体积安装包与本地运行产物 ===
+dist/
+*.exe
+*.exe.config
+*.apk
+*.aab
+*.dll
+*.log
+hook.cache.json
+
+# === 工具与过程草稿目录（按需保留或本地隔离） ===
+.workbuddy/
+.impeccable/
+.scratch/
+backend/playground/
+backend/searxng/
+backend/native/webview2/
