@@ -1,0 +1,41 @@
+#!/usr/bin/env sh
+# KnowWeave pre-commit gate: runs scripts/preflight.py --fast (~6s).
+# Enable once per clone: git config core.hooksPath .githooks
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null || printf '.git')"
+COMMON_ROOT="$(cd "$COMMON_DIR/.." 2>/dev/null && pwd || printf '%s' "$REPO_ROOT")"
+
+PYTHON_BIN=""
+for cand in \
+  "$REPO_ROOT/backend/.venv/Scripts/python.exe" \
+  "$REPO_ROOT/backend/.venv/bin/python" \
+  "$COMMON_ROOT/backend/.venv/Scripts/python.exe" \
+  "$COMMON_ROOT/backend/.venv/bin/python"
+do
+  if [ -x "$cand" ]; then
+    PYTHON_BIN="$cand"
+    break
+  fi
+done
+
+if [ -z "$PYTHON_BIN" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v python3)"
+  elif command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v python)"
+  else
+    echo "[pre-commit] ERROR: Python 3.13 interpreter not found." >&2
+    echo "[pre-commit] Expected backend/.venv/Scripts/python.exe (or backend/.venv/bin/python)." >&2
+    exit 1
+  fi
+fi
+
+export PYTHONUTF8=1
+export NO_PROXY="127.0.0.1,localhost"
+export PYTHON_KEYRING_BACKEND="keyring.backends.fail.Keyring"
+
+exec "$PYTHON_BIN" "$REPO_ROOT/scripts/preflight.py" --fast

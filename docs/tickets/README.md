@@ -12,34 +12,36 @@
 
 ## 六条工程轨道与工单索引
 
-| 编号 | 轨道 | 类型 | 工单文件 | Blocked by |
-|---|---|---|---|---|
-| `01` | 轨道 A · 基座与存储 | 预重构/基座（`resolved`） | [01-repo-baseline-deps-and-preflight-gate.md](./issues/01-repo-baseline-deps-and-preflight-gate.md) | None |
-| `02` | 轨道 A · 基座与存储 | 预重构/基座 | [02-single-settings-ssot-and-midnight-rollover.md](./issues/02-single-settings-ssot-and-midnight-rollover.md) | `01` |
-| `03` | 轨道 A · 基座与存储 | Expand | [03-sqlite-user-version-migrations-expand.md](./issues/03-sqlite-user-version-migrations-expand.md) | `01` |
-| `04` | 轨道 A · 基座与存储 | Contract | [04-sqlite-peripheral-ddl-contract-and-lossless-snapshots.md](./issues/04-sqlite-peripheral-ddl-contract-and-lossless-snapshots.md) | `02`, `03` |
-| `05` | 轨道 B · 安全配额记忆 | 垂直切片 | [05-dual-privacy-locks-dpapi-and-fail-closed-ssrf.md](./issues/05-dual-privacy-locks-dpapi-and-fail-closed-ssrf.md) | `02`, `04` |
-| `06` | 轨道 B · 安全配额记忆 | 垂直切片 | [06-cloud-onboarding-dual-track-budget-and-local-model-lock.md](./issues/06-cloud-onboarding-dual-track-budget-and-local-model-lock.md) | `02`, `05` |
-| `07` | 轨道 B · 安全配额记忆 | 垂直切片 | [07-clean-keyword-rag-and-v6-memory-habit-isolation.md](./issues/07-clean-keyword-rag-and-v6-memory-habit-isolation.md) | `05`, `06` |
-| `08` | 轨道 C · 学习商城网课 | 垂直切片 | [08-staging-drafts-box-gate-and-deep-logic-notes.md](./issues/08-staging-drafts-box-gate-and-deep-logic-notes.md) | `04`, `05` |
-| `09` | 轨道 C · 学习商城网课 | 垂直切片 | [09-dual-track-concept-mastery-and-clean-knowledge-graph.md](./issues/09-dual-track-concept-mastery-and-clean-knowledge-graph.md) | `04`, `08` |
-| `10` | 轨道 C · 学习商城网课 | 垂直切片 | [10-dynamic-cross-subject-daily-mainline-and-pin-lock.md](./issues/10-dynamic-cross-subject-daily-mainline-and-pin-lock.md) | `02`, `09` |
-| `11` | 轨道 C · 学习商城网课 | 垂直切片 | [11-external-file-watch-dirty-draft-protection-and-obsidian-compat.md](./issues/11-external-file-watch-dirty-draft-protection-and-obsidian-compat.md) | `05` |
-| `12` | 轨道 C · 学习商城网课 | 垂直切片 | [12-all-stage-content-store-custom-translation-and-pack-split.md](./issues/12-all-stage-content-store-custom-translation-and-pack-split.md) | `05`, `08` |
-| `13` | 轨道 C · 学习商城网课 | 垂直切片 | [13-unified-seven-destinations-and-media-course-companion.md](./issues/13-unified-seven-destinations-and-media-course-companion.md) | `05`, `08` |
-| `14` | 轨道 D · 协奏对话与Harness | 垂直切片 | [14-stepboard-synergy-faithful-logic-dag-and-inline-code-cards.md](./issues/14-stepboard-synergy-faithful-logic-dag-and-inline-code-cards.md) | `06`, `08` |
-| `15` | 轨道 D · 协奏对话与Harness | 垂直切片 | [15-plan-state-tail-anchoring-and-harness-eval-expansion.md](./issues/15-plan-state-tail-anchoring-and-harness-eval-expansion.md) | `14` |
-| `16` | 轨道 D · 协奏对话与Harness | 垂直切片 | [16-per-session-project-mode-diff-approval-and-rollback.md](./issues/16-per-session-project-mode-diff-approval-and-rollback.md) | `15` |
-| `17` | 轨道 E · 视觉分层与双语 | Expand | [17-dtcg-tokens-and-unified-css-layer-expand.md](./issues/17-dtcg-tokens-and-unified-css-layer-expand.md) | `01`, `13` |
-| `18` | 轨道 E · 视觉分层与双语 | Contract | [18-css-important-and-backdrop-blur-zero-contract.md](./issues/18-css-important-and-backdrop-blur-zero-contract.md) | `17` |
-| `19` | 轨道 E · 视觉分层与双语 | 垂直切片 | [19-eight-appearance-interaction-prefs-hsv-picker-and-mobile-static-bg.md](./issues/19-eight-appearance-interaction-prefs-hsv-picker-and-mobile-static-bg.md) | `02`, `18` |
-| `20` | 轨道 E · 视觉分层与双语 | Expand | [20-structured-english-error-codes-expand.md](./issues/20-structured-english-error-codes-expand.md) | `02` |
-| `21` | 轨道 E · 视觉分层与双语 | Migrate 1 | [21-domain-layer-english-error-codes-migrate.md](./issues/21-domain-layer-english-error-codes-migrate.md) | `07`, `10`, `12`, `20` |
-| `22` | 轨道 E · 视觉分层与双语 | Contract | [22-router-sse-error-codes-contract-and-full-en-parity.md](./issues/22-router-sse-error-codes-contract-and-full-en-parity.md) | `16`, `19`, `21` |
-| `23` | 轨道 F · 加密互联与发版 | 垂直切片 | [23-mdns-qr-pairing-and-aead-encrypted-remote-envelope.md](./issues/23-mdns-qr-pairing-and-aead-encrypted-remote-envelope.md) | `05` |
-| `24` | 轨道 F · 加密互联与发版 | 垂直切片 | [24-append-only-sync-conflict-backups-and-paired-remote-terminal.md](./issues/24-append-only-sync-conflict-backups-and-paired-remote-terminal.md) | `09`, `14`, `23` |
-| `25` | 轨道 F · 加密互联与发版 | 垂直切片 | [25-two-crash-safe-recovery-and-sanitized-crash-bundle.md](./issues/25-two-crash-safe-recovery-and-sanitized-crash-bundle.md) | `05`, `19` |
-| `26` | 轨道 F · 加密互联与发版 | 垂直切片 | [26-android-minsdk23-windows-installer-and-four-layer-release-gate.md](./issues/26-android-minsdk23-windows-installer-and-four-layer-release-gate.md) | `11`, `18`, `22`, `24`, `25` |
+> **当前总进度**：主仓 `01`–`25` 全部 **`resolved`**；收官票 `26` 已全绿通关四层自动化预检门禁、Android Debug 构建/原生单测及 Windows 启动/装卸校验，依治理策略 A5（当前开发机无正式发布 `.jks` 签名密钥库且未连接实体 Android 真机）置为 **`ready-for-human`**，待人工完成最终 Release 签名与真机安装冒烟。
+
+| 编号 | 轨道 | 类型 | 状态 | 工单文件 | Blocked by |
+|---|---|---|---|---|---|
+| `01` | 轨道 A · 基座与存储 | 预重构/基座 | `resolved` | [01-repo-baseline-deps-and-preflight-gate.md](./issues/01-repo-baseline-deps-and-preflight-gate.md) | None |
+| `02` | 轨道 A · 基座与存储 | 预重构/基座 | `resolved` | [02-single-settings-ssot-and-midnight-rollover.md](./issues/02-single-settings-ssot-and-midnight-rollover.md) | `01` |
+| `03` | 轨道 A · 基座与存储 | Expand | `resolved` | [03-sqlite-user-version-migrations-expand.md](./issues/03-sqlite-user-version-migrations-expand.md) | `01` |
+| `04` | 轨道 A · 基座与存储 | Contract | `resolved` | [04-sqlite-peripheral-ddl-contract-and-lossless-snapshots.md](./issues/04-sqlite-peripheral-ddl-contract-and-lossless-snapshots.md) | `02`, `03` |
+| `05` | 轨道 B · 安全配额记忆 | 垂直切片 | `resolved` | [05-dual-privacy-locks-dpapi-and-fail-closed-ssrf.md](./issues/05-dual-privacy-locks-dpapi-and-fail-closed-ssrf.md) | `02`, `04` |
+| `06` | 轨道 B · 安全配额记忆 | 垂直切片 | `resolved` | [06-cloud-onboarding-dual-track-budget-and-local-model-lock.md](./issues/06-cloud-onboarding-dual-track-budget-and-local-model-lock.md) | `02`, `05` |
+| `07` | 轨道 B · 安全配额记忆 | 垂直切片 | `resolved` | [07-clean-keyword-rag-and-v6-memory-habit-isolation.md](./issues/07-clean-keyword-rag-and-v6-memory-habit-isolation.md) | `05`, `06` |
+| `08` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [08-staging-drafts-box-gate-and-deep-logic-notes.md](./issues/08-staging-drafts-box-gate-and-deep-logic-notes.md) | `04`, `05` |
+| `09` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [09-dual-track-concept-mastery-and-clean-knowledge-graph.md](./issues/09-dual-track-concept-mastery-and-clean-knowledge-graph.md) | `04`, `08` |
+| `10` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [10-dynamic-cross-subject-daily-mainline-and-pin-lock.md](./issues/10-dynamic-cross-subject-daily-mainline-and-pin-lock.md) | `02`, `09` |
+| `11` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [11-external-file-watch-dirty-draft-protection-and-obsidian-compat.md](./issues/11-external-file-watch-dirty-draft-protection-and-obsidian-compat.md) | `05` |
+| `12` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [12-all-stage-content-store-custom-translation-and-pack-split.md](./issues/12-all-stage-content-store-custom-translation-and-pack-split.md) | `05`, `08` |
+| `13` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [13-unified-seven-destinations-and-media-course-companion.md](./issues/13-unified-seven-destinations-and-media-course-companion.md) | `05`, `08` |
+| `14` | 轨道 D · 协奏对话与Harness | 垂直切片 | `resolved` | [14-stepboard-synergy-faithful-logic-dag-and-inline-code-cards.md](./issues/14-stepboard-synergy-faithful-logic-dag-and-inline-code-cards.md) | `06`, `08` |
+| `15` | 轨道 D · 协奏对话与Harness | 垂直切片 | `resolved` | [15-plan-state-tail-anchoring-and-harness-eval-expansion.md](./issues/15-plan-state-tail-anchoring-and-harness-eval-expansion.md) | `14` |
+| `16` | 轨道 D · 协奏对话与Harness | 垂直切片 | `resolved` | [16-per-session-project-mode-diff-approval-and-rollback.md](./issues/16-per-session-project-mode-diff-approval-and-rollback.md) | `15` |
+| `17` | 轨道 E · 视觉分层与双语 | Expand | `resolved` | [17-dtcg-tokens-and-unified-css-layer-expand.md](./issues/17-dtcg-tokens-and-unified-css-layer-expand.md) | `01`, `13` |
+| `18` | 轨道 E · 视觉分层与双语 | Contract | `resolved` | [18-css-important-and-backdrop-blur-zero-contract.md](./issues/18-css-important-and-backdrop-blur-zero-contract.md) | `17` |
+| `19` | 轨道 E · 视觉分层与双语 | 垂直切片 | `resolved` | [19-eight-appearance-interaction-prefs-hsv-picker-and-mobile-static-bg.md](./issues/19-eight-appearance-interaction-prefs-hsv-picker-and-mobile-static-bg.md) | `02`, `18` |
+| `20` | 轨道 E · 视觉分层与双语 | Expand | `resolved` | [20-structured-english-error-codes-expand.md](./issues/20-structured-english-error-codes-expand.md) | `02` |
+| `21` | 轨道 E · 视觉分层与双语 | Migrate 1 | `resolved` | [21-domain-layer-english-error-codes-migrate.md](./issues/21-domain-layer-english-error-codes-migrate.md) | `07`, `10`, `12`, `20` |
+| `22` | 轨道 E · 视觉分层与双语 | Contract | `resolved` | [22-router-sse-error-codes-contract-and-full-en-parity.md](./issues/22-router-sse-error-codes-contract-and-full-en-parity.md) | `16`, `19`, `21` |
+| `23` | 轨道 F · 加密互联与发版 | 垂直切片 | `resolved` | [23-mdns-qr-pairing-and-aead-encrypted-remote-envelope.md](./issues/23-mdns-qr-pairing-and-aead-encrypted-remote-envelope.md) | `05` |
+| `24` | 轨道 F · 加密互联与发版 | 垂直切片 | `resolved` | [24-append-only-sync-conflict-backups-and-paired-remote-terminal.md](./issues/24-append-only-sync-conflict-backups-and-paired-remote-terminal.md) | `09`, `14`, `23` |
+| `25` | 轨道 F · 加密互联与发版 | 垂直切片 | `resolved` | [25-two-crash-safe-recovery-and-sanitized-crash-bundle.md](./issues/25-two-crash-safe-recovery-and-sanitized-crash-bundle.md) | `05`, `19` |
+| `26` | 轨道 F · 加密互联与发版 | 垂直切片 | `ready-for-human` | [26-android-minsdk23-windows-installer-and-four-layer-release-gate.md](./issues/26-android-minsdk23-windows-installer-and-four-layer-release-gate.md) | `11`, `18`, `22`, `24`, `25` |
 
 ## 独立外部子工程（不阻塞客户端发版）
 

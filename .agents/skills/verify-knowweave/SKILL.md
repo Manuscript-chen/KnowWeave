@@ -17,7 +17,7 @@ Drive a real, isolated **KnowWeave** instance (FastAPI backend + zero-build ES M
 ## Surface & Isolation
 
 - **Primary surface:** Web UI served by `uvicorn app.main:app` (`frontend/index.html` + `frontend/js/*.js`), shared by browser, Windows WebView2 shell (`知络 KnowWeave.exe`), and Android Capacitor shell (`mobile/`).
-- **Secondary surfaces:** FastAPI REST/SSE endpoints (`/api/*`) and release gate CLI (`scripts/preflight.py`).
+- **Secondary surfaces:** FastAPI REST/SSE endpoints (`/api/*`) and the 4-layer release gate CLI (`scripts/preflight.py`, plus `--fast` for the ~6s inner loop).
 - **Concurrency & isolation:** Multiple verification instances can run side by side because `kw_verify.py` allocates a unique `run_id`, an ephemeral port in `18765..28765`, and disposable `KW_DATA` / `KW_VAULT` directories under `%TEMP%\kw-verify-<run-id>\`.
 - **Hard guardrails:**
   - Leave live port `8765`, reserved port `8767`, `backend/data/`, and `backend/vault/` completely untouched.
@@ -118,9 +118,13 @@ Use `api` for standalone read-only inspection against the running instance:
 backend\.venv\Scripts\python.exe .agents\skills\verify-knowweave\scripts\kw_verify.py api --run-id $runId GET /api/notes/list --save notes-list.json
 ```
 
-Pair UI verification with the repository's release gate before closing a ticket:
+Pair UI verification with the repository's 4-layer release gate (`--fast` during iteration; full 4-layer before closing a ticket):
 
 ```powershell
+# Fast inner loop (~6s: Layer 3 static contracts, Layer 1A DB quick_check, Layer 2 eval_suite)
+backend\.venv\Scripts\python.exe scripts\preflight.py --fast
+
+# Full 4-layer release gate (adds Layer 1B isolated pytest + Layer 4 dual-viewport Chromium smoke)
 backend\.venv\Scripts\python.exe scripts\preflight.py
 ```
 
@@ -158,4 +162,4 @@ backend\.venv\Scripts\python.exe .agents\skills\verify-knowweave\scripts\kw_veri
 | --- | --- | --- |
 | [`scripts/kw_verify.py`](./scripts/kw_verify.py) | Launch, doctor, Playwright drive, API probe, cleanup, list | `backend\.venv\Scripts\python.exe .agents\skills\verify-knowweave\scripts\kw_verify.py <subcommand> ...` |
 | [`features/README.md`](./features/README.md) | Maintained verification feature map index & contract | Read before choosing recipes; update via `/maintain-verification-skill` |
-| [`scripts/preflight.py`](../../../../scripts/preflight.py) | Repo hygiene, `frontend/` ↔ `mobile/www/` SHA-256 parity, JS syntax, zero-Emoji, `eval_suite`, `pytest` | `backend\.venv\Scripts\python.exe scripts\preflight.py` |
+| [`scripts/preflight.py`](../../../scripts/preflight.py) | 4-layer release gate: Layer 1 (DB `quick_check` + isolated `pytest`), Layer 2 (`eval_suite`), Layer 3 (`3A`–`3I` static contracts/hygiene/SHA-256/OpenAPI/CSS/i18n/Android), Layer 4 (dual-viewport Chromium smoke) | `backend\.venv\Scripts\python.exe scripts\preflight.py` (or `--fast`) |

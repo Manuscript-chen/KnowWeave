@@ -36,9 +36,10 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [Daily home and onboarding](./daily-and-onboarding.md) covers first-launch onboarding (skip vs demo seed), the `今日` daily dashboard, and desktop/mobile navigation chrome.
-- [Chat workbench](./chat-workbench.md) covers `对话` session creation, offline mock SSE reply, persistence across reload, and the `Ctrl+K` command palette.
-- [Notes vault](./notes-vault.md) covers `笔记` creation, live Markdown/KaTeX split editing, save and disk persistence, and hybrid search.
-- [Knowledge graph](./knowledge-graph.md) covers `知识网` canvas and list layouts, adding a concept node, display popover toggles, and quick search.
-- [Practice and content store](./practice-and-store.md) covers `练习` question grading, wrong book, drafts inbox, and installing an offline seed pack from `资料商城`.
-- [Settings and media companion](./settings-and-media.md) covers `设置` skin/theme/language persistence and reaching the `网课` course companion with a sample lesson.
+- [Daily home and onboarding](./daily-and-onboarding.md) covers first-launch cloud/demo onboarding (skip vs demo seed), honest offline demo badges, dynamic cross-subject `今日` mainline with pin lock, one-click cloud key health checks & dual-track AI budget (`06`), and unified 7-destination desktop/mobile navigation chrome.
+- [Chat workbench](./chat-workbench.md) covers `对话` session creation, offline mock SSE reply, Stepboard + RAG `[1]` citation tracing, desktop dual-pane switching, inline sandboxed code cards, stealth 3+ step `plan_state` checklists (`15`), per-session isolated Project Mode with red-green diff approval, byte-exact rollback & sensitive-path hard walls (`16`), and the `Ctrl+K` command palette.
+- [Notes vault](./notes-vault.md) covers `笔记` creation, live Markdown/KaTeX split editing, external file-watch dirty-draft protection & conflict modal, Obsidian encoding/wikilink compatibility, save and disk persistence, and hybrid search.
+- [Knowledge graph](./knowledge-graph.md) covers `知识网` canvas and list layouts, hidden-by-default unlearned node toggles, dual-track manual mastery & attribution, adding concepts with achievement pulse, and quick search.
+- [Practice and content store](./practice-and-store.md) covers `练习` question grading, wrong book, staging drafts inbox (`deep_logic` ↔ `outline` restyling), and all-stage `资料商城` (full catalog + 6-tab mini-window, custom-language translation, public web/PDF extraction, versioned pack splitting, and offline seed pack install).
+- [Settings and media companion](./settings-and-media.md) covers `设置` unified `@layer` skins/themes, full-site `zh-CN`/`en` parity & `ERR_*` bilingual error mapping (`22`), 8 fine appearance/interaction preferences, mobile HSV picker & static-motion default, dual privacy locks, clean keyword RAG & V6 memory isolation, mDNS/QR AEAD pairing, append-only sync conflict backups & paired remote terminal (`23`–`24`), two-crash Safe Recovery Mode & zero-telemetry Sanitized Crash Bundle (`25`), and `网课` course companion with a sample lesson.
+- Release gate & Android `minSdk 23+` / dual-viewport 7-destination smoke (`26`): run `scripts/preflight.py` (`--fast` during iteration, full 4-layer gate before release) per [`SKILL.md`](../SKILL.md).

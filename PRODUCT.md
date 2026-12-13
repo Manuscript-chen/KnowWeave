@@ -37,7 +37,7 @@ web
 
 ## Capabilities and Constraints
 
-- 前端：零构建原生 ES Modules + 原生 CSS `@layer` 与单一 DTCG 设计令牌源（逐步清零 `!important` 与生效毛玻璃）；WebGL2 着色器；Web Worker + WASM 图物理核；本地 KaTeX / DOMPurify。
+- 前端：零构建原生 ES Modules + 原生 CSS `@layer` 与单一 DTCG 令牌源 `frontend/css/tokens.css`（已达成 `0` 生效毛玻璃 `backdrop-filter` 与 `0` 业务 `!important`，仅 `@layer a11y` 减动效保留备案）；WebGL2 着色器；Web Worker + WASM 图物理核；本地 KaTeX / DOMPurify。
 - 后端：Python 3.13 + FastAPI + SQLite WAL（`PRAGMA user_version` 版本化迁移）+ C++17 加速核（`kw_accel.dll`），经标准英文错误码与结构化响应实现全链路中英双语。
 - 跨端打包与发版门禁：前端变更需经 `mobile\build_apk.bat` 并通过 `frontend/` ↔ `mobile/www/` SHA-256 哈希校验；已全面淘汰过期的 `adb reverse` 通道。
 

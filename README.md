@@ -2,7 +2,7 @@
 
 面向公开用户的本地优先 AI 知识库与跨端自适应学习系统（支持完整中英双语），以 **Line & Inversion（线与反演）** 几何纸墨美学为视觉语言，贯通 **今日动态主线**、**多能力协奏对话与 Harness**、**Obsidian 兼容本地笔记库**、**双轨知识脉络网**、**全学段资料商城与自适应练习**、**网课伴学** 及 **双端加密互联**。
 
-> **当前仓库定位（2026-12-13 · `v0.4.0-baseline`）**：[Manuscript-chen/1](https://github.com/Manuscript-chen/1) 托管了知络全栈业务源码（`backend/`、`frontend/`、`mobile/` 原生壳、轻量离线种子包 `knowweave-content-packs/`）、自动化预检门禁（[scripts/preflight.py](./scripts/preflight.py)）、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、架构决策记录（[docs/adr/](./docs/adr/)）、产品与设计宪法（[PRODUCT.md](./PRODUCT.md) / [DESIGN.md](./DESIGN.md)）、`docs/plans/00–21` 蓝图以及 **26 张垂直切片可执行工单（[docs/tickets/](./docs/tickets/)）**。本地大型用户库、虚拟环境、移动端派生拷贝 `mobile/www/` 与密钥文件均已通过 `.gitignore` 严格隔离。
+> **当前仓库定位（v6.0 公开发行候选）**：[Manuscript-chen/1](https://github.com/Manuscript-chen/1) 托管了知络全栈业务源码（`backend/`、`frontend/`、`mobile/` 原生壳、轻量离线种子包 `knowweave-content-packs/`）、四层自动化预检总门禁（[scripts/preflight.py](./scripts/preflight.py) 及其本地 Git 钩子 [.githooks/pre-commit](./.githooks/pre-commit) 与 CI 工作流 [.github/workflows/preflight.yml](./.github/workflows/preflight.yml)）、代码评审规范（[CODING_STANDARDS.md](./CODING_STANDARDS.md)）、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、架构决策记录（[docs/adr/](./docs/adr/)）、产品与设计宪法（[PRODUCT.md](./PRODUCT.md) / [DESIGN.md](./DESIGN.md)）、`docs/plans/00–21` 蓝图以及 **26 张垂直切片工单（[docs/tickets/](./docs/tickets/)，`01`–`25` 已验收关闭，`26` 已过全部自动化四层门禁、待人工签名与真机验收）**。本地大型用户库、虚拟环境、移动端派生拷贝 `mobile/www/` 与密钥文件均已通过 `.gitignore` 严格隔离。
 
 ## 规划体系索引（Phase 2–4 核心蓝图）
 
@@ -47,15 +47,17 @@ backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --hos
 ## 目录结构
 
 ```text
-AGENTS.md / docs/agents/               Agent 工程约定、工单追踪与领域词根读取规则
+AGENTS.md / CODING_STANDARDS.md        Agent 导航指针、Rule ↔ Enforcer 表与评审判断规范
+docs/agents/                           工单追踪、分诊标签与领域词根读取规则
 GLOSSARY.md / PRODUCT.md / DESIGN.md   唯一领域词表、公开版产品定位与「线与反演」设计宪法
 docs/总架构与板块规划书.md             全站架构总纲与阶段 2–4 实施路线
 docs/adr/                              核心架构决策记录（ADR 0001–0008）
 docs/plans/00–21                       22 份专项规划、参数字典与历史台账
 docs/tickets/                          26 张垂直切片与 Expand–Contract 工单（01–26）
-scripts/preflight.py                   零端口冲突自动化发版预检总门禁
-backend/                               Python 3.13 + FastAPI（72 模块 / 11 路由）+ C++17 kw_accel + 22 测试集（210 passed）
-frontend/                              原生 ES Modules（41 JS 模块）+ 原生 CSS @layer + WebGL2 + WASM
+scripts/preflight.py                   零端口冲突四层发版预检总门禁（支持 --fast 极速内循环）
+.githooks/ & .github/workflows/        本地 pre-commit 极速钩子与 GitHub Actions 四层 CI 门禁
+backend/                               Python 3.13 + FastAPI（11 路由域）+ C++17 kw_accel + 隔离 pytest 回归套件与 Harness eval_suite
+frontend/                              零构建原生 ES Modules + 原生 CSS @layer（frontend/css/tokens.css）+ WebGL2 + WASM
 mobile/                                Capacitor 6 Android 工程（API 23+，`www/` 由 sync_web.mjs 构建派生）
 knowweave-content-packs/               轻量开源合法离线种子内容包（<=8 MB）
 ```
@@ -73,9 +75,27 @@ knowweave-content-packs/               轻量开源合法离线种子内容包�
 4. **双轨预算、V6 记忆与安全自愈**：
    - 首屏优先云端模型/包月套餐（无 Key 提供演示兜底）；未选中本地模型严禁后台私自唤醒本地推理；包月限次/Token 进度条与按量参考价上限分轨熔断；V6 独立记忆隔离 `_memories/`；纯本地两连崩自愈及用户自愿导出脱敏故障包。
 
-## 运行后端测试
+## 自动化四层质量门禁与本地 Git 钩子
+
+1. **首次克隆激活本地 pre-commit 钩子**（每次提交前自动运行 `scripts/preflight.py --fast`，约 6 秒覆盖静态卫生、双端 SHA-256、ES 语法、OpenAPI/CSS/i18n/Android 契约、隔离 SQLite `PRAGMA quick_check` 与 Harness `eval_suite`）：
 
 ```powershell
-cd backend
-.venv\Scripts\python.exe -m pytest -q
+git config core.hooksPath .githooks
+```
+
+2. **开发内循环（极速门禁 `--fast`）与发版前全量四层门禁**（与 `.github/workflows/preflight.yml` CI 执行完全一致的单一命令，自动隔离临时库、绝不触碰端口 `8765`/`8767`）：
+
+```powershell
+# 极速内循环（Layers 1A / 2 / 3）
+backend\.venv\Scripts\python.exe scripts\preflight.py --fast
+
+# 全量四层发版门禁（追加 Layer 1B 全量隔离 pytest + Layer 4 桌面/手机双视口无头浏览器冒烟）
+backend\.venv\Scripts\python.exe scripts\preflight.py
+```
+
+3. **按需运行单个后端测试集**（需隔离临时目录与 `KW_TESTING=1`）：
+
+```powershell
+$env:PYTHONPATH = "backend"; $env:KW_TESTING = "1"; $env:NO_PROXY = "127.0.0.1,localhost"
+backend\.venv\Scripts\python.exe -m pytest backend\tests\test_release_packaging_and_four_layer_gate.py -q
 ```
