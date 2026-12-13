@@ -3585,7 +3585,6 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
 .insp-backdrop { display: none; }
 .sb-backdrop { display: none; }
 .vault-drawer-backdrop { display: none; }
-.mobile-tabbar { display: none; }
 
 /* ==================== 响应式与手机 App 适配 (1440 / 1280 / 390×844) ==================== */
 .mobile-bar { display: none; }
@@ -3606,11 +3605,6 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
 }
 @media (max-width: 860px) {
   .hide-on-mobile { display: none !important; }
-
-  /* 移动端恢复底部居中应用内圆形功能球（spiro_floating）作为主模块切换器，去掉底部横条 */
-  #mobileTabbar, .mobile-tabbar {
-    display: none !important;
-  }
 
   .shell, .shell.collapsed {
     grid-template-columns: minmax(0, 1fr) !important;
@@ -8361,6 +8355,133 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 10px;
+}
+.media-cap-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.media-cap-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--ink-2);
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+}
+.media-cap-chip.is-ready {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 32%, var(--line));
+}
+.media-pair-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg-elev));
+}
+.media-pair-banner-text {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 3px;
+}
+.media-draft-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-subtle));
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+}
+.media-action-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  align-items: center;
+}
+.media-seg-row.is-active-cue {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-subtle));
+}
+.media-cue-stuck-btn {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.media-split-box {
+  display: grid;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-subtle);
+}
+.media-split-head {
+  display: grid;
+  gap: 6px;
+}
+.media-split-url-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.media-split-frame-wrap {
+  display: grid;
+  gap: 6px;
+}
+.media-split-iframe {
+  width: 100%;
+  height: 270px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-elev);
+}
+.media-split-placeholder,
+.media-split-hint {
+  line-height: 1.55;
+}
+.media-live-dictation {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.media-live-dictation-bar {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.media-live-dictation-input {
+  display: grid;
+  gap: 6px;
+}
+.media-qa-meta {
+  color: var(--ink-3);
+}
+.kw-media-page.is-drag-over .media-empty-drop,
+.kw-media-page.is-drag-over .media-player-card {
+  border-color: var(--accent);
+  border-style: dashed;
+}
+.btn[data-desktop-required="1"]:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 /* ==================== 模型提供商分组菜单 / 官网教程入口与接口地址明确分离 ==================== */

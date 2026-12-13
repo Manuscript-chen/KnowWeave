@@ -11,14 +11,14 @@ The `设置` studio configures skins, light/dark theme, bilingual UI (`zh-CN` / 
 - `studio-kb-clean-rag` shows `#kwKbEmbedStatusBanner` (pure FTS5/BM25 keyword retrieval status, zero `mock_embed` residual counter, and `#btnKbRunBackfill` when a real embed model has actionable pending items) in `资料与记忆 -> 参考资料库`; both `GET` and `POST /api/kb/search` align with zero 404s; chat KB mount popover (`#btnKbPick-0`) exposes explicit `#kbDeepReadingToggle`.
 - `studio-v6-memory-isolation` shows `#kwMemV6IsoBanner` (`KW_DATA/memory_v6/`, zero Vault leakage, isolated from V0–V5 Dev Lab baselines) in `资料与记忆 -> 长期记忆（V6）`; daily Chat tuning modal (`#tuneMemSel`) exposes V6 (plus installed non-builtin plugins) only, demoting V0–V5 to Dev Lab.
 - `studio-habits-bounded` shows `#lpHabitStatsCard` (real 30-day `active_days`, `streak_days`, `note_cnt`, `rev_cnt`) and `#lpHabitBudgetMeter` (bounded slots/chars + pinned count) in `AI 教学偏好 -> 讲解习惯`; `+ 新学科` (`#btnAddHabitSubject`) opens an accessible modal (`#newHabitSubjInp` / `#btnConfirmHabitSubj`, zero `window.prompt`).
-- `media-enter` reaches the `网课` view via the floating dial, `Ctrl+K`, or `/?view=media`.
+- `media-enter` reaches the `网课` view directly via desktop `#mainNav button[data-view="media"]`, mobile floating dial `[data-dial-id="nav_media"]`, `Ctrl+K`, or `/?view=media`.
 - `media-sample-lesson` loads the built-in sample micro-lesson (`#btnMediaTrySample`) and creates a timestamped lesson record.
 
 ## How to get to it (user POV)
 
 - Click `设置` (`#mainNav button[data-view="studio"]`) or user profile pill (`#btnUserPrefs`) in the desktop sidebar.
 - Use sidebar quick toggles `#btnThemeInvert` (light/dark) and `#btnSkinQuick` (skin popover).
-- Open `网课` via the floating dial (`#spiroCoreHit` → `[data-dial-id="nav_media"]`), `Ctrl+K` → `打开网课字幕与听记`, or `/?view=media`.
+- Open `网课` directly from desktop `#mainNav button[data-view="media"]`, via the mobile floating dial (`#spiroCoreHit` → `[data-dial-id="nav_media"]`), `Ctrl+K` → `打开网课字幕与听记`, or `/?view=media`.
 
 ## Driving it with kw_verify
 
@@ -36,7 +36,7 @@ Preconditions:
 
 - `persistAppearancePatch` in `main.js` debounces `PUT /api/system/preferences` by `350ms`; reloading immediately after a skin/theme/language click can race the server write (though `localStorage` updates immediately). Wait briefly or confirm `/api/system/preferences` before reloading.
 - Passing `/?lang=zh-CN` in the URL overrides saved `appearance.language` on boot (`main.js` line 390); when testing language persistence across reload, navigate to `/` without `?lang=`.
-- On baseline `v0.4.0`, `网课` is not yet a top-level button in desktop `#mainNav` (only in `#spiroDialRing`, `Ctrl+K`, and `/?view=media`). Once ticket `13-unified-seven-destinations-and-media-course-companion.md` lands, add `#mainNav button[data-view="media"]` as a primary entry point here via `/maintain-verification-skill`.
+- Both desktop `#mainNav` and mobile `#spiroDialRing` now enforce the unified 7-destination order `今日 → 对话 → 笔记 → 知识网 → 练习 → 网课 → 设置` (`#mainNav button[data-view="media"]` is primary, and legacy `#mobileTabbar` is completely removed). Course notes & quizzes generated in `网课` stage into `study_drafts` (`练习 → 草稿箱`) before approval.
 - Local microphone ASR (`Web Speech API` / `/api/media/asr`) requires real audio hardware and microphone permission and is unavailable in headless Chromium; mark live mic dictation `verified-unreachable` in headless runs.
 - Custom `.switch` toggles hide the native `<input type="checkbox">` visually; wait for and click `label.switch:has(#<id>)`, then assert checked state with `assert_count "#<id>:checked"`.
 - On mobile (`390x844`), `#spiroDialRing` is a zero-size anchor wrapper (`width: 0; height: 0`); wait for the petal button itself (e.g. `[data-dial-id="nav_studio"]`), then click `#mobSettingsTabBar [data-mob-st-tab="ai"]` -> `[data-open-st-tab="prefs"]` to open full preferences and privacy locks.

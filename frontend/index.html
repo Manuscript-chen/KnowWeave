@@ -125,7 +125,7 @@
         </button>
       </div>
 
-      <!-- 桌面与手机抽屉共用一级目的地（今日推荐与对话独立清晰，图标 + 常驻文字） -->
+      <!-- 桌面与手机统一七项一级目的地：今日 → 对话 → 笔记 → 知识网 → 练习 → 网课 → 设置 -->
       <nav class="kw-sb-nav" id="mainNav" aria-label="主导航">
         <button type="button" class="nav-btn active" data-view="daily" title="今日推荐与学习总览" data-i18n-title="nav.today" data-tip="今日推荐">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle class="nav-shape" cx="10" cy="10" r="3.4"/><path d="M10 2.2v2.2M10 15.6v2.2M2.2 10h2.2M15.6 10h2.2M4.5 4.5l1.6 1.6M13.9 13.9l1.6 1.6M15.5 4.5l-1.6 1.6M6.1 13.9l-1.6 1.6"/></svg>
@@ -146,6 +146,10 @@
         <button type="button" class="nav-btn" data-view="learn" title="练习" data-i18n-title="nav.learn" data-tip="练习">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path class="nav-shape" d="M10 2.9L16.8 6.7 10 10.5 3.2 6.7 10 2.9Z"/><path d="M3.2 10.1L10 13.9l6.8-3.8" stroke-opacity="0.82"/><path d="M3.2 13.3L10 17.1l6.8-3.8" stroke-opacity="0.62"/></svg>
           <span data-i18n="nav.learn">练习</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="media" title="网课" data-i18n-title="nav.media" data-tip="网课伴学">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect class="nav-shape" x="2.8" y="4.2" width="14.4" height="11.6" rx="2.4"/><polygon points="8.4,7.4 13.4,10 8.4,12.6" fill="currentColor" fill-opacity="0.22"/></svg>
+          <span data-i18n="nav.media">网课</span>
         </button>
         <button type="button" class="nav-btn" data-view="studio" id="btnRailStudio" title="设置" data-i18n-title="nav.studio" data-tip="设置">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="3.5" y1="5.8" x2="16.5" y2="5.8"/><circle class="nav-shape" cx="7.5" cy="5.8" r="1.9"/><line x1="3.5" y1="10" x2="16.5" y2="10"/><circle class="nav-shape" cx="13" cy="10" r="1.9"/><line x1="3.5" y1="14.2" x2="16.5" y2="14.2"/><circle class="nav-shape" cx="8.8" cy="14.2" r="1.9"/></svg>
@@ -215,34 +219,6 @@
       <!-- 5. Harness 工坊与用户设置（插件 / 工具 / 技能 / 人格 / 钩子 / 记忆实验室 / RAG / 模型 / 外观） -->
       <section class="view" id="view-studio"></section>
     </main>
-
-    <!-- ==================== 手机端底部导航（与桌面端 1:1 对齐：今日 / 对话 / 笔记 / 知识网 / 练习 / 设置） ==================== -->
-    <nav class="mobile-tabbar" id="mobileTabbar" aria-label="手机底部导航">
-      <button type="button" class="nav-btn active" data-view="daily">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle class="nav-shape" cx="10" cy="10" r="3.4"/><path d="M10 2.2v2.2M10 15.6v2.2M2.2 10h2.2M15.6 10h2.2M4.5 4.5l1.6 1.6M13.9 13.9l1.6 1.6M15.5 4.5l-1.6 1.6M6.1 13.9l-1.6 1.6"/></svg>
-        <span data-i18n="nav.today">今日</span>
-      </button>
-      <button type="button" class="nav-btn" data-view="chat">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path class="nav-shape" d="M3.6 5.2a2.2 2.2 0 0 1 2.2-2.2h8.4a2.2 2.2 0 0 1 2.2 2.2v6.6a2.2 2.2 0 0 1-2.2 2.2H8.4L4.4 17v-3h-.8a0 0 0 0 1 0 0V5.2Z"/></svg>
-        <span data-i18n="nav.chat">对话</span>
-      </button>
-      <button type="button" class="nav-btn" data-view="notes">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect class="nav-shape" x="3.6" y="2.8" width="12.8" height="14.4" rx="2.2"/><line x1="7" y1="7" x2="13" y2="7"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="7" y1="13" x2="10.8" y2="13"/></svg>
-        <span data-i18n="nav.notes">笔记</span>
-      </button>
-      <button type="button" class="nav-btn" data-view="graph">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle class="nav-shape" cx="10" cy="5" r="2.1"/><circle class="nav-shape" cx="4.4" cy="14.8" r="2.1"/><circle class="nav-shape" cx="15.6" cy="14.8" r="2.1"/><path d="M8.8 6.8L5.6 13M11.2 6.8L14.4 13M6.6 14.8h6.8"/></svg>
-        <span data-i18n="nav.graph">知识网</span>
-      </button>
-      <button type="button" class="nav-btn" data-view="learn">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path class="nav-shape" d="M10 2.9L16.8 6.7 10 10.5 3.2 6.7 10 2.9Z"/><path d="M3.2 10.1L10 13.9l6.8-3.8" stroke-opacity="0.82"/><path d="M3.2 13.3L10 17.1l6.8-3.8" stroke-opacity="0.62"/></svg>
-        <span data-i18n="nav.learn">练习</span>
-      </button>
-      <button type="button" class="nav-btn" data-view="studio">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><line x1="3.5" y1="5.8" x2="16.5" y2="5.8"/><circle class="nav-shape" cx="7.5" cy="5.8" r="1.9"/><line x1="3.5" y1="10" x2="16.5" y2="10"/><circle class="nav-shape" cx="13" cy="10" r="1.9"/><line x1="3.5" y1="14.2" x2="16.5" y2="14.2"/><circle class="nav-shape" cx="8.8" cy="14.2" r="1.9"/></svg>
-        <span data-i18n="nav.studio">设置</span>
-      </button>
-    </nav>
   </div>
 
   <!-- 通用弹窗（总结确认 / 新建插件 / 工具编辑器 / 命令面板） -->

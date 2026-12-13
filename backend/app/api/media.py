@@ -22,9 +22,10 @@ from fastapi import APIRouter, File, Form, Header, HTTPException, Request, Uploa
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import config, db
+from .. import config, db, net_guard
+from ..learn import drafts as draft_store
+from ..media import companion as media_companion
 from ..providers.registry import llm_for
-from ..vault import store as vstore
 
 router = APIRouter(prefix="/api/media", tags=["media"])
 
@@ -46,16 +47,56 @@ def _media_dir() -> Path:
     return d
 
 
+def _resolve_safe_media_path(filename: str) -> Path | None:
+    """严格校验媒体文件名，防止目录穿越或越界读取 media_uploads 目录外文件。"""
+    raw = str(filename or "").strip()
+    if not raw or "\x00" in raw or "/" in raw or "\\" in raw or ".." in raw:
+        return None
+    if Path(raw).name != raw or Path(raw).is_absolute():
+        return None
+    root = _media_dir().resolve()
+    cand = (root / raw).resolve()
+    if cand.parent != root or not cand.is_relative_to(root):
+        return None
+    return cand
+
+
+def _parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None:
+    """解析单段 HTTP Range 请求头（bytes=start-end / bytes=start- / bytes=-suffix）。"""
+    if file_size <= 0:
+        return None
+    raw = str(range_header or "").strip()
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", raw, flags=re.IGNORECASE)
+    if not m:
+        return None
+    start_s, end_s = m.group(1), m.group(2)
+    if not start_s and not end_s:
+        return None
+    if not start_s:
+        suffix = int(end_s)
+        if suffix <= 0:
+            return None
+        start = max(0, file_size - suffix)
+        end = file_size - 1
+        return start, end
+    start = int(start_s)
+    if start >= file_size:
+        return None
+    if end_s:
+        end = min(int(end_s), file_size - 1)
+    else:
+        end = min(file_size - 1, start + 2 * 1024 * 1024 - 1)
+    if start > end:
+        return None
+    return start, end
+
+
 def _ensure_media_tables() -> None:
     """Deprecated compatibility no-op: media_lessons is managed in app.db.MIGRATIONS."""
     db.conn()
 
 
-def _fmt_ts(sec: float) -> str:
-    s = max(0, int(round(float(sec or 0))))
-    h, rem = divmod(s, 3600)
-    m, ss = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{ss:02d}" if h else f"{m:02d}:{ss:02d}"
+_fmt_ts = media_companion.format_ts
 
 
 def _parse_ts_str(raw: str) -> float:
@@ -128,12 +169,13 @@ def _hydrate_lesson(row: dict[str, Any] | None) -> dict[str, Any] | None:
             return json.loads(row.get(field) or "")
         except Exception:  # noqa: BLE001
             return default
+    safe_fp = _resolve_safe_media_path(row.get("media_filename") or "")
     return {
         "id": row["id"],
         "title": row["title"],
         "source_type": row["source_type"],
         "media_filename": row.get("media_filename") or "",
-        "has_media_file": bool(row.get("media_filename") and (_media_dir() / row["media_filename"]).exists()),
+        "has_media_file": bool(safe_fp and safe_fp.exists()),
         "mime_type": row.get("mime_type") or "",
         "source_url": row.get("source_url") or "",
         "duration_sec": float(row.get("duration_sec") or 0),
@@ -148,22 +190,70 @@ def _hydrate_lesson(row: dict[str, Any] | None) -> dict[str, Any] | None:
     }
 
 
+def _insert_media_lesson(
+    *,
+    lid: str,
+    title: str,
+    source_type: str,
+    segments: list[dict[str, Any]],
+    media_filename: str = "",
+    mime_type: str = "",
+    source_url: str = "",
+    now: str | None = None,
+) -> dict[str, Any] | None:
+    ts_now = now or db.now()
+    duration_sec = max((float(s.get("end") or 0) for s in segments), default=0.0)
+    db.insert(
+        "media_lessons",
+        {
+            "id": lid,
+            "title": title,
+            "source_type": source_type,
+            "media_filename": media_filename,
+            "mime_type": mime_type,
+            "source_url": source_url.strip()[:400],
+            "duration_sec": duration_sec,
+            "transcript_json": json.dumps(segments, ensure_ascii=False),
+            "chapters_json": "[]",
+            "notes_markdown": f"# {title}\n\n",
+            "notes_path": "",
+            "mindmap_mermaid": "",
+            "slides_json": "[]",
+            "created": ts_now,
+            "updated": ts_now,
+        },
+        replace=True,
+    )
+    return _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lid,)))
+
+
 @router.get("/capabilities")
 def media_capabilities() -> dict[str, Any]:
-    """诚实检测当前电脑端音视频与本地语音识别工具可用性。"""
+    """诚实探测本机已接入的音视频与本地语音识别组件可用性（遵循 ADR-0007，绝不虚标未安装或违规爬虫工具）。"""
     has_ffmpeg = bool(shutil.which("ffmpeg"))
-    has_ytdlp = bool(shutil.which("yt-dlp"))
-    has_whisper = bool(shutil.which("whisper") or shutil.which("faster-whisper") or shutil.which("sensevoice"))
+    has_whisper = bool(shutil.which("whisper"))
+    airgapped = bool(net_guard.get_privacy_flags()["airgapped"])
+    public_sub_ready = not airgapped
     return {
         "ffmpeg": has_ffmpeg,
-        "yt_dlp": has_ytdlp,
+        "whisper": has_whisper,
         "local_asr": has_whisper,
+        "yt_dlp": False,
         "local_upload_ready": True,
+        "desktop_processing_ready": True,
+        "range_streaming": True,
+        "public_subtitle_extract": public_sub_ready,
+        "split_screen_companion": True,
+        "compliance_mode": "compliant_dual_mode",
+        "airgapped_offline": airgapped,
         "subtitle_formats": [".srt", ".vtt", "纯文本/时间戳讲稿"],
         "media_formats": sorted(ALLOWED_MEDIA_EXTS),
         "note": (
-            "本机已就绪本地视频/音频播放、字幕解析、课件截帧与 AI 总结；"
-            + ("yt-dlp 可用。" if has_ytdlp else "未检测到 yt-dlp，网页链接将采用在线链接 + 字幕/笔记模式（可直接上传本地视频或 .srt/.vtt 字幕）。")
+            "本机已就绪本地音视频 Range 流式播放、字幕时间轴跳转、分屏伴学实时听写与卡点 AI 辅导；"
+            + ("已开启纯断网模式，公开网页字幕提取已暂停；" if airgapped else "公开带字幕课程链接支持合规提取时间轴字幕；")
+            + ("本机 whisper CLI 可用；" if has_whisper else "未检测到 whisper CLI（可使用浏览器实时听写或手动时间戳速记）；")
+            + ("检测到系统 ffmpeg。" if has_ffmpeg else "未检测到 ffmpeg。")
+            + "遵循合规原则，未集成任何登录绕过、付费墙或防盗链视频抓取工具。"
         ),
     }
 
@@ -186,9 +276,9 @@ def get_lesson(lesson_id: str) -> dict[str, Any]:
 def delete_lesson(lesson_id: str) -> dict[str, Any]:
     row = db.q1("SELECT media_filename FROM media_lessons WHERE id=?", (lesson_id,))
     if row and row.get("media_filename"):
-        fp = _media_dir() / row["media_filename"]
+        fp = _resolve_safe_media_path(row["media_filename"])
         try:
-            if fp.exists():
+            if fp and fp.exists():
                 fp.unlink()
         except Exception:  # noqa: BLE001
             pass
@@ -255,42 +345,98 @@ async def upload_media_lesson(
         notice = "当前版本暂不支持自动抓取网页视频流，已为你建立该链接的讲稿/字幕与时间轴笔记学习空间（可导入本地视频或 .srt/.vtt 字幕）。"
 
     segments = parse_subtitle_text(sub_raw)
-    duration_sec = max((float(s.get("end") or 0) for s in segments), default=0.0)
     final_title = (title or source_url or "未命名网课").strip()[:100]
-
-    db.insert(
-        "media_lessons",
-        {
-            "id": lid,
-            "title": final_title,
-            "source_type": source_type,
-            "media_filename": saved_filename,
-            "mime_type": mime_type,
-            "source_url": source_url.strip()[:400],
-            "duration_sec": duration_sec,
-            "transcript_json": json.dumps(segments, ensure_ascii=False),
-            "chapters_json": "[]",
-            "notes_markdown": f"# {final_title}\n\n",
-            "notes_path": "",
-            "mindmap_mermaid": "",
-            "slides_json": "[]",
-            "created": now,
-            "updated": now,
-        },
-        replace=True,
+    lesson = _insert_media_lesson(
+        lid=lid,
+        title=final_title,
+        source_type=source_type,
+        segments=segments,
+        media_filename=saved_filename,
+        mime_type=mime_type,
+        source_url=source_url,
+        now=now,
     )
-    lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lid,)))
     return {"ok": True, "lesson": lesson, "notice": notice}
+
+
+class ImportCourseUrlIn(BaseModel):
+    url: str
+    title: str = ""
+    mode: str = "auto"  # auto | public_subtitle | split_companion
+
+
+@router.post("/import-url")
+async def import_course_url(body: ImportCourseUrlIn) -> dict[str, Any]:
+    """合规导入网络课程链接：公开页面经 net_guard 提取字幕，受保护页面降级为分屏伴学 + 实时听写。"""
+    clean_url = (body.url or "").strip()
+    req_mode = (body.mode or "auto").strip().lower()
+    if req_mode not in ("auto", "public_subtitle", "split_companion"):
+        raise HTTPException(400, "不支持的导入模式")
+
+    if req_mode == "split_companion":
+        ok, err = net_guard.validate_outbound_url(clean_url, allow_lan=False, resolve_dns=False)
+        if not ok:
+            raise HTTPException(400, err)
+        extracted = {
+            "title": "",
+            "segments": [],
+            "companion_mode": "split_companion",
+            "protected_detected": False,
+            "subtitle_url": "",
+            "notice": "已建立分屏伴学空间：可在左侧打开原网页，右侧使用浏览器实时听写或手动时间戳速记积累讲稿。",
+        }
+    else:
+        try:
+            extracted = await media_companion.fetch_public_course_subtitles(clean_url, parse_subtitle_text)
+        except net_guard.AirgappedBlockedError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except net_guard.UnsafeOutboundUrlError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            extracted = {
+                "title": "",
+                "segments": [],
+                "companion_mode": "split_companion",
+                "protected_detected": False,
+                "subtitle_url": "",
+                "notice": f"暂未能从网页拉取公开字幕（{type(exc).__name__}），已为你建立分屏伴学 + 本地听写工作台。",
+            }
+
+    segments = extracted.get("segments") or []
+    companion_mode = extracted.get("companion_mode") or ("public_subtitle" if segments else "split_companion")
+    source_type = "public_url" if companion_mode == "public_subtitle" else "split_companion"
+    final_title = (body.title or extracted.get("title") or clean_url or "网络课程").strip()[:100]
+    lid = f"ml_{db.new_id()[:10]}"
+    lesson = _insert_media_lesson(
+        lid=lid,
+        title=final_title,
+        source_type=source_type,
+        segments=segments,
+        source_url=clean_url,
+    )
+    return {
+        "ok": True,
+        "lesson": lesson,
+        "companion_mode": companion_mode,
+        "protected_detected": bool(extracted.get("protected_detected")),
+        "extracted_cues": len(segments),
+        "subtitle_url": extracted.get("subtitle_url") or "",
+        "notice": extracted.get("notice") or "",
+    }
 
 
 @router.get("/stream/{lesson_id}")
 def stream_media_file(lesson_id: str, range: str | None = Header(default=None)):
-    """支持 HTTP 206 Range 断点拖动播放本地视频/音频。"""
+    """支持 HTTP 206 Range 断点拖动播放本地视频/音频（含 416 越界响应与目录穿越防护）。"""
+    if not lesson_id or "/" in lesson_id or "\\" in lesson_id or ".." in lesson_id:
+        raise HTTPException(400, "非法的课程编号")
     row = db.q1("SELECT media_filename, mime_type FROM media_lessons WHERE id=?", (lesson_id,))
     if not row or not row.get("media_filename"):
         raise HTTPException(404, "该课程没有本地音视频文件")
-    fp = _media_dir() / row["media_filename"]
-    if not fp.exists():
+    fp = _resolve_safe_media_path(row["media_filename"])
+    if fp is None:
+        raise HTTPException(403, "非法媒体文件路径，已拦截")
+    if not fp.exists() or not fp.is_file():
         raise HTTPException(404, "本地音视频文件已被移除")
     file_size = fp.stat().st_size
     media_type = row.get("mime_type") or "application/octet-stream"
@@ -298,14 +444,17 @@ def stream_media_file(lesson_id: str, range: str | None = Header(default=None)):
     if not range:
         return FileResponse(fp, media_type=media_type, headers={"Accept-Ranges": "bytes"})
 
-    m = re.match(r"bytes=(\d+)-(\d*)", range.strip())
-    if not m:
-        return FileResponse(fp, media_type=media_type, headers={"Accept-Ranges": "bytes"})
-    start = int(m.group(1))
-    end = int(m.group(2)) if m.group(2) else min(file_size - 1, start + 2 * 1024 * 1024)
-    end = min(end, file_size - 1)
-    if start >= file_size or start > end:
-        raise HTTPException(416, "Range Not Satisfiable")
+    parsed_range = _parse_byte_range(range, file_size)
+    if parsed_range is None:
+        raise HTTPException(
+            status_code=416,
+            detail="Range Not Satisfiable",
+            headers={
+                "Content-Range": f"bytes */{file_size}",
+                "Accept-Ranges": "bytes",
+            },
+        )
+    start, end = parsed_range
     chunk_len = end - start + 1
 
     def _iter_file():
@@ -332,15 +481,14 @@ def stream_media_file(lesson_id: str, range: str | None = Header(default=None)):
 
 
 class GenerateStudyPackIn(BaseModel):
-    save_to_vault: bool = True
+    save_to_vault: bool | None = None
+    stage_note_draft: bool | None = None
     push_draft_quizzes: bool = True
 
 
 @router.post("/lessons/{lesson_id}/generate")
 async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | None = None) -> dict[str, Any]:
-    """一键生成章节概览、带 [mm:ss] 跳转徽章的结构化笔记、Mermaid 脑图，并将练习题送入待确认草稿箱。"""
-    from .learn import _create_study_draft
-
+    """一键提炼章节概览、带 [mm:ss] 跳转徽章的结构化随堂笔记、Mermaid 脑图与随堂题；100% 送入草稿箱待审核（零静默直写正式库）。"""
     row = db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,))
     lesson = _hydrate_lesson(row)
     if not lesson:
@@ -355,9 +503,10 @@ async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | 
         f"请基于以下网课字幕/讲稿，为《{lesson['title']}》生成学习资料。\n"
         "严格要求：\n"
         "1. 章节和笔记要点必须带上字幕里的 [mm:ss] 时间戳标记以便点击回跳；\n"
-        "2. Mermaid 脑图使用 graph TD，每个节点文字都用双引号包裹避免解析报错，例如 A[\"核心主题\"] --> B[\"分支要点\"]；\n"
-        "3. 生成 2 道检验练习题（如果材料未给明确标准答案则 answer 留空字符串，绝不编造）；\n"
-        "4. 不要使用 Emoji 表情。\n"
+        "2. 随堂笔记采用深度逻辑推导风格，梳理核心因果与适用边界；\n"
+        "3. Mermaid 脑图使用 graph TD，每个节点文字都用双引号包裹避免解析报错，例如 A[\"核心主题\"] --> B[\"分支要点\"]；\n"
+        "4. 生成 2 道检验练习题（如果材料未给明确标准答案则 answer 留空字符串，绝不编造）；\n"
+        "5. 不要使用 Emoji 表情。\n"
         f"课程字幕：\n{transcript_excerpt[:6000]}\n\n"
         '严格输出 JSON：{"chapters": [{"start": 0, "ts": "00:00", "title": "章节标题", "summary": "一句话概要"}], '
         '"notes_markdown": "带 [mm:ss] 标记的结构化 Markdown 笔记", '
@@ -396,7 +545,7 @@ async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | 
         else:
             chapters = [{"start": 0, "ts": "00:00", "title": "核心概念导览", "summary": f"围绕《{lesson['title']}》整理关键定义与思路"}]
             notes_lines.extend([f"## [00:00] {lesson['title']} 要点", "- 可在播放时按 N 键快速插入当前时间点笔记。", ""])
-            mm_lines.append(f'  ROOT --> C0["00:00 核心框架"]')
+            mm_lines.append('  ROOT --> C0["00:00 核心框架"]')
 
         parsed = {
             "chapters": chapters,
@@ -416,22 +565,47 @@ async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | 
     mindmap = str(parsed.get("mindmap_mermaid") or "")
     notes_path = lesson.get("notes_path") or ""
 
-    if body is None or body.save_to_vault:
-        try:
-            saved_n = vstore.create_note(
-                title=f"网课笔记 - {lesson['title']}",
-                body=f"{notes_md}\n\n## 知识脑图\n\n```mermaid\n{mindmap}\n```\n",
-                folder="网课学习",
-            )
-            notes_path = saved_n["path"]
-        except Exception:  # noqa: BLE001
-            pass
+    # 遵循 ADR-0007：随堂笔记与随堂题 100% 经 study_drafts 待本人审阅确认，绝不直写正式笔记目录或题库表
+    if body is None:
+        want_note_draft = True
+        want_quiz_drafts = True
+    else:
+        if body.stage_note_draft is not None:
+            want_note_draft = bool(body.stage_note_draft)
+        elif body.save_to_vault is not None:
+            want_note_draft = bool(body.save_to_vault)
+        else:
+            want_note_draft = True
+        want_quiz_drafts = bool(body.push_draft_quizzes)
 
-    drafts_added = 0
-    if body is None or body.push_draft_quizzes:
+    note_draft: dict[str, Any] | None = None
+    if want_note_draft:
+        note_body = notes_md
+        if mindmap.strip():
+            note_body = f"{notes_md.rstrip()}\n\n## 知识脑图\n\n```mermaid\n{mindmap.strip()}\n```\n"
+        note_title = f"网课笔记 - {lesson['title']}"
+        note_draft = draft_store.create_draft(
+            kind="note",
+            title=note_title,
+            payload={
+                "title": note_title,
+                "body": note_body,
+                "folder": "网课学习",
+                "subject": str(lesson["title"])[:40],
+                "style": "style:deep_logic",
+                "style_id": "deep_logic",
+                "lesson_id": lesson_id,
+                "source": "media_course",
+            },
+            source_type="media_note",
+            source_ref=f"media:{lesson_id}",
+        )
+
+    question_drafts: list[dict[str, Any]] = []
+    if want_quiz_drafts:
         for qz in (parsed.get("quizzes") or [])[:4]:
             if isinstance(qz, dict) and str(qz.get("stem") or "").strip():
-                _create_study_draft(
+                qd = draft_store.create_draft(
                     kind="question",
                     title=str(qz["stem"]).strip()[:64],
                     payload={
@@ -439,11 +613,13 @@ async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | 
                         "answer": str(qz.get("answer") or "").strip(),
                         "explanation": str(qz.get("explanation") or "").strip(),
                         "qtype": "short",
+                        "lesson_id": lesson_id,
+                        "source": f"media:{lesson_id}",
                     },
-                    source_type="media",
-                    source_ref=lesson_id,
+                    source_type="media_quiz",
+                    source_ref=f"media:{lesson_id}",
                 )
-                drafts_added += 1
+                question_drafts.append(qd)
 
     db.exec(
         "UPDATE media_lessons SET chapters_json=?, notes_markdown=?, notes_path=?, mindmap_mermaid=?, updated=? WHERE id=?",
@@ -457,50 +633,125 @@ async def generate_lesson_materials(lesson_id: str, body: GenerateStudyPackIn | 
         ),
     )
     updated_lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,)))
-    return {"ok": True, "lesson": updated_lesson, "drafts_added": drafts_added}
+    note_added = 1 if note_draft else 0
+    q_added = len(question_drafts)
+    return {
+        "ok": True,
+        "staged": True,
+        "lesson": updated_lesson,
+        "note_draft": note_draft,
+        "question_drafts": question_drafts,
+        "drafts_added": note_added + q_added,
+        "note_drafts_added": note_added,
+        "question_drafts_added": q_added,
+        "formal_notes_written": 0,
+        "formal_questions_written": 0,
+    }
 
 
 class LessonAskIn(BaseModel):
-    question: str
+    question: str = ""
     current_sec: float = 0.0
+    stuck_point: bool = False
+    window_sec: float = 45.0
 
 
 @router.post("/lessons/{lesson_id}/ask")
 async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, Any]:
-    """基于本课字幕与课件的课内问答，返回带可点击 [mm:ss] 时间戳的回答与引用片段。"""
+    """基于播放进度 [mm:ss] 前后讲稿窗的课内问答 / 卡点提问（受控上下文模板 T1 · media_qa）。"""
     lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,)))
     if not lesson:
         raise HTTPException(404, "课程不存在")
+
+    anchor_sec = max(0.0, float(body.current_sec or 0.0))
+    anchor_ts = _fmt_ts(anchor_sec)
     q = (body.question or "").strip()
     if not q:
-        raise HTTPException(400, "请输入要询问的问题")
+        if body.stuck_point:
+            q = f"我在播放到 [{anchor_ts}] 时卡住了，请结合前后的讲稿把这一段的核心逻辑和前置条件彻底讲透。"
+        else:
+            raise HTTPException(400, "请输入要询问的问题")
 
     segs = lesson.get("transcript") or []
-    # 轻量关键词 + 邻近播放时间打分挑出最相关片段
-    terms = [t.lower() for t in re.findall(r"[\u4e00-\u9fa5]{2,}|[A-Za-z0-9_]{2,}", q)]
-    scored = []
-    for s in segs:
-        txt = str(s.get("text") or "")
-        low = txt.lower()
-        hit = sum(2 for tm in terms if tm in low)
-        dist_bonus = 1.0 if abs(float(s.get("start") or 0) - float(body.current_sec or 0)) <= 45 else 0.0
-        scored.append((hit + dist_bonus, s))
-    scored.sort(key=lambda x: -x[0])
-    top_segs = [x[1] for x in scored[:6]] if scored else []
+    ctx_window = media_companion.extract_timestamp_window(
+        segs,
+        anchor_sec,
+        window_sec=body.window_sec,
+    )
+    window_segs = ctx_window["segments"]
+
+    # 常规关键词提问时补充高相关片段；卡点提问优先严格保持前后时序上下文窗
+    chosen_segs = list(window_segs)
+    extra_matched_segs: list[dict[str, Any]] = []
+    if not body.stuck_point and segs:
+        seen_keys = {(float(s.get("start") or 0), str(s.get("text") or "")) for s in chosen_segs}
+        terms: list[str] = [t.lower() for t in re.findall(r"[A-Za-z0-9_]{2,}", q)]
+        for cjk_run in re.findall(r"[\u4e00-\u9fa5]{2,}", q):
+            if len(cjk_run) <= 4:
+                terms.append(cjk_run)
+            else:
+                for i in range(len(cjk_run) - 1):
+                    terms.append(cjk_run[i : i + 2])
+        terms = list(dict.fromkeys(terms))
+        if terms:
+            extra: list[tuple[int, dict[str, Any]]] = []
+            for s in segs:
+                txt = str(s.get("text") or "")
+                low = txt.lower()
+                hit = sum(2 for tm in terms if tm in low)
+                key = (float(s.get("start") or 0), txt)
+                if hit >= 2 and key not in seen_keys:
+                    extra.append((hit, s))
+            extra.sort(key=lambda x: -x[0])
+            for _, s in extra[:3]:
+                packed = {
+                    "start": round(float(s.get("start") or 0), 2),
+                    "end": round(float(s.get("end") or 0), 2),
+                    "ts": str(s.get("ts") or _fmt_ts(s.get("start") or 0)),
+                    "text": str(s.get("text") or "").strip(),
+                }
+                chosen_segs.append(packed)
+                extra_matched_segs.append(packed)
+            chosen_segs.sort(key=lambda s: float(s.get("start") or 0))
+
     citations = [
-        {"sec": float(s.get("start") or 0), "ts": s.get("ts") or _fmt_ts(s.get("start") or 0), "excerpt": str(s.get("text") or "")[:90]}
-        for s in top_segs[:4]
+        {"sec": float(s.get("start") or 0), "ts": s.get("ts") or _fmt_ts(s.get("start") or 0), "excerpt": str(s.get("text") or "")[:120]}
+        for s in chosen_segs[:6]
     ]
+
+    # 携带卡点前后截取的课件画面摘录标题/时间点，补全视觉上下文
+    nearby_slides = [
+        sl
+        for sl in (lesson.get("slides") or [])
+        if isinstance(sl, dict) and abs(float(sl.get("sec") or 0) - anchor_sec) <= ctx_window["window_sec"]
+    ][:3]
 
     from ..harness import assembler, expression
 
-    context_txt = "\n".join(f"[{c['ts']}] {c['excerpt']}" for c in citations) or f"当前播放位置 [{_fmt_ts(body.current_sec)}]"
+    evidence_lines: list[str] = [f"当前卡点/播放锚点：[{anchor_ts}]（前后 ±{int(round(ctx_window['window_sec']))} 秒讲稿）"]
+    for seg in ctx_window["before"]:
+        evidence_lines.append(f"[前文 {seg['ts']}] [{seg['ts']}] {seg['text']}")
+    if ctx_window["current"]:
+        cur = ctx_window["current"]
+        evidence_lines.append(f"[当前卡点 {cur['ts']}] [{cur['ts']}] {cur['text']}")
+    for seg in ctx_window["after"]:
+        evidence_lines.append(f"[后文 {seg['ts']}] [{seg['ts']}] {seg['text']}")
+    for seg in extra_matched_segs:
+        evidence_lines.append(f"[相关提及 {seg['ts']}] [{seg['ts']}] {seg['text']}")
+    for sl in nearby_slides:
+        sl_ts = str(sl.get("ts") or _fmt_ts(sl.get("sec") or 0))
+        evidence_lines.append(f"[课件画面摘录 {sl_ts}] {str(sl.get('caption') or '').strip()}")
+    if not window_segs and not extra_matched_segs and not nearby_slides:
+        evidence_lines.append(f"当前课程在 [{anchor_ts}] 附近暂无已导入字幕。")
+    context_txt = "\n".join(evidence_lines)
+
     assembled = assembler.build_scenario_prompt(
         "media_qa",
         task_payload=(
             f"课程：《{lesson['title']}》\n"
+            f"播放进度锚点：[{anchor_ts}]（{'卡点精讲模式' if body.stuck_point else '课内问答模式'}）\n"
             f"学生提问：{q}\n"
-            "请简洁自然地解答，提到课程内容时保留 [mm:ss] 时间戳标记方便跳转。"
+            "请围绕锚点前后的讲稿片段做针对性拆解：先点明前置铺垫与核心因果，再讲清当前卡点，最后衔接后文应用；提到课程内容时保留 [mm:ss] 时间戳标记方便回跳。"
         ),
         slots={"evidence": context_txt},
         include_learner=True,
@@ -517,16 +768,32 @@ async def ask_lesson_question(lesson_id: str, body: LessonAskIn) -> dict[str, An
         answer = ""
 
     if not answer:
-        if citations:
-            lines = [f"围绕你的问题 {q}，课程里最相关的讲解片段如下："]
-            for c in citations:
-                lines.append(f"- [{c['ts']}] {c['excerpt']}")
-            lines.append("\n点击上方任意时间戳即可直接跳回播放器对应位置复听。")
+        if window_segs:
+            lines = [f"围绕 [{anchor_ts}] 附近的卡点提问「{q}」，结合前后讲稿梳理如下："]
+            if ctx_window["before"]:
+                pre = ctx_window["before"][-1]
+                lines.append(f"- **前文铺垫** [{pre['ts']}]：{pre['text']}")
+            if ctx_window["current"]:
+                cur = ctx_window["current"]
+                lines.append(f"- **当前卡点** [{cur['ts']}]：{cur['text']}")
+            if ctx_window["after"]:
+                nxt = ctx_window["after"][0]
+                lines.append(f"- **后文衔接** [{nxt['ts']}]：{nxt['text']}")
+            lines.append("\n建议点击上方任意 `[mm:ss]` 时间戳回到原片段复听，也可点击「提炼笔记与随堂题 → 草稿箱」将本节要点送入草稿箱审阅。")
             answer = "\n".join(lines)
         else:
-            answer = f"当前课程在 [{_fmt_ts(body.current_sec)}] 附近暂无匹配字幕，建议导入 .srt/.vtt 字幕或在播放时按 N 键记录时间戳笔记。"
+            answer = f"当前课程在 [{anchor_ts}] 附近暂无匹配字幕，建议导入 .srt/.vtt 字幕，或在分屏伴学面板通过实时听写/手动速记补充时间戳讲稿。"
 
-    return {"ok": True, "answer": answer, "citations": citations}
+    return {
+        "ok": True,
+        "answer": answer,
+        "citations": citations,
+        "anchor_sec": ctx_window["anchor_sec"],
+        "anchor_ts": anchor_ts,
+        "scenario_id": assembled.scenario,
+        "template_id": assembled.template,
+        "context_window": ctx_window,
+    }
 
 
 class LessonNoteIn(BaseModel):
@@ -545,6 +812,55 @@ def append_lesson_timestamp_note(lesson_id: str, body: LessonNoteIn) -> dict[str
     nxt = f"{cur}\n{line}\n"
     db.exec("UPDATE media_lessons SET notes_markdown=?, updated=? WHERE id=?", (nxt, db.now(), lesson_id))
     return {"ok": True, "ts": ts, "notes_markdown": nxt}
+
+
+class TranscriptCueIn(BaseModel):
+    timestamp_sec: float | None = None
+    text: str
+    source: str = "dictation"  # dictation | manual
+
+
+@router.post("/lessons/{lesson_id}/transcript")
+def append_lesson_transcript_cue(lesson_id: str, body: TranscriptCueIn) -> dict[str, Any]:
+    """实时听写（Web Speech API）或手动速记追加带时间戳讲稿片段，按时间轴排序并持久化。"""
+    row = db.q1("SELECT transcript_json, duration_sec FROM media_lessons WHERE id=?", (lesson_id,))
+    if not row:
+        raise HTTPException(404, "课程不存在")
+    clean_text = (body.text or "").strip()
+    if not clean_text:
+        raise HTTPException(400, "讲稿内容不能为空")
+    src = (body.source or "dictation").strip().lower()
+    if src not in ("dictation", "manual"):
+        src = "manual"
+
+    try:
+        segs = json.loads(row.get("transcript_json") or "[]")
+        if not isinstance(segs, list):
+            segs = []
+    except Exception:  # noqa: BLE001
+        segs = []
+
+    if body.timestamp_sec is None:
+        sec = max((float(s.get("end") or s.get("start") or 0) for s in segs), default=0.0)
+    else:
+        sec = max(0.0, float(body.timestamp_sec))
+
+    cue = {
+        "start": round(sec, 2),
+        "end": round(sec + 10.0, 2),
+        "ts": _fmt_ts(sec),
+        "text": clean_text[:2000],
+        "source": src,
+    }
+    segs.append(cue)
+    segs.sort(key=lambda s: float(s.get("start") or 0.0))
+    next_duration = max(float(row.get("duration_sec") or 0.0), float(cue["end"]))
+    db.exec(
+        "UPDATE media_lessons SET transcript_json=?, duration_sec=?, updated=? WHERE id=?",
+        (json.dumps(segs, ensure_ascii=False), next_duration, db.now(), lesson_id),
+    )
+    updated_lesson = _hydrate_lesson(db.q1("SELECT * FROM media_lessons WHERE id=?", (lesson_id,)))
+    return {"ok": True, "cue": cue, "transcript": segs, "lesson": updated_lesson}
 
 
 class SlideCaptureIn(BaseModel):
@@ -623,7 +939,7 @@ async def transcribe_audio(
         "ok": False,
         "engine": "none",
         "text": "",
-        "detail": "本机未检测到 Whisper/SenseVoice 命令行引擎。建议优先使用输入框旁的实时语音听写（Web Speech API），或在电脑端安装 whisper 后启用离线语音转写。",
+        "detail": "本机未检测到 Whisper 命令行引擎。建议优先使用输入框旁的实时语音听写（Web Speech API），或在电脑端安装 whisper 后启用离线语音转写。",
     }
 
 

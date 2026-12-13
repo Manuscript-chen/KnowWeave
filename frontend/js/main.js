@@ -711,7 +711,7 @@ class KnowWeaveApp {
 
  syncNavShape(targetView = this.currentView, targetHomeMode = this.chat?.homeMode) {
   const isDaily = targetView === 'chat' && targetHomeMode === 'daily';
-  document.querySelectorAll('#globalRail .nav-btn, #mainNav .nav-btn, #mobileTabbar .nav-btn').forEach((b) => {
+  document.querySelectorAll('#globalRail .nav-btn, #mainNav .nav-btn').forEach((b) => {
    const v = b.dataset.view;
    if (v === 'daily') {
     b.classList.toggle('active', isDaily);
@@ -1067,8 +1067,8 @@ class KnowWeaveApp {
    timer = setTimeout(() => this.chat.refreshSessions(sInp.value.trim()), 180);
   });
 
-  // 主工作区导航（桌面极窄主导航轨 + 手机底栏共用同一套图形伸缩转场）
-  document.querySelectorAll('#globalRail .nav-btn, #mainNav .nav-btn, #mobileTabbar .nav-btn').forEach((btn) => {
+  // 主工作区导航（桌面主导航栏与手机圆盘功能球统一 7 项一级目的地）
+  document.querySelectorAll('#globalRail .nav-btn, #mainNav .nav-btn').forEach((btn) => {
    btn.onclick = (e) => this.switchView(btn.dataset.view, null, e);
   });
 

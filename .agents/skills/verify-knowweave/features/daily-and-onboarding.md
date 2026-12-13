@@ -36,5 +36,5 @@ Preconditions:
 ## Gotchas
 
 - `kw_verify.py launch --seed-demo` sets `onboarded: true`, so the onboarding modal will not open automatically on a `--seed-demo` instance; use a clean launch to test `ob-*`.
-- On baseline `v0.4.0`, `#mobileTabbar` still exists in `frontend/index.html` alongside `#spiroDialRing` (scheduled for removal in ticket `13-unified-seven-destinations-and-media-course-companion.md`). Always test `#spiroCoreHit` rather than relying on `#mobileTabbar`.
-- Desktop `#mainNav` currently has 6 buttons (`今日`, `对话`, `笔记`, `知识网`, `练习`, `设置`); `网课` is in the floating dial and `Ctrl+K` until ticket 13 lands.
+- `#mobileTabbar` has been completely removed from DOM, JS, and CSS; mobile (`<= 860px`) exclusively uses `#spiroCoreHit` / `#spiroDialRing` with the unified 7 destinations (`今日 → 对话 → 笔记 → 知识网 → 练习 → 网课 → 设置`).
+- Desktop `#mainNav` presents all 7 primary destinations in the same canonical order: `daily` (`今日`), `chat` (`对话`), `notes` (`笔记`), `graph` (`知识网`), `learn` (`练习`), `media` (`网课`, `#mainNav button[data-view="media"]`), and `studio` (`设置`).
