@@ -1,10 +1,11 @@
 """系统 API：模型管理、任务路由、全局设置、用量统计。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field, ValidationError
 
 from .. import config, db
+from ..errors import AppError
 from ..providers import registry
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -740,3 +741,82 @@ def reset_user_data():
 def stack_benchmark():
     from .. import accel
     return accel.benchmark()
+
+
+def _require_loopback_diagnostics(request: Request) -> None:
+    """Restrict local diagnostics, safe-mode switching, and crash-bundle export strictly to loopback."""
+    import re
+    from .. import sync_crypto
+
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and not re.match(
+        r"^(?:https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?|(?:capacitor|ionic|tauri)://localhost|app://localhost)$",
+        origin,
+        re.IGNORECASE,
+    ):
+        raise AppError("ERR_FORBIDDEN", status_code=403, params={"target": "diagnostics_untrusted_origin"})
+    if not sync_crypto.is_loopback_request(request):
+        raise AppError("ERR_FORBIDDEN", status_code=403, params={"target": "diagnostics_loopback_only"})
+
+
+class SafeModeIn(BaseModel):
+    enabled: bool
+    consecutive_failures: int | None = Field(default=None, ge=0, le=999)
+    reason: str = ""
+    restore_plugins: bool = True
+
+
+class CrashBundleExportIn(BaseModel):
+    client_diagnostics: dict | None = None
+
+
+@router.get("/diagnostics/status")
+def diagnostics_status(request: Request):
+    """Return local diagnostics & safe-mode state (loopback-only, zero telemetry)."""
+    _require_loopback_diagnostics(request)
+    from .. import crash_bundle
+    return crash_bundle.get_diagnostics_status()
+
+
+@router.post("/safe-mode")
+def toggle_safe_mode(body: SafeModeIn, request: Request):
+    """Enter or exit local Safe Recovery Mode, pausing/restoring non-builtin plugins without deleting data."""
+    _require_loopback_diagnostics(request)
+    from .. import crash_bundle
+    return crash_bundle.set_safe_mode_state(
+        enabled=bool(body.enabled),
+        consecutive_failures=body.consecutive_failures,
+        reason=body.reason,
+        restore_plugins=bool(body.restore_plugins),
+    )
+
+
+def _crash_bundle_response(client_diagnostics: dict | None = None) -> Response:
+    from .. import crash_bundle
+    zip_bytes, filename = crash_bundle.build_sanitized_crash_bundle(
+        client_diagnostics=client_diagnostics,
+    )
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-KnowWeave-Sanitized": "1",
+            "X-KnowWeave-Telemetry": "none",
+        },
+    )
+
+
+@router.post("/diagnostics/crash-bundle")
+def export_crash_bundle_post(request: Request, body: CrashBundleExportIn | None = None):
+    """Voluntarily export a local-only, 5-class-sanitized `.zip` crash bundle (loopback-only)."""
+    _require_loopback_diagnostics(request)
+    return _crash_bundle_response(body.client_diagnostics if body else None)
+
+
+@router.get("/diagnostics/crash-bundle")
+def export_crash_bundle_get(request: Request):
+    """Voluntarily export a local-only, 5-class-sanitized `.zip` crash bundle via GET (loopback-only)."""
+    _require_loopback_diagnostics(request)
+    return _crash_bundle_response(None)

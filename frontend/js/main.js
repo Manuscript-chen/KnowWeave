@@ -12,13 +12,21 @@ import {
  saveLocalUserPreferencesForSync,
 } from './sync_manager.js?v=84';
 import {
+ exitSafeMode,
+ exportSanitizedCrashBundle,
+ getBootGuardState,
  initBootGuard,
  isSafeModeActive,
+ markBootReady,
  mountSafeModeBanner,
+ oneClickSelfHeal,
  openRepairModeModal,
+ recordBootFailure,
  requestPersistentStorageAndWarn,
  safeParseStoredJson,
  scheduleBootStabilityClear,
+ setSafeMode,
+ syncSafeModeToBackend,
 } from './boot_guard.js?v=84';
 import { MathematicalShaderCanvas } from './shader_bg.js?v=84';
 import { ChatController } from './chat_view.js?v=84';
@@ -52,16 +60,31 @@ class KnowWeaveApp {
   this.store = new StoreController(this);
   this.media = new MediaController(this);
   this.studio = new StudioController(this);
+  this.bootGuard = {
+   getState: getBootGuardState,
+   isSafeMode: isSafeModeActive,
+   markBootReady,
+   setSafeMode,
+   oneClickSelfHeal: () => oneClickSelfHeal(this),
+   exitSafeMode: (opts) => exitSafeMode(opts),
+   exportCrashBundle: () => exportSanitizedCrashBundle(this),
+  };
  }
 
  async boot() {
-  initBootGuard();
+  const bootState = initBootGuard();
   setUiLang(getUiLang());
   applyStaticI18n(document);
   if (window.innerWidth <= 860) {
    document.getElementById('shell')?.classList.remove('collapsed');
    document.documentElement.dataset.motion = '0';
   }
+  const safeSyncPromise = bootState.safeMode
+   ? syncSafeModeToBackend(true, {
+      consecutiveFailures: bootState.consecutiveFailures,
+      reason: bootState.enteredReason || 'two_consecutive_unready_boots',
+     }).catch(() => null)
+   : Promise.resolve(null);
   this._bindSystemThemeListener();
   await hydrateSyncedBundleToMemory().catch(() => null);
   let prefs = null;
@@ -158,6 +181,8 @@ class KnowWeaveApp {
   this.bindGlobalShell();
   applyStaticI18n(document);
   this.bindAndroidBackHandler();
+  // 安全模式下先完成后端第三方插件停用同步，再初始化 chat/命令与插件面板，避免竞态加载已停用插件
+  await safeSyncPromise;
   await this.chat.init().catch((err) => {
    console.warn('chat.init fallback', err);
   });
@@ -172,8 +197,6 @@ class KnowWeaveApp {
   }
   this.syncNavShape();
   mountSafeModeBanner(this);
-  // 4 秒稳定运行后清零连续启动失败计数；并申请持久存储保护
-  scheduleBootStabilityClear(4000);
   requestPersistentStorageAndWarn(this).catch(() => {});
 
   // 安全修复模式下跳过 WebGL2 着色器以保证最低内存与零 GPU 闪崩风险
@@ -194,6 +217,9 @@ class KnowWeaveApp {
      this.shader.syncTheme();
     })
     .catch(() => {});
+  } else {
+   document.documentElement.dataset.motion = '0';
+   this.shader.configure({ motif: 'none', motion: 0 });
   }
 
   window.addEventListener('kw:conflicts-changed', () => {
@@ -294,6 +320,9 @@ class KnowWeaveApp {
   }
 
   this.syncHostChrome();
+  // 交互就绪握手完成：清除 bootPending（若处于安全模式则保留 safeMode 直到用户显式恢复）
+  markBootReady();
+  scheduleBootStabilityClear(4000);
 
   if (prefs && prefs.profile && prefs.profile.onboarded === false) {
    openOnboardingModal(this, async () => {
@@ -477,6 +506,7 @@ class KnowWeaveApp {
  }
 
  _resolveEffectiveMotion(ap = {}, isMob = false) {
+  if (isSafeModeActive()) return 0;
   const curMotif = ap.canvas_motif || 'inversion_grid';
   if (curMotif === 'none') return 0;
   const motifMax = curMotif === 'polar' ? 2 : 3;
@@ -1526,6 +1556,7 @@ window.addEventListener('unhandledrejection', (ev) => {
 });
 app.boot().catch((err) => {
  console.error('[KnowWeave] boot recovered:', err);
+ recordBootFailure(err);
  try {
   app.bindGlobalShell();
   app.bindAndroidBackHandler();

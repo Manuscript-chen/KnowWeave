@@ -4,7 +4,14 @@ import { LANG_OPTIONS, getUiLang, t } from './i18n.js?v=84';
 import { UI_SKINS, ACCENT_PALETTES, COLOR_MOOD_PRESETS, CHEV_SVG, esc, toast, playSoundCue, openModal, openHsvColorPickerModal, openPopover, GEOMETRIC_EMBLEMS, renderAvatarEmblemHTML, enhanceSelects, attachFluidSegSlider } from './ui.js?v=84';
 import { openOnboardingModal, validatePositiveIntMinutes } from './onboarding_goals.js?v=84';
 import { getSyncStatus, autoDiscoverAndSyncLan, getPendingSyncConflicts, saveLocalUserPreferencesForSync } from './sync_manager.js?v=84';
-import { openRepairModeModal, downloadSanitizedDiagnostics, getBootGuardState } from './boot_guard.js?v=84';
+import {
+ openRepairModeModal,
+ exportSanitizedCrashBundle,
+ getBootGuardState,
+ isSafeModeActive,
+ oneClickSelfHeal,
+ exitSafeMode,
+} from './boot_guard.js?v=84';
 import { getActiveDirectModel, hasDirectModels, loadLocalLearnRules, saveLocalLearnRules, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
 import { GUIDE_STYLES } from './spiro_engine.js?v=84';
 import { ICONS } from './icons.js?v=84';
@@ -258,7 +265,8 @@ function mountBgLivePreviewCanvas(canvas, getState) {
   }
   const st = getState();
   const motif = st.motif || 'inversion_grid';
-  const motion = normalizeBgMotion(motif, st.motion, st.isMob);
+  const motion =
+   document.documentElement.dataset.safeMode === '1' ? 0 : normalizeBgMotion(motif, st.motion, st.isMob);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const w = Math.max(160, Math.round(canvas.clientWidth || 240));
   const h = Math.max(72, Math.round(canvas.clientHeight || 88));
@@ -3159,7 +3167,7 @@ export class StudioController {
  /* ==================== 1.5 手机与电脑跨端互联（同 Wi-Fi 自动发现直连 + 学习账号 + 云数据库 + 快照包） ==================== */
  /* ==================== 12. 多语言异构技术栈基准与全局调用追踪 ==================== */
  async renderStack(box) {
-  const [bench, usage, traces] = await Promise.all([
+  const [bench, usage, traces, diagStatus] = await Promise.all([
    api.get('/api/system/stack').catch(() => ({
     dll_path: '电脑端 C++17 原生加速核',
     native_loaded: false,
@@ -3171,19 +3179,65 @@ export class StudioController {
    })),
    api.get('/api/system/usage').catch(() => ({ total: { calls: 0, tin: 0, tout: 0 }, by_model: [] })),
    api.get('/api/harness/traces?limit=40').catch(() => []),
+   isMobileUnconfigured()
+    ? Promise.resolve(null)
+    : api.get('/api/system/diagnostics/status').catch(() => null),
   ]);
 
+  const bgState = getBootGuardState();
+  const safeActive = Boolean(bgState.safeMode || diagStatus?.safe_mode?.active);
+  const pausedCustomCnt = Number(diagStatus?.safe_mode?.paused_plugin_count || 0);
+  const schemaVer = diagStatus?.sqlite_user_version ?? '-';
+  const quickCheck = diagStatus?.sqlite_quick_check || 'ok';
+
   const isMobStack = this._isMobileTarget();
+  const isEn = getUiLang() === 'en';
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:18px;flex-wrap:wrap;gap:10px">
     <div>
      <div class="tiny mono">${isMobStack ? '手机运行状态 · 连上电脑后由电脑提供加速与代码编译' : '多语言协同加速 · C++17 SIMD + C/Java 编译缓存 + SQLite MMAP + WASM + GLSL'}</div>
-     <h2 style="margin:4px 0 0">${isMobStack ? '手机运行状态与连接诊断' : '运行状态、系统修复与调用追踪'}</h2>
+     <h2 style="margin:4px 0 0">${isMobStack ? '手机运行状态与诊断修复' : '运行状态、诊断修复与调用追踪'}</h2>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-     <button type="button" class="btn sm" id="btnStackOpenRepair">修复中心</button>
-     <button type="button" class="btn sm" id="btnStackExportDiag">导出诊断包</button>
-     <button type="button" class="btn sm primary" id="btnRerunBench">重新运行基准</button>
+     <button type="button" class="btn sm" id="btnStackOpenRepair">${isEn ? 'Repair Center' : '修复中心'}</button>
+     <button type="button" class="btn sm" id="btnStackExportDiag">${isEn ? 'Export Diagnostics' : '导出诊断包'}</button>
+     <button type="button" class="btn sm" id="btnRerunBench">${isEn ? 'Re-run Benchmark' : '重新运行基准'}</button>
+    </div>
+   </div>
+
+   <div class="card" id="kwDiagCrashBundleCard" style="margin-bottom:14px;display:grid;gap:10px">
+    <div class="row-between" style="flex-wrap:wrap;gap:8px">
+     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <b style="font-size:14px">${isEn ? 'Diagnostics & Recovery · Sanitized Crash Bundle' : '诊断与修复 · 脱敏故障包（Sanitized Crash Bundle）'}</b>
+      <span class="chip ${safeActive ? 'warn' : 'ok'}" id="kwDiagSafeModeBadge">${
+       isEn ? (safeActive ? 'Safe Recovery Mode' : 'Healthy') : safeActive ? '安全修复模式中' : '运行正常'
+      }</span>
+      <span class="chip">${isEn ? 'Zero Silent Telemetry' : '零静默后台遥测'}</span>
+     </div>
+     <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn sm primary" id="btnExportCrashBundle">${isEn ? 'Export Sanitized Crash Bundle (.zip)' : '导出脱敏故障包 (.zip)'}</button>
+      <button type="button" class="btn sm" id="btnDiagOpenRepair">${isEn ? 'Open Repair Tools' : '打开修复工具'}</button>
+      ${
+       safeActive
+        ? `<button type="button" class="btn sm" id="btnDiagOneClickHeal">${isEn ? 'One-Click Self-Heal' : '一键安全自愈'}</button>
+           <button type="button" class="btn sm" id="btnDiagExitSafe">${isEn ? 'Exit Safe Mode' : '退出安全模式'}</button>`
+        : ''
+      }
+     </div>
+    </div>
+    <div class="tiny" style="color:var(--ink-2);line-height:1.6">
+     ${
+      isEn
+       ? '<b>Local manual export only, never uploaded automatically:</b> Generates a local <code>.zip</code> bundle only when you click Export; strips note bodies (including Private Vault), chat messages, API keys/tokens, OS username paths, and private LAN IPs before packaging. Background telemetry requests are always <code>0</code>.'
+       : '<b>纯本地导出、绝不自动上传：</b>仅在你亲自点击导出时于本机打包生成 <code>.zip</code> 诊断归档；打包前自动清除笔记正文（含私密目录）、对话记录、API 密钥与令牌、操作系统用户名路径以及局域网私网 IP，应用运行期后台自动遥测请求恒为 <code>0</code>。'
+     }
+    </div>
+    <div class="tiny mono" style="color:var(--ink-3)">
+     ${
+      isEn
+       ? `Unready boots: ${Number(bgState.consecutiveFailures || 0)} · Paused third-party plugins: ${pausedCustomCnt} · SQLite schema v${esc(String(schemaVer))} · Integrity: ${esc(String(quickCheck))}`
+       : `连续未就绪启动：${Number(bgState.consecutiveFailures || 0)} 次 · 暂停第三方插件：${pausedCustomCnt} 个 · SQLite 架构 v${esc(String(schemaVer))} · 完整性：${esc(String(quickCheck))}`
+     }
     </div>
    </div>
 
@@ -3268,7 +3322,11 @@ export class StudioController {
 
   box.querySelector('#btnRerunBench').onclick = () => this.renderStack(box);
   box.querySelector('#btnStackOpenRepair')?.addEventListener('click', () => openRepairModeModal(this.app));
-  box.querySelector('#btnStackExportDiag')?.addEventListener('click', () => downloadSanitizedDiagnostics());
+  box.querySelector('#btnStackExportDiag')?.addEventListener('click', () => exportSanitizedCrashBundle(this.app));
+  box.querySelector('#btnExportCrashBundle')?.addEventListener('click', () => exportSanitizedCrashBundle(this.app));
+  box.querySelector('#btnDiagOpenRepair')?.addEventListener('click', () => openRepairModeModal(this.app));
+  box.querySelector('#btnDiagOneClickHeal')?.addEventListener('click', () => oneClickSelfHeal(this.app));
+  box.querySelector('#btnDiagExitSafe')?.addEventListener('click', () => exitSafeMode({ restorePlugins: true }));
  }
 }
 
@@ -3357,4 +3415,34 @@ StudioController.prototype.renderKB = async function renderKBWithEmbedStatusBann
    btn.textContent = `补算待算向量 (${actionablePending})`;
   }
  });
+};
+
+const _origRenderPlugins = StudioController.prototype.renderPlugins;
+StudioController.prototype.renderPlugins = async function renderPluginsWithSafeModeNotice(box) {
+ await _origRenderPlugins.call(this, box);
+ if (!box?.isConnected || this.activeTab !== 'plugins' || !isSafeModeActive()) return;
+ const isEn = getUiLang() === 'en';
+ box.querySelector('#kwPluginsSafeModeNotice')?.remove();
+ const strip = document.createElement('div');
+ strip.id = 'kwPluginsSafeModeNotice';
+ strip.className = 'card';
+ strip.style.cssText = 'padding:12px 14px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap';
+ strip.innerHTML = `
+  <div style="display:grid;gap:3px">
+   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <b style="font-size:13.5px">${isEn ? 'Third-party custom plugins temporarily paused by Safe Recovery Mode' : '安全修复模式已临时停用第三方自定义插件'}</b>
+    <span class="chip warn">${isEn ? 'Not deleted · Restore when exiting Safe Mode' : '插件未删除 · 退出安全模式可一键恢复'}</span>
+   </div>
+   <div class="tiny" style="color:var(--ink-2);line-height:1.5">
+    ${isEn ? 'Non-builtin extensions are paused while recovering from startup crashes; all plugin configs, notes, and keys remain intact.' : '为排查启动故障，所有非内置扩展当前处于暂停状态；你的插件配置、笔记库与系统密钥均完整保留。'}
+   </div>
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+   <button type="button" class="btn sm" id="btnPlSafeHeal">${isEn ? 'One-Click Self-Heal' : '一键安全自愈'}</button>
+   <button type="button" class="btn sm" id="btnPlSafeExit">${isEn ? 'Exit Safe Mode' : '退出安全模式'}</button>
+  </div>
+ `;
+ box.prepend(strip);
+ strip.querySelector('#btnPlSafeHeal')?.addEventListener('click', () => oneClickSelfHeal(this.app));
+ strip.querySelector('#btnPlSafeExit')?.addEventListener('click', () => exitSafeMode({ restorePlugins: true }));
 };

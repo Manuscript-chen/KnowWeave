@@ -37,7 +37,7 @@ export class MathematicalShaderCanvas {
  }
 
  async init() {
-  if (!this.canvas) return false;
+  if (!this.canvas || this._isSafeMode()) return false;
   // Android 原生 WebView 连续切后台/重进时 WebGL2 上下文最易触发渲染进程内存回收崩溃，
   // 统一采用低功耗参数并监听 webglcontextlost/restored 安全降级
   const gl = this.canvas.getContext('webgl2', {
@@ -155,9 +155,9 @@ export class MathematicalShaderCanvas {
    document.addEventListener('visibilitychange', () => this._syncLoop());
    this._rmMq = window.matchMedia?.('(prefers-reduced-motion: reduce)') || null;
    this._rmMq?.addEventListener?.('change', () => this._syncLoop());
-   // 监听专注模式切换，专注模式下自动隐藏并暂停背景着色器
+   // 监听专注模式与安全修复模式切换，立即隐藏并暂停背景着色器
    this._focusMo = new MutationObserver(() => this._syncLoop());
-   this._focusMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-focus'] });
+   this._focusMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-focus', 'data-safe-mode'] });
    if (document.body) {
     this._focusMo.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-focus'] });
    }
@@ -232,6 +232,10 @@ export class MathematicalShaderCanvas {
   }
  }
 
+ _isSafeMode() {
+  return document.documentElement.dataset.safeMode === '1';
+ }
+
  _isFocusMode() {
   return (
    document.documentElement.dataset.focus === '1' ||
@@ -241,6 +245,7 @@ export class MathematicalShaderCanvas {
  }
 
  _effectiveMotion() {
+  if (this._isSafeMode()) return 0;
   if (MOTIF_MAP[this.motif] === -1) return 0;
   if (this._rmMq?.matches || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
    return 0;
@@ -263,6 +268,7 @@ export class MathematicalShaderCanvas {
    effectiveMotion: eff,
    mobile: innerWidth <= 860,
    focusMode: this._isFocusMode(),
+   safeMode: this._isSafeMode(),
    loopRunning: Boolean(this.raf),
    dark: this.dark,
   };
@@ -273,8 +279,9 @@ export class MathematicalShaderCanvas {
   this.raf = 0;
   if (!this.gl || this.contextLost || document.hidden) return;
   const focus = this._isFocusMode();
-  if (this.canvas) this.canvas.style.opacity = focus ? '0' : '1';
-  if (focus || MOTIF_MAP[this.motif] === -1) {
+  const safe = this._isSafeMode();
+  if (this.canvas) this.canvas.style.opacity = focus || safe ? '0' : '1';
+  if (focus || safe || MOTIF_MAP[this.motif] === -1) {
    this.gl.clearColor(0, 0, 0, 0);
    this.gl.clear(this.gl.COLOR_BUFFER_BIT);
    return;

@@ -90,6 +90,19 @@
           root.style.setProperty('--accent-ink', lum > 0.179 ? '#0B0E17' : '#FFFFFF');
         }
         if (ap.motion !== undefined) root.dataset.motion = String(ap.motion);
+        try {
+          var bgRaw = localStorage.getItem('kw_web_boot_guard_v1');
+          var bg = bgRaw ? JSON.parse(bgRaw) : null;
+          var qsSafe = '';
+          try { qsSafe = new URLSearchParams(window.location.search); } catch (e4) {}
+          var forcedSafe = Boolean(qsSafe && (qsSafe.get('safe') === '1' || qsSafe.get('repair') === '1'));
+          var willSafe = Boolean(forcedSafe || (bg && (bg.safeMode || (bg.bootPending && Number(bg.consecutiveFailures || 0) >= 1))));
+          if (willSafe) {
+            root.dataset.safeMode = '1';
+            root.dataset.motion = '0';
+            root.dataset.pluginsPaused = '1';
+          }
+        } catch (e5) {}
       } catch (e) {}
     })();
   </script>
