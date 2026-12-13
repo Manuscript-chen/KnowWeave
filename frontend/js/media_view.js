@@ -30,24 +30,49 @@ function parseTsToSec(str) {
   return parts[0] || 0;
 }
 
-function linkifyTimestampsHTML(html) {
-  let skipDepth = 0;
-  return String(html || '')
-    .split(/(<[^>]+>)/g)
-    .map((part) => {
-      if (!part) return '';
-      if (part.startsWith('<')) {
-        if (/^<(?:button|code|pre|script|style)\b/i.test(part) && !/\/>$/.test(part)) skipDepth += 1;
-        else if (/^<\/(?:button|code|pre|script|style)\b/i.test(part) && skipDepth > 0) skipDepth -= 1;
-        return part;
+const _TS_RE = /\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g;
+const _TS_SKIP_SELECTOR = 'button, code, pre, script, style, a, textarea';
+
+export function linkifyTimestampsInDOM(rootEl) {
+  if (!rootEl || typeof document === 'undefined') return;
+  const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+  const targets = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    const val = node.nodeValue || '';
+    if (!val.includes('[')) continue;
+    const parentEl = node.parentElement;
+    if (parentEl && parentEl.closest(_TS_SKIP_SELECTOR)) continue;
+    _TS_RE.lastIndex = 0;
+    if (_TS_RE.test(val)) targets.push(node);
+  }
+  for (const tn of targets) {
+    const val = tn.nodeValue || '';
+    const parent = tn.parentNode;
+    if (!parent) continue;
+    const frag = document.createDocumentFragment();
+    let lastIdx = 0;
+    _TS_RE.lastIndex = 0;
+    let m;
+    while ((m = _TS_RE.exec(val)) !== null) {
+      if (m.index > lastIdx) {
+        frag.appendChild(document.createTextNode(val.slice(lastIdx, m.index)));
       }
-      if (skipDepth > 0) return part;
-      return part.replace(
-        /\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g,
-        (_, ts) => `<button type="button" class="media-ts-chip mono" data-jump-sec="${parseTsToSec(ts)}" title="点击跳到 ${ts}">${ts}</button>`
-      );
-    })
-    .join('');
+      const ts = m[1];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'media-ts-chip mono';
+      btn.dataset.jumpSec = String(parseTsToSec(ts));
+      btn.title = `点击跳到 ${ts}`;
+      btn.textContent = ts;
+      frag.appendChild(btn);
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastIdx < val.length) {
+      frag.appendChild(document.createTextNode(val.slice(lastIdx)));
+    }
+    parent.replaceChild(frag, tn);
+  }
 }
 
 /* ==================== P2-2 通用语音识别听写引擎 (Web Speech + 本地 ASR 桥接) ==================== */
@@ -383,7 +408,29 @@ export class MediaController {
   }
 
   _isSafeHttpUrl(url) {
-    return /^https?:\/\/[^\s"'<>]+$/i.test(String(url || '').trim());
+    const raw = String(url || '').trim();
+    if (!raw) return false;
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      if (typeof window !== 'undefined' && window.location && u.origin === window.location.origin) {
+        return false;
+      }
+      const host = String(u.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host.startsWith('127.') ||
+        host === '::1' ||
+        host === '0.0.0.0' ||
+        host.endsWith('.localhost')
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   _stopSplitStopwatch() {
@@ -403,18 +450,21 @@ export class MediaController {
   }
 
   async show(focusLessonId = null) {
+    const seq = (this._showSeq = (this._showSeq || 0) + 1);
     this.hide();
     try {
       const [caps, list] = await Promise.all([
         api.get('/api/media/capabilities').catch(() => null),
         api.get('/api/media/lessons'),
       ]);
+      if (seq !== this._showSeq) return;
       this.offline = false;
       this.caps = caps;
       this.lessons = Array.isArray(list) ? list : [];
     } catch {
       this.offline = true;
       const bundle = await getSyncedBundle().catch(() => null);
+      if (seq !== this._showSeq) return;
       this.lessons = Array.isArray(bundle?.media_lessons) ? bundle.media_lessons : [];
       this.caps = {
         ffmpeg: false,
@@ -437,7 +487,9 @@ export class MediaController {
       this.activeId = pickId;
       this.activeLesson = this.lessons.find((x) => x.id === pickId) || null;
       if (!this.offline && this.activeId) {
-        this.activeLesson = await api.get(`/api/media/lessons/${encodeURIComponent(this.activeId)}`).catch(() => this.activeLesson);
+        const fetched = await api.get(`/api/media/lessons/${encodeURIComponent(this.activeId)}`).catch(() => this.activeLesson);
+        if (seq !== this._showSeq) return;
+        this.activeLesson = fetched;
       }
       if (changed) {
         this.activeSec = 0;
@@ -449,6 +501,8 @@ export class MediaController {
       this.activeLesson = null;
       this.splitCompanionOpen = false;
     }
+    if (seq !== this._showSeq) return;
+    if (this.app?.currentView && this.app.currentView !== 'media') return;
     this.render();
   }
 
@@ -558,7 +612,7 @@ export class MediaController {
             </div>`
           : this.panelTab === 'notes'
           ? `<div style="display:grid;gap:12px">
-              <div class="prose" id="mediaNotesRender">${linkifyTimestampsHTML(renderMarkdown(L.notes_markdown || ''))}</div>
+              <div class="prose" id="mediaNotesRender" data-linkify-ts="1">${renderMarkdown(L.notes_markdown || '')}</div>
               ${
                 L.mindmap_mermaid
                   ? `<div>
@@ -587,7 +641,7 @@ export class MediaController {
                             : ''
                         }
                       </div>
-                      <div class="prose" style="font-size:13px">${linkifyTimestampsHTML(renderMarkdown(qa.a || ''))}</div>
+                      <div class="prose" data-linkify-ts="1" style="font-size:13px">${renderMarkdown(qa.a || '')}</div>
                     </div>`
                   )
                   .join('') || `<div class="tiny" style="padding:12px">在任意播放进度点击「卡点提问」或每条字幕右侧的「卡点」，即可获得围绕该时段前后讲稿的针对性讲解。</div>`}
@@ -595,6 +649,13 @@ export class MediaController {
             </div>`
       }
     `;
+  }
+
+  _linkifyMountedTimestamps(scopeEl) {
+    if (!scopeEl) return;
+    scopeEl.querySelectorAll('[data-linkify-ts]').forEach((el) => {
+      linkifyTimestampsInDOM(el);
+    });
   }
 
   _renderRightPanel() {
@@ -606,6 +667,7 @@ export class MediaController {
     }
     workCol.innerHTML = this._buildRightPanelHTML(L, this.isDesktopProcessingUnavailable());
     hydrateInteractiveBlocks(workCol, { onOpenNote: (t) => this.app.openNoteByTitle(t) });
+    this._linkifyMountedTimestamps(workCol);
     this._bindRightPanelEvents(workCol, L);
   }
 
@@ -832,7 +894,10 @@ export class MediaController {
     `;
 
     hydrateInteractiveBlocks(this.root, { onOpenNote: (t) => this.app.openNoteByTitle(t) });
-    this.bindEvents();
+    this._linkifyMountedTimestamps(this.root);
+    if (!this.app?.currentView || this.app.currentView === 'media') {
+      this.bindEvents();
+    }
   }
 
   async _runStuckPointAsk({ sec = null, question = '', stuckPoint = true } = {}) {

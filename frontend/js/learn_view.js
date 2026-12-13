@@ -1413,6 +1413,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
  }
 
  async loadSetQuestions(setId) {
+  const seq = (this._loadSetSeq = (this._loadSetSeq || 0) + 1);
   this.activeSetId = String(setId || '');
   this.root.querySelectorAll('.kw-lside-item[data-open-set]').forEach((el) => {
    el.classList.toggle('active', String(el.dataset.openSet) === this.activeSetId);
@@ -1427,6 +1428,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    const qs = (this._offlineQuestions || []).filter((q) => q.set_id === setId);
    data = { ...s, questions: qs };
   }
+  if (seq !== this._loadSetSeq) return;
   const allQs = data.questions || [];
   const limit = this._questionRenderLimit || 25;
   const qs = allQs.slice(0, limit);

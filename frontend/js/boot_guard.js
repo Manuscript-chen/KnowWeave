@@ -853,7 +853,7 @@ function mountStorageWarnBanner(app) {
     </div>
     <div class="kw-gb-acts">
       <button type="button" class="btn sm primary" id="btnSwGoSync">${en ? 'Sync & Backup' : '去同步备份'}</button>
-      <button type="button" class="icon-btn" id="btnSwDismiss" aria-label="${en ? 'Dismiss notice' : '关闭提醒'}" style="width:24px;height:24px">×</button>
+      <button type="button" class="icon-btn" id="btnSwDismiss" aria-label="${en ? 'Dismiss notice' : '关闭提醒'}" style="min-width:36px;min-height:36px;width:36px;height:36px">×</button>
     </div>
   `;
   document.body.prepend(bar);

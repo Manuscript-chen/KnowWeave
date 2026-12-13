@@ -92,4 +92,25 @@ public class SecurityContractTest {
         String tampered = "gcm:" + parts[0] + "." + JVM_B64.encode(cipherBytes);
         assertEquals("", SecretVaultCodec.decryptFromGcm(key1, tampered, JVM_B64));
     }
+
+    @Test
+    public void decryptRejectsInvalidIvLengthAndShortCiphertext() throws Exception {
+        SecretKey key = generateTestAes256Key();
+        byte[] validEnc = new byte[32];
+        byte[] shortIv = new byte[8];
+        byte[] longIv = new byte[16];
+        byte[] validIv = new byte[12];
+        byte[] shortEnc = new byte[15];
+
+        // Non-12-byte IV must be rejected before GCMParameterSpec
+        assertEquals("", SecretVaultCodec.decryptFromGcm(key, "gcm:" + JVM_B64.encode(shortIv) + "." + JVM_B64.encode(validEnc), JVM_B64));
+        assertEquals("", SecretVaultCodec.decryptFromGcm(key, "gcm:" + JVM_B64.encode(longIv) + "." + JVM_B64.encode(validEnc), JVM_B64));
+        // Ciphertext shorter than 16-byte GCM authentication tag must be rejected
+        assertEquals("", SecretVaultCodec.decryptFromGcm(key, "gcm:" + JVM_B64.encode(validIv) + "." + JVM_B64.encode(shortEnc), JVM_B64));
+        // Even a JCE-valid 16-byte IV ciphertext must be rejected because contract mandates 12-byte IV
+        javax.crypto.Cipher c = javax.crypto.Cipher.getInstance(SecretVaultCodec.CIPHER_TRANSFORMATION);
+        c.init(javax.crypto.Cipher.ENCRYPT_MODE, key, new javax.crypto.spec.GCMParameterSpec(SecretVaultCodec.GCM_TAG_BITS, longIv));
+        byte[] enc16 = c.doFinal("secret-with-16b-iv".getBytes(StandardCharsets.UTF_8));
+        assertEquals("", SecretVaultCodec.decryptFromGcm(key, "gcm:" + JVM_B64.encode(longIv) + "." + JVM_B64.encode(enc16), JVM_B64));
+    }
 }

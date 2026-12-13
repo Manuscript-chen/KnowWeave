@@ -618,6 +618,7 @@ export function translateUiString(raw, lang = getUiLang()) {
  }
 
  // 5. Composite separator splitting (e.g. '未开始 · 0%', 'A / B')
+ // For ' / ', require ALL CJK segments to translate cleanly so we never output half-translated Chinglish.
  for (const sep of [' · ', ' / ']) {
   if (trimmed.includes(sep)) {
    const parts = trimmed.split(sep);
@@ -627,7 +628,15 @@ export function translateUiString(raw, lang = getUiLang()) {
     if (tp !== p) changed = true;
     return tp;
    });
-   if (changed) return lead + mapped.join(sep) + trail;
+   if (sep === ' / ') {
+    const allClean =
+     lang === 'en'
+      ? mapped.every((tp, idx) => !CJK_RE.test(parts[idx]) || !CJK_RE.test(tp))
+      : mapped.every((tp, idx) => !CJK_RE.test(parts[idx]) || tp !== parts[idx]);
+    if (changed && allClean) return lead + mapped.join(sep) + trail;
+   } else if (changed) {
+    return lead + mapped.join(sep) + trail;
+   }
   }
  }
 

@@ -3,7 +3,7 @@ import { api, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.
 import { formatApiError, getUiLang, t } from './i18n.js?v=84';
 import { autoDiscoverAndSyncLan, getPendingSyncConflicts } from './sync_manager.js?v=84';
 import { listDirectModels, listDirectProviders, buildAdhocSessionModel, getActiveDirectModel, hasConfiguredDirectModel, streamDirectChatTurn, DIRECT_BUILTIN_SKILLS, loadLocalLearnRules, saveLocalLearnRules, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
-import { MATH_META, CHEV_SVG, esc, toast, playSoundCue, openPopover, closePopover, openModal, mountEpicycleSpinner, renderStatusMark } from './ui.js?v=84';
+import { MATH_META, CHEV_SVG, esc, qsAttr, toast, playSoundCue, openPopover, closePopover, openModal, mountEpicycleSpinner, renderStatusMark } from './ui.js?v=84';
 import { renderMarkdown, renderInlineMath, hydrateInteractiveBlocks, extractThinkingSegments } from './markdown.js?v=84';
 import { DailyHomeController } from './daily_home.js?v=84';
 import { openGoalPlannerModal } from './onboarding_goals.js?v=84';
@@ -939,11 +939,11 @@ export class ChatController {
    const files = this.getSessionFiles(s);
    if (!files.length) return '';
    return `
-    <div class="sess-files-tree" data-files-for="${s.id}">
+    <div class="sess-files-tree" data-files-for="${esc(s.id)}">
      ${files
       .map(
        (f) => `
-       <button type="button" class="sess-file-row" data-sess-file="${esc(f.path || f.id)}" data-sid="${s.id}" title="点击查看或编辑会话文件：${esc(f.title)}">
+       <button type="button" class="sess-file-row" data-sess-file="${esc(f.path || f.id)}" data-sid="${esc(s.id)}" title="点击查看或编辑会话文件：${esc(f.title)}">
         <span class="sess-file-ico">${ICONS.file}</span>
         <span class="sess-file-name">${esc(f.title)}</span>
        </button>`
@@ -960,7 +960,7 @@ export class ChatController {
    const fileCount = this.getSessionFiles(s).length;
    return `
     <div class="sess-item-block">
-     <div class="sess-item ${isAct ? 'active' : ''} ${isSub ? 'sub' : ''} ${s.pinned ? 'is-pinned-row' : ''}" data-sid="${s.id}">
+     <div class="sess-item ${isAct ? 'active' : ''} ${isSub ? 'sub' : ''} ${s.pinned ? 'is-pinned-row' : ''}" data-sid="${esc(s.id)}">
       <span class="sess-sym" style="display:inline-grid;place-items:center" title="${esc(m.label)}">${iconHTML}</span>
       <span class="sess-title">${esc(s.title || '新对话')}</span>
       ${fileCount ? `<span class="sess-file-cnt mono" title="此会话下含 ${fileCount} 个关联文件">${fileCount}</span>` : ''}
@@ -979,7 +979,7 @@ export class ChatController {
    const m = MODE_MAP[s.mode] || MODE_MAP.chat;
    const fileCount = this.getSessionFiles(s).length;
    return `
-    <div class="sess-item sess-archived-row" data-sid="${s.id}" data-archived-row="1">
+    <div class="sess-item sess-archived-row" data-sid="${esc(s.id)}" data-archived-row="1">
      <span class="sess-sym" style="display:inline-grid;place-items:center" title="已归档 · ${esc(m.label)}">${ICONS.archive}</span>
      <span class="sess-title">${esc(s.title || '新对话')}${fileCount ? ` (${fileCount}文件)` : ''}</span>
      <span class="sess-acts is-arch-acts">
@@ -1243,28 +1243,28 @@ export class ChatController {
       this._sortSessionsInPlace();
       this._persistOfflineSessionsCache();
       this.renderSidebarSessions();
-      this.root.querySelectorAll(`[data-pane-sid="${oldId}"]`).forEach((el) => {
+      qsAttr(this.root, 'data-pane-sid', oldId).forEach((el) => {
        el.dataset.paneSid = created.id;
       });
-      this.root.querySelectorAll(`[data-send-btn="${oldId}"]`).forEach((el) => {
+      qsAttr(this.root, 'data-send-btn', oldId).forEach((el) => {
        el.dataset.sendBtn = created.id;
       });
-      this.root.querySelectorAll(`[data-effort-pill="${oldId}"]`).forEach((el) => {
+      qsAttr(this.root, 'data-effort-pill', oldId).forEach((el) => {
        el.dataset.effortPill = created.id;
       });
-      this.root.querySelectorAll(`[data-ctx-ring="${oldId}"]`).forEach((el) => {
+      qsAttr(this.root, 'data-ctx-ring', oldId).forEach((el) => {
        el.dataset.ctxRing = created.id;
       });
-      this.root.querySelectorAll(`[data-project-mode-banner="${oldId}"]`).forEach((el) => {
+      qsAttr(this.root, 'data-project-mode-banner', oldId).forEach((el) => {
        el.dataset.projectModeBanner = created.id;
       });
-      this.root.querySelectorAll(`[data-project-mode-toolbar="${oldId}"]`).forEach((el) => {
+      qsAttr(this.root, 'data-project-mode-toolbar', oldId).forEach((el) => {
        el.dataset.projectModeToolbar = created.id;
       });
-      this.root.querySelectorAll(`[data-proj-tier-badge="${oldId}"]`).forEach((el) => {
+      qsAttr(this.root, 'data-proj-tier-badge', oldId).forEach((el) => {
        el.dataset.projTierBadge = created.id;
       });
-      this.root.querySelectorAll(`[data-reset-proj-tier="${oldId}"]`).forEach((el) => {
+      qsAttr(this.root, 'data-reset-proj-tier', oldId).forEach((el) => {
        el.dataset.resetProjTier = created.id;
       });
      }
@@ -1673,10 +1673,10 @@ export class ChatController {
     if (!s) return '';
     const m = MODE_MAP[s.mode] || MODE_MAP.chat;
     const on = tid === this.activeSid || tid === this.splitSid;
-    return `<div class="sess-tab ${on ? 'active' : ''}" data-tab-sid="${tid}" title="双击可重命名会话">
+    return `<div class="sess-tab ${on ? 'active' : ''}" data-tab-sid="${esc(tid)}" title="双击可重命名会话">
      <span style="display:inline-grid;place-items:center;color:var(--accent)">${m.icon || m.sym}</span>
      <span class="t-name">${esc(s.title || '新对话')}</span>
-     ${this.openTabs.length > 1 ? `<button type="button" class="t-close" data-close-tab="${tid}" title="关闭标签">✕</button>` : ''}
+     ${this.openTabs.length > 1 ? `<button type="button" class="t-close" data-close-tab="${esc(tid)}" title="关闭标签" aria-label="关闭标签">✕</button>` : ''}
     </div>`;
    })
    .join('');
@@ -1706,10 +1706,10 @@ export class ChatController {
   chatEl.innerHTML = `
    <div class="session-tabs-bar">
     <div class="chat-tabs-row">
-     <button type="button" class="icon-btn mobile-bar" id="btnMobileSb" title="打开对话列表">
+     <button type="button" class="icon-btn mobile-bar" id="btnMobileSb" title="打开对话列表" aria-label="打开对话列表">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
      </button>
-     <button type="button" class="icon-btn kw-expand-sb-btn hide-on-mobile" id="btnChatExpandSb" title="展开对话侧栏 (Ctrl+B)">
+     <button type="button" class="icon-btn kw-expand-sb-btn hide-on-mobile" id="btnChatExpandSb" title="展开对话侧栏 (Ctrl+B)" aria-label="展开对话侧栏">
       ${ICONS.sidebarToggle}
      </button>
      <button type="button" class="btn sm morph-back-btn" id="btnBackToDaily" title="回到今日">
@@ -1722,7 +1722,7 @@ export class ChatController {
         ? `<button type="button" class="btn sm ghost chat-tabs-overflow-btn" id="btnTabOverflow" title="查看已打开的对话 (${this.openTabs.length})"><span class="mono">${this.openTabs.length}</span>${CHEV_SVG}</button>`
         : ''
       }
-      <button type="button" class="icon-btn" id="btnTabAdd" title="${isMob ? '新开一轮对话' : '新建会话标签'}" style="width:28px;height:28px">${ICONS.plus}</button>
+      <button type="button" class="icon-btn" id="btnTabAdd" title="${isMob ? '新开一轮对话' : '新建会话标签'}" aria-label="${isMob ? '新开一轮对话' : '新建会话标签'}" style="width:28px;height:28px">${ICONS.plus}</button>
      </div>
     </div>
     <button type="button" class="btn sm kw-conflict-badge" id="btnTopSyncConflicts" style="${conflictCnt ? '' : 'display:none'}" title="有待处理的同步冲突">${ICONS.alert}<span>${conflictCnt} ${isMob ? '处冲突' : '组冲突'}</span></button>
@@ -2049,38 +2049,38 @@ export class ChatController {
       <button type="button" class="btn sm ghost" data-quick="这部分掌握了，请讲深一点或展开拓展应用">深入展开</button>
       <button type="button" class="btn sm ghost" data-quick="/出题 当前概念">随堂一题</button>`
     : s.mode === 'feynman'
-    ? `<button type="button" class="btn sm accent" data-open-feynman-oral="${sid}" title="语音或文字复述并对照原笔记做三栏体检">口语复述体检</button>
+    ? `<button type="button" class="btn sm accent" data-open-feynman-oral="${esc(sid)}" title="语音或文字复述并对照原笔记做三栏体检">口语复述体检</button>
       <button type="button" class="btn sm ghost" data-quick="我讲完了，请给我费曼自测评估与漏洞指出">生成评估</button>`
     : s.mode === 'quiz'
     ? `<button type="button" class="btn sm ghost" data-quick="请围绕当前知识点再出一道变式题并附完整解析">再来一题</button>`
     : `<button type="button" class="btn sm ghost hide-on-mobile" data-subagent="solver" title="开启独立子会话完成复杂推导，不打乱当前主线">${ICONS.branch}<span>解题分支</span></button>`;
 
   return `
-   <div class="chat-pane ${isFocused ? 'focused-pane' : ''}" data-pane-sid="${sid}" data-slot="${slotIdx}">
+   <div class="chat-pane ${isFocused ? 'focused-pane' : ''}" data-pane-sid="${esc(sid)}" data-slot="${slotIdx}">
     ${
      this.splitSid
       ? `<header class="chat-header" style="min-height:36px;padding:4px 12px">
          <span class="chip ${isFocused ? 'accent' : ''}">${slotIdx === 0 ? '主栏' : '对照栏'}</span>
-         <span class="chat-title-edit" data-edit-title="${sid}" title="点击重命名会话">${esc(s.title || '新对话')}</span>
+         <span class="chat-title-edit" data-edit-title="${esc(sid)}" title="点击重命名会话">${esc(s.title || '新对话')}</span>
          <div style="margin-left:auto;display:flex;align-items:center;gap:4px">
           <button type="button" class="btn sm ghost" data-switch-split-pane="${slotIdx}" title="切换此栏显示的会话"><span>切换会话</span>${CHEV_SVG}</button>
-          <button type="button" class="btn sm ghost" data-fork-here="${sid}" title="从当前会话分叉">${ICONS.branch}<span>分叉</span></button>
-          <button type="button" class="btn sm ghost" data-end-summarize="${sid}" title="把这段对话整理并存成 Markdown 笔记">存成笔记</button>
+          <button type="button" class="btn sm ghost" data-fork-here="${esc(sid)}" title="从当前会话分叉">${ICONS.branch}<span>分叉</span></button>
+          <button type="button" class="btn sm ghost" data-end-summarize="${esc(sid)}" title="把这段对话整理并存成 Markdown 笔记">存成笔记</button>
          </div>
         </header>`
       : ''
     }
     ${
      this.getSessionFiles(s).length
-      ? `<div class="chat-sess-files-bar" data-pane-files="${sid}">
+      ? `<div class="chat-sess-files-bar" data-pane-files="${esc(sid)}">
           <span class="chat-sess-files-lbl">本会话文件</span>
           <div class="chat-sess-files-list">
            ${this.getSessionFiles(s)
             .map(
-             (f) => `<button type="button" class="chat-sess-file-chip" data-open-sess-file="${esc(f.path || f.id)}" data-sid="${sid}" title="点击查看或编辑：${esc(f.title)}">${ICONS.file}<span>${esc(f.title)}</span></button>`
+             (f) => `<button type="button" class="chat-sess-file-chip" data-open-sess-file="${esc(f.path || f.id)}" data-sid="${esc(sid)}" title="点击查看或编辑：${esc(f.title)}">${ICONS.file}<span>${esc(f.title)}</span></button>`
             )
             .join('')}
-           <button type="button" class="chat-sess-file-add" data-new-sess-file="${sid}" title="继续在此会话下新建文件">+ 新建文件</button>
+           <button type="button" class="chat-sess-file-add" data-new-sess-file="${esc(sid)}" title="继续在此会话下新建文件">+ 新建文件</button>
           </div>
          </div>`
       : ''
@@ -2088,13 +2088,13 @@ export class ChatController {
 
     ${
      Array.isArray(s.meta?.draft_refs) && s.meta.draft_refs.length
-      ? `<div class="chat-draft-index-bar" data-draft-index-bar="${sid}">
+      ? `<div class="chat-draft-index-bar" data-draft-index-bar="${esc(sid)}">
           <span class="chat-draft-index-lbl">草稿箱索引</span>
           <div class="chat-draft-index-list">
            ${s.meta.draft_refs
             .slice(0, 6)
             .map(
-             (dr) => `<button type="button" class="chat-draft-chip" data-open-draft-ref="${esc(dr.id)}" data-draft-sid="${sid}" data-draft-status="${esc(dr.status || 'pending')}" data-note-path="${esc(dr.note_path || '')}" title="${dr.status === 'accepted' ? `点击打开已入库笔记：${esc(dr.title)}` : `点击审阅草稿：${esc(dr.title)}`}">
+             (dr) => `<button type="button" class="chat-draft-chip" data-open-draft-ref="${esc(dr.id)}" data-draft-sid="${esc(sid)}" data-draft-status="${esc(dr.status || 'pending')}" data-note-path="${esc(dr.note_path || '')}" title="${dr.status === 'accepted' ? `点击打开已入库笔记：${esc(dr.title)}` : `点击审阅草稿：${esc(dr.title)}`}">
               <span class="kw-draft-dot is-${esc(dr.status || 'pending')}"></span>
               <span class="chat-draft-chip-title">${esc(dr.title || '笔记草稿')}</span>
               <span class="chat-draft-chip-state">${dr.status === 'accepted' ? '已入库' : '待确认'}</span>
@@ -2109,7 +2109,7 @@ export class ChatController {
 
     ${
      s.meta?.prereq_mode
-      ? `<div class="chat-prereq-bar" data-prereq-bar="${sid}">
+      ? `<div class="chat-prereq-bar" data-prereq-bar="${esc(sid)}">
           <span class="chat-prereq-badge">前置巩固</span>
           <span class="chat-clarify-txt">正在补齐前置：${esc(s.meta.prereq_missing || s.topic || '基础概念')}${s.meta.return_topic ? `（补稳后接回 ${esc(s.meta.return_topic)}）` : ''}</span>
           ${
@@ -2123,10 +2123,10 @@ export class ChatController {
 
     ${
      s.meta?.logic_clarify_mode || s.settings?.logic_clarify_mode
-      ? `<div class="chat-clarify-bar" data-clarify-bar="${sid}">
+      ? `<div class="chat-clarify-bar" data-clarify-bar="${esc(sid)}">
           <span class="chat-clarify-badge">逻辑梳理会话</span>
           <span class="chat-clarify-txt">已承接精炼脉络，先和导师把因果与个人理解聊透，再一键沉淀为深度笔记</span>
-          <button type="button" class="btn sm primary" data-clarify-gen="${sid}">聊透了，立即生成深度笔记 →</button>
+          <button type="button" class="btn sm primary" data-clarify-gen="${esc(sid)}">聊透了，立即生成深度笔记 →</button>
          </div>`
       : ''
     }
@@ -2135,7 +2135,7 @@ export class ChatController {
      const hDigest = this._stripPlanSummaryMarker(s.meta?.branch_origin?.summary_digest || s.meta?.carried_summary || s.summary || '');
      if (!hDigest || (!s.meta?.compact_fork && !s.meta?.logic_clarify_mode)) return '';
      const savedHint = s.meta?.handoff_saved_chars ? ` · 已省约 ${Math.round(Number(s.meta.handoff_saved_chars) / 100) / 10}k 字冗长原文` : '';
-     return `<details class="chat-handoff-bar" data-handoff-bar="${sid}">
+     return `<details class="chat-handoff-bar" data-handoff-bar="${esc(sid)}">
        <summary><span class="chip">精炼承接摘要</span><span>已浓缩原会话核心脉络（点击展开查看${savedHint}）</span></summary>
        <div class="chat-handoff-body">${esc(hDigest)}</div>
       </details>`;
@@ -2267,8 +2267,8 @@ export class ChatController {
          </button>
          ${
           st.streaming
-           ? `<button type="button" class="btn sm danger" data-stop-run="${sid}">停止</button>`
-           : `<button type="button" class="btn primary composer-send-btn" data-send-btn="${sid}"><span>发送</span>${ICONS.send}</button>`
+           ? `<button type="button" class="btn sm danger" data-stop-run="${esc(sid)}">停止</button>`
+           : `<button type="button" class="btn primary composer-send-btn" data-send-btn="${esc(sid)}"><span>发送</span>${ICONS.send}</button>`
          }
         </div>
        </div>
@@ -2573,7 +2573,7 @@ export class ChatController {
   const m = this.computeContextMetrics(sid, inp?.value || '');
   const stateCls = `${m.hasCacheHit ? 'is-cached' : ''} ${m.pctRaw >= 85 ? 'is-high' : m.pctRaw >= 65 ? 'is-mid' : ''}`.trim();
   return `
-   <button type="button" class="ctx-usage-ring-btn ${stateCls}" id="ctx-ring-${slotIdx}" data-ctx-ring="${sid}" data-ctx-slot="${slotIdx}" aria-label="上下文与思考调节" title="上下文与思考调节 · 已用 ${m.usedTokens.toLocaleString()} / ${m.windowLimit.toLocaleString()} Tokens（点击查看缓存命中与滑块）">
+   <button type="button" class="ctx-usage-ring-btn ${stateCls}" id="ctx-ring-${slotIdx}" data-ctx-ring="${esc(sid)}" data-ctx-slot="${slotIdx}" aria-label="上下文与思考调节" title="上下文与思考调节 · 已用 ${m.usedTokens.toLocaleString()} / ${m.windowLimit.toLocaleString()} Tokens（点击查看缓存命中与滑块）">
     ${this.renderContextRingInnerHTML(m)}
    </button>
   `;
@@ -2835,17 +2835,17 @@ export class ChatController {
      ? `<div class="msg-file-list">${atts
        .map(
         (a, aIdx) =>
-         `<div class="msg-file-card file-copy-host" data-copy-text="${esc(a.text || '')}"><div class="msg-file-main"><span class="msg-file-ic">${ICONS.file}</span><div class="msg-file-info"><div class="msg-file-name" title="${esc(a.filename || '上传文件')}">${esc(a.filename || '上传文件')}</div><div class="msg-file-meta">${a.chars ? `${a.chars.toLocaleString()} 字` : `${Math.max(1, Math.round((a.size || 0) / 1024))} KB`}</div></div></div><div class="msg-file-acts">${a.text ? `<button type="button" class="btn sm ghost" data-prev-att="${m.id}:${aIdx}" data-att-idx="${aIdx}">查看</button>` : ''}${a.text ? `<button type="button" class="btn sm ghost copy-file-btn" data-copy-text="${esc(a.text)}">复制文件</button>` : ''}</div></div>`
+         `<div class="msg-file-card file-copy-host" data-copy-text="${esc(a.text || '')}"><div class="msg-file-main"><span class="msg-file-ic">${ICONS.file}</span><div class="msg-file-info"><div class="msg-file-name" title="${esc(a.filename || '上传文件')}">${esc(a.filename || '上传文件')}</div><div class="msg-file-meta">${a.chars ? `${a.chars.toLocaleString()} 字` : `${Math.max(1, Math.round((a.size || 0) / 1024))} KB`}</div></div></div><div class="msg-file-acts">${a.text ? `<button type="button" class="btn sm ghost" data-prev-att="${esc(m.id)}:${aIdx}" data-att-idx="${aIdx}">查看</button>` : ''}${a.text ? `<button type="button" class="btn sm ghost copy-file-btn" data-copy-text="${esc(a.text)}">复制文件</button>` : ''}</div></div>`
        )
        .join('')}</div>`
      : '';
     htmlParts.push(`
-     <div class="msg-row user" data-mid="${m.id}">
+     <div class="msg-row user" data-mid="${esc(m.id)}">
       <div class="msg-user-bubble">${imgsHTML}${cmd ? `<span class="msg-cmd-tag">${esc(cmd)}</span>` : ''}${renderInlineMath(m.content || '')}${attsHTML}</div>
       <div class="msg-hover-bar">
-       <button type="button" data-msg-act="edit" data-mid="${m.id}">编辑重发</button>
-       <button type="button" data-msg-act="fork" data-mid="${m.id}">从此分叉</button>
-       <button type="button" data-msg-act="copy" data-mid="${m.id}">复制文字</button>
+       <button type="button" data-msg-act="edit" data-mid="${esc(m.id)}">编辑重发</button>
+       <button type="button" data-msg-act="fork" data-mid="${esc(m.id)}">从此分叉</button>
+       <button type="button" data-msg-act="copy" data-mid="${esc(m.id)}">复制文字</button>
       </div>
      </div>
     `);
@@ -2955,7 +2955,7 @@ export class ChatController {
     ? `<div class="msg-draft-ref-row">${turnDraftRefs
        .map(
         (dr) =>
-         `<button type="button" class="msg-draft-ref-pill" data-open-draft-ref="${esc(dr.id)}" data-draft-sid="${sid}" data-draft-status="${esc(dr.status || 'pending')}" data-note-path="${esc(dr.note_path || '')}" title="点击直达草稿箱对应条目">${dr.status === 'accepted' ? `✓ 已入库：${esc(dr.title || '查看笔记')}` : `□ 草稿箱索引：${esc(dr.title || '点击审阅')} →`}</button>`
+         `<button type="button" class="msg-draft-ref-pill" data-open-draft-ref="${esc(dr.id)}" data-draft-sid="${esc(sid)}" data-draft-status="${esc(dr.status || 'pending')}" data-note-path="${esc(dr.note_path || '')}" title="点击直达草稿箱对应条目">${dr.status === 'accepted' ? `✓ 已入库：${esc(dr.title || '查看笔记')}` : `□ 草稿箱索引：${esc(dr.title || '点击审阅')} →`}</button>`
        )
        .join('')}<button type="button" class="msg-draft-ref-goto" data-goto-drafts-box="1">前往草稿箱</button></div>`
     : '';
@@ -3014,7 +3014,7 @@ export class ChatController {
     `;
    }
    htmlParts.push(`
-    <div class="msg-row ai" data-mid="${primaryMid}" data-turn-mids="${esc(turnMidsAttr)}">
+    <div class="msg-row ai" data-mid="${esc(primaryMid)}" data-turn-mids="${esc(turnMidsAttr)}">
      <div class="msg-ai-head">
       <span class="msg-ai-mark">${ICONS.navHome}</span>
       <span style="font-weight:500;color:var(--ink-2);cursor:pointer" data-edit-tutor-name="1" title="点击可自定义导师称呼">${esc(tutorTitle)}</span>
@@ -3022,18 +3022,18 @@ export class ChatController {
      </div>
      <div class="msg-ai-body prose">
       ${traceHTML}
-      <div class="msg-ai-answer" data-answer-mid="${primaryMid}">${answerHTML}</div>
+      <div class="msg-ai-answer" data-answer-mid="${esc(primaryMid)}">${answerHTML}</div>
       ${inlineCodeHTML}
       ${attrHTML}
       ${turnDraftRowHTML}
       ${undoRunHTML ? `<div class="msg-draft-ref-row">${undoRunHTML}</div>` : ''}
      </div>
      <div class="msg-hover-bar">
-      <button type="button" data-msg-act="copy" data-mid="${primaryMid}">复制解答</button>
-      <button type="button" data-msg-act="regen" data-mid="${primaryMid}">重新生成</button>
-      <button type="button" data-msg-act="save-note" data-mid="${primaryMid}" title="送入笔记草稿箱，可修改内容与知识脉络后再入库">存草稿箱</button>
-      <button type="button" data-msg-act="retell" data-mid="${primaryMid}" title="遮住原回答用自己的话讲一遍，AI 会把你讲的模型画出来并标红纠偏">复述检验</button>
-      <button type="button" data-msg-act="fork" data-mid="${primaryMid}">分叉探讨</button>
+      <button type="button" data-msg-act="copy" data-mid="${esc(primaryMid)}">复制解答</button>
+      <button type="button" data-msg-act="regen" data-mid="${esc(primaryMid)}">重新生成</button>
+      <button type="button" data-msg-act="save-note" data-mid="${esc(primaryMid)}" title="送入笔记草稿箱，可修改内容与知识脉络后再入库">存草稿箱</button>
+      <button type="button" data-msg-act="retell" data-mid="${esc(primaryMid)}" title="遮住原回答用自己的话讲一遍，AI 会把你讲的模型画出来并标红纠偏">复述检验</button>
+      <button type="button" data-msg-act="fork" data-mid="${esc(primaryMid)}">分叉探讨</button>
       ${st.context?.used_learning_bg !== false ? `<button type="button" class="msg-bg-hint" data-open-bg-mem="1" title="本次回答结合了结构化学习进度与偏好记忆，点击查看或管理">· 用了你的学习背景</button>` : ''}
      </div>
     </div>
@@ -3079,8 +3079,8 @@ export class ChatController {
     <div class="callout-box ${mn.kind === 'warn' ? 'warning' : ''}" style="margin:4px 0;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
      <div style="font-size:13px">${esc(mn.text)}</div>
      <div style="display:flex;gap:6px">
-      ${mn.retryable ? `<button type="button" class="btn sm" data-retry-mem="${sid}">重试原策略</button>` : ''}
-      <button type="button" class="btn sm ghost" data-dismiss-mem="${sid}">知道了</button>
+      ${mn.retryable ? `<button type="button" class="btn sm" data-retry-mem="${esc(sid)}">重试原策略</button>` : ''}
+      <button type="button" class="btn sm ghost" data-dismiss-mem="${esc(sid)}">知道了</button>
      </div>
     </div>
    `);
@@ -3858,12 +3858,12 @@ export class ChatController {
     it.kind === 'image'
      ? `<div class="att-thumb-item" title="${esc(it.filename)}">
         <img src="${esc(it.data_url)}" alt="${esc(it.filename)}">
-        <button type="button" class="att-remove-btn" data-rm-att="${idx}">×</button>
+        <button type="button" class="att-remove-btn" data-rm-att="${idx}" aria-label="移除附件">×</button>
        </div>`
      : `<div class="att-file-item" title="${esc(it.filename)}">
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500">${esc(it.filename)}</span>
         <span class="tiny">${it.chars || 0}字</span>
-        <button type="button" class="att-remove-btn" data-rm-att="${idx}">×</button>
+        <button type="button" class="att-remove-btn" data-rm-att="${idx}" aria-label="移除附件">×</button>
        </div>`
    )
    .join('');

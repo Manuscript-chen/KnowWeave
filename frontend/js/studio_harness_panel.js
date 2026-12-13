@@ -1698,7 +1698,7 @@ class _StudioHarnessPanel {
     api.get('/api/memory/lab/evals').catch(() => []),
    ]);
    const opts = strategies
-    .map((s) => `<option value="${s.id}">${esc(s.id.toUpperCase())} · ${esc(MEM_PLAIN_LABELS[s.id] || s.name)}</option>`)
+    .map((s) => `<option value="${esc(s.id)}">${esc(s.id.toUpperCase())} · ${esc(MEM_PLAIN_LABELS[s.id] || s.name)}</option>`)
     .join('');
    const latestEval = evals[0]?.result;
    const keepLabOpen = Boolean(this._memDevLabOpen);
@@ -1773,7 +1773,7 @@ class _StudioHarnessPanel {
         <div class="row-between" style="margin-bottom:10px">
          <b>实验基线记忆透视</b>
          <select class="input" id="inspMemSel" style="width:170px">
-          ${strategies.map((s) => `<option value="${s.id}" ${s.id === inspectStrat ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+          ${strategies.map((s) => `<option value="${esc(s.id)}" ${s.id === inspectStrat ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
          </select>
         </div>
         <div style="max-height:240px;overflow-y:auto" id="memLabItemsListBox">
@@ -2019,7 +2019,7 @@ class _StudioHarnessPanel {
          </div>
          <div class="tiny" style="margin:6px 0 12px;line-height:1.6">${esc(String(k.description || '自定义参考资料知识库').replace(/「([^」]+)」/g, '“$1”').replace(/[【】「」『』〔〕]/g, ''))}</div>
          <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn sm ${isFocused ? 'primary' : ''}" data-view-kb-docs="${k.id}" data-kb-name="${esc(k.name)}">查看资料列表</button>
+          <button type="button" class="btn sm ${isFocused ? 'primary' : ''}" data-view-kb-docs="${esc(k.id)}" data-kb-name="${esc(k.name)}">查看资料列表</button>
           <label class="btn sm" style="cursor:pointer">
            ${isOfflineMob ? '导入 MD/TXT' : '上传 PDF/DOCX/MD'}
            <input type="file" data-upload-kb="${esc(k.id)}" data-kb-name="${esc(k.name)}" ${isOfflineMob ? 'accept=".md,.markdown,.txt,.json,.csv,.py,.c,.cpp,.h,.js,.ts"' : ''} style="display:none">

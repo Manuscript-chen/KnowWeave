@@ -178,7 +178,7 @@ export class GraphController {
         </div>
        </div>
        <button type="button" class="btn sm primary" id="btnAddConcept" title="新建概念" aria-label="新建概念">${ICONS.plus}<span>概念</span></button>
-       <button type="button" class="icon-btn" id="btnGraphMoreMenu" title="易混辨析、资料同步与摘要重建">${ICONS.more}</button>
+       <button type="button" class="icon-btn" id="btnGraphMoreMenu" title="易混辨析、资料同步与摘要重建" aria-label="更多图谱操作">${ICONS.more}</button>
       </div>
       <div class="hidden" aria-hidden="true">
        <button type="button" id="btnFitGraph"></button>
@@ -208,9 +208,9 @@ export class GraphController {
     </div>
 
     <div class="graph-zoom-ctrl${this.viewMode === 'list' ? ' hidden' : ''}">
-     <button type="button" class="icon-btn" id="btnGraphZoomIn" title="放大">${ICONS.plus}</button>
-     <button type="button" class="icon-btn" id="btnGraphZoomOut" title="缩小"><svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M4.5 10h11"/></svg></button>
-     <button type="button" class="icon-btn" id="btnGraphZoomFit" title="适应视图">${ICONS.expandWin}</button>
+     <button type="button" class="icon-btn" id="btnGraphZoomIn" title="放大" aria-label="放大">${ICONS.plus}</button>
+     <button type="button" class="icon-btn" id="btnGraphZoomOut" title="缩小" aria-label="缩小"><svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M4.5 10h11"/></svg></button>
+     <button type="button" class="icon-btn" id="btnGraphZoomFit" title="适应视图" aria-label="适应视图">${ICONS.expandWin}</button>
     </div>
 
     <div class="graph-legend-box${this.viewMode === 'list' ? ' hidden' : ''}" id="graphLegendBox">
@@ -2926,7 +2926,7 @@ export class GraphController {
   try {
    res = await api.get(`/api/graph/concepts/${encodeURIComponent(node.id)}/source`);
   } catch (e) {
-   overlay.innerHTML = `<div class="gno-head"><b>${esc(node.name)}</b><button type="button" class="icon-btn" id="btnCloseGno">✕</button></div><div class="gno-body tiny">${esc(e.message || '读取失败')}</div>`;
+   overlay.innerHTML = `<div class="gno-head"><b>${esc(node.name)}</b><button type="button" class="icon-btn" id="btnCloseGno" aria-label="关闭叠览窗">✕</button></div><div class="gno-body tiny">${esc(e.message || '读取失败')}</div>`;
    overlay.querySelector('#btnCloseGno')?.addEventListener('click', () => { overlay.classList.add('hidden'); });
    return;
   }
@@ -2991,7 +2991,7 @@ export class GraphController {
        ? `<button type="button" class="btn sm ghost" id="btnGnoSaveKbToNote">转存为笔记</button>`
        : ''
      }
-     <button type="button" class="icon-btn" id="btnCloseGno" title="关闭叠览窗" style="width:26px;height:26px">✕</button>
+     <button type="button" class="icon-btn" id="btnCloseGno" title="关闭叠览窗" aria-label="关闭叠览窗" style="width:26px;height:26px">✕</button>
     </div>
    </div>
    <div class="gno-body">${bodyHTML}</div>

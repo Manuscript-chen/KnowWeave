@@ -7,6 +7,7 @@ using System.IO;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -33,7 +34,26 @@ namespace KnowWeaveLauncher
         public bool DevTools = false;
         public bool SingleInstance = true;
         public bool ManageBackend = true;
+        public bool AllowLan = false;
         public string ProfileSuffix = "";
+
+        private static readonly Regex ProfilePattern = new Regex("^[A-Za-z0-9_-]{1,32}$", RegexOptions.Compiled);
+
+        public static string SanitizeProfileSuffix(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string clean = raw.Trim();
+            return ProfilePattern.IsMatch(clean) ? clean : "";
+        }
+
+        public static bool IsAllowedExternalUrl(string uriStr)
+        {
+            if (string.IsNullOrWhiteSpace(uriStr)) return false;
+            Uri u;
+            if (!Uri.TryCreate(uriStr.Trim(), UriKind.Absolute, out u)) return false;
+            if (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps) return false;
+            return !string.IsNullOrWhiteSpace(u.Host);
+        }
     }
 
     internal sealed class WindowStateStore
@@ -584,6 +604,7 @@ namespace KnowWeaveLauncher
             string baseUrl,
             int port,
             bool allowStart,
+            bool allowLan,
             out Process ownedProc,
             out IntPtr jobHandle,
             out string errorMessage)
@@ -612,11 +633,12 @@ namespace KnowWeaveLauncher
                 return false;
             }
 
+            string bindHost = allowLan ? "0.0.0.0" : "127.0.0.1";
             jobHandle = NativeWin32.CreateKillOnCloseJob();
             var psi = new ProcessStartInfo
             {
                 FileName = pyExe,
-                Arguments = "-m uvicorn app.main:app --app-dir \"" + backendDir + "\" --host 0.0.0.0 --port " + port +
+                Arguments = "-m uvicorn app.main:app --app-dir \"" + backendDir + "\" --host " + bindHost + " --port " + port +
                             " --no-access-log --log-level warning",
                 WorkingDirectory = rootDir,
                 UseShellExecute = false,
@@ -1198,9 +1220,10 @@ namespace KnowWeaveLauncher
                 ? ("http://127.0.0.1:" + opts.Port)
                 : opts.ExplicitUrl.TrimEnd('/');
 
+            string safeProfile = ShellOptions.SanitizeProfileSuffix(opts.ProfileSuffix);
             string localBase = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "KnowWeaveDesktopShell" + (string.IsNullOrEmpty(opts.ProfileSuffix) ? "" : ("_" + opts.ProfileSuffix)));
+                "KnowWeaveDesktopShell" + (string.IsNullOrEmpty(safeProfile) ? "" : ("_" + safeProfile)));
             Directory.CreateDirectory(localBase);
             _stateFile = Path.Combine(localBase, "window_state.json");
             _userDataDir = Path.Combine(localBase, "WebView2Data");
@@ -1414,7 +1437,7 @@ namespace KnowWeaveLauncher
                 bool ok = await Task.Run(() =>
                 {
                     return BackendManager.EnsureRunning(
-                        _rootDir, _baseUrl, _opts.Port, _opts.ManageBackend,
+                        _rootDir, _baseUrl, _opts.Port, _opts.ManageBackend, _opts.AllowLan,
                         out startedProc, out startedJob, out err);
                 });
 
@@ -1551,12 +1574,29 @@ namespace KnowWeaveLauncher
             }
         }
 
+        private static bool IsLoopbackHost(string host)
+        {
+            return string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "::1", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool IsTrustedMessageOrigin(string sourceUri)
+        {
+            if (string.IsNullOrWhiteSpace(sourceUri)) return false;
+            Uri src, expected;
+            if (!Uri.TryCreate(sourceUri, UriKind.Absolute, out src)) return false;
+            if (!Uri.TryCreate(_baseUrl, UriKind.Absolute, out expected)) return false;
+            if (!string.Equals(src.Scheme, expected.Scheme, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!IsLoopbackHost(src.Host)) return false;
+            return src.Port == expected.Port;
+        }
+
         private bool IsLocalAppUri(string uriStr)
         {
             if (string.IsNullOrWhiteSpace(uriStr)) return true;
             if (uriStr.StartsWith("about:", StringComparison.OrdinalIgnoreCase) ||
-                uriStr.StartsWith("blob:", StringComparison.OrdinalIgnoreCase) ||
-                uriStr.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                uriStr.StartsWith("blob:", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -1567,22 +1607,22 @@ namespace KnowWeaveLauncher
             {
                 return false;
             }
-            return string.Equals(u.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(u.Host, "localhost", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(u.Host, "::1", StringComparison.OrdinalIgnoreCase);
+            if (!IsLoopbackHost(u.Host)) return false;
+            Uri expected;
+            if (Uri.TryCreate(_baseUrl, UriKind.Absolute, out expected) && u.Port != expected.Port)
+            {
+                return false;
+            }
+            return true;
         }
 
         private static void OpenInDefaultBrowser(string uriStr)
         {
-            if (string.IsNullOrWhiteSpace(uriStr)) return;
+            if (!ShellOptions.IsAllowedExternalUrl(uriStr)) return;
             try
             {
-                Uri u;
-                if (Uri.TryCreate(uriStr, UriKind.Absolute, out u) &&
-                    (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps))
-                {
-                    Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true });
-                }
+                Uri u = new Uri(uriStr.Trim(), UriKind.Absolute);
+                Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true });
             }
             catch { }
         }
@@ -1637,6 +1677,7 @@ namespace KnowWeaveLauncher
         {
             try
             {
+                if (e == null || !IsTrustedMessageOrigin(e.Source)) return;
                 string raw = e.WebMessageAsJson;
                 if (string.IsNullOrWhiteSpace(raw)) return;
                 var js = new JavaScriptSerializer();
@@ -1804,12 +1845,33 @@ namespace KnowWeaveLauncher
     {
         private static Mutex _mutex;
         private static EventWaitHandle _ack;
+        private static string _pidFile;
+
+        private static string PidFileForPort(int port)
+        {
+            return Path.Combine(ShellLog.Dir, "instance_" + port + ".pid");
+        }
+
+        private static void RecordOwnerPid(int port)
+        {
+            try
+            {
+                Directory.CreateDirectory(ShellLog.Dir);
+                _pidFile = PidFileForPort(port);
+                File.WriteAllText(_pidFile, Process.GetCurrentProcess().Id.ToString());
+            }
+            catch { }
+        }
 
         public static bool Acquire(int port, uint activateMsg)
         {
             _ack = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\KnowWeaveDesktopShell_Ack_v3_" + port);
             _mutex = new Mutex(false, @"Local\KnowWeaveDesktopShell_v2_" + port);
-            if (TryOwn(0)) return true;
+            if (TryOwn(0))
+            {
+                RecordOwnerPid(port);
+                return true;
+            }
 
             // 已有实例：反复广播激活消息（对方可能刚启动、窗口尚未创建），最多等待约 4 秒应答
             _ack.Reset();
@@ -1821,12 +1883,20 @@ namespace KnowWeaveLauncher
                     ShellLog.Write("另一个实例已应答激活请求，本进程退出。");
                     return false;
                 }
-                if (TryOwn(0)) return true; // 对方恰好退出
+                if (TryOwn(0))
+                {
+                    RecordOwnerPid(port);
+                    return true; // 对方恰好退出
+                }
             }
 
-            ShellLog.Write("检测到无响应的旧实例，正在结束并接管。");
-            KillOtherInstances();
-            if (TryOwn(5000)) return true;
+            ShellLog.Write("检测到端口 " + port + " 上存在无响应的旧实例，正在定向结束并接管。");
+            KillOtherInstances(port);
+            if (TryOwn(5000))
+            {
+                RecordOwnerPid(port);
+                return true;
+            }
 
             MessageBox.Show(
                 "已有一个「知络 KnowWeave」进程在后台运行且无法自动结束。\n请在任务管理器中结束「知络 KnowWeave.exe」后重新打开。",
@@ -1840,23 +1910,33 @@ namespace KnowWeaveLauncher
             catch (AbandonedMutexException) { return true; }
         }
 
-        private static void KillOtherInstances()
+        private static void KillOtherInstances(int port)
         {
-            var self = Process.GetCurrentProcess();
-            foreach (var p in Process.GetProcessesByName(self.ProcessName))
+            // 仅定向清理同端口 PID 文件记录且无可见窗口的僵尸进程，绝不误杀绑定在其他端口的健康实例
+            string pf = PidFileForPort(port);
+            if (!File.Exists(pf)) return;
+            int targetPid;
+            try
             {
-                try
-                {
-                    if (p.Id == self.Id) continue;
-                    // 只清理没有可见主窗口的残留进程，避免误杀用 --port 在其他端口正常运行的实例
-                    if (p.MainWindowHandle != IntPtr.Zero) continue;
-                    p.Kill();
-                    p.WaitForExit(3000);
-                    ShellLog.Write("已结束旧实例 PID=" + p.Id);
-                }
-                catch (Exception ex) { ShellLog.Write("结束旧实例失败: " + ex.Message); }
-                finally { p.Dispose(); }
+                if (!int.TryParse((File.ReadAllText(pf) ?? "").Trim(), out targetPid) || targetPid <= 0)
+                    return;
             }
+            catch { return; }
+
+            var self = Process.GetCurrentProcess();
+            if (targetPid == self.Id) return;
+            Process p = null;
+            try
+            {
+                p = Process.GetProcessById(targetPid);
+                if (!string.Equals(p.ProcessName, self.ProcessName, StringComparison.OrdinalIgnoreCase)) return;
+                if (p.MainWindowHandle != IntPtr.Zero) return;
+                p.Kill();
+                p.WaitForExit(3000);
+                ShellLog.Write("已结束端口 " + port + " 的无响应旧实例 PID=" + p.Id);
+            }
+            catch (Exception ex) { ShellLog.Write("结束旧实例失败: " + ex.Message); }
+            finally { if (p != null) try { p.Dispose(); } catch { } }
         }
 
         /// <summary>主实例收到激活消息时调用，告知新启动的进程「我还活着」。</summary>
@@ -1867,6 +1947,16 @@ namespace KnowWeaveLauncher
 
         public static void Release()
         {
+            try
+            {
+                if (!string.IsNullOrEmpty(_pidFile) && File.Exists(_pidFile))
+                {
+                    string cur = (File.ReadAllText(_pidFile) ?? "").Trim();
+                    if (cur == Process.GetCurrentProcess().Id.ToString()) File.Delete(_pidFile);
+                }
+            }
+            catch { }
+            _pidFile = null;
             try { if (_mutex != null) _mutex.ReleaseMutex(); } catch { }
             try { if (_mutex != null) _mutex.Dispose(); } catch { }
             try { if (_ack != null) _ack.Dispose(); } catch { }
@@ -1951,7 +2041,9 @@ namespace KnowWeaveLauncher
 
         private void OpenBrowser()
         {
-            try { Process.Start(new ProcessStartInfo(_url + "/") { UseShellExecute = true }); } catch { }
+            string target = _url + "/";
+            if (!ShellOptions.IsAllowedExternalUrl(target)) return;
+            try { Process.Start(new ProcessStartInfo(new Uri(target, UriKind.Absolute).AbsoluteUri) { UseShellExecute = true }); } catch { }
         }
 
         protected override void ExitThreadCore()
@@ -2027,14 +2119,18 @@ namespace KnowWeaveLauncher
                     Process ownedProc;
                     IntPtr jobHandle;
                     string err;
-                    if (!BackendManager.EnsureRunning(rootDir, baseUrl, opts.Port, opts.ManageBackend, out ownedProc, out jobHandle, out err))
+                    if (!BackendManager.EnsureRunning(rootDir, baseUrl, opts.Port, opts.ManageBackend, opts.AllowLan, out ownedProc, out jobHandle, out err))
                     {
                         MessageBox.Show(err ?? "无法启动本地后端服务。", "知络 KnowWeave", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
                     try
                     {
-                        Process.Start(new ProcessStartInfo(baseUrl + "/") { UseShellExecute = true });
+                        string target = baseUrl + "/";
+                        if (ShellOptions.IsAllowedExternalUrl(target))
+                        {
+                            Process.Start(new ProcessStartInfo(new Uri(target, UriKind.Absolute).AbsoluteUri) { UseShellExecute = true });
+                        }
                     }
                     catch { }
                     if (ownedProc != null)
@@ -2059,6 +2155,11 @@ namespace KnowWeaveLauncher
             {
                 opts.DevTools = true;
             }
+            string envLan = Environment.GetEnvironmentVariable("KW_LAN");
+            if (envLan == "1" || string.Equals(envLan, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                opts.AllowLan = true;
+            }
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -2066,6 +2167,10 @@ namespace KnowWeaveLauncher
                 if (a == "--devtools" || a == "--debug")
                 {
                     opts.DevTools = true;
+                }
+                else if (a == "--lan")
+                {
+                    opts.AllowLan = true;
                 }
                 else if (a == "--no-single-instance" || a == "--new-window")
                 {
@@ -2082,11 +2187,15 @@ namespace KnowWeaveLauncher
                 }
                 else if (a == "--url" && i + 1 < args.Length)
                 {
-                    opts.ExplicitUrl = args[++i];
+                    string candidate = args[++i];
+                    if (ShellOptions.IsAllowedExternalUrl(candidate))
+                    {
+                        opts.ExplicitUrl = candidate.Trim();
+                    }
                 }
                 else if (a == "--profile" && i + 1 < args.Length)
                 {
-                    opts.ProfileSuffix = args[++i];
+                    opts.ProfileSuffix = ShellOptions.SanitizeProfileSuffix(args[++i]);
                 }
             }
             return opts;

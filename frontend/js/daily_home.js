@@ -813,10 +813,10 @@ export class DailyHomeController {
   const isMob = isNativeMobileShell() || (typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860);
   container.innerHTML = `
    <div class="daily-topbar">
-    <button type="button" class="icon-btn mobile-bar" id="btnDailyMobileSb" title="打开对话列表">
+    <button type="button" class="icon-btn mobile-bar" id="btnDailyMobileSb" title="打开对话列表" aria-label="打开对话列表">
      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
     </button>
-    <button type="button" class="icon-btn kw-expand-sb-btn hide-on-mobile" id="btnDailyExpandSb" title="展开对话侧栏 (Ctrl+B)">
+    <button type="button" class="icon-btn kw-expand-sb-btn hide-on-mobile" id="btnDailyExpandSb" title="展开对话侧栏 (Ctrl+B)" aria-label="展开对话侧栏">
      ${ICONS.sidebarToggle}
     </button>
     <div class="daily-crumb">
@@ -2297,25 +2297,6 @@ export class DailyHomeController {
    this.app.switchView('studio', 'sync', null, { fast: true });
   });
 
-  // P1-1 今日统一队列：展开/收起横条、筛选、点行即学、笔记快捷 +1/+3/+7/已掌握
-  container.querySelector('#btnToggleTqDrawer')?.addEventListener('click', () => {
-   this._tqExpanded = !this._tqExpanded;
-   this.renderInto(container);
-  });
-
-  container.querySelector('#btnToggleHomeMore')?.addEventListener('click', () => {
-   this._insightsOpen = !this._insightsOpen;
-   this.renderInto(container);
-  });
-
-  container.querySelector('#tqFilterSeg')?.addEventListener('click', (e) => {
-   const b = e.target.closest('[data-tqf]');
-   if (!b) return;
-   this._tqFilter = b.dataset.tqf;
-   this._tqExpanded = true;
-   this.renderInto(container);
-  });
-
   container.querySelector('#btnHomeRotateRecs')?.addEventListener('click', () => {
    const prevOff = this.chat.starterOffset || 0;
    const recsCnt = (this.data?.concepts || []).filter((c) => c.kind !== 'idea' && c.status !== 'mastered').length + (this.data?.recs || []).length;
@@ -2533,10 +2514,6 @@ export class DailyHomeController {
    this.chat.setHomeMode('chat', e);
   });
 
-  container.querySelector('#btnDailyNewChat')?.addEventListener('click', (e) => {
-   this.chat.createNewSession('chat', '', '', getOriginFromEvent(e));
-  });
-
   container.querySelector('#btnHeroModelHint')?.addEventListener('click', () => {
    this.app.switchView('studio', 'models');
   });
@@ -2618,18 +2595,6 @@ export class DailyHomeController {
    } catch (e) {
     toast(e.message || '编排失败', '✕');
    }
-  });
-
-  const runAiGenFlash = () => this._triggerAiGenFlashCards(refreshAll);
-  container.querySelector('#btnAiGenFlash')?.addEventListener('click', runAiGenFlash);
-  container.querySelector('#btnEmptyAiFlash')?.addEventListener('click', runAiGenFlash);
-  container.querySelector('#btnAiQuizReview')?.addEventListener('click', (e) => {
-   this.chat.createNewSession(
-    'quiz',
-    '请结合我最近正在学习的方向和薄弱点，一次出一道核心概念复习题考考我，等我作答后再给解析。',
-    'AI 抽背复习',
-    getOriginFromEvent(e)
-   );
   });
 
   container.querySelector('#btnAiDiagnoseGaps')?.addEventListener('click', async () => {
@@ -2993,9 +2958,6 @@ export class DailyHomeController {
    this.app.switchView('graph', null, getOriginFromEvent(e));
   });
   container.querySelector('#btnHeroOpenGraph')?.addEventListener('click', (e) => {
-   this.app.switchView('graph', null, getOriginFromEvent(e));
-  });
-  container.querySelector('#btnTqOpenGraph')?.addEventListener('click', (e) => {
    this.app.switchView('graph', null, getOriginFromEvent(e));
   });
   container.querySelectorAll('[data-path-concept], [data-gap-tutor]').forEach((el) => {

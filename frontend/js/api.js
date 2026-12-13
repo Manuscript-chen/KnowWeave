@@ -504,19 +504,6 @@ function synthesizeOfflineFallback(method, path) {
         ? memories
         : { active: 'v6', items: memories, strategies: [] };
     }
-    if (pathname === '/api/daily') {
-      return {
-        offline_mode: true,
-        profile: learn.profile || { name: '学习者', daily_minutes: 45 },
-        goals: Array.isArray(learn.goals) ? learn.goals : [],
-        due_cards_count: Array.isArray(learn.cards) ? learn.cards.length : 0,
-        wrong_count: Array.isArray(learn.wrong_book) ? learn.wrong_book.length : 0,
-        notes_count: userNotes.length,
-        kb_docs_count: kbDocs.length,
-        recent_notes: userNotes.slice(0, 6).map((n) => ({ path: n.path, title: n.title || n.path, updated: n.updated })),
-        plan: learn.plan || { total_minutes: learn.profile?.daily_minutes || 45, blocks: [] },
-      };
-    }
   }
 
   if (pathname === '/api/harness/plugins') {

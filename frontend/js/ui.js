@@ -192,7 +192,32 @@ export const esc = (s) =>
   .replace(/&/g, '&amp;')
   .replace(/</g, '&lt;')
   .replace(/>/g, '&gt;')
-  .replace(/"/g, '&quot;');
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+
+export function safeHttpUrl(raw) {
+ const s = String(raw ?? '').trim();
+ if (!s) return '';
+ try {
+  const u = new URL(s);
+  if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+  return '';
+ } catch {
+  return '';
+ }
+}
+
+export function qsAttr(root, attr, val) {
+ if (!root || !attr) return [];
+ const safeAttr = String(attr).replace(/[^A-Za-z0-9_-]/g, '');
+ if (!safeAttr) return [];
+ const strVal = String(val ?? '');
+ const escaped =
+  typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+   ? CSS.escape(strVal)
+   : strVal.replace(/["\\]/g, '\\$&');
+ return Array.from(root.querySelectorAll(`[${safeAttr}="${escaped}"]`));
+}
 
 export function stripThinkingText(raw) {
  let s = String(raw ?? '');
@@ -858,7 +883,17 @@ export function closeAllModals() {
  }
 }
 
+export function dismissFloatingPopovers() {
+ try {
+  closePopover({ restoreFocus: false });
+ } catch {}
+ if (typeof document === 'undefined') return;
+ document.querySelectorAll('.kw-sel-bar, .ldag-sel-floating, .ctx-usage-popover').forEach((el) => el.remove());
+ document.querySelectorAll('.kw-note-ac-menu').forEach((el) => el.classList.add('hidden'));
+}
+
 export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount, onClose = null, originEl = null }) {
+ dismissFloatingPopovers();
  _ensureOverlayKeyListener();
  const seq = ++_modalSeq;
  const baseRoot = document.getElementById('modalRoot');

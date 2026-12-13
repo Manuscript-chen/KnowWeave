@@ -6,7 +6,7 @@
  */
 import { api, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { t, translateUiString } from './i18n.js?v=84';
-import { esc, toast, openModal, enhanceSelects } from './ui.js?v=84';
+import { esc, safeHttpUrl, toast, openModal, enhanceSelects } from './ui.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { renderMarkdown, renderInlineMath } from './markdown.js?v=84';
 
@@ -139,9 +139,9 @@ export class StoreController {
    .kw-mini-store-quickbar .btn {
      flex: 0 0 auto;
      white-space: nowrap;
-     height: 26px;
+     height: 28px;
      padding: 0 8px;
-     font-size: 11.5px;
+     font-size: 12.5px;
    }
    .kw-mini-store-panel .kw-mini-store-toolbar .kw-store-tabs {
      width: 100%;
@@ -155,7 +155,7 @@ export class StoreController {
    .kw-mini-store-panel .kw-mini-store-toolbar .kw-store-tabs > button {
      min-width: 0;
      padding: 5px 2px;
-     font-size: 11.5px;
+     font-size: 12.5px;
      line-height: 1.25;
      white-space: nowrap;
      overflow: hidden;
@@ -207,7 +207,7 @@ export class StoreController {
      .kw-mini-store-panel .kw-mini-store-toolbar .kw-store-tabs > button {
        flex: none;
        padding: 5px 1px;
-       font-size: 11px;
+       font-size: 12px;
        white-space: nowrap;
      }
    }
@@ -797,7 +797,12 @@ export class StoreController {
     <div style="display:flex;gap:6px;align-items:center;margin-left:auto;flex-wrap:wrap">
      ${
       isLink
-       ? `<a class="btn sm primary" href="${esc(it.source_url || '#')}" target="_blank" rel="noopener noreferrer">${esc(t('btn.visit_site'))}</a>`
+       ? (() => {
+          const safeUrl = safeHttpUrl(it.source_url);
+          return safeUrl
+           ? `<a class="btn sm primary" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('btn.visit_site'))}</a>`
+           : `<button type="button" class="btn sm ghost" disabled>${esc(t('btn.visit_site'))}</button>`;
+         })()
        : hasValidInstall
        ? `<button type="button" class="btn sm" data-jump-target="${esc(it.id)}" data-target-type="${esc(it.installed_info?.target_type || (isQuiz ? 'question_set' : 'kb'))}" data-target-id="${esc(it.installed_info?.target_id || '')}">${esc(t('btn.use_now'))}</button>
           <button type="button" class="btn sm ghost" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? '同步中…' : esc(t('btn.sync_pack'))}</button>
@@ -1092,7 +1097,12 @@ export class StoreController {
      <div class="kw-ms-acts">
       ${
        isLink
-        ? `<a class="btn sm primary" href="${esc(it.source_url || '#')}" target="_blank" rel="noopener noreferrer">前往原站 ↗</a>`
+        ? (() => {
+           const safeUrl = safeHttpUrl(it.source_url);
+           return safeUrl
+            ? `<a class="btn sm primary" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">前往原站 ↗</a>`
+            : `<button type="button" class="btn sm ghost" disabled>前往原站 ↗</button>`;
+          })()
         : hasValidInstall
         ? `<button type="button" class="btn sm primary" data-jump-target="${esc(it.id)}" data-target-type="${esc(it.installed_info?.target_type || (isQuiz ? 'question_set' : 'kb'))}" data-target-id="${esc(it.installed_info?.target_id || '')}">去练习 →</button>
            <button type="button" class="btn sm ghost" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? '同步中…' : '同步'}</button>
@@ -1638,10 +1648,10 @@ export class StoreController {
 
      <div class="card" style="padding:11px 13px;background:var(--bg-subtle);display:grid;gap:6px;font-size:12.5px">
       <div><b>学段：</b>${esc((detail.stages || []).join('、') || '通用')} &nbsp;|&nbsp; <b>学科：</b>${esc((detail.subjects || []).join('、') || '通用')}</div>
-      <div><b>开源许可：</b><span class="chip ok" style="font-size:12px">${esc(detail.license || '')}</span>${detail.license_url ? ` <a href="${esc(detail.license_url)}" target="_blank" rel="noopener noreferrer" style="margin-left:6px">查看许可说明 ↗</a>` : ''}</div>
+      <div><b>开源许可：</b><span class="chip ok" style="font-size:12px">${esc(detail.license || '')}</span>${safeHttpUrl(detail.license_url) ? ` <a href="${esc(safeHttpUrl(detail.license_url))}" target="_blank" rel="noopener noreferrer" style="margin-left:6px">查看许可说明 ↗</a>` : ''}</div>
       ${detail.attribution ? `<div><b>署名出处：</b>${esc(detail.attribution)}</div>` : ''}
       ${detail.license_note ? `<div class="tiny">${esc(detail.license_note)}</div>` : ''}
-      ${detail.source_url ? `<div><b>原始来源：</b><a href="${esc(detail.source_url)}" target="_blank" rel="noopener noreferrer">${esc(detail.source_url)} ↗</a></div>` : ''}
+      ${detail.source_url ? `<div><b>原始来源：</b>${safeHttpUrl(detail.source_url) ? `<a href="${esc(safeHttpUrl(detail.source_url))}" target="_blank" rel="noopener noreferrer">${esc(detail.source_url)} ↗</a>` : esc(detail.source_url)}</div>` : ''}
       ${
        detail.license_text
         ? `<details style="margin-top:4px"><summary class="tiny" style="cursor:pointer;color:var(--accent)">展开查看随包许可证原文</summary><pre class="mono tiny" style="white-space:pre-wrap;max-height:180px;overflow:auto;margin-top:6px;padding:8px;border-radius:8px;background:var(--bg-elev)">${esc(detail.license_text)}</pre></details>`
@@ -1696,7 +1706,9 @@ export class StoreController {
     ${!isLink && (detail.delivery === 'builtin-seed' || detail.delivery === 'builtin-app' || detail.installed) ? `<button type="button" class="btn" id="btnDetTranslate">多语翻译预览</button>` : ''}
     ${
      isLink
-      ? `<a class="btn primary" href="${esc(detail.source_url || '#')}" target="_blank" rel="noopener noreferrer">前往原站浏览 ↗</a>`
+      ? safeHttpUrl(detail.source_url)
+        ? `<a class="btn primary" href="${esc(safeHttpUrl(detail.source_url))}" target="_blank" rel="noopener noreferrer">前往原站浏览 ↗</a>`
+        : `<button type="button" class="btn ghost" disabled>前往原站浏览 ↗</button>`
       : detail.installed
       ? `<button type="button" class="btn danger ghost" id="btnDetRemove">移除已导入内容</button>
          <button type="button" class="btn primary" id="btnDetJump">${isQuiz ? '前往练习题库 →' : '前往参考资料库 →'}</button>`

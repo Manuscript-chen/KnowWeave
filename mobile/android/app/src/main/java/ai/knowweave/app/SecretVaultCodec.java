@@ -59,6 +59,9 @@ public final class SecretVaultCodec {
             }
             byte[] iv = b64.decode(parts[0]);
             byte[] enc = b64.decode(parts[1]);
+            if (iv == null || iv.length != 12 || enc == null || enc.length < 16) {
+                return "";
+            }
             Cipher cipher = Cipher.getInstance(CIPHER_TRANSFORMATION);
             cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
             byte[] dec = cipher.doFinal(enc);

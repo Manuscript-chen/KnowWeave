@@ -1118,12 +1118,6 @@ class _StudioSyncPanel {
   };
   box.querySelector('#btnPastePairUrl')?.addEventListener('click', handleClipboardPair);
   box.querySelector('#btnQuickClipPair')?.addEventListener('click', handleClipboardPair);
-  box.querySelector('#btnSwitchStandaloneMob')?.addEventListener('click', async () => {
-   switchToStandaloneMobileMode();
-   await this.app.chat?.refreshMeta?.().catch(() => {});
-   toast('已切回手机独立模式：对话直连零中转，已同步资料继续离线可用', '✓', 3400);
-   await this.renderSync(box);
-  });
 
   box.querySelector('#btnCopyPairCode')?.addEventListener('click', (ev) => {
    const code = ev.currentTarget.dataset.pairCode;

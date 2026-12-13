@@ -114,8 +114,7 @@ body[data-font="serif"] .ldag-node-title {
 }
 
 button, input, textarea, select { font: inherit; color: inherit; }
-select, select option { background-color: #FFFFFF; color: #151519; }
-[data-theme="dark"] select, [data-theme="dark"] select option { background-color: #0E0E15; color: #F5F5F7; }
+select, select option { background-color: var(--bg-elev); color: var(--ink); }
 button { background: none; border: 0; padding: 0; cursor: pointer; }
 .kw-ico { width: 15px; height: 15px; flex: none; display: block; }
 a { color: var(--accent-text, var(--accent)); text-decoration: none; }
@@ -146,7 +145,7 @@ html.view-switching .stage { view-transition-name: none; }
 
 /* 几何化圆 · 扩散与回缩波纹浮层 (#kwMorphPortal) */
 .kw-morph-portal {
-  position: fixed; inset: 0; z-index: 260; pointer-events: none; overflow: hidden;
+  position: fixed; inset: 0; z-index: var(--z-popover); pointer-events: none; overflow: hidden;
 }
 .kw-morph-portal.hidden { display: none; }
 .kw-circle-anchor {
@@ -1679,7 +1678,7 @@ html.view-switching .stage { view-transition-name: none; }
   font: 11px var(--font-mono); color: var(--accent); background: var(--accent-soft);
   cursor: pointer; vertical-align: 1px; border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
 }
-.cite-ref:hover { background: var(--accent); color: #fff; }
+.cite-ref:hover { background: var(--accent); color: var(--accent-ink); }
 
 /* 深度思考折叠卡片（全灰统一底色，内部代码/公式/引用均不出现白框，与正式解答一目了然区分） */
 .think-card {
@@ -1761,13 +1760,13 @@ input[type="range"]::-webkit-slider-thumb {
 .quiz-opt > :last-child { flex: 1; min-width: 0; }
 .quiz-opt:hover { border-color: var(--accent); background: var(--bg-hover); }
 .quiz-opt.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--ink); }
-.quiz-opt.selected .opt-key { border-color: var(--accent); background: var(--accent); color: #fff; }
+.quiz-opt.selected .opt-key { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
 .quiz-opt .opt-key {
   width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--line-2);
   display: grid; place-items: center; font: 600 11.5px var(--font-mono); flex: none; margin-top: 1px;
 }
 .quiz-opt.correct { border-color: var(--ok); background: var(--ok-soft); color: var(--ink); }
-.quiz-opt.correct .opt-key { border-color: var(--ok); background: var(--ok); color: #050508; }
+.quiz-opt.correct .opt-key { border-color: var(--ok); background: var(--ok); color: var(--ok-ink, var(--accent-ink)); }
 .quiz-opt.wrong { border-color: var(--err); background: var(--err-soft); color: var(--ink); }
 .quiz-opt.wrong .opt-key { border-color: var(--err); color: var(--err); }
 
@@ -2355,7 +2354,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 /* 划词浮条与荧光标黄 */
 .kw-sel-bar {
-  position: fixed; z-index: 420; display: inline-flex; align-items: center;
+  position: fixed; z-index: var(--z-popover); display: inline-flex; align-items: center;
   padding: 4px; border-radius: 10px;
   background: var(--bg-elev); border: 1px solid var(--line-2);
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.16);
@@ -2377,7 +2376,7 @@ mark.kw-hl-mark:hover { background: color-mix(in srgb, var(--warn) 42%, transpar
 .composer-quote-bar {
   display: flex; align-items: center; gap: 8px; padding: 5px 10px; margin-bottom: 6px;
   border-radius: 8px; background: var(--bg-subtle); border: 1px solid var(--line);
-  border-left: 3px solid var(--accent); font-size: 12px; color: var(--ink-2);
+  font-size: 12px; color: var(--ink-2);
 }
 .composer-quote-bar.hidden { display: none; }
 .composer-quote-tag { font-weight: 600; color: var(--accent); flex: none; }
@@ -2862,9 +2861,9 @@ mark.kw-hl-mark:hover { background: color-mix(in srgb, var(--warn) 42%, transpar
 }
 .tree-archived-hd:hover { background: var(--bg-hover); color: var(--ink); }
 .tree-trash-badge {
-  position: absolute; top: -3px; right: -4px;
-  min-width: 14px; height: 14px; padding: 0 3px; border-radius: 999px;
-  background: var(--err); color: #fff; font-size: 9px; font-weight: 700;
+  position: absolute; top: -4px; right: -5px;
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+  background: var(--err); color: var(--err-ink, #FFFFFF); font-size: 12px; font-weight: 700;
   display: inline-flex; align-items: center; justify-content: center; line-height: 1;
   pointer-events: none;
 }
@@ -2873,7 +2872,7 @@ mark.kw-hl-mark:hover { background: color-mix(in srgb, var(--warn) 42%, transpar
 .qr-scan-shell { display: grid; gap: 12px; }
 .qr-scan-stage {
   position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: 300px;
-  border-radius: var(--radius-md); overflow: hidden;
+  border-radius: var(--radius); overflow: hidden;
   background: var(--bg-subtle); border: 1px solid var(--line);
   display: grid; place-items: center;
 }
@@ -4023,7 +4022,7 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
   .graph-mastery-strip {
     gap: 6px;
     padding-top: 4px;
-    font-size: 11px;
+    font-size: 13px;
     flex-wrap: nowrap;
     overflow-x: auto;
     white-space: nowrap;
@@ -4061,7 +4060,7 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
     overflow-y: auto;
     z-index: 65;
   }
-  .vault-graph-overlay { left: 10px; right: 10px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); width: auto; }
+  .vault-graph-overlay { left: 10px; right: 10px; bottom: calc(96px + env(safe-area-inset-bottom, 0px)); width: auto; }
   .graph-note-overlay { left: 8px; right: 8px; top: calc(58px + env(safe-area-inset-top, 0px)); width: auto; max-height: 46dvh; }
   .graph-drawer {
     top: auto; left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); width: auto;
@@ -4185,10 +4184,10 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
 }
 
 .ctx-usage-popover {
-  position: fixed; z-index: 260;
+  position: fixed; z-index: var(--z-popover);
   padding: 13px 14px; border-radius: 14px;
   background: var(--bg-elev); border: 1px solid var(--line-2);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-pop);
 }
 .ctx-seg-bar {
   display: flex; height: 7px; border-radius: 999px; overflow: hidden;
@@ -5326,7 +5325,7 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
 /* 选中对话文字弹出的「⊕ 摘入逻辑链 / ⑂ 从此段分支追问」浮条 */
 .ldag-sel-floating {
   position: fixed;
-  z-index: 320;
+  z-index: var(--z-popover);
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -5334,7 +5333,7 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
   border-radius: 999px;
   background: var(--bg-elev);
   border: 1px solid var(--line-2);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-pop);
   animation: popIn 0.14s var(--ease) both;
 }
 .ldag-sel-floating button {
@@ -7614,7 +7613,7 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
   left: 50%;
   transform: translateX(-50%);
   width: min(680px, calc(100vw - 16px));
-  z-index: 230;
+  z-index: calc(var(--z-overlay) + 5);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -7923,7 +7922,7 @@ html[data-motion="0"] .toast-item { animation-name: kwFadeOnly; }
 .kw-model-picker-overlay {
   position: fixed;
   inset: 0;
-  z-index: 270;
+  z-index: var(--z-modal);
   background: rgba(8, 10, 16, 0.42);
   display: flex;
   align-items: center;
@@ -10436,7 +10435,7 @@ html[data-motion="0"] .kw-mini-store-host.is-closing .kw-mini-store-panel {
     pointer-events: none;
     opacity: 0;
     transition: opacity var(--dur-fast) var(--ease-micro), transform var(--dur-fast) var(--ease-micro);
-    z-index: 260;
+    z-index: var(--z-popover);
   }
   .shell.collapsed .sidebar [data-tip]:hover::after,
   .shell.collapsed .sidebar [data-tip]:focus-visible::after {
@@ -11973,7 +11972,7 @@ html .kw-today-astrolabe {
     min-width: 0;
     justify-content: center;
     height: 38px;
-    font-size: 11.5px;
+    font-size: 13px;
     padding: 0 2px;
     white-space: nowrap;
   }
@@ -12672,7 +12671,7 @@ details[open] > summary .kw-fold-chev,
     padding: 9px 8px;
   }
   .kw-btn-style-desc {
-    font-size: 11px;
+    font-size: 13px;
   }
   .kw-motif-tile-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -13160,7 +13159,7 @@ html[data-skin] .daily-wrap .kw-meta-tag::before,
     flex: 0 1 auto;
     max-width: 100%;
     padding: 2px 6px;
-    font-size: 11px;
+    font-size: 13px;
     border-radius: 6px;
   }
   .kw-hero-chain-track .kw-chain-name {
@@ -13218,7 +13217,7 @@ html[data-skin] .daily-wrap .kw-meta-tag::before,
   gap: 8px 12px;
   padding: 8px 12px;
   margin: 0 0 12px;
-  border-radius: var(--radius-md, 10px);
+  border-radius: var(--radius);
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
 }
@@ -13287,7 +13286,7 @@ html[data-skin] .daily-wrap .kw-meta-tag::before,
     gap: 6px;
   }
   .kw-adapt-chip {
-    font-size: 11.2px;
+    font-size: 13px;
     padding: 3.5px 8.5px;
   }
 }
@@ -13468,7 +13467,7 @@ html[data-skin] .daily-wrap .kw-meta-tag::before,
 }
 .kw-note-ac-menu {
   position: fixed;
-  z-index: 420;
+  z-index: var(--z-popover);
   width: 280px;
   max-height: 230px;
   overflow-y: auto;

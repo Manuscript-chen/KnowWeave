@@ -352,7 +352,7 @@ class _ChatInspectorPanel {
        <div class="tiny" style="margin-bottom:6px;font-weight:600">独立解题与探讨分支 (${st.subsessions.length})</div>
        ${st.subsessions
         .map(
-         (sub) => `<div class="card" style="padding:9px 11px;margin-bottom:6px;cursor:pointer" data-insp-sub="${sub.id}">
+         (sub) => `<div class="card" style="padding:9px 11px;margin-bottom:6px;cursor:pointer" data-insp-sub="${esc(sub.id)}">
          <div class="row-between"><b style="font-size:12.5px">${esc(sub.title)}</b><span class="chip accent">双栏打开</span></div>
          <div class="tiny" style="margin-top:3px">模式：${esc(MODE_MAP[sub.mode]?.label || sub.mode)}</div>
         </div>`
@@ -441,7 +441,7 @@ class _ChatInspectorPanel {
      <button type="button" class="btn sm ghost" id="btnFullMobSheet" style="height:24px;min-height:24px;padding:0 8px;font-size:12px;${
       this.inspectorMobileCollapsed ? 'display:none' : ''
      }">${isFullMob ? '还原' : '全屏'}</button>
-     <button type="button" class="icon-btn" id="btnCloseInsp" title="关闭面板" style="width:28px;height:28px">✕</button>
+     <button type="button" class="icon-btn" id="btnCloseInsp" title="关闭面板" aria-label="关闭面板" style="width:28px;height:28px">✕</button>
     </div>
    </div>
    <div class="insp-tabs insp-clean-bar">
@@ -449,8 +449,8 @@ class _ChatInspectorPanel {
     <span class="tiny hide-on-mobile" style="margin-left:6px">${this.inspectorTab === 'code' ? '边看题边写代码，直接用本机环境试跑' : '点卡片看推导细节、查资料，或顺着节点开新分支'}</span>
     <button type="button" class="icon-btn hide-on-mobile" id="btnToggleWideInsp" title="${
      this.inspectorWide ? '收窄侧栏' : '展宽侧栏'
-    }" style="margin-left:auto;width:26px;height:26px;font-size:12px">${this.inspectorWide ? '⇥' : '⇤'}</button>
-    <button type="button" class="icon-btn hide-on-mobile" id="btnCloseInspDesktop" title="收起侧栏" style="width:26px;height:26px">✕</button>
+    }" aria-label="${this.inspectorWide ? '收窄侧栏' : '展宽侧栏'}" style="margin-left:auto;width:26px;height:26px;font-size:12px">${this.inspectorWide ? '⇥' : '⇤'}</button>
+    <button type="button" class="icon-btn hide-on-mobile" id="btnCloseInspDesktop" title="收起侧栏" aria-label="收起侧栏" style="width:26px;height:26px">✕</button>
    </div>
    <div class="insp-body ${this.inspectorTab === 'logic' ? 'is-canvas-mode' : ''} ${this.inspectorTab === 'code' ? 'is-code-mode' : ''}">${body}</div>
   `;

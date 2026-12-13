@@ -494,14 +494,14 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
     height: 24px;
     opacity: 0.78;
   }
-  /* 手机端展开态：52px 圆形按钮，线性图标 + 两三字标签 */
+  /* 手机端展开态：圆形/胶囊自适应按钮，中文 54px 正圆、英文自动微展防裁切 */
   .spiro-dial-item {
-    width: 52px;
-    height: 52px;
-    min-width: 52px;
-    padding: 0;
+    width: auto;
+    min-width: 54px;
+    height: 54px;
+    padding: 0 9px;
     gap: 3px;
-    border-radius: 50%;
+    border-radius: 999px;
     border-width: 1px;
   }
   [data-theme="dark"] .spiro-dial-item {
@@ -525,9 +525,9 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
   }
   .spiro-dial-item .dial-lbl-short {
     display: block;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 500;
-    line-height: 1;
+    line-height: 1.05;
     letter-spacing: 0;
   }
   /* 手机端关闭/收起后的重开小圆点：严格底部居中，对话页自动置于贴底输入框上方 */

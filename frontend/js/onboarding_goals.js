@@ -1426,9 +1426,9 @@ export async function openGoalPlannerModal(app, onChanged) {
            <div style="display:flex;gap:6px;align-items:center">
             <span class="chip mono">${i + 1}</span>
             <input class="input" data-pv-name="${i}" value="${esc(c.name || '')}" style="flex:1;height:30px">
-            <button type="button" class="icon-btn sm" data-pv-up="${i}" ${i === 0 ? 'disabled' : ''}>↑</button>
-            <button type="button" class="icon-btn sm" data-pv-dn="${i}" ${i === draftConcepts.length - 1 ? 'disabled' : ''}>↓</button>
-            <button type="button" class="icon-btn sm danger" data-pv-del="${i}">×</button>
+            <button type="button" class="icon-btn sm" data-pv-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="上移节点" title="上移节点">↑</button>
+            <button type="button" class="icon-btn sm" data-pv-dn="${i}" ${i === draftConcepts.length - 1 ? 'disabled' : ''} aria-label="下移节点" title="下移节点">↓</button>
+            <button type="button" class="icon-btn sm danger" data-pv-del="${i}" aria-label="删除节点" title="删除节点">×</button>
            </div>
            <input class="input" data-pv-sum="${i}" value="${esc(c.summary || '')}" placeholder="一句话说明（选填）" style="height:28px;font-size:12px">
           </div>`

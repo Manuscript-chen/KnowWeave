@@ -45,7 +45,7 @@ function isAccidentalProseFence(lang, body) {
  if (l !== '') return false;
  const t = String(body || '').trim();
  if (!t) return false;
- if (/@@KWSLOT\d+X@@/.test(t)) return true;
+ if (/@@KWSLOT(?:_[0-9a-z]+_)?\d+X?@@/i.test(t)) return true;
  const hasMdOrMath =
   /(?:^|\n)\s*#{1,6}\s+\S/.test(t) ||
   /\*\*[^*\n]{2,}\*\*/.test(t) ||
@@ -877,12 +877,127 @@ export function extractThinkingSegments(rawText) {
  };
 }
 
+function _makeSlotNonce() {
+ try {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+   const buf = new Uint8Array(8);
+   crypto.getRandomValues(buf);
+   return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+ } catch {}
+ return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+
+const _RCDATA_SKIP_SELECTOR = 'textarea, title, style, script, xmp, iframe, noembed, noframes, noscript, option, plaintext';
+const _URL_ATTR_NAMES = new Set(['href', 'src', 'action', 'formaction', 'xlink:href', 'poster', 'cite']);
+const _DISALLOWED_SCHEME_RE = /^(?:javascript|vbscript|data):/i;
+
+function _expandSlotsInDomFragment(rootFrag, slots, slotRaw, nonce) {
+ const escNonce = nonce.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+ const tokenRe = new RegExp(`@@KWSLOT_${escNonce}_(\\d+)@@`, 'g');
+ const singleTokenRe = new RegExp(`^\\s*@@KWSLOT_${escNonce}_(\\d+)@@\\s*$`);
+
+ for (let pass = 0; pass < 4; pass++) {
+  let replacedAny = false;
+  const walker = document.createTreeWalker(rootFrag, NodeFilter.SHOW_TEXT);
+  const textNodes = [];
+  let cur;
+  while ((cur = walker.nextNode())) {
+   if (cur.nodeValue && cur.nodeValue.includes(`@@KWSLOT_${nonce}_`)) {
+    textNodes.push(cur);
+   }
+  }
+  if (!textNodes.length) break;
+
+  for (const tn of textNodes) {
+   const val = tn.nodeValue || '';
+   const parent = tn.parentNode;
+   if (!parent) continue;
+
+   // Never inject HTML elements inside RCDATA/raw-text containers (prevents <textarea> mXSS on innerHTML serialization)
+   if (tn.parentElement && tn.parentElement.closest(_RCDATA_SKIP_SELECTOR)) {
+    tokenRe.lastIndex = 0;
+    tn.nodeValue = val.replace(tokenRe, (_, idx) => slotRaw[Number(idx)] ?? '');
+    continue;
+   }
+
+   // Unwrap <p> when it solely wraps a block-level slot (<div>, <details>, <figure>)
+   const singleM = val.match(singleTokenRe);
+   if (
+    singleM &&
+    parent.nodeType === 1 &&
+    parent.tagName === 'P' &&
+    parent.childNodes.length === 1 &&
+    parent.parentNode
+   ) {
+    const slotHtml = slots[Number(singleM[1])] ?? '';
+    if (/^\s*<(?:div|details|figure)\b/i.test(slotHtml)) {
+     const slotTpl = document.createElement('template');
+     slotTpl.innerHTML = slotHtml;
+     parent.parentNode.replaceChild(slotTpl.content, parent);
+     replacedAny = true;
+     continue;
+    }
+   }
+
+   tokenRe.lastIndex = 0;
+   const frag = document.createDocumentFragment();
+   let lastIdx = 0;
+   let m;
+   while ((m = tokenRe.exec(val)) !== null) {
+    if (m.index > lastIdx) {
+     frag.appendChild(document.createTextNode(val.slice(lastIdx, m.index)));
+    }
+    const slotHtml = slots[Number(m[1])] ?? '';
+    const slotTpl = document.createElement('template');
+    slotTpl.innerHTML = slotHtml;
+    frag.appendChild(slotTpl.content);
+    lastIdx = m.index + m[0].length;
+    replacedAny = true;
+   }
+   if (lastIdx < val.length) {
+    frag.appendChild(document.createTextNode(val.slice(lastIdx)));
+   }
+   parent.replaceChild(frag, tn);
+  }
+  if (!replacedAny) break;
+ }
+
+ // Never expand HTML slots inside element attributes; restore inert plain text via DOM setAttribute
+ // and strip URL-bearing attributes if restored value smuggles a disallowed scheme (javascript:/vbscript:/data:).
+ const elWalker = document.createTreeWalker(rootFrag, NodeFilter.SHOW_ELEMENT);
+ let el;
+ while ((el = elWalker.nextNode())) {
+  if (!el.attributes) continue;
+  const attrs = Array.from(el.attributes);
+  for (let i = 0; i < attrs.length; i++) {
+   const attr = attrs[i];
+   if (attr.value && attr.value.includes(`@@KWSLOT_${nonce}_`)) {
+    tokenRe.lastIndex = 0;
+    const restored = attr.value.replace(tokenRe, (_, idx) => slotRaw[Number(idx)] ?? '');
+    const attrNameLower = attr.name.toLowerCase();
+    if (_URL_ATTR_NAMES.has(attrNameLower)) {
+     const compact = restored.replace(/[\u0000-\u0020]+/g, '');
+     if (_DISALLOWED_SCHEME_RE.test(compact)) {
+      el.removeAttribute(attr.name);
+      continue;
+     }
+    }
+    el.setAttribute(attr.name, restored);
+   }
+  }
+ }
+}
+
 export function renderMarkdown(rawText, { sources = [], streaming = false, _insideThink = false } = {}) {
  if (!rawText) return '';
+ const slotNonce = _makeSlotNonce();
  const slots = [];
- const putSlot = (html) => {
-  const key = `@@KWSLOT${slots.length}X@@`;
+ const slotRaw = [];
+ const putSlot = (html, raw = '') => {
+  const key = `@@KWSLOT_${slotNonce}_${slots.length}@@`;
   slots.push(html);
+  slotRaw.push(raw);
   return key;
  };
 
@@ -1011,7 +1126,7 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   }
 
  // 2. 保护行内代码 `...`
- text = text.replace(/`([^`\n]+)`/g, (_, c) => putSlot(`<code>${esc(c)}</code>`));
+ text = text.replace(/`([^`\n]+)`/g, (full, c) => putSlot(`<code>${esc(c)}</code>`, full));
 
  // 2b. 清理残余调试命令标记、装饰符号噪声与漏网审计/工单/空话腔（不影响已保护的代码块与后续数学公式）
  const isAuditCourse = /审计学|审计课|注册会计师|CPA|财务审计|审计准则|内部审计/.test(text);
@@ -1059,25 +1174,25 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
  }
 
  // 3. 保护独立公式 $$...$$ 与 \[...\]
- text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) =>
-  putSlot(`<div class="math-display">${renderTeX(tex, true)}</div>`)
+ text = text.replace(/\$\$([\s\S]+?)\$\$/g, (full, tex) =>
+  putSlot(`<div class="math-display">${renderTeX(tex, true)}</div>`, full)
  );
- text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_, tex) =>
-  putSlot(`<div class="math-display">${renderTeX(tex, true)}</div>`)
+ text = text.replace(/\\\[([\s\S]+?)\\\]/g, (full, tex) =>
+  putSlot(`<div class="math-display">${renderTeX(tex, true)}</div>`, full)
  );
 
  // 4. 保护行内公式 $...$ 与 \(...\)（先于裸环境提取，防止 $A=\begin{pmatrix}...\end{pmatrix}$ 被提前切碎；并严格避开多货币与 Shell 变量）
- text = text.replace(/\\\((.+?)\\\)/g, (_, tex) => putSlot(renderTeX(tex, false)));
- text = replaceInlineDollarMath(text, (tex) => putSlot(renderTeX(tex, false)));
+ text = text.replace(/\\\((.+?)\\\)/g, (full, tex) => putSlot(renderTeX(tex, false), full));
+ text = replaceInlineDollarMath(text, (tex) => putSlot(renderTeX(tex, false), `$${tex}$`));
  // 4a. 保护裸 LaTeX 数学环境（如 \begin{aligned}...\end{aligned}）与裸 \ce{...}
  text = text.replace(_BARE_MATH_ENV_RE, (full) =>
-  putSlot(`<div class="math-display">${renderTeX(full, true)}</div>`)
+  putSlot(`<div class="math-display">${renderTeX(full, true)}</div>`, full)
  );
- text = replaceBareCeMacros(text, (fullCe) => putSlot(renderTeX(fullCe, false)));
+ text = replaceBareCeMacros(text, (fullCe) => putSlot(renderTeX(fullCe, false), fullCe));
  // 4b. 兜底修复摘要截断导致的未闭合 TeX 公式（仅限末尾显式含 LaTeX 命令或上下标/括号结构且非全大写环境变量）
  text = text.replace(/(?<![\\$])\$(?!\s)(\\[a-zA-Z][a-zA-Z0-9_^{}\[\]\\]*|[a-zA-Z][a-zA-Z0-9_]*[\^_{\[][a-zA-Z0-9_^{}\[\]\\]*)(?=$|…)/g, (full, tex) => {
   if (/^[A-Z][A-Z0-9_]+$/.test(tex)) return full;
-  return putSlot(renderTeX(tex, false));
+  return putSlot(renderTeX(tex, false), full);
  });
 
  // 5. Obsidian Callouts: > [!abstract] / > [!example] / > [!note]- 等（支持折叠修饰符并强制 DOMPurify 防 XSS）
@@ -1088,6 +1203,7 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   const sym = /warning|caution|danger|bug/.test(k) ? '△' : /success|check/.test(k) ? '✓' : /example/.test(k) ? '◎' : /abstract|summary/.test(k) ? '◈' : '⊢';
   const safeBody = DOMPurify.sanitize(marked.parse(inner), {
    ADD_ATTR: ['data-kind', 'data-payload', 'data-note-target', 'data-note-anchor', 'data-vault-tag', 'data-heading-text', 'data-cite', 'target', 'align'],
+   FORBID_TAGS: ['textarea', 'style', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'],
   });
   if (fold === '-' || fold === '+') {
    const openAttr = fold === '+' ? ' open' : '';
@@ -1112,16 +1228,17 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
  }
 
  // 6. Obsidian 嵌入式图片 ![[file.png]] 与双链 [[目标|别名]] 与引用标记 [n]
- text = text.replace(/!\[\[([^\]|#]+)(?:\|([^\]]+))?\]\]/g, (_, target, alias) => {
+ text = text.replace(/!\[\[([^\]|#]+)(?:\|([^\]]+))?\]\]/g, (full, target, alias) => {
   const clean = target.trim();
   const isImg = /\.(?:png|jpe?g|gif|webp|svg|bmp)$/i.test(clean);
   if (isImg) {
    const label = (alias || clean.split('/').pop() || '附图').trim();
    return putSlot(
-    `<figure class="kw-obsidian-embed"><img src="/api/vault/asset?path=${encodeURIComponent(clean)}" alt="${esc(label)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='inline-block'"><figcaption style="display:none" class="tiny muted">附图：${esc(label)}</figcaption></figure>`
+    `<figure class="kw-obsidian-embed"><img src="/api/vault/asset?path=${encodeURIComponent(clean)}" alt="${esc(label)}" loading="lazy" data-kw-vault-img="1"><figcaption style="display:none" class="tiny muted">附图：${esc(label)}</figcaption></figure>`,
+    full
    );
   }
-  return putSlot(`<span class="wikilink" data-note-target="${esc(clean)}">${esc((alias || clean).trim())}</span>`);
+  return putSlot(`<span class="wikilink" data-note-target="${esc(clean)}">${esc((alias || clean).trim())}</span>`, full);
  });
  text = text.replace(/\[\[([^\]|#]*)(?:#([^\]|]+))?(?:\|([^\]]+))?\]\]/g, (full, target, anchor, alias) => {
   const t = (target || '').trim();
@@ -1129,7 +1246,8 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   if (!t && !a) return full;
   const display = (alias || (t && a ? `${t} #${a}` : t || `#${a}`)).trim();
   return putSlot(
-   `<span class="wikilink" data-note-target="${esc(t)}" data-note-anchor="${esc(a)}">${esc(display)}</span>`
+   `<span class="wikilink" data-note-target="${esc(t)}" data-note-anchor="${esc(a)}">${esc(display)}</span>`,
+   full
   );
  });
  // 6b. Obsidian 内联 #标签（支持中文与 #父/子 层级标签，排除行首 Markdown 标题、颜色码与 URL 锚点）
@@ -1137,41 +1255,60 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   /(^|[\s(（[【,，;；:：、])#([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9_\-\/]{0,36})(?=$|[\s)）\]】.,，。;；:：!?！？、])/gm,
   (full, pre, tag) => {
    if (/^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(tag)) return full;
-   return `${pre}${putSlot(`<button type="button" class="kw-inline-tag" data-vault-tag="${esc(tag)}" title="点击按 #${esc(tag)} 互查全库关联笔记">#${esc(tag)}</button>`)}`;
+   return `${pre}${putSlot(`<button type="button" class="kw-inline-tag" data-vault-tag="${esc(tag)}" title="点击按 #${esc(tag)} 互查全库关联笔记">#${esc(tag)}</button>`, `#${tag}`)}`;
   }
  );
  text = text.replace(/\[(\d{1,2})\](?!\()/g, (m, num) => {
   const n = Number(num);
   const src = sources.find((s) => s.n === n);
   const tip = src ? `${src.title}: ${(src.text || '').slice(0, 80)}` : `来源 [${n}]`;
-  return putSlot(`<span class="cite-ref" data-cite="${n}" title="${esc(tip)}">${n}</span>`);
+  return putSlot(`<span class="cite-ref" data-cite="${n}" title="${esc(tip)}">${n}</span>`, m);
  });
 
- // 7. Markdown 解析 + DOMPurify 净化 + 标题锚点标注 + 统一圆角滚动数据表包装 + 还原受保护片段
+ // 7. Markdown 解析 + DOMPurify 净化 + 仅在 DOM 文本节点内安全还原受保护片段 + 标题锚点 + 圆角滚动数据表包装
  let html = marked.parse(text);
  html = DOMPurify.sanitize(html, {
   ADD_ATTR: ['data-kind', 'data-payload', 'data-note-target', 'data-note-anchor', 'data-vault-tag', 'data-heading-text', 'data-cite', 'target', 'align'],
+  FORBID_TAGS: ['textarea', 'style', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'],
  });
+ if (typeof document !== 'undefined') {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  _expandSlotsInDomFragment(tpl.content, slots, slotRaw, slotNonce);
+  tpl.content.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((h) => {
+   const plain = (h.textContent || '').trim();
+   h.setAttribute('data-heading-text', plain);
+  });
+  tpl.content.querySelectorAll('table').forEach((tbl) => {
+   if (tbl.parentElement && tbl.parentElement.classList.contains('kw-table-wrap')) return;
+   const wrap = document.createElement('div');
+   wrap.className = 'kw-table-wrap';
+   tbl.classList.add('kw-table');
+   tbl.parentNode?.insertBefore(wrap, tbl);
+   wrap.appendChild(tbl);
+  });
+  return tpl.innerHTML;
+ }
+ const escNonce = slotNonce.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+ const tokenRe = new RegExp(`@@KWSLOT_${escNonce}_(\\d+)@@`, 'g');
  html = html.replace(/<h([1-6])>([\s\S]*?)<\/h\1>/gi, (_, lvl, inner) => {
-  const plain = inner.replace(/<[^>]+>/g, '').replace(/@@KWSLOT\d+X@@/g, '').trim();
+  const plain = inner.replace(/<[^>]+>/g, '').replace(tokenRe, '').trim();
   return `<h${lvl} data-heading-text="${esc(plain)}">${inner}</h${lvl}>`;
  });
  html = html.replace(/<table>([\s\S]*?)<\/table>/gi, '<div class="kw-table-wrap"><table class="kw-table">$1</table></div>');
- html = html.replace(/<p>\s*(@@KWSLOT(\d+)X@@)\s*<\/p>/g, (full, token, idx) => {
-  const s = slots[Number(idx)] || '';
-  return /^<(?:div|details)\b/i.test(s) ? token : full;
- });
- for (let pass = 0; pass < 4 && /@@KWSLOT\d+X@@/.test(html); pass++) {
-  html = html.replace(/@@KWSLOT(\d+)X@@/g, (_, idx) => slots[Number(idx)] ?? '');
+ for (let pass = 0; pass < 4 && tokenRe.test(html); pass++) {
+  tokenRe.lastIndex = 0;
+  html = html.replace(tokenRe, (_, idx) => slots[Number(idx)] ?? '');
  }
  return html;
 }
 
 export function renderInlineMath(rawText) {
  if (!rawText) return '';
+ const imNonce = _makeSlotNonce();
  const slots = [];
  const put = (h) => {
-  const k = `@@KWIM${slots.length}X@@`;
+  const k = `@@KWIM_${imNonce}_${slots.length}@@`;
   slots.push(h);
   return k;
  };
@@ -1220,7 +1357,8 @@ export function renderInlineMath(rawText) {
    .replace(/(?<!会计师)(?<!财务)审计(?!学|课|师|准则|报告|程序)/g, '核查');
  }
  t = esc(t);
- return t.replace(/@@KWIM(\d+)X@@/g, (_, idx) => slots[Number(idx)] ?? '');
+ const imRe = new RegExp(`@@KWIM_${imNonce.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}_(\\d+)@@`, 'g');
+ return t.replace(imRe, (_, idx) => slots[Number(idx)] ?? '');
 }
 
 /* ==================== 挂载交互式教学块（Plot / Quiz / Lesson / Feynman / Mermaid） ==================== */
@@ -1518,7 +1656,7 @@ export function buildCodePrecheckHTML({
     <span class="code-precheck-title"><span class="mono">&lt;/&gt;</span> 边看题边写代码试运行</span>
     <span class="tiny" style="display:inline-flex;align-items:center;gap:4px">多语言高亮 · 提交前可运行检验 <svg class="kw-fold-chev" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg></span>
    </summary>
-   <script type="text/plain" data-precheck-seed>${String(starterCode || '').replace(/<\/script>/gi, '<\\/script>')}</script>
+   <template data-precheck-seed>${esc(String(starterCode || ''))}</template>
    <div class="code-precheck-body" data-precheck-ide-host></div>
   </details>
  `;
@@ -1535,7 +1673,7 @@ export function bindCodePrecheckEvents(rootEl, { apiPost, getQuestionContext, on
   const seedEl = box.querySelector('[data-precheck-seed]');
   const initLang = box.dataset.initLang || 'python';
   const showAskAi = box.dataset.showAsk === '1' && Boolean(onAskAi);
-  const starterCode = seedEl ? seedEl.textContent : '';
+  const starterCode = seedEl ? (seedEl.content ? seedEl.content.textContent : seedEl.textContent) : '';
 
   mountVSCodeIDE(host, {
    compact: true,
@@ -1565,6 +1703,21 @@ export function hydrateInteractiveBlocks(
  { onQuizSignal, onSaveQuiz, onLessonParsed, onOpenNote, onTagClick, onAskCodeHelp, onJumpSession, onAskLogicNode, onCollectModel } = {}
 ) {
  if (!container) return;
+
+ // 委托捕获失效的笔记库内嵌图片错误（零内联 onerror）
+ const handleBrokenVaultImg = (img) => {
+  if (!img || img.tagName !== 'IMG' || !img.closest('.kw-obsidian-embed')) return;
+  img.style.display = 'none';
+  const cap = img.nextElementSibling;
+  if (cap && cap.tagName === 'FIGCAPTION') cap.style.display = 'inline-block';
+ };
+ if (!container.dataset.kwVaultImgErrBound) {
+  container.dataset.kwVaultImgErrBound = '1';
+  container.addEventListener('error', (ev) => handleBrokenVaultImg(ev.target), true);
+ }
+ container.querySelectorAll('.kw-obsidian-embed img').forEach((img) => {
+  if (img.complete && img.naturalWidth === 0) handleBrokenVaultImg(img);
+ });
 
  // 双链点击（支持 [[笔记#小标题]] 与本篇 [[#小标题]]）
  container.querySelectorAll('.wikilink').forEach((wl) => {

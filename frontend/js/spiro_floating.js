@@ -232,11 +232,11 @@ export class FloatingSpiroWidget {
     this.dialRing.innerHTML = actions
       .map(
         (a, idx) => `
-      <button type="button" class="spiro-dial-item" data-dial-idx="${idx}" data-dial-id="${a.id}" title="${a.label}" aria-label="${a.label}" style="--i:${idx};--n:${n}">
+      <button type="button" class="spiro-dial-item" data-dial-idx="${idx}" data-dial-id="${esc(a.id)}" title="${esc(a.label)}" aria-label="${esc(a.label)}" style="--i:${idx};--n:${n}">
         ${a.icon && ICONS[a.icon] ? `<span class="dial-ico" aria-hidden="true">${ICONS[a.icon]}</span>` : ''}
-        <span class="dial-lbl dial-lbl-full">${a.label}</span>
-        <span class="dial-lbl dial-lbl-short">${a.shortLabel || a.label}</span>
-        ${a.sublabel ? `<span class="dial-sub">${a.sublabel}</span>` : ''}
+        <span class="dial-lbl dial-lbl-full">${esc(a.label)}</span>
+        <span class="dial-lbl dial-lbl-short">${esc(a.shortLabel || a.label)}</span>
+        ${a.sublabel ? `<span class="dial-sub">${esc(a.sublabel)}</span>` : ''}
       </button>
     `
       )

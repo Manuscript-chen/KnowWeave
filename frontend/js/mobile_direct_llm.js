@@ -6,7 +6,7 @@
  * 3. shubham0204/SmolChat-Android：支持一键连接手机本机运行的 GGUF 端侧推理服务（如 SmolChat-Android 本地服务端口或 Termux llama.cpp / Ollama），实现全断网端侧问答（界面绝不明文回显回环 IP）。
  */
 
-import { getApiBase, isMobileUnconfigured } from './api.js?v=84';
+import { getApiBase, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { getUiLang } from './i18n.js?v=84';
 
 const DIRECT_MODELS_KEY = 'kw_direct_models_v1';
@@ -488,25 +488,41 @@ export function nativeStorageGet(key) {
 }
 
 export function saveModelSecretKey(modelId, apiKey) {
-  if (!modelId) return;
+  if (!modelId) return false;
   const clean = String(apiKey || '').trim();
   const secKey = `kw_direct_key:${modelId}`;
+  const nativeShell = isNativeMobileShell() || Boolean(typeof window !== 'undefined' && window.KnowWeaveNative?.setSecret);
+  if (!clean) {
+    try {
+      window.KnowWeaveNative?.setSecret?.(secKey, '');
+    } catch {}
+    try {
+      localStorage.removeItem(secKey);
+    } catch {}
+    return true;
+  }
   let savedNative = false;
   try {
     if (window.KnowWeaveNative?.setSecret) {
       savedNative = Boolean(window.KnowWeaveNative.setSecret(secKey, clean));
     }
-  } catch {}
-  try {
-    if (!clean) {
-      localStorage.removeItem(secKey);
-    } else if (!savedNative) {
-      localStorage.setItem(secKey, btoa(unescape(encodeURIComponent(clean))));
-    } else {
-      // Android Keystore 已加密接管，Web 层仅存存在标记而不落明文
+  } catch {
+    savedNative = false;
+  }
+  if (nativeShell) {
+    // 移动端原生壳必须由 AndroidKeyStore 加密接管；失败时严格 fail-closed，绝不降级落盘到 localStorage
+    if (!savedNative) return false;
+    try {
       localStorage.setItem(secKey, '__keystore__');
-    }
-  } catch {}
+    } catch {}
+    return true;
+  }
+  try {
+    localStorage.setItem(secKey, btoa(unescape(encodeURIComponent(clean))));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function loadModelSecretKey(modelId) {
@@ -534,8 +550,8 @@ export function loadModelSecretKey(modelId) {
 }
 
 export function saveProviderSecretKey(providerId, apiKey) {
-  if (!providerId) return;
-  saveModelSecretKey(`provider_${providerId}`, apiKey);
+  if (!providerId) return false;
+  return saveModelSecretKey(`provider_${providerId}`, apiKey);
 }
 
 export function loadProviderSecretKey(providerId) {
@@ -1126,14 +1142,27 @@ if (typeof window !== 'undefined') {
 
 export function nativeSecretSet(key, val) {
   const clean = String(val || '').trim();
+  const nativeShell = isNativeMobileShell() || Boolean(typeof window !== 'undefined' && window.KnowWeaveNative?.setSecret);
+  if (!clean) {
+    try {
+      window.KnowWeaveNative?.setSecret?.(key, '');
+    } catch {}
+    try {
+      localStorage.removeItem(`kw_sec_fb_${key}`);
+    } catch {}
+    return true;
+  }
+  if (nativeShell) {
+    try {
+      if (window.KnowWeaveNative?.setSecret) {
+        return Boolean(window.KnowWeaveNative.setSecret(key, clean));
+      }
+    } catch {}
+    // 移动端原生壳严格 fail-closed，绝不降级明文写入 localStorage
+    return false;
+  }
   try {
-    if (window.KnowWeaveNative?.setSecret) {
-      return Boolean(window.KnowWeaveNative.setSecret(key, clean));
-    }
-  } catch {}
-  try {
-    if (!clean) localStorage.removeItem(`kw_sec_fb_${key}`);
-    else localStorage.setItem(`kw_sec_fb_${key}`, clean);
+    localStorage.setItem(`kw_sec_fb_${key}`, clean);
     return true;
   } catch {
     return false;

@@ -45,10 +45,17 @@ try {
         New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
         Get-ChildItem -Path $srcDir -Force | ForEach-Object {
             $name = $_.Name
+            $low = $name.ToLowerInvariant()
             if ($name -in @("__pycache__", ".pytest_cache", ".pytest_tmp", ".git", ".scratch", "node_modules", ".venv", "data", "vault", "tests")) {
                 return
             }
-            if ($name.EndsWith(".pyc") -or $name.EndsWith(".pyo")) {
+            if (
+                $low -eq ".env" -or $low.StartsWith(".env.") -or $low -eq "secrets.json" -or
+                $low.EndsWith(".pyc") -or $low.EndsWith(".pyo") -or
+                $low.Contains(".sqlite") -or $low.EndsWith(".db") -or
+                $low.EndsWith(".pem") -or $low.EndsWith(".key") -or
+                $low.EndsWith(".jks") -or $low.EndsWith(".keystore")
+            ) {
                 return
             }
             $target = Join-Path $dstDir $name

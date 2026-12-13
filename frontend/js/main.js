@@ -1521,6 +1521,22 @@ class KnowWeaveApp {
    onMount: (mRoot, close) => {
     const listEl = mRoot.querySelector('#cmdPalList');
     const inp = mRoot.querySelector('#cmdPalFilter');
+    let activeIdx = 0;
+    const syncActive = () => {
+     const items = Array.from(listEl.querySelectorAll('[data-cidx]'));
+     if (!items.length) {
+      activeIdx = -1;
+      return items;
+     }
+     activeIdx = ((activeIdx % items.length) + items.length) % items.length;
+     items.forEach((el, idx) => {
+      const isAct = idx === activeIdx;
+      el.classList.toggle('active', isAct);
+      el.setAttribute('aria-selected', isAct ? 'true' : 'false');
+      if (isAct) el.scrollIntoView?.({ block: 'nearest' });
+     });
+     return items;
+    };
     const draw = (q = '') => {
      const qLow = q.trim().toLowerCase();
      const filtered = actions.filter((a) => {
@@ -1530,12 +1546,18 @@ class KnowWeaveApp {
      });
      listEl.innerHTML = filtered
       .map(
-       (a) => `<button type="button" class="pop-item" data-cidx="${actions.indexOf(a)}">
+       (a) => `<button type="button" class="pop-item" role="option" data-cidx="${actions.indexOf(a)}">
        <span class="p-sym">${symToIconHTML(a.icon || a.sym)}</span><span class="p-main">${esc(translateUiString(a.label))}</span>
       </button>`
       )
       .join('');
-     listEl.querySelectorAll('[data-cidx]').forEach((b) => {
+     activeIdx = filtered.length ? 0 : -1;
+     const items = syncActive();
+     items.forEach((b, idx) => {
+      b.onmouseenter = () => {
+       activeIdx = idx;
+       syncActive();
+      };
       b.onclick = () => {
        close();
        actions[Number(b.dataset.cidx)]?.run();
@@ -1545,6 +1567,23 @@ class KnowWeaveApp {
     draw();
     inp.focus();
     inp.oninput = () => draw(inp.value);
+    inp.addEventListener('keydown', (e) => {
+     const items = Array.from(listEl.querySelectorAll('[data-cidx]'));
+     if (!items.length) return;
+     if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      activeIdx = activeIdx < 0 ? 0 : activeIdx + 1;
+      syncActive();
+     } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      activeIdx = activeIdx < 0 ? items.length - 1 : activeIdx - 1;
+      syncActive();
+     } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = items[activeIdx >= 0 ? activeIdx : 0];
+      target?.click();
+     }
+    });
    },
   });
  }

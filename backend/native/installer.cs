@@ -679,10 +679,91 @@ namespace KnowWeaveInstaller
             return resolved;
         }
 
+        private static bool IsReparsePointPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            try
+            {
+                if (!File.Exists(path) && !Directory.Exists(path)) return false;
+                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        internal static void AssertNoReparsePointAlongPath(string rootDir, string targetPath)
+        {
+            string fullRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullTarget = Path.GetFullPath(targetPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (IsReparsePointPath(fullRoot))
+                throw new InvalidOperationException("检测到非法 NTFS 重解析点（符号链接/联接），已拒绝写入：" + fullRoot);
+
+            if (string.Equals(fullRoot, fullTarget, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            string prefix = fullRoot + Path.DirectorySeparatorChar;
+            if (!fullTarget.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("目标路径越界：" + targetPath);
+
+            string rel = fullTarget.Substring(prefix.Length);
+            string cur = fullRoot;
+            foreach (string seg in rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                cur = Path.Combine(cur, seg);
+                if (IsReparsePointPath(cur))
+                    throw new InvalidOperationException("检测到非法 NTFS 重解析点（符号链接/联接），已拒绝写入：" + cur);
+            }
+        }
+
+        internal static void ValidateSafeUninstallDir(string rawDir)
+        {
+            if (string.IsNullOrWhiteSpace(rawDir))
+                throw new InvalidOperationException("卸载目录不能为空。");
+
+            string full = Path.GetFullPath(rawDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (IsReparsePointPath(full))
+                throw new InvalidOperationException("已拒绝卸载重解析点（符号链接/联接）目录：" + full);
+            string root = (Path.GetPathRoot(full) ?? "").TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.IsNullOrEmpty(root) || string.Equals(full, root, StringComparison.OrdinalIgnoreCase) || full.Length <= 3)
+                throw new InvalidOperationException("已拒绝卸载系统根目录：" + rawDir);
+
+            string winDir = (Environment.GetFolderPath(Environment.SpecialFolder.Windows) ?? @"C:\Windows").TrimEnd(Path.DirectorySeparatorChar);
+            if (string.Equals(full, winDir, StringComparison.OrdinalIgnoreCase) ||
+                full.StartsWith(winDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("已拒绝卸载 Windows 系统目录：" + full);
+            }
+
+            string[] protectedExactRoots = new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                Path.GetTempPath(),
+            };
+            foreach (string prot in protectedExactRoots)
+            {
+                if (string.IsNullOrWhiteSpace(prot)) continue;
+                string normProt = Path.GetFullPath(prot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(full, normProt, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("已拒绝卸载受保护的系统/用户根目录：" + full);
+            }
+
+            bool hasAppExe = File.Exists(Path.Combine(full, "知络 KnowWeave.exe"));
+            bool hasBackendMain = File.Exists(Path.Combine(full, @"backend\app\main.py"));
+            if (!hasAppExe && !hasBackendMain)
+                throw new InvalidOperationException("目标目录未包含知络 KnowWeave 安装标记（知络 KnowWeave.exe 或 backend\\app\\main.py），已拒绝卸载：" + full);
+        }
+
         public static void RunInstall(InstallConfig cfg, Action<int, string> report)
         {
             string dir = Path.GetFullPath(cfg.InstallDir.Trim());
             report(5, "准备安装目录：" + dir);
+            AssertNoReparsePointAlongPath(dir, dir);
             if (Directory.Exists(dir))
             {
                 var locks = NativeProcessAndLock.DetectActiveLocks(dir);
@@ -694,6 +775,7 @@ namespace KnowWeaveInstaller
                 }
             }
             Directory.CreateDirectory(dir);
+            AssertNoReparsePointAlongPath(dir, dir);
             string normInstallDir = dir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
             using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("kw.payload.zip"))
@@ -714,6 +796,8 @@ namespace KnowWeaveInstaller
                         if (!dest.StartsWith(normInstallDir, StringComparison.OrdinalIgnoreCase))
                             throw new InvalidOperationException("检测到非法压缩路径：" + entry.FullName);
 
+                        AssertNoReparsePointAlongPath(dir, dest);
+
                         if (entry.FullName.EndsWith("/") || string.IsNullOrEmpty(entry.Name))
                         {
                             Directory.CreateDirectory(dest);
@@ -721,7 +805,12 @@ namespace KnowWeaveInstaller
                         }
 
                         string parent = Path.GetDirectoryName(dest);
-                        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                        if (!string.IsNullOrEmpty(parent))
+                        {
+                            AssertNoReparsePointAlongPath(dir, parent);
+                            Directory.CreateDirectory(parent);
+                        }
+                        AssertNoReparsePointAlongPath(dir, dest);
                         entry.ExtractToFile(dest, true);
 
                         if (idx % 25 == 0 || idx == total)
@@ -735,6 +824,7 @@ namespace KnowWeaveInstaller
 
             // 复制自身作为卸载程序
             string uninstExe = Path.Combine(dir, "Uninstall.exe");
+            AssertNoReparsePointAlongPath(dir, uninstExe);
             try
             {
                 if (!string.Equals(Path.GetFullPath(Application.ExecutablePath), Path.GetFullPath(uninstExe), StringComparison.OrdinalIgnoreCase))
@@ -864,8 +954,13 @@ namespace KnowWeaveInstaller
                 using (Process p = Process.Start(psi))
                 {
                     if (p == null) return -1;
-                    p.WaitForExit(timeoutMs);
-                    return p.HasExited ? p.ExitCode : -2;
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        try { p.WaitForExit(2000); } catch { }
+                        return -2;
+                    }
+                    return p.ExitCode;
                 }
             }
             catch
@@ -876,6 +971,7 @@ namespace KnowWeaveInstaller
 
         public static void RunUninstall(InstallConfig cfg, Action<int, string> report)
         {
+            ValidateSafeUninstallDir(cfg.InstallDir);
             string dir = Path.GetFullPath(cfg.InstallDir.Trim());
 
             // 1) Detect & stop running KnowWeave processes FIRST before mutating shortcuts, registry, or files.
@@ -965,6 +1061,8 @@ namespace KnowWeaveInstaller
             foreach (string rel in itemsToRemove)
             {
                 string full = Path.Combine(dir, rel);
+                if (!File.Exists(full) && !Directory.Exists(full)) continue;
+                AssertNoReparsePointAlongPath(dir, full);
                 try
                 {
                     if (File.Exists(full)) File.Delete(full);

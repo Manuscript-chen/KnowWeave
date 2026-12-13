@@ -1365,7 +1365,7 @@ export class StudioController {
      </header>
      <div class="studio-desk-crumb hide-on-mobile" id="studioDeskCrumb">
       <b class="kw-studio-head-title">${esc(grpLabel(curGrp))}</b>
-      <button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)">${ICONS.close}</button>
+      <button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)" aria-label="关闭设置 (Esc)">${ICONS.close}</button>
      </div>
      <div id="studioSubTabsHost" class="hide-on-mobile">${buildSubTabsHTML(curGrp, this.activeTab)}</div>
      <div class="studio-inner" id="studioContent">加载中…</div>
@@ -1420,14 +1420,6 @@ export class StudioController {
    this.renderShell();
   });
   this.root.querySelector('#btnStDeskRepair')?.addEventListener('click', () => openRepairModeModal(this.app));
-  this.root.querySelector('#stDeskSearch')?.addEventListener('input', (ev) => {
-   const q = String(ev.target.value || '').trim().toLowerCase();
-   this.root.querySelectorAll('#studioNavBar [data-st-tab]').forEach((btn) => {
-    const sec = SECTIONS.find((s) => s.id === btn.dataset.stTab);
-    const hay = `${sec?.label || ''} ${sec?.hint || ''} ${sec?.group || ''}`.toLowerCase();
-    btn.classList.toggle('hidden', Boolean(q) && !hay.includes(q));
-   });
-  });
 
   this.root.querySelector('#btnStudioMobQuickJump')?.addEventListener('click', (e) => {
    const opts = SECTIONS.map((s) => ({
@@ -1450,30 +1442,35 @@ export class StudioController {
  }
 
  async loadTab(tab) {
+  const seq = (this._loadTabSeq = (this._loadTabSeq || 0) + 1);
   const box = this.root.querySelector('#studioContent');
   if (!box) return;
   const tabSec = SECTIONS.find((s) => s.id === tab);
-  box.innerHTML = `<div class="card" style="padding:22px;text-align:center"><span class="tiny">${
+  const stageBox = document.createElement('div');
+  stageBox.className = 'studio-tab-stage';
+  stageBox.innerHTML = `<div class="card" style="padding:22px;text-align:center"><span class="tiny">${
    this._isMobileTarget()
     ? `正在打开 ${esc(this._getSectionLabel(tabSec) || tab)}…`
     : `正在打开 ${esc(this._getSectionLabel(tabSec) || tab)}…`
   }</span></div>`;
+  box.replaceChildren(stageBox);
   try {
-   if (tab === 'prefs') await this.renderPrefs(box);
-   else if (tab === 'habits') await this.renderHabits(box);
-   else if (tab === 'sync') await this.renderSync(box);
-   else if (tab === 'plugins') await this.renderPlugins(box);
-   else if (tab === 'tools') await this.renderTools(box);
-   else if (tab === 'skills') await this.renderSkills(box);
-   else if (tab === 'personas') await this.renderPersonas(box);
-   else if (tab === 'templates') await this.renderTemplates(box);
-   else if (tab === 'hooks') await this.renderHooks(box);
-   else if (tab === 'context') await this.renderContextSettings(box);
-   else if (tab === 'memlab') await this.renderMemLab(box);
-   else if (tab === 'kb') await this.renderKB(box);
-   else if (tab === 'models') await this.renderModels(box);
-   else if (tab === 'stack') await this.renderStack(box);
-   enhanceSelects(box);
+   if (tab === 'prefs') await this.renderPrefs(stageBox);
+   else if (tab === 'habits') await this.renderHabits(stageBox);
+   else if (tab === 'sync') await this.renderSync(stageBox);
+   else if (tab === 'plugins') await this.renderPlugins(stageBox);
+   else if (tab === 'tools') await this.renderTools(stageBox);
+   else if (tab === 'skills') await this.renderSkills(stageBox);
+   else if (tab === 'personas') await this.renderPersonas(stageBox);
+   else if (tab === 'templates') await this.renderTemplates(stageBox);
+   else if (tab === 'hooks') await this.renderHooks(stageBox);
+   else if (tab === 'context') await this.renderContextSettings(stageBox);
+   else if (tab === 'memlab') await this.renderMemLab(stageBox);
+   else if (tab === 'kb') await this.renderKB(stageBox);
+   else if (tab === 'models') await this.renderModels(stageBox);
+   else if (tab === 'stack') await this.renderStack(stageBox);
+   if (seq !== this._loadTabSeq || !stageBox.isConnected) return;
+   enhanceSelects(stageBox);
 
    // 手机端未连接电脑且非纯本机配置页时，展示无内网地址暴露的简洁互联引导条
    const localReadyTab = tab === 'sync' || tab === 'prefs' || tab === 'kb' || (tab === 'models' && hasDirectModels());
@@ -1490,7 +1487,7 @@ export class StudioController {
       <button type="button" class="kw-slim-close" id="btnStudioHideOffline" aria-label="关闭提示">×</button>
      </div>
     `;
-    box.prepend(strip);
+    stageBox.prepend(strip);
     strip.querySelector('#btnStudioHideOffline')?.addEventListener('click', () => {
      sessionStorage.setItem('kw_hide_studio_offline', '1');
      strip.remove();
@@ -1514,6 +1511,7 @@ export class StudioController {
     });
    }
   } catch (err) {
+   if (seq !== this._loadTabSeq) return;
    const isMobErr = this._isMobileTarget();
    const secObj = SECTIONS.find((s) => s.id === tab);
    box.innerHTML = `
@@ -2941,10 +2939,10 @@ export class StudioController {
        ${metaBits.length ? `<div class="kw-habit-meta">${metaBits.join('')}</div>` : ''}
       </div>
       <div class="kw-habit-acts">
-       <button type="button" class="icon-btn sm kw-habit-pin ${isPinned ? 'is-pinned' : ''}" data-h-pin="${idx}" title="${isPinned ? '已锁定（AI 不可改动，点击解锁）' : '点击锁定（防止 AI 自动修改或覆盖）'}">${lockSvg(isPinned)}</button>
-       <button type="button" class="icon-btn sm" data-h-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="上移">↑</button>
-       <button type="button" class="icon-btn sm" data-h-down="${idx}" ${idx === habitRules.length - 1 ? 'disabled' : ''} title="下移">↓</button>
-       <button type="button" class="icon-btn sm danger" data-h-del="${idx}" title="删除">×</button>
+       <button type="button" class="icon-btn sm kw-habit-pin ${isPinned ? 'is-pinned' : ''}" data-h-pin="${idx}" title="${isPinned ? '已锁定（AI 不可改动，点击解锁）' : '点击锁定（防止 AI 自动修改或覆盖）'}" aria-label="${isPinned ? '解锁习惯' : '锁定习惯'}">${lockSvg(isPinned)}</button>
+       <button type="button" class="icon-btn sm" data-h-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="上移" aria-label="上移">↑</button>
+       <button type="button" class="icon-btn sm" data-h-down="${idx}" ${idx === habitRules.length - 1 ? 'disabled' : ''} title="下移" aria-label="下移">↓</button>
+       <button type="button" class="icon-btn sm danger" data-h-del="${idx}" title="删除" aria-label="删除">×</button>
       </div>
      </div>`;
     })

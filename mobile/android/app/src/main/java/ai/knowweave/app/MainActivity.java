@@ -9,6 +9,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.Log;
@@ -26,6 +27,7 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.WebViewListener;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -41,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import org.json.JSONObject;
@@ -53,6 +56,7 @@ public class MainActivity extends BridgeActivity {
     private static final Object KEYSTORE_LOCK = new Object();
     private static final int MAX_CONSECUTIVE_BOOT_FAILURES = 2;
     private static final int MAX_RENDERER_RECOVERIES = 2;
+    private static final int MAX_ERROR_BODY_BYTES = 16 * 1024;
     private static final String[] UI_LAYOUT_CACHE_KEYS = new String[]{
         "kw_corner_dial_v3",
         "kw_corner_dial_v8",
@@ -65,7 +69,7 @@ public class MainActivity extends BridgeActivity {
     private static volatile int sessionRendererRecoveries = 0;
 
     private final ExecutorService streamExecutor = Executors.newCachedThreadPool();
-    private final Map<String, HttpURLConnection> activeStreams = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, HttpURLConnection> activeStreams = new ConcurrentHashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean interfacesAttached = new AtomicBoolean(false);
     private final AtomicBoolean listenerRegistered = new AtomicBoolean(false);
@@ -405,6 +409,15 @@ public class MainActivity extends BridgeActivity {
         }
     };
 
+    private static boolean isKeyPermanentlyInvalidated(Throwable t) {
+        Throwable cur = t;
+        while (cur != null) {
+            if (cur instanceof KeyPermanentlyInvalidatedException) return true;
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
     private SecretKey getOrCreateSecretKey(boolean forceRegenerate) throws Exception {
         synchronized (KEYSTORE_LOCK) {
             KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
@@ -421,11 +434,19 @@ public class MainActivity extends BridgeActivity {
                         SecretKey existing = ((KeyStore.SecretKeyEntry) entry).getSecretKey();
                         if (existing != null) return existing;
                     }
+                    throw new IllegalStateException("KeyStore alias exists but did not yield a SecretKey");
                 } catch (Throwable t) {
-                    Log.w(TAG, "KeyStore entry unusable, regenerating alias", t);
-                    try {
-                        ks.deleteEntry(KEY_ALIAS);
-                    } catch (Throwable ignored) {}
+                    if (isKeyPermanentlyInvalidated(t)) {
+                        Log.w(TAG, "KeyStore entry permanently invalidated; regenerating alias", t);
+                        try {
+                            ks.deleteEntry(KEY_ALIAS);
+                        } catch (Throwable ignored) {}
+                    } else {
+                        // Never delete KEY_ALIAS on transient KeyStore errors; fail closed so existing encrypted secrets remain intact.
+                        Log.w(TAG, "Transient KeyStore read error; preserving existing key alias", t);
+                        if (t instanceof Exception) throw (Exception) t;
+                        throw new RuntimeException(t);
+                    }
                 }
             }
             KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
@@ -563,16 +584,22 @@ public class MainActivity extends BridgeActivity {
                     return ed.commit();
                 }
                 // minSdkVersion = 23+: strictly require AndroidKeyStore AES-256-GCM; fail closed with zero plaintext fallback.
+                // Delete/recreate KEY_ALIAS ONLY on KeyPermanentlyInvalidatedException; transient errors fail closed without wiping existing secrets.
                 String packed = null;
                 try {
                     SecretKey sk = getOrCreateSecretKey(false);
+                    Cipher probe = Cipher.getInstance(SecretVaultCodec.CIPHER_TRANSFORMATION);
+                    probe.init(Cipher.ENCRYPT_MODE, sk);
                     packed = SecretVaultCodec.encryptToGcm(sk, plainText, ANDROID_B64);
                 } catch (Throwable firstErr) {
-                    Log.w(TAG, "Initial KeyStore AES-GCM encryption failed; regenerating key alias", firstErr);
-                }
-                if (packed == null) {
-                    SecretKey sk = getOrCreateSecretKey(true);
-                    packed = SecretVaultCodec.encryptToGcm(sk, plainText, ANDROID_B64);
+                    if (isKeyPermanentlyInvalidated(firstErr)) {
+                        Log.w(TAG, "KeyStore key permanently invalidated in setSecret; regenerating alias", firstErr);
+                        SecretKey sk = getOrCreateSecretKey(true);
+                        packed = SecretVaultCodec.encryptToGcm(sk, plainText, ANDROID_B64);
+                    } else {
+                        Log.w(TAG, "Transient KeyStore failure in setSecret; failing closed without deleting key", firstErr);
+                        return false;
+                    }
                 }
                 if (packed == null) {
                     return false;
@@ -634,8 +661,19 @@ public class MainActivity extends BridgeActivity {
                     HttpURLConnection conn = null;
                     try {
                         URL url = new URL(urlStr);
+                        String proto = url.getProtocol();
+                        if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) {
+                            emitToJs(reqId, "error", "Unsupported URL scheme");
+                            return;
+                        }
                         conn = (HttpURLConnection) url.openConnection();
-                        activeStreams.put(reqId, conn);
+                        conn.setInstanceFollowRedirects(false);
+                        HttpURLConnection prev = activeStreams.put(reqId, conn);
+                        if (prev != null && prev != conn) {
+                            try {
+                                prev.disconnect();
+                            } catch (Throwable ignored) {}
+                        }
                         conn.setRequestMethod(method == null || method.isEmpty() ? "POST" : method);
                         conn.setConnectTimeout(15000);
                         conn.setReadTimeout(95000);
@@ -645,7 +683,14 @@ public class MainActivity extends BridgeActivity {
                             Iterator<String> keys = hdrs.keys();
                             while (keys.hasNext()) {
                                 String hk = keys.next();
-                                conn.setRequestProperty(hk, hdrs.optString(hk, ""));
+                                String hv = hdrs.optString(hk, "");
+                                if (hk == null || hk.isEmpty()
+                                    || hk.indexOf('\r') >= 0 || hk.indexOf('\n') >= 0
+                                    || hv.indexOf('\r') >= 0 || hv.indexOf('\n') >= 0) {
+                                    emitToJs(reqId, "error", "Invalid HTTP header");
+                                    return;
+                                }
+                                conn.setRequestProperty(hk, hv);
                             }
                         }
                         if (body != null && !body.isEmpty() && !"GET".equalsIgnoreCase(conn.getRequestMethod())) {
@@ -657,38 +702,49 @@ public class MainActivity extends BridgeActivity {
                             }
                         }
                         int status = conn.getResponseCode();
-                        InputStream is = status >= 200 && status < 400 ? conn.getInputStream() : conn.getErrorStream();
-                        if (status < 200 || status >= 400) {
-                            StringBuilder errSb = new StringBuilder();
+                        boolean okStatus = status >= 200 && status < 300;
+                        InputStream is = okStatus ? conn.getInputStream() : conn.getErrorStream();
+                        if (!okStatus) {
+                            String errBody = "";
                             if (is != null) {
-                                try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-                                    String ln;
-                                    while ((ln = br.readLine()) != null) {
-                                        errSb.append(ln).append('\n');
+                                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                                byte[] buf = new byte[2048];
+                                int totalRead = 0;
+                                try (InputStream errIn = is) {
+                                    int n;
+                                    while (totalRead < MAX_ERROR_BODY_BYTES && (n = errIn.read(buf, 0, Math.min(buf.length, MAX_ERROR_BODY_BYTES - totalRead))) != -1) {
+                                        baos.write(buf, 0, n);
+                                        totalRead += n;
                                     }
                                 }
+                                errBody = new String(baos.toByteArray(), StandardCharsets.UTF_8).trim();
                             }
-                            emitToJs(reqId, "http_error", status + ":" + errSb.toString().trim());
+                            if (!activityDestroyed && activeStreams.get(reqId) == conn) {
+                                emitToJs(reqId, "http_error", status + ":" + errBody);
+                            }
                             return;
                         }
+                        if (activityDestroyed || activeStreams.get(reqId) != conn) return;
                         emitToJs(reqId, "open", String.valueOf(status));
                         if (is != null) {
                             try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
                                 String line;
                                 while ((line = br.readLine()) != null) {
-                                    if (activityDestroyed || !activeStreams.containsKey(reqId)) break;
+                                    if (activityDestroyed || activeStreams.get(reqId) != conn) break;
                                     emitToJs(reqId, "line", line);
                                 }
                             }
                         }
-                        emitToJs(reqId, "done", "");
+                        if (!activityDestroyed && activeStreams.get(reqId) == conn) {
+                            emitToJs(reqId, "done", "");
+                        }
                     } catch (Throwable e) {
-                        if (!activityDestroyed && activeStreams.containsKey(reqId)) {
+                        if (!activityDestroyed && activeStreams.get(reqId) == conn) {
                             emitToJs(reqId, "error", e.getMessage() != null ? e.getMessage() : "手机网络断了，稍后再试");
                         }
                     } finally {
-                        activeStreams.remove(reqId);
                         if (conn != null) {
+                            activeStreams.remove(reqId, conn);
                             try {
                                 conn.disconnect();
                             } catch (Throwable ignored) {}

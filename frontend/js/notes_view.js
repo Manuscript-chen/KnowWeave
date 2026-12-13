@@ -528,6 +528,7 @@ export class NotesController {
  }
 
  async loadNote(path) {
+  const seq = (this._loadNoteSeq = (this._loadNoteSeq || 0) + 1);
   this._snapshotCurrentDraft();
   try {
    const [note, bl, subg] = await Promise.all([
@@ -535,6 +536,7 @@ export class NotesController {
     api.get(`/api/notes/backlinks?path=${encodeURIComponent(path)}`).catch(() => ({ backlinks: [], unlinked: [], outlinks: [] })),
     api.get(`/api/graph/for-note?path=${encodeURIComponent(path)}`).catch(() => ({ nodes: [], links: [] })),
    ]);
+   if (seq !== this._loadNoteSeq) return;
    this.offline = false;
    this.currentPath = note.path;
    const unsaved = this._unsavedDrafts.get(note.path);
@@ -554,6 +556,7 @@ export class NotesController {
    this.noteSubgraph = subg || { nodes: [], links: [] };
   } catch (e) {
    const localList = await getLocalSyncedNotes();
+   if (seq !== this._loadNoteSeq) return;
    const hit = localList.find((n) => n.path === path);
    if (hit) {
     this.offline = true;
@@ -565,6 +568,7 @@ export class NotesController {
     toast(e.message || '读取笔记失败', '✕');
    }
   }
+  if (seq !== this._loadNoteSeq) return;
   this.render();
   if (this._pendingAnchor) {
    const anc = this._pendingAnchor;
@@ -658,7 +662,7 @@ export class NotesController {
        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(folder)}</span>
        <span class="tiny mono" style="margin-left:2px;opacity:0.75">(${items.length})</span>
       </button>
-      <button type="button" class="icon-btn" data-add-in-folder="${esc(folder)}" title="在 ${esc(folder)} 内新建笔记" style="width:22px;height:22px">${ICONS.plus}</button>
+      <button type="button" class="icon-btn" data-add-in-folder="${esc(folder)}" title="在 ${esc(folder)} 内新建笔记" aria-label="在 ${esc(folder)} 内新建笔记" style="width:22px;height:22px">${ICONS.plus}</button>
      </div>
      ${
       isAddingHere
@@ -712,13 +716,13 @@ export class NotesController {
       <div style="display:flex;gap:4px;align-items:center">
        <button type="button" class="btn sm ghost" id="btnToggleNewFolder" title="新建自定义文件夹">${ICONS.folder}<span>文件夹</span></button>
        <button type="button" class="btn sm primary" id="btnNewNote" title="新建笔记">${ICONS.plus}<span>笔记</span></button>
-       <button type="button" class="icon-btn mobile-bar" id="btnCloseVaultTree" title="关闭">${ICONS.close}</button>
+       <button type="button" class="icon-btn mobile-bar" id="btnCloseVaultTree" title="关闭" aria-label="关闭目录">${ICONS.close}</button>
       </div>
      </div>
      <div class="search-box" style="margin-bottom:8px">
       <span style="display:inline-flex;opacity:0.65">${ICONS.search}</span>
       <input id="vaultSearchInp" placeholder="搜索笔记（回车混合检索）">
-      <button type="button" class="icon-btn" id="btnOrganizeNotes" style="width:24px;height:24px;margin-right:-6px" title="按学科归类整理与批量收纳笔记 (${activeNotes.length})">${ICONS.folder}</button>
+      <button type="button" class="icon-btn" id="btnOrganizeNotes" style="width:24px;height:24px;margin-right:-6px" title="按学科归类整理与批量收纳笔记 (${activeNotes.length})" aria-label="整理笔记">${ICONS.folder}</button>
      </div>
      <button type="button" class="btn sm ghost mobile-bar" id="btnNotesTreeOpenStore" style="width:100%;margin-bottom:8px;justify-content:center">${ICONS.archive}<span>去资料商城下载开放讲义 →</span></button>
      ${
@@ -817,7 +821,7 @@ export class NotesController {
         ${ICONS.sparkles}<span>AI 助学</span>
        </button>
        <button type="button" class="btn sm primary" id="btnSaveNote" title="保存修改 (Ctrl+S)">${note._hasUnsavedDraft ? '保存 •' : '保存'}</button>
-       <button type="button" class="icon-btn" id="btnMobileVaultMore" title="更多笔记操作（脉络叠览、反向链接、移动、复制、删除）">${ICONS.more}</button>
+       <button type="button" class="icon-btn" id="btnMobileVaultMore" title="更多笔记操作（脉络叠览、反向链接、移动、复制、删除）" aria-label="更多笔记操作">${ICONS.more}</button>
        <div class="hidden" aria-hidden="true">
         <button type="button" id="btnToggleVaultGraph"></button>
         <button type="button" id="btnInsertNoteLogicDag"></button>
@@ -932,7 +936,7 @@ export class NotesController {
           <div style="display:flex;gap:4px;align-items:center">
            <button type="button" class="btn sm ghost" id="btnVgoExpand" style="height:24px;padding:0 7px;font-size:12px">${this.graphOverlayExpanded ? '收窄' : '放大'}</button>
            <button type="button" class="btn sm ghost" id="btnVgoJumpFull" style="height:24px;padding:0 7px;font-size:12px">全屏脉络 →</button>
-           <button type="button" class="icon-btn" id="btnVgoClose" style="width:22px;height:22px" title="收起叠览">✕</button>
+           <button type="button" class="icon-btn" id="btnVgoClose" style="width:22px;height:22px" title="收起叠览" aria-label="收起叠览">✕</button>
           </div>
          </div>
          <canvas id="vaultMiniGraphCanvas"></canvas>
@@ -949,7 +953,7 @@ export class NotesController {
        <button type="button" data-rtab="links" class="${this.rightTab === 'links' ? 'on' : ''}">双链 (${blTotal})</button>
        <button type="button" data-rtab="tags" class="${this.rightTab === 'tags' ? 'on' : ''}">同标签 (${sameTagNotes.length})</button>
       </div>
-      <button type="button" class="icon-btn" id="btnCloseVaultLinks" title="收起右侧索引栏">${ICONS.close}</button>
+      <button type="button" class="icon-btn" id="btnCloseVaultLinks" title="收起右侧索引栏" aria-label="收起右侧索引栏">${ICONS.close}</button>
      </div>
 
      ${

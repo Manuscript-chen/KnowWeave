@@ -4,6 +4,7 @@
  * - 客户端与服务端双重硬屏蔽 .env / .env.* / secrets.json / 私钥证书 / .git/**。
  */
 import { api, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { getUiLang } from './i18n.js?v=84';
 import { esc, openModal, toast } from './ui.js?v=84';
 import { ICONS } from './icons.js?v=84';
 
@@ -177,27 +178,33 @@ export async function openProjectWorkspaceModal({
   let treeFiles = [];
   let previewFile = null;
   let searchQ = '';
+  let filterTimer = null;
+  let filterSeq = 0;
+  let previewSeq = 0;
 
-  const loadTree = async () => {
+  const loadTree = async (expectedSeq = null) => {
     if (!status?.bound) {
-      treeFiles = [];
+      if (expectedSeq === null || expectedSeq === filterSeq) treeFiles = [];
       return;
     }
     if (status.offline_local) {
       const loc = getLocalCachedProject(sessionId);
       const q = searchQ.trim().toLowerCase();
-      treeFiles = (loc?.files || [])
+      const next = (loc?.files || [])
         .filter((f) => !isSensitiveRelPath(f.path) && (!q || f.path.toLowerCase().includes(q)))
         .map((f) => ({ path: f.path, size: (f.content || '').length, language: '' }));
+      if (expectedSeq === null || expectedSeq === filterSeq) treeFiles = next;
       return;
     }
     try {
       const res = await api.get(
         `/api/harness/project/tree?session_id=${encodeURIComponent(sessionId)}&max_files=240${searchQ.trim() ? `&q=${encodeURIComponent(searchQ.trim())}` : ''}`
       );
-      treeFiles = res?.files || [];
+      if (expectedSeq === null || expectedSeq === filterSeq) {
+        treeFiles = res?.files || [];
+      }
     } catch {
-      treeFiles = [];
+      if (expectedSeq === null || expectedSeq === filterSeq) treeFiles = [];
     }
   };
 
@@ -208,11 +215,38 @@ export async function openProjectWorkspaceModal({
     width: 760,
     bodyHTML: `<div id="kwProjectModalHost" data-project-modal-sid="${esc(sessionId)}" style="display:grid;gap:12px"></div>`,
     footHTML: `<button type="button" class="btn" id="btnCloseProjModal">完成</button>`,
+    onClose: () => {
+      if (filterTimer) {
+        clearTimeout(filterTimer);
+        filterTimer = null;
+      }
+      filterSeq += 1;
+      previewSeq += 1;
+    },
     onMount: (mRoot, close) => {
       const host = mRoot.querySelector('#kwProjectModalHost');
       mRoot.querySelector('#btnCloseProjModal').onclick = close;
 
+      const buildFileListHTML = (curMountedSet) =>
+        treeFiles.length
+          ? treeFiles
+              .slice(0, 150)
+              .map(
+                (f) => `<div class="kw-proj-file-row ${previewFile?.path === f.path ? 'is-on' : ''}" data-proj-open-file="${esc(f.path)}">
+                  <input type="checkbox" data-proj-mount-file="${esc(f.path)}" ${curMountedSet.has(f.path) ? 'checked' : ''} title="勾选此文件作为本会话聚焦源码" style="flex:none;cursor:pointer;margin:0">
+                  <span class="kw-proj-file-path mono" title="${esc(f.path)}">${esc(f.path)}</span>
+                  <button type="button" class="btn sm ghost kw-proj-cite-btn" data-proj-cite="${esc(f.path)}" title="引用此文件到对话输入框">@引用</button>
+                </div>`
+              )
+              .join('')
+          : `<div class="tiny" style="padding:14px;text-align:center">未匹配到文件</div>`;
+
       const render = () => {
+        if (filterTimer) {
+          clearTimeout(filterTimer);
+          filterTimer = null;
+        }
+        if (!host || !host.isConnected) return;
         const proj = status?.project || null;
         const tmode = proj?.teach_mode || 'co_build';
         const tier = status?.approval_tier || proj?.approval_tier || 'ask';
@@ -316,29 +350,28 @@ export async function openProjectWorkspaceModal({
 
           ${
             proj
-              ? `<div style="display:flex;gap:6px;flex-wrap:wrap">
-                  <button type="button" class="btn sm ghost" data-proj-quick="请先浏览当前项目结构并从入口文件开始，用清晰的步骤带我理解这个项目的整体架构与核心数据流。">带我读懂项目架构</button>
-                  <button type="button" class="btn sm ghost" data-proj-quick="请采用边做边教模式：先检查当前项目里最值得改进的一处代码或隐患，讲清原理后再用红绿差异审批带我修改并验证。">边做边教排查改进</button>
-                  <button type="button" class="btn sm ghost" data-proj-quick="请按模块列出当前项目的核心文件清单，告诉我应该按什么顺序阅读源码最容易上手。">制定源码阅读顺序</button>
-                 </div>
+              ? (() => {
+                  const isEn = getUiLang() === 'en';
+                  const qpArch = isEn
+                    ? 'Please explore the current project structure starting from the entry file, and walk me through the architecture and core data flow step by step.'
+                    : '请先浏览当前项目结构并从入口文件开始，用清晰的步骤带我理解这个项目的整体架构与核心数据流。';
+                  const qpCoBuild = isEn
+                    ? 'Please use Co-Build & Teach mode: inspect the project for the highest-impact code improvement or risk, explain the root cause first, and then guide me through a diff-approved fix and verification.'
+                    : '请采用边做边教模式：先检查当前项目里最值得改进的一处代码或隐患，讲清原理后再用红绿差异审批带我修改并验证。';
+                  const qpReadOrder = isEn
+                    ? 'Please list the core files of this project grouped by module and recommend the best source-reading order to ramp up quickly.'
+                    : '请按模块列出当前项目的核心文件清单，告诉我应该按什么顺序阅读源码最容易上手。';
+                  return `<div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="btn sm ghost" data-proj-quick="${esc(qpArch)}">带我读懂项目架构</button>
+                  <button type="button" class="btn sm ghost" data-proj-quick="${esc(qpCoBuild)}">边做边教排查改进</button>
+                  <button type="button" class="btn sm ghost" data-proj-quick="${esc(qpReadOrder)}">制定源码阅读顺序</button>
+                 </div>`;
+                })() + `
                  <div class="kw-proj-browser">
                   <div class="kw-proj-tree-col">
                     <input class="input" id="inpProjFileFilter" value="${esc(searchQ)}" placeholder="筛选项目文件路径…" style="height:32px;font-size:12.5px;margin-bottom:6px">
                     <div class="kw-proj-file-list">
-                      ${
-                        treeFiles.length
-                          ? treeFiles
-                              .slice(0, 150)
-                              .map(
-                                (f) => `<div class="kw-proj-file-row ${previewFile?.path === f.path ? 'is-on' : ''}" data-proj-open-file="${esc(f.path)}">
-                                  <input type="checkbox" data-proj-mount-file="${esc(f.path)}" ${mountedSet.has(f.path) ? 'checked' : ''} title="勾选此文件作为本会话聚焦源码" style="flex:none;cursor:pointer;margin:0">
-                                  <span class="kw-proj-file-path mono" title="${esc(f.path)}">${esc(f.path)}</span>
-                                  <button type="button" class="btn sm ghost kw-proj-cite-btn" data-proj-cite="${esc(f.path)}" title="引用此文件到对话输入框">@引用</button>
-                                </div>`
-                              )
-                              .join('')
-                          : `<div class="tiny" style="padding:14px;text-align:center">未匹配到文件</div>`
-                      }
+                      ${buildFileListHTML(mountedSet)}
                     </div>
                   </div>
                   <div class="kw-proj-preview-col">
@@ -512,33 +545,85 @@ export async function openProjectWorkspaceModal({
           };
         });
 
-        host.querySelectorAll('[data-proj-mount-file]').forEach((cb) => {
-          cb.addEventListener('click', (ev) => ev.stopPropagation());
-          cb.addEventListener('change', async () => {
-            const rel = cb.dataset.projMountFile;
-            if (!rel) return;
-            const nextSet = new Set(mountedSet);
-            if (cb.checked) nextSet.add(rel);
-            else nextSet.delete(rel);
-            const nextList = Array.from(nextSet);
-            try {
+        const bindFileListEvents = (listScope, curMountedSet) => {
+          if (!listScope) return;
+          listScope.querySelectorAll('[data-proj-mount-file]').forEach((cb) => {
+            cb.addEventListener('click', (ev) => ev.stopPropagation());
+            cb.addEventListener('change', async () => {
+              const rel = cb.dataset.projMountFile;
+              if (!rel) return;
+              const nextSet = new Set(curMountedSet);
+              if (cb.checked) nextSet.add(rel);
+              else nextSet.delete(rel);
+              const nextList = Array.from(nextSet);
+              try {
+                if (status?.offline_local) {
+                  const loc = getLocalCachedProject(sessionId);
+                  if (loc) {
+                    loc.mounted_files = nextList;
+                    saveLocalCachedProject(sessionId, loc);
+                  }
+                  status = { ...status, mounted_files: nextList, project: { ...(status.project || {}), mounted_files: nextList } };
+                } else {
+                  status = await api.put('/api/harness/project', { session_id: sessionId, mounted_files: nextList });
+                }
+                await onChanged?.(status);
+                render();
+              } catch (e) {
+                toast(e?.message || '更新勾选文件失败', '✕');
+              }
+            });
+          });
+
+          listScope.querySelectorAll('[data-proj-cite]').forEach((btn) => {
+            btn.onclick = (ev) => {
+              ev.stopPropagation();
+              const rel = btn.dataset.projCite;
+              let inlineSnippet = '';
               if (status?.offline_local) {
                 const loc = getLocalCachedProject(sessionId);
-                if (loc) {
-                  loc.mounted_files = nextList;
-                  saveLocalCachedProject(sessionId, loc);
-                }
-                status = { ...status, mounted_files: nextList, project: { ...(status.project || {}), mounted_files: nextList } };
-              } else {
-                status = await api.put('/api/harness/project', { session_id: sessionId, mounted_files: nextList });
+                const hit = (loc?.files || []).find((f) => f.path === rel);
+                if (hit) inlineSnippet = `\n\n\`\`\`\n// ${hit.path}\n${String(hit.content || '').slice(0, 6000)}\n\`\`\`\n`;
               }
-              await onChanged?.(status);
-              render();
-            } catch (e) {
-              toast(e?.message || '更新勾选文件失败', '✕');
-            }
+              close();
+              onInsertReference?.(rel, inlineSnippet);
+            };
           });
-        });
+
+          listScope.querySelectorAll('[data-proj-open-file]').forEach((row) => {
+            row.onclick = async () => {
+              const rel = row.dataset.projOpenFile;
+              if (!rel) return;
+              const pSeq = ++previewSeq;
+              if (status?.offline_local) {
+                const loc = getLocalCachedProject(sessionId);
+                const hit = (loc?.files || []).find((f) => f.path === rel);
+                if (hit && pSeq === previewSeq) {
+                  const lines = String(hit.content || '').split('\n');
+                  previewFile = {
+                    path: hit.path,
+                    content: hit.content,
+                    numbered: lines.slice(0, 300).map((l, i) => `${String(i + 1).padStart(4, ' ')} | ${l}`).join('\n'),
+                  };
+                  render();
+                }
+                return;
+              }
+              try {
+                const loaded = await api.get(
+                  `/api/harness/project/file?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(rel)}&start_line=1&end_line=260`
+                );
+                if (pSeq !== previewSeq) return;
+                previewFile = loaded;
+                render();
+              } catch (e) {
+                if (pSeq === previewSeq) toast(e?.message || '读取文件失败', '✕');
+              }
+            };
+          });
+        };
+
+        bindFileListEvents(host.querySelector('.kw-proj-file-list'), mountedSet);
 
         host.querySelectorAll('[data-proj-quick]').forEach((btn) => {
           btn.onclick = () => {
@@ -548,59 +633,21 @@ export async function openProjectWorkspaceModal({
           };
         });
 
-        host.querySelector('#inpProjFileFilter')?.addEventListener('input', async (ev) => {
+        host.querySelector('#inpProjFileFilter')?.addEventListener('input', (ev) => {
           searchQ = ev.target.value || '';
-          await loadTree();
-          render();
-          const inp = host.querySelector('#inpProjFileFilter');
-          if (inp) {
-            inp.focus();
-            inp.setSelectionRange(searchQ.length, searchQ.length);
-          }
-        });
-
-        host.querySelectorAll('[data-proj-cite]').forEach((btn) => {
-          btn.onclick = (ev) => {
-            ev.stopPropagation();
-            const rel = btn.dataset.projCite;
-            let inlineSnippet = '';
-            if (status?.offline_local) {
-              const loc = getLocalCachedProject(sessionId);
-              const hit = (loc?.files || []).find((f) => f.path === rel);
-              if (hit) inlineSnippet = `\n\n\`\`\`\n// ${hit.path}\n${String(hit.content || '').slice(0, 6000)}\n\`\`\`\n`;
-            }
-            close();
-            onInsertReference?.(rel, inlineSnippet);
-          };
-        });
-
-        host.querySelectorAll('[data-proj-open-file]').forEach((row) => {
-          row.onclick = async () => {
-            const rel = row.dataset.projOpenFile;
-            if (!rel) return;
-            if (status?.offline_local) {
-              const loc = getLocalCachedProject(sessionId);
-              const hit = (loc?.files || []).find((f) => f.path === rel);
-              if (hit) {
-                const lines = String(hit.content || '').split('\n');
-                previewFile = {
-                  path: hit.path,
-                  content: hit.content,
-                  numbered: lines.slice(0, 300).map((l, i) => `${String(i + 1).padStart(4, ' ')} | ${l}`).join('\n'),
-                };
-                render();
-              }
-              return;
-            }
-            try {
-              previewFile = await api.get(
-                `/api/harness/project/file?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(rel)}&start_line=1&end_line=260`
-              );
-              render();
-            } catch (e) {
-              toast(e?.message || '读取文件失败', '✕');
-            }
-          };
+          const seq = ++filterSeq;
+          if (filterTimer) clearTimeout(filterTimer);
+          filterTimer = setTimeout(async () => {
+            filterTimer = null;
+            if (!host || !host.isConnected) return;
+            await loadTree(seq);
+            if (seq !== filterSeq || !host.isConnected) return;
+            const listEl = host.querySelector('.kw-proj-file-list');
+            if (!listEl) return;
+            const curMounted = new Set(status?.mounted_files || status?.project?.mounted_files || []);
+            listEl.innerHTML = buildFileListHTML(curMounted);
+            bindFileListEvents(listEl, curMounted);
+          }, 180);
         });
 
         host.querySelector('#btnProjAskThisFile')?.addEventListener('click', () => {
@@ -611,7 +658,11 @@ export async function openProjectWorkspaceModal({
             extra = `\n\n\`\`\`\n// ${rel}\n${String(previewFile.content).slice(0, 6000)}\n\`\`\``;
           }
           close();
-          onSendPrompt?.(`请先阅读项目文件 \`${rel}\`，结合它的上下游调用关系，用「边做边教」的方式带我梳理核心逻辑并指出可以优化或需要注意的地方。${extra}`);
+          const askFilePrompt =
+            getUiLang() === 'en'
+              ? `Please read project file \`${rel}\` along with its upstream/downstream call sites, and walk me through its core logic in Co-Build & Teach mode while highlighting potential risks or improvements.${extra}`
+              : `请先阅读项目文件 \`${rel}\`，结合它的上下游调用关系，用「边做边教」的方式带我梳理核心逻辑并指出可以优化或需要注意的地方。${extra}`;
+          onSendPrompt?.(askFilePrompt);
         });
       };
 

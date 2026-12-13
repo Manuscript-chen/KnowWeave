@@ -1521,7 +1521,6 @@ class _StudioModelsPanel {
   });
 
   // ==================== 模型接入两个入口：小窗 / 模态弹出（不整页接管） ====================
-  box.querySelector('#btnModelsBackToChat')?.addEventListener('click', () => this.exitToChatWorkspace());
 
   const persistProviderWithModels = async (draft, nextModels, defaultMid = '', { syncServer = false } = {}) => {
    const saved = saveDirectProvider({

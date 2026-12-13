@@ -366,9 +366,13 @@ export function runSandboxedJsInIframe(srcCode, rawStdin = '', { timeoutMs = 300
     document.body.appendChild(sc);
   }
 
+  var started = false;
   window.addEventListener('message', function(ev) {
+    if (ev.source !== window.parent) return;
     var d = ev && ev.data;
     if (!d || d.type !== 'kw_sandbox_exec' || d.runId !== EXPECTED_ID) return;
+    if (started) return;
+    started = true;
     var startTs = performance.now();
     var codeStr = String(d.code || '');
     var stdinVal = String(d.stdin || '');
