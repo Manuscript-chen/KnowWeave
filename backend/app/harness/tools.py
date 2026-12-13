@@ -194,16 +194,13 @@ async def run_declarative_tool(tool_def: dict, args: dict, ctx: ToolContext) -> 
         return f"$$ {sp.latex(res)} $$"
     if kind == "http":
         import httpx
-        from ..util import validate_safe_external_url
+        from .. import net_guard
         url = (defn.get("url") or "").format(**safe_args)
-        safe_url = validate_safe_external_url(url)
         method = (defn.get("method") or "GET").upper()
         headers = {k: str(v).format(**safe_args) for k, v in (defn.get("headers") or {}).items()}
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
-            if method == "GET":
-                r = await client.get(safe_url, params=args, headers=headers)
-            else:
-                r = await client.request(method, safe_url, json=args, headers=headers)
+            req_kw = {"params": args, "headers": headers} if method == "GET" else {"json": args, "headers": headers}
+            r = await net_guard.safe_request(client, method, url, **req_kw)
             return f"HTTP {r.status_code}\n{r.text[:1800]}"
     tpl = defn.get("template") or "{input}"
     merged = {**{"input": json.dumps(args, ensure_ascii=False)}, **safe_args}

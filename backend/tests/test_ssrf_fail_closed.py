@@ -508,3 +508,37 @@ def test_sync_private_vault_walls_outbound_and_inbound(client, monkeypatch):
     assert "INBOX_ORIGINAL" in (store.read_note("_inbox/draft.md") or {}).get("content", "")
     assert store.read_note("_private/新建渗透.md") is None
     assert store.read_note("我的私密/新建渗透.md") is None
+
+
+def test_util_validate_safe_external_url_and_webhook_delegate_to_fail_closed_net_guard(client, monkeypatch):
+    """util.validate_safe_external_url & hooks._webhook reuse Fail-Closed net_guard (CGNAT, DNS fail, airgapped)."""
+    from app.harness import hooks
+    from app.util import validate_safe_external_url
+
+    with pytest.raises(ValueError):
+        validate_safe_external_url("http://100.64.1.1/cgnat")
+
+    def fake_gai_fail(host, port, *args, **kwargs):
+        raise socket.gaierror(11001, "getaddrinfo failed")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_gai_fail)
+    with pytest.raises(ValueError):
+        validate_safe_external_url("https://unresolvable.invalid/hook")
+
+    # Webhook must also respect airgapped_offline=True with zero outbound HTTP
+    client.put("/api/system/preferences", json={"privacy": {"airgapped_offline": True}})
+
+    class FailOnOutboundTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise AssertionError(f"Webhook outbound HTTP attempted while airgapped: {request.url}")
+
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(*a, **{**kw, "transport": FailOnOutboundTransport()}),
+    )
+    ctx = hooks.HookContext(event="after_turn", session={"id": "s1"}, user_text="hi", answer="ok")
+    with pytest.raises(Exception):
+        asyncio.run(hooks._webhook(ctx, {"url": "https://1.1.1.1/hook"}))
+

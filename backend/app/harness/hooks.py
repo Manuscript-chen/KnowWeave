@@ -247,12 +247,11 @@ async def _reindex(ctx: HookContext, conf: dict):
 
 @action("webhook", "向自定义 URL 发送 POST（config.url）")
 async def _webhook(ctx: HookContext, conf: dict):
-    from ..util import validate_safe_external_url
+    from .. import net_guard
     url = conf.get("url")
     if not url:
         return []
-    safe_url = validate_safe_external_url(str(url))
     payload = {"event": ctx.event, "session_id": ctx.session.get("id"), "user": ctx.user_text, "answer": ctx.answer[:4000]}
     async with httpx.AsyncClient(timeout=10, follow_redirects=False) as c:
-        await c.post(safe_url, json=payload)
+        await net_guard.safe_request(c, "POST", str(url), json=payload)
     return []

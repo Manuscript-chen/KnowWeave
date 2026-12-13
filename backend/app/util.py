@@ -255,43 +255,13 @@ def chunk_text(text: str, size: int = 600, overlap: int = 80) -> list[str]:
 
 
 def validate_safe_external_url(url: str, *, allow_private_lan: bool = False) -> str:
-    """校验外部 HTTP(S) URL，拦截环回地址、云元数据地址（169.254.169.254）及非法协议，防止 SSRF。"""
-    import ipaddress
-    import socket
-    from urllib.parse import urlparse
+    """校验外部 HTTP(S) URL，复用 net_guard Fail-Closed 策略拦截环回、私网、CGNAT、元数据及 DNS 解析失败主机。"""
+    from . import net_guard
 
     raw = (url or "").strip()
-    if not raw:
-        raise ValueError("URL 不能为空")
-    parsed = urlparse(raw)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("仅支持 http:// 或 https:// 协议")
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise ValueError("URL 缺少主机名")
-    if host in ("localhost", "localhost.localdomain", "metadata.google.internal", "metadata"):
-        raise ValueError(f"出于安全策略禁止访问内网/元数据主机：{host}")
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        ips = {info[4][0] for info in infos if info and info[4]}
-    except Exception:
-        # 无法解析时尝试直接按 IP 校验；普通外网域名在离线测试环境允许通过基本语法校验
-        ips = {host}
-    _rfc1918 = (
-        ipaddress.ip_network("10.0.0.0/8"),
-        ipaddress.ip_network("172.16.0.0/12"),
-        ipaddress.ip_network("192.168.0.0/16"),
-        ipaddress.ip_network("fc00::/7"),
-    )
-    for ip_str in ips:
-        try:
-            ip_obj = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
-            raise ValueError(f"出于安全策略禁止访问本地或保留地址：{host}")
-        if not allow_private_lan and any(ip_obj in net for net in _rfc1918):
-            raise ValueError(f"出于安全策略禁止访问内网地址：{host}")
+    ok, err = net_guard.validate_outbound_url(raw, allow_lan=allow_private_lan, resolve_dns=True)
+    if not ok:
+        raise ValueError(err or "出于安全策略禁止访问目标地址")
     return raw
 
 
