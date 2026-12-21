@@ -1,0 +1,170 @@
+/* =====================================================================
+   B9-闪卡与日历 · 手机端 · 容器与背景
+   内容：板块外框、底色、边框、圆角、阴影、内边距、排版布局（flex / grid）
+   范围：只影响这个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  #dailyFlashCard .flash-stage {
+    height: 124px;
+  }
+  #dailyFlashCard .flash-face {
+    padding: 10px 12px;
+    font-size: var(--fs-sm);
+  }
+  .prose {
+    font-size: var(--fs-base);
+    line-height: 1.78;
+    color: var(--ink);
+    min-width: 0px;
+    max-width: 100%;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .prose > :first-child {
+    margin-top: 0px;
+  }
+  .prose > :last-child {
+    margin-bottom: 0px;
+  }
+  .prose p {
+    margin: 0px 0px 11px;
+  }
+  .prose .katex-display,
+  .katex-display {
+    max-width: 100%;
+    margin: 0.45em 0px;
+    overflow: auto hidden;
+  }
+  .math-display {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+    margin: 14px 0px;
+    padding: 12px 14px;
+    overflow: auto hidden;
+    text-align: center;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--bg-elev) 48%, transparent);
+  }
+  .flash-stage {
+    perspective: 1100px;
+    height: 190px;
+    cursor: pointer;
+  }
+  .flash-inner {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    transform-style: preserve-3d;
+  }
+  .flash-face {
+    position: absolute;
+    inset: 0px;
+    backface-visibility: hidden;
+    border: 1px solid var(--line-2);
+    border-radius: var(--radius);
+    background: var(--bg-elev);
+    padding: 16px 20px;
+    overflow: hidden auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .flash-face > :first-child {
+    margin-top: auto;
+  }
+  .flash-face > :last-child {
+    margin-bottom: auto;
+  }
+  .flash-face.back {
+    transform: rotateY(180deg);
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  /* 原本写在 @media (max-width: 860px) 里，本设备生效，已展开 */
+  .prose {
+    font-size: var(--font-size-body, var(--fs-base));
+    line-height: 1.68;
+  }
+  .math-display {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .kw-weekly-sub-block {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+  }
+  .kw-mcal {
+    user-select: none;
+    padding: 1px 0px;
+  }
+  .kw-mcal-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 4px;
+    padding: 0px 2px;
+  }
+  .kw-mcal-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .kw-mcal-weekdays {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0px, 1fr));
+    text-align: center;
+    font-size: var(--fs-2xs);
+    color: var(--ink-3);
+    margin-bottom: 2px;
+  }
+  .kw-mcal-grid {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0px, 1fr));
+    row-gap: 1.5px;
+  }
+  .prose {
+    min-width: 0px;
+    max-width: 100%;
+    overflow-wrap: break-word;
+  }
+  .prose .katex-display,
+  .math-display {
+    max-width: 100%;
+    overflow-x: auto;
+    box-sizing: border-box;
+  }
+  #dailyFlashCard .flash-stage.is-compact {
+    height: 104px;
+  }
+  #dailyFlashCard .kw-weekly-sub-block {
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px dashed var(--line);
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  html[data-skin="atelier"] .daily-hero,
+  html[data-skin="atelier"] .math-display {
+    background: color-mix(in srgb, var(--bg-elev) 82%, var(--bg-subtle));
+    border: 1px solid var(--line-2);
+    box-shadow: none;
+  }
+}

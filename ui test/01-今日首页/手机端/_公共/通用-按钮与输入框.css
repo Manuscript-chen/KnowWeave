@@ -1,0 +1,189 @@
+/* =====================================================================
+   今日首页 · 手机端 · 通用按钮与输入框
+   内容：所有能点的东西：按钮、链接、复选框、输入框、整块可点的卡片
+   范围：被本页 3 个以上板块共用（比如通用按钮 .btn）。改这里会影响好几个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 base ── */
+@layer base {
+  .prose,
+  .daily-hero-desc,
+  .daily-plan-detail,
+  .daily-rec-reason,
+  .kw-insight-cap-sub {
+    font-family: var(--font-reading);
+    line-height: var(--reading-lh);
+    letter-spacing: var(--reading-ls);
+  }
+  .daily-greet-title,
+  .daily-hero-title,
+  .daily-plan-title,
+  .daily-rec-title,
+  .kw-insight-cap-title {
+    font-family: var(--font-reading);
+    font-weight: var(--reading-heading-weight);
+  }
+  .kw-ico {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 auto;
+    display: block;
+  }
+}
+
+/* ── 来自 app.css · 层级 components ── */
+@layer components {
+  .btn {
+    min-height: 32px;
+    height: 32px;
+    max-width: 100%;
+    padding: 0px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--bg-elev);
+    color: var(--ink);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: var(--fs-sm);
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    flex-shrink: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .btn svg {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 auto;
+  }
+  .btn.ghost {
+    border-color: transparent;
+    background: none;
+    color: var(--ink-2);
+  }
+  .btn.sm {
+    height: 28px;
+    min-height: 28px;
+    padding: 0px 10px;
+    font-size: var(--fs-xs);
+    border-radius: 7px;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .prose span.katex,
+  .daily-hero span.katex,
+  .daily-plan-row span.katex {
+    display: inline-block;
+    max-width: 100%;
+    overflow: auto hidden;
+    vertical-align: middle;
+    box-sizing: border-box;
+    scrollbar-width: none;
+    line-height: 1.28;
+  }
+  .row-between > :not(.btn):not(.icon-btn):not(.switch):not(.seg):not(.pill-select):not(.chip) {
+    min-width: 0px;
+  }
+  .tiny {
+    font-size: var(--fs-xs);
+    color: var(--ink-3);
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  /* 原本写在 @media (max-width: 860px) 里，本设备生效，已展开 */
+  .tiny {
+    font-size: var(--fs-sm);
+    line-height: 1.4;
+  }
+  .btn {
+    height: 38px;
+    min-height: 38px;
+    padding: 0px 13px;
+    font-size: var(--fs-body-sm);
+  }
+  .btn.sm {
+    height: 34px;
+    min-height: 34px;
+    padding: 0px 11px;
+    font-size: var(--fs-sm);
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .btn {
+    position: relative;
+  }
+  button,
+  input,
+  [role="button"],
+  [tabindex] {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  /* 原本写在 @media (max-width: 860px) 里，本设备生效，已展开 */
+  html .btn {
+    min-height: 38px;
+  }
+  html .btn.sm {
+    min-height: 36px;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .daily-hero-title,
+  .daily-greet-title,
+  .daily-rec-title,
+  .kw-insight-cap-title {
+    text-wrap: balance;
+  }
+  html[data-skin] .daily-wrap .kw-meta-tag::before,
+  .daily-wrap .kw-meta-tag::before {
+    display: none;
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  html[data-skin] .btn,
+  html[data-skin] .btn.sm {
+    border-radius: var(--skin-btn-radius);
+  }
+  html[data-skin] .btn:not(.ghost) {
+    box-shadow: 0 1.5px 0 color-mix(in srgb, var(--line-2) 80%, var(--ink) 20%);
+  }
+  html[data-skin] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn)) {
+    border-color: var(--line-2);
+    background: var(--bg-elev);
+  }
+  html[data-skin] .prose,
+  html[data-skin] .daily-hero-desc,
+  html[data-skin] .daily-plan-detail,
+  html[data-skin] .daily-rec-reason,
+  html[data-skin] .kw-insight-cap-sub {
+    font-family: var(--font-reading);
+    line-height: var(--reading-lh);
+    letter-spacing: var(--reading-ls);
+  }
+  html[data-skin] .daily-greet-title,
+  html[data-skin] .daily-hero-title,
+  html[data-skin] .daily-plan-title,
+  html[data-skin] .daily-rec-title,
+  html[data-skin] .kw-insight-cap-title {
+    font-family: var(--font-reading);
+    font-weight: var(--reading-heading-weight);
+  }
+}

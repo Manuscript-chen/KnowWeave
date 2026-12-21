@@ -1,0 +1,82 @@
+/* =====================================================================
+   B6-学习路径 · 电脑端 · 容器与背景
+   内容：板块外框、底色、边框、圆角、阴影、内边距、排版布局（flex / grid）
+   范围：只影响这个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 components ── */
+@layer components {
+  .kw-path-track-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    max-width: 100%;
+    padding: 2px 0px 8px;
+    margin-bottom: 4px;
+    scrollbar-width: thin;
+  }
+  .kw-path-scroll-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+    padding-bottom: 4px;
+    scrollbar-width: thin;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .kw-gap-pill-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-top: auto;
+    padding-top: 7px;
+    border-top: 1px solid var(--line);
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  /* 原本写在 @media (min-width: 861px) 里，本设备生效，已展开 */
+  .kw-gap-pill-row {
+    flex-wrap: wrap;
+    row-gap: 5px;
+    overflow: visible;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .kw-prereq-chip {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    overflow: hidden;
+    background: var(--bg-subtle);
+  }
+  .kw-prereq-chip.is-zone-red {
+    border-color: color-mix(in srgb, var(--err) 45%, var(--line));
+  }
+}
+
+/* ── 来自 app.css · 层级 utilities ── */
+@layer utilities {
+  [data-edge-fade="x"] {
+    --kw-fade-x: 28px;
+  }
+  [data-edge-fade="x"][data-fade-end="1"]:not([data-fade-start="1"]) {
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - var(--kw-fade-x)), rgba(0, 0, 0, 0.42) calc(100% - var(--kw-fade-x) * 0.45), transparent 100%);
+  }
+  .kw-path-scroll-wrap[data-edge-fade="x"] {
+    --kw-fade-x: 42px;
+    padding-right: 18px;
+  }
+  #dailyPathTrackBar[data-edge-fade="x"] {
+    --kw-fade-x: 32px;
+  }
+}

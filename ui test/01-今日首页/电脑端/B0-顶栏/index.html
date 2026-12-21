@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-motion="2" data-bg-motion="2" data-ui-motion="1" data-skin="atelier" data-palette="amber" data-lang="zh-CN" data-bg-motif="inversion_grid" data-anim-view-morph="1" data-anim-sidebar="1" data-anim-expressive="1" data-theme-pref="light" data-guide-style="circle" data-btn-style="tactile" data-font="sans" data-font-size="15" data-math-scale="1.04" data-density="comfortable" data-send-on-enter="1" data-slash-autocomplete="1" data-auto-open-inspector="1" data-sound-cue="0" data-floating-ball="0" style="--font-size-body: 15px; --fs-base: 15px; --font-scale: 1.0000; --math-scale: 1.04;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B0-顶栏 · 电脑端</title>
+  <!-- ① 样式层级顺序：决定哪一组样式优先级更高（不要删） -->
+  <style>
+    @layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+    @import url("../../../shared/vendor/katex/katex.min.css") layer(vendor);
+  </style>
+  <link rel="stylesheet" href="../../../shared/vendor/fonts/fonts.css">
+  <!-- ② 设计变量：全站颜色、字号、圆角、间距都在这里定义 -->
+  <link rel="stylesheet" href="../../../shared/tokens.css">
+  <!-- ③ 本页公共：页面底座 + 多个板块共用的组件 -->
+  <link rel="stylesheet" href="../_公共/页面底座.css">
+  <link rel="stylesheet" href="../_公共/通用-基础重置.css">
+  <link rel="stylesheet" href="../_公共/通用-容器与背景.css">
+  <link rel="stylesheet" href="../_公共/通用-文字.css">
+  <link rel="stylesheet" href="../_公共/通用-按钮与输入框.css">
+  <link rel="stylesheet" href="../_公共/通用-交互状态.css">
+  <link rel="stylesheet" href="../_公共/通用-动画效果.css">
+  <!-- ④ 本板块自己的样式（你主要改这里） -->
+  <link rel="stylesheet" href="1-容器与背景.css">
+  <link rel="stylesheet" href="3-按钮与输入框.css">
+  <link rel="stylesheet" href="5-交互状态.css">
+  <link rel="stylesheet" href="6-动画效果.css">
+  <!-- ⑤ 预览外框，不属于产品 -->
+  <link rel="stylesheet" href="../../../shared/playground.css">
+</head>
+<body data-font="sans" data-density="comfortable" style="background:rgb(252, 249, 244);padding:24px">
+  <!-- 下面这几层空壳是「父级容器」，保留它们是为了让 CSS 选择器能对上，别删 -->
+  <div class="shell" id="shell" data-active-view="chat">
+    <main class="stage" id="mainStage">
+      <section class="view active" id="view-chat" data-kw-demo-observed="1">
+        <div class="home-morph-host">
+          <div class="home-layer active" id="homeDailyLayer" data-kw-stage="" style="width:1180px">
+            <!-- ================= B0-顶栏 开始 ================= -->
+            <div class="daily-topbar">
+              <button type="button" class="icon-btn mobile-bar kw-mob-menu-btn kw-mob-circle-btn" id="btnDailyMobileSb" data-open-mob-nav="1" title="打开导航菜单" aria-label="打开导航菜单">
+                <svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3.4" y1="6" x2="16.6" y2="6"></line><line x1="3.4" y1="10" x2="16.6" y2="10"></line><line x1="3.4" y1="14" x2="16.6" y2="14"></line></svg>
+              </button>
+              <button type="button" class="icon-btn kw-expand-sb-btn hide-on-mobile" id="btnDailyExpandSb" title="展开对话侧栏 (Ctrl+B)" aria-label="展开对话侧栏">
+                <svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.6" y="3.6" width="14.8" height="12.8" rx="2.2"></rect><line x1="7.4" y1="3.6" x2="7.4" y2="16.4"></line></svg>
+              </button>
+              <!-- 【容器】 · 103×22 · .daily-crumb -->
+              <div class="daily-crumb">
+                <!-- 【容器】 · 16×16 · .daily-sun-ico -->
+                <span class="daily-sun-ico hide-on-mobile" style="color:var(--accent);display:inline-grid;place-items:center">
+                  <!-- 【图标】 · 16×16 -->
+                  <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"><circle cx="9" cy="9" r="3.2"></circle><path d="M9 1.8v2.1M9 14.1v2.1M1.8 9h2.1M14.1 9h2.1M3.9 3.9l1.5 1.5M12.6 12.6l1.5 1.5M14.1 3.9l-1.5 1.5M5.4 12.6l-1.5 1.5"></path></svg>
+                </span>
+                <span>今日</span>
+                <!-- 【文字】 学习总览 · 48×20 · .tiny -->
+                <span class="tiny hide-on-mobile">学习总览</span>
+              </div>
+              <div style="flex:1" class="hide-on-mobile"></div>
+              <button type="button" class="btn sm kw-conflict-badge" data-global-conflict-badge="1" id="btnDailyConflicts" style="display:none" title="有待确认的同步冲突"><svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="7"></circle><line x1="10" y1="6.5" x2="10" y2="10.5"></line><circle cx="10" cy="13.5" r="0.9" fill="currentColor" stroke="none"></circle></svg><span>0 组冲突</span></button>
+              <div class="hidden" aria-hidden="true">
+                 
+                 <button type="button" id="btnTopEduIdentity" tabindex="-1">设置学习背景</button>
+                 <button type="button" id="btnSprintCfg" tabindex="-1">切日 00:00</button>
+                </div>
+              <!-- 【按钮】 制定学习目标或管理手头任务 · 87×28 · .btn -->
+              <button type="button" class="btn sm ghost hide-on-mobile" id="btnTopGoalPlanner" title="制定学习目标或管理手头任务">
+                <span>学习目标 (1)</span>
+              </button>
+              <!-- 【按钮】 切到 AI 对话界面 · 85×28 · .btn -->
+              <button type="button" class="btn sm hide-on-mobile" id="btnSwitchToChat" title="切到 AI 对话界面">
+                <span>进入对话 →</span>
+              </button>
+              <!-- 【按钮】 更多今日选项 · 38×38 · .icon-btn -->
+              <button type="button" class="icon-btn kw-mob-circle-btn" id="btnDailyTopMore" title="更多今日选项" aria-label="更多今日选项">
+                <svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="10" r="1.25" fill="currentColor" stroke="none"></circle><circle cx="10" cy="10" r="1.25" fill="currentColor" stroke="none"></circle><circle cx="15" cy="10" r="1.25" fill="currentColor" stroke="none"></circle></svg>
+              </button>
+            </div>
+            <!-- ================= B0-顶栏 结束 ================= -->
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

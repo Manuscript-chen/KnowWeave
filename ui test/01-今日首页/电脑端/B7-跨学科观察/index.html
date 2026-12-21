@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-motion="2" data-bg-motion="2" data-ui-motion="1" data-skin="atelier" data-palette="amber" data-lang="zh-CN" data-bg-motif="inversion_grid" data-anim-view-morph="1" data-anim-sidebar="1" data-anim-expressive="1" data-theme-pref="light" data-guide-style="circle" data-btn-style="tactile" data-font="sans" data-font-size="15" data-math-scale="1.04" data-density="comfortable" data-send-on-enter="1" data-slash-autocomplete="1" data-auto-open-inspector="1" data-sound-cue="0" data-floating-ball="0" style="--font-size-body: 15px; --fs-base: 15px; --font-scale: 1.0000; --math-scale: 1.04;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B7-跨学科观察 · 电脑端</title>
+  <!-- ① 样式层级顺序：决定哪一组样式优先级更高（不要删） -->
+  <style>
+    @layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+    @import url("../../../shared/vendor/katex/katex.min.css") layer(vendor);
+  </style>
+  <link rel="stylesheet" href="../../../shared/vendor/fonts/fonts.css">
+  <!-- ② 设计变量：全站颜色、字号、圆角、间距都在这里定义 -->
+  <link rel="stylesheet" href="../../../shared/tokens.css">
+  <!-- ③ 本页公共：页面底座 + 多个板块共用的组件 -->
+  <link rel="stylesheet" href="../_公共/页面底座.css">
+  <link rel="stylesheet" href="../_公共/通用-基础重置.css">
+  <link rel="stylesheet" href="../_公共/通用-容器与背景.css">
+  <link rel="stylesheet" href="../_公共/通用-文字.css">
+  <link rel="stylesheet" href="../_公共/通用-按钮与输入框.css">
+  <link rel="stylesheet" href="../_公共/通用-交互状态.css">
+  <link rel="stylesheet" href="../_公共/通用-动画效果.css">
+  <!-- ④ 本板块自己的样式（你主要改这里） -->
+  <link rel="stylesheet" href="1-容器与背景.css">
+  <link rel="stylesheet" href="2-文字.css">
+  <link rel="stylesheet" href="3-按钮与输入框.css">
+  <link rel="stylesheet" href="4-图标与插图.css">
+  <link rel="stylesheet" href="5-交互状态.css">
+  <link rel="stylesheet" href="6-动画效果.css">
+  <!-- ⑤ 预览外框，不属于产品 -->
+  <link rel="stylesheet" href="../../../shared/playground.css">
+</head>
+<body data-font="sans" data-density="comfortable" style="background:rgb(252, 249, 244);padding:24px">
+  <!-- 下面这几层空壳是「父级容器」，保留它们是为了让 CSS 选择器能对上，别删 -->
+  <div class="shell" id="shell" data-active-view="chat">
+    <main class="stage" id="mainStage">
+      <section class="view active" id="view-chat" data-kw-demo-observed="1">
+        <div class="home-morph-host">
+          <div class="home-layer active" id="homeDailyLayer">
+            <div class="scroll-page daily-scroll" data-edge-fade="y" data-fade-end="1">
+              <div class="page-wrap daily-wrap">
+                <div class="daily-bento-board" id="dailyBentoBoard">
+                  <div class="daily-bento-band-cols">
+                    <div class="daily-bento-col-side" data-kw-stage="" style="width:473px">
+                      <!-- ================= B7-跨学科观察 开始 ================= -->
+                      <div class="daily-bento-tile is-size-compact" data-bento-id="cross_insight" data-bento-size="compact" style="order:5">
+                        <!-- 【容器】 · 473×250 · .daily-bento-body -->
+                        <div class="daily-bento-body">
+                          <!-- 【容器】 · 473×250 · .card -->
+                          <article class="card daily-expandable" id="dailyInsightCard">
+                            <!-- 【容器】 · 447×28 · .row-between -->
+                            <div class="row-between" style="margin-bottom:4px;flex-wrap:wrap;gap:6px">
+                              <div style="display:flex;align-items:center;gap:7px;min-width:0">
+                                <b style="cursor:pointer" data-expand-card="insight" title="点击查看全部跨学科关联发现">跨学科观察</b>
+                                <!-- 【文字】 跨学科同构 · 64×20 · .kw-meta-tag -->
+                                <span class="kw-meta-tag is-idea">跨学科同构</span>
+                              </div>
+                              <div style="display:flex;align-items:center;gap:3px;flex:none">
+                                <div class="kw-ins-pager" role="group" aria-label="切换跨学科观察组">
+                                  <!-- 【按钮】 上一组关联 · 21×21 · .kw-mcal-arrow -->
+                                  <button type="button" class="kw-mcal-arrow" data-ins-step="-1" title="上一组关联" aria-label="上一组关联">
+                                    <svg viewBox="0 0 14 14" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M8.8 3.2L5 7l3.8 3.8"></path></svg>
+                                  </button>
+                                  <!-- 【文字】 1/2 · 24×19 · .mono -->
+                                  <span class="mono tiny kw-ins-pager-num">1/2</span>
+                                  <!-- 【按钮】 下一组关联 · 21×21 · .kw-mcal-arrow -->
+                                  <button type="button" class="kw-mcal-arrow" data-ins-step="1" title="下一组关联" aria-label="下一组关联">
+                                    <svg viewBox="0 0 14 14" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M5.2 3.2L9 7l-3.8 3.8"></path></svg>
+                                  </button>
+                                </div>
+                                <!-- 【按钮】 对比串讲这一组跨学科共性 · 46×28 · .btn -->
+                                <button type="button" class="btn sm ghost" data-ins-ask="请把“负反馈放大电路”（电子）和“PID控制”（自动化）放在一起对比，用直觉讲透它们底层相通的原理。" data-ins-title="负反馈放大电路 ↔ PID控制" title="对比串讲这一组跨学科共性">串讲</button>
+                                <!-- 【按钮】 放大 · 46×28 · .btn -->
+                                <button type="button" class="btn sm ghost" data-expand-card="insight">放大</button>
+                              </div>
+                            </div>
+                            <!-- 【容器】 · 447×114 · .kw-ins-stage -->
+                            <div class="kw-ins-stage" data-ins-stage="1" data-ins-animated="1" data-ins-phase="6.805">
+                              <!-- 【图标】 跨学科双域谐振图：负反馈放大电路 ↔ PID控制 · 447×110 · .daily-insight-svg -->
+                              <svg viewBox="0 0 340 108" class="daily-insight-svg kw-ins-resonance-svg" aria-label="跨学科双域谐振图：负反馈放大电路 ↔ PID控制">
+                           <!-- 尺规基准轴与刻度线 -->
+                           <g stroke="var(--line)" stroke-width="0.85" stroke-dasharray="2 2.8">
+                            <line x1="14" y1="52" x2="38" y2="52"></line>
+                            <line x1="98" y1="52" x2="148" y2="52"></line>
+                            <line x1="192" y1="52" x2="242" y2="52"></line>
+                            <line x1="302" y1="52" x2="326" y2="52"></line>
+                           </g>
+                           <g stroke="var(--line-2)" stroke-width="0.8" opacity="0.55">
+                            <line x1="170" y1="22" x2="170" y2="26"></line>
+                            <line x1="170" y1="78" x2="170" y2="82"></line>
+                           </g>
+                      
+                           <!-- 中央双域交汇透镜弧（Vesica Piscis Lens） -->
+                           <g fill="none" stroke="var(--idea)" stroke-width="0.9" opacity="0.28">
+                            <path d="M 170 29 A 28 28 0 0 1 170 75"></path>
+                            <path d="M 170 29 A 28 28 0 0 0 170 75"></path>
+                           </g>
+                           <circle class="kw-ins-pulse-ring" cx="170" cy="52" r="13.6" fill="none" stroke="var(--kw-ins-copper)" stroke-width="1.05" opacity="0.14"></circle>
+                      
+                           <!-- 双共轭呼吸谐振波弦（JS 实时驱动相位：左紫域 ↔ 右赤铜域） -->
+                           <path class="kw-ins-wave-a" d="M 80 52 L 86.4 52.3 L 92.9 53.3 L 99.3 54.8 L 105.7 56.5 L 112.1 58.2 L 118.6 59.7 L 125.0 60.6 L 131.4 60.8 L 137.9 60.1 L 144.3 58.5 L 150.7 56.0 L 157.1 52.9 L 163.6 49.2 L 170.0 45.4 L 176.4 41.7 L 182.9 38.6 L 189.3 36.2 L 195.7 34.7 L 202.1 34.4 L 208.6 35.1 L 215.0 36.7 L 221.4 39.2 L 227.9 42.0 L 234.3 45.0 L 240.7 47.8 L 247.1 50.0 L 253.6 51.5 L 260.0 52.0" fill="none" stroke="var(--idea)" stroke-width="1.3" opacity="0.78"></path>
+                           <path class="kw-ins-wave-b" d="M 80 52 L 86.4 51.9 L 92.9 51.4 L 99.3 50.8 L 105.7 50.1 L 112.1 49.4 L 118.6 48.9 L 125.0 48.6 L 131.4 48.8 L 137.9 49.4 L 144.3 50.4 L 150.7 51.9 L 157.1 53.7 L 163.6 55.6 L 170.0 57.6 L 176.4 59.5 L 182.9 61.1 L 189.3 62.2 L 195.7 62.8 L 202.1 62.7 L 208.6 62.1 L 215.0 61.0 L 221.4 59.5 L 227.9 57.8 L 234.3 56.0 L 240.7 54.4 L 247.1 53.1 L 253.6 52.3 L 260.0 52.0" fill="none" stroke="var(--kw-ins-copper)" stroke-width="1.25" stroke-dasharray="3.4 2.8" opacity="0.8"></path>
+                      
+                           <!-- 双向穿梭流光粒子与柔晕（A->B 紫光 与 B->A 赤铜光） -->
+                           <circle class="kw-ins-photon-ab-halo" cx="93.7" cy="53.5" r="5.6" fill="var(--idea)" opacity="0.18"></circle>
+                           <circle class="kw-ins-photon-ab" cx="93.7" cy="53.5" r="2.7" fill="var(--idea)"></circle>
+                           <circle class="kw-ins-photon-ba-halo" cx="246.3" cy="53.3" r="5.6" fill="var(--kw-ins-copper)" opacity="0.2"></circle>
+                           <circle class="kw-ins-photon-ba" cx="246.3" cy="53.3" r="2.6" fill="var(--kw-ins-copper)"></circle>
+                      
+                           <!-- 左学科场环 A (cx=68, cy=52 · 紫域) -->
+                           <g class="kw-ins-field-a" transform="rotate(50.64 68 52)">
+                            <circle cx="68" cy="52" r="27" fill="none" stroke="var(--idea)" stroke-width="0.95" stroke-dasharray="3.6 3.2" opacity="0.44"></circle>
+                            <circle cx="95" cy="52" r="2" fill="var(--idea)" opacity="0.85"></circle>
+                            <circle cx="41" cy="52" r="1.4" fill="var(--idea)" opacity="0.48"></circle>
+                           </g>
+                           <g class="kw-ins-hub" data-path-concept="负反馈放大电路" style="cursor:pointer">
+                            <title>电子 · 负反馈放大电路（点击围绕此概念学习）</title>
+                            <text x="68" y="14" text-anchor="middle" font-size="10.2" font-weight="500" fill="var(--idea)" opacity="0.9">电子</text>
+                            <circle cx="68" cy="52" r="12" fill="var(--bg-elev)" stroke="var(--idea)" stroke-width="1.4"></circle>
+                            <circle cx="68" cy="52" r="3.3" fill="var(--idea)"></circle>
+                            <text x="68" y="98" text-anchor="middle" font-size="11.3" font-weight="600" fill="var(--ink)">负反馈放大电路</text>
+                           </g>
+                      
+                           <!-- 右学科场环 B (cx=272, cy=52 · 暖赤铜) -->
+                           <g class="kw-ins-field-b" transform="rotate(-44.57 272 52)">
+                            <circle cx="272" cy="52" r="27" fill="none" stroke="var(--kw-ins-copper)" stroke-width="0.95" stroke-dasharray="3.6 3.2" opacity="0.45"></circle>
+                            <circle cx="245" cy="52" r="2" fill="var(--kw-ins-copper)" opacity="0.85"></circle>
+                            <circle cx="299" cy="52" r="1.4" fill="var(--kw-ins-copper)" opacity="0.48"></circle>
+                           </g>
+                           <g class="kw-ins-hub" data-path-concept="PID控制" style="cursor:pointer">
+                            <title>自动化 · PID控制（点击围绕此概念学习）</title>
+                            <text x="272" y="14" text-anchor="middle" font-size="10.2" font-weight="500" fill="var(--kw-ins-copper)" opacity="0.92">自动化</text>
+                            <circle cx="272" cy="52" r="12" fill="var(--bg-elev)" stroke="var(--kw-ins-copper)" stroke-width="1.4"></circle>
+                            <circle cx="272" cy="52" r="3.3" fill="var(--kw-ins-copper)"></circle>
+                            <text x="272" y="98" text-anchor="middle" font-size="11.3" font-weight="600" fill="var(--ink)">PID控制</text>
+                           </g>
+                      
+                           <!-- 中央同构菱晶交汇核 (cx=170, cy=52；不展示写死假分数) -->
+                           <g class="kw-ins-core" data-ins-ask="请把“负反馈放大电路”（电子）和“PID控制”（自动化）放在一起对比，用直觉讲透它们底层相通的原理。" data-ins-title="负反馈放大电路 ↔ PID控制" style="cursor:pointer">
+                            <title>点击请 AI 深度串讲 负反馈放大电路 ↔ PID控制 的底层同构机理</title>
+                            <circle cx="170" cy="52" r="12.2" fill="var(--bg-elev)" stroke="var(--line-2)" stroke-width="0.95"></circle>
+                            <g class="kw-ins-prism" transform="translate(170 52) rotate(-2.1) scale(1.000) translate(-170 -52)">
+                             <polygon points="170,43.8 178.2,52 170,60.2 161.8,52" fill="var(--bg-elev)" stroke="var(--idea)" stroke-width="1.4" stroke-linejoin="round"></polygon>
+                             <circle cx="170" cy="52" r="2.2" fill="var(--kw-ins-copper)"></circle>
+                            </g>
+                            <text x="170" y="92" text-anchor="middle" font-size="9.8" fill="var(--idea)" font-weight="550">跨学科同构</text>
+                           </g>
+                          </svg>
+                            </div>
+                            <div style="margin-top:4px;display:grid;gap:5px">
+                              <!-- 【容器】 · 447×78 · .kw-insight-caption -->
+                              <div class="kw-insight-caption" data-ins-ask="请把“负反馈放大电路”（电子）和“PID控制”（自动化）放在一起对比，用直觉讲透它们底层相通的原理。" data-ins-title="负反馈放大电路 ↔ PID控制" style="cursor:pointer" title="点击请 AI 深度串讲这一组跨学科同构原理">
+                                <!-- 【文字】 图谱跨科关联 · 电子 × 自动化（尚未实学） · 425×20 · .tiny -->
+                                <div class="tiny" style="color:var(--ink-2)">图谱跨科关联 · 电子 × 自动化（尚未实学）</div>
+                                <div class="row-between" style="gap:6px">
+                                  <!-- 【文字】 负反馈放大电路 ↔ PID控制 · 356×17 · .kw-insight-cap-title -->
+                                  <div class="kw-insight-cap-title">负反馈放大电路 ↔ PID控制</div>
+                                  <!-- 【文字】 对比切入 → · 63×20 · .tiny -->
+                                  <span class="tiny kw-ins-cta-txt">对比切入 →</span>
+                                </div>
+                                <!-- 【文字】 均以输出误差反向调节输入 · 425×20 · .tiny -->
+                                <div class="tiny kw-insight-cap-sub">均以输出误差反向调节输入</div>
+                              </div>
+                            </div>
+                          </article>
+                        </div>
+                      </div>
+                      <!-- ================= B7-跨学科观察 结束 ================= -->
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

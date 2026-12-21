@@ -1,0 +1,74 @@
+/* =====================================================================
+   B3-今日主线 · 手机端 · 文字
+   内容：标题、正文、小字说明的字号、粗细、颜色、行高
+   范围：只影响这个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .muted {
+    color: var(--ink-2);
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  /* 原本写在 @media (max-width: 860px) 里，本设备生效，已展开 */
+  .daily-hero-title {
+    font-size: var(--fs-lg);
+    margin: 2px 0px 3px;
+    line-height: 1.26;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .daily-hero-desc {
+    font-size: var(--fs-body-sm);
+    line-height: 1.5;
+    margin: 0px 0px 7px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .daily-hero-title {
+    font-size: var(--fs-lg);
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    line-height: 1.24;
+    margin: 2px 0px 4px;
+    color: var(--ink);
+  }
+  .daily-hero-desc {
+    font-size: var(--fs-sm);
+    line-height: 1.48;
+    margin: 0px 0px 8px;
+    color: var(--ink-2);
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  /* 原本写在 @media (max-width: 860px) 里，本设备生效，已展开 */
+  .daily-hero-title {
+    font-size: var(--fs-md);
+    line-height: 1.22;
+  }
+  .daily-hero-desc {
+    font-size: var(--fs-xs);
+    line-height: 1.38;
+    margin: 0px 0px 4px;
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  html[data-skin] .daily-greet-title,
+  html[data-skin] .daily-hero-title {
+    letter-spacing: -0.02em;
+  }
+}

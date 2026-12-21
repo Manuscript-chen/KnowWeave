@@ -1,0 +1,28 @@
+/* =====================================================================
+   B7-跨学科观察 · 电脑端 · 交互状态
+   内容：鼠标悬停 :hover、按下 :active、键盘聚焦 :focus、勾选 :checked 时的样子
+   范围：只影响这个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .kw-insight-caption:hover {
+    border-color: var(--line-2);
+  }
+  .kw-mcal-arrow:hover {
+    background: var(--bg-hover);
+    color: var(--ink);
+  }
+  .kw-mcal-arrow:active {
+    transform: translateY(1px);
+  }
+  .kw-ins-hub:hover circle:nth-of-type(1),
+  .kw-ins-core:hover polygon {
+    stroke-width: 1.9;
+  }
+  .kw-insight-caption:hover .kw-ins-cta-txt {
+    text-decoration: underline;
+  }
+}

@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-motion="2" data-bg-motion="2" data-ui-motion="1" data-skin="atelier" data-palette="amber" data-lang="zh-CN" data-bg-motif="inversion_grid" data-anim-view-morph="1" data-anim-sidebar="1" data-anim-expressive="1" data-theme-pref="light" data-guide-style="circle" data-btn-style="tactile" data-font="sans" data-font-size="15" data-math-scale="1.04" data-density="comfortable" data-send-on-enter="1" data-slash-autocomplete="1" data-auto-open-inspector="1" data-sound-cue="0" data-floating-ball="0" style="--font-size-body: 15px; --fs-base: 15px; --font-scale: 1.0000; --math-scale: 1.04;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B3-今日主线 · 电脑端</title>
+  <!-- ① 样式层级顺序：决定哪一组样式优先级更高（不要删） -->
+  <style>
+    @layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+    @import url("../../../shared/vendor/katex/katex.min.css") layer(vendor);
+  </style>
+  <link rel="stylesheet" href="../../../shared/vendor/fonts/fonts.css">
+  <!-- ② 设计变量：全站颜色、字号、圆角、间距都在这里定义 -->
+  <link rel="stylesheet" href="../../../shared/tokens.css">
+  <!-- ③ 本页公共：页面底座 + 多个板块共用的组件 -->
+  <link rel="stylesheet" href="../_公共/页面底座.css">
+  <link rel="stylesheet" href="../_公共/通用-基础重置.css">
+  <link rel="stylesheet" href="../_公共/通用-容器与背景.css">
+  <link rel="stylesheet" href="../_公共/通用-文字.css">
+  <link rel="stylesheet" href="../_公共/通用-按钮与输入框.css">
+  <link rel="stylesheet" href="../_公共/通用-交互状态.css">
+  <link rel="stylesheet" href="../_公共/通用-动画效果.css">
+  <!-- ④ 本板块自己的样式（你主要改这里） -->
+  <link rel="stylesheet" href="0-基础重置.css">
+  <link rel="stylesheet" href="1-容器与背景.css">
+  <link rel="stylesheet" href="2-文字.css">
+  <link rel="stylesheet" href="3-按钮与输入框.css">
+  <link rel="stylesheet" href="4-图标与插图.css">
+  <link rel="stylesheet" href="5-交互状态.css">
+  <link rel="stylesheet" href="6-动画效果.css">
+  <!-- ⑤ 预览外框，不属于产品 -->
+  <link rel="stylesheet" href="../../../shared/playground.css">
+</head>
+<body data-font="sans" data-density="comfortable" style="background:rgb(252, 249, 244);padding:24px">
+  <!-- 下面这几层空壳是「父级容器」，保留它们是为了让 CSS 选择器能对上，别删 -->
+  <div class="shell" id="shell" data-active-view="chat">
+    <main class="stage" id="mainStage">
+      <section class="view active" id="view-chat" data-kw-demo-observed="1">
+        <div class="home-morph-host">
+          <div class="home-layer active" id="homeDailyLayer">
+            <div class="scroll-page daily-scroll" data-edge-fade="y" data-fade-end="1">
+              <div class="page-wrap daily-wrap">
+                <div class="daily-bento-board" id="dailyBentoBoard">
+                  <div class="daily-bento-band-cols">
+                    <div class="daily-bento-col-main" data-kw-stage="" style="width:662px">
+                      <!-- ================= B3-今日主线 开始 ================= -->
+                      <div class="daily-bento-tile is-size-standard" data-bento-id="hero" data-bento-size="standard" style="order:1">
+                        <!-- 【容器】 · 662×251 · .daily-bento-body -->
+                        <div class="daily-bento-body">
+                          <!-- 【容器】 · 662×251 · .card -->
+                          <article class="card corner daily-hero" id="dailyHero">
+                            <!-- 【容器】 · 634×176 · .daily-hero-inner -->
+                            <div class="daily-hero-inner">
+                              <!-- 【容器】 · 472×176 · .daily-hero-content -->
+                              <div class="daily-hero-content" style="min-width:0">
+                                <div class="daily-hero-eyebrow-row">
+                                  <span class="daily-hero-kicker">
+                                    <span>今日主线 · 先复习再学新</span>
+                                  </span>
+                                  <!-- 【文字】 数学 · 28×20 · .kw-meta-tag -->
+                                  <span class="kw-meta-tag">数学</span>
+                                  <!-- 【文字】 今日累计真实学习时长（含对话、做题与复习） · 90×20 · .kw-meta-tag -->
+                                  <span class="kw-meta-tag kw-num" title="今日累计真实学习时长（含对话、做题与复习）">今日已学 7 分钟</span>
+                                  <!-- 【文字】 仅代表当前知识点 傅里叶级数 的掌握度 · 95×20 · .kw-meta-tag -->
+                                  <span class="kw-meta-tag kw-num" title="仅代表当前知识点 傅里叶级数 的掌握度">本节点掌握 45%</span>
+                                  <!-- 【按钮】 当前未配置在线模型，正以离线演示模式运行 · 168×20 · .kw-text-link -->
+                                  <button type="button" class="kw-text-link tiny" id="btnHeroModelHint" title="当前未配置在线模型，正以离线演示模式运行">◇ 离线演示模式 · 去配置模型 →</button>
+                                </div>
+                                <!-- 【文字】 傅里叶级数 · 472×24 · .daily-hero-title -->
+                                <h2 class="daily-hero-title">傅里叶级数</h2>
+                                <!-- 【文字】 将周期函数分解为正交三角函数基的无穷级数。 · 472×22 · .muted -->
+                                <p class="muted daily-hero-desc">将周期函数分解为正交三角函数基的无穷级数。</p>
+                                <div class="daily-review-hint-bar is-wrong">
+                                  <!-- 【文字】 错题复习 · 52×20 · .kw-meta-tag -->
+                                  <span class="kw-meta-tag is-err">错题复习</span>
+                                  <span class="daily-review-hint-txt" data-edge-fade="x">计算定积分 <span class="katex"><span class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" style="height:1.2734em;vertical-align:-0.4142em;"></span><span class="mop"><span class="mop op-symbol small-op" style="margin-right:0.1945em;position:relative;top:-0.0006em;">∫</span><span class="msupsub"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:0.8593em;"><span style="top:-2.3442em;margin-left:-0.1945em;margin-right:0.05em;"><span class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span class="mord mtight"><span class="mord mtight">−</span><span class="mord mathnormal mtight" style="margin-right:0.0359em;">π</span></span></span></span><span style="top:-3.2579em;margin-right:0.05em;"><span class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span class="mord mtight"><span class="mord mathnormal mtight" style="margin-right:0.0359em;">π</span></span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.4142em;"><span></span></span></span></span></span></span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mop">sin</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord">3</span><span class="mord mathnormal">x</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mop">cos</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord">5</span><span class="mord mathnormal">x</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord mathnormal">d</span><span class="mord mathnormal">x</span></span></span></span> 的值。</span>
+                                </div>
+                                <div class="daily-hero-actions">
+                                  <!-- 【按钮】 先复习再学新 → · 109×28 · .btn -->
+                                  <button type="button" class="btn sm primary daily-hero-cta-main" id="btnHeroReviewFirst" data-rec-id="wrong:37f97b00ea63" data-rec-title="计算定积分 $\int_{-\pi}^{\pi} \sin 3x \cos 5x \, dx$ 的值。" data-rec-mode="quiz" data-rec-prompt="帮我拆解这道高频错题的核心易错点并出 1 道变式检验：计算定积分 $\int_{-\pi}^{\pi} \sin 3x \cos 5x \, dx$ 的值。">
+                                    <span>先复习再学新 →</span>
+                                  </button>
+                                  <!-- 【按钮】 直接新学 · 70×28 · .btn -->
+                                  <button type="button" class="btn sm daily-hero-cta-sub" id="btnHeroStartTutor" data-concept="傅里叶级数" data-concept-id="997908b77ce1" data-rec-id="node:df67f0846285">
+                                    <span>直接新学</span>
+                                  </button>
+                                  <!-- 【按钮】 多任务目标 · 82×28 · .btn -->
+                                  <button type="button" class="btn sm ghost daily-hero-cta-resume" id="btnHeroSetGoal">多任务目标</button>
+                                </div>
+                              </div>
+                              <!-- 【容器】 · 152×142 · .daily-hero-figure -->
+                              <div class="daily-hero-figure">
+                                <div class="kw-astrolabe-stage" id="dailyAstrolabeStage" title="轻点可拨动星盘旋转 · 点击轨道星珠可切入对应主题" data-astro-animated="1" data-astro-deg="13.29">
+                                  <!-- 【图标】 今日学习星盘 · 148×142 · .kw-today-astrolabe -->
+                                  <svg viewBox="0 0 200 192" class="kw-today-astrolabe" aria-label="今日学习星盘">
+                           <!-- 顶耳悬环（古典星盘冠环 Trone & Ring） -->
+                           <circle cx="100" cy="7.5" r="4.2" fill="none" stroke="var(--line-2)" stroke-width="1.1"></circle>
+                           <path d="M 95.5 13.5 Q 100 10.5 104.5 13.5" fill="none" stroke="var(--line-2)" stroke-width="1.1" stroke-linecap="round"></path>
+                      
+                           <!-- 静息子午十字准线（留出中心呼吸区，不横穿主星） -->
+                           <g stroke="var(--line)" stroke-width="0.85">
+                            <line x1="12" y1="96" x2="72" y2="96"></line>
+                            <line x1="128" y1="96" x2="188" y2="96"></line>
+                            <line x1="100" y1="14" x2="100" y2="68"></line>
+                            <line x1="100" y1="124" x2="100" y2="180"></line>
+                           </g>
+                      
+                           <!-- 第 1 层：慢速顺时针旋转的外层分度盘 (84s/圈) -->
+                           <g class="kw-astro-layer-dial" transform="rotate(13.29 100 96)">
+                            <circle cx="100" cy="96" r="82.5" fill="none" stroke="var(--line-2)" stroke-width="1.05"></circle>
+                            <circle cx="100" cy="96" r="74.5" fill="none" stroke="var(--line)" stroke-width="0.8"></circle>
+                            <line x1="100.00" y1="20.80" x2="100.00" y2="14.00" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="106.92" y1="16.90" x2="107.15" y2="14.31" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="113.79" y1="17.81" x2="114.24" y2="15.25" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="120.08" y1="21.04" x2="121.22" y2="16.79" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="127.16" y1="21.39" x2="128.05" y2="18.95" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="133.56" y1="24.04" x2="134.65" y2="21.68" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="137.60" y1="30.87" x2="141.00" y2="24.99" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="145.54" y1="30.96" x2="147.03" y2="28.83" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="151.04" y1="35.18" x2="152.71" y2="33.18" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="154.87" y1="41.13" x2="157.98" y2="38.02" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="160.82" y1="44.96" x2="162.82" y2="43.29" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="165.04" y1="50.46" x2="167.17" y2="48.97" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="165.13" y1="58.40" x2="171.01" y2="55.00" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="171.96" y1="62.44" x2="174.32" y2="61.35" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="174.61" y1="68.84" x2="177.05" y2="67.95" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="174.96" y1="75.92" x2="179.21" y2="74.78" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="178.19" y1="82.21" x2="180.75" y2="81.76" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="179.10" y1="89.08" x2="181.69" y2="88.85" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="175.20" y1="96.00" x2="182.00" y2="96.00" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="179.10" y1="102.92" x2="181.69" y2="103.15" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="178.19" y1="109.79" x2="180.75" y2="110.24" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="174.96" y1="116.08" x2="179.21" y2="117.22" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="174.61" y1="123.16" x2="177.05" y2="124.05" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="171.96" y1="129.56" x2="174.32" y2="130.65" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="165.13" y1="133.60" x2="171.01" y2="137.00" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="165.04" y1="141.54" x2="167.17" y2="143.03" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="160.82" y1="147.04" x2="162.82" y2="148.71" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="154.87" y1="150.87" x2="157.98" y2="153.98" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="151.04" y1="156.82" x2="152.71" y2="158.82" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="145.54" y1="161.04" x2="147.03" y2="163.17" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="137.60" y1="161.13" x2="141.00" y2="167.01" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="133.56" y1="167.96" x2="134.65" y2="170.32" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="127.16" y1="170.61" x2="128.05" y2="173.05" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="120.08" y1="170.96" x2="121.22" y2="175.21" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="113.79" y1="174.19" x2="114.24" y2="176.75" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="106.92" y1="175.10" x2="107.15" y2="177.69" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="100.00" y1="171.20" x2="100.00" y2="178.00" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="93.08" y1="175.10" x2="92.85" y2="177.69" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="86.21" y1="174.19" x2="85.76" y2="176.75" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="79.92" y1="170.96" x2="78.78" y2="175.21" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="72.84" y1="170.61" x2="71.95" y2="173.05" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="66.44" y1="167.96" x2="65.35" y2="170.32" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="62.40" y1="161.13" x2="59.00" y2="167.01" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="54.46" y1="161.04" x2="52.97" y2="163.17" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="48.96" y1="156.82" x2="47.29" y2="158.82" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="45.13" y1="150.87" x2="42.02" y2="153.98" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="39.18" y1="147.04" x2="37.18" y2="148.71" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="34.96" y1="141.54" x2="32.83" y2="143.03" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="34.87" y1="133.60" x2="28.99" y2="137.00" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="28.04" y1="129.56" x2="25.68" y2="130.65" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="25.39" y1="123.16" x2="22.95" y2="124.05" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="25.04" y1="116.08" x2="20.79" y2="117.22" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="21.81" y1="109.79" x2="19.25" y2="110.24" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="20.90" y1="102.92" x2="18.31" y2="103.15" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="24.80" y1="96.00" x2="18.00" y2="96.00" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="20.90" y1="89.08" x2="18.31" y2="88.85" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="21.81" y1="82.21" x2="19.25" y2="81.76" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="25.04" y1="75.92" x2="20.79" y2="74.78" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="25.39" y1="68.84" x2="22.95" y2="67.95" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="28.04" y1="62.44" x2="25.68" y2="61.35" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="34.87" y1="58.40" x2="28.99" y2="55.00" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="34.96" y1="50.46" x2="32.83" y2="48.97" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="39.18" y1="44.96" x2="37.18" y2="43.29" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="45.13" y1="41.13" x2="42.02" y2="38.02" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="48.96" y1="35.18" x2="47.29" y2="33.18" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="54.46" y1="30.96" x2="52.97" y2="28.83" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="62.40" y1="30.87" x2="59.00" y2="24.99" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.72"></line><line x1="66.44" y1="24.04" x2="65.35" y2="21.68" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="72.84" y1="21.39" x2="71.95" y2="18.95" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="79.92" y1="21.04" x2="78.78" y2="16.79" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="86.21" y1="17.81" x2="85.76" y2="15.25" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line><line x1="93.08" y1="16.90" x2="92.85" y2="14.31" stroke="var(--line-2)" stroke-width="0.75" opacity="0.62"></line>
+                           </g>
+                      
+                           <!-- 第 2 层：视差响应的双倾角浑天椭圆轨 -->
+                           <g class="kw-astro-layer-orbits" transform="translate(0.00 0.00)">
+                            <ellipse cx="100" cy="96" rx="71" ry="27" transform="rotate(-26 100 96)" fill="none" stroke="var(--accent)" stroke-width="1.05" opacity="0.34"></ellipse>
+                            <ellipse cx="100" cy="96" rx="64" ry="22" transform="rotate(32 100 96)" fill="none" stroke="var(--line-2)" stroke-width="0.95" stroke-dasharray="2.8 3.4"></ellipse>
+                           </g>
+                      
+                           <!-- 第 3 层：反向旋转的古典偏心黄道环 (Ecliptic Circle, 52s/圈) -->
+                           <g class="kw-astro-layer-ecliptic" transform="rotate(-21.52 100 96)">
+                            <circle cx="107" cy="90" r="53.5" fill="none" stroke="var(--ink-2)" stroke-width="0.95" opacity="0.28"></circle>
+                            <circle cx="107" cy="90" r="39.5" fill="none" stroke="var(--line-2)" stroke-width="0.85" stroke-dasharray="2 3.2"></circle>
+                            <circle cx="160.5" cy="90" r="2.7" fill="var(--bg-elev)" stroke="var(--ink-2)" stroke-width="1.15" opacity="0.7"></circle>
+                           </g>
+                      
+                           <!-- 第 4 层：窥衡指针 (Alidade) 与轨道行星珠 (34s/圈) -->
+                           <g class="kw-astro-layer-alidade" transform="rotate(35.45 100 96)">
+                            <line x1="36" y1="126" x2="164" y2="66" stroke="var(--accent)" stroke-width="0.9" opacity="0.38"></line>
+                            <circle cx="36" cy="126" r="2" fill="var(--accent)" opacity="0.45"></circle>
+                            <circle cx="164" cy="66" r="2" fill="var(--accent)" opacity="0.45"></circle>
+                            
+                           <g class="kw-astro-planet" data-path-concept="前置补漏：三角函数正交性" style="cursor:pointer">
+                            <title>前置补漏：三角函数正交性（点击切入学习）</title>
+                            <circle cx="158" cy="65" r="7.2" fill="none" stroke="var(--accent)" stroke-width="0.85" opacity="0.38"></circle>
+                            <circle cx="158" cy="65" r="4.2" fill="var(--bg-elev)" stroke="var(--accent)" stroke-width="1.35"></circle>
+                            <circle cx="158" cy="65" r="1.45" fill="var(--accent)"></circle>
+                           </g>
+                           <g class="kw-astro-planet" data-path-concept="复习 3 张到期卡片" style="cursor:pointer">
+                            <title>复习 3 张到期卡片（点击切入学习）</title>
+                            <circle cx="47" cy="71" r="6.2" fill="none" stroke="var(--kw-cal-today, #A45023)" stroke-width="0.85" opacity="0.38"></circle>
+                            <circle cx="47" cy="71" r="3.6" fill="var(--bg-elev)" stroke="var(--kw-cal-today, #A45023)" stroke-width="1.35"></circle>
+                            <circle cx="47" cy="71" r="1.45" fill="var(--kw-cal-today, #A45023)"></circle>
+                           </g>
+                           <g class="kw-astro-planet" data-path-concept="重做 2 道错题" style="cursor:pointer">
+                            <title>重做 2 道错题（点击切入学习）</title>
+                            <circle cx="136" cy="146" r="5.8" fill="none" stroke="var(--ok)" stroke-width="0.85" opacity="0.38"></circle>
+                            <circle cx="136" cy="146" r="3.4" fill="var(--bg-elev)" stroke="var(--ok)" stroke-width="1.35"></circle>
+                            <circle cx="136" cy="146" r="1.45" fill="var(--ok)"></circle>
+                           </g>
+                           </g>
+                      
+                           <!-- 第 5 层：中心主星、掌握度进度弧与八芒罗盘星 -->
+                           <g class="kw-astro-core" data-path-concept="傅里叶级数" style="cursor:pointer">
+                            <title>今日主线：傅里叶级数（掌握度 45%）</title>
+                            <circle cx="100" cy="96" r="19" fill="var(--bg-elev)" stroke="var(--line-2)" stroke-width="1.05"></circle>
+                            <circle cx="100" cy="96" r="19" fill="none" stroke="var(--accent)" stroke-width="1.85" stroke-linecap="round" stroke-dasharray="119.38" stroke-dashoffset="65.66" transform="rotate(-90 100 96)"></circle>
+                            <g class="kw-astro-star" stroke="var(--accent)" stroke-width="1.15" stroke-linecap="round" transform="translate(100 96) scale(1.003) translate(-100 -96)">
+                             <path d="M 100 87.5 L 100 104.5 M 91.5 96 L 108.5 96"></path>
+                             <path d="M 94.8 90.8 L 105.2 101.2 M 105.2 90.8 L 94.8 101.2" opacity="0.52"></path>
+                            </g>
+                            <circle cx="100" cy="96" r="2.5" fill="var(--accent)"></circle>
+                           </g>
+                          </svg>
+                                </div>
+                              </div>
+                            </div>
+                            <!-- 【容器】 · 634×41 · .daily-hero-bottom -->
+                            <div class="daily-hero-bottom">
+                              <!-- 【容器】 · 634×32 · .daily-quick-ask -->
+                              <div class="daily-quick-ask">
+                                <!-- 【按钮】 直接问 AI 导师 任何问题… · 566×32 · .input -->
+                                <input class="input" id="dailyQuickInput" placeholder="直接问 AI 导师 任何问题…" enterkeyhint="send" autocomplete="off">
+                                <!-- 【按钮】 提问 → · 61×32 · .btn -->
+                                <button type="button" class="btn sm" id="btnDailyQuickSend">提问 →</button>
+                              </div>
+                            </div>
+                          </article>
+                        </div>
+                      </div>
+                      <!-- ================= B3-今日主线 结束 ================= -->
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

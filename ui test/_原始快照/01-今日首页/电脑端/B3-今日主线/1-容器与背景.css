@@ -1,0 +1,192 @@
+/* =====================================================================
+   B3-今日主线 · 电脑端 · 容器与背景
+   内容：板块外框、底色、边框、圆角、阴影、内边距、排版布局（flex / grid）
+   范围：只影响这个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .card.corner {
+    position: relative;
+  }
+  .card.corner::before,
+  .card.corner::after {
+    content: "";
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    border-color: var(--ink-3);
+    border-style: solid;
+    opacity: 0.55;
+    pointer-events: none;
+  }
+  .card.corner::before {
+    top: -1px;
+    left: -1px;
+    border-width: 1.5px 0px 0px 1.5px;
+    border-top-left-radius: var(--radius);
+  }
+  .card.corner::after {
+    bottom: -1px;
+    right: -1px;
+    border-width: 0px 1.5px 1.5px 0px;
+    border-bottom-right-radius: var(--radius);
+  }
+  .daily-hero-inner {
+    display: grid;
+    grid-template-columns: minmax(0px, 1.24fr) minmax(176px, 0.86fr);
+    gap: 12px;
+    align-items: center;
+    min-width: 0px;
+  }
+  .daily-hero-figure {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0px;
+  }
+  .daily-quick-ask {
+    display: flex;
+    gap: 7px;
+    align-items: center;
+    width: 100%;
+  }
+  .daily-hero-eyebrow-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 3px;
+  }
+  .daily-hero-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--accent);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  .daily-review-hint-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    margin-bottom: 8px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--bg-subtle);
+    font-size: var(--fs-xs);
+    color: var(--ink);
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  .daily-review-hint-bar.is-wrong {
+    border-color: color-mix(in srgb, var(--err) 22%, var(--line));
+    background: color-mix(in srgb, var(--err) 5%, var(--bg-subtle));
+  }
+  .daily-review-hint-txt {
+    min-width: 0px;
+    flex: 1 1 0%;
+    font-weight: 500;
+    line-height: 1.38;
+    color: var(--ink);
+    overflow: auto hidden;
+    scrollbar-width: none;
+    white-space: nowrap;
+    padding-right: 12px;
+  }
+  .daily-review-hint-txt::-webkit-scrollbar {
+    display: none;
+  }
+  .daily-hero-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 0px;
+  }
+  .daily-hero-bottom {
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px dashed color-mix(in srgb, var(--line-2) 85%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .daily-hero .daily-quick-ask {
+    padding-top: 0px;
+    border-top: 0px;
+  }
+  .daily-hero {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 7px;
+    padding: 11px 13px;
+    margin-bottom: 0px;
+  }
+  .daily-bento-body > .daily-hero {
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 11px 13px;
+  }
+  .daily-bento-body > .daily-hero .daily-hero-bottom {
+    margin-top: 2px;
+    padding-top: 8px;
+  }
+  .daily-hero-inner {
+    display: grid;
+    grid-template-columns: minmax(0px, 1fr) 152px;
+    gap: 10px;
+    align-items: center;
+    min-width: 0px;
+  }
+  .daily-hero-figure {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0px;
+    border: 0px;
+    background: none;
+    overflow: visible;
+  }
+  .kw-astrolabe-stage {
+    --astro-px: 0px;
+    --astro-py: 0px;
+    --astro-spin-boost: 0deg;
+    width: 148px;
+    height: 142px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: grab;
+    user-select: none;
+  }
+}
+
+/* ── 来自 app.css · 层级 utilities ── */
+@layer utilities {
+  [data-edge-fade="x"] {
+    --kw-fade-x: 28px;
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  html[data-skin] .card.corner::before,
+  html[data-skin] .card.corner::after {
+    display: none;
+  }
+  html[data-skin] .daily-review-hint-bar {
+    border: 1px solid var(--line-2);
+  }
+  html[data-skin="atelier"] .daily-hero,
+  html[data-skin="atelier"] .math-display {
+    background: color-mix(in srgb, var(--bg-elev) 82%, var(--bg-subtle));
+    border: 1px solid var(--line-2);
+    box-shadow: none;
+  }
+}

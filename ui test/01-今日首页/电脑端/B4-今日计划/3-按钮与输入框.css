@@ -1,0 +1,130 @@
+/* =====================================================================
+   B4-今日计划 · 电脑端 · 按钮与输入框
+   内容：所有能点的东西：按钮、链接、复选框、输入框、整块可点的卡片
+   范围：只影响这个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 layout ── */
+@layer layout {
+  .kw-num-idx {
+    font-family: var(--font-mono);
+    font-size: var(--fs-2xs);
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+    flex: 0 0 auto;
+    min-width: 16px;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .daily-plan-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    min-width: 0px;
+    flex: 1 1 0%;
+    user-select: none;
+  }
+  .kw-spring-check {
+    position: relative;
+    width: 18px;
+    height: 18px;
+    flex: 0 0 auto;
+    display: inline-grid;
+    place-items: center;
+  }
+  .kw-spring-check input {
+    position: absolute;
+    inset: 0px;
+    margin: 0px;
+    opacity: 0;
+    cursor: pointer;
+    z-index: 2;
+  }
+  .kw-spring-box {
+    position: relative;
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    border: 1.25px solid var(--line-2);
+    background: var(--bg-elev);
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+  }
+  .kw-spring-fill {
+    position: absolute;
+    inset: 0px;
+    border-radius: 3px;
+    background: var(--accent);
+    transform: scale(0);
+    opacity: 0;
+  }
+  .kw-spring-tick {
+    position: relative;
+    z-index: 1;
+    width: 12px;
+    height: 12px;
+    color: var(--accent-ink);
+  }
+  .kw-spring-tick path {
+    stroke-dasharray: 18;
+    stroke-dashoffset: 18;
+  }
+  .daily-plan-txt {
+    min-width: 0px;
+    flex: 1 1 0%;
+    display: block;
+  }
+  .daily-plan-title {
+    position: relative;
+    font-weight: 550;
+    font-size: var(--fs-sm);
+    line-height: 1.4;
+    display: inline;
+    color: var(--ink);
+    background-image: linear-gradient(currentcolor, currentcolor);
+    background-repeat: no-repeat;
+    background-position: 0px 54%;
+    background-size: 0% 1px;
+  }
+  .daily-plan-detail {
+    line-height: 1.4;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .daily-plan-row .katex,
+  .daily-review-hint-txt .katex {
+    font-size: calc(0.95em * var(--math-scale));
+  }
+  .daily-plan-detail,
+  .daily-rec-title,
+  .daily-rec-reason {
+    display: block;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+    text-overflow: clip;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  /* 原本写在 @media (min-width: 861px) 里，本设备生效，已展开 */
+  #dailyPlanCard .daily-plan-txt {
+    min-width: 0px;
+    overflow: hidden;
+  }
+  #dailyPlanCard .daily-plan-detail {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow: hidden;
+  }
+}

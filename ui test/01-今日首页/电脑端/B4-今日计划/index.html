@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-motion="2" data-bg-motion="2" data-ui-motion="1" data-skin="atelier" data-palette="amber" data-lang="zh-CN" data-bg-motif="inversion_grid" data-anim-view-morph="1" data-anim-sidebar="1" data-anim-expressive="1" data-theme-pref="light" data-guide-style="circle" data-btn-style="tactile" data-font="sans" data-font-size="15" data-math-scale="1.04" data-density="comfortable" data-send-on-enter="1" data-slash-autocomplete="1" data-auto-open-inspector="1" data-sound-cue="0" data-floating-ball="0" style="--font-size-body: 15px; --fs-base: 15px; --font-scale: 1.0000; --math-scale: 1.04;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B4-今日计划 · 电脑端</title>
+  <!-- ① 样式层级顺序：决定哪一组样式优先级更高（不要删） -->
+  <style>
+    @layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+    @import url("../../../shared/vendor/katex/katex.min.css") layer(vendor);
+  </style>
+  <link rel="stylesheet" href="../../../shared/vendor/fonts/fonts.css">
+  <!-- ② 设计变量：全站颜色、字号、圆角、间距都在这里定义 -->
+  <link rel="stylesheet" href="../../../shared/tokens.css">
+  <!-- ③ 本页公共：页面底座 + 多个板块共用的组件 -->
+  <link rel="stylesheet" href="../_公共/页面底座.css">
+  <link rel="stylesheet" href="../_公共/通用-基础重置.css">
+  <link rel="stylesheet" href="../_公共/通用-容器与背景.css">
+  <link rel="stylesheet" href="../_公共/通用-文字.css">
+  <link rel="stylesheet" href="../_公共/通用-按钮与输入框.css">
+  <link rel="stylesheet" href="../_公共/通用-交互状态.css">
+  <link rel="stylesheet" href="../_公共/通用-动画效果.css">
+  <!-- ④ 本板块自己的样式（你主要改这里） -->
+  <link rel="stylesheet" href="0-基础重置.css">
+  <link rel="stylesheet" href="1-容器与背景.css">
+  <link rel="stylesheet" href="3-按钮与输入框.css">
+  <link rel="stylesheet" href="5-交互状态.css">
+  <link rel="stylesheet" href="6-动画效果.css">
+  <!-- ⑤ 预览外框，不属于产品 -->
+  <link rel="stylesheet" href="../../../shared/playground.css">
+</head>
+<body data-font="sans" data-density="comfortable" style="background:rgb(252, 249, 244);padding:24px">
+  <!-- 下面这几层空壳是「父级容器」，保留它们是为了让 CSS 选择器能对上，别删 -->
+  <div class="shell" id="shell" data-active-view="chat">
+    <main class="stage" id="mainStage">
+      <section class="view active" id="view-chat" data-kw-demo-observed="1">
+        <div class="home-morph-host">
+          <div class="home-layer active" id="homeDailyLayer">
+            <div class="scroll-page daily-scroll" data-edge-fade="y" data-fade-end="1">
+              <div class="page-wrap daily-wrap">
+                <div class="daily-bento-board" id="dailyBentoBoard">
+                  <div class="daily-bento-band-cols">
+                    <div class="daily-bento-col-side" data-kw-stage="" style="width:473px">
+                      <!-- ================= B4-今日计划 开始 ================= -->
+                      <div class="daily-bento-tile is-size-tall" data-bento-id="plan" data-bento-size="tall" style="order:2">
+                        <!-- 【容器】 · 473×409 · .daily-bento-body -->
+                        <div class="daily-bento-body">
+                          <!-- 【容器】 · 473×409 · .card -->
+                          <article class="card daily-expandable" id="dailyPlanCard">
+                            <!-- 【容器】 · 447×45 · .row-between -->
+                            <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
+                              <div style="cursor:pointer" data-expand-card="plan" title="点击放大查看今日完整计划与多目标详情">
+                                <b>今日计划 (61 分钟)</b>
+                                <!-- 【文字】 勾选完成 · 点击直接进入 · 250×20 · .tiny --><div class="tiny">勾选完成 · 点击直接进入</div>
+                               </div>
+                              <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+                                <!-- 【按钮】 锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写当日剩余计划块 · 76×28 · .btn -->
+                                <button type="button" class="btn sm ghost" id="btnDailyPinMainline" data-pinned="0" aria-pressed="false" title="锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写当日剩余计划块">
+                                  <span style="display:inline-flex;align-items:center;gap:4px">
+                                    <svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.8 3.4h6.4l-.9 4.1 2.2 2v1.5H5.5V9.5l2.2-2-.9-4.1Z"></path><line x1="10" y1="11" x2="10" y2="16.8"></line></svg>
+                                    <span>锁主线</span>
+                                  </span>
+                                </button>
+                                <!-- 【按钮】 让 AI 结合多任务目标与题库智能编排 · 61×28 · .btn -->
+                                <button type="button" class="btn sm ghost" id="btnDailyAiPlan" title="让 AI 结合多任务目标与题库智能编排">AI 编排</button>
+                                <!-- 【按钮】 放大 · 46×28 · .btn -->
+                                <button type="button" class="btn sm ghost" data-expand-card="plan">放大</button>
+                              </div>
+                            </div>
+                            <!-- 【容器】 · 447×334 · .daily-plan-list -->
+                            <div class="daily-plan-list">
+                              <!-- 【容器】 · 447×56 · .daily-plan-row -->
+                              <div class="daily-plan-row kw-num-row  is-prereq-block" data-plan-row-idx="0">
+                                <!-- 【按钮】 01 前置补漏 三角函数正交性 学傅里叶级数前建议先补 · 掌握度 45% ·  · 343×45 · .daily-plan-check -->
+                                <label class="daily-plan-check">
+                                  <span class="kw-num-idx kw-num">01</span>
+                                  <span class="kw-spring-check">
+                                    <input type="checkbox" data-daily-plan-idx="0">
+                                    <span class="kw-spring-box" aria-hidden="true">
+                                      <span class="kw-spring-fill"></span>
+                                      <svg class="kw-spring-tick" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4l2.8 2.8 5.6-6"></path></svg>
+                                    </span>
+                                  </span>
+                                  <span class="daily-plan-txt">
+                                       <span class="daily-plan-title">
+                                        <span class="kw-meta-tag is-err" style="margin-right:4px">前置补漏</span>
+                                        三角函数正交性
+                                       </span>
+                                       <span class="tiny daily-plan-detail" style="display:block">学傅里叶级数前建议先补 · 掌握度 45% · 有未过关错题</span>
+                                      </span>
+                                </label>
+                                <div style="display:flex;align-items:center;gap:6px;flex:none">
+                                  <!-- 【文字】 10′ · 21×20 · .mono -->
+                                  <span class="mono tiny kw-num">10′</span>
+                                  <!-- 【按钮】 去完成 · 58×28 · .btn -->
+                                  <button type="button" class="btn sm ghost" data-plan-go="0" data-kind="prereq" data-title="前置补漏：三角函数正交性" data-ref="df67f0846285">去完成</button>
+                                </div>
+                              </div>
+                              <!-- 【容器】 · 447×96 · .daily-plan-row -->
+                              <div class="daily-plan-row kw-num-row  " data-plan-row-idx="1">
+                                <!-- 【按钮】 02 复习 3 张到期卡片 到点该复习了：写出欧拉公式，并说明 e iπ +1  · 356×85 · .daily-plan-check -->
+                                <label class="daily-plan-check">
+                                  <span class="kw-num-idx kw-num">02</span>
+                                  <span class="kw-spring-check">
+                                    <input type="checkbox" data-daily-plan-idx="1">
+                                    <span class="kw-spring-box" aria-hidden="true">
+                                      <span class="kw-spring-fill"></span>
+                                      <svg class="kw-spring-tick" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4l2.8 2.8 5.6-6"></path></svg>
+                                    </span>
+                                  </span>
+                                  <span class="daily-plan-txt">
+                                       <span class="daily-plan-title">
+                                        
+                                        复习 3 张到期卡片
+                                       </span>
+                                       <span class="tiny daily-plan-detail" style="display:block">到点该复习了：写出欧拉公式，并说明 <span class="katex"><span class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" style="height:0.908em;vertical-align:-0.0833em;"></span><span class="mord"><span class="mord mathnormal">e</span><span class="msupsub"><span class="vlist-t"><span class="vlist-r"><span class="vlist" style="height:0.8247em;"><span style="top:-3.063em;margin-right:0.05em;"><span class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span class="mord mtight"><span class="mord mathnormal mtight" style="margin-right:0.0359em;">iπ</span></span></span></span></span></span></span></span></span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">+</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="katex-base"><span class="katex-strut" style="height:0.6444em;"></span><span class="mord">1</span></span></span></span> 的值。、傅里叶级数在跳跃间断点 <span class="katex"><span class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" style="height:0.5806em;vertical-align:-0.15em;"></span><span class="mord"><span class="mord mathnormal">x</span><span class="msupsub"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:0.3011em;"><span style="top:-2.55em;margin-left:0em;margin-right:0.05em;"><span class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span class="mord mtight">0</span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.15em;"><span></span></span></span></span></span></span></span></span></span> 处收敛于什么值？、写出离散随机变量的信息熵公式。</span>
+                                      </span>
+                                </label>
+                                <div style="display:flex;align-items:center;gap:6px;flex:none">
+                                  <!-- 【文字】 5′ · 14×20 · .mono -->
+                                  <span class="mono tiny kw-num">5′</span>
+                                  <!-- 【按钮】 去完成 · 58×28 · .btn -->
+                                  <button type="button" class="btn sm ghost" data-plan-go="1" data-kind="review" data-title="复习 3 张到期卡片" data-ref="1ae339278a1d">去完成</button>
+                                </div>
+                              </div>
+                              <!-- 【容器】 · 447×56 · .daily-plan-row -->
+                              <div class="daily-plan-row kw-num-row  " data-plan-row-idx="2">
+                                <!-- 【按钮】 03 重做 2 道错题 错因：方法不会；连对 3 次就过关 · 356×45 · .daily-plan-check -->
+                                <label class="daily-plan-check">
+                                  <span class="kw-num-idx kw-num">03</span>
+                                  <span class="kw-spring-check">
+                                    <input type="checkbox" data-daily-plan-idx="2">
+                                    <span class="kw-spring-box" aria-hidden="true">
+                                      <span class="kw-spring-fill"></span>
+                                      <svg class="kw-spring-tick" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4l2.8 2.8 5.6-6"></path></svg>
+                                    </span>
+                                  </span>
+                                  <span class="daily-plan-txt">
+                                       <span class="daily-plan-title">
+                                        
+                                        重做 2 道错题
+                                       </span>
+                                       <span class="tiny daily-plan-detail" style="display:block">错因：方法不会；连对 3 次就过关</span>
+                                      </span>
+                                </label>
+                                <div style="display:flex;align-items:center;gap:6px;flex:none">
+                                  <!-- 【文字】 6′ · 14×20 · .mono -->
+                                  <span class="mono tiny kw-num">6′</span>
+                                  <!-- 【按钮】 去完成 · 58×28 · .btn -->
+                                  <button type="button" class="btn sm ghost" data-plan-go="2" data-kind="wrong" data-title="重做 2 道错题" data-ref="37f97b00ea63">去完成</button>
+                                </div>
+                              </div>
+                              <!-- 【容器】 · 447×56 · .daily-plan-row -->
+                              <div class="daily-plan-row kw-num-row  " data-plan-row-idx="3">
+                                <!-- 【按钮】 04 学习新概念：傅里叶级数 将周期函数分解为正交三角函数基的无穷级数。 · 349×45 · .daily-plan-check -->
+                                <label class="daily-plan-check">
+                                  <span class="kw-num-idx kw-num">04</span>
+                                  <span class="kw-spring-check">
+                                    <input type="checkbox" data-daily-plan-idx="3">
+                                    <span class="kw-spring-box" aria-hidden="true">
+                                      <span class="kw-spring-fill"></span>
+                                      <svg class="kw-spring-tick" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4l2.8 2.8 5.6-6"></path></svg>
+                                    </span>
+                                  </span>
+                                  <span class="daily-plan-txt">
+                                       <span class="daily-plan-title">
+                                        
+                                        学习新概念：傅里叶级数
+                                       </span>
+                                       <span class="tiny daily-plan-detail" style="display:block">将周期函数分解为正交三角函数基的无穷级数。</span>
+                                      </span>
+                                </label>
+                                <div style="display:flex;align-items:center;gap:6px;flex:none">
+                                  <!-- 【文字】 15′ · 21×20 · .mono -->
+                                  <span class="mono tiny kw-num">15′</span>
+                                  <!-- 【按钮】 去完成 · 58×28 · .btn -->
+                                  <button type="button" class="btn sm ghost" data-plan-go="3" data-kind="new" data-title="学习新概念：傅里叶级数" data-ref="997908b77ce1">去完成</button>
+                                </div>
+                              </div>
+                              <!-- 【容器】 · 447×70 · .daily-plan-row -->
+                              <div class="daily-plan-row kw-num-row  " data-plan-row-idx="4">
+                                <!-- 【按钮】 05 学习新概念：欧拉公式 连接复指数与平面旋转的核心桥梁 e^{iθ}=cos · 349×65 · .daily-plan-check -->
+                                <label class="daily-plan-check">
+                                  <span class="kw-num-idx kw-num">05</span>
+                                  <span class="kw-spring-check">
+                                    <input type="checkbox" data-daily-plan-idx="4">
+                                    <span class="kw-spring-box" aria-hidden="true">
+                                      <span class="kw-spring-fill"></span>
+                                      <svg class="kw-spring-tick" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4l2.8 2.8 5.6-6"></path></svg>
+                                    </span>
+                                  </span>
+                                  <span class="daily-plan-txt">
+                                       <span class="daily-plan-title">
+                                        
+                                        学习新概念：欧拉公式
+                                       </span>
+                                       <span class="tiny daily-plan-detail" style="display:block">连接复指数与平面旋转的核心桥梁 e^{iθ}=cosθ+i sinθ。</span>
+                                      </span>
+                                </label>
+                                <div style="display:flex;align-items:center;gap:6px;flex:none">
+                                  <!-- 【文字】 15′ · 21×20 · .mono -->
+                                  <span class="mono tiny kw-num">15′</span>
+                                  <!-- 【按钮】 去完成 · 58×28 · .btn -->
+                                  <button type="button" class="btn sm ghost" data-plan-go="4" data-kind="new" data-title="学习新概念：欧拉公式" data-ref="f6fe103f109f">去完成</button>
+                                </div>
+                              </div>
+                            </div>
+                          </article>
+                        </div>
+                      </div>
+                      <!-- ================= B4-今日计划 结束 ================= -->
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

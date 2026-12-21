@@ -1,0 +1,64 @@
+/* =====================================================================
+   今日首页 · 手机端 · 通用动画效果
+   内容：过渡 transition（状态切换时的补间时长）、动画 animation 与 @keyframes 关键帧
+   范围：被本页 3 个以上板块共用（比如通用按钮 .btn）。改这里会影响好几个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 base ── */
+@layer base {
+  ::-webkit-scrollbar-thumb {
+    transition: background-color var(--dur-micro) ease, border-width var(--dur-micro) ease;
+  }
+}
+
+/* ── 来自 app.css · 层级 components ── */
+@layer components {
+  .btn {
+    transition: border-color var(--dur-micro) var(--ease-micro), background var(--dur-micro) var(--ease-micro), color var(--dur-micro) var(--ease-micro);
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .daily-expandable {
+    transition: border-color 0.2s, box-shadow 0.2s, transform 0.18s var(--ease);
+  }
+  .btn {
+    transition: transform 0.13s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s, border-color 0.15s, box-shadow 0.15s;
+  }
+  .daily-bento-tile {
+    transition: border-color 0.16s var(--ease), background-color 0.16s var(--ease), opacity 0.16s var(--ease), box-shadow 0.16s var(--ease);
+  }
+}
+
+/* ── 来自 app.css · 层级 a11y ── */
+@layer a11y {
+  @media (prefers-reduced-motion: reduce) {
+    :where(:not(.spiro-dial-item):not(.spiro-dismiss-layer):not(.spiro-local-canvas):not(.toast-item):not(.popover):not(.modal-backdrop):not(.modal-box):not(.kw-mini-store-panel):not(.kw-mini-store-backdrop):not(.kw-banner-grow):not(.kw-spinner):not(.kw-spinner-svg):not(.kw-spinner-arc):not(.kw-boot-ring):not(.kw-sm-svg):not(.kw-sm-arc):not(.kw-progress-fill)) {
+      animation-duration: 0.001ms !important;
+      transition-duration: 0.001ms !important;
+    }
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  html[data-skin] .btn:not(.ghost) {
+    transition: border-color 120ms, background 120ms, color 120ms, transform 95ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 95ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .btn:active {
+    transition: transform 90ms var(--ease-spring), border-color 140ms ease, background 140ms ease;
+  }
+}
+
+/* ── 来自 skins.css · 层级 a11y ── */
+@layer a11y {
+  @media (prefers-reduced-motion: reduce) {
+    html[data-skin] .btn,
+    html[data-skin] .icon-btn {
+      transition: border-color 80ms, background 80ms !important;
+    }
+  }
+}

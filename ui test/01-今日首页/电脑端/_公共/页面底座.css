@@ -1,0 +1,41 @@
+/* =====================================================================
+   今日首页 · 电脑端 · 页面底座
+   内容：板块外面那些父级容器传下来的东西：CSS 变量（--xxx）、字体、文字颜色等会被继承的属性
+   范围：本页所有板块共用；一般不用改
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 base ── */
+@layer base {
+  body {
+    color: var(--ink);
+    font: var(--fs-base)/1.65 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizelegibility;
+  }
+}
+
+/* ── 来自 app.css · 层级 utilities ── */
+@layer utilities {
+  [data-edge-fade="y"] {
+    --kw-fade-y: 36px;
+    --kw-fade-top: var(--kw-fade-y);
+    --kw-fade-bot: 30px;
+  }
+  .scroll-page.daily-scroll[data-edge-fade="y"] {
+    --kw-fade-top: 38px;
+    --kw-fade-bot: 30px;
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  html[data-skin] {
+    --skin-chip-radius: 6px;
+    --skin-card-radius: 6px;
+    --skin-btn-radius: 10px;
+    --skin-ctrl-radius: 10px;
+    --skin-comp-radius: 16px;
+  }
+}

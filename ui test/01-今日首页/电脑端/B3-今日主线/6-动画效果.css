@@ -1,0 +1,27 @@
+/* =====================================================================
+   B3-今日主线 · 电脑端 · 动画效果
+   内容：过渡 transition（状态切换时的补间时长）、动画 animation 与 @keyframes 关键帧
+   范围：只影响这个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 components ── */
+@layer components {
+  .btn.primary {
+    transition: border-color var(--dur-micro) var(--ease-micro), background var(--dur-micro) var(--ease-micro), color var(--dur-micro) var(--ease-micro), transform var(--dur-micro) var(--ease-spring);
+  }
+  .input {
+    transition: border-color 0.18s, box-shadow 0.18s;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .kw-astro-planet circle {
+    transition: transform 160ms, stroke-width 160ms;
+  }
+  .kw-text-link {
+    transition: color 0.14s;
+  }
+}

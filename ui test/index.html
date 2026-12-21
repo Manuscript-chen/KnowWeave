@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UI 拆解练习台 · 知络 KnowWeave</title>
+  <style>
+    /* 这个查看器本身的样式，和产品无关 */
+    :root { --bg: #F3EFE6; --panel: #FBF8F1; --line: #E2DACB; --ink: #2B2620; --muted: #7A7064; --accent: #9A521E; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.6 "Inter", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--ink); background: var(--bg); display: grid; grid-template-columns: 280px 1fr; height: 100vh; }
+    nav { border-right: 1px solid var(--line); background: var(--panel); overflow: auto; padding: 16px 12px; }
+    nav h1 { font-size: 15px; margin: 0 0 4px; }
+    nav p { margin: 0 0 16px; color: var(--muted); font-size: 12px; }
+    .page { font-weight: 600; margin: 14px 0 6px; }
+    .seg { display: flex; gap: 4px; margin-bottom: 8px; }
+    .seg button { flex: 1; padding: 6px 0; border: 1px solid var(--line); background: transparent; border-radius: 8px; cursor: pointer; font: inherit; color: var(--muted); }
+    .seg button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+    .blk { display: block; width: 100%; text-align: left; padding: 7px 10px; border: 0; background: transparent; border-radius: 8px; cursor: pointer; font: inherit; color: var(--ink); }
+    .blk:hover { background: #EEE7DA; }
+    .blk.on { background: #E6DCCB; font-weight: 600; }
+    .blk small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
+    main { display: grid; grid-template-rows: auto 1fr; min-width: 0; }
+    header { padding: 12px 20px; border-bottom: 1px solid var(--line); display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; }
+    header b { font-size: 16px; }
+    header span { color: var(--muted); }
+    header a { color: var(--accent); }
+    .files { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; color: var(--muted); }
+    .stage { overflow: auto; padding: 24px; display: flex; justify-content: center; align-items: flex-start; }
+    iframe { border: 1px solid var(--line); background: #fff; border-radius: 6px; }
+    iframe.mobile { box-sizing: content-box; width: 390px; height: 844px; border-radius: 28px; border-width: 8px; border-color: #2B2620; }
+    .empty { color: var(--muted); margin-top: 80px; }
+  </style>
+</head>
+<body>
+  <nav id="nav">
+    <h1>UI 拆解练习台</h1>
+    <p>左边选板块，右边看效果。改完文件后点「刷新预览」。</p>
+  </nav>
+  <main>
+    <header id="info"><span>← 先在左边选一个板块</span></header>
+    <div class="stage" id="stage"><div class="empty">还没有选择板块</div></div>
+  </main>
+  <script src="manifest.js"></script>
+  <script>
+    const M = window.UI_MANIFEST || {};
+    const nav = document.getElementById('nav');
+    const info = document.getElementById('info');
+    const stage = document.getElementById('stage');
+    let device = localStorage.getItem('uitest-device') || '电脑端';
+
+    function render() {
+      nav.querySelectorAll('.page-wrap').forEach((n) => n.remove());
+      for (const [key, page] of Object.entries(M)) {
+        const wrap = document.createElement('div');
+        wrap.className = 'page-wrap';
+        wrap.innerHTML = `<div class="page">${page.dir}</div>
+          <div class="seg">${Object.keys(page.devices).map((d) => `<button data-d="${d}" class="${d === device ? 'on' : ''}">${d}</button>`).join('')}</div>`;
+        const blocks = (page.devices[device] || { blocks: [] }).blocks;
+        for (const b of blocks) {
+          const btn = document.createElement('button');
+          btn.className = 'blk';
+          btn.innerHTML = `${b.name}<small>${b.desc} · ${b.w}×${b.h}</small>`;
+          btn.onclick = () => open(page, b, btn);
+          wrap.appendChild(btn);
+        }
+        wrap.querySelectorAll('.seg button').forEach((s) => s.onclick = () => {
+          device = s.dataset.d; localStorage.setItem('uitest-device', device); render();
+        });
+        nav.appendChild(wrap);
+      }
+    }
+
+    function open(page, b, btn) {
+      nav.querySelectorAll('.blk').forEach((x) => x.classList.remove('on'));
+      btn.classList.add('on');
+      const base = `${page.dir}/${device}/${b.name}/`;
+      const src = encodeURI(base + 'index.html');
+      info.innerHTML = `<b>${b.name}</b><span>${device} · ${b.w}×${b.h}px</span>
+        <a href="${src}" target="_blank">在新标签打开</a>
+        <a href="${encodeURI(base + '说明.md')}" target="_blank">看说明</a>
+        <a href="#" id="reload">刷新预览</a>
+        <div class="files">文件：index.html · ${b.files.join(' · ')}</div>`;
+      const isMobile = device === '手机端';
+      stage.innerHTML = '';
+      const f = document.createElement('iframe');
+      f.src = src;
+      if (isMobile) f.className = 'mobile';
+      else { f.style.width = (b.w + 48) + 'px'; f.style.height = 'calc(100vh - 150px)'; }
+      stage.appendChild(f);
+      document.getElementById('reload').onclick = (e) => { e.preventDefault(); f.contentWindow.location.reload(); };
+    }
+    render();
+  </script>
+</body>
+</html>

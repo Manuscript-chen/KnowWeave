@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-motion="0" data-bg-motion="0" data-ui-motion="1" data-skin="atelier" data-palette="amber" data-lang="zh-CN" data-bg-motif="inversion_grid" data-anim-view-morph="1" data-anim-sidebar="1" data-anim-expressive="1" data-theme-pref="light" data-guide-style="circle" data-btn-style="tactile" data-font="sans" data-font-size="15" data-math-scale="1.04" data-density="comfortable" data-send-on-enter="1" data-slash-autocomplete="1" data-auto-open-inspector="1" data-sound-cue="0" data-floating-ball="0" style="--font-size-body: 15px; --fs-base: 15px; --font-scale: 1.0000; --math-scale: 1.04;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B6-学习路径 · 手机端</title>
+  <!-- ① 样式层级顺序：决定哪一组样式优先级更高（不要删） -->
+  <style>
+    @layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+    @import url("../../../shared/vendor/katex/katex.min.css") layer(vendor);
+  </style>
+  <link rel="stylesheet" href="../../../shared/vendor/fonts/fonts.css">
+  <!-- ② 设计变量：全站颜色、字号、圆角、间距都在这里定义 -->
+  <link rel="stylesheet" href="../../../shared/tokens.css">
+  <!-- ③ 本页公共：页面底座 + 多个板块共用的组件 -->
+  <link rel="stylesheet" href="../_公共/页面底座.css">
+  <link rel="stylesheet" href="../_公共/通用-基础重置.css">
+  <link rel="stylesheet" href="../_公共/通用-容器与背景.css">
+  <link rel="stylesheet" href="../_公共/通用-文字.css">
+  <link rel="stylesheet" href="../_公共/通用-按钮与输入框.css">
+  <link rel="stylesheet" href="../_公共/通用-交互状态.css">
+  <link rel="stylesheet" href="../_公共/通用-动画效果.css">
+  <!-- ④ 本板块自己的样式（你主要改这里） -->
+  <link rel="stylesheet" href="1-容器与背景.css">
+  <link rel="stylesheet" href="3-按钮与输入框.css">
+  <link rel="stylesheet" href="4-图标与插图.css">
+  <link rel="stylesheet" href="5-交互状态.css">
+  <link rel="stylesheet" href="6-动画效果.css">
+  <!-- ⑤ 预览外框，不属于产品 -->
+  <link rel="stylesheet" href="../../../shared/playground.css">
+</head>
+<body data-font="sans" data-density="comfortable" style="background:rgb(246, 242, 233);padding:11px">
+  <!-- 下面这几层空壳是「父级容器」，保留它们是为了让 CSS 选择器能对上，别删 -->
+  <div class="shell" id="shell" data-active-view="chat">
+    <main class="stage" id="mainStage">
+      <section class="view active" id="view-chat" data-kw-demo-observed="1">
+        <div class="home-morph-host">
+          <div class="home-layer active" id="homeDailyLayer">
+            <div class="scroll-page daily-scroll" data-edge-fade="y" data-fade-end="1">
+              <div class="page-wrap daily-wrap">
+                <div class="daily-bento-board" id="dailyBentoBoard">
+                  <div class="daily-bento-band-cols">
+                    <div class="daily-bento-col-main" data-kw-stage="" style="width:368px">
+                      <!-- ================= B6-学习路径 开始 ================= -->
+                      <div class="daily-bento-tile is-size-standard" data-bento-id="learning_path" data-bento-size="standard" style="order:4">
+                        <!-- 【容器】 · 368×292 · .daily-bento-body -->
+                        <div class="daily-bento-body">
+                          <!-- 【容器】 · 368×292 · .card -->
+                          <article class="card daily-expandable" id="dailyLearningPathCard">
+                            <!-- 【容器】 · 342×65 · .row-between -->
+                            <div class="row-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px">
+                              <div style="cursor:pointer" data-expand-card="path" title="点击展开完整学习路径详情">
+                                <b>学习路径</b>
+                                <!-- 【文字】 数学 · 4 步 · 关联笔记 · 125×16 · .tiny --><span class="tiny" id="dailyPathAnchorLbl" style="margin-left:6px">数学 · 4 步 · 关联笔记</span>
+                                
+                               </div>
+                              <div style="display:flex;gap:4px;flex-wrap:wrap">
+                                <!-- 【按钮】 结合具体聊天内容与在学记录定制、拆细或让 AI 自动更新路径 · 114×36 · .btn -->
+                                <button type="button" class="btn sm ghost" id="btnCustomizeCurPath" title="结合具体聊天内容与在学记录定制、拆细或让 AI 自动更新路径">定制 / 按聊更新</button>
+                                <!-- 【按钮】 从今日学习路径移除此条路径（保留笔记与图谱） · 76×36 · .btn -->
+                                <button type="button" class="btn sm ghost" id="btnDismissCurPath" title="从今日学习路径移除此条路径（保留笔记与图谱）">移除路径</button>
+                                <!-- 【按钮】 知识网 → · 79×36 · .btn -->
+                                <button type="button" class="btn sm ghost" id="btnDailyToGraph">知识网 →</button>
+                              </div>
+                            </div>
+                            <!-- 【容器】 · 342×40 · .kw-path-track-bar -->
+                            <div class="kw-path-track-bar" id="dailyPathTrackBar" data-edge-fade="x" role="tablist" aria-label="切换在学知识点路径">
+                              <!-- 【按钮】 傅里叶级数 · 关联 2 篇笔记 · 掌握 45% · 已合并 3 条同主题分支 · 76×30 · .kw-path-track-btn -->
+                              <button type="button" role="tab" aria-selected="true" class="kw-path-track-btn is-active" data-select-path="997908b77ce1" title="傅里叶级数 · 关联 2 篇笔记 · 掌握 45% · 已合并 3 条同主题分支">
+                                <span class="kw-pt-name">数学</span>
+                                <span class="mono tiny kw-num">4步</span>
+                              </button>
+                              <!-- 【按钮】 PID控制 · 关联 1 篇笔记 · 掌握 50% · 90×30 · .kw-path-track-btn -->
+                              <button type="button" role="tab" aria-selected="false" class="kw-path-track-btn " data-select-path="186c7726ec04" title="PID控制 · 关联 1 篇笔记 · 掌握 50%">
+                                <span class="kw-pt-name">自动化</span>
+                                <span class="mono tiny kw-num">50%</span>
+                              </button>
+                              <!-- 【按钮】 信息熵 · 关联 1 篇笔记 · 掌握 40% · 116×30 · .kw-path-track-btn -->
+                              <button type="button" role="tab" aria-selected="false" class="kw-path-track-btn " data-select-path="fddbca497fb6" title="信息熵 · 关联 1 篇笔记 · 掌握 40%">
+                                <span class="kw-pt-name">计算机科学</span>
+                                <span class="mono tiny kw-num">40%</span>
+                              </button>
+                            </div>
+                            <div id="dailyPathStageBody">
+                              <!-- 【容器】 · 342×122 · .kw-path-scroll-wrap -->
+                              <div class="kw-path-scroll-wrap" data-edge-fade="x" data-fade-end="1">
+                                <!-- 【图标】 系数公式完全由正交性消去交叉项导出 周期趋于无穷时离散谱过渡为连续谱 三角函数正 · 680×118 · .daily-path-svg -->
+                                <svg viewBox="0 0 680 118" class="daily-path-svg" style="width:680px;min-width:680px;max-width:none;height:118px;display:block">
+                           
+                            <g><title>系数公式完全由正交性消去交叉项导出</title>
+                             <line x1="89" y1="38" x2="183" y2="38" stroke="var(--line-2)" stroke-width="1" opacity="0.55"></line>
+                             <line x1="89" y1="38" x2="183" y2="38" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="3 6" opacity="0.52" class="daily-flow-line"></line>
+                             <polygon points="133.6,35.6 138.4,38 133.6,40.4" fill="var(--bg-elev)" stroke="var(--ink-3)" stroke-width="1.15" stroke-linejoin="round"></polygon>
+                            </g>
+                           <g><title>周期趋于无穷时离散谱过渡为连续谱</title>
+                            <path d="M 204 22 Q 408.0 11 612 22" fill="none" stroke="var(--line-2)" stroke-width="1.1" stroke-dasharray="3 3" opacity="0.68"></path>
+                            <polygon points="609,18 614.6,21 609,24" fill="var(--bg-elev)" stroke="var(--ink-3)" stroke-width="1.05" stroke-linejoin="round"></polygon>
+                           </g>
+                           
+                           
+                              <g class="daily-path-node" data-path-concept="三角函数正交性" style="cursor:pointer">
+                               <title>三角函数正交性 · 掌握度 45%（建议先补 · 掌握度 45% · 有未过关错题）（点击开始学习）</title>
+                               
+                         <g transform="translate(68, 38)">
+                          <g class="kw-path-medallion">
+                           
+                           <circle cx="0" cy="0" r="14.5" fill="color-mix(in srgb, var(--err) 10%, var(--bg-elev))" stroke="var(--line-2)" stroke-width="1"></circle>
+                           <g stroke="var(--ink-3)" stroke-width="0.9" opacity="0.42" stroke-linecap="round">
+                            <line x1="0" y1="-16.4" x2="0" y2="-14.7"></line>
+                            <line x1="0" y1="14.7" x2="0" y2="16.4"></line>
+                            <line x1="-16.4" y1="0" x2="-14.7" y2="0"></line>
+                            <line x1="14.7" y1="0" x2="16.4" y2="0"></line>
+                           </g>
+                           <circle cx="0" cy="0" r="14.5" fill="none" stroke="var(--err)" stroke-width="2" stroke-linecap="round" stroke-dasharray="91.11" stroke-dashoffset="50.11" transform="rotate(-90)"></circle>
+                           
+                           <polygon points="0,-7.4 6.8,5 -6.8,5" fill="var(--err)" fill-opacity="0.12" stroke="var(--err)" stroke-width="1.35" stroke-linejoin="round"></polygon>
+                           <line x1="0" y1="-3.1" x2="0" y2="0.8" stroke="var(--err)" stroke-width="1.45" stroke-linecap="round"></line>
+                           <circle cx="0" cy="3.1" r="1.05" fill="var(--err)"></circle>
+                          
+                          </g>
+                         </g>
+                        
+                               <text y="72" text-anchor="middle" font-size="12" font-weight="500" fill="var(--ink)"><tspan x="68" dy="0">三角函数正交性</tspan></text>
+                               <text x="68" y="91" text-anchor="middle" font-size="11" fill="var(--err)" class="kw-num">前置红区 45%</text>
+                              </g>
+                             
+                              <g class="daily-path-node" data-path-concept="傅里叶级数" style="cursor:pointer">
+                               <title>傅里叶级数 · 掌握度 45%（当前学习目标 · 掌握度 45%）（点击开始学习）</title>
+                               
+                         <g transform="translate(204, 38)">
+                          <g class="kw-path-medallion">
+                           <circle cx="0" cy="0" r="18.2" fill="none" stroke="var(--accent)" stroke-width="0.9" stroke-dasharray="2.5 3.5" opacity="0.45"></circle>
+                           <circle cx="0" cy="0" r="14.5" fill="color-mix(in srgb, var(--accent) 12%, var(--bg-elev))" stroke="var(--line-2)" stroke-width="1"></circle>
+                           <g stroke="var(--ink-3)" stroke-width="0.9" opacity="0.42" stroke-linecap="round">
+                            <line x1="0" y1="-16.4" x2="0" y2="-14.7"></line>
+                            <line x1="0" y1="14.7" x2="0" y2="16.4"></line>
+                            <line x1="-16.4" y1="0" x2="-14.7" y2="0"></line>
+                            <line x1="14.7" y1="0" x2="16.4" y2="0"></line>
+                           </g>
+                           <circle cx="0" cy="0" r="14.5" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-dasharray="91.11" stroke-dashoffset="50.11" transform="rotate(-90)"></circle>
+                           
+                           <circle cx="0" cy="0" r="8.6" fill="none" stroke="var(--accent)" stroke-width="1" opacity="0.48"></circle>
+                           <polygon points="0,-7.2 2.1,-2.1 7.2,0 2.1,2.1 0,7.2 -2.1,2.1 -7.2,0 -2.1,-2.1" fill="var(--accent)" opacity="0.18" stroke="var(--accent)" stroke-width="1.25" stroke-linejoin="round"></polygon>
+                           <circle cx="0" cy="0" r="2.2" fill="var(--accent)"></circle>
+                          
+                          </g>
+                         </g>
+                        
+                               <text y="72" text-anchor="middle" font-size="12" font-weight="600" fill="var(--ink)"><tspan x="204" dy="0">傅里叶级数</tspan></text>
+                               <text x="204" y="91" text-anchor="middle" font-size="11" fill="var(--accent)" class="kw-num">当前学习 45%</text>
+                              </g>
+                             
+                              <g class="daily-path-node" data-path-concept="换元积分" style="cursor:pointer">
+                               <title>换元积分 · 掌握度 45%（建议先补 · 掌握度 45% · 有未过关错题）（点击开始学习）</title>
+                               
+                         <g transform="translate(340, 38)">
+                          <g class="kw-path-medallion">
+                           
+                           <circle cx="0" cy="0" r="14.5" fill="color-mix(in srgb, var(--err) 10%, var(--bg-elev))" stroke="var(--line-2)" stroke-width="1"></circle>
+                           <g stroke="var(--ink-3)" stroke-width="0.9" opacity="0.42" stroke-linecap="round">
+                            <line x1="0" y1="-16.4" x2="0" y2="-14.7"></line>
+                            <line x1="0" y1="14.7" x2="0" y2="16.4"></line>
+                            <line x1="-16.4" y1="0" x2="-14.7" y2="0"></line>
+                            <line x1="14.7" y1="0" x2="16.4" y2="0"></line>
+                           </g>
+                           <circle cx="0" cy="0" r="14.5" fill="none" stroke="var(--err)" stroke-width="2" stroke-linecap="round" stroke-dasharray="91.11" stroke-dashoffset="50.11" transform="rotate(-90)"></circle>
+                           
+                           <polygon points="0,-7.4 6.8,5 -6.8,5" fill="var(--err)" fill-opacity="0.12" stroke="var(--err)" stroke-width="1.35" stroke-linejoin="round"></polygon>
+                           <line x1="0" y1="-3.1" x2="0" y2="0.8" stroke="var(--err)" stroke-width="1.45" stroke-linecap="round"></line>
+                           <circle cx="0" cy="3.1" r="1.05" fill="var(--err)"></circle>
+                          
+                          </g>
+                         </g>
+                        
+                               <text y="72" text-anchor="middle" font-size="12" font-weight="500" fill="var(--ink)"><tspan x="340" dy="0">换元积分</tspan></text>
+                               <text x="340" y="91" text-anchor="middle" font-size="11" fill="var(--err)" class="kw-num">前置红区 45%</text>
+                              </g>
+                             
+                              <g class="daily-path-node" data-path-concept="欧拉公式" style="cursor:pointer">
+                               <title>欧拉公式 · 掌握度 45%（待巩固前置 · 掌握度 45%）（点击开始学习）</title>
+                               
+                         <g transform="translate(476, 38)">
+                          <g class="kw-path-medallion">
+                           
+                           <circle cx="0" cy="0" r="14.5" fill="color-mix(in srgb, var(--warn) 10%, var(--bg-elev))" stroke="var(--line-2)" stroke-width="1"></circle>
+                           <g stroke="var(--ink-3)" stroke-width="0.9" opacity="0.42" stroke-linecap="round">
+                            <line x1="0" y1="-16.4" x2="0" y2="-14.7"></line>
+                            <line x1="0" y1="14.7" x2="0" y2="16.4"></line>
+                            <line x1="-16.4" y1="0" x2="-14.7" y2="0"></line>
+                            <line x1="14.7" y1="0" x2="16.4" y2="0"></line>
+                           </g>
+                           <circle cx="0" cy="0" r="14.5" fill="none" stroke="var(--warn)" stroke-width="2" stroke-linecap="round" stroke-dasharray="91.11" stroke-dashoffset="50.11" transform="rotate(-90)"></circle>
+                           
+                           <polygon points="0,-7.6 7.6,0 0,7.6 -7.6,0" fill="var(--warn)" fill-opacity="0.11" stroke="var(--warn)" stroke-width="1.3" stroke-linejoin="round"></polygon>
+                           <polygon points="0,-3.4 3.4,0 0,3.4 -3.4,0" fill="none" stroke="var(--warn)" stroke-width="1.15" stroke-linejoin="round"></polygon>
+                          
+                          </g>
+                         </g>
+                        
+                               <text y="72" text-anchor="middle" font-size="12" font-weight="500" fill="var(--ink)"><tspan x="476" dy="0">欧拉公式</tspan></text>
+                               <text x="476" y="91" text-anchor="middle" font-size="11" fill="var(--warn)" class="kw-num">前置待稳 45%</text>
+                              </g>
+                             
+                              <g class="daily-path-node" data-select-path="3e2dab44f158" opacity="0.82" style="cursor:pointer">
+                               <title>傅里叶变换 · 掌握度 0%（周期趋于无穷时离散谱过渡为连续谱）（点击切换至该后续路径）</title>
+                               
+                         <g transform="translate(612, 38)">
+                          <g class="kw-path-medallion">
+                           
+                           <circle cx="0" cy="0" r="14.5" fill="var(--bg-elev)" stroke="var(--line-2)" stroke-width="1" stroke-dasharray="2.5 2.5"></circle>
+                           <g stroke="var(--ink-3)" stroke-width="0.9" opacity="0.42" stroke-linecap="round">
+                            <line x1="0" y1="-16.4" x2="0" y2="-14.7"></line>
+                            <line x1="0" y1="14.7" x2="0" y2="16.4"></line>
+                            <line x1="-16.4" y1="0" x2="-14.7" y2="0"></line>
+                            <line x1="14.7" y1="0" x2="16.4" y2="0"></line>
+                           </g>
+                           
+                           
+                           <polygon points="0,-6.6 6,4.6 -6,4.6" fill="none" stroke="var(--ink-3)" stroke-width="1.25" stroke-linejoin="round" opacity="0.85"></polygon>
+                           <circle cx="0" cy="1.1" r="1.1" fill="var(--ink-3)" opacity="0.55"></circle>
+                          
+                          </g>
+                         </g>
+                        
+                               <text y="72" text-anchor="middle" font-size="12" font-weight="500" fill="var(--ink)"><tspan x="612" dy="0">傅里叶变换</tspan></text>
+                               <text x="612" y="91" text-anchor="middle" font-size="11" fill="var(--ink-3)" class="kw-num">下一步 →</text>
+                              </g>
+                             
+                          </svg>
+                              </div>
+                            </div>
+                            <!-- 【容器】 · 342×32 · .kw-gap-pill-row -->
+                            <div class="kw-gap-pill-row">
+                              <!-- 【文字】 建议先补： · 65×18 · .tiny -->
+                              <span class="tiny">建议先补：</span>
+                              <!-- 【容器】 · 167×24 · .kw-prereq-chip -->
+                              <span class="kw-prereq-chip is-zone-red">
+                                <!-- 【按钮】 三角函数正交性（掌握度 45% · 有未过关错题）点击立即补齐 · 121×22 · .kw-prereq-chip-main -->
+                                <button type="button" class="kw-prereq-chip-main" data-gap-tutor="三角函数正交性" title="三角函数正交性（掌握度 45% · 有未过关错题）点击立即补齐">
+                                  <span>三角函数正交性</span>
+                                  <span class="mono tiny">45%</span>
+                                </button>
+                                <!-- 【按钮】 一键插入今日计划首位 · 44×22 · .kw-prereq-chip-add -->
+                                <button type="button" class="kw-prereq-chip-add" data-insert-prereq="df67f0846285" data-insert-anchor="傅里叶级数" title="一键插入今日计划首位">+计划</button>
+                              </span>
+                            </div>
+                          </article>
+                        </div>
+                      </div>
+                      <!-- ================= B6-学习路径 结束 ================= -->
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

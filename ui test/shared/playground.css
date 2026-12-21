@@ -1,0 +1,12 @@
+/* 预览外框：只在 ui test 里用，不属于产品。
+   作用：让单独一个板块能在浏览器里正常滚动、留出边距。 */
+html,
+body {
+  height: auto;
+  min-height: 100%;
+  overflow: auto;
+}
+body {
+  margin: 0;
+  box-sizing: border-box;
+}

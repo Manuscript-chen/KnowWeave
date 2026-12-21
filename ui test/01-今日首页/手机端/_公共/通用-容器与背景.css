@@ -1,0 +1,121 @@
+/* =====================================================================
+   今日首页 · 手机端 · 通用容器与背景
+   内容：板块外框、底色、边框、圆角、阴影、内边距、排版布局（flex / grid）
+   范围：被本页 3 个以上板块共用（比如通用按钮 .btn）。改这里会影响好几个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .card {
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--panel);
+    padding: var(--density-card-py, 16px) var(--density-card-px, 18px);
+    min-width: 0px;
+    overflow: visible;
+    overflow-wrap: anywhere;
+  }
+  .row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .row-between > div:first-child:not(.seg):not(.kw-select-wrap) {
+    flex: 1 1 auto;
+    min-width: 0px;
+  }
+  .row-between > div:last-child:has(> .btn, > .switch, > .seg) {
+    flex: 0 0 auto;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  /* 原本写在 @media (max-width: 860px) 里，本设备生效，已展开 */
+  .daily-topbar,
+  .card {
+    backdrop-filter: none;
+  }
+  .row-between {
+    flex-wrap: wrap;
+    gap: 7px;
+    min-width: 0px;
+    max-width: 100%;
+  }
+  .row-between > div:last-child:has(> .btn, > .switch, > .seg),
+  .row-between > * {
+    flex-shrink: 1;
+    max-width: 100%;
+    min-width: 0px;
+  }
+  .card,
+  .prose {
+    min-width: 0px;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  .card,
+  .prose,
+  .daily-plan-title {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .row-between > div:last-child:has(> .btn, > .switch, > .seg) {
+    flex: 0 1 auto;
+    max-width: 100%;
+    min-width: 0px;
+  }
+  .card {
+    padding: var(--density-card-py-mob, 12px) var(--density-card-px-mob, 13px);
+    border-radius: 14px;
+    max-width: 100%;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  /* 原本写在 @media (max-width: 680px) 里，本设备生效，已展开 */
+  .card > div > .row-between,
+  .card > .row-between {
+    flex-wrap: wrap;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .daily-bento-tile {
+    min-width: 0px;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    border-radius: var(--radius);
+  }
+  .daily-bento-body {
+    min-width: 0px;
+    display: flex;
+    flex-direction: column;
+  }
+  .daily-bento-body > .card {
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    min-width: 0px;
+    margin: 0px;
+  }
+  .card {
+    min-width: 0px;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  html[data-skin] .card,
+  html[data-skin] .math-display {
+    border-radius: var(--skin-card-radius);
+  }
+}

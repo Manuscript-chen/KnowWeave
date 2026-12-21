@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-motion="0" data-bg-motion="0" data-ui-motion="1" data-skin="atelier" data-palette="amber" data-lang="zh-CN" data-bg-motif="inversion_grid" data-anim-view-morph="1" data-anim-sidebar="1" data-anim-expressive="1" data-theme-pref="light" data-guide-style="circle" data-btn-style="tactile" data-font="sans" data-font-size="15" data-math-scale="1.04" data-density="comfortable" data-send-on-enter="1" data-slash-autocomplete="1" data-auto-open-inspector="1" data-sound-cue="0" data-floating-ball="0" style="--font-size-body: 15px; --fs-base: 15px; --font-scale: 1.0000; --math-scale: 1.04;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B5-当前必复习 · 手机端</title>
+  <!-- ① 样式层级顺序：决定哪一组样式优先级更高（不要删） -->
+  <style>
+    @layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+    @import url("../../../shared/vendor/katex/katex.min.css") layer(vendor);
+  </style>
+  <link rel="stylesheet" href="../../../shared/vendor/fonts/fonts.css">
+  <!-- ② 设计变量：全站颜色、字号、圆角、间距都在这里定义 -->
+  <link rel="stylesheet" href="../../../shared/tokens.css">
+  <!-- ③ 本页公共：页面底座 + 多个板块共用的组件 -->
+  <link rel="stylesheet" href="../_公共/页面底座.css">
+  <link rel="stylesheet" href="../_公共/通用-基础重置.css">
+  <link rel="stylesheet" href="../_公共/通用-容器与背景.css">
+  <link rel="stylesheet" href="../_公共/通用-文字.css">
+  <link rel="stylesheet" href="../_公共/通用-按钮与输入框.css">
+  <link rel="stylesheet" href="../_公共/通用-交互状态.css">
+  <link rel="stylesheet" href="../_公共/通用-动画效果.css">
+  <!-- ④ 本板块自己的样式（你主要改这里） -->
+  <link rel="stylesheet" href="1-容器与背景.css">
+  <link rel="stylesheet" href="2-文字.css">
+  <!-- ⑤ 预览外框，不属于产品 -->
+  <link rel="stylesheet" href="../../../shared/playground.css">
+</head>
+<body data-font="sans" data-density="comfortable" style="background:rgb(246, 242, 233);padding:11px">
+  <!-- 下面这几层空壳是「父级容器」，保留它们是为了让 CSS 选择器能对上，别删 -->
+  <div class="shell" id="shell" data-active-view="chat">
+    <main class="stage" id="mainStage">
+      <section class="view active" id="view-chat" data-kw-demo-observed="1">
+        <div class="home-morph-host">
+          <div class="home-layer active" id="homeDailyLayer">
+            <div class="scroll-page daily-scroll" data-edge-fade="y" data-fade-end="1">
+              <div class="page-wrap daily-wrap">
+                <div class="daily-bento-board" id="dailyBentoBoard">
+                  <div class="daily-bento-band-cols">
+                    <div class="daily-bento-col-main" data-kw-stage="" style="width:368px">
+                      <!-- ================= B5-当前必复习 开始 ================= -->
+                      <div class="daily-bento-tile is-size-standard" data-bento-id="review_guard" data-bento-size="standard" style="order:3">
+                        <!-- 【容器】 · 368×474 · .daily-bento-body -->
+                        <div class="daily-bento-body">
+                          <!-- 【容器】 · 368×474 · .card -->
+                          <section class="card daily-review-guard" id="dailyReviewGuardCard" aria-label="当前必复习与节奏护航">
+                            <!-- 【容器】 · 342×86 · .daily-rg-head -->
+                            <div class="daily-rg-head">
+                              <!-- 【容器】 · 342×62 · .daily-rg-title-wrap -->
+                              <div class="daily-rg-title-wrap">
+                                <div class="daily-rg-title-line">
+                                  <b style="font-size:14.5px">当前必复习 · 稳节奏</b>
+                                  <!-- 【文字】 约 16 分钟 · 68×16 · .chip -->
+                                  <span class="chip accent mono kw-num">约 16 分钟</span>
+                                </div>
+                                <!-- 【文字】 先花约 16 分钟清完这 5 项关键复习，再推进今日新内容更顺畅 · 342×36 · .tiny -->
+                                <div class="tiny" style="color:var(--ink-2)">先花约 16 分钟清完这 5 项关键复习，再推进今日新内容更顺畅</div>
+                              </div>
+                              <!-- 【容器】 · 153×16 · .daily-rg-counts -->
+                              <div class="daily-rg-counts">
+                                <!-- 【文字】 记忆卡 3 · 51×16 · .chip -->
+                                <span class="chip warn kw-num">记忆卡 3</span>
+                                <!-- 【文字】 错题 2 · 39×16 · .chip -->
+                                <span class="chip err kw-num">错题 2</span>
+                                <!-- 【文字】 弱前置 1 · 51×16 · .chip -->
+                                <span class="chip kw-num">弱前置 1</span>
+                              </div>
+                            </div>
+                            <!-- 【容器】 · 342×358 · .daily-rg-grid -->
+                            <div class="daily-rg-grid">
+                              <!-- 【容器】 · 342×82 · .daily-rg-item -->
+                              <div class="daily-rg-item">
+                                <div class="daily-rg-item-main">
+                                  <div class="daily-rg-item-top">
+                                    <!-- 【文字】 到期记忆卡 · 64×16 · .chip -->
+                                    <span class="chip warn">到期记忆卡</span>
+                                  </div>
+                                  <!-- 【文字】 写出欧拉公式，并说明 $e^{i\pi}+1$ 的值。 · 232×22 · .daily-rg-item-title -->
+                                  <div class="daily-rg-item-title" title="写出欧拉公式，并说明 $e^{i\pi}+1$ 的值。">写出欧拉公式，并说明 <span class="katex"><span class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" style="height:0.908em;vertical-align:-0.0833em;"></span><span class="mord"><span class="mord mathnormal">e</span><span class="msupsub"><span class="vlist-t"><span class="vlist-r"><span class="vlist" style="height:0.8247em;"><span style="top:-3.063em;margin-right:0.05em;"><span class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span class="mord mtight"><span class="mord mathnormal mtight" style="margin-right:0.0359em;">iπ</span></span></span></span></span></span></span></span></span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">+</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="katex-base"><span class="katex-strut" style="height:0.6444em;"></span><span class="mord">1</span></span></span></span> 的值。</div>
+                                  <!-- 【文字】 新记忆卡到期 · 趁热巩固 · 232×20 · .daily-rg-item-reason -->
+                                  <div class="daily-rg-item-reason" title="新记忆卡到期 · 趁热巩固">新记忆卡到期 · 趁热巩固</div>
+                                </div>
+                                <!-- 【按钮】 立即刷卡 · 76×36 · .btn -->
+                                <button type="button" class="btn sm" data-rg-kind="card" data-rg-ref="1ae339278a1d" data-rg-id="card:1ae339278a1d" data-rg-title="写出欧拉公式，并说明 $e^{i\pi}+1$ 的值。" style="flex:none;white-space:nowrap">立即刷卡</button>
+                              </div>
+                              <!-- 【容器】 · 342×84 · .daily-rg-item -->
+                              <div class="daily-rg-item">
+                                <div class="daily-rg-item-main">
+                                  <div class="daily-rg-item-top">
+                                    <!-- 【文字】 待销错题 · 52×16 · .chip -->
+                                    <span class="chip err">待销错题</span>
+                                    <!-- 【文字】 高等数学 · 52×18 · .tiny -->
+                                    <span class="tiny" style="color:var(--ink-3)">高等数学</span>
+                                  </div>
+                                  <!-- 【文字】 计算定积分 $\int_{-\pi}^{\pi} \sin 3x \cos 5x · 245×22 · .daily-rg-item-title -->
+                                  <div class="daily-rg-item-title" title="计算定积分 $\int_{-\pi}^{\pi} \sin 3x \cos 5x \, dx$ 的值。">计算定积分 <span class="katex"><span class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" style="height:1.2734em;vertical-align:-0.4142em;"></span><span class="mop"><span class="mop op-symbol small-op" style="margin-right:0.1945em;position:relative;top:-0.0006em;">∫</span><span class="msupsub"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:0.8593em;"><span style="top:-2.3442em;margin-left:-0.1945em;margin-right:0.05em;"><span class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span class="mord mtight"><span class="mord mtight">−</span><span class="mord mathnormal mtight" style="margin-right:0.0359em;">π</span></span></span></span><span style="top:-3.2579em;margin-right:0.05em;"><span class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span class="mord mtight"><span class="mord mathnormal mtight" style="margin-right:0.0359em;">π</span></span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.4142em;"><span></span></span></span></span></span></span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mop">sin</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord">3</span><span class="mord mathnormal">x</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mop">cos</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord">5</span><span class="mord mathnormal">x</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord mathnormal">d</span><span class="mord mathnormal">x</span></span></span></span> 的值。</div>
+                                  <!-- 【文字】 已错 1 次 · 方法不会 · 245×20 · .daily-rg-item-reason -->
+                                  <div class="daily-rg-item-reason" title="已错 1 次 · 方法不会">已错 1 次 · 方法不会</div>
+                                </div>
+                                <!-- 【按钮】 去重做 · 63×36 · .btn -->
+                                <button type="button" class="btn sm" data-rg-kind="wrong" data-rg-ref="37f97b00ea63" data-rg-id="wrong:37f97b00ea63" data-rg-title="计算定积分 $\int_{-\pi}^{\pi} \sin 3x \cos 5x \, dx$ 的值。" style="flex:none;white-space:nowrap">去重做</button>
+                              </div>
+                              <!-- 【容器】 · 342×84 · .daily-rg-item -->
+                              <div class="daily-rg-item">
+                                <div class="daily-rg-item-main">
+                                  <div class="daily-rg-item-top">
+                                    <!-- 【文字】 薄弱前置 · 52×16 · .chip -->
+                                    <span class="chip warn">薄弱前置</span>
+                                    <!-- 【文字】 数学 · 26×18 · .tiny -->
+                                    <span class="tiny" style="color:var(--ink-3)">数学</span>
+                                  </div>
+                                  <!-- 【文字】 三角函数正交性 · 232×22 · .daily-rg-item-title -->
+                                  <div class="daily-rg-item-title" title="三角函数正交性">三角函数正交性</div>
+                                  <!-- 【文字】 掌握度 45% · 有未过关错题 · 232×20 · .daily-rg-item-reason -->
+                                  <div class="daily-rg-item-reason" title="掌握度 45% · 有未过关错题">掌握度 45% · 有未过关错题</div>
+                                </div>
+                                <!-- 【按钮】 补稳前置 · 76×36 · .btn -->
+                                <button type="button" class="btn sm" data-rg-kind="prereq" data-rg-ref="df67f0846285" data-rg-id="prereq:df67f0846285" data-rg-title="三角函数正交性" style="flex:none;white-space:nowrap">补稳前置</button>
+                              </div>
+                              <!-- 【容器】 · 342×84 · .daily-rg-item -->
+                              <div class="daily-rg-item">
+                                <div class="daily-rg-item-main">
+                                  <div class="daily-rg-item-top">
+                                    <!-- 【文字】 到期记忆卡 · 64×16 · .chip -->
+                                    <span class="chip warn">到期记忆卡</span>
+                                    <!-- 【文字】 高等数学 · 52×18 · .tiny -->
+                                    <span class="tiny" style="color:var(--ink-3)">高等数学</span>
+                                  </div>
+                                  <!-- 【文字】 傅里叶级数在跳跃间断点 $x_0$ 处收敛于什么值？ · 232×22 · .daily-rg-item-title -->
+                                  <div class="daily-rg-item-title" title="傅里叶级数在跳跃间断点 $x_0$ 处收敛于什么值？">傅里叶级数在跳跃间断点 <span class="katex"><span class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" style="height:0.5806em;vertical-align:-0.15em;"></span><span class="mord"><span class="mord mathnormal">x</span><span class="msupsub"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:0.3011em;"><span style="top:-2.55em;margin-left:0em;margin-right:0.05em;"><span class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span class="mord mtight">0</span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.15em;"><span></span></span></span></span></span></span></span></span></span> 处收敛于什么值？</div>
+                                  <!-- 【文字】 新记忆卡到期 · 趁热巩固 · 232×20 · .daily-rg-item-reason -->
+                                  <div class="daily-rg-item-reason" title="新记忆卡到期 · 趁热巩固">新记忆卡到期 · 趁热巩固</div>
+                                </div>
+                                <!-- 【按钮】 立即刷卡 · 76×36 · .btn -->
+                                <button type="button" class="btn sm" data-rg-kind="card" data-rg-ref="bc82f84301cf" data-rg-id="card:bc82f84301cf" data-rg-title="傅里叶级数在跳跃间断点 $x_0$ 处收敛于什么值？" style="flex:none;white-space:nowrap">立即刷卡</button>
+                              </div>
+                            </div>
+                          </section>
+                        </div>
+                      </div>
+                      <!-- ================= B5-当前必复习 结束 ================= -->
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

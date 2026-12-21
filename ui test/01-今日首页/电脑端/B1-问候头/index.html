@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-motion="2" data-bg-motion="2" data-ui-motion="1" data-skin="atelier" data-palette="amber" data-lang="zh-CN" data-bg-motif="inversion_grid" data-anim-view-morph="1" data-anim-sidebar="1" data-anim-expressive="1" data-theme-pref="light" data-guide-style="circle" data-btn-style="tactile" data-font="sans" data-font-size="15" data-math-scale="1.04" data-density="comfortable" data-send-on-enter="1" data-slash-autocomplete="1" data-auto-open-inspector="1" data-sound-cue="0" data-floating-ball="0" style="--font-size-body: 15px; --fs-base: 15px; --font-scale: 1.0000; --math-scale: 1.04;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B1-问候头 · 电脑端</title>
+  <!-- ① 样式层级顺序：决定哪一组样式优先级更高（不要删） -->
+  <style>
+    @layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+    @import url("../../../shared/vendor/katex/katex.min.css") layer(vendor);
+  </style>
+  <link rel="stylesheet" href="../../../shared/vendor/fonts/fonts.css">
+  <!-- ② 设计变量：全站颜色、字号、圆角、间距都在这里定义 -->
+  <link rel="stylesheet" href="../../../shared/tokens.css">
+  <!-- ③ 本页公共：页面底座 + 多个板块共用的组件 -->
+  <link rel="stylesheet" href="../_公共/页面底座.css">
+  <link rel="stylesheet" href="../_公共/通用-基础重置.css">
+  <link rel="stylesheet" href="../_公共/通用-容器与背景.css">
+  <link rel="stylesheet" href="../_公共/通用-文字.css">
+  <link rel="stylesheet" href="../_公共/通用-按钮与输入框.css">
+  <link rel="stylesheet" href="../_公共/通用-交互状态.css">
+  <link rel="stylesheet" href="../_公共/通用-动画效果.css">
+  <!-- ④ 本板块自己的样式（你主要改这里） -->
+  <link rel="stylesheet" href="1-容器与背景.css">
+  <link rel="stylesheet" href="2-文字.css">
+  <link rel="stylesheet" href="3-按钮与输入框.css">
+  <!-- ⑤ 预览外框，不属于产品 -->
+  <link rel="stylesheet" href="../../../shared/playground.css">
+</head>
+<body data-font="sans" data-density="comfortable" style="background:rgb(252, 249, 244);padding:24px">
+  <!-- 下面这几层空壳是「父级容器」，保留它们是为了让 CSS 选择器能对上，别删 -->
+  <div class="shell" id="shell" data-active-view="chat">
+    <main class="stage" id="mainStage">
+      <section class="view active" id="view-chat" data-kw-demo-observed="1">
+        <div class="home-morph-host">
+          <div class="home-layer active" id="homeDailyLayer">
+            <div class="scroll-page daily-scroll" data-edge-fade="y" data-fade-end="1">
+              <div class="page-wrap daily-wrap" data-kw-stage="" style="width:1144px">
+                <!-- ================= B1-问候头 开始 ================= -->
+                <header class="daily-head">
+                  <!-- 【容器】 · 118×46 · .daily-head-main -->
+                  <div class="daily-head-main">
+                    <!-- 【文字】 12 月 21 日 · 周一 · 118×20 · .tiny -->
+                    <div class="tiny mono daily-date-line">12 月 21 日 · 周一</div>
+                    <!-- 【文字】 下午好，小林 · 118×23 · .daily-greet-title -->
+                    <h1 class="daily-greet-title">下午好，小林</h1>
+                  </div>
+                  <!-- 【容器】 · 295×64 · .daily-head-right -->
+                  <div class="daily-head-right">
+                    <!-- 【按钮】 编辑布局 · 89×28 · .btn -->
+                    <button type="button" class="btn sm ghost daily-layout-btn hide-on-mobile" id="btnToggleDailyEditLayout" title="在今日首页原地拖拽拼接模块与切换规格尺寸" aria-label="编辑布局" aria-pressed="false">
+                      <svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="5.2" height="5.2" rx="1.3"></rect><rect x="11.3" y="3.5" width="5.2" height="5.2" rx="1.3"></rect><rect x="3.5" y="11.3" width="5.2" height="5.2" rx="1.3"></rect><rect x="11.3" y="11.3" width="5.2" height="5.2" rx="1.3"></rect></svg>
+                      <span>编辑布局</span>
+                    </button>
+                    <!-- 【按钮】 点这里制定或修改学习目标 · 198×64 · .daily-goal-box -->
+                    <div class="daily-goal-box" id="dailyGoalRingBtn" role="button" tabindex="0" title="点这里制定或修改学习目标" style="cursor:pointer">
+                      <svg class="daily-goal-ring-svg" viewBox="0 0 80 80" width="70" height="70" aria-label="今日完成度">
+                        <circle cx="40" cy="40" r="34" fill="none" stroke="var(--line)" stroke-width="1"></circle>
+                        <circle cx="40" cy="40" r="28" fill="none" stroke="var(--line)" stroke-width="2"></circle>
+                        <circle id="dailyGoalRingArc" cx="40" cy="40" r="28" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="175.9" stroke-dashoffset="175.9" data-target-offset="175.9" transform="rotate(-90 40 40)" style="transition:stroke-dashoffset 600ms var(--ease-out)"></circle>
+                        <text id="dailyGoalRingPct" x="40" y="46" text-anchor="middle" font-size="18" font-weight="600" fill="var(--ink)" class="mono kw-num">0%</text>
+                       </svg>
+                      <div class="daily-goal-meta">
+                        <div class="tiny daily-goal-sub" title="考研数学一与信号基础贯通">考研数学一与信号基础贯通</div>
+                        <div class="daily-goal-main">
+                         距目标 <span class="mono">89</span> 天
+                        </div>
+                        <div class="tiny daily-goal-pace" id="dailyGoalPace">0/6 · <span style="color:var(--ink-3)">今日待启动</span></div>
+                      </div>
+                    </div>
+                  </div>
+                </header>
+                <!-- ================= B1-问候头 结束 ================= -->
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

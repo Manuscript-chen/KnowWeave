@@ -1,0 +1,91 @@
+/* =====================================================================
+   今日首页 · 手机端 · 通用基础重置
+   内容：只用标签名写的通用规则（* / button / input / svg），把浏览器默认样式抹平；一般不用改
+   范围：被本页 3 个以上板块共用（比如通用按钮 .btn）。改这里会影响好几个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 reset ── */
+@layer reset {
+  *,
+  ::before,
+  ::after {
+    box-sizing: border-box;
+  }
+}
+
+/* ── 来自 app.css · 层级 base ── */
+@layer base {
+  button,
+  input {
+    font: inherit;
+    color: inherit;
+  }
+  button {
+    background: none;
+    border: 0px;
+    padding: 0px;
+    cursor: pointer;
+  }
+  ::selection {
+    background: var(--accent);
+    color: var(--accent-ink, #FFFDF9);
+  }
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background-image:;
+    background-position-x:;
+    background-position-y:;
+    background-size:;
+    background-repeat:;
+    background-attachment:;
+    background-origin:;
+    background-color:;
+    background-clip: content-box;
+    border: 2px solid transparent;
+    border-radius: var(--radius-pill);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background-image:;
+    background-position-x:;
+    background-position-y:;
+    background-size:;
+    background-repeat:;
+    background-attachment:;
+    background-origin:;
+    background-color:;
+    background-clip: content-box;
+    border: 1.5px solid transparent;
+  }
+  ::-webkit-scrollbar-thumb:active {
+    background-image:;
+    background-position-x:;
+    background-position-y:;
+    background-size:;
+    background-repeat:;
+    background-attachment:;
+    background-origin:;
+    background-color:;
+    background-clip: content-box;
+    border: 1.5px solid transparent;
+  }
+  ::-webkit-scrollbar-track {
+    background: none;
+  }
+  ::-webkit-scrollbar-corner {
+    background: none;
+  }
+}
+
+/* ── 来自 app.css · 层级 a11y ── */
+@layer a11y {
+  @media (prefers-reduced-motion: reduce) {
+    :where(:not(.spiro-dial-item):not(.spiro-dismiss-layer):not(.spiro-local-canvas):not(.toast-item):not(.popover):not(.modal-backdrop):not(.modal-box):not(.kw-mini-store-panel):not(.kw-mini-store-backdrop):not(.kw-banner-grow):not(.kw-spinner):not(.kw-spinner-svg):not(.kw-spinner-arc):not(.kw-boot-ring):not(.kw-sm-svg):not(.kw-sm-arc):not(.kw-progress-fill)) {
+      scroll-behavior: auto !important;
+    }
+  }
+}

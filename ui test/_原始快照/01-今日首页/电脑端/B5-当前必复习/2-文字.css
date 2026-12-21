@@ -1,0 +1,80 @@
+/* =====================================================================
+   B5-当前必复习 · 电脑端 · 文字
+   内容：标题、正文、小字说明的字号、粗细、颜色、行高
+   范围：只影响这个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 components ── */
+@layer components {
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-height: 21px;
+    height: auto;
+    padding: 1.5px 7px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--bg-subtle);
+    font-size: var(--fs-xs);
+    line-height: 1.35;
+    color: var(--ink-2);
+    white-space: nowrap;
+    flex-shrink: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chip.accent {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+    background: var(--accent-soft);
+  }
+  .chip.warn {
+    color: var(--warn);
+    border-color: color-mix(in srgb, var(--warn) 28%, transparent);
+    background: var(--warn-soft);
+  }
+  .chip.err {
+    color: var(--err);
+    border-color: color-mix(in srgb, var(--err) 28%, transparent);
+    background: var(--err-soft);
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .daily-rg-item-title {
+    font-size: var(--fs-body-sm);
+    font-weight: 600;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .daily-rg-item-reason {
+    font-size: var(--fs-xs);
+    color: var(--ink-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  html[data-skin] .chip {
+    border-radius: var(--skin-chip-radius);
+  }
+  html[data-skin] span.chip.accent:not([role="button"]):not([data-act]) {
+    color: var(--accent-text, var(--accent));
+  }
+  html[data-skin] .chip.warn {
+    color: color-mix(in srgb, var(--warn) 88%, var(--ink));
+  }
+  html[data-skin] .chip.err {
+    color: color-mix(in srgb, var(--err) 88%, var(--ink));
+  }
+}

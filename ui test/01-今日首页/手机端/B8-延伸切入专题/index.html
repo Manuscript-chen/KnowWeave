@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-motion="0" data-bg-motion="0" data-ui-motion="1" data-skin="atelier" data-palette="amber" data-lang="zh-CN" data-bg-motif="inversion_grid" data-anim-view-morph="1" data-anim-sidebar="1" data-anim-expressive="1" data-theme-pref="light" data-guide-style="circle" data-btn-style="tactile" data-font="sans" data-font-size="15" data-math-scale="1.04" data-density="comfortable" data-send-on-enter="1" data-slash-autocomplete="1" data-auto-open-inspector="1" data-sound-cue="0" data-floating-ball="0" style="--font-size-body: 15px; --fs-base: 15px; --font-scale: 1.0000; --math-scale: 1.04;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B8-延伸切入专题 · 手机端</title>
+  <!-- ① 样式层级顺序：决定哪一组样式优先级更高（不要删） -->
+  <style>
+    @layer vendor, tokens, reset, base, layout, components, views, spiro, skins, utilities, a11y;
+    @import url("../../../shared/vendor/katex/katex.min.css") layer(vendor);
+  </style>
+  <link rel="stylesheet" href="../../../shared/vendor/fonts/fonts.css">
+  <!-- ② 设计变量：全站颜色、字号、圆角、间距都在这里定义 -->
+  <link rel="stylesheet" href="../../../shared/tokens.css">
+  <!-- ③ 本页公共：页面底座 + 多个板块共用的组件 -->
+  <link rel="stylesheet" href="../_公共/页面底座.css">
+  <link rel="stylesheet" href="../_公共/通用-基础重置.css">
+  <link rel="stylesheet" href="../_公共/通用-容器与背景.css">
+  <link rel="stylesheet" href="../_公共/通用-文字.css">
+  <link rel="stylesheet" href="../_公共/通用-按钮与输入框.css">
+  <link rel="stylesheet" href="../_公共/通用-交互状态.css">
+  <link rel="stylesheet" href="../_公共/通用-动画效果.css">
+  <!-- ④ 本板块自己的样式（你主要改这里） -->
+  <link rel="stylesheet" href="1-容器与背景.css">
+  <link rel="stylesheet" href="3-按钮与输入框.css">
+  <link rel="stylesheet" href="5-交互状态.css">
+  <link rel="stylesheet" href="6-动画效果.css">
+  <!-- ⑤ 预览外框，不属于产品 -->
+  <link rel="stylesheet" href="../../../shared/playground.css">
+</head>
+<body data-font="sans" data-density="comfortable" style="background:rgb(246, 242, 233);padding:11px">
+  <!-- 下面这几层空壳是「父级容器」，保留它们是为了让 CSS 选择器能对上，别删 -->
+  <div class="shell" id="shell" data-active-view="chat">
+    <main class="stage" id="mainStage">
+      <section class="view active" id="view-chat" data-kw-demo-observed="1">
+        <div class="home-morph-host">
+          <div class="home-layer active" id="homeDailyLayer">
+            <div class="scroll-page daily-scroll" data-edge-fade="y" data-fade-end="1">
+              <div class="page-wrap daily-wrap">
+                <div class="daily-bento-board" id="dailyBentoBoard">
+                  <div class="daily-bento-band-cols">
+                    <div class="daily-bento-col-main" data-kw-stage="" style="width:368px">
+                      <!-- ================= B8-延伸切入专题 开始 ================= -->
+                      <div class="daily-bento-tile is-size-standard" data-bento-id="extensions" data-bento-size="standard" style="order:6">
+                        <!-- 【容器】 · 368×560 · .daily-bento-body -->
+                        <div class="daily-bento-body">
+                          <!-- 【容器】 · 368×560 · .card -->
+                          <article class="card" id="dailyUnifiedRecsCard" style="padding:11px 13px">
+                            <!-- 【容器】 · 340×36 · .row-between -->
+                            <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
+                              <div style="min-width:0;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+                                <b style="font-size:13.5px">延伸切入专题</b>
+                                <!-- 【文字】 基于已学知识向外延伸 1 步 · 156×18 · .tiny -->
+                                <span class="tiny">基于已学知识向外延伸 1 步</span>
+                              </div>
+                              <!-- 【按钮】 换一批 · 83×36 · .btn -->
+                              <button type="button" class="btn sm ghost" id="btnHomeRotateRecs">
+                                <svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.8 9.2A6 6 0 1 0 14.4 14"></path><path d="M16 5.2v4.2h-4.2"></path></svg>
+                                <span>换一批</span>
+                              </button>
+                            </div>
+                            <!-- 【容器】 · 340×492 · .daily-rec-grid -->
+                            <div class="daily-rec-grid is-2x2">
+                              <!-- 【按钮】 数学 进阶延伸 → 傅里叶变换 关联已学：傅里叶级数 承接你已学的「傅里叶级数」 · 340×128 · .daily-rec-card -->
+                              <button type="button" class="daily-rec-card " data-claim-rec-id="ext:3e2dab44f158" data-claim-rec-title="傅里叶变换" data-claim-rec-mode="tutor" data-claim-rec-concept="3e2dab44f158" data-claim-rec-prompt="请从我已经学过的「傅里叶级数」出发搭桥，带我循序切入「傅里叶变换」，讲清它解决了什么新问题以及两者怎么衔接。">
+                                <div class="row-between" style="gap:6px;margin-bottom:3px;width:100%">
+                                  <span class="kw-meta-tag ">数学</span>
+                                  <span class="tiny" style="color:var(--ink-3)">进阶延伸 →</span>
+                                </div>
+                                <div class="daily-rec-title">傅里叶变换</div>
+                                <div class="tiny kw-ext-anchor">关联已学：傅里叶级数</div>
+                                <div class="tiny daily-rec-reason">承接你已学的「傅里叶级数」· 周期趋于无穷时离散谱过渡为连续谱</div>
+                              </button>
+                              <!-- 【按钮】 数学 进阶延伸 → 换元积分 关联前置：积分 关联前置「积分」· 定积分的变量替 · 340×106 · .daily-rec-card -->
+                              <button type="button" class="daily-rec-card " data-claim-rec-id="ext:70362aa1f39b" data-claim-rec-title="换元积分" data-claim-rec-mode="tutor" data-claim-rec-concept="70362aa1f39b" data-claim-rec-prompt="请先简短铺垫「积分」，再带我循序切入「换元积分」，讲清它解决了什么新问题。">
+                                <div class="row-between" style="gap:6px;margin-bottom:3px;width:100%">
+                                  <span class="kw-meta-tag ">数学</span>
+                                  <span class="tiny" style="color:var(--ink-3)">进阶延伸 →</span>
+                                </div>
+                                <div class="daily-rec-title">换元积分</div>
+                                <div class="tiny kw-ext-anchor">关联前置：积分</div>
+                                <div class="tiny daily-rec-reason">关联前置「积分」· 定积分的变量替换法则</div>
+                              </button>
+                              <!-- 【按钮】 数学 下游解锁 → 傅里叶级数 关联已学：三角函数正交性 承接你已学的「三角函数 · 340×128 · .daily-rec-card -->
+                              <button type="button" class="daily-rec-card " data-claim-rec-id="ext:997908b77ce1" data-claim-rec-title="傅里叶级数" data-claim-rec-mode="tutor" data-claim-rec-concept="997908b77ce1" data-claim-rec-prompt="请从我已经学过的「三角函数正交性」出发搭桥，带我循序切入「傅里叶级数」，讲清它解决了什么新问题以及两者怎么衔接。">
+                                <div class="row-between" style="gap:6px;margin-bottom:3px;width:100%">
+                                  <span class="kw-meta-tag ">数学</span>
+                                  <span class="tiny" style="color:var(--ink-3)">下游解锁 →</span>
+                                </div>
+                                <div class="daily-rec-title">傅里叶级数</div>
+                                <div class="tiny kw-ext-anchor">关联已学：三角函数正交性</div>
+                                <div class="tiny daily-rec-reason">承接你已学的「三角函数正交性」· 系数公式完全由正交性消去交叉项导出</div>
+                              </button>
+                              <!-- 【按钮】 数学 下游解锁 → 三角函数正交性 关联前置：三角函数 关联前置「三角函数」·  · 340×106 · .daily-rec-card -->
+                              <button type="button" class="daily-rec-card " data-claim-rec-id="ext:df67f0846285" data-claim-rec-title="三角函数正交性" data-claim-rec-mode="tutor" data-claim-rec-concept="df67f0846285" data-claim-rec-prompt="请先简短铺垫「三角函数」，再带我循序切入「三角函数正交性」，讲清它解决了什么新问题。">
+                                <div class="row-between" style="gap:6px;margin-bottom:3px;width:100%">
+                                  <span class="kw-meta-tag ">数学</span>
+                                  <span class="tiny" style="color:var(--ink-3)">下游解锁 →</span>
+                                </div>
+                                <div class="daily-rec-title">三角函数正交性</div>
+                                <div class="tiny kw-ext-anchor">关联前置：三角函数</div>
+                                <div class="tiny daily-rec-reason">关联前置「三角函数」· 正交积分依赖三角恒等式</div>
+                              </button>
+                            </div>
+                          </article>
+                        </div>
+                      </div>
+                      <!-- ================= B8-延伸切入专题 结束 ================= -->
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

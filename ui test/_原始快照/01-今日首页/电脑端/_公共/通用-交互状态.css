@@ -1,0 +1,83 @@
+/* =====================================================================
+   今日首页 · 电脑端 · 通用交互状态
+   内容：鼠标悬停 :hover、按下 :active、键盘聚焦 :focus、勾选 :checked 时的样子
+   范围：被本页 3 个以上板块共用（比如通用按钮 .btn）。改这里会影响好几个板块
+   提示：改完保存，浏览器里按 F5 刷新就能看到效果。
+   ===================================================================== */
+
+
+/* ── 来自 app.css · 层级 components ── */
+@layer components {
+  .btn:hover {
+    border-color: var(--line-2);
+    background: var(--bg-hover);
+  }
+  .btn:active {
+    background: color-mix(in srgb, var(--ink) 7%, var(--bg-elev));
+  }
+  .btn.ghost:hover {
+    background: var(--bg-hover);
+    color: var(--ink);
+    border-color: transparent;
+  }
+}
+
+/* ── 来自 app.css · 层级 views ── */
+@layer views {
+  .daily-expandable:hover {
+    border-color: var(--line-2);
+    box-shadow: var(--shadow-sm);
+  }
+  button:focus,
+  [role="button"]:focus,
+  [tabindex]:focus,
+  input[type="checkbox"]:focus {
+    outline: none;
+  }
+  button:focus-visible,
+  [role="button"]:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 1.5px solid color-mix(in srgb, var(--accent) 52%, transparent);
+    outline-offset: 2px;
+  }
+}
+
+/* ── 来自 app.css · 层级 a11y ── */
+@layer a11y {
+  :where(button, a, summary, [role="button"], [tabindex]:not([tabindex="-1"]), .btn, .icon-btn):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  /* 原本写在 @media (hover: hover) and (pointer: fine) 里，本设备生效，已展开 */
+  html[data-skin] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn)):hover {
+    border-color: color-mix(in srgb, var(--accent) 52%, var(--line-2));
+    background: color-mix(in srgb, var(--bg-elev) 84%, var(--bg-hover));
+  }
+}
+
+/* ── 来自 skins.css · 层级 skins ── */
+@layer skins {
+  html[data-skin] .btn:active,
+  html[data-skin] .icon-btn:active {
+    transform: translateY(1.5px);
+    box-shadow: transparent 0px 0px 0px;
+  }
+  html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .btn:active {
+    transform: scale(0.96) translateY(1.5px);
+    box-shadow: transparent 0px 0px 0px;
+  }
+}
+
+/* ── 来自 skins.css · 层级 a11y ── */
+@layer a11y {
+  @media (prefers-reduced-motion: reduce) {
+    html[data-skin] .btn:active,
+    html[data-skin] .icon-btn:active {
+      transform: none !important;
+    }
+  }
+}
