@@ -782,7 +782,7 @@ def test_slice6_headless_chromium_full_site_en_zero_cjk_gate():
                 run_audit(page, "desktop:toast:backend_error")
                 ctx.close()
 
-                # ---------- B) MOBILE 390x844 (Spiro nav + Settings mobile tabs + accordions + mobile drawer) ----------
+                # ---------- B) MOBILE 390x844 (Scheme 2 ≡ drawer + Customize KnowWeave 4 tabs + Settings subpages) ----------
                 mctx = browser.new_context(viewport={"width": 390, "height": 844}, locale="en-US", has_touch=True, is_mobile=True)
                 mpage = mctx.new_page()
                 mpage.goto(f"{base_url}/?lang=en", wait_until="networkidle")
@@ -791,29 +791,51 @@ def test_slice6_headless_chromium_full_site_en_zero_cjk_gate():
                     mpage.click("#btnObSkip")
                     mpage.wait_for_selector("#modalRoot.hidden", state="attached", timeout=5000)
                 run_audit(mpage, "mobile:dest:today")
-                # Open mobile sidebar drawer if available and audit it
-                mob_sb = mpage.locator("#btnDailyMobileSb, #btnMobileSb")
-                if mob_sb.count() and mob_sb.first.is_visible():
-                    mob_sb.first.click()
-                    mpage.wait_for_timeout(250)
-                    run_audit(mpage, "mobile:sidebar_drawer")
-                    if mpage.locator("#sbBackdrop").is_visible():
-                        mpage.click("#sbBackdrop", force=True)
-                        mpage.wait_for_timeout(200)
-                # Navigate to mobile Settings
-                mpage.evaluate("() => window.KWApp?.switchView?.('studio')")
-                mpage.wait_for_selector("#mobSettingsTabBar", state="visible", timeout=8000)
-                mob_tabs = mpage.locator("#mobSettingsTabBar button")
-                mt_cnt = mob_tabs.count()
-                assert mt_cnt >= 2, f"Expected >=2 mobile settings tabs, got {mt_cnt}"
-                for mi in range(mt_cnt):
-                    mtb = mob_tabs.nth(mi)
-                    if not mtb.is_visible():
-                        continue
-                    mtb.click()
+                # Open unified Scheme 2 mobile sidebar drawer via ≡ button, audit it, then click Settings
+                mob_menu = mpage.locator(".kw-mob-menu-btn >> visible=true").first
+                mob_menu.wait_for(state="visible", timeout=8000)
+                mob_menu.click()
+                mpage.wait_for_selector("#sidebar.mob-open", state="visible", timeout=8000)
+                mpage.wait_for_timeout(220)
+                run_audit(mpage, "mobile:sidebar_drawer")
+                mpage.click('#sidebar.mob-open #mainNav button[data-view="studio"]')
+                mpage.wait_for_selector("#view-studio .st-mob-index-page", state="visible", timeout=8000)
+                mpage.wait_for_timeout(220)
+                run_audit(mpage, "mobile:settings:home")
+
+                # Audit "Customize KnowWeave" 4 partitions (custom_style, custom_profile, custom_visuals, custom_skills)
+                mpage.click("#btnMobCustomizeHero")
+                mpage.wait_for_selector("#mobCustomizeSubHost [data-mob-custom-tab]", state="visible", timeout=8000)
+                ctabs = mpage.locator("#mobCustomizeSubHost [data-mob-custom-tab]")
+                ct_cnt = ctabs.count()
+                assert ct_cnt == 4, f"Expected 4 mobile customize tabs, got {ct_cnt}"
+                for ci in range(ct_cnt):
+                    ctb = ctabs.nth(ci)
+                    cid = ctb.get_attribute("data-mob-custom-tab") or str(ci)
+                    ctb.click()
                     mpage.wait_for_timeout(300)
                     mpage.evaluate("() => document.querySelectorAll('#view-studio details').forEach(d => d.open = true)")
-                    run_audit(mpage, f"mobile:settings:tab-{mi}")
+                    run_audit(mpage, f"mobile:settings:customize-{cid}")
+                mpage.click("#btnStudioMobBack")
+                mpage.wait_for_selector("#view-studio .st-mob-index-page", state="visible", timeout=8000)
+
+                # Audit representative Settings list subpages pushed from the grouped home list
+                sub_targets = [
+                    "set_theme", "set_font", "set_bg", "set_feel", "set_home", "set_lang",
+                    "models", "kb", "sync", "set_privacy", "memlab", "stack", "about",
+                ]
+                for sub_id in sub_targets:
+                    row_btn = mpage.locator(f'#view-studio [data-open-st-tab="{sub_id}"]').first
+                    if row_btn.count() == 0:
+                        continue
+                    row_btn.scroll_into_view_if_needed()
+                    row_btn.click()
+                    mpage.wait_for_selector("#studioContent", state="visible", timeout=8000)
+                    mpage.wait_for_timeout(280)
+                    mpage.evaluate("() => document.querySelectorAll('#view-studio details').forEach(d => d.open = true)")
+                    run_audit(mpage, f"mobile:settings:sub-{sub_id}")
+                    mpage.click("#btnStudioMobBack")
+                    mpage.wait_for_selector("#view-studio .st-mob-index-page", state="visible", timeout=8000)
                 mctx.close()
 
                 # Deduplicate findings by (kind, text) for concise diagnostics

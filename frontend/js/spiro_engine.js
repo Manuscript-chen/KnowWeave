@@ -374,6 +374,10 @@ export class SpiroOrganismEngine {
  stop() {
   cancelAnimationFrame(this._raf);
   this._raf = 0;
+  if (this._resizeBound) {
+   window.removeEventListener('resize', this._resizeBound);
+   this._resizeBound = null;
+  }
  }
 
  _step(now, dt) {

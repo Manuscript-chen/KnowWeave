@@ -8,7 +8,7 @@ from datetime import date as _date, datetime, time as _time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 log = logging.getLogger("kw.config")
@@ -24,6 +24,7 @@ USER_DATA_SUBDIRS: tuple[str, ...] = (
     "memory_lab",
     "downloaded_kbs",
     "media_uploads",
+    "visual_cache",
     "project_uploads",
     "tool_outputs",
     "workspace",
@@ -111,6 +112,16 @@ class ProfilePrefs(BaseModel):
         return data
 
 
+HOME_LAYOUT_ZONES: frozenset[str] = frozenset({"top", "left", "right"})
+HOME_LAYOUT_PRESETS: frozenset[str] = frozenset({"balanced", "review_first", "focus_minimal", "custom"})
+HOME_LAYOUT_SIZES: frozenset[str] = frozenset({"compact", "standard", "wide", "tall"})
+HOME_LAYOUT_MODULES: frozenset[str] = frozenset({
+    "calibration", "hero", "review_guard", "learning_path",
+    "extensions", "plan", "cross_insight", "flashcards",
+})
+HOME_LAYOUT_MAX_ITEMS = 20
+
+
 class AppearancePrefs(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -129,6 +140,50 @@ class AppearancePrefs(BaseModel):
     canvas_motif: str = "inversion_grid"
     math_scale: StrictFloatField = Field(default=1.04, ge=0.85, le=1.4, allow_inf_nan=False)
     language: Literal["zh-CN", "en", "ja"] = "zh-CN"
+    home_layout: dict[str, Any] | None = None
+
+    @field_validator("home_layout", mode="before")
+    @classmethod
+    def _sanitize_home_layout(cls, v: Any) -> dict[str, Any] | None:
+        """轻量安全校验首页自定义布局：None 直接放行（兼容旧存档），过滤非法键与越界项且不 422 崩坏旧客户端。"""
+        if v is None or not isinstance(v, dict):
+            return None
+        raw_ver = v.get("version", 1)
+        version = raw_ver if (isinstance(raw_ver, int) and not isinstance(raw_ver, bool) and 1 <= raw_ver <= 10) else 1
+        raw_preset = str(v.get("preset") or "balanced").strip().lower()
+        preset = raw_preset if raw_preset in HOME_LAYOUT_PRESETS else "custom"
+        raw_items = v.get("items")
+        clean_items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        if isinstance(raw_items, list):
+            for entry in raw_items[:HOME_LAYOUT_MAX_ITEMS]:
+                if not isinstance(entry, dict):
+                    continue
+                mod_id = str(entry.get("id") or "").strip()
+                if not mod_id or mod_id not in HOME_LAYOUT_MODULES or mod_id in seen_ids:
+                    continue
+                zone = str(entry.get("zone") or "").strip().lower()
+                has_valid_zone = zone in HOME_LAYOUT_ZONES
+                raw_size = entry.get("size")
+                norm_size = raw_size.strip().lower() if isinstance(raw_size, str) else ""
+                has_valid_size = norm_size in HOME_LAYOUT_SIZES
+                if not (has_valid_size or has_valid_zone):
+                    continue
+                vis_raw = entry.get("visible", True)
+                if not isinstance(vis_raw, bool):
+                    vis_raw = bool(vis_raw)
+                seen_ids.add(mod_id)
+                item_out: dict[str, Any] = {"id": mod_id, "visible": vis_raw}
+                if has_valid_zone:
+                    item_out["zone"] = zone
+                if has_valid_size:
+                    item_out["size"] = norm_size
+                clean_items.append(item_out)
+        return {
+            "version": version,
+            "preset": preset,
+            "items": clean_items,
+        }
 
 
 class InteractionPrefs(BaseModel):
@@ -139,6 +194,10 @@ class InteractionPrefs(BaseModel):
     auto_open_inspector: bool = True
     confirm_note_write: bool = True
     sound_cue: bool = False
+    anim_view_morph: bool = True
+    anim_sidebar_slide: bool = True
+    anim_ui_expressive: bool = True
+    floating_ball: bool = False
 
 
 class PrivacyPrefs(BaseModel):
@@ -190,6 +249,28 @@ class PrivacyPrefs(BaseModel):
             else:
                 copied["airgapped_offline"] = air_val
                 copied["local_only"] = loc_val
+        has_lan_local = "allow_lan_local_llm" in copied and copied["allow_lan_local_llm"] is not None
+        has_lan_ollama = "allow_lan_ollama" in copied and copied["allow_lan_ollama"] is not None
+        if has_lan_local:
+            alias_val = bool(copied.pop("allow_lan_local_llm"))
+            if not has_lan_ollama:
+                copied["allow_lan_ollama"] = alias_val
+            else:
+                oll_val = bool(copied["allow_lan_ollama"])
+                if alias_val != oll_val:
+                    chosen = oll_val
+                    prev_oll = False
+                    try:
+                        from . import db
+                        saved = db.get_setting("user_preferences", {}) or {}
+                        saved_priv = saved.get("privacy") if isinstance(saved, dict) else None
+                        if isinstance(saved_priv, dict):
+                            prev_oll = bool(saved_priv.get("allow_lan_ollama", False))
+                    except Exception:  # noqa: BLE001
+                        log.debug("Failed to read persisted privacy prefs while normalizing allow_lan_local_llm", exc_info=True)
+                    if alias_val != prev_oll and oll_val == prev_oll:
+                        chosen = alias_val
+                    copied["allow_lan_ollama"] = chosen
         if copied.get("private_folders") is None:
             copied["private_folders"] = ["_private"]
         return copied
@@ -202,6 +283,26 @@ class WebSearchPrefs(BaseModel):
     searxng_url: str = ""
     budget: str = "medium"
     fetch_compress: bool = True
+
+
+class TeachingStylePrefs(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    base_style: Literal["guided", "direct", "rigorous", "encouraging"] = "guided"
+    warmth: Literal["less", "default", "more"] = "default"
+    guidance: Literal["less", "default", "more"] = "default"
+    structure: Literal["less", "default", "more"] = "default"
+    visual_examples: Literal["less", "default", "more"] = "default"
+    custom_instructions: str = ""
+    reference_saved_memories: bool = True
+    reference_chat_history: bool = True
+
+    @field_validator("custom_instructions", mode="before")
+    @classmethod
+    def _clamp_custom_instructions(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        return str(v).strip()[:4000]
 
 
 class SprintConfigPrefs(BaseModel):
@@ -237,10 +338,26 @@ class AppPreferencesSchema(BaseModel):
     privacy: PrivacyPrefs = Field(default_factory=PrivacyPrefs)
     web_search: WebSearchPrefs = Field(default_factory=WebSearchPrefs)
     sprint_config: SprintConfigPrefs = Field(default_factory=SprintConfigPrefs)
+    teaching_style: TeachingStylePrefs = Field(default_factory=TeachingStylePrefs)
 
 
 def default_user_preferences() -> dict[str, Any]:
     return AppPreferencesSchema().model_dump()
+
+
+def get_teaching_style_prefs() -> dict[str, Any]:
+    """单一真值读取 user_preferences.teaching_style，异常或旧存档缺键时安全回退默认配置。"""
+    defaults = TeachingStylePrefs().model_dump()
+    try:
+        from . import db
+
+        prefs = db.get_setting("user_preferences", {}) or {}
+        raw_ts = prefs.get("teaching_style") if isinstance(prefs, dict) else None
+        if isinstance(raw_ts, dict):
+            return TeachingStylePrefs.model_validate({**defaults, **raw_ts}).model_dump()
+    except Exception:  # noqa: BLE001
+        log.debug("Failed reading persisted teaching_style prefs; falling back to defaults", exc_info=True)
+    return defaults
 
 
 _last_privacy_prefs: dict[str, dict[str, Any]] = {}
@@ -261,6 +378,8 @@ def get_privacy_prefs() -> dict[str, Any]:
                 merged["local_only"] = bool(raw["airgapped_offline"])
             elif "local_only" in raw and "airgapped_offline" not in raw:
                 merged["airgapped_offline"] = bool(raw["local_only"])
+            if "allow_lan_local_llm" in raw and "allow_lan_ollama" not in raw:
+                merged["allow_lan_ollama"] = bool(raw["allow_lan_local_llm"])
             _last_privacy_prefs[env_key] = dict(merged)
             return merged
         _last_privacy_prefs[env_key] = dict(defaults)
@@ -302,14 +421,22 @@ def is_lan_allowed(service: str = "") -> bool:
         return True
     svc = str(service or "").strip().lower()
     if svc in ("ollama", "llm", "model", "local_llm"):
-        return bool(priv.get("allow_lan_ollama", False))
+        return bool(priv.get("allow_lan_ollama", False) or priv.get("allow_lan_local_llm", False))
     if svc in ("webdav", "sync", "dav"):
         return bool(priv.get("allow_lan_webdav", False))
     return False
 
 
 def local_now() -> datetime:
-    """返回当前本地时区感知的 datetime（统一时钟入口，便于测试注入）。"""
+    """返回当前本地时区感知的 datetime（统一时钟入口，支持 KW_SIM_NOW 仿真时钟或测试注入）。"""
+    sim_raw = (os.environ.get("KW_SIM_NOW") or "").strip()
+    if sim_raw:
+        try:
+            dt = datetime.fromisoformat(sim_raw.replace("Z", "+00:00"))
+            local_tz = datetime.now().astimezone().tzinfo
+            return dt.replace(tzinfo=local_tz) if dt.tzinfo is None else dt.astimezone(local_tz)
+        except ValueError:
+            log.debug("Ignoring invalid KW_SIM_NOW value: %s", sim_raw)
     return datetime.now().astimezone()
 
 

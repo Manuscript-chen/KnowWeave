@@ -4,7 +4,7 @@ Judgement-call standards for KnowWeave code reviews (`/code-review` Standards ax
 
 ## 1. Single Owner & Seam Design
 
-- **Privacy & settings SSOT**: read and mutate privacy locks, preferences, data/vault roots, and rollover dates strictly through `backend/app/config.py`.
+- **Privacy & settings SSOT**: read and validate privacy locks, preferences schema, data/vault roots, and rollover dates strictly through `backend/app/config.py`, and route all preference mutation side effects & remote whitelisted preference patches through `backend/app/preferences.py`.
 - **Vault truth & isolation**: route every Markdown read/write, link resolution, and `_private`/`_memories`/`.conflict` boundary check through `backend/app/vault/store.py`.
 - **Outbound HTTP boundary**: funnel every external network request, redirect hop, SSRF check, and airgapped-mode gate through `backend/app/net_guard.py`.
 - **AI staging gate**: stage all AI-generated notes, flashcards, and practice questions through `backend/app/learn/drafts.py` before user approval writes to formal stores.

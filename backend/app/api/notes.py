@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
+import re
 from datetime import timedelta
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Literal
 
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import config
+from .. import config, util
 from ..errors import AppError, reraise_app_error
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
@@ -23,11 +27,13 @@ router = APIRouter(prefix="/api/notes", tags=["notes"])
 
 
 def _call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """统一错误映射：不存在 → 404，参数错误（含路径穿越）→ 400。"""
+    """统一错误映射：不存在 → 404，保留结构化 AppError 状态码（400/403/404/409），参数错误（含路径穿越）→ 400。"""
     try:
         return fn(*args, **kwargs)
     except store.NoteNotFoundError as e:
         reraise_app_error(e, status_code=404, default_code="ERR_VAULT_NOTE_NOT_FOUND")
+    except AppError as e:
+        reraise_app_error(e, default_code="ERR_INVALID_REQUEST", default_status=400)
     except ValueError as e:
         reraise_app_error(e, status_code=400, default_code="ERR_INVALID_REQUEST")
 
@@ -53,6 +59,11 @@ class RenameIn(BaseModel):
 
 class FolderCreateIn(BaseModel):
     folder: str
+
+
+class FolderRenameIn(BaseModel):
+    old: str
+    new: str
 
 
 class MoveNotesIn(BaseModel):
@@ -143,7 +154,7 @@ async def stream_note_events(request: Request) -> StreamingResponse:
 def _emit_note_viewed_event(path: str, title: str = "") -> None:
     try:
         clean_p = str(path or "").strip()
-        if not clean_p or clean_p.startswith(("_memories/", "_inbox/")) or store.is_private_path(clean_p):
+        if not clean_p or store.is_isolated_path(clean_p):
             return
         from ..graph import graph as g
         bound = g.get_note_concepts(clean_p)
@@ -171,7 +182,7 @@ def _emit_note_written_event(path: str, title: str = "") -> None:
     try:
         from ..graph import graph as g
         clean_p = str(path or "").strip()
-        if not clean_p or clean_p.startswith(("_memories/", "_inbox/")) or store.is_private_path(clean_p):
+        if not clean_p or store.is_isolated_path(clean_p):
             return
         bound = g.get_note_concepts(clean_p)
         if bound:
@@ -191,7 +202,7 @@ async def write(body: WriteIn) -> dict:
     res = _call(store.write_note, body.path, body.content, frontmatter=body.frontmatter, body=body.body)
     try:
         from ..graph.auto_link import sync_note_to_graph
-        await sync_note_to_graph(res["path"])
+        await sync_note_to_graph(res["path"], defer_embed=True)
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync written note %s to graph", res.get("path"), exc_info=True)
     _emit_note_written_event(res["path"], res.get("title") or "")
@@ -203,7 +214,7 @@ async def create(body: CreateIn) -> dict:
     res = _call(store.create_note, body.title, body.body, body.folder, body.frontmatter)
     try:
         from ..graph.auto_link import sync_note_to_graph
-        await sync_note_to_graph(res["path"])
+        await sync_note_to_graph(res["path"], defer_embed=True)
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync created note %s to graph", res.get("path"), exc_info=True)
     _emit_note_written_event(res["path"], body.title or res.get("title") or "")
@@ -215,7 +226,7 @@ async def append(body: AppendIn) -> dict:
     res = _call(store.append_to_note, body.path, body.text)
     try:
         from ..graph.auto_link import sync_note_to_graph
-        await sync_note_to_graph(res["path"])
+        await sync_note_to_graph(res["path"], defer_embed=True)
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync appended note %s to graph", res.get("path"), exc_info=True)
     _emit_note_written_event(res["path"], res.get("title") or "")
@@ -243,7 +254,7 @@ async def post_trash_restore(body: TrashRestoreIn) -> dict:
     res = _call(store.restore_from_trash, body.trash_path)
     try:
         from ..graph.auto_link import sync_note_to_graph
-        await sync_note_to_graph(res["path"])
+        await sync_note_to_graph(res["path"], defer_embed=True)
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync restored note %s to graph", res.get("path"), exc_info=True)
     return {"ok": True, "note": res}
@@ -267,7 +278,7 @@ async def post_archive_note(body: ArchiveNoteIn) -> dict:
         if body.archived:
             reconcile_note_removal(note["path"])
         else:
-            await sync_note_to_graph(note["path"])
+            await sync_note_to_graph(note["path"], defer_embed=True)
     except Exception:  # noqa: BLE001
         log.warning("Failed to reconcile graph on archive toggle for %s", body.path, exc_info=True)
     store._invalidate_ctx_cache()
@@ -296,6 +307,19 @@ def post_create_folder(body: FolderCreateIn) -> dict:
     return _call(store.create_folder, body.folder)
 
 
+@router.post("/folders/rename")
+def post_rename_folder(body: FolderRenameIn) -> dict:
+    return _call(store.rename_folder, body.old, body.new)
+
+
+@router.delete("/folders")
+def delete_vault_folder(
+    folder: str,
+    mode: Literal["empty_only", "move_to_root", "trash"] = "empty_only",
+) -> dict:
+    return _call(store.delete_folder, folder, mode=mode)
+
+
 @router.post("/move")
 async def post_move_notes(body: MoveNotesIn) -> dict:
     moved = []
@@ -304,7 +328,7 @@ async def post_move_notes(body: MoveNotesIn) -> dict:
         moved.append(res)
         try:
             from ..graph.auto_link import sync_note_to_graph
-            await sync_note_to_graph(res["path"])
+            await sync_note_to_graph(res["path"], defer_embed=True)
         except Exception:  # noqa: BLE001
             log.warning("Failed to sync moved note %s to graph", res.get("path"), exc_info=True)
     return {"moved": moved, "count": len(moved), "folders": store.list_folders()}
@@ -325,7 +349,7 @@ async def post_organize_apply(body: OrganizeApplyIn) -> dict:
         moved.append({"old_path": item.path, "new_path": res["path"], "title": res.get("title")})
         try:
             from ..graph.auto_link import sync_note_to_graph
-            await sync_note_to_graph(res["path"])
+            await sync_note_to_graph(res["path"], defer_embed=True)
         except Exception:  # noqa: BLE001
             log.warning("Failed to sync organized note %s to graph", res.get("path"), exc_info=True)
     return {"moved": moved, "count": len(moved), "folders": store.list_folders()}
@@ -336,7 +360,7 @@ async def patch_frontmatter(body: FrontmatterIn) -> dict:
     res = _call(store.update_frontmatter, body.path, body.changes)
     try:
         from ..graph.auto_link import sync_note_to_graph
-        await sync_note_to_graph(res["path"])
+        await sync_note_to_graph(res["path"], defer_embed=True)
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync frontmatter/tag changes to graph for %s", res.get("path"), exc_info=True)
     if isinstance(body.changes, dict) and ("tags" in body.changes or "tag" in body.changes):
@@ -503,8 +527,13 @@ async def understand_questions(body: UnderstandQsIn) -> dict:
         subject=note_subj,
     )
     try:
-        sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
-        data = await llm_for("quiz").json(assembled.user_prompt, system=sys_full, purpose="note_understand_qs", default=None)
+        data = await llm_for("quiz").json(
+            assembled.user_prompt,
+            system=assembled.system_static,
+            system_dynamic=assembled.system_dynamic,
+            purpose="note_understand_qs",
+            default=None,
+        )
     except Exception:
         data = None
     qs = (data or {}).get("questions") if isinstance(data, dict) else None
@@ -521,6 +550,186 @@ async def understand_questions(body: UnderstandQsIn) -> dict:
                 if item.get("focus"):
                     item["focus"], _ = expression.sanitize_learner_text(str(item["focus"]), user_text=title)
     return {"title": title, "questions": qs[:3]}
+
+
+def _extract_balanced_json_slice(text: str, start_idx: int, open_ch: str, close_ch: str) -> str | None:
+    """在跳过字符串字面量与转义符的前提下提取配对的 JSON 数组/对象切片。"""
+    if start_idx < 0 or start_idx >= len(text) or text[start_idx] != open_ch:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for idx in range(start_idx, len(text)):
+        ch = text[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[start_idx : idx + 1]
+    return None
+
+
+def _clean_correction_items(items: Any) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    if not isinstance(items, list):
+        return out
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cleaned = {
+            "question": util.repair_corrupted_latex_text(str(it.get("question") or "")).strip(),
+            "user_answer": util.repair_corrupted_latex_text(str(it.get("user_answer") or "")).strip(),
+            "what_was_right": util.repair_corrupted_latex_text(str(it.get("what_was_right") or "")).strip(),
+            "need_correction": util.repair_corrupted_latex_text(str(it.get("need_correction") or "")).strip(),
+            "why_correct": util.repair_corrupted_latex_text(str(it.get("why_correct") or "")).strip(),
+        }
+        if cleaned["what_was_right"] or cleaned["need_correction"] or cleaned["why_correct"]:
+            out.append(cleaned)
+    return out
+
+
+def _decode_json_string_prefix(raw_after_quote: str) -> tuple[str, bool]:
+    """从 `"synthesis_markdown": "` 之后提取 JSON 字符串内容；即使在 max_tokens 处截断也能安全解码前缀。
+
+    返回 ``(decoded_text, was_truncated)``。
+    """
+    end_idx = -1
+    bs_run = 0
+    for idx, ch in enumerate(raw_after_quote):
+        if ch == "\\":
+            bs_run += 1
+            continue
+        if ch == '"' and (bs_run % 2 == 0):
+            end_idx = idx
+            break
+        bs_run = 0
+
+    was_truncated = end_idx < 0
+    inner = raw_after_quote[:end_idx] if not was_truncated else raw_after_quote
+    if was_truncated:
+        # 剔除尾部孤立反斜杠或截断的 \uXXXX 片段
+        inner = re.sub(r"\\u[0-9a-fA-F]{0,3}$", "", inner)
+        # 若结尾为奇数个反斜杠，剥掉最后一个未闭合反斜杠
+        tail_bs = len(inner) - len(inner.rstrip("\\"))
+        if tail_bs % 2 == 1:
+            inner = inner[:-1]
+
+    decoded = ""
+    candidate = util.escape_latex_in_json_strings('"' + inner + '"')
+    try:
+        parsed = json.loads(candidate)
+        if isinstance(parsed, str):
+            decoded = parsed
+    except ValueError:
+        # 容错解码：处理含原始换行或控制字符的截断 JSON 字符串
+        safe_inner = candidate[1:-1].replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        try:
+            parsed2 = json.loads('"' + safe_inner + '"')
+            if isinstance(parsed2, str):
+                decoded = parsed2
+        except ValueError:
+            decoded = (
+                inner.replace("\\r\\n", "\n")
+                .replace("\\n", "\n")
+                .replace("\\t", "\t")
+                .replace('\\"', '"')
+                .replace("\\\\", "\\")
+            )
+
+    decoded = util.repair_corrupted_latex_text(decoded)
+    if was_truncated and decoded:
+        # 截去末尾半截残行（如 `"4. **最优路径**：\n - "` 或未闭合粗体/行内公式残段）
+        lines = decoded.splitlines()
+        while len(lines) > 1:
+            last_ln = lines[-1].strip()
+            unclosed_bold = last_ln.count("**") % 2 == 1
+            unclosed_math = (len(re.findall(r"(?<!\\)\$", last_ln)) % 2 == 1)
+            dangling_bullet = bool(re.match(r"^(?:[-*+]|\d+[.)、])\s*$", last_ln))
+            if not last_ln or dangling_bullet or unclosed_bold or unclosed_math or (len(last_ln) <= 18 and not last_ln.endswith(("。", "！", "？", ".", "!", "?", "）", ")")) and len("\n".join(lines[:-1])) >= 80):
+                lines.pop()
+            else:
+                break
+        decoded = "\n".join(lines).rstrip()
+    return decoded, was_truncated
+
+
+def _salvage_understand_synth_json(raw_text: str) -> dict[str, Any] | None:
+    """无损解析或抢救笔记“理解自测与梳理”模型 JSON：
+    即便 `synthesis_markdown` 因撞上 `max_tokens` 尾部截断，也能 100% 抢救已闭合的真实 `corrections` 数组与已生成正文。
+    """
+    from ..harness import session_end as _se
+
+    cleaned = util.strip_thinking(raw_text or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?[ \t]*\r?\n?", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\r?\n?```\s*$", "", cleaned).strip()
+
+    # 1) 优先标准/容错全量 JSON 解析
+    parsed = _se._repair_and_parse_json(cleaned)
+    if isinstance(parsed, dict):
+        corrs = _clean_correction_items(parsed.get("corrections"))
+        md_val = util.repair_corrupted_latex_text(str(parsed.get("synthesis_markdown") or "")).strip()
+        if corrs or md_val:
+            return {
+                "corrections": corrs,
+                "synthesis_markdown": md_val,
+                "_salvaged": False,
+            }
+
+    # 2) 截断抢救：优先完整提取 `"corrections": [...]`
+    salvaged_corrs: list[dict[str, str]] = []
+    m_corr = re.search(r'"corrections"\s*:\s*\[', cleaned)
+    if m_corr:
+        arr_slice = _extract_balanced_json_slice(cleaned, m_corr.end() - 1, "[", "]")
+        if arr_slice:
+            try:
+                raw_arr = json.loads(util.escape_latex_in_json_strings(arr_slice))
+                salvaged_corrs = _clean_correction_items(raw_arr)
+            except ValueError:
+                salvaged_corrs = []
+        # 若数组本身未闭合或内部局部转义破损，逐个提取所有已闭合的 {...} 批改对象
+        if not salvaged_corrs:
+            scan_pos = m_corr.end()
+            while scan_pos < len(cleaned):
+                obj_start = cleaned.find("{", scan_pos)
+                if obj_start < 0:
+                    break
+                obj_slice = _extract_balanced_json_slice(cleaned, obj_start, "{", "}")
+                if not obj_slice:
+                    break
+                try:
+                    obj_val = json.loads(util.escape_latex_in_json_strings(obj_slice))
+                    salvaged_corrs.extend(_clean_correction_items([obj_val]))
+                except ValueError:
+                    log.debug("Skipping malformed salvaged correction object at offset %d", obj_start)
+                scan_pos = obj_start + len(obj_slice)
+
+    # 3) 截断抢救：提取 `"synthesis_markdown": "..."` 已生成主体 Markdown
+    salvaged_md = ""
+    m_md = re.search(r'"synthesis_markdown"\s*:\s*"', cleaned)
+    if m_md:
+        salvaged_md, _ = _decode_json_string_prefix(cleaned[m_md.end() :])
+
+    if salvaged_corrs or len(salvaged_md) >= 40:
+        return {
+            "corrections": salvaged_corrs,
+            "synthesis_markdown": salvaged_md,
+            "_salvaged": True,
+        }
+    return None
 
 
 @router.post("/understand/synthesize")
@@ -542,81 +751,101 @@ async def understand_synthesize(body: UnderstandSynthIn) -> dict:
         f"问题：{item.question}\n用户回答：{item.user_answer.strip() or '（未作答）'}"
         for item in body.qa
     )
-    from ..harness import assembler, expression, session_end as _se
+    from ..harness import assembler, expression
 
     note_subj = (body.path.split("/")[0] if (body.path and "/" in body.path) else "") or title
     assembled = assembler.build_scenario_prompt(
         "note_synthesize",
         task_payload=(
             "学生刚刚针对一份学习内容写出了自己的理解。请你完成两件事：\n"
-            "1. 逐题指出他理解准确的地方、需要修正或补充的地方，并讲清楚背后的因果原因。\n"
-            "2. 把学生自己的核心直觉、你的修正以及原始学习内容，融合写成一篇**深度因果推演风格**的 Markdown 笔记（绝不写成干瘪的要点清单）：\n"
-            "   - 开篇用 `> [!abstract] 核心洞察` 提炼学生自己的理解突破口与底层结构（带 `[[双链]]`）；\n"
-            "   - 按因果脉络分章推导（为什么需要 → 核心机制与 LaTeX 公式 `$...$`/`$$...$$` → `> [!example]` 具体算例验证 → 易混对比表或 `> [!info]` 严谨注记）；\n"
-            "   - 保留学生自己的理解对答与修正轨迹，结尾用「完整逻辑链」和 `> [!success] 一句话` 收束并附 2–4 个 `#标签`。\n"
+            "1. **优先输出完整的 `corrections` 数组**：逐题指出他理解准确的地方、需要修正或补充的地方，并讲清楚背后的因果原因。\n"
+            "2. 再输出 `synthesis_markdown`：把学生自己的核心直觉、你的修正与关键机制融合写成一篇**精炼紧凑（严格控制在 700–1200 字，绝不机械复写整篇原笔记导致输出截断）**的深度因果梳理 Markdown：\n"
+            "   - 开篇用 `> [!abstract] 核心洞察` 提炼学生自己的理解突破口（带 `[[双链]]`）；\n"
+            "   - 按因果脉络提炼核心机制、关键 LaTeX 公式（`$...$`/`$$...$$`）与典型边界易错对比；\n"
+            "   - 保留学生理解的修正要点，结尾用「完整逻辑链」和 `> [!success] 一句话` 收束，并附 2–4 个具体学科概念标签（不要写占位词 `#标签`）。\n"
             f"主题：{title}\n"
             f"学生的理解作答：\n{truncate_tokens(qa_text, 1800)}\n\n"
-            '只输出 JSON（注意 LaTeX 反斜杠转义为 \\\\）：{"corrections": [{"question": "原问题", "user_answer": "学生原话", "what_was_right": "说对的地方", "need_correction": "需要修正/补充之处（若全对可写无需大改）", "why_correct": "为什么这样改"}], "synthesis_markdown": "整理后的完整深度 Markdown 正文"}'
+            '只输出合法 JSON（注意 LaTeX 反斜杠转义为 \\\\，先写完 corrections 再写 synthesis_markdown）：{"corrections": [{"question": "原问题", "user_answer": "学生原话", "what_was_right": "说对的地方", "need_correction": "需要修正/补充之处（若全对可写无需大改）", "why_correct": "为什么这样改"}], "synthesis_markdown": "700-1200字精炼融合 Markdown 正文"}'
         ),
         slots={"evidence": content},
         include_learner=True,
         subject=note_subj,
     )
+    sum_llm = llm_for("summarize")
+    model_max_out = int((sum_llm.model or {}).get("max_output") or 0)
+    synth_max_tokens = min(8192, max(6144, model_max_out or 6144))
+    data: dict[str, Any] | None = None
     try:
-        sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
-        res = await llm_for("summarize").complete(
+        res = await sum_llm.complete(
             assembled.user_prompt,
-            system=sys_full,
+            system=assembled.system_static,
+            system_dynamic=assembled.system_dynamic,
             purpose="note_understand_synth",
             temperature=0.35,
-            max_tokens=4096,
+            max_tokens=synth_max_tokens,
             json_mode=True,
         )
-        data = _se._repair_and_parse_json(res.text)
-    except Exception:
+        data = _salvage_understand_synth_json(res.text)
+        if data is None:
+            log.warning(
+                "understand_synthesize returned unparseable payload for %s (len=%d)",
+                title,
+                len(res.text or ""),
+            )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("understand_synthesize LLM call failed for %s: %s", title, exc)
         data = None
+
     qa_md_section = "\n\n".join(
         f"### Q{i + 1}. {it.question}\n"
         f"> **我的回答**：{it.user_answer.strip() or '（未作答）'}\n"
         for i, it in enumerate(body.qa)
     )
-    if not isinstance(data, dict) or not data.get("synthesis_markdown"):
-        key_excerpt = truncate_tokens(content, 360).strip()
-        data = {
-            "corrections": [
-                {
-                    "question": it.question,
-                    "user_answer": it.user_answer,
-                    "what_was_right": "已结合自己的话梳理了核心逻辑。",
-                    "need_correction": "对照本场讨论核对前提条件与边界情形。",
-                    "why_correct": "补齐触发条件能让概念在实战题中稳定迁移。",
-                }
-                for it in body.qa
-            ],
-            "synthesis_markdown": (
-                f"# {title} · 理解梳理笔记\n\n"
-                f"## 核心概念与知识脉络\n\n"
-                f"{key_excerpt or f'围绕 {title} 完成本轮对话推演与理解检验。'}\n\n"
-                f"## 我的理解与对答记录\n\n"
-                f"{qa_md_section}\n\n"
-                f"## 掌握进展与待巩固点\n\n"
-                f"- 当前状态：已完成对答理解梳理，待结合笔记与变式练习持续巩固。\n"
-                f"- 关联概念：`{title}`\n"
-            ),
-        }
+    real_corrs = _clean_correction_items((data or {}).get("corrections")) if isinstance(data, dict) else []
+    raw_md = str((data or {}).get("synthesis_markdown") or "").strip() if isinstance(data, dict) else ""
+
+    fallback_used = False
+    if real_corrs:
+        final_corrs: list[dict[str, Any]] = []
+        for c_it in real_corrs:
+            item_out = dict(c_it)
+            for fld in ("what_was_right", "need_correction", "why_correct"):
+                if item_out.get(fld):
+                    item_out[fld], _ = expression.sanitize_learner_text(str(item_out[fld]), user_text=title)
+            final_corrs.append(item_out)
     else:
-        md_body = str(data.get("synthesis_markdown") or "").strip()
-        md_body, _ = expression.sanitize_learner_text(md_body, user_text=title)
-        # 确保最终落库的 Markdown 一定保留学习者答过什么与理解到哪一步的记录
+        fallback_used = True
+        log.warning("understand_synthesize fell back to template corrections for %s", title)
+        final_corrs = [
+            {
+                "question": it.question,
+                "user_answer": it.user_answer,
+                "what_was_right": "已结合自己的话梳理了核心逻辑。",
+                "need_correction": "对照本场讨论核对前提条件与边界情形。",
+                "why_correct": "补齐触发条件能让概念在实战题中稳定迁移。",
+            }
+            for it in body.qa
+        ]
+
+    if raw_md:
+        md_body, _ = expression.sanitize_learner_text(raw_md, user_text=title)
         if "我的理解" not in md_body and "对答记录" not in md_body and qa_md_section:
             md_body = f"{md_body}\n\n## 我的理解与对答记录\n\n{qa_md_section}\n"
-        data["synthesis_markdown"] = md_body
-        if isinstance(data.get("corrections"), list):
-            for c_it in data["corrections"]:
-                if isinstance(c_it, dict):
-                    for fld in ("what_was_right", "need_correction", "why_correct"):
-                        if c_it.get(fld):
-                            c_it[fld], _ = expression.sanitize_learner_text(str(c_it[fld]), user_text=title)
+    else:
+        key_excerpt = truncate_tokens(content, 360).strip()
+        corr_md = "\n\n".join(
+            f"- **Q{i + 1}**：准确之处：{c.get('what_was_right', '')}；修正补充：{c.get('need_correction', '')}"
+            for i, c in enumerate(final_corrs)
+        )
+        md_body = (
+            f"# {title} · 理解梳理笔记\n\n"
+            f"## 核心概念与知识脉络\n\n"
+            f"{key_excerpt or f'围绕 {title} 完成本轮对话推演与理解检验。'}\n\n"
+            f"## 我的理解与对答记录\n\n"
+            f"{qa_md_section}\n\n"
+            f"## 批改与待巩固点\n\n"
+            f"{corr_md or '- 当前状态：已完成对答理解梳理，待结合笔记与变式练习持续巩固。'}\n"
+        )
     try:
         from ..graph import graph as g
         g.record_event_by_name(title, "dialogue_understood", {"path": body.path or ""})
@@ -624,8 +853,9 @@ async def understand_synthesize(body: UnderstandSynthIn) -> dict:
         log.warning("Failed to record dialogue_understood event for %s", title, exc_info=True)
     return {
         "title": title,
-        "corrections": data.get("corrections") or [],
-        "synthesis_markdown": data.get("synthesis_markdown") or "",
+        "corrections": final_corrs,
+        "synthesis_markdown": md_body,
+        "fallback_used": fallback_used,
     }
 
 
@@ -690,3 +920,65 @@ def review_note(body: NoteReviewIn) -> dict:
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync reviewed note %s to concept graph", body.path, exc_info=True)
     return {"ok": True, "path": body.path, "changes": changes, "note": updated, "concept": concept_res}
+
+
+_ASSET_DATA_URL_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
+_ASSET_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+_ASSET_MAX_BYTES = 8 * 1024 * 1024
+
+
+class NoteAssetUploadIn(BaseModel):
+    filename: str = Field(default="image.png", max_length=160)
+    data_url: str = Field(min_length=16, max_length=12_000_000)
+
+
+@router.post("/assets")
+def upload_note_asset(body: NoteAssetUploadIn) -> dict[str, Any]:
+    """Save pasted/dropped note image atomically into vault/_assets and return Markdown link."""
+    m = _ASSET_DATA_URL_RE.match((body.data_url or "").strip())
+    if not m:
+        raise AppError("ERR_INVALID_REQUEST", status_code=400, detail="invalid_image_data_url")
+    ext = m.group(1).lower()
+    if ext == "jpeg":
+        ext = "jpg"
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+    except Exception as e:
+        raise AppError("ERR_INVALID_REQUEST", status_code=400, detail="invalid_base64") from e
+    if not raw or len(raw) > _ASSET_MAX_BYTES:
+        raise AppError("ERR_INVALID_REQUEST", status_code=400, detail="asset_too_large")
+
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(body.filename or "image").stem).strip("-")[:32] or "paste"
+    safe_name = f"{stem}-{digest}.{ext}"
+
+    assets_dir = config.vault_dir() / "_assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    target = (assets_dir / safe_name).resolve()
+    if assets_dir.resolve() not in target.parents:
+        raise AppError("ERR_INVALID_REQUEST", status_code=400, detail="invalid_asset_path")
+
+    tmp = assets_dir / f".{safe_name}.tmp"
+    tmp.write_bytes(raw)
+    tmp.replace(target)
+    url = f"/api/notes/assets/{safe_name}"
+    return {
+        "ok": True,
+        "filename": safe_name,
+        "rel_path": f"_assets/{safe_name}",
+        "url": url,
+        "bytes": len(raw),
+        "markdown": f"![{stem}]({url})",
+    }
+
+
+@router.get("/assets/{filename}")
+def get_note_asset(filename: str):
+    """Serve saved image asset from vault/_assets with strict filename validation."""
+    if not _ASSET_SAFE_NAME_RE.fullmatch(filename or ""):
+        raise AppError("ERR_INVALID_REQUEST", status_code=400, detail="invalid_asset_name")
+    assets_dir = (config.vault_dir() / "_assets").resolve()
+    target = (assets_dir / filename).resolve()
+    if assets_dir not in target.parents or not target.is_file():
+        raise AppError("ERR_VAULT_NOTE_NOT_FOUND", status_code=404, detail="asset_not_found")
+    return FileResponse(target)

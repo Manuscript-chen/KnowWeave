@@ -14,7 +14,8 @@ import bash from '../vendor/hljs/languages/bash.js';
 import sql from '../vendor/hljs/languages/sql.js';
 import rust from '../vendor/hljs/languages/rust.js';
 import latex from '../vendor/hljs/languages/latex.js';
-import { esc, toast, openModal } from './ui.js?v=84';
+import { esc, toast, openModal, safeHttpUrl } from './ui.js?v=84';
+import { apiUrl } from './api.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { mountVSCodeIDE } from './code_ide.js?v=84';
 
@@ -1055,13 +1056,13 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
  }
 
  // 1a. 优先提取单行或同行头部的交互教学块（例如 ```lesson {"title":...}```），防止单行闭合 ``` 把后续正文错位配对进 code 框
- text = text.replace(/```(lesson|quiz|plot|feynman|prereq|logicdag)[ \t]+(\{[\s\S]*?\})[ \t]*```/gi, (_, kindRaw, jsonBody) => {
+ text = text.replace(/```(lesson|quiz|plot|figure|feynman|prereq|logicdag)[ \t]+(\{[\s\S]*?\})[ \t]*```/gi, (_, kindRaw, jsonBody) => {
   const kind = kindRaw.toLowerCase();
   return '\n' + putSlot(`<div class="kw-block" data-kind="${kind}" data-payload="${esc(jsonBody.trim())}"></div>`) + '\n';
  });
 
  // 1b. 提取标准多行交互教学块（内容不跨越下一个 ```）
- text = text.replace(/```(lesson|quiz|plot|feynman|prereq|mermaid|logicdag|stepboard|whiteboard)[ \t]*\r?\n((?:(?!```)[\s\S])*?)```/gi, (_, kindRaw, body) => {
+ text = text.replace(/```(lesson|quiz|plot|figure|feynman|prereq|mermaid|logicdag|stepboard|whiteboard)[ \t]*\r?\n((?:(?!```)[\s\S])*?)```/gi, (_, kindRaw, body) => {
   const kind = kindRaw.toLowerCase();
   const trimmed = body.trim();
   if (kind === 'mermaid') {
@@ -1070,13 +1071,13 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   return '\n' + putSlot(`<div class="kw-block" data-kind="${kind}" data-payload="${esc(trimmed)}"></div>`) + '\n';
  });
 
- // 1c. 兼容未写闭合围栏的单行交互块或历史错位遗留的裸 quiz/lesson/plot/feynman/prereq JSON 行
- text = text.replace(/(?:^|\n)[ \t]*```(lesson|quiz|plot|feynman|prereq)[ \t]+(\{[^\n]+\})[ \t]*(?=\r?\n|$)/gi, (_, kindRaw, jsonBody) => {
+ // 1c. 兼容未写闭合围栏的单行交互块或历史错位遗留的裸 quiz/lesson/plot/figure/feynman/prereq JSON 行
+ text = text.replace(/(?:^|\n)[ \t]*```(lesson|quiz|plot|figure|feynman|prereq)[ \t]+(\{[^\n]+\})[ \t]*(?=\r?\n|$)/gi, (_, kindRaw, jsonBody) => {
   const kind = kindRaw.toLowerCase();
   return '\n' + putSlot(`<div class="kw-block" data-kind="${kind}" data-payload="${esc(jsonBody.trim())}"></div>`) + '\n';
  });
  text = text.replace(
-  /(?:^|\n)[ \t]*(lesson|quiz|plot|feynman|prereq)[ \t]*\r?\n[ \t]*(\{[^\n]*"(?:question|functions|main|right|missing)"[^\n]*\})[ \t]*(?=\r?\n|$)/gi,
+  /(?:^|\n)[ \t]*(lesson|quiz|plot|figure|feynman|prereq)[ \t]*\r?\n[ \t]*(\{[^\n]*"(?:question|functions|main|right|missing|url)"[^\n]*\})[ \t]*(?=\r?\n|$)/gi,
   (_, kindRaw, jsonBody) => {
    const kind = kindRaw.toLowerCase();
    return '\n' + putSlot(`<div class="kw-block" data-kind="${kind}" data-payload="${esc(jsonBody.trim())}"></div>`) + '\n';
@@ -1087,7 +1088,7 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
  text = text.replace(/^[ \t]{0,3}```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*?)^[ \t]{0,3}```[ \t]*$/gm, (_, langRaw, body) => {
   const lang = (langRaw || '').trim().toLowerCase();
   const trimmed = body.trim();
-  if (['lesson', 'quiz', 'plot', 'feynman', 'prereq', 'logicdag', 'stepboard', 'whiteboard'].includes(lang)) {
+  if (['lesson', 'quiz', 'plot', 'figure', 'feynman', 'prereq', 'logicdag', 'stepboard', 'whiteboard'].includes(lang)) {
    return '\n' + putSlot(`<div class="kw-block" data-kind="${lang}" data-payload="${esc(trimmed)}"></div>`) + '\n';
   }
   if (lang === 'svg' && /<svg[\s>]/i.test(trimmed)) {
@@ -1113,6 +1114,9 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
  if (streaming) {
   text = text.replace(/^[ \t]{0,3}```(stepboard|whiteboard)\b[\s\S]*$/im, () =>
    putSlot(`<div class="tiny muted kw-sb-streaming" style="padding:8px 0">正在绘制分步白板图解…</div>`)
+  );
+  text = text.replace(/^[ \t]{0,3}```figure\b[\s\S]*$/im, () =>
+   putSlot(`<div class="tiny muted kw-figure-streaming" style="padding:8px 0">正在加载事例实图…</div>`)
   );
   text = text.replace(/^[ \t]{0,3}```(lesson|quiz|plot|feynman|prereq|mermaid)\b[\s\S]*$/im, () =>
    putSlot(`<div class="tiny muted" style="padding:8px 0">正在构建互动组件…</div>`)
@@ -1140,6 +1144,11 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
    });
    text = text.replace(/^[ \t]*```[a-zA-Z0-9_+#.-]*[ \t]*$/gm, '');
   }
+
+ // 1z. 规范化被反引号误包裹在 $ 内的公式（如 $`\text{LRU}`$ → $\text{LRU}$），彻底杜绝后续 @@KWSLOT@@ 误入 KaTeX
+ text = text
+  .replace(/\$\$`([^`\n]+)`\$\$/g, (_, tex) => `$$${tex}$$`)
+  .replace(/(?<![\\$])\$`([^`\n]+)`\$(?!\$)/g, (_, tex) => `$${tex}$`);
 
  // 2. 保护行内代码 `...`
  text = text.replace(/`([^`\n]+)`/g, (full, c) => putSlot(`<code>${esc(c)}</code>`, full));
@@ -1189,17 +1198,28 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
    .replace(/渗透测试/g, '边界检验');
  }
 
- // 3. 保护独立公式 $$...$$ 与 \[...\]
+ // 3. 保护独立公式 $$...$$ 与 \[...\]（入口还原误含的 @@KWSLOT@@，防止 KaTeX 拆碎占位符）
+ const restoreSlotsInTex = (tex) => {
+  if (!tex || !tex.includes(`@@KWSLOT_${slotNonce}_`)) return tex;
+  const escN = slotNonce.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return tex.replace(new RegExp(`@@KWSLOT_${escN}_(\\d+)@@`, 'g'), (_, idx) => {
+   const orig = slotRaw[Number(idx)] ?? '';
+   return orig.startsWith('`') && orig.endsWith('`') && orig.length >= 2 ? orig.slice(1, -1) : orig;
+  });
+ };
  text = text.replace(/\$\$([\s\S]+?)\$\$/g, (full, tex) =>
-  putSlot(`<div class="math-display">${renderTeX(tex, true)}</div>`, full)
+  putSlot(`<div class="math-display">${renderTeX(restoreSlotsInTex(tex), true)}</div>`, full)
  );
  text = text.replace(/\\\[([\s\S]+?)\\\]/g, (full, tex) =>
-  putSlot(`<div class="math-display">${renderTeX(tex, true)}</div>`, full)
+  putSlot(`<div class="math-display">${renderTeX(restoreSlotsInTex(tex), true)}</div>`, full)
  );
 
  // 4. 保护行内公式 $...$ 与 \(...\)（先于裸环境提取，防止 $A=\begin{pmatrix}...\end{pmatrix}$ 被提前切碎；并严格避开多货币与 Shell 变量）
- text = text.replace(/\\\((.+?)\\\)/g, (full, tex) => putSlot(renderTeX(tex, false), full));
- text = replaceInlineDollarMath(text, (tex) => putSlot(renderTeX(tex, false), `$${tex}$`));
+ text = text.replace(/\\\((.+?)\\\)/g, (full, tex) => putSlot(renderTeX(restoreSlotsInTex(tex), false), full));
+ text = replaceInlineDollarMath(text, (tex) => {
+  const cleanTex = restoreSlotsInTex(tex);
+  return putSlot(renderTeX(cleanTex, false), `$${cleanTex}$`);
+ });
  // 4a. 保护裸 LaTeX 数学环境（如 \begin{aligned}...\end{aligned}）与裸 \ce{...}
  text = text.replace(_BARE_MATH_ENV_RE, (full) =>
   putSlot(`<div class="math-display">${renderTeX(full, true)}</div>`, full)
@@ -1211,36 +1231,7 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   return putSlot(renderTeX(tex, false), full);
  });
 
- // 5. Obsidian Callouts: > [!abstract] / > [!example] / > [!note]- 等（支持折叠修饰符并强制 DOMPurify 防 XSS）
- text = text.replace(/^>\s*\[!(note|tip|important|warning|caution|abstract|summary|info|example|success|check|question|quote|danger|bug)\]([+-]?)\s*(.*)\n((?:>.*\n?)*)/gim, (_, kind, fold, title, rest) => {
-  const inner = rest.replace(/^>\s?/gm, '');
-  const k = kind.toLowerCase();
-  const cls = /warning|caution|danger|bug/.test(k) ? 'warning' : /success|check|tip/.test(k) ? 'ok' : '';
-  const sym = /warning|caution|danger|bug/.test(k) ? '△' : /success|check/.test(k) ? '✓' : /example/.test(k) ? '◎' : /abstract|summary/.test(k) ? '◈' : '⊢';
-  const safeBody = DOMPurify.sanitize(marked.parse(inner), _DOMPURIFY_OPTS);
-  if (fold === '-' || fold === '+') {
-   const openAttr = fold === '+' ? ' open' : '';
-   return putSlot(
-    `<details class="callout-box ${cls}"${openAttr}><summary class="callout-title"><span class="mono">${sym}</span><span>${esc(title || kind.toUpperCase())}</span></summary><div class="callout-body">${safeBody}</div></details>`
-   );
-  }
-  return putSlot(
-   `<div class="callout-box ${cls}"><div class="callout-title"><span class="mono">${sym}</span><span>${esc(title || kind.toUpperCase())}</span></div><div class="callout-body">${safeBody}</div></div>`
-  );
- });
-
- // 5b. 突出高亮模型的最终答案/标准答案段落，使问题与解答一目了然
- if (!_insideThink) {
-  text = text.replace(/^(?:\*\*(标准答案|参考答案|最终答案|答案结论)[：:]\*\*|\*\*(标准答案|参考答案|最终答案|答案结论)\*\*[：:])[ \t]*(.+)$/gm, (_, k1, k2, rest) => {
-   const title = k1 || k2 || '标准答案';
-   const safeRest = DOMPurify.sanitize(marked.parseInline(rest), _DOMPURIFY_OPTS);
-   return putSlot(
-    `<div class="qa-answer-box is-ok"><div class="qa-answer-head"><span class="chip ok">${esc(title)}</span></div><div class="qa-exp-body">${safeRest}</div></div>`
-   );
-  });
- }
-
- // 6. Obsidian 嵌入式图片 ![[file.png]] 与双链 [[目标|别名]] 与引用标记 [n]
+ // 5. 先处理 Obsidian 嵌入式图片 ![[file.png]]、双链 [[目标|别名]]、内联 #标签与引用标记 [n]，使 Callout 折叠框内部同样正确渲染双链与标签
  text = text.replace(/!\[\[([^\]|#]+)(?:\|([^\]]+))?\]\]/g, (full, target, alias) => {
   const clean = target.trim();
   const isImg = /\.(?:png|jpe?g|gif|webp|svg|bmp)$/i.test(clean);
@@ -1263,11 +1254,13 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
    full
   );
  });
- // 6b. Obsidian 内联 #标签（支持中文与 #父/子 层级标签，排除行首 Markdown 标题、颜色码与 URL 锚点）
+ // 5b. Obsidian 内联 #标签（支持中文与 #父/子 层级标签，排除行首 Markdown 标题、颜色码、URL 锚点与占位废词 #标签）
+ const _PLACEHOLDER_INLINE_TAGS = new Set(['标签', 'tag', 'tags', '知识点', '关键词', '示例', '待补充', '分类']);
  text = text.replace(
   /(^|[\s(（[【,，;；:：、])#([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9_\-\/]{0,36})(?=$|[\s)）\]】.,，。;；:：!?！？、])/gm,
   (full, pre, tag) => {
    if (/^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(tag)) return full;
+   if (_PLACEHOLDER_INLINE_TAGS.has(String(tag || '').trim().toLowerCase())) return full;
    return `${pre}${putSlot(`<button type="button" class="kw-inline-tag" data-vault-tag="${esc(tag)}" title="点击按 #${esc(tag)} 互查全库关联笔记">#${esc(tag)}</button>`, `#${tag}`)}`;
   }
  );
@@ -1276,6 +1269,49 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   const src = sources.find((s) => s.n === n);
   const tip = src ? `${src.title}: ${(src.text || '').slice(0, 80)}` : `来源 [${n}]`;
   return putSlot(`<span class="cite-ref" data-cite="${n}" title="${esc(tip)}">${n}</span>`, m);
+ });
+
+ // 6. Obsidian Callouts: > [!abstract] / > [!example] / > [!quote]- 等（支持折叠修饰符并强制 DOMPurify 防 XSS，内部保留双链/公式/标签 slot）
+ text = text.replace(/^>\s*\[!(note|tip|important|warning|caution|abstract|summary|info|example|success|check|question|quote|danger|bug)\]([+-]?)\s*(.*)\n((?:>.*\n?)*)/gim, (_, kind, fold, title, rest) => {
+  const inner = rest.replace(/^>\s?/gm, '');
+  const k = kind.toLowerCase();
+  const cls = /warning|caution|danger|bug/.test(k) ? 'warning' : /success|check|tip/.test(k) ? 'ok' : '';
+  const sym = /warning|caution|danger|bug/.test(k) ? '△' : /success|check/.test(k) ? '●' : /example/.test(k) ? '◎' : /abstract|summary/.test(k) ? '◈' : '⊢';
+  const safeBody = DOMPurify.sanitize(marked.parse(inner), _DOMPURIFY_OPTS);
+  if (fold === '-' || fold === '+') {
+   const openAttr = fold === '+' ? ' open' : '';
+   return putSlot(
+    `<details class="callout-box ${cls}"${openAttr}><summary class="callout-title"><span class="mono">${sym}</span><span>${esc(title || kind.toUpperCase())}</span></summary><div class="callout-body">${safeBody}</div></details>`
+   );
+  }
+  return putSlot(
+   `<div class="callout-box ${cls}"><div class="callout-title"><span class="mono">${sym}</span><span>${esc(title || kind.toUpperCase())}</span></div><div class="callout-body">${safeBody}</div></div>`
+  );
+ });
+
+ // 6b. 突出高亮模型的最终答案/标准答案段落，使问题与解答一目了然
+ if (!_insideThink) {
+  text = text.replace(/^(?:\*\*(标准答案|参考答案|最终答案|答案结论)[：:]\*\*|\*\*(标准答案|参考答案|最终答案|答案结论)\*\*[：:])[ \t]*(.+)$/gm, (_, k1, k2, rest) => {
+   const title = k1 || k2 || '标准答案';
+   const safeRest = DOMPurify.sanitize(marked.parseInline(rest), _DOMPURIFY_OPTS);
+   return putSlot(
+    `<div class="qa-answer-box is-ok"><div class="qa-answer-head"><span class="chip ok">${esc(title)}</span></div><div class="qa-exp-body">${safeRest}</div></div>`
+   );
+  });
+ }
+
+ // 6c. 兼容 CommonMark 中文全角标点紧邻 **加粗** 失配（如 **局部性原理（时间与空间）**是核心 / 见**（重点）**说明）
+ text = text.replace(/\*\*([^\n*]+?)\*\*/g, (full, inner, offset, whole) => {
+  if (!inner || /^\s|\s$/.test(inner)) return full;
+  const prevCh = offset > 0 ? whole[offset - 1] : '';
+  const nextCh = whole[offset + full.length] || '';
+  const firstCh = inner[0];
+  const lastCh = inner[inner.length - 1];
+  const openPunctIssue = /[\u4e00-\u9fffA-Za-z0-9]/.test(prevCh) && /[（(\[《“‘「『【]/.test(firstCh);
+  const closePunctIssue = /[）)\]》”’」』】?!！？。，、：；%％]/.test(lastCh) && /[\u4e00-\u9fffA-Za-z0-9]/.test(nextCh);
+  if (!openPunctIssue && !closePunctIssue) return full;
+  const safeInner = DOMPurify.sanitize(marked.parseInline(inner), _DOMPURIFY_OPTS);
+  return putSlot(`<strong>${safeInner}</strong>`, full);
  });
 
  // 7. Markdown 解析 + DOMPurify 净化 + 仅在 DOM 文本节点内安全还原受保护片段 + 标题锚点 + 圆角滚动数据表包装
@@ -1617,6 +1653,8 @@ export function buildSolutionBreakdownHTML({
  userAnswer = '',
  userReasoning = '',
  explanation = '',
+ wrongCause = '',
+ wrongReason = '',
 } = {}) {
  const badgeHTML =
   statusKind === 'ok'
@@ -1635,25 +1673,57 @@ export function buildSolutionBreakdownHTML({
  }
  mainIdea = mainIdea.replace(/^(?:\*\*)?(?:正确思路|解题思路|解析)[：:](?:\*\*)?\s*/i, '').trim();
 
+ const wcTrim = String(wrongCause || '').trim();
+ const wrTrim = String(wrongReason || '').trim();
+ const wrongCauseHTML =
+  wcTrim || wrTrim
+   ? `<div class="qa-wrong-cause-card">
+       <div class="qa-wrong-cause-head">
+        <span class="chip warn">错因诊断${wcTrim ? ` · ${esc(wcTrim)}` : ''}</span>
+       </div>
+       ${wrTrim ? `<div class="qa-wrong-cause-body">${renderInlineMath(wrTrim)}</div>` : ''}
+      </div>`
+   : '';
+
  return `
   <div class="qa-answer-head">
    ${badgeHTML}
    <span>标准答案：${renderInlineMath(String(ansDisplay || '见下方解析'))}</span>
   </div>
+  <div class="qa-wrong-cause-slot" data-wrong-cause-slot>${wrongCauseHTML}</div>
   ${reasonText ? `<div class="qa-sol-sec"><b>对错原因：</b>${renderInlineMath(reasonText)}</div>` : ''}
   ${userReasoning ? `<div class="qa-sol-sec tiny" style="margin-top:4px">你的思路记录：${esc(userReasoning)}</div>` : ''}
   ${userAnswer && statusKind === 'wrong' ? `<div class="qa-sol-sec tiny">你的作答：${esc(userAnswer)}</div>` : ''}
-   <div class="qa-sol-sec" style="margin-top:6px"><b>正确思路：</b>${
+  ${
    mainIdea
-    ? renderMarkdown(autoFenceQuizCode(mainIdea))
-    : '<p>先明确题干给定条件与核心概念定义，再逐步推导验证结论。</p>'
-  }</div>
-  <div class="qa-sol-sec" style="margin-top:6px"><b>易错点：</b>${
+    ? `<div class="qa-sol-sec" style="margin-top:6px"><b>正确思路：</b>${renderMarkdown(autoFenceQuizCode(mainIdea))}</div>`
+    : ''
+  }
+  ${
    pitfall
-    ? renderMarkdown(autoFenceQuizCode(pitfall))
-    : '<p>注意审清题目限定条件、边界情况及正负号/单位约定。</p>'
-  }</div>
+    ? `<div class="qa-sol-sec" style="margin-top:6px"><b>易错点：</b>${renderMarkdown(autoFenceQuizCode(pitfall))}</div>`
+    : ''
+  }
  `;
+}
+
+export function autoWrapBareOptionLatex(raw) {
+ const s = String(raw ?? '');
+ if (!s || /\$|\\\(|\\\[|`/.test(s)) return s;
+ const trimmed = s.trim();
+ const latexCmdRe = /\\(?:log|ln|lg|frac|dfrac|sqrt|times|cdot|div|pm|le|leq|ge|geq|ne|neq|approx|equiv|to|rightarrow|leftarrow|Rightarrow|Theta|Omega|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega|sum|prod|int|infty|text|mathrm|mathbf|mathbb|mathcal|left|right|overline|hat|bar|vec|bmod|pmod|cup|cap|subset|subseteq|in|notin|forall|exists|land|lor|neg)\b/;
+ const mathExprRe = /(?:^|[\s(（,=<>])(?:[OΘΩ]\([^)\n]+\)|[A-Za-z0-9)\]]\^\{[^}\n]+\}|[A-Za-z0-9)\]]\^[A-Za-z0-9+-]+|[A-Za-z]_\{[^}\n]+\})/;
+ if (!latexCmdRe.test(trimmed) && !mathExprRe.test(trimmed)) return s;
+ if (/[\u4e00-\u9fff]/.test(s)) {
+  return s.replace(
+   /(?:[OΘΩ]\([^)\n]+?\)|\\[a-zA-Z]+(?:\{[^{}\n]*\})*(?:[\s^_+\-*/=<>()0-9A-Za-z\\{}]*[0-9A-Za-z)}])?|[A-Za-z0-9)\]]+(?:\^\{[^}\n]+\}|\^[A-Za-z0-9+-]+|_\{[^}\n]+\})+)/g,
+   (seg) => {
+    if (!latexCmdRe.test(seg) && !/[\^_]/.test(seg)) return seg;
+    return `$${seg.trim()}$`;
+   }
+  );
+ }
+ return `$${trimmed}$`;
 }
 
 export function detectQuestionCodeContext({
@@ -1687,25 +1757,53 @@ export function detectQuestionCodeContext({
  }
 
  const combined = [stem, ...(Array.isArray(options) ? options : []), concept, setName].join('\n');
+ const hasSqlQuery =
+  /\bSELECT\s+(?:DISTINCT\s+)?(?:\*|[a-zA-Z_][\w.`"]*(?:\s*\([^)\n]*\))?(?:\s+AS\s+\w+)?(?:\s*,\s*[a-zA-Z_*][\w.`"()\s]*)*)\s+FROM\s+[a-zA-Z_][\w.`"]*/.test(
+   combined
+  ) ||
+  /\bselect\s+(?:\*|[a-z_]\w*(?:\s*,\s*[a-z_]\w*)*)\s+from\s+[a-z_]\w*(?:\s+(?:where|join|inner\s+join|left\s+join|group\s+by|order\s+by|limit)\b|\s*;)/i.test(
+   combined
+  ) ||
+  /\b(?:INSERT\s+INTO|UPDATE\s+[a-zA-Z_]\w*\s+SET|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|GROUP\s+BY|ORDER\s+BY)\b/.test(
+   combined
+  );
+ const hasRealCodeSyntax =
+  /[;{}]|\bdef\s+\w+\s*\(|#include\s*[<"]/.test(combined) || hasSqlQuery;
+ const isNonCodingHumanitiesOrMath =
+  !explicitLang &&
+  !starterCode &&
+  !fenceBody &&
+  !hasRealCodeSyntax &&
+  /(?:阅读理解|长难句|同义替换|完形填空|考研英语|英语[一二]|主谓宾|从句|翻译题|作文|马原|毛中特|史纲|思修|唯物|辩证|主要矛盾|剩余价值|二重积分|微积分|极坐标|积分次序|泰勒展开|中值定理|级数收敛|特征值|矩阵的秩|政治)/.test(
+   combined
+  );
  let inferredLang = '';
- if (/\b(?:SELECT|FROM|WHERE|JOIN|GROUP\s+BY|ORDER\s+BY|INSERT\s+INTO|CREATE\s+TABLE|SQL)\b|联合索引|事务隔离|数据库查询/i.test(combined)) {
-  inferredLang = 'sql';
- } else if (
-  /#include|\b(?:std::|vector<|unordered_map|uint32_t|uint8_t|volatile|STM32|GPIO|EXTI|NVIC|UART|I2C|SPI|DMA)\b|寄存器|环形缓冲|链表指针|C\+\+/i.test(
-   combined
-  )
- ) {
-  inferredLang = 'cpp';
- } else if (/\b(?:malloc|free|sizeof|printf|scanf)\b/.test(combined)) {
-  inferredLang = 'c';
- } else if (/\b(?:console\.log|Promise|async\s+function|JavaScript|Node\.js)\b/i.test(combined)) {
-  inferredLang = 'javascript';
- } else if (
-  /\b(?:def\s+\w+|Python|BFS|DFS|Dijkstra)\b|列表推导|生成器|装饰器|时间复杂度|空间复杂度|二叉树|最短路|动态规划|哈希表|快排|归并排序|栈与队列|递归|代码|算法题|编程/i.test(
-   combined
-  )
- ) {
-  inferredLang = 'python';
+ if (!isNonCodingHumanitiesOrMath) {
+  if (
+   hasSqlQuery ||
+   /\b(?:SQL|SQLite3?|MySQL|PostgreSQL)\b/i.test(combined) ||
+   /联合索引|最左前缀|事务隔离|数据库查询|关系代数/.test(combined)
+  ) {
+   inferredLang = 'sql';
+  } else if (
+   /#include|\b(?:std::|vector<|unordered_map|uint32_t|uint8_t|volatile|STM32|GPIO|EXTI|NVIC|UART|I2C|SPI|DMA)\b|寄存器|环形缓冲|链表指针|C\+\+/i.test(
+    combined
+   )
+  ) {
+   inferredLang = 'cpp';
+  } else if (/\b(?:malloc|free|sizeof|printf|scanf)\b/.test(combined)) {
+   inferredLang = 'c';
+  } else if (
+   /\b(?:console\.log|new\s+Promise|Promise\.(?:all|race|resolve|reject)|async\s+function|JavaScript|Node\.js)\b/i.test(combined)
+  ) {
+   inferredLang = 'javascript';
+  } else if (
+   /\b(?:def\s+\w+|Python|BFS|DFS|Dijkstra)\b|列表推导|生成器|装饰器|时间复杂度|空间复杂度|二叉树|最短路|动态规划|哈希表|快排|归并排序|栈与队列|算法题|编程题|写代码/i.test(
+    combined
+   )
+  ) {
+   inferredLang = 'python';
+  }
  }
 
  const finalLang = explicitLang || fenceLang || inferredLang || 'python';
@@ -1805,7 +1903,7 @@ export function bindCodePrecheckEvents(rootEl, { apiPost, getQuestionContext, on
 
 export function hydrateInteractiveBlocks(
  container,
- { onQuizSignal, onSaveQuiz, onLessonParsed, onOpenNote, onTagClick, onAskCodeHelp, onJumpSession, onAskLogicNode, onCollectModel } = {}
+ { onQuizSignal, onSaveQuiz, onGradeQuiz, onLessonParsed, onOpenNote, onTagClick, onAskCodeHelp, onJumpSession, onAskLogicNode, onCollectModel, onInsertFigureToNote, completedPrereqs = [] } = {}
 ) {
  if (!container) return;
 
@@ -1848,7 +1946,12 @@ export function hydrateInteractiveBlocks(
   const raw = blk.dataset.payload || '';
 
   if (kind === 'stepboard' || kind === 'whiteboard') {
-   mountStepboardWidget(blk, raw, { onCollectModel });
+   try {
+    mountStepboardWidget(blk, raw, { onCollectModel });
+   } catch (err) {
+    console.warn(`[kw-widget] failed to mount ${kind} block:`, err);
+    blk.innerHTML = `<div class="widget-card"><div class="widget-head"><span class="mono">△ 交互卡片暂未渲染 (${esc(kind)})</span></div><div class="tiny" style="padding:8px 10px;color:var(--ink-2)">该交互块字段格式不完整，已自动降级以保障正文正常阅读。</div></div>`;
+   }
    return;
   }
 
@@ -1895,12 +1998,15 @@ export function hydrateInteractiveBlocks(
 
   let data;
   try { data = JSON.parse(raw); } catch { return; }
+  if (!data || typeof data !== 'object') return;
 
+  try {
   if (kind === 'lesson') {
    onLessonParsed?.(data);
-   const main = (data.main || []).map((s, i) => `<li style="margin:4px 0"><span class="mono tiny" style="color:var(--accent)">0${i + 1}.</span> ${renderInlineMath(s)}</li>`).join('');
-   const branches = (data.branches || []).map((b) => `<span class="chip">${esc(b)}</span>`).join(' ');
-   const parking = (data.parking || []).map((p) => `<span class="chip idea">${esc(p)}</span>`).join(' ');
+   const toList = (v) => (Array.isArray(v) ? v : typeof v === 'string' && v.trim() ? [v.trim()] : []);
+   const main = toList(data.main).map((s, i) => `<li style="margin:4px 0"><span class="mono tiny" style="color:var(--accent)">0${i + 1}.</span> ${renderInlineMath(s)}</li>`).join('');
+   const branches = toList(data.branches).map((b) => `<span class="chip">${esc(b)}</span>`).join(' ');
+   const parking = toList(data.parking).map((p) => `<span class="chip idea">${esc(p)}</span>`).join(' ');
    blk.innerHTML = `<div class="widget-card">
     <div class="widget-head"><span style="display:inline-flex;align-items:center;gap:6px;font-weight:600;color:var(--ink)">${ICONS.modeTutor}<span>本节学习大纲 · ${esc(data.title || '主线导引')}</span></span><span class="tiny">循序渐进</span></div>
     <ul style="margin:0;padding-left:18px;font-size:14px;line-height:1.7">${main}</ul>
@@ -1988,7 +2094,7 @@ export function hydrateInteractiveBlocks(
         .map(
          (o, idx) => `<button type="button" class="quiz-opt" data-idx="${idx}">
          <span class="opt-key">${String.fromCharCode(65 + idx)}</span>
-         <span style="flex:1;min-width:0">${renderMarkdown(String(o)).replace(/^<p>|<\/p>\s*$/g, '')}</span>
+         <span style="flex:1;min-width:0">${renderMarkdown(autoWrapBareOptionLatex(String(o))).replace(/^<p>|<\/p>\s*$/g, '')}</span>
         </button>`
         )
         .join('')}</div>
@@ -2021,6 +2127,8 @@ export function hydrateInteractiveBlocks(
    let selectedIdx = -1;
    let lastCorrect = null;
    let lastUserAns = '';
+   let gradeSeq = 0;
+   let saveBankPromise = null;
    const solBox = blk.querySelector('[data-sol-box]');
    const submitBtn = blk.querySelector('[data-submit-quiz]');
    const selfGrade = blk.querySelector('[data-self-grade]');
@@ -2028,6 +2136,106 @@ export function hydrateInteractiveBlocks(
    const thoughtInp = blk.querySelector('[data-choice-note]');
    const shortAreaEl = blk.querySelector('[data-short-ans]');
    const blankInpEls = Array.from(blk.querySelectorAll('.inline-blank-inp'));
+
+   const getLocalOptionReason = (idx) => {
+    if (idx < 0 || !opts.length) return '';
+    const letter = String.fromCharCode(65 + idx);
+    const mapObj = data.option_reasons || data.wrong_reasons || data.distractor_reasons || null;
+    if (Array.isArray(mapObj) && mapObj[idx]) return String(mapObj[idx]).trim();
+    if (mapObj && typeof mapObj === 'object') {
+     const hit = mapObj[letter] ?? mapObj[letter.toLowerCase()] ?? mapObj[String(idx)];
+     if (hit) return String(hit).trim();
+    }
+    return '';
+   };
+
+   const renderWrongCauseSlot = (cause, reason, { loading = false } = {}) => {
+    const slotEl = solBox?.querySelector('[data-wrong-cause-slot]');
+    if (!slotEl) return;
+    if (loading) {
+     slotEl.innerHTML = `<div class="qa-wrong-cause-card"><div class="tiny" style="color:var(--ink-2)">正在针对你的作答诊断错因…</div></div>`;
+     return;
+    }
+    const cTrim = String(cause || '').trim();
+    const rTrim = String(reason || '').trim();
+    if (!cTrim && !rTrim) {
+     slotEl.innerHTML = '';
+     return;
+    }
+    slotEl.innerHTML = `<div class="qa-wrong-cause-card">
+     <div class="qa-wrong-cause-head">
+      <span class="chip warn">错因诊断${cTrim ? ` · ${esc(cTrim)}` : ''}</span>
+     </div>
+     ${rTrim ? `<div class="qa-wrong-cause-body">${renderInlineMath(rTrim)}</div>` : ''}
+    </div>`;
+   };
+
+   const runWrongCauseDiagnosis = async ({ userAns, pickedText = '', localReason = '' }) => {
+    const mySeq = ++gradeSeq;
+    const fallbackReason = opts.length && selectedIdx >= 0
+     ? `你选了 ${userAns}${pickedText ? `（${pickedText}）` : ''}，而正确答案是 ${ansLetter}${opts[ansIdx] ? `（${String(opts[ansIdx]).trim()}）` : ''}。${
+        localReason || '所选项与题干限定条件或核心概念定义存在偏差，请重点核对下方正确思路与易错点。'
+       }`
+     : `你的作答为「${userAns}」，与参考答案「${ansDisplay}」存在差异，请对照下方正确思路逐步检查条件边界与推导。`;
+
+    if (!onGradeQuiz && !data.question_id && !data.id) {
+     renderWrongCauseSlot(localReason ? '易混选项' : '错因提示', fallbackReason);
+     writeQuizState({ gradeCause: localReason ? '易混选项' : '错因提示', gradeReason: fallbackReason, gradedAns: userAns });
+     return;
+    }
+
+    renderWrongCauseSlot('', '', { loading: true });
+    let qId = String(data.question_id || data.id || readQuizState()?.questionId || '').trim();
+    if (!qId) {
+     qId = (await autoSaveToBank({ skipAttemptRecord: Boolean(onGradeQuiz) })) || '';
+    }
+    if (mySeq !== gradeSeq || !blk.isConnected) return;
+
+    if (qId && onGradeQuiz) {
+     try {
+      const reasoningVal = String(thoughtInp?.value || '').trim();
+      const gradeRes = await onGradeQuiz({
+       question_id: qId,
+       answer: userAns,
+       reasoning: reasoningVal,
+       options: opts,
+      });
+      if (mySeq !== gradeSeq || !blk.isConnected) return;
+      const gCause = String(gradeRes?.cause || '').trim();
+      const gReason = String(gradeRes?.cause_reason || gradeRes?.reason || gradeRes?.feedback || '').trim();
+      const wrongBtn = blk.querySelector('[data-save-bank="1"]');
+      if (wrongBtn && gradeRes?.correct === false) {
+       wrongBtn.disabled = true;
+       wrongBtn.textContent = '已记入错题本';
+      }
+      if (!opts.length && typeof gradeRes?.correct === 'boolean') {
+       lastCorrect = gradeRes.correct;
+       solBox.className = `qa-answer-box ${gradeRes.correct ? 'is-ok' : 'is-warn'}`;
+       const headChip = solBox.querySelector('.qa-answer-head .chip');
+       if (headChip) {
+        headChip.className = `chip ${gradeRes.correct ? 'ok' : 'warn'}`;
+        headChip.textContent = gradeRes.correct ? '✓ AI 判分正确' : '△ AI 判分有待完善';
+       }
+       onQuizSignal?.(gradeRes.correct ? 'quiz_correct' : 'quiz_wrong', data.concept);
+      }
+      if (gCause || gReason) {
+       const finalReason = gReason || fallbackReason;
+       writeQuizState({
+        questionId: qId,
+        gradeCause: gCause,
+        gradeReason: finalReason,
+        gradedAns: userAns,
+        ...(gradeRes?.correct === false ? { savedWrong: true } : {}),
+       });
+       renderWrongCauseSlot(gCause, finalReason);
+       return;
+      }
+     } catch {}
+    }
+    if (mySeq !== gradeSeq || !blk.isConnected) return;
+    renderWrongCauseSlot(localReason ? '易混选项' : '错因提示', fallbackReason);
+    writeQuizState({ gradeCause: localReason ? '易混选项' : '错因提示', gradeReason: fallbackReason, gradedAns: userAns });
+   };
 
    blk.querySelectorAll('.quiz-opt').forEach((btn) => {
     btn.onclick = () => {
@@ -2048,6 +2256,7 @@ export function hydrateInteractiveBlocks(
    });
 
    const doSubmit = (silentRestore = false) => {
+    const prevSavedSt = readQuizState();
     if (opts.length) {
      const noteVal = (thoughtInp?.value || '').trim();
      if (selectedIdx < 0) {
@@ -2060,7 +2269,11 @@ export function hydrateInteractiveBlocks(
      }
      const ok = selectedIdx === ansIdx;
      lastCorrect = selectedIdx >= 0 ? ok : null;
-     lastUserAns = selectedIdx >= 0 ? String.fromCharCode(65 + selectedIdx) : noteVal;
+     const pickedLetter = selectedIdx >= 0 ? String.fromCharCode(65 + selectedIdx) : '';
+     const pickedOptText = selectedIdx >= 0 ? String(opts[selectedIdx] ?? '').trim() : '';
+     const correctOptText = String(opts[ansIdx] ?? '').trim();
+     const localOptReason = getLocalOptionReason(selectedIdx);
+     lastUserAns = selectedIdx >= 0 ? pickedLetter : noteVal;
      blk.dataset.answered = '1';
 
      blk.querySelectorAll('.quiz-opt').forEach((b) => {
@@ -2073,9 +2286,12 @@ export function hydrateInteractiveBlocks(
      const reasonText =
       selectedIdx >= 0
        ? ok
-        ? `你选择了 ${String.fromCharCode(65 + selectedIdx)}，与正确结论一致。`
-        : `你选择了 ${String.fromCharCode(65 + selectedIdx)}，但正确答案是 ${ansLetter}，关键差异见下方正确思路与易错点。`
+        ? `你选择了 ${pickedLetter}（${pickedOptText}），与正确结论一致。`
+        : `你选择了 ${pickedLetter}（${pickedOptText}），但正确答案是 ${ansLetter}（${correctOptText}）。${localOptReason || '关键差异见错因诊断与下方正确思路。'}`
        : '已提交你的文字思路，请对照下方标准答案与正确思路核对。';
+
+     const restoredWrong =
+      silentRestore && !ok && prevSavedSt?.gradedAns === lastUserAns && (prevSavedSt.gradeCause || prevSavedSt.gradeReason);
 
      solBox.style.display = 'block';
      solBox.className = `qa-answer-box ${ok ? 'is-ok' : 'is-warn'}`;
@@ -2083,9 +2299,11 @@ export function hydrateInteractiveBlocks(
       statusKind: selectedIdx >= 0 ? (ok ? 'ok' : 'wrong') : 'reveal',
       ansDisplay,
       reasonText,
-      userAnswer: lastUserAns,
+      userAnswer: selectedIdx >= 0 ? `${pickedLetter}. ${pickedOptText}` : lastUserAns,
       userReasoning: noteVal,
       explanation: data.explanation,
+      wrongCause: restoredWrong ? prevSavedSt.gradeCause : '',
+      wrongReason: restoredWrong ? prevSavedSt.gradeReason : '',
      });
      submitBtn.textContent = '重新核对';
      if (bankActions) bankActions.style.display = 'inline-flex';
@@ -2094,7 +2312,11 @@ export function hydrateInteractiveBlocks(
       if (selectedIdx >= 0) {
        onQuizSignal?.(ok ? 'quiz_correct' : 'quiz_wrong', data.concept);
       }
-      autoSaveToBank();
+      if (selectedIdx >= 0 && !ok) {
+       runWrongCauseDiagnosis({ userAns: pickedLetter, pickedText: pickedOptText, localReason: localOptReason });
+      } else {
+       autoSaveToBank();
+      }
      }
     } else {
      const userVal = blankInpEls.length
@@ -2111,6 +2333,8 @@ export function hydrateInteractiveBlocks(
      const autoOk = Boolean(expNorm && gotNorm && (expNorm === gotNorm || expNorm.split(/[|/;；]/).some((p) => p && p === gotNorm)));
      lastCorrect = autoOk;
      blk.dataset.answered = '1';
+     const restoredWrong =
+      silentRestore && !autoOk && prevSavedSt?.gradedAns === userVal && (prevSavedSt.gradeCause || prevSavedSt.gradeReason);
      solBox.style.display = 'block';
      solBox.className = `qa-answer-box ${autoOk ? 'is-ok' : 'is-warn'}`;
      solBox.innerHTML = buildSolutionBreakdownHTML({
@@ -2118,9 +2342,11 @@ export function hydrateInteractiveBlocks(
       ansDisplay,
       reasonText: autoOk
        ? '你的作答与参考答案一致。'
-       : `你的作答为 ${userVal} ，请结合下方正确思路与易错点核对细节。`,
+       : `你的作答为 ${userVal} ，请结合错因诊断与下方正确思路核对细节。`,
       userAnswer: userVal,
       explanation: data.explanation,
+      wrongCause: restoredWrong ? prevSavedSt.gradeCause : '',
+      wrongReason: restoredWrong ? prevSavedSt.gradeReason : '',
      });
      submitBtn.textContent = '已展开解析';
      if (selfGrade) selfGrade.style.display = 'inline-flex';
@@ -2131,36 +2357,55 @@ export function hydrateInteractiveBlocks(
        blanks: blankInpEls.map((x) => x.value),
        submitted: true,
       });
-      autoSaveToBank();
+      if (!autoOk) {
+       runWrongCauseDiagnosis({ userAns: userVal, pickedText: userVal });
+      } else {
+       autoSaveToBank();
+      }
      }
     }
    };
 
-   const autoSaveToBank = () => {
-    if (!onSaveQuiz) return;
+   const autoSaveToBank = ({ skipAttemptRecord = false } = {}) => {
     const prevSt = readQuizState();
-    if (prevSt?.savedBank) return;
+    const knownQid = String(data.question_id || data.id || prevSt?.questionId || '').trim();
+    if (!onSaveQuiz) return Promise.resolve(knownQid);
+    if (prevSt?.savedBank && knownQid) return Promise.resolve(knownQid);
+    if (saveBankPromise) return saveBankPromise;
     const bankBtn = blk.querySelector('[data-save-bank="0"]');
-    onSaveQuiz({
-     stem: rawStem,
-     qtype: opts.length ? 'choice' : stemParsed.blankCount > 0 ? 'blank' : 'short',
-     options: opts,
-     answer: opts.length ? ansLetter : String(data.answer_text ?? data.answer ?? ''),
-     explanation: String(data.explanation || ''),
-     concept: String(data.concept || ''),
-     user_answer: lastUserAns,
-     correct: lastCorrect,
-     add_to_wrong: lastCorrect === false,
-     silent: true,
-    })
-     .then(() => {
-      writeQuizState({ savedBank: true, ...(lastCorrect === false ? { savedWrong: true } : {}) });
+    const delegateToGrade = Boolean(skipAttemptRecord || (onGradeQuiz && lastCorrect === false));
+    saveBankPromise = Promise.resolve(
+     onSaveQuiz({
+      stem: rawStem,
+      qtype: opts.length ? 'choice' : stemParsed.blankCount > 0 ? 'blank' : 'short',
+      options: opts,
+      answer: opts.length ? ansLetter : String(data.answer_text ?? data.answer ?? ''),
+      explanation: String(data.explanation || ''),
+      concept: String(data.concept || ''),
+      user_answer: delegateToGrade ? '' : lastUserAns,
+      correct: delegateToGrade ? null : lastCorrect,
+      add_to_wrong: delegateToGrade ? false : lastCorrect === false,
+      silent: true,
+     })
+    )
+     .then((res) => {
+      const qId = String(res?.question?.id || res?.id || knownQid || '').trim();
+      writeQuizState({
+       savedBank: true,
+       ...(qId ? { questionId: qId } : {}),
+       ...(!delegateToGrade && lastCorrect === false ? { savedWrong: true } : {}),
+      });
       if (bankBtn) {
        bankBtn.disabled = true;
-       bankBtn.textContent = '✓ 已自动收入题库';
+       bankBtn.textContent = '已自动收入题库';
       }
+      return qId;
      })
-     .catch(() => {});
+     .catch(() => knownQid)
+     .finally(() => {
+      saveBankPromise = null;
+     });
+    return saveBankPromise;
    };
 
    submitBtn.onclick = () => doSubmit(false);
@@ -2174,12 +2419,38 @@ export function hydrateInteractiveBlocks(
    });
 
    blk.querySelectorAll('[data-self-ok]').forEach((b) => {
-    b.onclick = () => {
+    b.onclick = async () => {
      const ok = b.dataset.selfOk === '1';
      lastCorrect = ok;
      writeQuizState({ selfGraded: ok ? '1' : '0' });
      onQuizSignal?.(ok ? 'quiz_correct' : 'quiz_wrong', data.concept);
-     selfGrade.innerHTML = `<span class="tiny">${ok ? '✓ 已记录掌握进度' : '△ 已记为薄弱点'}</span>`;
+     if (!ok && onSaveQuiz && !readQuizState()?.savedWrong) {
+      selfGrade.innerHTML = '<span class="tiny">正在记入错题本…</span>';
+      try {
+       await onSaveQuiz({
+        stem: rawStem,
+        qtype: opts.length ? 'choice' : stemParsed.blankCount > 0 ? 'blank' : 'short',
+        options: opts,
+        answer: opts.length ? ansLetter : String(data.answer_text ?? data.answer ?? ''),
+        explanation: String(data.explanation || ''),
+        concept: String(data.concept || ''),
+        user_answer: lastUserAns,
+        correct: false,
+        add_to_wrong: true,
+       });
+       writeQuizState({ savedWrong: true, savedBank: true });
+       const wrongBtn = blk.querySelector('[data-save-bank="1"]');
+       if (wrongBtn) {
+        wrongBtn.disabled = true;
+        wrongBtn.textContent = '已记入错题本';
+       }
+       selfGrade.innerHTML = '<span class="tiny">已记入错题本</span>';
+      } catch {
+       selfGrade.innerHTML = '<span class="tiny">已记为薄弱点</span>';
+      }
+     } else {
+      selfGrade.innerHTML = `<span class="tiny">${ok ? '已记录掌握进度' : '已记入错题本'}</span>`;
+     }
     };
    });
 
@@ -2206,7 +2477,7 @@ export function hydrateInteractiveBlocks(
        correct: addToWrong ? false : lastCorrect,
        add_to_wrong: addToWrong,
       });
-      b.textContent = addToWrong ? '✓ 已记入错题本' : '✓ 已收入题库';
+      b.textContent = addToWrong ? '已记入错题本' : '已收入题库';
       writeQuizState(addToWrong ? { savedWrong: true } : { savedBank: true });
      } catch (e) {
       b.disabled = false;
@@ -2238,28 +2509,36 @@ export function hydrateInteractiveBlocks(
      const ok = savedQ.selfGraded === '1';
      lastCorrect = ok;
      selfGrade.style.display = 'inline-flex';
-     selfGrade.innerHTML = `<span class="tiny">${ok ? '✓ 已记录掌握进度' : '△ 已记为薄弱点'}</span>`;
+     selfGrade.innerHTML = `<span class="tiny">${ok ? '已记录掌握进度' : '已记为薄弱点'}</span>`;
     }
     if (savedQ.savedBank) {
      const sb0 = blk.querySelector('[data-save-bank="0"]');
-     if (sb0) { sb0.disabled = true; sb0.textContent = '✓ 已收入题库'; }
+     if (sb0) { sb0.disabled = true; sb0.textContent = '已收入题库'; }
     }
     if (savedQ.savedWrong) {
      const sb1 = blk.querySelector('[data-save-bank="1"]');
-     if (sb1) { sb1.disabled = true; sb1.textContent = '✓ 已记入错题本'; }
+     if (sb1) { sb1.disabled = true; sb1.textContent = '已记入错题本'; }
     }
    }
   } else if (kind === 'plot') {
    mountPlotWidget(blk, data);
+  } else if (kind === 'figure') {
+   mountFigureWidget(blk, data, { onInsertFigureToNote });
   } else if (kind === 'feynman') {
+   const toStrList = (v) => (Array.isArray(v) ? v : typeof v === 'string' && v.trim() ? [v.trim()] : []);
+   const rightList = toStrList(data.right);
+   const missingList = toStrList(data.missing ?? data.gaps);
+   const wrongList = toStrList(data.wrong);
+   const nextItems = Array.isArray(data.next) ? data.next.map((x) => String(x || '').trim()).filter(Boolean).join('；') : String(data.next || '').trim();
+   const followupText = String(data.followup || nextItems || '').trim();
    blk.innerHTML = `<div class="widget-card">
     <div class="widget-head"><span class="mono">⇄ 费曼反演评估</span></div>
     <div class="grid-3" style="gap:10px;font-size:13px">
-     <div><div class="chip ok" style="margin-bottom:6px">✓ 表述准确</div>${(data.right || []).map((x) => `<div>· ${esc(x)}</div>`).join('')}</div>
-     <div><div class="chip warn" style="margin-bottom:6px">△ 关键遗漏</div>${(data.missing || []).map((x) => `<div>· ${esc(x)}</div>`).join('')}</div>
-     <div><div class="chip err" style="margin-bottom:6px">✕ 概念偏差</div>${(data.wrong || []).map((x) => `<div>· ${esc(x)}</div>`).join('')}</div>
+     <div><div class="chip ok" style="margin-bottom:6px">表述准确</div>${rightList.map((x) => `<div>· ${esc(x)}</div>`).join('')}</div>
+     <div><div class="chip warn" style="margin-bottom:6px">关键遗漏</div>${missingList.map((x) => `<div>· ${esc(x)}</div>`).join('')}</div>
+     <div><div class="chip err" style="margin-bottom:6px">概念偏差</div>${wrongList.map((x) => `<div>· ${esc(x)}</div>`).join('')}</div>
     </div>
-    ${data.followup ? `<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line);font-size:13.5px"><b>追问：</b>${esc(data.followup)}</div>` : ''}
+    ${followupText ? `<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line);font-size:13.5px"><b>追问：</b>${esc(followupText)}</div>` : ''}
    </div>`;
   } else if (kind === 'prereq') {
    const missing = String(data.missing || '核心前置基础').trim();
@@ -2269,22 +2548,46 @@ export function hydrateInteractiveBlocks(
    const promptTxt = String(
     data.prompt || `请先带我从零巩固前置概念 ${missing}，用具体小例子讲清核心规律并配 1 道小测，巩固完我再回到 ${curTopic || '主线'}。`
    ).trim();
-   blk.innerHTML = `<div class="widget-card kw-prereq-card">
-    <div class="widget-head">
-     <span class="mono">◎ 前置知识巩固建议</span>
-     <span class="chip warn">约 ${estMin} 分钟</span>
-    </div>
-    <div class="kw-prereq-body">
-     <div class="kw-prereq-title">发现前置概念 <b>${esc(missing)}</b> 还不够稳</div>
-     <div class="kw-prereq-reason">${renderInlineMath(reason)}</div>
-    </div>
-    <div class="kw-prereq-acts">
-     <button type="button" class="btn sm primary" data-start-prereq-sess="1" data-prereq-missing="${esc(missing)}" data-prereq-topic="${esc(curTopic)}" data-prereq-reason="${esc(reason)}" data-prereq-prompt="${esc(promptTxt)}">开新会话先巩固 ${esc(missing)} →</button>
-     <button type="button" class="btn sm ghost" data-dismiss-prereq="1">暂不开新会话，继续当前聊</button>
-    </div>
-   </div>`;
+   const normDoneSet = new Set(
+    (Array.isArray(completedPrereqs) ? completedPrereqs : Array.from(completedPrereqs || []))
+     .map((x) => String(x || '').trim().toLowerCase())
+     .filter(Boolean)
+   );
+   const isDone = normDoneSet.has(missing.toLowerCase());
+   blk.innerHTML = isDone
+    ? `<div class="widget-card kw-prereq-card is-completed">
+       <div class="widget-head">
+        <span class="mono">✓ 前置知识巩固</span>
+        <span class="chip ok">✓ 已巩固</span>
+       </div>
+       <div class="kw-prereq-body">
+        <div class="kw-prereq-title">前置概念 <b>${esc(missing)}</b> 已完成巩固</div>
+        <div class="kw-prereq-reason">已完成前置巩固，可继续顺畅推进当前主线。</div>
+       </div>
+       <div class="kw-prereq-acts">
+        <button type="button" class="btn sm ghost" data-start-prereq-sess="1" data-prereq-missing="${esc(missing)}" data-prereq-topic="${esc(curTopic)}" data-prereq-reason="${esc(reason)}" data-prereq-prompt="${esc(promptTxt)}">再次巩固 ${esc(missing)} →</button>
+       </div>
+      </div>`
+    : `<div class="widget-card kw-prereq-card">
+       <div class="widget-head">
+        <span class="mono">◎ 前置知识巩固建议</span>
+        <span class="chip warn">约 ${estMin} 分钟</span>
+       </div>
+       <div class="kw-prereq-body">
+        <div class="kw-prereq-title">发现前置概念 <b>${esc(missing)}</b> 还不够稳</div>
+        <div class="kw-prereq-reason">${renderInlineMath(reason)}</div>
+       </div>
+       <div class="kw-prereq-acts">
+        <button type="button" class="btn sm primary" data-start-prereq-sess="1" data-prereq-missing="${esc(missing)}" data-prereq-topic="${esc(curTopic)}" data-prereq-reason="${esc(reason)}" data-prereq-prompt="${esc(promptTxt)}">开新会话先巩固 ${esc(missing)} →</button>
+        <button type="button" class="btn sm ghost" data-dismiss-prereq="1">暂不开新会话，继续当前聊</button>
+       </div>
+      </div>`;
   } else if (kind === 'logicdag') {
    mountNoteLogicDagWidget(blk, data, { onJumpSession, onAskLogicNode });
+  }
+  } catch (err) {
+   console.warn(`[kw-widget] failed to mount ${kind} block:`, err);
+   blk.innerHTML = `<div class="widget-card"><div class="widget-head"><span class="mono">△ 交互卡片暂未渲染 (${esc(kind)})</span></div><div class="tiny" style="padding:8px 10px;color:var(--ink-2)">该交互块字段格式不完整，已自动降级以保障正文正常阅读。</div></div>`;
   }
  });
 }
@@ -2764,14 +3067,17 @@ function resolveStepboardLayout(svgEl) {
     const range = getElementStepRange(g, svgEl);
     const bb = getSvgRootBox(g, svgEl);
     const hasText = g.querySelectorAll('text').length > 0;
-    const hasFilledPanel = Array.from(g.querySelectorAll('rect, polygon, ellipse, circle')).some((sh) => {
+    const filledPanelBoxes = [];
+    Array.from(g.querySelectorAll('rect, polygon, ellipse, circle')).forEach((sh) => {
      const fa = (sh.getAttribute('fill') || '').trim().toLowerCase();
      const sa = (sh.getAttribute('style') || '').toLowerCase();
-     if (fa === 'none' || fa === 'transparent' || /\bfill\s*:\s*(?:none|transparent)\b/.test(sa)) return false;
+     const opAttr = parseFloat(sh.getAttribute('fill-opacity') || '');
+     if (fa === 'none' || fa === 'transparent' || /\bfill\s*:\s*(?:none|transparent)\b/.test(sa)) return;
+     if (Number.isFinite(opAttr) && opAttr < 0.25) return;
      const sb = getSvgRootBox(sh, svgEl);
-     return sb && sb.w >= 80 && sb.h >= 40;
+     if (sb && sb.w >= 80 && sb.h >= 40) filledPanelBoxes.push(sb);
     });
-    return { g, range, bb, hasText, hasFilledPanel };
+    return { g, range, bb, hasText, hasFilledPanel: filledPanelBoxes.length > 0, filledPanelBoxes };
    })
    .filter((x) => x.bb && x.hasText);
 
@@ -2781,12 +3087,16 @@ function resolveStepboardLayout(svgEl) {
    let retireAt = Infinity;
    for (const newG of stepGroups) {
     if (newG === oldG || newG.range.from <= oldG.range.from) continue;
-    if (!newG.hasFilledPanel && !oldG.hasFilledPanel) continue;
+    // 仅当后一步自身拥有不透明实心底板且该底板真实覆盖早步时才触发退场；空心高亮框/虚线框/箭头绝不吞掉底层步骤
+    if (!newG.hasFilledPanel) continue;
     if (oldG.g.contains(newG.g) || newG.g.contains(oldG.g)) continue;
-    const hit = rectIntersectArea(oldG.bb, newG.bb, 0, 0);
-    if (!hit) continue;
-    const areaNew = Math.max(1, newG.bb.w * newG.bb.h);
-    if (hit.area / Math.min(areaOld, areaNew) >= 0.48) {
+    const realCovered = newG.filledPanelBoxes.some((pb) => {
+     const hit = rectIntersectArea(oldG.bb, pb, 0, 0);
+     if (!hit) return false;
+     const panelArea = Math.max(1, pb.w * pb.h);
+     return hit.area / Math.min(areaOld, panelArea) >= 0.48;
+    });
+    if (realCovered) {
      retireAt = Math.min(retireAt, newG.range.from - 1);
     }
    }
@@ -2897,6 +3207,50 @@ function resolveStepboardLayout(svgEl) {
     }
    }
    if (!movedAny) break;
+  }
+
+  // 4b) 轻量连线-浮动标注避让扫描：避免水平/斜向箭头直线横穿短文字中心
+  const wireBoxes = Array.from(svgEl.querySelectorAll('line, polyline, path'))
+   .filter((el) => {
+    if (inDefs(el)) return false;
+    const fillAttr = (el.getAttribute('fill') || '').trim().toLowerCase();
+    const strokeAttr = (el.getAttribute('stroke') || '').trim().toLowerCase();
+    if (strokeAttr === 'none') return false;
+    if (fillAttr && fillAttr !== 'none' && fillAttr !== 'transparent') return false;
+    return true;
+   })
+   .map((el) => ({ el, bb: getSvgRootBox(el, svgEl), range: getElementStepRange(el, svgEl) }))
+   .filter((w) => w.bb && (w.bb.w >= 24 || w.bb.h >= 24) && Math.min(w.bb.w, w.bb.h) <= 18);
+
+  if (wireBoxes.length) {
+   for (const t of textItems) {
+    if (t.insideBox || !t.bb || t.bb.w > 240 || t.bb.h > 34) continue;
+    for (const w of wireBoxes) {
+     if (Math.max(t.range.from, w.range.from) > Math.min(t.range.to, w.range.to)) continue;
+     const hit = rectIntersectArea(t.bb, w.bb, 2, 1);
+     if (!hit) continue;
+     const isHorizWire = w.bb.w >= w.bb.h * 2.2;
+     if (!isHorizWire) continue;
+     const wireCy = w.bb.y + w.bb.h * 0.5;
+     const textCy = t.bb.y + t.bb.h * 0.5;
+     const preferUp = textCy <= wireCy;
+     const tryDelta = preferUp ? -Math.ceil(t.bb.h * 0.65 + 4) : Math.ceil(t.bb.h * 0.65 + 4);
+     if (Math.abs(t.shiftedY + tryDelta) > 56) continue;
+     const candBox = { x: t.bb.x, y: t.bb.y + tryDelta, w: t.bb.w, h: t.bb.h };
+     const collidesText = textItems.some(
+      (other) =>
+       other !== t &&
+       Math.max(t.range.from, other.range.from) <= Math.min(t.range.to, other.range.to) &&
+       rectIntersectArea(candBox, other.bb, 3, 2)
+     );
+     if (!collidesText) {
+      nudgeSvgEl(t.el, 0, tryDelta);
+      t.shiftedY += tryDelta;
+      t.bb = getSvgRootBox(t.el, svgEl) || candBox;
+      break;
+     }
+    }
+   }
   }
 
   // 5) 给所有浮动标注加上纸面底色光晕（避免流线/箭头穿透文字笔画）
@@ -3052,7 +3406,33 @@ function mountStepboardWidget(blk, raw, { onCollectModel } = {}) {
   const prevBtn = hostEl.querySelector('[data-sb-prev]');
   const nextBtn = hostEl.querySelector('[data-sb-next]');
 
-  const sync = () => {
+  const ensureControlsVisible = (smooth = true, onlyNearBottom = false) => {
+   const controls = hostEl.querySelector('.kw-sb-controls');
+   const scrollBox = hostEl.closest('.messages-scroll');
+   if (!controls || !scrollBox) return;
+   if (onlyNearBottom) {
+    const distToBottom = scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight;
+    if (distToBottom > 200) return;
+   }
+   const pane = scrollBox.closest('.chat-pane');
+   const dock = pane?.querySelector('.composer-dock');
+   const composerH = dock ? Math.ceil(dock.offsetHeight) : 188;
+   const sbRect = scrollBox.getBoundingClientRect();
+   const ctrlRect = controls.getBoundingClientRect();
+   const cardRect = card ? card.getBoundingClientRect() : null;
+   const safeBottom = sbRect.bottom - composerH - 16;
+   if (ctrlRect.bottom > safeBottom && ctrlRect.top < sbRect.bottom + 140) {
+    const rawDelta = ctrlRect.bottom - safeBottom;
+    // 钳制向上滚动上限，确保白板卡片顶部与图面主体永远不被顶出聊天视口顶端
+    const maxSafeDelta = cardRect ? Math.max(0, cardRect.top - sbRect.top - 12) : rawDelta;
+    const safeDelta = Math.min(rawDelta, maxSafeDelta);
+    if (safeDelta > 2) {
+     scrollBox.scrollBy({ top: safeDelta, behavior: smooth ? 'smooth' : 'auto' });
+    }
+   }
+  };
+
+  const sync = (keepVisible = false) => {
    if (isStepped) {
     applyStepboardFrame(stage, curIdx);
     if (cap) cap.textContent = `步骤 ${curIdx + 1} / ${totalSteps}：${stepLabels[curIdx]}`;
@@ -3070,6 +3450,9 @@ function mountStepboardWidget(blk, raw, { onCollectModel } = {}) {
      b.classList.toggle('is-active', bi === curIdx);
      b.classList.toggle('is-done', bi < curIdx);
     });
+    if (keepVisible) {
+     requestAnimationFrame(() => ensureControlsVisible(true, false));
+    }
    }
   };
 
@@ -3083,17 +3466,18 @@ function mountStepboardWidget(blk, raw, { onCollectModel } = {}) {
     resolveStepboardLayout(svgEl);
     if (wasHiddenSlot) slot.classList.remove('kw-sb-frame-measuring');
    });
-   sync();
+   sync(false);
+   ensureControlsVisible(false, true);
   });
-  sync();
+  sync(false);
 
   prevBtn?.addEventListener('click', () => {
-   if (curIdx > 0) { curIdx -= 1; sync(); }
+   if (curIdx > 0) { curIdx -= 1; sync(true); }
   });
   nextBtn?.addEventListener('click', () => {
    if (curIdx < totalSteps - 1) curIdx += 1;
    else curIdx = 0;
-   sync();
+   sync(true);
   });
   stage?.addEventListener('click', () => {
    if (!isStepped) return;
@@ -3101,26 +3485,26 @@ function mountStepboardWidget(blk, raw, { onCollectModel } = {}) {
    if (selTxt) return; // 用户在拖选文字标黄时不触发翻页
    if (curIdx < totalSteps - 1) {
     curIdx += 1;
-    sync();
+    sync(true);
    }
   });
   card?.addEventListener('keydown', (e) => {
    if (!isStepped) return;
    if (e.key === 'ArrowRight' || e.key === ' ') {
-    if (curIdx < totalSteps - 1) { e.preventDefault(); curIdx += 1; sync(); }
+    if (curIdx < totalSteps - 1) { e.preventDefault(); curIdx += 1; sync(true); }
    } else if (e.key === 'ArrowLeft') {
-    if (curIdx > 0) { e.preventDefault(); curIdx -= 1; sync(); }
+    if (curIdx > 0) { e.preventDefault(); curIdx -= 1; sync(true); }
    }
   });
   hostEl.querySelectorAll('[data-sb-goto]').forEach((b) => {
    b.addEventListener('click', () => {
     curIdx = Number(b.dataset.sbGoto) || 0;
-    sync();
+    sync(true);
    });
   });
   hostEl.querySelector('[data-sb-all]')?.addEventListener('click', () => {
    curIdx = totalSteps - 1;
-   sync();
+   sync(true);
   });
   hostEl.querySelector('[data-sb-collect]')?.addEventListener('click', async (ev) => {
    const btn = ev.currentTarget;
@@ -3131,7 +3515,7 @@ function mountStepboardWidget(blk, raw, { onCollectModel } = {}) {
      alt: spec.alt || '',
      raw: `\`\`\`stepboard\n${String(raw || '').trim()}\n\`\`\``,
     });
-    btn.textContent = '已收进草稿 ✓';
+    btn.textContent = '已收进草稿';
    } catch {
     btn.disabled = false;
    }
@@ -3316,37 +3700,130 @@ function mountPlotWidget(blk, spec) {
   const n = Number(v);
   return Number.isFinite(n) ? n : fb;
  };
- const params = (spec.params || []).map((p) => {
-  const min = safeNum(p.min, 1);
-  const max = safeNum(p.max, 20);
-  const step = safeNum(p.step, 1) || 1;
-  const cur = safeNum(p.value, min);
-  return { ...p, min, max, step, cur };
- });
+ const normExpr = (raw) => {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  // 去掉前缀 y = / f(x) = 等写法，兼容模型常见别名
+  s = s.replace(/^[a-zA-Z]\s*\(\s*x\s*\)\s*=\s*/i, '').replace(/^y\s*=\s*/i, '');
+  s = s.replace(/Math\./g, '').replace(/√\s*\(([^)]+)\)/g, 'sqrt($1)').replace(/√\s*([a-zA-Z0-9_.]+)/g, 'sqrt($1)');
+  return s.trim();
+ };
+ const rawFuncs = (() => {
+  for (const cand of [spec.functions, spec.curves, spec.series, spec.lines]) {
+   if (Array.isArray(cand) && cand.length) return cand;
+   if (typeof cand === 'string' && cand.trim()) return [cand.trim()];
+   if (cand && typeof cand === 'object' && !Array.isArray(cand)) {
+    if (cand.fn || cand.expr || cand.formula || cand.equation || cand.y) return [cand];
+    const entries = Object.entries(cand)
+     .filter(([, v]) => typeof v === 'string' || (v && typeof v === 'object'))
+     .map(([k, v]) => (typeof v === 'string' ? { label: k, fn: v } : { label: v.label || k, ...v }));
+    if (entries.length) return entries;
+   }
+  }
+  if (typeof spec.fn === 'string' && spec.fn.trim()) return [{ label: spec.label || spec.fn, fn: spec.fn }];
+  if (typeof spec.expr === 'string' && spec.expr.trim()) return [{ label: spec.label || spec.expr, fn: spec.expr }];
+  return [];
+ })();
+ const rawX = spec.x || spec.x_range || spec.xRange || spec.domain || spec.xlim;
+ const rawY = spec.y || spec.y_range || spec.yRange || spec.range || spec.ylim;
+ const params = normalizePlotParams(spec.params);
+ const presets = normalizePlotPresets(spec.presets);
  const plotErrors = [];
- const compiled = (spec.functions || []).map((f) => {
-  const fn = compileMathExpr(f.fn || '0');
-  if (fn._error) plotErrors.push(`${f.label || f.fn || '函数'}: ${fn._error}`);
-  return {
-   label: f.label || f.fn,
-   evalFn: fn,
-  };
- });
+ const compiled = rawFuncs
+  .map((f) => {
+   const exprRaw = typeof f === 'string' ? f : (f.fn || f.expr || f.formula || f.equation || f.y || '');
+   const expr = normExpr(exprRaw);
+   if (!expr) return null;
+   const fn = compileMathExpr(expr);
+   if (fn._error) plotErrors.push(`${f.label || expr}: ${fn._error}`);
+   return {
+    label: (typeof f === 'object' && f.label) ? f.label : expr,
+    color: (typeof f === 'object' && f.color) ? String(f.color) : '',
+    domain: (typeof f === 'object' && Array.isArray(f.domain) && f.domain.length >= 2) ? f.domain : null,
+    evalFn: fn,
+   };
+  })
+  .filter(Boolean);
+
+ const rawFill = spec.fill_between || spec.fillBetween || spec.region || spec.shaded || null;
+ const fillCfg = (() => {
+  if (!rawFill) return null;
+  if (typeof rawFill === 'object') {
+   const fLow = rawFill.lower || rawFill.y1 || rawFill.from || (compiled[0]?.evalFn ? null : '');
+   const fHigh = rawFill.upper || rawFill.y2 || rawFill.to || '';
+   const evalLow = typeof fLow === 'string' && normExpr(fLow) ? compileMathExpr(normExpr(fLow)) : (compiled[0]?.evalFn || null);
+   const evalHigh = typeof fHigh === 'string' && normExpr(fHigh) ? compileMathExpr(normExpr(fHigh)) : (compiled[1]?.evalFn || null);
+   const dom = rawFill.x || rawFill.x_range || rawFill.domain || null;
+   if (evalLow && evalHigh) {
+    return {
+     evalLow,
+     evalHigh,
+     xmin: Array.isArray(dom) && dom.length >= 2 ? safeNum(dom[0], NaN) : NaN,
+     xmax: Array.isArray(dom) && dom.length >= 2 ? safeNum(dom[1], NaN) : NaN,
+    };
+   }
+  }
+  return null;
+ })();
+
+ if (!compiled.length) {
+  blk.innerHTML = `<div class="widget-card"><div class="widget-head"><span class="mono">∮ 交互函数图解 · ${esc(spec.title || '函数图像')}</span></div><div class="tiny" style="padding:10px 12px;color:var(--ink-2)">当前图解缺少可绘制的函数表达式（请确保提供 <code>functions[].fn</code>，例如 <code>x^2</code> 与 <code>sqrt(x)</code>）。</div></div>`;
+  return;
+ }
+
+ const fmtPlotNum = (v) => {
+  if (!Number.isFinite(v)) return '—';
+  const a = Math.abs(v);
+  if (a === 0) return '0';
+  if (a >= 100) return v.toFixed(1);
+  if (a >= 10) return v.toFixed(2);
+  return Number(v.toFixed(3)).toString();
+ };
+ const buildParamSummary = () => params.map((p) => `${p.name}=${fmtPlotNum(p.cur)}`).join(' · ');
+
  const errBanner = plotErrors.length
   ? `<div class="tiny" style="padding:6px 10px;margin-bottom:8px;border-radius:6px;background:var(--err-soft);color:var(--err)">函数表达式解析提示：${esc(plotErrors.join('；'))}</div>`
   : '';
- blk.innerHTML = `<div class="widget-card">
+ blk.innerHTML = `<div class="widget-card kw-plot-card">
   <div class="widget-head">
    <span class="mono">∮ 交互函数图解 · ${esc(spec.title || '函数图像')}</span>
-   <span class="tiny mono">${esc((spec.functions || []).map((f) => f.label || f.fn).join(' , '))}</span>
+   <span class="tiny mono">${esc(compiled.map((f) => f.label).join(' , '))}</span>
   </div>
   ${errBanner}
-  <canvas class="plot-canvas"></canvas>
+  <div class="plot-canvas-wrap">
+   <canvas class="plot-canvas"></canvas>
+   <div class="plot-hover-readout mono tiny hidden" data-plot-readout aria-live="polite"></div>
+  </div>
+  ${
+   params.length || presets.length
+    ? `<div class="plot-meta-bar">
+        ${
+         presets.length
+          ? `<div class="plot-presets" role="group" aria-label="参数对比预设">
+              ${presets
+               .map((pr, pi) => `<button type="button" class="btn sm ghost plot-preset-btn" data-plot-preset="${pi}">${esc(pr.label)}</button>`)
+               .join('')}
+             </div>`
+          : `<span class="tiny mono plot-param-summary" data-plot-summary>${esc(buildParamSummary())}</span>`
+        }
+        ${
+         params.length
+          ? `<button type="button" class="btn sm ghost plot-reset-btn" data-plot-reset="1" title="将全部参数恢复为初始值">重置参数</button>`
+          : ''
+        }
+       </div>`
+    : ''
+  }
+  ${
+   params.length && presets.length
+    ? `<div class="tiny mono plot-param-summary" data-plot-summary style="margin-bottom:4px">${esc(buildParamSummary())}</div>`
+    : ''
+  }
   <div class="plot-controls">
    ${params
     .map(
      (p, i) => `<div class="plot-param">
-     <span class="mono">${esc(p.name)} = <b class="pv">${esc(p.cur)}</b></span>
+     <span class="mono" title="${esc(p.label || p.name)}">${esc(p.name)} = <b class="pv">${esc(fmtPlotNum(p.cur))}</b>${p.unit ? ` ${esc(p.unit)}` : ''}</span>
      <input type="range" min="${esc(p.min)}" max="${esc(p.max)}" step="${esc(p.step)}" value="${esc(p.cur)}" data-pi="${i}">
      <span class="tiny mono">[${esc(p.min)}, ${esc(p.max)}]</span>
     </div>`
@@ -3355,9 +3832,35 @@ function mountPlotWidget(blk, spec) {
   </div>
  </div>`;
  const cv = blk.querySelector('canvas');
+ const readoutEl = blk.querySelector('[data-plot-readout]');
+ const summaryEl = blk.querySelector('[data-plot-summary]');
+ let hoverX = null;
+
+ const syncPresetActive = () => {
+  blk.querySelectorAll('[data-plot-preset]').forEach((btn) => {
+   const pr = presets[Number(btn.dataset.plotPreset)];
+   if (!pr) return;
+   const matched = Object.entries(pr.values || {}).every(([k, v]) => {
+    const pObj = params.find((x) => x.name === k);
+    return pObj ? Math.abs(pObj.cur - Number(v)) <= Math.max(1e-6, pObj.step * 0.25) : true;
+   });
+   btn.classList.toggle('is-active', matched);
+  });
+ };
+
+ const getBounds = () => {
+  let [xmin, xmax] = Array.isArray(rawX) && rawX.length >= 2 ? [safeNum(rawX[0], -Math.PI * 2), safeNum(rawX[1], Math.PI * 2)] : [-Math.PI * 2, Math.PI * 2];
+  let [ymin, ymax] = Array.isArray(rawY) && rawY.length >= 2 ? [safeNum(rawY[0], -1.8), safeNum(rawY[1], 1.8)] : [-1.8, 1.8];
+  if (xmin === xmax) { xmin -= 1; xmax += 1; }
+  if (ymin === ymax) { ymin -= 1; ymax += 1; }
+  if (xmin > xmax) [xmin, xmax] = [xmax, xmin];
+  if (ymin > ymax) [ymin, ymax] = [ymax, ymin];
+  return { xmin, xmax, ymin, ymax };
+ };
+
  const draw = () => {
   const w = cv.clientWidth || 520;
-  const h = 220;
+  const h = 230;
   const dpr = Math.min(devicePixelRatio || 1, 2);
   cv.width = Math.round(w * dpr);
   cv.height = Math.round(h * dpr);
@@ -3366,49 +3869,82 @@ function mountPlotWidget(blk, spec) {
   const cs = getComputedStyle(document.documentElement);
   const lineCol = cs.getPropertyValue('--line-2').trim() || '#ccc';
   const ink3 = cs.getPropertyValue('--ink-3').trim() || '#888';
+  const accentCol = cs.getPropertyValue('--accent').trim() || '#9A521E';
   const palette = [
-   cs.getPropertyValue('--accent').trim() || '#9A521E',
+   accentCol,
    cs.getPropertyValue('--ok').trim() || '#0F9D6E',
    cs.getPropertyValue('--warn').trim() || '#D9820B',
+   cs.getPropertyValue('--idea').trim() || '#6E42A8',
   ];
   ctx.clearRect(0, 0, w, h);
 
-  let [xmin, xmax] = Array.isArray(spec.x) && spec.x.length >= 2 ? [safeNum(spec.x[0], -Math.PI * 2), safeNum(spec.x[1], Math.PI * 2)] : [-Math.PI * 2, Math.PI * 2];
-  let [ymin, ymax] = Array.isArray(spec.y) && spec.y.length >= 2 ? [safeNum(spec.y[0], -1.8), safeNum(spec.y[1], 1.8)] : [-1.8, 1.8];
-  if (xmin === xmax) { xmin -= 1; xmax += 1; }
-  if (ymin === ymax) { ymin -= 1; ymax += 1; }
-  if (xmin > xmax) [xmin, xmax] = [xmax, xmin];
-  if (ymin > ymax) [ymin, ymax] = [ymax, ymin];
-  const sx = (x) => ((x - xmin) / (xmax - xmin)) * (w - 36) + 24;
-  const sy = (y) => h - 20 - ((y - ymin) / (ymax - ymin)) * (h - 34);
+  const { xmin, xmax, ymin, ymax } = getBounds();
+  const sx = (x) => ((x - xmin) / (xmax - xmin)) * (w - 40) + 28;
+  const sy = (y) => h - 22 - ((y - ymin) / (ymax - ymin)) * (h - 38);
 
   // 坐标轴
   ctx.strokeStyle = lineCol;
   ctx.lineWidth = 1;
-  const y0 = Math.max(14, Math.min(h - 20, sy(0)));
-  const x0 = Math.max(24, Math.min(w - 12, sx(0)));
+  const y0 = Math.max(14, Math.min(h - 22, sy(0)));
+  const x0 = Math.max(28, Math.min(w - 12, sx(0)));
   ctx.beginPath();
-  ctx.moveTo(24, y0); ctx.lineTo(w - 12, y0);
-  ctx.moveTo(x0, 12); ctx.lineTo(x0, h - 20);
+  ctx.moveTo(28, y0); ctx.lineTo(w - 12, y0);
+  ctx.moveTo(x0, 12); ctx.lineTo(x0, h - 22);
   ctx.stroke();
 
   const env = {};
   params.forEach((p) => { env[p.name] = p.cur; });
 
+  // 区域阴影填充（如二重积分夹出区域）
+  const activeFill = fillCfg || (compiled.length === 2 && /积分|区域|透镜|夹/.test(String(spec.title || '')) ? { evalLow: compiled[0].evalFn, evalHigh: compiled[1].evalFn, xmin: NaN, xmax: NaN } : null);
+  if (activeFill) {
+   const fMin = Number.isFinite(activeFill.xmin) ? Math.max(xmin, activeFill.xmin) : xmin;
+   const fMax = Number.isFinite(activeFill.xmax) ? Math.min(xmax, activeFill.xmax) : xmax;
+   const samples = Math.max(180, Math.round(w * 0.6));
+   const upperPts = [];
+   const lowerPts = [];
+   for (let i = 0; i <= samples; i++) {
+    const xv = fMin + (i / samples) * (fMax - fMin);
+    env.x = xv;
+    const y1 = activeFill.evalLow(env);
+    const y2 = activeFill.evalHigh(env);
+    if (Number.isFinite(y1) && Number.isFinite(y2)) {
+     upperPts.push([sx(xv), sy(Math.max(y1, y2))]);
+     lowerPts.push([sx(xv), sy(Math.min(y1, y2))]);
+    }
+   }
+   if (upperPts.length >= 2) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(upperPts[0][0], upperPts[0][1]);
+    for (let i = 1; i < upperPts.length; i++) ctx.lineTo(upperPts[i][0], upperPts[i][1]);
+    for (let i = lowerPts.length - 1; i >= 0; i--) ctx.lineTo(lowerPts[i][0], lowerPts[i][1]);
+    ctx.closePath();
+    ctx.fillStyle = accentCol;
+    ctx.globalAlpha = 0.22;
+    ctx.fill();
+    ctx.restore();
+   }
+  }
+
+  let totalValidPts = 0;
   compiled.forEach((fnObj, idx) => {
    ctx.beginPath();
    ctx.strokeStyle = palette[idx % palette.length];
-   ctx.lineWidth = 1.75;
+   ctx.lineWidth = 2;
+   const dMin = fnObj.domain ? Math.max(xmin, safeNum(fnObj.domain[0], xmin)) : xmin;
+   const dMax = fnObj.domain ? Math.min(xmax, safeNum(fnObj.domain[1], xmax)) : xmax;
    const samples = Math.max(240, Math.round(w * 0.8));
    let pen = false;
    for (let i = 0; i <= samples; i++) {
-    const xv = xmin + (i / samples) * (xmax - xmin);
+    const xv = dMin + (i / samples) * (dMax - dMin);
     env.x = xv;
     const yv = fnObj.evalFn(env);
     if (!Number.isFinite(yv) || Math.abs(yv) > (ymax - ymin) * 8) {
      pen = false;
      continue;
     }
+    totalValidPts += 1;
     const px = sx(xv), py = sy(yv);
     if (!pen) { ctx.moveTo(px, py); pen = true; }
     else ctx.lineTo(px, py);
@@ -3416,21 +3952,408 @@ function mountPlotWidget(blk, spec) {
    ctx.stroke();
   });
 
+  // 悬停十字辅助线、可选 markers 关键工作点与滑块联动实时特征点读数
+  const rawMarkers = Array.isArray(spec.markers) ? spec.markers : [];
+  const resolvedMarkers = [];
+  for (const mk of rawMarkers.slice(0, 6)) {
+   if (typeof mk === 'number' && Number.isFinite(mk)) {
+    resolvedMarkers.push({ x: mk, label: '', fnIdx: 0 });
+   } else if (mk && typeof mk === 'object') {
+    const mx = safeNum(mk.x, NaN);
+    if (Number.isFinite(mx)) {
+     resolvedMarkers.push({ x: mx, label: String(mk.label || '').trim().slice(0, 18), fnIdx: Number(mk.fn_index ?? mk.curve ?? 0) || 0 });
+    }
+   }
+  }
+  // 无显式 markers 且存在可调参数时，自动在参数值/区间中点绘制动态工作点标记
+  if (!resolvedMarkers.length && params.length && compiled.length) {
+   const paramInDomain = params.find((p) => Number.isFinite(p.cur) && p.cur > xmin && p.cur < xmax);
+   const autoX = paramInDomain ? paramInDomain.cur : (xmin + xmax) / 2;
+   if (Number.isFinite(autoX)) {
+    resolvedMarkers.push({ x: autoX, label: paramInDomain ? paramInDomain.name : '', fnIdx: 0, isAuto: true });
+   }
+  }
+
+  const markerReadouts = [];
+  resolvedMarkers.forEach((mk) => {
+   if (mk.x < xmin || mk.x > xmax) return;
+   const fnObj = compiled[mk.fnIdx] || compiled[0];
+   if (!fnObj) return;
+   env.x = mk.x;
+   const yv = fnObj.evalFn(env);
+   if (!Number.isFinite(yv)) return;
+   const px = sx(mk.x);
+   const py = sy(yv);
+   const col = palette[(mk.fnIdx || 0) % palette.length];
+   if (py >= 8 && py <= h - 18) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.fillStyle = cs.getPropertyValue('--bg-elev').trim() || '#fff';
+    ctx.arc(px, py, 5.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.fillStyle = col;
+    ctx.arc(px, py, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    const tagTxt = mk.label ? `${mk.label}: ${fmtPlotNum(yv)}` : `(${fmtPlotNum(mk.x)}, ${fmtPlotNum(yv)})`;
+    ctx.font = '10.5px JetBrains Mono, monospace';
+    ctx.fillStyle = col;
+    const tx = Math.min(w - 110, Math.max(32, px + 7));
+    const ty = py > 26 ? py - 7 : py + 15;
+    ctx.fillText(tagTxt, tx, ty);
+    ctx.restore();
+   }
+   const shortLbl = mk.label || (compiled.length > 1 ? String(fnObj.label || 'y').slice(0, 12) : 'y');
+   markerReadouts.push(`${shortLbl}(${fmtPlotNum(mk.x)})=${fmtPlotNum(yv)}`);
+  });
+
+  if (hoverX !== null && Number.isFinite(hoverX) && hoverX >= xmin && hoverX <= xmax) {
+   const hx = sx(hoverX);
+   ctx.save();
+   ctx.strokeStyle = ink3;
+   ctx.lineWidth = 1;
+   ctx.setLineDash([3, 3]);
+   ctx.beginPath();
+   ctx.moveTo(hx, 12);
+   ctx.lineTo(hx, h - 22);
+   ctx.stroke();
+   ctx.setLineDash([]);
+   const yTexts = [];
+   compiled.forEach((fnObj, idx) => {
+    const dMin = fnObj.domain ? Math.max(xmin, safeNum(fnObj.domain[0], xmin)) : xmin;
+    const dMax = fnObj.domain ? Math.min(xmax, safeNum(fnObj.domain[1], xmax)) : xmax;
+    if (hoverX < dMin || hoverX > dMax) return;
+    env.x = hoverX;
+    const yv = fnObj.evalFn(env);
+    if (!Number.isFinite(yv)) return;
+    const py = sy(yv);
+    const col = palette[idx % palette.length];
+    if (py >= 8 && py <= h - 18) {
+     ctx.beginPath();
+     ctx.fillStyle = col;
+     ctx.arc(hx, py, 3.6, 0, Math.PI * 2);
+     ctx.fill();
+    }
+    const shortLbl = compiled.length > 1 ? `${String(fnObj.label || `y${idx + 1}`).slice(0, 12)}=` : 'y=';
+    yTexts.push(`${shortLbl}${fmtPlotNum(yv)}`);
+   });
+   ctx.restore();
+   if (readoutEl) {
+    readoutEl.textContent = `x=${fmtPlotNum(hoverX)}${yTexts.length ? ` · ${yTexts.join(' · ')}` : ''}`;
+    readoutEl.classList.remove('hidden');
+   }
+  } else if (readoutEl) {
+   if (markerReadouts.length) {
+    readoutEl.textContent = markerReadouts.slice(0, 2).join(' · ');
+    readoutEl.classList.remove('hidden');
+   } else {
+    readoutEl.classList.add('hidden');
+   }
+  }
+
   ctx.fillStyle = ink3;
   ctx.font = '11px JetBrains Mono, monospace';
-  ctx.fillText(xmin.toFixed(1), 24, h - 5);
+  ctx.fillText(xmin.toFixed(1), 28, h - 5);
   ctx.fillText(xmax.toFixed(1), w - 38, h - 5);
+  ctx.fillText(ymax.toFixed(1), 4, 18);
+  ctx.fillText(ymin.toFixed(1), 4, h - 22);
+
+  if (totalValidPts < 2) {
+   ctx.fillStyle = ink3;
+   ctx.font = '12px sans-serif';
+   ctx.fillText('未能计算出有效曲线点（请检查函数表达式与坐标区间）', 36, Math.round(h / 2));
+  }
+ };
+
+ const syncSlidersFromParams = () => {
+  blk.querySelectorAll('input[type="range"]').forEach((inp) => {
+   const p = params[Number(inp.dataset.pi)];
+   if (!p) return;
+   inp.value = String(p.cur);
+   const pv = inp.parentElement?.querySelector('.pv');
+   if (pv) pv.textContent = fmtPlotNum(p.cur);
+  });
+  if (summaryEl) summaryEl.textContent = buildParamSummary();
+  syncPresetActive();
+  draw();
  };
 
  blk.querySelectorAll('input[type="range"]').forEach((inp) => {
   inp.oninput = () => {
    const p = params[Number(inp.dataset.pi)];
+   if (!p) return;
    p.cur = Number(inp.value);
-   inp.parentElement.querySelector('.pv').textContent = p.cur;
+   const pv = inp.parentElement?.querySelector('.pv');
+   if (pv) pv.textContent = fmtPlotNum(p.cur);
+   if (summaryEl) summaryEl.textContent = buildParamSummary();
+   syncPresetActive();
    draw();
   };
  });
+
+ blk.querySelector('[data-plot-reset]')?.addEventListener('click', () => {
+  params.forEach((p) => { p.cur = p.initVal; });
+  syncSlidersFromParams();
+ });
+
+ blk.querySelectorAll('[data-plot-preset]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+   const pr = presets[Number(btn.dataset.plotPreset)];
+   if (!pr) return;
+   Object.entries(pr.values || {}).forEach(([k, v]) => {
+    const pObj = params.find((x) => x.name === k);
+    const num = Number(v);
+    if (pObj && Number.isFinite(num)) {
+     pObj.cur = Math.max(pObj.min, Math.min(pObj.max, num));
+    }
+   });
+   syncSlidersFromParams();
+  });
+ });
+
+ const updateHoverFromPointer = (ev) => {
+  const rect = cv.getBoundingClientRect();
+  const px = ev.clientX - rect.left;
+  const w = rect.width || cv.clientWidth || 520;
+  if (px < 28 || px > w - 12) {
+   if (hoverX !== null) {
+    hoverX = null;
+    draw();
+   }
+   return;
+  }
+  const { xmin, xmax } = getBounds();
+  hoverX = xmin + ((px - 28) / Math.max(1, w - 40)) * (xmax - xmin);
+  draw();
+ };
+ cv?.addEventListener('pointerdown', (ev) => {
+  updateHoverFromPointer(ev);
+ });
+ cv?.addEventListener('pointermove', (ev) => {
+  if (ev.pointerType === 'touch' && ev.buttons === 0) return;
+  updateHoverFromPointer(ev);
+ });
+ cv?.addEventListener('pointerup', (ev) => {
+  if (ev.pointerType === 'touch' && hoverX !== null) {
+   hoverX = null;
+   draw();
+  }
+ });
+ cv?.addEventListener('pointerleave', () => {
+  if (hoverX !== null) {
+   hoverX = null;
+   draw();
+  }
+ });
+
+ syncPresetActive();
  requestAnimationFrame(draw);
+}
+
+const _VISUAL_CACHE_URL_RE = /^\/api\/media\/visual-cache\/[a-f0-9]{16,64}$/;
+
+export function normalizePlotParams(rawParams) {
+ const safePlotNum = (v, fb) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fb;
+ };
+ const buildOne = (name, cfg) => {
+  const cleanName = String(name || '').trim();
+  if (!cleanName) return null;
+  if (typeof cfg === 'number' || (typeof cfg === 'string' && cfg.trim() !== '' && Number.isFinite(Number(cfg)))) {
+   const cur = Number(cfg);
+   const span = Math.max(Math.abs(cur) * 2, 5);
+   const min = cur >= 0 ? 0 : Number((cur - span).toFixed(3));
+   const max = cur >= 0 ? Number(Math.max(cur * 2, 10).toFixed(3)) : Number((cur + span).toFixed(3));
+   const step = Number.isInteger(cur) && max - min >= 5 ? 0.5 : 0.1;
+   return { name: cleanName, label: '', unit: '', min, max, step, cur, initVal: cur };
+  }
+  if (!cfg || typeof cfg !== 'object') return null;
+  const rawCur = cfg.value ?? cfg.default ?? cfg.init ?? cfg.val ?? cfg.initial;
+  let min = safePlotNum(cfg.min ?? cfg.low ?? cfg.from, Number.isFinite(Number(rawCur)) ? Math.min(0, Number(rawCur)) : 1);
+  let max = safePlotNum(cfg.max ?? cfg.high ?? cfg.to, Math.max(min + 10, 20));
+  if (min > max) [min, max] = [max, min];
+  if (min === max) max = min + 1;
+  const cur = safePlotNum(rawCur, min);
+  if (cur < min) min = cur;
+  if (cur > max) max = cur;
+  const autoStep = Number(((max - min) / 40).toPrecision(2)) || 0.1;
+  const step = Math.abs(safePlotNum(cfg.step, autoStep)) || autoStep || 0.1;
+  return {
+   ...cfg,
+   name: cleanName,
+   label: cfg.label ? String(cfg.label).trim() : '',
+   unit: cfg.unit ? String(cfg.unit).trim() : '',
+   min,
+   max,
+   step,
+   cur,
+   initVal: cur,
+  };
+ };
+ if (Array.isArray(rawParams)) {
+  return rawParams
+   .map((p, idx) => {
+    if (!p || typeof p !== 'object') return null;
+    const nm = p.name || p.id || p.key || p.symbol || `p${idx + 1}`;
+    return buildOne(nm, p);
+   })
+   .filter(Boolean);
+ }
+ if (rawParams && typeof rawParams === 'object') {
+  return Object.entries(rawParams)
+   .map(([k, cfg]) => buildOne(cfg && typeof cfg === 'object' ? (cfg.name || cfg.id || k) : k, cfg))
+   .filter(Boolean);
+ }
+ return [];
+}
+
+export function normalizePlotPresets(rawPresets) {
+ const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+ if (Array.isArray(rawPresets)) {
+  return rawPresets
+   .map((pr) => {
+    if (!isPlainObj(pr)) return null;
+    const lbl = String(pr.label || pr.name || pr.title || '').trim().slice(0, 28);
+    const vals = isPlainObj(pr.values) ? pr.values : isPlainObj(pr.params) ? pr.params : isPlainObj(pr.args) ? pr.args : null;
+    if (!lbl || !vals) return null;
+    return { label: lbl, values: vals };
+   })
+   .filter(Boolean)
+   .slice(0, 6);
+ }
+ if (isPlainObj(rawPresets)) {
+  return Object.entries(rawPresets)
+   .map(([k, v]) => {
+    if (!isPlainObj(v)) return null;
+    const nested = isPlainObj(v.values) ? v.values : isPlainObj(v.params) ? v.params : isPlainObj(v.args) ? v.args : null;
+    const lbl = String((nested && (v.label || v.name || v.title)) || k).trim().slice(0, 28);
+    const vals = nested || v;
+    if (!lbl || !Object.keys(vals).length) return null;
+    return { label: lbl, values: vals };
+   })
+   .filter(Boolean)
+   .slice(0, 6);
+ }
+ return [];
+}
+
+export function isValidVisualCacheUrl(raw) {
+ return _VISUAL_CACHE_URL_RE.test(String(raw || '').trim());
+}
+
+function mountFigureWidget(blk, data = {}, { onInsertFigureToNote } = {}) {
+ const rawUrl = String(data?.url || '').trim();
+ const title = String(data?.title || '事例示意图').trim();
+ const caption = String(data?.caption || '').trim();
+ const source = String(data?.source || '公开科普图库').trim();
+ const concept = String(data?.concept || '').trim();
+ const safeSrcUrl = safeHttpUrl(data?.source_url || '');
+ const hasHttpsSource = Boolean(safeSrcUrl && safeSrcUrl.startsWith('https://'));
+
+ if (!isValidVisualCacheUrl(rawUrl)) {
+  blk.innerHTML = `<div class="widget-card kw-figure-card is-blocked">
+   <div class="widget-head">
+    <span class="kw-figure-head-title">${ICONS.image}<span>${esc(title)}</span></span>
+    ${concept ? `<span class="chip">${esc(concept)}</span>` : ''}
+   </div>
+   <div class="tiny kw-figure-fallback">图片地址未通过本地安全校验，已拦截外部直链加载（请使用本机缓存事例图或改用函数/白板图解）。</div>
+  </div>`;
+  return;
+ }
+
+ const resolvedUrl = apiUrl(rawUrl);
+ const sourceLinkHtml = hasHttpsSource
+  ? `<a class="kw-figure-src-link" href="${esc(safeHttpUrl(data.source_url))}" target="_blank" rel="noopener noreferrer">${esc(source)} ↗</a>`
+  : `<span class="tiny">${esc(source)}</span>`;
+
+ blk.innerHTML = `<div class="widget-card kw-figure-card">
+  <div class="widget-head">
+   <div class="kw-figure-head-main">
+    <span class="kw-figure-head-title">${ICONS.image}<span>${esc(title)}</span></span>
+    ${concept ? `<span class="chip">${esc(concept)}</span>` : ''}
+   </div>
+   <div class="kw-figure-head-acts">
+    <button type="button" class="btn sm ghost" data-fig-zoom="1" title="点击放大查看高清原图">${ICONS.expandWin}<span>放大</span></button>
+    ${onInsertFigureToNote ? `<button type="button" class="btn sm ghost" data-fig-insert="1" title="将这张事例图与图注插入笔记">${ICONS.filePlus}<span>插入笔记</span></button>` : ''}
+   </div>
+  </div>
+  <div class="kw-figure-stage is-loading" data-fig-stage>
+   <img class="kw-figure-img" src="${esc(resolvedUrl)}" alt="${esc(title)}" loading="lazy" decoding="async">
+   <div class="tiny kw-figure-fallback hidden" data-fig-err>本机事例图缓存暂不可用，可重新检索或改用白板图解。</div>
+  </div>
+  <div class="kw-figure-foot">
+   ${caption ? `<div class="kw-figure-caption">${renderInlineMath(caption)}</div>` : ''}
+   <div class="kw-figure-meta">
+    <span class="tiny">来源与许可：</span>
+    ${sourceLinkHtml}
+   </div>
+  </div>
+ </div>`;
+
+ const stage = blk.querySelector('[data-fig-stage]');
+ const img = blk.querySelector('.kw-figure-img');
+ const errEl = blk.querySelector('[data-fig-err]');
+
+ const openLightbox = () => {
+  openModal({
+   title,
+   width: 820,
+   bodyHTML: `
+    <div class="kw-figure-lightbox">
+     <img src="${esc(resolvedUrl)}" alt="${esc(title)}">
+     ${caption ? `<div class="kw-figure-caption" style="margin-top:10px">${renderInlineMath(caption)}</div>` : ''}
+     <div class="kw-figure-meta" style="margin-top:6px"><span class="tiny">来源与许可：</span>${sourceLinkHtml}</div>
+    </div>`,
+   footHTML: `
+    ${onInsertFigureToNote ? `<button type="button" class="btn sm" id="btnFigLbInsert">插入笔记</button>` : ''}
+    <button type="button" class="btn sm primary" id="btnFigLbClose">关闭</button>`,
+   onMount: (mRoot, close) => {
+    mRoot.querySelector('#btnFigLbClose')?.addEventListener('click', close);
+    mRoot.querySelector('#btnFigLbInsert')?.addEventListener('click', () => {
+     close();
+     onInsertFigureToNote?.({
+      url: rawUrl,
+      resolvedUrl,
+      title,
+      caption,
+      source,
+      source_url: hasHttpsSource ? safeSrcUrl : '',
+      concept,
+     });
+    });
+   },
+  });
+ };
+
+ if (img) {
+  const onLoaded = () => stage?.classList.remove('is-loading');
+  const onFailed = () => {
+   stage?.classList.remove('is-loading');
+   img.classList.add('hidden');
+   errEl?.classList.remove('hidden');
+  };
+  if (img.complete) {
+   if (img.naturalWidth > 0) onLoaded();
+   else onFailed();
+  } else {
+   img.addEventListener('load', onLoaded, { once: true });
+   img.addEventListener('error', onFailed, { once: true });
+  }
+  img.addEventListener('click', openLightbox);
+ }
+ blk.querySelector('[data-fig-zoom]')?.addEventListener('click', openLightbox);
+ blk.querySelector('[data-fig-insert]')?.addEventListener('click', () => {
+  onInsertFigureToNote?.({
+   url: rawUrl,
+   resolvedUrl,
+   title,
+   caption,
+   source,
+   source_url: hasHttpsSource ? safeSrcUrl : '',
+   concept,
+  });
+ });
 }
 
 // 全局事件委托：任何视图（对话、笔记、题目解析、弹窗、同步文件）中的代码块与文件卡片均可一键复制，绝不复制题目标准答案本身

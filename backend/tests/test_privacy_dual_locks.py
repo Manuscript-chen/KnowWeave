@@ -192,6 +192,8 @@ def test_vault_isolation_blocks_private_and_conflict_across_all_paths(client, mo
     monkeypatch.setattr(registry.LLM, "embed", _fake_real_embed)
     sem_pub_real = asyncio.run(store.semantic_search("ORDINARY_FOURIER_ALPHA", k=5))
     assert any(h["path"] == "数学/傅里叶投影.md" for h in sem_pub_real)
+    # 搜索本身非阻塞仅入队待补算；执行受控补算后仅普通笔记入库，隔离目录严格禁止入库
+    asyncio.run(kb.process_embed_backfill(limit=20))
     emb_paths = {r["path"] for r in db.q("SELECT path FROM note_embeddings")}
     assert "数学/傅里叶投影.md" in emb_paths
     assert "_private/绝密日记.md" not in emb_paths

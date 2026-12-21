@@ -350,14 +350,14 @@ def test_slice2_zero_business_important_and_layer_cascade_integrity():
                 vsc_btn_ratio = _wcag_contrast_rgb(_parse_rgb(desk["vscBg"]), _parse_rgb(desk["vscFg"]))
                 assert vsc_btn_ratio >= 7.0, f"VS Code IDE button contrast regressed: {desk} ({vsc_btn_ratio:.2f}:1)"
 
-                # Mobile viewport (390x844) cascade checks without !important
+                # Mobile viewport (390x844) cascade checks without !important (Scheme 2: #mainNav visible in shared mobile drawer)
                 page.set_viewport_size({"width": 390, "height": 844})
                 page.wait_for_timeout(150)
                 mob = page.evaluate(
                     """() => {
                         const navDisp = getComputedStyle(document.getElementById('mainNav')).display;
-                        const divider = document.querySelector('.kw-sb-divider.hide-on-mobile');
-                        const hideMobDisp = divider ? getComputedStyle(divider).display : 'missing';
+                        const hideEl = document.querySelector('.hide-on-mobile');
+                        const hideMobDisp = hideEl ? getComputedStyle(hideEl).display : 'missing';
                         const btn = document.createElement('button');
                         btn.className = 'btn';
                         btn.textContent = 'Tap';
@@ -367,7 +367,7 @@ def test_slice2_zero_business_important_and_layer_cascade_integrity():
                         return { navDisp, hideMobDisp, btnMinH };
                     }"""
                 )
-                assert mob["navDisp"] == "none", f"Mobile drawer #mainNav must remain hidden: {mob}"
+                assert mob["navDisp"] in ("grid", "flex", "block"), f"Mobile drawer #mainNav must be visible in Scheme 2: {mob}"
                 assert mob["hideMobDisp"] == "none", f".hide-on-mobile must remain hidden on mobile: {mob}"
                 assert mob["btnMinH"] >= 38.0, f"Mobile .btn min-height regressed: {mob}"
 
@@ -775,6 +775,24 @@ def test_slice5_four_viewports_seven_destinations_zero_overflow_zero_blur_zero_c
                         page.click("#btnObSkip")
                         page.wait_for_selector("#modalRoot.hidden", state="attached", timeout=5000)
 
+                    if is_mob:
+                        # Scheme 2 default: floating ball hidden & pointer-events:none so bottom taps are never blocked
+                        ball_ok = page.evaluate(
+                            """([vw, vh]) => {
+                                const root = document.querySelector('.spiro-float-root');
+                                const hit = document.getElementById('spiroCoreHit');
+                                const rcs = root ? getComputedStyle(root) : null;
+                                const hcs = hit ? getComputedStyle(hit) : null;
+                                const corner = document.elementFromPoint(Math.max(8, vw - 36), Math.max(8, vh - 36));
+                                return {
+                                    hidden: !root || root.classList.contains('is-hidden') || rcs.visibility === 'hidden' || rcs.pointerEvents === 'none' || !hit || hcs.visibility === 'hidden',
+                                    blocksCorner: Boolean(corner && (corner.id === 'spiroCoreHit' || corner.closest?.('.spiro-float-root'))),
+                                };
+                            }""",
+                            [vw, vh],
+                        )
+                        assert ball_ok["hidden"] and not ball_ok["blocksCorner"], f"[{vw}x{vh}] Default mobile floating ball should be hidden/non-blocking: {ball_ok}"
+
                     for dest in destinations:
                         if not is_mob:
                             # If Studio overlay is open from prior step, close it first
@@ -783,14 +801,24 @@ def test_slice5_four_viewports_seven_destinations_zero_overflow_zero_blur_zero_c
                                 page.wait_for_timeout(120)
                             page.click(f'#mainNav button[data-view="{dest}"]')
                         else:
-                            # Navigate via real mobile function ball so all 7 destinations (including chat vs daily!) truly switch
-                            dial_id = "nav_dialogue" if dest == "chat" else f"nav_{dest}"
-                            page.wait_for_selector("#spiroCoreHit", state="visible", timeout=6000)
-                            page.click("#spiroCoreHit")
-                            dial_sel = f'.spiro-dial-item[data-dial-id="{dial_id}"]'
-                            page.wait_for_selector(dial_sel, state="visible", timeout=6000)
-                            page.click(dial_sel)
-                        page.wait_for_timeout(360)
+                            # Target ONLY the currently active view/layer's ≡ menu button (avoids picking an inactive layer's button)
+                            active_menu_sel = (
+                                "#view-chat.active #homeDailyLayer.active .kw-mob-menu-btn, "
+                                "#view-chat.active #homeChatLayer.active .kw-mob-menu-btn, "
+                                "#view-notes.active .kw-mob-menu-btn, "
+                                "#view-graph.active .kw-mob-menu-btn, "
+                                "#view-learn.active .kw-mob-menu-btn, "
+                                "#view-media.active .kw-mob-menu-btn, "
+                                "#view-studio.active .kw-mob-menu-btn"
+                            )
+                            menu_btn = page.locator(active_menu_sel).locator("visible=true").first
+                            menu_btn.wait_for(state="visible", timeout=6000)
+                            menu_btn.click()
+                            page.wait_for_selector("#sidebar.mob-open", state="visible", timeout=6000)
+                            nav_sel = f'#sidebar.mob-open #mainNav button[data-view="{dest}"]'
+                            page.wait_for_selector(nav_sel, state="visible", timeout=6000)
+                            page.click(nav_sel)
+                        page.wait_for_timeout(480)
 
                         # Confirm the exact requested destination actually rendered active!
                         active_ok = page.evaluate(

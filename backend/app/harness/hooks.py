@@ -117,17 +117,86 @@ async def _log(ctx: HookContext, conf: dict):
     return []
 
 
+_MEM_BATCH_THRESHOLD = 4
+_LOW_VALUE_ACK_RE = re.compile(
+    r"^(?:继续|好的|明白|收到|嗯|哦|谢谢|感谢|下一步|接着讲|再举个例子|再来一题|再出一题|"
+    r"算完了|帮我核对|好的谢谢|懂了谢谢|可以|行|没问题|ok|okay|thanks|thank\s+you|continue|next|got\s+it|yes|no)[!！。.,，?？\s]*$",
+    re.I,
+)
+_IMMEDIATE_MEMORY_SIGNAL_RE = re.compile(
+    r"目标|考研|改考|不考|放弃|计划|每天|学段|大一|大二|大三|大四|研一|高中|初中|专业|方向|"
+    r"偏好|习惯|以后|总是|经常|擅长|薄弱|卡住|卡在|不懂|没懂|搞懂|听懂|懂了|掌握|学会|记不住|"
+    r"混淆|错以为|误以为|误区|我以为|原来如此|"
+    r"第[一二三四五六七八九十\d]+步.*(?:懂|明白|会|卡|错)|"
+    r"prefer|goal|exam|stuck|mastered|confused|i\s+thought",
+    re.I,
+)
+
+
+async def flush_pending_memory_buffer(session_id: str) -> int:
+    """将暂存在 session.meta['mem_pending_buffer'] 中的普通问答轮次合批抽取为 1 次 mem_triples 调用并清空缓冲。"""
+    from .. import config as _cfg
+    from . import sessions as _sessions
+    from ..memory.base import LearningEvent
+    from ..memory import strategies
+    from .seed import settings
+
+    sess = _sessions.get_session(session_id)
+    if not sess:
+        return 0
+    meta = dict(sess.get("meta") or {})
+    is_incog = bool(meta.get("incognito"))
+    ref_mem = bool(_cfg.get_teaching_style_prefs().get("reference_saved_memories", True))
+    buf = [x for x in (meta.get("mem_pending_buffer") or []) if isinstance(x, dict) and str(x.get("user") or "").strip()]
+    if is_incog or not ref_mem:
+        if buf:
+            try:
+                _sessions.update_session(session_id, {"meta": {"mem_pending_buffer": []}})
+            except Exception:  # noqa: BLE001
+                log.debug("Failed clearing mem_pending_buffer for disabled/incognito session %s", session_id, exc_info=True)
+        return 0
+    if not buf:
+        return 0
+    # 先清空缓冲再异步抽取，避免并发重复抽
+    try:
+        _sessions.update_session(session_id, {"meta": {"mem_pending_buffer": []}})
+    except Exception:  # noqa: BLE001
+        log.debug("Failed clearing mem_pending_buffer for session %s", session_id, exc_info=True)
+
+    sid = (sess.get("memory_strategy") or settings().get("default_memory", "v6")).lower()
+    strat = strategies.get_strategy(sid)
+    lines = [f"{idx + 1}. {str(it.get('user') or '').strip()}" for idx, it in enumerate(buf)]
+    ctxs = [str(it.get("context_brief") or "").strip() for it in buf if str(it.get("context_brief") or "").strip()]
+    combined_user = "\n".join(lines)
+    ev_data = {"context": ctxs[-1], "batched": True, "batch_size": len(buf)} if ctxs else {"batched": True, "batch_size": len(buf)}
+    await strat.ingest(LearningEvent("message", session_id=session_id, role="user", content=combined_user, data=ev_data))
+    try:
+        from . import context as _ctxeng
+        _ctxeng.invalidate(session_id)
+    except Exception:  # noqa: BLE001
+        log.debug("Failed invalidating context cache after memory batch flush", exc_info=True)
+    return len(buf)
+
+
 @action("memory_ingest", "把本轮对话写入当前记忆策略")
 async def _memory_ingest(ctx: HookContext, conf: dict):
+    from .. import config as _cfg
+
+    if bool(((ctx.session or {}).get("meta") or {}).get("incognito")):
+        return []
+    if not bool(_cfg.get_teaching_style_prefs().get("reference_saved_memories", True)):
+        return []
     try:
         from ..memory.base import LearningEvent
-        from ..memory import strategies
+        from ..memory import filters as _mem_filters, strategies
+        from . import sessions as _sessions
         from .seed import settings
     except ImportError:
         return []
     sid = (ctx.session.get("memory_strategy") or settings().get("default_memory", "v6")).lower()
     strat = strategies.get_strategy(sid)
     try:
+        ingested_now = False
         if ctx.user_text:
             prev_ctx = ""
             try:
@@ -150,22 +219,79 @@ async def _memory_ingest(ctx: HookContext, conf: dict):
                 log.debug("Failed loading previous assistant context for memory_ingest", exc_info=True)
                 prev_ctx = ""
             ev_data = {"context": prev_ctx} if prev_ctx else {}
-            await strat.ingest(LearningEvent("message", session_id=ctx.session["id"], role="user", content=ctx.user_text, data=ev_data))
-        if ctx.answer:
+
+            if sid == "v6":
+                u_clean = str(ctx.user_text or "").strip()
+                # 三层门控（仅 v6 对话钩子生效，直调 V6Hybrid.ingest 与非消息事件保持即时抽取）：
+                # Layer 0：纯确认/寒暄短句直接 0 调用跳过；
+                # Layer 1：含考纲/目标/偏好/卡点/突破高信号词 → 当轮即时抽取；
+                # Layer 2：普通学科问答 → 暂存 session.meta['mem_pending_buffer']，满 4 轮或 session_end 合批抽 1 次。
+                is_high_signal = bool(_IMMEDIATE_MEMORY_SIGNAL_RE.search(u_clean))
+                is_low_ack = (
+                    (not u_clean)
+                    or bool(_LOW_VALUE_ACK_RE.match(u_clean))
+                    or _mem_filters._is_noisy_memory_text(u_clean)
+                    or (len(u_clean) < 12 and not is_high_signal)
+                )
+                if is_low_ack and not is_high_signal:
+                    pass
+                elif is_high_signal:
+                    await strat.ingest(LearningEvent("message", session_id=ctx.session["id"], role="user", content=ctx.user_text, data=ev_data))
+                    ingested_now = True
+                else:
+                    cur_s = _sessions.get_session(ctx.session["id"]) or ctx.session
+                    cur_buf = [
+                        x for x in ((cur_s.get("meta") or {}).get("mem_pending_buffer") or [])
+                        if isinstance(x, dict) and str(x.get("user") or "").strip()
+                    ]
+                    cur_buf.append({"user": u_clean[:260], "context_brief": prev_ctx[:180]})
+                    _sessions.update_session(ctx.session["id"], {"meta": {"mem_pending_buffer": cur_buf[-8:]}})
+                    if len(cur_buf) >= _MEM_BATCH_THRESHOLD:
+                        await flush_pending_memory_buffer(ctx.session["id"])
+                        ingested_now = True
+            else:
+                await strat.ingest(LearningEvent("message", session_id=ctx.session["id"], role="user", content=ctx.user_text, data=ev_data))
+                ingested_now = True
+
+        if ctx.answer and sid != "v6":
             await strat.ingest(LearningEvent("message", session_id=ctx.session["id"], role="assistant", content=ctx.answer[:2000]))
-        # 记忆写入后失效该会话本地上下文缓存，避免下轮继续读到旧记忆
+            ingested_now = True
+
+        # 仅在实际写入记忆时失效本地上下文缓存，避免无写入轮次误清缓存
+        if ingested_now:
+            try:
+                from . import context as _ctxeng
+                _ctxeng.invalidate(ctx.session["id"])
+            except Exception:  # noqa: BLE001
+                log.debug("Failed invalidating context cache after memory_ingest", exc_info=True)
+
+        # 精确水位触发自动整理（彻底杜绝 13→13 死循环与每轮空转）：
+        # - v6：仅 episode >= 18 或 活跃 triple > 160 或 距上次自动整理新增 >= 25 且 episode >= 15 时触发；
+        # - 实验室策略 v1-v5：总数 >= 30 且距上次自动整理新增 >= 16 时触发。
         try:
-            from . import context as _ctxeng
-            _ctxeng.invalidate(ctx.session["id"])
+            if sid == "v6":
+                ep_row = db.q1("SELECT COUNT(*) AS n FROM memory_items WHERE strategy='v6' AND kind='episode'")
+                tr_row = db.q1("SELECT COUNT(*) AS n FROM memory_items WHERE strategy='v6' AND kind='triple' AND valid_to IS NULL")
+                tot_row = db.q1("SELECT COUNT(*) AS n FROM memory_items WHERE strategy='v6'")
+                ep_cnt = int((ep_row or {}).get("n") or 0)
+                tr_cnt = int((tr_row or {}).get("n") or 0)
+                tot_cnt = int((tot_row or {}).get("n") or 0)
+                last_tot = int(db.get_setting("v6_last_consolidate_total") or 0)
+                if ep_cnt >= 18 or tr_cnt > 160 or (tot_cnt - last_tot >= 25 and ep_cnt >= 15):
+                    await strat.consolidate()
+                    after_tot = int((db.q1("SELECT COUNT(*) AS n FROM memory_items WHERE strategy='v6'") or {}).get("n") or 0)
+                    db.set_setting("v6_last_consolidate_total", after_tot)
+            elif sid != "v0":
+                tot_row = db.q1("SELECT COUNT(*) AS n FROM memory_items WHERE strategy=?", (sid,))
+                tot_cnt = int((tot_row or {}).get("n") or 0)
+                last_key = f"{sid}_last_consolidate_total"
+                last_tot = int(db.get_setting(last_key) or 0)
+                if tot_cnt >= 30 and (tot_cnt - last_tot) >= 16:
+                    await strat.consolidate()
+                    after_tot = int((db.q1("SELECT COUNT(*) AS n FROM memory_items WHERE strategy=?", (sid,)) or {}).get("n") or 0)
+                    db.set_setting(last_key, after_tot)
         except Exception:  # noqa: BLE001
-            pass
-        # 水位触发自动整理：条目超过阈值时在后台整理，防止记忆无限膨胀
-        try:
-            cnt_row = db.q1("SELECT COUNT(*) AS n FROM memory_items WHERE strategy=?", (sid,))
-            if cnt_row and int(cnt_row["n"] or 0) >= 24:
-                await strat.consolidate()
-        except Exception:  # noqa: BLE001
-            pass
+            log.debug("Auto-consolidate check skipped for strategy %s", sid, exc_info=True)
         return []
     except Exception as e:  # noqa: BLE001
         err_name = type(e).__name__
@@ -191,6 +317,8 @@ async def _memory_ingest(ctx: HookContext, conf: dict):
 
 @action("auto_title", "首轮对话后自动生成会话标题")
 async def _auto_title(ctx: HookContext, conf: dict):
+    if bool(((ctx.session or {}).get("meta") or {}).get("incognito")):
+        return []
     from .seed import settings as _hsettings
     hs = _hsettings()
     sess_set = (ctx.session.get("settings") or {}) if isinstance(ctx.session, dict) else {}
@@ -226,6 +354,8 @@ async def _auto_title(ctx: HookContext, conf: dict):
 
 @action("guard_terms", "导师模式：检测超出最近发展区的未学术语并放入停车场")
 async def _guard_terms(ctx: HookContext, conf: dict):
+    if bool(((ctx.session or {}).get("meta") or {}).get("incognito")):
+        return []
     if ctx.session.get("mode") != "tutor" or not ctx.answer:
         return []
     try:

@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>知络 KnowWeave · 项目架构可视化与源码闯关学习站</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部栏：品牌标识 + 4 大板块切换 + 进度与主题控制 -->
+    <header class="topbar" role="banner">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <path d="M12 3v18"></path>
+              <path d="M3 12h18"></path>
+              <circle cx="12" cy="12" r="3.5"></circle>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">知络 KnowWeave</span>
+            <span class="brand-sub">零基础项目架构可视化与源码闯关学习站</span>
+          </div>
+        </div>
+
+        <nav class="primary-tabs" role="tablist" aria-label="学习站核心板块">
+          <button type="button" class="tab-btn active" role="tab" id="tab-btn-structure" aria-selected="true" aria-controls="panel-structure" data-tab="structure">
+            <span class="tab-idx">01</span>
+            <span class="tab-label">建库与目录</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" id="tab-btn-architecture" aria-selected="false" aria-controls="panel-architecture" data-tab="architecture">
+            <span class="tab-idx">02</span>
+            <span class="tab-label">三层架构图</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" id="tab-btn-challenges" aria-selected="false" aria-controls="panel-challenges" data-tab="challenges">
+            <span class="tab-idx">03</span>
+            <span class="tab-label">源码闯关</span>
+            <span class="tab-count" id="navChallengeBadge">0/12</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" id="tab-btn-glossary" aria-selected="false" aria-controls="panel-glossary" data-tab="glossary">
+            <span class="tab-idx">04</span>
+            <span class="tab-label">名词速查卡</span>
+          </button>
+        </nav>
+
+        <div class="topbar-actions">
+          <div class="progress-pill" title="你在源码闯关题库中已标记看懂的关卡数">
+            <span class="status-dot" id="progressDot"></span>
+            <span class="mono-num" id="globalProgressText">已通关 0 / 12</span>
+          </div>
+          <button type="button" class="icon-btn" id="themeToggleBtn" aria-label="切换浅色或深色主题" title="切换浅色 / 深色纸墨皮肤">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+            <span id="themeToggleLabel">纸墨浅色</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 简明引导条 -->
+    <div class="offline-strip">
+      <div class="offline-strip-inner">
+        <span class="offline-badge">100% 本地离线</span>
+        <span class="offline-note">本页所有目录、路径、源码片段与行号均直接取自当前 KnowWeave 仓库，正文带虚线底纹的技术名词支持悬停或点击即时查看大白话解释。</span>
+      </div>
+    </div>
+
+    <!-- 主内容舞台 -->
+    <main class="stage" id="mainStage">
+      <!-- ==================== 板块 1：项目从 0 建库与目录分区原理 ==================== -->
+      <section class="tab-panel active" id="panel-structure" role="tabpanel" aria-labelledby="tab-btn-structure" data-panel="structure">
+        <div class="section-hero">
+          <div class="hero-kicker">SECTION 01 · 从 0 认识一个真实软件仓库</div>
+          <h1>为什么软件项目刚建库，就要分成这么多文件夹？</h1>
+          <p class="hero-lead" id="structureIntro"></p>
+        </div>
+
+        <!-- 生活化比喻六宫格 -->
+        <div class="block-head">
+          <div class="block-title-row">
+            <span class="dash-mark" aria-hidden="true"></span>
+            <span class="idx-tag">01</span>
+            <h2>生活化比喻：把代码仓库想象成一间“现代学习工坊”</h2>
+          </div>
+          <p class="block-desc">哪怕你从未写过一行代码，只要想想一家餐馆或工作室为什么要分“前台、后厨、仓库、质检台和保险箱”，就能瞬间看懂任何软件项目的骨架。</p>
+        </div>
+        <div class="analogy-grid" id="analogyGrid"></div>
+
+        <!-- 通用分区 <-> 本仓库真实目录对照浏览器 -->
+        <div class="block-head">
+          <div class="block-title-row">
+            <span class="dash-mark" aria-hidden="true"></span>
+            <span class="idx-tag">02</span>
+            <h2>通用项目分区 ↔ 本仓库真实目录对照浏览器</h2>
+          </div>
+          <p class="block-desc">点击左侧任意真实目录，右侧立即显示它的唯一职责、为什么不能跟别人混在一起，以及零基础新人的阅读优先级。</p>
+          <div class="filter-bar" id="dirPriorityFilter" role="group" aria-label="按新人阅读优先级筛选目录">
+            <button type="button" class="filter-chip active" data-priority="all">全部目录 (13)</button>
+            <button type="button" class="filter-chip" data-priority="must">必看</button>
+            <button type="button" class="filter-chip" data-priority="know">了解</button>
+            <button type="button" class="filter-chip" data-priority="skip">暂跳过</button>
+          </div>
+        </div>
+        <div class="dir-browser">
+          <aside class="dir-list" id="dirList" aria-label="仓库真实目录列表"></aside>
+          <article class="dir-detail" id="dirDetail" aria-live="polite"></article>
+        </div>
+
+        <!-- 零基础 4 阶学习路线 + 第 1 天必看 5 个真实文件 -->
+        <div class="block-head">
+          <div class="block-title-row">
+            <span class="dash-mark" aria-hidden="true"></span>
+            <span class="idx-tag">03</span>
+            <h2>零基础 4 阶学习路线（含第 1 天先看哪几个真实文件）</h2>
+          </div>
+          <p class="block-desc">千万不要一上来就去翻两千行的大文件。按照“先跑通看效果 → 再看零依赖纯函数 → 再串一条最短路径 → 最后看安全与 AI 业务域”的节奏，每一步都有成就感。</p>
+        </div>
+        <div class="day1-card" id="dayOneCard"></div>
+        <div class="roadmap-grid" id="roadmapGrid"></div>
+      </section>
+
+      <!-- ==================== 板块 2：完整代码架构三层交互式可视化 ==================== -->
+      <section class="tab-panel" id="panel-architecture" role="tabpanel" aria-labelledby="tab-btn-architecture" data-panel="architecture" hidden>
+        <div class="section-hero">
+          <div class="hero-kicker">SECTION 02 · 从全局到函数内部的三层透明地图</div>
+          <h1>三层交互式代码架构图（拒绝蜘蛛网）</h1>
+          <p class="hero-lead">把庞大的全栈系统按缩放倍镜拆成三层：<strong>L1 看清六大区块如何分工</strong>，<strong>L2 看清一次真实点击怎样一步步接力</strong>，<strong>L3 放大看懂单个核心模块里的函数积木怎么拼在一起</strong>。</p>
+        </div>
+
+        <div class="arch-subtabs" role="tablist" aria-label="架构层级切换">
+          <button type="button" class="subtab-btn active" role="tab" aria-selected="true" data-arch="l1">
+            <span class="subtab-code">L1</span>
+            <span>宏观鸟瞰图</span>
+          </button>
+          <button type="button" class="subtab-btn" role="tab" aria-selected="false" data-arch="l2">
+            <span class="subtab-code">L2</span>
+            <span>核心场景分步链路</span>
+          </button>
+          <button type="button" class="subtab-btn" role="tab" aria-selected="false" data-arch="l3">
+            <span class="subtab-code">L3</span>
+            <span>模块内部函数积木图</span>
+          </button>
+        </div>
+
+        <!-- L1 宏观鸟瞰图 -->
+        <div class="arch-pane active" id="arch-pane-l1">
+          <div class="arch-toolbar">
+            <p class="arch-hint">点击下方架构图中的任意区块，右侧将展开该区块的大白话说明、数据流向与仓库真实目录清单。</p>
+          </div>
+          <div class="l1-layout">
+            <div class="diagram-surface" id="l1DiagramHost"></div>
+            <aside class="inspector-panel" id="l1Inspector" aria-live="polite"></aside>
+          </div>
+        </div>
+
+        <!-- L2 核心场景分步链路 -->
+        <div class="arch-pane" id="arch-pane-l2" hidden>
+          <div class="scenario-tabs" id="l2ScenarioTabs" role="tablist" aria-label="核心场景选择"></div>
+          <div class="l2-stage">
+            <div class="l2-controls">
+              <div class="l2-step-meta">
+                <span class="step-badge" id="l2StepBadge">步骤 1 / 5</span>
+                <span class="l2-scenario-title" id="l2ScenarioSubtitle"></span>
+              </div>
+              <div class="l2-btn-group">
+                <button type="button" class="btn-secondary" id="l2PrevBtn">上一步</button>
+                <button type="button" class="btn-primary" id="l2NextBtn">下一步</button>
+                <button type="button" class="btn-ghost" id="l2AutoBtn">自动演示</button>
+                <button type="button" class="btn-ghost" id="l2ResetBtn">重置</button>
+              </div>
+            </div>
+            <div class="diagram-surface l2-svg-wrap" id="l2DiagramHost"></div>
+            <div class="l2-detail-card" id="l2StepDetail" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <!-- L3 模块内部函数积木图 -->
+        <div class="arch-pane" id="arch-pane-l3" hidden>
+          <div class="scenario-tabs" id="l3ModuleTabs" role="tablist" aria-label="核心模块选择"></div>
+          <div class="l3-layout">
+            <div class="diagram-surface l3-svg-wrap" id="l3DiagramHost"></div>
+            <aside class="inspector-panel" id="l3Inspector" aria-live="polite"></aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 板块 3：真实函数「需求 → 思路 → 源码」互动闯关题库 ==================== -->
+      <section class="tab-panel" id="panel-challenges" role="tabpanel" aria-labelledby="tab-btn-challenges" data-panel="challenges" hidden>
+        <div class="section-hero">
+          <div class="hero-kicker">SECTION 03 · 12 道真实仓库源码互动闯关</div>
+          <h1>真实函数「需求 → 思路 → 源码」闯关题库</h1>
+          <p class="hero-lead">所有题目均直接取自 KnowWeave 真实源码，从完全不依赖数据库和网络的 <strong>Lv.1 纯函数</strong>起步，逐步进阶到文件原子写、草稿箱把关、双证据掌握度状态机与安全防线。先用大白话在草稿框里写下你的想法，再点开提示和左右对照源码！</p>
+        </div>
+
+        <!-- 难度筛选 + 关卡速览条 -->
+        <div class="challenge-controls">
+          <div class="filter-bar" id="challengeLevelFilter" role="group" aria-label="按难度筛选闯关题">
+            <button type="button" class="filter-chip active" data-level="all">全部 12 关</button>
+            <button type="button" class="filter-chip" data-level="1">Lv.1 纯函数入门</button>
+            <button type="button" class="filter-chip" data-level="2">Lv.2 算法与数据安全</button>
+            <button type="button" class="filter-chip" data-level="3">Lv.3 核心业务状态机</button>
+            <button type="button" class="filter-chip" data-level="4">Lv.4 安全与防线实战</button>
+          </div>
+          <div class="challenge-map" id="challengeMap" aria-label="关卡快速跳转条"></div>
+        </div>
+
+        <!-- 闯关卡片容器 -->
+        <div class="challenge-list" id="challengeList"></div>
+      </section>
+
+      <!-- ==================== 板块 4：零基础名词速查卡 ==================== -->
+      <section class="tab-panel" id="panel-glossary" role="tabpanel" aria-labelledby="tab-btn-glossary" data-panel="glossary" hidden>
+        <div class="section-hero">
+          <div class="hero-kicker">SECTION 04 · 随时翻阅的大白话字典</div>
+          <h1>零基础名词速查卡</h1>
+          <p class="hero-lead">把本学习站里出现的所有技术词汇都翻译成 1~2 句生活大白话，并标出它在当前 KnowWeave 仓库里真实待在哪个角落。你在前面三个板块看到带虚线下划线的名词，直接悬停或点击也能就地查！</p>
+        </div>
+
+        <div class="glossary-toolbar">
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"></circle>
+              <path d="M20 20l-3.5-3.5"></path>
+            </svg>
+            <input type="search" id="glossarySearchInput" placeholder="输入关键词搜索，如 API、纯函数、SQLite、SSRF、草稿箱..." aria-label="搜索技术名词">
+          </div>
+          <div class="filter-bar" id="glossaryCatFilter" role="group" aria-label="按名词分类筛选"></div>
+        </div>
+
+        <div class="glossary-grid" id="glossaryGrid"></div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>知络 KnowWeave · 本地离线新人学习站（<code>docs/onboarding/index.html</code>）</span>
+        <span>全部路径、行号与源码片段均核验自当前代码仓库 · 零外部依赖</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 正文名词即时查看气泡 -->
+  <div class="term-popover" id="termPopover" role="dialog" aria-modal="false" aria-hidden="true" hidden>
+    <div class="term-pop-head">
+      <div>
+        <strong class="term-pop-title" id="termPopTitle"></strong>
+        <span class="term-pop-en" id="termPopEn"></span>
+      </div>
+      <button type="button" class="pop-close-btn" id="termPopClose" aria-label="关闭名词提示">×</button>
+    </div>
+    <p class="term-pop-body" id="termPopBody"></p>
+    <div class="term-pop-repo" id="termPopRepo"></div>
+    <div class="term-pop-foot">
+      <button type="button" class="link-btn" id="termPopJumpBtn">去名词速查卡定位 →</button>
+    </div>
+  </div>
+
+  <!-- 复制成功轻提示 -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="./data.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

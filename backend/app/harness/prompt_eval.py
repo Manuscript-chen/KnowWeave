@@ -439,7 +439,8 @@ async def _eval_core_contract(case: dict[str, Any]) -> tuple[bool, str, dict[str
         c2 = await graph.upsert_concept("函数极限", "高等数学", "极限", status="mastered")
         graph.set_mastery(c2["id"], 0.92, "mastered")
         # Check helper exposed by learn_api or prompt construction
-        helper = getattr(learn_api, "_recent_memory_bottlenecks_text", None)
+        from ..learn import paths as learn_paths
+        helper = getattr(learn_paths, "_recent_memory_bottlenecks_text", None)
         mem_snip = helper(limit=4) if callable(helper) else ""
         ok = callable(helper) and ("辅助函数" in mem_snip or "微分中值定理" in mem_snip)
         return ok, f"helper_exists={callable(helper)}, mem_snip_len={len(mem_snip)}", {}
@@ -517,7 +518,8 @@ async def _eval_discipline_case(case: dict[str, Any], *, live: bool = False) -> 
     action = case.get("action")
     if action == "check_daily_gaps_prompt":
         from ..api import learn as learn_api
-        helper = getattr(learn_api, "_recent_memory_bottlenecks_text", None)
+        from ..learn import paths as learn_paths
+        helper = getattr(learn_paths, "_recent_memory_bottlenecks_text", None)
         mem_txt = helper(limit=4) if callable(helper) else ""
         concepts_all = [c for c in graph.list_concepts() if c.get("kind") != "idea"]
         mastery_lines = "\n".join(f"{c['name']}({int(round(float(c.get('mastery') or 0) * 100))}%)" for c in concepts_all)
@@ -555,21 +557,40 @@ async def _eval_discipline_case(case: dict[str, Any], *, live: bool = False) -> 
             if not (sc and dc and any(l["src"] == sc["id"] and l["dst"] == dc["id"] and l["type"] == "prereq" for l in links)):
                 failures.append(f"missing_prereq_edge:{src_nm}->{dst_nm}")
 
-    if assertions.get("expect_in_today_recommendations"):
-        recs = planner.recommendations()
-        plan = planner.daily_plan()
-        rec_blob = " ".join(f"{r.get('title','')} {r.get('detail','')}" for r in recs)
-        plan_blob = " ".join(f"{b.get('title','')} {b.get('concept_name','')}" for b in (plan.get("blocks") or []))
-        both = rec_blob + " " + plan_blob
-        for nm in assertions["expect_in_today_recommendations"]:
-            if nm not in both:
-                failures.append(f"not_in_today_rec:{nm}")
+    if assertions.get("expect_in_today_recommendations") or assertions.get("expect_auto_prereq_in_plan"):
+        # P0-2 软提案契约：AI 自动抽取的 chat_prereq 仅以 confirmed=0 待确认提案落库，确认前绝不强行插队今日计划；
+        # 先验证未确认提案未泄漏入今日计划，再模拟学习者显式确认提案边并验证其正常联动今日推荐与今日计划。
+        pending_chat_links = [
+            l for l in graph.list_links(confirmed=False)
+            if l.get("type") == "prereq" and l.get("origin") == "chat_prereq"
+        ]
+        if pending_chat_links:
+            pre_plan = planner.daily_plan()
+            pre_unconf_ids = {str(l.get("src") or "") for l in pending_chat_links}
+            if any(
+                b.get("kind") == "prereq" and str(b.get("concept_id") or "") in pre_unconf_ids
+                for b in (pre_plan.get("blocks") or [])
+            ):
+                failures.append("unconfirmed_prereq_leaked_into_daily_plan")
+            for lk in pending_chat_links:
+                graph.confirm_link(lk["id"], True)
+            planner.daily_plan(regenerate=True)
 
-    if assertions.get("expect_auto_prereq_in_plan"):
-        plan = planner.daily_plan()
-        has_pr = any(b.get("kind") == "prereq" for b in (plan.get("blocks") or []))
-        if not has_pr:
-            failures.append("no_prereq_block_in_daily_plan")
+        if assertions.get("expect_in_today_recommendations"):
+            recs = planner.recommendations()
+            plan = planner.daily_plan()
+            rec_blob = " ".join(f"{r.get('title','')} {r.get('detail','')}" for r in recs)
+            plan_blob = " ".join(f"{b.get('title','')} {b.get('concept_name','')}" for b in (plan.get("blocks") or []))
+            both = rec_blob + " " + plan_blob
+            for nm in assertions["expect_in_today_recommendations"]:
+                if nm not in both:
+                    failures.append(f"not_in_today_rec:{nm}")
+
+        if assertions.get("expect_auto_prereq_in_plan"):
+            plan = planner.daily_plan()
+            has_pr = any(b.get("kind") == "prereq" for b in (plan.get("blocks") or []))
+            if not has_pr:
+                failures.append("no_prereq_block_in_daily_plan")
 
     if assertions.get("expect_mastery_preserved"):
         for nm, min_m in assertions["expect_mastery_preserved"].items():
@@ -930,7 +951,8 @@ async def _eval_multi_turn(case: dict[str, Any], *, live: bool = False) -> tuple
         v6 = strategies.get_strategy("v6")
         await v6.ingest(LearningEvent("message", role="user", content="我一直卡在拉格朗日中值定理辅助函数构造"))
         from ..api import learn as learn_api
-        helper = getattr(learn_api, "_recent_memory_bottlenecks_text", None)
+        from ..learn import paths as learn_paths
+        helper = getattr(learn_paths, "_recent_memory_bottlenecks_text", None)
         txt = helper(limit=4) if callable(helper) else ""
         ok = callable(helper) and "辅助函数" in txt
         return ok, f"bottleneck_surfaced={ok}", {}
@@ -987,10 +1009,36 @@ async def _eval_bilingual(case: dict[str, Any], *, live: bool = False) -> tuple[
             },
         ]
         await _run_scripted_turns(sess["id"], turns, live=live)
+        c_inh = graph.find_concept("Inheritance")
+        c_abs = graph.find_concept("Abstract Class")
+        c_poly = graph.find_concept("Polymorphism")
+        pending_lks = [
+            l for l in graph.list_links(confirmed=False)
+            if l.get("type") == "prereq" and l.get("origin") == "chat_prereq"
+        ]
+        pre_plan = planner.daily_plan()
+        no_pre_leak = not any(
+            b.get("kind") == "prereq" and ("Inheritance" in str(b.get("title") or "") or "Abstract Class" in str(b.get("title") or ""))
+            for b in (pre_plan.get("blocks") or [])
+        )
+        for lk in pending_lks:
+            graph.confirm_link(lk["id"], True)
+        post_plan = planner.daily_plan(regenerate=True)
         recs = planner.recommendations()
-        blob = " ".join(f"{r.get('title','')} {r.get('detail','')}" for r in recs)
-        ok = graph.find_concept("Inheritance") is not None and graph.find_concept("Abstract Class") is not None and "Inheritance" in blob
-        return ok, f"in_recs={'Inheritance' in blob}", {}
+        blob = (
+            " ".join(f"{r.get('title','')} {r.get('detail','')}" for r in recs)
+            + " "
+            + " ".join(f"{b.get('title','')} {b.get('concept_name','')}" for b in (post_plan.get("blocks") or []))
+        )
+        ok = (
+            c_inh is not None
+            and c_abs is not None
+            and c_poly is not None
+            and len(pending_lks) >= 2
+            and no_pre_leak
+            and "Inheritance" in blob
+        )
+        return ok, f"pending={len(pending_lks)}, no_leak={no_pre_leak}, in_recs={'Inheritance' in blob}", {}
 
     if chk == "en_ui_zh_note_zero_cjk_leak":
         store.write_note("数学/梯度下降.md", "# 梯度下降\n沿负梯度方向迭代更新参数 $\\theta \\leftarrow \\theta - \\eta \\nabla J(\\theta)$。")

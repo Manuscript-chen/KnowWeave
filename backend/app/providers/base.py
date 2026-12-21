@@ -29,6 +29,7 @@ class Message:
     tool_call_id: str | None = None            # role=tool 时对应的调用 id
     name: str | None = None                    # role=tool 时的工具名
     images: list[str] | None = None            # data URL（视觉模型）
+    wire_context: str | None = None            # 隐藏线缆上下文（仅历史回放还原 <turn_context>，不入 to_dict/UI/导出）
 
     def to_dict(self) -> dict:
         d: dict[str, Any] = {"role": self.role, "content": self.content}

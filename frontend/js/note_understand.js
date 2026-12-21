@@ -18,13 +18,17 @@ export async function openUnderstandSynthesisModal({
  onCarryToNewSession = null,
 } = {}) {
  openModal({
-  title: `◎ ${esc(modalLabel)} · ${esc(title || path || '学习内容')}`,
+  title: `◎ ${modalLabel} · ${title || path || '学习内容'}`,
   width: 820,
   bodyHTML: `<div id="undStageBox" class="und-stage-box">
-   <div class="tiny" style="padding:18px;text-align:center">正在结合刚才的内容准备两道思考小题（重在理清前因后果，不考死记硬背）…</div>
+   <div class="tiny" style="padding:18px;text-align:center">正在结合刚才的内容准备 2～3 道理解思考题（重在理清前因后果，不考死记硬背）…</div>
   </div>`,
   footHTML: `<div id="undFootBox" class="und-foot-box"></div>`,
   onMount: async (mRoot, close) => {
+   const titleEl = mRoot.querySelector('.modal-head > div');
+   if (titleEl) {
+    titleEl.innerHTML = `◎ ${esc(modalLabel)} · ${renderInlineMath(title || path || '学习内容')}`;
+   }
    const stageBox = mRoot.querySelector('#undStageBox');
    const footBox = mRoot.querySelector('#undFootBox');
 
@@ -57,7 +61,7 @@ export async function openUnderstandSynthesisModal({
       <div class="card und-q-card">
        <div class="und-q-meta">
         <span class="und-q-index mono">Q${idx + 1}</span>
-        ${q.focus ? `<span class="chip und-q-chip">${esc(q.focus)}</span>` : ''}
+        ${q.focus ? `<span class="chip und-q-chip">${renderInlineMath(q.focus)}</span>` : ''}
        </div>
        <div class="und-q-stem">${renderInlineMath(q.question)}</div>
        <textarea class="textarea und-q-input" rows="3" data-und-ans="${idx}" placeholder="写下你对这个机制或步骤的理解…"></textarea>
@@ -145,6 +149,14 @@ export async function openUnderstandSynthesisModal({
      md = `${md}\n\n## 我的理解与对答记录\n\n${qaMd}\n\n## 掌握进展\n\n- 已完成对答理解梳理，并关联概念 \`${noteTitle}\`。`;
     }
     stageBox.innerHTML = `
+     ${
+      synth?.fallback_used
+       ? `<div class="callout-box warning" style="margin-bottom:8px">
+           <div class="callout-title"><span class="mono">△</span><span>本次梳理内容较长，已保留核心整理框架</span></div>
+           <div class="callout-body tiny">可直接微调下方 Markdown 笔记，或点底部「回去改改回答」重试生成完整逐题点评。</div>
+          </div>`
+       : ''
+     }
      <div class="und-corr-list">
       <div class="tiny" style="font-weight:600;color:var(--ink)">第二步：理解核对与修正说明</div>
       ${corrections
@@ -154,8 +166,8 @@ export async function openUnderstandSynthesisModal({
         <div class="und-q-meta"><span class="und-q-index mono">Q${idx + 1}</span></div>
         <div class="und-q-stem">${renderInlineMath(c.question)}</div>
         <div class="tiny"><b>你的理解：</b>${renderInlineMath(c.user_answer || '（未填）')}</div>
-        ${c.what_was_right ? `<div style="font-size:13px;color:var(--ok)">✓ 准确之处：${renderInlineMath(c.what_was_right)}</div>` : ''}
-        ${c.need_correction ? `<div style="font-size:13px;color:var(--warn)">△ 需修正/补充：${renderInlineMath(c.need_correction)}</div>` : ''}
+        ${c.what_was_right ? `<div style="font-size:13px;color:var(--ok)">准确之处：${renderInlineMath(c.what_was_right)}</div>` : ''}
+        ${c.need_correction ? `<div style="font-size:13px;color:var(--warn)">需修正与补充：${renderInlineMath(c.need_correction)}</div>` : ''}
         ${c.why_correct ? `<div class="tiny" style="color:var(--ink-2)"><b>为什么这样改：</b>${renderInlineMath(c.why_correct)}</div>` : ''}
        </div>
       `
@@ -211,7 +223,7 @@ export async function openUnderstandSynthesisModal({
      <button type="button" class="btn ghost" id="btnUndBack">← 回去改改回答</button>
      <div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">
       ${onCarryToNewSession ? `<button type="button" class="btn primary" id="btnUndSaveAndCarry">存成笔记并开新对话接着聊 →</button>` : ''}
-      <button type="button" class="btn ${onCarryToNewSession || path ? '' : 'primary'}" id="btnUndSaveNew">${path ? '另存为新笔记' : '存进笔记库 ✓'}</button>
+      <button type="button" class="btn ${onCarryToNewSession || path ? '' : 'primary'}" id="btnUndSaveNew">${path ? '另存为新笔记' : '存进笔记库'}</button>
       ${path ? `<button type="button" class="btn primary" id="btnUndAppend">追加到当前笔记 →</button>` : ''}
      </div>
     `;
@@ -235,6 +247,8 @@ export async function openUnderstandSynthesisModal({
      } catch {}
      await recordConceptBehaviorEvent({ conceptId, conceptName: noteTitle, eventType: 'dialogue_understood', payload: { session_id: sessionId } });
      await recordConceptBehaviorEvent({ conceptId, conceptName: noteTitle, eventType: 'note_written', payload: { note_path: savedPath || `${defaultFolder}/${noteTitle}.md`, session_id: sessionId } });
+     window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'note_understand' } }));
      close();
      await onCarryToNewSession?.({ title: noteTitle, summaryMarkdown: text, notePath: savedPath, finalizedChain });
     });
@@ -244,6 +258,8 @@ export async function openUnderstandSynthesisModal({
      const saved = await api.post('/api/notes/append', { path, text: `\n\n${text}` });
      await recordConceptBehaviorEvent({ conceptId, conceptName: noteTitle, eventType: 'dialogue_understood', payload: { session_id: sessionId } });
      await recordConceptBehaviorEvent({ conceptId, conceptName: noteTitle, eventType: 'note_written', payload: { note_path: saved.path, session_id: sessionId } });
+     window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'note_understand' } }));
      close();
      toast(`已追加进 ${saved.path}，本节掌握进度也同步记下了`, '✓');
      await onSaved?.(saved.path);
@@ -258,6 +274,8 @@ export async function openUnderstandSynthesisModal({
      });
      await recordConceptBehaviorEvent({ conceptId, conceptName: noteTitle, eventType: 'dialogue_understood', payload: { session_id: sessionId } });
      await recordConceptBehaviorEvent({ conceptId, conceptName: noteTitle, eventType: 'note_written', payload: { note_path: created.path, session_id: sessionId } });
+     window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'note_understand' } }));
      close();
      toast(`已存进笔记库：${created.path}，本节掌握进度已更新`, '✓');
      await onSaved?.(created.path);

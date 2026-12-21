@@ -9,6 +9,7 @@ import { t } from './i18n.js?v=84';
 import { esc, toast } from './ui.js?v=84';
 
 const EFFORT_MEM_PREFIX = 'kw_effort_mem_v1:';
+const CTX_MEM_PREFIX = 'kw_ctx_mem_v1:';
 const RUNNER_MODE_KEY = 'kw_dsh_runner_mode_v1'; // 'auto' | 'plain'
 
 export function detectModelFamily(modelObj = {}) {
@@ -77,23 +78,100 @@ export function getEffortShortLabel(modelObj = {}, sessionSettings = {}) {
   return levels.find((l) => l.id === cur)?.label || '均衡推演';
 }
 
-export function getContextStops(nativeModelWindow = 128000) {
-  const maxWin = Math.max(32000, Number(nativeModelWindow || 128000));
-  const base = [
-    { tokens: 16000, short: '16K', tag: '轻量极速' },
-    { tokens: 32000, short: '32K', tag: '标准对话' },
-    { tokens: 64000, short: '64K', tag: '扩展长文' },
-    { tokens: 128000, short: '128K', tag: '超长脉络' },
+export function formatCtxShort(tokens) {
+  const v = Math.max(1024, Math.round(Number(tokens || 128000)));
+  // 常见 2 的幂窗口显示为行业惯用整数刻度（如 131072 -> 128K，1048576 -> 1M）
+  const pow2Map = [
+    [4096, '4K'],
+    [8192, '8K'],
+    [16384, '16K'],
+    [32768, '32K'],
+    [65536, '64K'],
+    [131072, '128K'],
+    [262144, '256K'],
+    [524288, '512K'],
+    [1048576, '1M'],
+    [2097152, '2M'],
   ];
-  if (maxWin >= 200000) {
-    base.push({ tokens: 200000, short: '200K', tag: '超长整书' });
+  for (const [exact, lbl] of pow2Map) {
+    if (Math.abs(v - exact) <= exact * 0.025) return lbl;
   }
-  if (maxWin >= 500000) {
-    base.push({ tokens: maxWin, short: maxWin >= 1000000 ? '1M' : `${Math.round(maxWin / 1000)}K`, tag: '百万全量' });
-  } else if (!base.some((b) => b.tokens === maxWin) && maxWin > 128000) {
-    base.push({ tokens: maxWin, short: `${Math.round(maxWin / 1000)}K`, tag: '模型满血' });
+  if (v >= 1000000) {
+    const m = v / 1000000;
+    return Number.isInteger(m) ? `${m}M` : `${Number(m.toFixed(1))}M`;
   }
-  return base;
+  return `${Math.max(1, Math.round(v / 1000))}K`;
+}
+
+export function rememberModelContextWindow(modelId, tokens) {
+  if (!modelId || !Number.isFinite(Number(tokens))) return;
+  try {
+    localStorage.setItem(CTX_MEM_PREFIX + modelId, String(Math.max(4096, Math.round(Number(tokens)))));
+  } catch {}
+}
+
+export function getRememberedModelContextWindow(modelObj = {}, sessionSettings = {}) {
+  const nativeMax = Math.max(4096, Math.round(Number(modelObj?.context_window || 128000)));
+  const explicit = Number(sessionSettings?.context_window || 0);
+  if (explicit > 0) {
+    return Math.max(4096, Math.min(explicit, nativeMax));
+  }
+  try {
+    const mem = modelObj?.id ? Number(localStorage.getItem(CTX_MEM_PREFIX + modelObj.id) || 0) : 0;
+    if (mem > 0) {
+      return Math.max(4096, Math.min(mem, nativeMax));
+    }
+  } catch {}
+  return nativeMax;
+}
+
+function _ctxStopTag(tokens, isTop) {
+  if (isTop) return '模型上限';
+  if (tokens <= 8192) return '极速精简';
+  if (tokens <= 16384) return '轻量极速';
+  if (tokens <= 32768) return '标准对话';
+  if (tokens <= 65536) return '扩展长文';
+  if (tokens <= 131072) return '超长脉络';
+  if (tokens <= 262144) return '超长整书';
+  return '百万全量';
+}
+
+export function getContextStops(nativeModelWindow = 128000) {
+  const maxWin = Math.max(4096, Math.round(Number(nativeModelWindow || 128000)));
+  let ladder;
+  if (maxWin <= 6000) {
+    ladder = [];
+  } else if (maxWin <= 12000) {
+    ladder = [4096];
+  } else if (maxWin <= 24000) {
+    ladder = [4096, 8000];
+  } else if (maxWin <= 40000) {
+    ladder = [8000, 16000];
+  } else if (maxWin <= 80000) {
+    ladder = [8000, 16000, 32000];
+  } else if (maxWin <= 150000) {
+    ladder = [16000, 32000, 64000];
+  } else if (maxWin <= 220000) {
+    ladder = [16000, 32000, 64000, 128000];
+  } else if (maxWin <= 320000) {
+    ladder = [32000, 64000, 128000];
+  } else if (maxWin <= 600000) {
+    ladder = [32000, 64000, 128000, 256000];
+  } else if (maxWin <= 1200000) {
+    ladder = [32000, 64000, 128000, 256000, 512000];
+  } else {
+    ladder = [32000, 128000, 256000, 512000, 1000000];
+  }
+  const filtered = ladder.filter((tok) => tok < maxWin * 0.85);
+  const rawStops = [...filtered, maxWin];
+  return rawStops.map((tokens, idx) => {
+    const isTop = idx === rawStops.length - 1;
+    return {
+      tokens,
+      short: formatCtxShort(tokens),
+      tag: _ctxStopTag(tokens, isTop),
+    };
+  });
 }
 
 function fmtTokensK(n) {
@@ -114,7 +192,13 @@ function fmtPct(tokens, windowLimit) {
  * 挂载零跳变抓取 + 磁吸阻尼手感 + 角色双向转向变速 + 刻度点按圆角胶囊滑块
  */
 function bindPillDiscreteSlider(sliderEl, ticksEl, count, initialIdx, { onPreview, onCommit, cadenceForIdx = null }) {
-  if (!sliderEl || count <= 1) return;
+  if (!sliderEl || count <= 0) return;
+  if (count === 1) {
+    sliderEl.style.setProperty('--pill-pct', '91.50%');
+    sliderEl.classList.add('is-top');
+    sliderEl.setAttribute('aria-disabled', 'true');
+    return;
+  }
   let curIdx = Math.max(0, Math.min(count - 1, initialIdx));
   let previewIdx = curIdx;
   let curPct = 50;
@@ -288,8 +372,9 @@ export function openReasoningAndContextPopover({
   let curEffortId = getRememberedModelEffort(activeModel, sessSettings);
   let curEffortIdx = Math.max(0, effortLevels.findIndex((l) => l.id === curEffortId));
 
-  const ctxStops = getContextStops(activeModel?.context_window || 128000);
-  const curWinSetting = Number(sessSettings.context_window || activeModel?.context_window || 128000);
+  const nativeModelWin = Math.max(4096, Math.round(Number(activeModel?.context_window || 128000)));
+  const ctxStops = getContextStops(nativeModelWin);
+  const curWinSetting = getRememberedModelContextWindow(activeModel, sessSettings);
   let curCtxIdx = 0;
   let bestDiff = Infinity;
   ctxStops.forEach((stItem, idx) => {
@@ -457,10 +542,10 @@ export function openReasoningAndContextPopover({
 
       <div class="kwce-divider"></div>
 
-      <!-- 滑块 1：翡翠绿圆角胶囊上下文长度调节（始终可见） -->
+      <!-- 滑块 1：翡翠绿圆角胶囊上下文长度调节（范围严格随当前模型上下文上限自适应） -->
       <div class="kwce-slider-sec">
         <div class="kwce-slider-head">
-          <span class="kwce-slider-lbl">上下文窗口</span>
+          <span class="kwce-slider-lbl" title="${esc(`${activeModel?.name || activeModel?.model || '当前模型'} 原生最大上下文 ${nativeModelWin.toLocaleString()} Tokens`)}">上下文窗口 <span class="tiny" style="font-weight:400;opacity:.76">· 上限 ${esc(formatCtxShort(nativeModelWin))}</span></span>
           <span class="kwce-slider-val is-emerald" id="kwceCtxCaption">${esc(curStop.short)} · ${esc(curStop.tag)}</span>
         </div>
         <div class="kw-pill-slider is-ctx-emerald" id="kwceCtxSlider">
@@ -622,35 +707,61 @@ export function openReasoningAndContextPopover({
     const miniUsageBar = pop.querySelector('#kwceMiniUsageBar');
     const bdList = pop.querySelector('#kwceBreakdownList');
 
+    const applyLiveMetricsToDom = (windowTok) => {
+      const live = computeLiveBreakdown(windowTok);
+      if (miniPct && miniPct.textContent !== live.totalPctText) miniPct.textContent = live.totalPctText;
+      const nextSub = `${fmtTokensK(live.usedTokens)}/${fmtTokensK(live.windowLimit)}`;
+      if (miniSub && miniSub.textContent !== nextSub) miniSub.textContent = nextSub;
+      if (heroRow) {
+        const bigEl = heroRow.querySelector('.kwce-big-pct');
+        const subEl = heroRow.querySelector('.kwce-used-sub');
+        const nextUsedSub = `已使用 ${fmtTokensK(live.usedTokens)} / ${fmtTokensK(live.windowLimit)}`;
+        if (bigEl && subEl) {
+          if (bigEl.textContent !== live.totalPctText) bigEl.textContent = live.totalPctText;
+          if (subEl.textContent !== nextUsedSub) subEl.textContent = nextUsedSub;
+        } else {
+          heroRow.innerHTML = `<span class="kwce-big-pct">${esc(live.totalPctText)}</span><span class="kwce-used-sub">${esc(nextUsedSub)}</span>`;
+        }
+      }
+      const patchBar = (barEl) => {
+        if (!barEl) return;
+        const segs = barEl.querySelectorAll('.kwce-seg');
+        if (segs.length === live.rows.length) {
+          live.rows.forEach((r, idx) => {
+            const nextW = `${Math.max(r.tokens > 0 ? 0.9 : 0, r.barW).toFixed(2)}%`;
+            if (segs[idx].style.width !== nextW) segs[idx].style.width = nextW;
+          });
+        } else {
+          barEl.innerHTML = live.rows
+            .map((r) => `<span class="kwce-seg" style="width:${Math.max(r.tokens > 0 ? 0.9 : 0, r.barW).toFixed(2)}%;background:${r.color}"></span>`)
+            .join('');
+        }
+      };
+      patchBar(usageBar);
+      patchBar(miniUsageBar);
+      if (bdList) {
+        bdList.querySelectorAll('.kwce-bd-pct').forEach((el, rIdx) => {
+          if (live.rows[rIdx] && el.textContent !== live.rows[rIdx].pct) el.textContent = live.rows[rIdx].pct;
+        });
+      }
+    };
+    // 暴露零闪烁就地更新钩子：打字或流式思考时仅原地微调百分比与柱宽，绝不销毁弹窗 DOM
+    pop._updateLiveMetrics = () => {
+      if (!pop.isConnected) return;
+      const stopItem = ctxStops[curCtxIdx] || ctxStops[0];
+      applyLiveMetricsToDom(stopItem.tokens);
+    };
+
     bindPillDiscreteSlider(pop.querySelector('#kwceCtxSlider'), pop.querySelector('#kwceCtxTicks'), ctxStops.length, curCtxIdx, {
       onPreview: (idx) => {
         const stopItem = ctxStops[idx];
         if (ctxCaption) ctxCaption.textContent = `${stopItem.short} · ${stopItem.tag}`;
-        const live = computeLiveBreakdown(stopItem.tokens);
-        if (miniPct) miniPct.textContent = live.totalPctText;
-        if (miniSub) miniSub.textContent = `${fmtTokensK(live.usedTokens)}/${fmtTokensK(live.windowLimit)}`;
-        if (heroRow) {
-          heroRow.innerHTML = `<span class="kwce-big-pct">${esc(live.totalPctText)}</span><span class="kwce-used-sub">已使用 ${fmtTokensK(
-            live.usedTokens
-          )} / ${fmtTokensK(live.windowLimit)}</span>`;
-        }
-        const segHTML = live.rows
-          .map(
-            (r) =>
-              `<span class="kwce-seg" style="width:${Math.max(r.tokens > 0 ? 0.9 : 0, r.barW).toFixed(2)}%;background:${r.color}"></span>`
-          )
-          .join('');
-        if (usageBar) usageBar.innerHTML = segHTML;
-        if (miniUsageBar) miniUsageBar.innerHTML = segHTML;
-        if (bdList) {
-          bdList.querySelectorAll('.kwce-bd-pct').forEach((el, rIdx) => {
-            if (live.rows[rIdx]) el.textContent = live.rows[rIdx].pct;
-          });
-        }
+        applyLiveMetricsToDom(stopItem.tokens);
       },
       onCommit: async (idx) => {
         curCtxIdx = idx;
         const picked = ctxStops[idx];
+        rememberModelContextWindow(activeModel?.id, picked.tokens);
         const nextSettings = {
           ...(s.settings || {}),
           context_window: picked.tokens,

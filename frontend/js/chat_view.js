@@ -1,10 +1,10 @@
 /* 主界面一体化工作台：每日推荐形态 ⇄ AI 对话工作台形态（同屏图形伸缩变形转化）+ 多会话标签 + 双栏并排 + 透视栏 */
-import { api, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { api, apiUrl, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { formatApiError, getUiLang, t } from './i18n.js?v=84';
 import { autoDiscoverAndSyncLan, getPendingSyncConflicts } from './sync_manager.js?v=84';
-import { listDirectModels, listDirectProviders, buildAdhocSessionModel, getActiveDirectModel, hasConfiguredDirectModel, streamDirectChatTurn, DIRECT_BUILTIN_SKILLS, loadLocalLearnRules, saveLocalLearnRules, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
-import { MATH_META, CHEV_SVG, esc, qsAttr, toast, playSoundCue, openPopover, closePopover, openModal, mountEpicycleSpinner, renderStatusMark } from './ui.js?v=84';
-import { renderMarkdown, renderInlineMath, hydrateInteractiveBlocks, extractThinkingSegments } from './markdown.js?v=84';
+import { listDirectModels, listDirectProviders, buildAdhocSessionModel, getActiveDirectModel, hasConfiguredDirectModel, streamDirectChatTurn, DIRECT_BUILTIN_SKILLS, loadLocalLearnRules, saveLocalLearnRules, filterLocalLearnRulesForSession, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
+import { MATH_META, CHEV_SVG, esc, qsAttr, toast, playSoundCue, openPopover, closePopover, openModal, mountEpicycleSpinner, renderStatusMark, renderMobTopbarHTML } from './ui.js?v=84';
+import { renderMarkdown, renderInlineMath, hydrateInteractiveBlocks, extractThinkingSegments, isValidVisualCacheUrl } from './markdown.js?v=84';
 import { DailyHomeController } from './daily_home.js?v=84';
 import { openGoalPlannerModal } from './onboarding_goals.js?v=84';
 import { runMorphTransition, getOriginFromEvent } from './transitions.js?v=84';
@@ -16,7 +16,7 @@ import { ICONS } from './icons.js?v=84';
 import { KnowledgeLogicDagPlugin } from './plugins/logic_dag_plugin.js?v=84';
 import { DEFAULT_CODE_EXERCISES, detectInlineCodeCard } from './code_practice_deck.js?v=84';
 import { mountVSCodeIDE } from './code_ide.js?v=84';
-import { openReasoningAndContextPopover, getRememberedModelEffort } from './reasoning_context_panel.js?v=84';
+import { openReasoningAndContextPopover, getRememberedModelEffort, getRememberedModelContextWindow, formatCtxShort } from './reasoning_context_panel.js?v=84';
 import { MEM_PLAIN_LABELS, attachChatInspectorPanel } from './chat_inspector_panel.js?v=84';
 import { attachChatSummaryKbPanel } from './chat_summary_kb_panel.js?v=84';
 import { fetchActiveProjectStatus, getApprovalTierLabel, getTeachModeLabel, openProjectWorkspaceModal } from './project_panel.js?v=84';
@@ -102,6 +102,63 @@ export class ChatController {
   })();
   this._autoCodeDismissedIds = new Set();
   this._autoCodeTriggeredBy = '';
+  if (typeof window !== 'undefined' && !window.__kwChatDraftEventsBound) {
+   window.__kwChatDraftEventsBound = true;
+   window.addEventListener('kw:draft-status-changed', (ev) => {
+    const det = ev?.detail || {};
+    if (!det.id) return;
+    this._patchDraftRefChipDOM(det.id, det.status || 'accepted', det.notePath || '', det.title || '');
+   });
+   window.addEventListener('kw:drafts-changed', () => {
+    this.refreshSessions()
+     .then(() => this._syncMountedDraftRefBars())
+     .catch(() => {});
+   });
+  }
+ }
+
+ _patchDraftRefChipDOM(draftId, status = 'accepted', notePath = '', title = '') {
+  if (!draftId) return;
+  const did = String(draftId);
+  const cleanStatus = status === 'committed' ? 'accepted' : String(status || 'pending');
+  for (const s of this.sessions || []) {
+   if (!Array.isArray(s?.meta?.draft_refs)) continue;
+   let changed = false;
+   const nextRefs = s.meta.draft_refs.map((r) => {
+    if (!r || String(r.id) !== did) return r;
+    changed = true;
+    return {
+     ...r,
+     status: cleanStatus,
+     ...(notePath ? { note_path: notePath } : {}),
+     ...(title ? { title } : {}),
+    };
+   });
+   if (changed) s.meta = { ...(s.meta || {}), draft_refs: nextRefs };
+  }
+  const escDid = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(did) : did.replace(/"/g, '\\"');
+  document.querySelectorAll(`[data-open-draft-ref="${escDid}"]`).forEach((btn) => {
+   btn.dataset.draftStatus = cleanStatus;
+   if (notePath) btn.dataset.notePath = notePath;
+   const dot = btn.querySelector('.kw-draft-dot');
+   if (dot) dot.className = `kw-draft-dot is-${cleanStatus}`;
+   const stateEl = btn.querySelector('.chat-draft-chip-state');
+   const stateTxt = cleanStatus === 'accepted' ? '已入库' : cleanStatus === 'rejected' ? '已丢弃' : '待确认';
+   if (stateEl) stateEl.textContent = stateTxt;
+   const titleTxt = title || btn.querySelector('.chat-draft-chip-title')?.textContent || '笔记草稿';
+   if (btn.classList.contains('chat-draft-chip')) {
+    btn.title = cleanStatus === 'accepted' ? `点击打开已入库笔记：${titleTxt}` : `点击审阅草稿：${titleTxt}`;
+   }
+  });
+ }
+
+ _syncMountedDraftRefBars() {
+  for (const s of this.sessions || []) {
+   if (!Array.isArray(s?.meta?.draft_refs)) continue;
+   for (const dr of s.meta.draft_refs) {
+    if (dr?.id) this._patchDraftRefChipDOM(dr.id, dr.status || 'pending', dr.note_path || '', dr.title || '');
+   }
+  }
  }
 
  _getComposerDraft(sid) {
@@ -666,6 +723,7 @@ export class ChatController {
     runCheckpoints: {},
     pinnedSkills: [],
     activeSkills: [],
+    quickToggles: { guided_learning: false, visual_examples: false },
     userScrolledUp: false,
     _progScrollUntil: 0,
    });
@@ -884,7 +942,7 @@ export class ChatController {
    ? [
       { value: 'unarchive', icon: ICONS.unarchive, label: '恢复到会话列表' },
       { value: 'rename', sym: '✎', label: '重命名会话' },
-      { value: 'del', sym: '✕', label: '永久删除此会话…' },
+      { value: 'del', icon: ICONS.trash, label: '永久删除此会话…' },
      ]
    : [
       { value: 'new-file', icon: ICONS.filePlus, label: '在此会话下新建文件…' },
@@ -895,7 +953,7 @@ export class ChatController {
       { value: 'rename', sym: '✎', label: '重命名会话' },
       ...(!String(sid).startsWith('local-') ? [{ value: 'fork', sym: '⑂', label: '分出新对话' }] : []),
       ...(!isMob ? [{ value: 'split', sym: '⫿', label: '右侧双栏并排打开' }] : []),
-      { value: 'del', sym: '✕', label: '永久删除此会话…' },
+      { value: 'del', icon: ICONS.trash, label: '永久删除此会话…' },
      ];
   openPopover(
    anchorBtn,
@@ -955,18 +1013,20 @@ export class ChatController {
   const itemHTML = (s, isSub = false) => {
    const m = MODE_MAP[s.mode] || MODE_MAP.chat;
    const isAct = s.id === this.activeSid || s.id === this.splitSid;
-   const iconHTML = isSub ? '<span class="mono">↳</span>' : (s.meta?.subagent_role ? ICONS.branch : (m.icon || m.sym));
+   const isIncog = Boolean(s.meta?.incognito);
+   const iconHTML = isSub ? '<span class="mono">↳</span>' : (isIncog ? ICONS.incognito : (s.meta?.subagent_role ? ICONS.branch : (m.icon || m.sym)));
    const children = byParent.get(s.id) || [];
    const fileCount = this.getSessionFiles(s).length;
    return `
     <div class="sess-item-block">
-     <div class="sess-item ${isAct ? 'active' : ''} ${isSub ? 'sub' : ''} ${s.pinned ? 'is-pinned-row' : ''}" data-sid="${esc(s.id)}">
-      <span class="sess-sym" style="display:inline-grid;place-items:center" title="${esc(m.label)}">${iconHTML}</span>
+     <div class="sess-item ${isAct ? 'active' : ''} ${isSub ? 'sub' : ''} ${s.pinned ? 'is-pinned-row' : ''} ${isIncog ? 'is-incognito-row' : ''}" data-sid="${esc(s.id)}">
+      <span class="sess-sym" style="display:inline-grid;place-items:center" title="${esc(isIncog ? '临时无痕对话' : m.label)}">${iconHTML}</span>
       <span class="sess-title">${esc(s.title || '新对话')}</span>
+      ${isIncog ? '<span class="sess-incog-tag" title="临时无痕对话 · 不参考也不写入个人记忆与知识网">无痕</span>' : ''}
       ${fileCount ? `<span class="sess-file-cnt mono" title="此会话下含 ${fileCount} 个关联文件">${fileCount}</span>` : ''}
       <span class="sess-acts">
        <button type="button" class="sess-pin-btn ${s.pinned ? 'is-pinned' : ''}" data-act="pin" title="${s.pinned ? '取消置顶' : '置顶会话'}" aria-label="${s.pinned ? '取消置顶' : '置顶会话'}">${s.pinned ? ICONS.pinFilled : ICONS.pin}</button>
-       <button type="button" class="sess-more-btn" data-act="more" title="更多操作（新建文件/归档/重命名/分叉/永久删除）" aria-label="更多会话操作"><span class="mono" style="font-size:13px;font-weight:700;letter-spacing:-1px">⋯</span></button>
+       <button type="button" class="sess-more-btn" data-act="more" title="更多操作（新建文件、归档、重命名、分叉或永久删除）" aria-label="更多会话操作"><span class="mono" style="font-size:13px;font-weight:700;letter-spacing:-1px">⋯</span></button>
       </span>
      </div>
      ${renderFilesSubtree(s)}
@@ -1129,17 +1189,22 @@ export class ChatController {
    document.getElementById('sidebar')?.classList.remove('mobile-open');
 
    const isEn = getUiLang() === 'en';
+   const isIncognito = Boolean(opts?.incognito);
    const fallbackTitle =
     title ||
-    (mode === 'project'
+    (isIncognito
      ? isEn
-       ? 'Project Mode Chat'
-       : '工程项目对话'
-     : mode === 'chat'
+       ? 'Temporary Incognito Chat'
+       : '临时无痕对话'
+     : mode === 'project'
        ? isEn
-         ? 'New Chat'
-         : '新对话'
-       : `${MODE_MAP[mode]?.label || '学习'}会话`);
+         ? 'Project Mode Chat'
+         : '工程项目对话'
+       : mode === 'chat'
+         ? isEn
+           ? 'New Chat'
+           : '新对话'
+         : `${MODE_MAP[mode]?.label || '学习'}会话`);
    const unpinnedOrders = (this.sessions || [])
     .filter((x) => !x?.pinned)
     .map((x) => Number(x?.meta?.sort_order ?? 0) || 0);
@@ -1158,7 +1223,7 @@ export class ChatController {
     pinned: 0,
     kb_ids: [],
     settings: mode === 'project' ? { project_mode: true, project_approval_tier: 'ask' } : {},
-    meta: { sort_order: nextSortOrder, _createdSeq: seq },
+    meta: { sort_order: nextSortOrder, _createdSeq: seq, ...(isIncognito ? { incognito: true } : {}) },
     created: isoNow,
     updated: isoNow,
     offline_local: true,
@@ -1207,6 +1272,7 @@ export class ChatController {
       title: fallbackTitle,
       ...(topic ? { topic } : {}),
       ...(reuseExisting ? { reuse_existing: true } : {}),
+      ...(isIncognito ? { incognito: true } : {}),
      });
      if (created?.id) {
       const oldId = localSess.id;
@@ -1229,7 +1295,7 @@ export class ChatController {
        offline_local: false,
        _syncing: false,
       });
-      const patch = { meta: { sort_order: keepOrder } };
+      const patch = { meta: { sort_order: keepOrder, ...(isIncognito ? { incognito: true } : {}) } };
       if (keepMode && keepMode !== created.mode) patch.mode = keepMode;
       api.put(`/api/chat/sessions/${created.id}`, patch).catch(() => {});
       if (this.cache.has(oldId)) {
@@ -1266,6 +1332,12 @@ export class ChatController {
       });
       qsAttr(this.root, 'data-reset-proj-tier', oldId).forEach((el) => {
        el.dataset.resetProjTier = created.id;
+      });
+      qsAttr(this.root, 'data-incognito-bar', oldId).forEach((el) => {
+       el.dataset.incognitoBar = created.id;
+      });
+      qsAttr(this.root, 'data-exit-incognito', oldId).forEach((el) => {
+       el.dataset.exitIncognito = created.id;
       });
      }
     } catch {}
@@ -1350,6 +1422,93 @@ export class ChatController {
     })
     .catch(() => {});
   }
+ }
+
+ async openSubSessionInSplit(childId, originEvOrEl = null) {
+  const cleanId = String(childId || '').trim();
+  if (!cleanId) return;
+  try {
+   if (!this.getSession(cleanId)) {
+    await this.refreshSessions().catch(() => {});
+   }
+   if (!this.getSession(cleanId) && !isMobileUnconfigured()) {
+    const detail = await api.get(`/api/chat/sessions/${encodeURIComponent(cleanId)}`).catch(() => null);
+    const sessObj = detail?.session || (detail && detail.id ? detail : null);
+    if (sessObj?.id) {
+     if (!this.sessions.some((x) => x.id === sessObj.id)) {
+      this.sessions.unshift(sessObj);
+     }
+     if (Array.isArray(detail?.messages)) {
+      const stSub = this.slotState(sessObj.id);
+      stSub.messages = detail.messages;
+      stSub._loaded = true;
+     }
+    }
+   }
+   if (!this.getSession(cleanId)) {
+    toast('未找到该子会话记录，请刷新后重试', '△');
+    return;
+   }
+   await this.openInSplit(cleanId, originEvOrEl);
+  } catch (e) {
+   toast(e?.message || '打开子会话失败', '✕');
+  }
+ }
+
+ _inferSessionSubjectFolder(s) {
+  const genericSet = new Set(['学习笔记', '综合笔记', '未分类', '通用', '其他', '默认']);
+  const metaSubj = String(s?.meta?.subject || '').trim();
+  if (metaSubj && !genericSet.has(metaSubj)) return metaSubj;
+  const text = `${s?.topic || ''} ${s?.title || ''}`.trim();
+  if (!text) return '';
+  const rules = [
+   [/英语|雅思|托福|四级|六级|长难句|阅读理解|完形填空|翻译|作文|词汇|English|IELTS|TOEFL/i, '英语'],
+   [/政治|马原|毛中特|史纲|思修|肖秀荣|唯物|辩证|矛盾|剩余价值|思想政治/, '政治'],
+   [/操作系统|虚拟内存|页表|进程|线程|死锁|调度|信号量|PV操作|页面置换|CLOCK|LRU|物理地址|逻辑地址|\bEAT\b|有效访问时间/i, '操作系统'],
+   [/计算机组成|计组|Cache|缓存|流水线|指令系统|总线|ALU|补码|IEEE\s*754|存储层次|组相联|主存地址|行列遍历/i, '计算机组成原理'],
+   [/数据结构|算法|二叉树|红黑树|B树|图遍历|BFS|DFS|Dijkstra|动态规划|排序|哈希表|链表|图论/i, '数据结构与算法'],
+   [/计算机网络|计网|TCP|UDP|HTTP|IP协议|路由|拥塞控制|滑动窗口|OSI|DNS|ARP/i, '计算机网络'],
+   [/高数|高等数学|微积分|线代|线性代数|概率论|数理统计|二重积分|换序|微分方程|级数|极限|中值定理|特征值|矩阵/, '高等数学'],
+   [/嵌入式|STM32|单片机|寄存器|中断|NVIC|UART|I2C|SPI|DMA|PWM|RTOS|FreeRTOS|模拟电路|数字电路/i, '嵌入式与电子'],
+   [/数据库|SQL|索引|事务|B\+树|范式|锁机制/i, '数据库'],
+   [/物理|力学|电磁|热力学|量子|光学/, '物理'],
+  ];
+  for (const [re, subj] of rules) {
+   if (re.test(text)) return subj;
+  }
+  return '';
+ }
+
+ _buildCleanQuoteSnippet(rawText, maxLen = 110) {
+  const stripped = String(rawText || '')
+   .replace(/```[\s\S]*?```/g, ' ')
+   .replace(/^\s*\|.*$/gm, ' ')
+   .replace(/^\s*#{1,6}\s*/gm, '')
+   .replace(/^\s*>\s*/gm, '')
+   .replace(/[*_`~]+/g, '')
+   .replace(/\s+/g, ' ')
+   .trim();
+  if (!stripped) return '';
+  const sentences = stripped.match(/[^。！？.!?]+[。！？.!?]?/g) || [stripped];
+  let out = '';
+  for (const seg of sentences) {
+   const s = seg.trim();
+   if (!s) continue;
+   if (!out) {
+    out = s;
+   } else if ((out + ' ' + s).length <= maxLen) {
+    out = `${out} ${s}`;
+   } else {
+    break;
+   }
+   if (out.length >= 64) break;
+  }
+  if (out.length > maxLen) {
+   const cut = out.slice(0, maxLen);
+   const lastPunc = Math.max(cut.lastIndexOf('，'), cut.lastIndexOf('；'), cut.lastIndexOf('：'), cut.lastIndexOf(','), cut.lastIndexOf(' '));
+   out = `${(lastPunc > 40 ? cut.slice(0, lastPunc) : cut).trim()}…`;
+  }
+  return out;
  }
 
  async openInSplit(sid, originEvOrEl = null) {
@@ -1599,7 +1758,7 @@ export class ChatController {
   });
  }
 
- async deleteSession(sid) {
+ async deleteSession(sid, opts = {}) {
   let backendSynced = false;
   if (!String(sid).startsWith('local-')) {
    try {
@@ -1628,7 +1787,120 @@ export class ChatController {
   }
   this.render();
   this.renderSidebarSessions();
-  toast('已删除会话', '✓', 1800);
+  toast(opts?.toastText || '已删除会话', '✓', opts?.toastText ? 2200 : 1800);
+ }
+
+ async _openInsertFigureToNoteModal(sid, fig) {
+  const url = String(fig?.url || '').trim();
+  if (!isValidVisualCacheUrl(url)) {
+   toast('仅支持将本地权威缓存实图插入笔记', '△', 2400);
+   return;
+  }
+  const s = this.getSession(sid);
+  const title = String(fig?.title || '事例实图').trim();
+  const caption = String(fig?.caption || '').trim();
+  const source = String(fig?.source || 'Wikimedia Commons').trim();
+  const license = String(fig?.license || '').trim();
+  const srcMeta = [source, license].filter(Boolean).join(' · ');
+  const altSafe = title.replace(/[\[\]]/g, '');
+  const mdBlock = `\n\n![${altSafe}](${url})\n> 图注：${caption || title}${srcMeta ? `（来源：${srcMeta}）` : ''}\n`;
+  const inferredFolder = this._inferSessionSubjectFolder(s);
+  const notesList = await api.get('/api/notes/list').catch(() => []);
+  const notes = Array.isArray(notesList) ? notesList.filter((n) => n && n.path) : [];
+  const defaultMode = notes.length ? 'append' : 'create';
+  const noteOptsHTML = notes
+   .slice(0, 120)
+   .map((n) => `<option value="${esc(n.path)}">${esc(n.title || n.path)}${n.folder ? `（${esc(n.folder)}）` : ''}</option>`)
+   .join('');
+
+  openModal({
+   title: '将事例实图插入笔记',
+   width: 500,
+   bodyHTML: `
+    <div class="kw-fig-insert-preview">
+     <img src="${esc(apiUrl(url))}" alt="${esc(title)}" class="kw-fig-insert-thumb" />
+     <div class="kw-fig-insert-info">
+      <div class="kw-fig-insert-title">${esc(title)}</div>
+      ${caption ? `<div class="tiny kw-fig-insert-cap">${esc(caption)}</div>` : ''}
+      ${srcMeta ? `<div class="tiny" style="color:var(--ink-3)">${esc(srcMeta)}</div>` : ''}
+     </div>
+    </div>
+    <div class="seg" id="figInsertModeSeg" style="margin:12px 0 10px">
+     <button type="button" data-fig-mode="append" class="${defaultMode === 'append' ? 'on' : ''}" ${notes.length ? '' : 'disabled'}>追加到已有笔记</button>
+     <button type="button" data-fig-mode="create" class="${defaultMode === 'create' ? 'on' : ''}">新建一篇笔记</button>
+    </div>
+    <div id="figAppendBox" class="${defaultMode === 'append' ? '' : 'hidden'}">
+     <label class="tiny" for="figNoteTargetSelect" style="display:block;margin-bottom:5px;color:var(--ink-2)">选择目标笔记</label>
+     <select class="input" id="figNoteTargetSelect">${noteOptsHTML}</select>
+    </div>
+    <div id="figCreateBox" class="${defaultMode === 'create' ? '' : 'hidden'}">
+     <div style="display:grid;gap:8px">
+      <div>
+       <label class="tiny" for="figNewNoteTitle" style="display:block;margin-bottom:4px;color:var(--ink-2)">笔记标题</label>
+       <input class="input" id="figNewNoteTitle" value="${esc(title)}" placeholder="输入新笔记标题" />
+      </div>
+      <div>
+       <label class="tiny" for="figNewNoteFolder" style="display:block;margin-bottom:4px;color:var(--ink-2)">所属学科文件夹（可留空）</label>
+       <input class="input" id="figNewNoteFolder" value="${esc(inferredFolder)}" placeholder="例如：生物学 / 地理 / 计算机" />
+      </div>
+     </div>
+    </div>
+   `,
+   footHTML: `
+    <button type="button" class="btn ghost" id="figInsertCancel">取消</button>
+    <button type="button" class="btn primary" id="figInsertConfirm">确认插入笔记</button>
+   `,
+   onMount: (mRoot, close) => {
+    let mode = defaultMode;
+    const appendBox = mRoot.querySelector('#figAppendBox');
+    const createBox = mRoot.querySelector('#figCreateBox');
+    mRoot.querySelectorAll('#figInsertModeSeg [data-fig-mode]').forEach((btn) => {
+     btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      mode = btn.dataset.figMode || 'create';
+      mRoot.querySelectorAll('#figInsertModeSeg [data-fig-mode]').forEach((b) => b.classList.toggle('on', b === btn));
+      appendBox?.classList.toggle('hidden', mode !== 'append');
+      createBox?.classList.toggle('hidden', mode !== 'create');
+     });
+    });
+    mRoot.querySelector('#figInsertCancel')?.addEventListener('click', close);
+    const confirmBtn = mRoot.querySelector('#figInsertConfirm');
+    confirmBtn?.addEventListener('click', async () => {
+     confirmBtn.disabled = true;
+     try {
+      if (mode === 'append') {
+       const targetPath = mRoot.querySelector('#figNoteTargetSelect')?.value || '';
+       if (!targetPath) {
+        toast('请先选择要追加的目标笔记', '△', 2200);
+        confirmBtn.disabled = false;
+        return;
+       }
+       await api.post('/api/notes/append', { path: targetPath, text: mdBlock });
+       toast('已将事例实图追加到笔记', '✓', 2600);
+      } else {
+       const newTitle = (mRoot.querySelector('#figNewNoteTitle')?.value || '').trim() || title;
+       const newFolder = (mRoot.querySelector('#figNewNoteFolder')?.value || '').trim();
+       const fm = { origin: 'figure_card' };
+       if (newFolder) fm.subject = newFolder;
+       if (sid && !String(sid).startsWith('local-')) fm.source = sid;
+       await api.post('/api/notes/create', {
+        title: newTitle,
+        folder: newFolder,
+        body: mdBlock.trimStart(),
+        frontmatter: fm,
+       });
+       toast('已新建笔记并插入事例实图', '✓', 2600);
+      }
+      window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+      window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'figure_note' } }));
+      close();
+     } catch (err) {
+      toast(`插入笔记失败：${formatApiError(err)}`, '△', 3200);
+      confirmBtn.disabled = false;
+     }
+    });
+   },
+  });
  }
 
  focusedSessionId() {
@@ -1649,6 +1921,17 @@ export class ChatController {
 
   if (this.homeMode === 'daily') {
    this.daily.renderInto(dailyEl);
+   if (this.daily?._dirty) {
+    this.daily._dirty = false;
+    Promise.resolve(this.daily.load(true))
+     .then(() => {
+      const liveDailyEl = this.root?.querySelector('#homeDailyLayer');
+      if (this.homeMode === 'daily' && liveDailyEl?.isConnected) {
+       this.daily.renderInto(liveDailyEl);
+      }
+     })
+     .catch(() => {});
+   }
    return;
   }
 
@@ -1672,11 +1955,12 @@ export class ChatController {
     const s = this.getSession(tid);
     if (!s) return '';
     const m = MODE_MAP[s.mode] || MODE_MAP.chat;
+    const isIncog = Boolean(s.meta?.incognito);
     const on = tid === this.activeSid || tid === this.splitSid;
     return `<div class="sess-tab ${on ? 'active' : ''}" data-tab-sid="${esc(tid)}" title="双击可重命名会话">
-     <span style="display:inline-grid;place-items:center;color:var(--accent)">${m.icon || m.sym}</span>
+     <span style="display:inline-grid;place-items:center;color:var(--accent)">${isIncog ? ICONS.incognito : (m.icon || m.sym)}</span>
      <span class="t-name">${esc(s.title || '新对话')}</span>
-     ${this.openTabs.length > 1 ? `<button type="button" class="t-close" data-close-tab="${esc(tid)}" title="关闭标签" aria-label="关闭标签">✕</button>` : ''}
+     ${this.openTabs.length > 1 ? `<button type="button" class="t-close" data-close-tab="${esc(tid)}" title="关闭标签" aria-label="关闭标签">${ICONS.close}</button>` : ''}
     </div>`;
    })
    .join('');
@@ -1702,20 +1986,24 @@ export class ChatController {
   }
   this._toolbarCleanups = [];
 
+  const renderSnap = this._captureChatRenderSnapshot(chatEl);
   const isMob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
+  const activeSessForMob = this.getSession(this.activeSid) || {};
+  const mobTopRightHTML = `<button type="button" class="icon-btn kw-mob-circle-btn" id="btnChatMobMore" title="更多会话操作" aria-label="更多会话操作">${ICONS.more}</button>`;
   chatEl.innerHTML = `
-   <div class="session-tabs-bar">
+   ${renderMobTopbarHTML({
+    title: activeSessForMob.title || '新对话',
+    titleId: 'chatMobTitle',
+    titleAttr: `data-edit-title="${esc(this.activeSid || '')}"`,
+    rightHTML: mobTopRightHTML,
+    extraClass: 'kw-chat-mob-topbar',
+   })}
+   <div class="session-tabs-bar hide-on-mobile">
     <div class="chat-tabs-row">
-     <button type="button" class="icon-btn mobile-bar" id="btnMobileSb" title="打开对话列表" aria-label="打开对话列表">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
-     </button>
      <button type="button" class="icon-btn kw-expand-sb-btn hide-on-mobile" id="btnChatExpandSb" title="展开对话侧栏 (Ctrl+B)" aria-label="展开对话侧栏">
       ${ICONS.sidebarToggle}
      </button>
-     <button type="button" class="btn sm morph-back-btn" id="btnBackToDaily" title="回到今日">
-      <span style="color:var(--accent);display:inline-grid;place-items:center">${ICONS.navHome}</span><span>今日</span>
-     </button>
-     <div class="chat-tabs-scroll" id="chatTabsScroll">${tabsHTML}</div>
+     <div class="chat-tabs-scroll" id="chatTabsScroll" data-edge-fade="x">${tabsHTML}</div>
      <div class="chat-tabs-tail">
       ${
        this.openTabs.length > 1
@@ -1726,11 +2014,9 @@ export class ChatController {
      </div>
     </div>
     <button type="button" class="btn sm kw-conflict-badge" id="btnTopSyncConflicts" style="${conflictCnt ? '' : 'display:none'}" title="有待处理的同步冲突">${ICONS.alert}<span>${conflictCnt} ${isMob ? '处冲突' : '组冲突'}</span></button>
-    <!-- 顶部会话快捷操作：新建会话文件 + 总结入库 + 逻辑链 + 双栏 + 代码练习 -->
+    <!-- 顶部会话快捷操作：4 枚核心键 + 更多菜单（新建文件/资料库等收进更多，1180-1359px 下双栏与代码自动图标化防拥挤） -->
     <div class="chat-top-four-keys" id="chatTopFourKeys">
-     <button type="button" class="btn sm ghost" id="btnTopNewSessFile" title="在当前会话下新建文件（归属此会话，显示在左侧该会话下方）">
-      ${ICONS.filePlus}<span>${isMob ? '文件' : '新建文件'}</span>${this.getSessionFiles(focusedSid).length ? `<span class="mono">(${this.getSessionFiles(focusedSid).length})</span>` : ''}
-     </button>
+     <button type="button" class="hidden" id="btnTopNewSessFile" aria-hidden="true" tabindex="-1"></button>
      <button type="button" class="btn sm ghost" id="btnTopSummarize" title="${isMob ? '聊完把重点存成手机笔记，顺便更新掌握进度' : '聊完把重点整理成笔记存入本机库，并更新掌握进度'}">
       ${ICONS.archive}<span>${isMob ? '存笔记' : '存成笔记'}</span>
      </button>
@@ -1743,13 +2029,16 @@ export class ChatController {
      <button type="button" class="btn sm ghost ${this.inspectorOpen && this.inspectorTab === 'code' ? 'on' : ''} ${this._hasPendingAutoCode && !this.inspectorOpen ? 'accent' : ''}" id="btnToggleCodeWs" title="${isMob ? '打开下方代码练习面板，边聊边写代码' : '打开右侧代码练习器，边看讲解边写代码试运行'}">
       ${ICONS.code}<span>${isMob ? '代码' : '代码练习'}</span>
      </button>
+     <button type="button" class="icon-btn" id="btnChatTopMore" title="更多会话操作" aria-label="更多会话操作" style="width:30px;height:30px">
+      ${ICONS.more}
+     </button>
     </div>
    </div>
 
    <div class="chat-workspace ${this.inspectorOpen ? 'with-inspector' : ''} ${
     this.inspectorOpen && !isDeskCollapsed && (this.inspectorWide || this.inspectorTab === 'code' || this.inspectorTab === 'logic') ? 'wide-inspector' : ''
    } ${isDeskCollapsed ? 'is-insp-collapsed' : ''} ${this.inspectorOpen && this.logicDagPlugin.splitStage ? 'dag-split-stage' : ''} ${
-    isMobSheetOpen ? 'has-mobile-sheet' : ''
+    isMobSheetOpen ? 'has-mobile-sheet is-sheet-open' : ''
    }" style="${this.inspectorCustomWidth && !isDeskCollapsed ? `--insp-custom-w:${Math.round(this.inspectorCustomWidth)}px;` : ''}--kw-active-sheet-h:${activeSheetH}">
     <div class="chat-panes ${this.splitSid ? 'split' : ''}">
      ${this.renderPaneHTML(this.activeSid, 0)}
@@ -1757,10 +2046,10 @@ export class ChatController {
     </div>
     ${
      this.inspectorOpen
-      ? `<div class="insp-backdrop ${isPassThrough ? 'is-split-pass' : ''}" id="inspBackdrop"></div><aside class="inspector open is-mobile-sheet ${
+      ? `<div class="insp-backdrop ${isPassThrough ? 'is-split-pass' : ''}" id="inspBackdrop"></div><aside class="inspector chat-inspector open is-open is-mobile-sheet ${
          this.inspectorMobileCollapsed ? 'is-collapsed-bar' : ''
         } ${isFullscreenSheet ? 'is-fullscreen-sheet' : ''} ${this.inspectorTab === 'code' && this.inspectorMobileSplit && !this.inspectorMobileCollapsed ? 'is-mobile-split' : ''}" id="chatInspector" style="--kw-sheet-h:${Math.round(
-         this.inspectorMobileHeightVh
+         this.inspectorMobileHeightVh || 76
         )}dvh">${this.renderInspectorHTML(focusedSid)}</aside>`
       : ''
     }
@@ -1768,9 +2057,183 @@ export class ChatController {
   `;
 
   this.bindWorkspaceEvents();
-  this.mountPaneMessages(this.activeSid, 0);
-  if (this.splitSid) this.mountPaneMessages(this.splitSid, 1);
+  this.mountPaneMessages(this.activeSid, 0, { deferScroll: Boolean(renderSnap?.panes?.[0]) });
+  if (this.splitSid) this.mountPaneMessages(this.splitSid, 1, { deferScroll: Boolean(renderSnap?.panes?.[1]) });
+  this._restoreChatRenderSnapshot(renderSnap);
   requestAnimationFrame(() => this.app?.petalOrb?.sync?.());
+ }
+
+ _capturePaneScrollSnapshot(slotIdx, sid) {
+  const scrollBox = document.getElementById(`scroll-${slotIdx}`);
+  const msgsBox = document.getElementById(`msgs-${slotIdx}`);
+  const paneEl = scrollBox?.closest('.chat-pane');
+  const paneSid = paneEl?.dataset?.paneSid || sid || '';
+  if (!scrollBox || !msgsBox || !paneSid) return null;
+  const scrollTop = scrollBox.scrollTop;
+  const distBottom = scrollBox.scrollHeight - scrollTop - scrollBox.clientHeight;
+  const wasNearBottom = distBottom <= 72;
+  const scRect = scrollBox.getBoundingClientRect();
+  let anchorMid = '';
+  let anchorOffsetTop = 0;
+  let anchorIsStream = false;
+  const rows = msgsBox.querySelectorAll('.msg-row[data-mid], .msg-row[id^="stream-row-"]');
+  for (const row of rows) {
+   const r = row.getBoundingClientRect();
+   if (r.bottom > scRect.top + 8) {
+    if (row.dataset.mid) {
+     anchorMid = row.dataset.mid;
+     anchorOffsetTop = r.top - scRect.top;
+    } else if (row.id && row.id.startsWith('stream-row-')) {
+     anchorIsStream = true;
+     anchorOffsetTop = r.top - scRect.top;
+    }
+    break;
+   }
+  }
+  const openTraceMids = new Set();
+  const openAttrMids = new Set();
+  msgsBox.querySelectorAll('.msg-row[data-mid]').forEach((row) => {
+   const mid = row.dataset.mid;
+   if (!mid) return;
+   if (row.querySelector('details.think-trace-box')?.open) openTraceMids.add(mid);
+   if (row.querySelector('details.kw-mem-attr')?.open) openAttrMids.add(mid);
+  });
+  const streamTrace = msgsBox.querySelector(`#stream-row-${slotIdx} details.think-trace-box`);
+  const streamTraceUserOpen = Boolean(streamTrace?.open && streamTrace?.dataset?.userToggled === '1');
+  const inp = document.getElementById(`input-${slotIdx}`);
+  const inputSnap = inp
+   ? {
+      value: inp.value,
+      height: inp.style.height || '',
+      wasFocused: document.activeElement === inp,
+      selStart: typeof inp.selectionStart === 'number' ? inp.selectionStart : null,
+      selEnd: typeof inp.selectionEnd === 'number' ? inp.selectionEnd : null,
+     }
+   : null;
+  return {
+   slotIdx,
+   sid: paneSid,
+   scrollTop,
+   wasNearBottom,
+   anchorMid,
+   anchorOffsetTop,
+   anchorIsStream,
+   openTraceMids,
+   openAttrMids,
+   streamTraceUserOpen,
+   inputSnap,
+  };
+ }
+
+ _captureChatRenderSnapshot(chatEl) {
+  if (!chatEl || !chatEl.querySelector('.chat-pane')) return null;
+  const panes = {};
+  for (const slotIdx of [0, 1]) {
+   const snap = this._capturePaneScrollSnapshot(slotIdx);
+   if (snap) panes[slotIdx] = snap;
+  }
+  const inspBody = chatEl.querySelector('#chatInspector .insp-body');
+  return {
+   panes,
+   inspScrollTop: inspBody ? inspBody.scrollTop : 0,
+  };
+ }
+
+ _restorePaneScrollSnapshot(snap, sid, { keepLastTraceOpen = false } = {}) {
+  if (!snap) return;
+  const slotIdx = snap.slotIdx;
+  const scrollBox = document.getElementById(`scroll-${slotIdx}`);
+  const msgsBox = document.getElementById(`msgs-${slotIdx}`);
+  const st = sid ? this.slotState(sid) : null;
+  if (!scrollBox || !msgsBox || !st) return;
+
+  if (snap.sid === sid) {
+   // 先恢复展开中的思考过程与记忆归因折叠框，确保高度还原后再计算滚动锚点
+   msgsBox.querySelectorAll('.msg-row[data-mid]').forEach((row) => {
+    const mid = row.dataset.mid;
+    if (!mid) return;
+    if (snap.openTraceMids?.has(mid)) {
+     const d = row.querySelector('details.think-trace-box');
+     if (d) d.open = true;
+    }
+    if (snap.openAttrMids?.has(mid)) {
+     const d = row.querySelector('details.kw-mem-attr');
+     if (d) d.open = true;
+    }
+   });
+   if (keepLastTraceOpen || snap.streamTraceUserOpen) {
+    const allAi = msgsBox.querySelectorAll('.msg-row.ai');
+    const lastAi = allAi.length ? allAi[allAi.length - 1] : null;
+    const d = lastAi?.querySelector('details.think-trace-box');
+    if (d) d.open = true;
+   }
+
+   const pill = document.getElementById(`scrollBottomBtn-${slotIdx}`);
+   if (st._forceScrollBottomOnce) {
+    st._forceScrollBottomOnce = false;
+    this.scrollToBottomIfPinned(scrollBox, st, slotIdx, true);
+   } else if (st.userScrolledUp || !snap.wasNearBottom) {
+    st._progScrollUntil = performance.now() + 140;
+    let restored = false;
+    if (snap.anchorMid) {
+     const escMid = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(snap.anchorMid) : snap.anchorMid.replace(/"/g, '\\"');
+     const anchorRow = msgsBox.querySelector(`.msg-row[data-mid="${escMid}"]`);
+     if (anchorRow) {
+      const scRect = scrollBox.getBoundingClientRect();
+      const rRect = anchorRow.getBoundingClientRect();
+      const targetTop = scrollBox.scrollTop + (rRect.top - scRect.top) - snap.anchorOffsetTop;
+      scrollBox.scrollTop = Math.max(0, targetTop);
+      restored = true;
+     }
+    } else if (snap.anchorIsStream) {
+     const allAi = msgsBox.querySelectorAll('.msg-row.ai');
+     const lastAi = allAi.length ? allAi[allAi.length - 1] : null;
+     if (lastAi) {
+      const scRect = scrollBox.getBoundingClientRect();
+      const rRect = lastAi.getBoundingClientRect();
+      const targetTop = scrollBox.scrollTop + (rRect.top - scRect.top) - snap.anchorOffsetTop;
+      scrollBox.scrollTop = Math.max(0, targetTop);
+      restored = true;
+     }
+    }
+    if (!restored) {
+     scrollBox.scrollTop = Math.min(snap.scrollTop, Math.max(0, scrollBox.scrollHeight - scrollBox.clientHeight));
+    }
+    const dist = scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight;
+    st.userScrolledUp = dist > 68;
+    pill?.classList.toggle('hidden', !st.userScrolledUp);
+   } else {
+    this.scrollToBottomIfPinned(scrollBox, st, slotIdx, true);
+   }
+
+   if (snap.inputSnap) {
+    const inp = document.getElementById(`input-${slotIdx}`);
+    if (inp) {
+     if (snap.inputSnap.value && !inp.value) inp.value = snap.inputSnap.value;
+     if (snap.inputSnap.height) inp.style.height = snap.inputSnap.height;
+     if (snap.inputSnap.wasFocused) {
+      try {
+       inp.focus({ preventScroll: true });
+       if (snap.inputSnap.selStart !== null && snap.inputSnap.selEnd !== null) {
+        inp.setSelectionRange(snap.inputSnap.selStart, snap.inputSnap.selEnd);
+       }
+      } catch {}
+     }
+    }
+   }
+  } else {
+   this.scrollToBottomIfPinned(scrollBox, st, slotIdx, false);
+  }
+ }
+
+ _restoreChatRenderSnapshot(snap) {
+  if (!snap) return;
+  if (snap.panes?.[0]) this._restorePaneScrollSnapshot(snap.panes[0], this.activeSid);
+  if (this.splitSid && snap.panes?.[1]) this._restorePaneScrollSnapshot(snap.panes[1], this.splitSid);
+  if (snap.inspScrollTop > 0) {
+   const nextInspBody = document.querySelector('#chatInspector .insp-body');
+   if (nextInspBody) nextInspBody.scrollTop = snap.inspScrollTop;
+  }
  }
 
  resolveSessionModel(s) {
@@ -2088,21 +2551,37 @@ export class ChatController {
 
     ${
      Array.isArray(s.meta?.draft_refs) && s.meta.draft_refs.length
-      ? `<div class="chat-draft-index-bar" data-draft-index-bar="${esc(sid)}">
-          <span class="chat-draft-index-lbl">草稿箱索引</span>
-          <div class="chat-draft-index-list">
-           ${s.meta.draft_refs
-            .slice(0, 6)
-            .map(
-             (dr) => `<button type="button" class="chat-draft-chip" data-open-draft-ref="${esc(dr.id)}" data-draft-sid="${esc(sid)}" data-draft-status="${esc(dr.status || 'pending')}" data-note-path="${esc(dr.note_path || '')}" title="${dr.status === 'accepted' ? `点击打开已入库笔记：${esc(dr.title)}` : `点击审阅草稿：${esc(dr.title)}`}">
-              <span class="kw-draft-dot is-${esc(dr.status || 'pending')}"></span>
-              <span class="chat-draft-chip-title">${esc(dr.title || '笔记草稿')}</span>
-              <span class="chat-draft-chip-state">${dr.status === 'accepted' ? '已入库' : '待确认'}</span>
-             </button>`
-            )
-            .join('')}
+      ? `<details class="chat-draft-fold" data-draft-index-bar="${esc(sid)}">
+          <summary class="chat-draft-fold-sum">
+           <span class="chat-draft-index-lbl">草稿箱 (${s.meta.draft_refs.length})</span>
+           <span class="tiny">${esc(s.meta.draft_refs[0]?.title || '笔记草稿')}</span>
+           <span class="chat-draft-fold-hint">展开</span>
+          </summary>
+          <div class="chat-draft-index-bar">
+           <div class="chat-draft-index-list" data-edge-fade="x">
+            ${s.meta.draft_refs
+             .slice(0, 6)
+             .map(
+              (dr) => `<button type="button" class="chat-draft-chip" data-open-draft-ref="${esc(dr.id)}" data-draft-sid="${esc(sid)}" data-draft-status="${esc(dr.status || 'pending')}" data-note-path="${esc(dr.note_path || '')}" title="${dr.status === 'accepted' ? `点击打开已入库笔记：${esc(dr.title)}` : `点击审阅草稿：${esc(dr.title)}`}">
+               <span class="kw-draft-dot is-${esc(dr.status || 'pending')}"></span>
+               <span class="chat-draft-chip-title">${esc(dr.title || '笔记草稿')}</span>
+               <span class="chat-draft-chip-state">${dr.status === 'accepted' ? '已入库' : '待确认'}</span>
+              </button>`
+             )
+             .join('')}
+           </div>
+           <button type="button" class="btn sm ghost chat-draft-box-link" data-goto-drafts-box="1" title="前往笔记库草稿箱查看全部待确认草稿">草稿箱 →</button>
           </div>
-          <button type="button" class="btn sm ghost chat-draft-box-link" data-goto-drafts-box="1" title="前往笔记库草稿箱查看全部待确认草稿">草稿箱 →</button>
+         </details>`
+      : ''
+    }
+
+    ${
+     s.meta?.incognito
+      ? `<div class="kw-incognito-bar" data-incognito-bar="${esc(sid)}">
+          <span class="kw-incognito-badge">${ICONS.incognito}<span>无痕模式</span></span>
+          <span class="kw-incognito-txt">临时无痕对话 · 不参考也不写入个人记忆、历史记录与知识网</span>
+          <button type="button" class="btn sm ghost kw-incognito-exit" data-exit-incognito="${esc(sid)}" title="永久删除此无痕会话并离开">清空并退出</button>
          </div>`
       : ''
     }
@@ -2187,62 +2666,29 @@ export class ChatController {
       </button>
       <div class="slash-popup hidden" id="slash-${slotIdx}"></div>
 
-      <!-- 模型与快捷技能条：模型胶囊、一键分步白板、专项技能速选、解题分支与模式/资料胶囊 -->
+      <!-- 极简活跃上下文胶囊（仅当挂载资料库、开启引导学/特殊模式/专项技能或项目目录时才轻巧出现，静息态零干扰） -->
       ${(() => {
-       const pinned = st.pinnedSkills || [];
-       const visualOn = pinned.includes('visual');
-       const otherPinnedCnt = pinned.filter((x) => x !== 'visual').length;
-       return `<div class="composer-toolbar is-minimal-bar" id="composerToolbar-${slotIdx}">
-       <button type="button" class="composer-scroll-btn is-prev" data-tb-scroll="-1" aria-label="向左滑动工具栏" title="向左滑动">
-        <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.6 2.5L4.1 6l3.5 3.5"/></svg>
-       </button>
-       <div class="composer-toolbar-scroll" id="composerToolbarScroll-${slotIdx}">
-        <button type="button" class="pill-select model-pill" data-pop="model" title="${explicitModel ? '当前会话指定模型（点击可切换）' : '当前跟随任务默认路由模型（点击可切换）'}">
-         <span class="sym">${ICONS.model}</span>
-         <span class="pill-lbl">${esc(activeModel.name)}</span>
-         ${CHEV_SVG}
-        </button>
-
-        ${
-         (this.meta?.kbs || []).length > 0 || kbCount > 0
-          ? `<button type="button" class="pill-select ${kbCount ? 'is-skill-on' : ''}" id="btnKbPick-${slotIdx}" data-open-kb-pick="${slotIdx}" title="搜索、自动推荐并挂载参考知识库"><span class="sym">${ICONS.kb}</span><span class="pill-lbl">${kbCount ? `参考库 (${kbCount})` : '参考库'}</span>${CHEV_SVG}</button>`
-          : ''
-        }
-
-        ${(() => {
-         if (!this.isProjectModeSession(s)) return '';
-         const pSt = this.getSessionProjectStatus(sid);
-         const pj = pSt?.bound ? pSt.project : null;
-         return `<button type="button" class="pill-select ${pj ? 'is-skill-on' : ''}" id="btnProjWs-${slotIdx}" data-open-project-ws="${slotIdx}" data-project-mode-toolbar="${esc(sid)}" title="${pj ? `本会话项目：${esc(pj.name)}（${esc(getTeachModeLabel(pj.teach_mode))}）· 点击浏览文件或切换审批档位` : '为当前工程项目模式会话绑定本地项目目录'}"><span class="sym">${ICONS.folder}</span><span class="pill-lbl">${pj ? `${esc(pj.name)} · ${esc(getTeachModeLabel(pj.teach_mode))}` : '项目目录'}</span></button>`;
-        })()}
-
-        <button type="button" class="pill-select composer-skill-toggle ${visualOn ? 'is-skill-on' : ''}" id="btnVisualSkill-${slotIdx}" data-toggle-skill="visual" data-skill-slot="${slotIdx}" aria-pressed="${visualOn ? 'true' : 'false'}" title="开启后 AI 边讲边画可翻页白板图解；关闭时零额外上下文开销">
-         <span class="sym">${ICONS.stepboard}</span>
-         <span class="skill-btn-lbl">${visualOn ? '分步白板 · 开' : '分步白板'}</span>
-        </button>
-
-        <button type="button" class="pill-select composer-skills-pick ${otherPinnedCnt ? 'is-skill-on' : ''}" id="btnSkillsPick-${slotIdx}" data-open-skills-pick="${slotIdx}" title="快速勾选/关闭专项技能（不用时关闭，零额外上下文开销）">
-         <span class="sym">${ICONS.skill}</span>
-         <span class="skill-btn-lbl">${otherPinnedCnt ? `技能 (${otherPinnedCnt})` : '技能'}</span>
-         ${CHEV_SVG}
-        </button>
-
-        <button type="button" class="pill-select" data-subagent="solver" title="开启独立解题分支，不打乱当前主线">
-         <span class="sym">${ICONS.branch}</span>
-         <span>解题分支</span>
-        </button>
-
-        ${
-         s.mode && s.mode !== 'chat'
-          ? `<button type="button" class="pill-select is-mode-btn" data-open-mode-pick="${slotIdx}" title="点击切换当前教学对话模式"><span>${esc(modeObj.label)}</span>${CHEV_SVG}</button>`
-          : ''
-        }
-        ${this.renderActiveSkillPillsHTML(st, sid)}
-       </div>
-       <button type="button" class="composer-scroll-btn is-next" data-tb-scroll="1" aria-label="向右滑动工具栏" title="向右滑动">
-        <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.4 2.5L7.9 6l-3.5 3.5"/></svg>
-       </button>
-      </div>`;
+       const qt = st.quickToggles || {};
+       const guidedOn = Boolean(qt.guided_learning);
+       const isProjSess = this.isProjectModeSession(s);
+       const pSt = isProjSess ? this.getSessionProjectStatus(sid) : null;
+       const pj = pSt?.bound ? pSt.project : null;
+       const activeSkillHtml = this.renderActiveSkillPillsHTML(st, sid);
+       const pills = [];
+       if (s.mode && s.mode !== 'chat') {
+        pills.push(`<button type="button" class="kw-comp-active-chip" data-open-mode-pick="${slotIdx}" title="点击切换对话模式">${modeObj.icon || ''}<span>${esc(modeObj.label)}</span></button>`);
+       }
+       if (kbCount) {
+        pills.push(`<button type="button" class="kw-comp-active-chip is-accent" id="btnKbPick-${slotIdx}" data-open-kb-pick="${slotIdx}" title="管理已挂载的参考资料库">${ICONS.kb}<span>参考库 (${kbCount})</span></button>`);
+       }
+       if (isProjSess) {
+        pills.push(`<button type="button" class="kw-comp-active-chip ${pj ? 'is-accent' : ''}" id="btnProjWs-${slotIdx}" data-open-project-ws="${slotIdx}" data-project-mode-toolbar="${esc(sid)}">${ICONS.folder}<span>${pj ? esc(pj.name) : '绑定项目目录'}</span></button>`);
+       }
+       if (guidedOn) {
+        pills.push(`<span class="kw-comp-active-chip is-accent"><span>${ICONS.modeTutor}</span><span>引导学</span><button type="button" class="kw-comp-chip-x" data-dismiss-quick="guided_learning" data-quick-slot="${slotIdx}" aria-label="关闭引导学">×</button></span>`);
+       }
+       if (activeSkillHtml) pills.push(activeSkillHtml);
+       return `<div class="composer-active-pills ${pills.length ? '' : 'hidden'}" id="composerToolbarScroll-${slotIdx}" data-edge-fade="x">${pills.join('')}</div>`;
       })()}
 
       <div id="ldag-banner-host-${slotIdx}">${this.logicDagPlugin.renderComposerFocusBannerHTML(sid)}</div>
@@ -2255,10 +2701,13 @@ export class ChatController {
         <div class="composer-upload-btns">
          <input type="file" id="photo-inp-${slotIdx}" accept="image/*" capture="environment" style="display:none" multiple>
          <input type="file" id="file-inp-${slotIdx}" ${isNativeMobileShell() ? 'accept="*/*"' : 'accept="image/*,.txt,.md,.markdown,.pdf,.docx,.csv,.json,.html,.htm,.py,.c,.cpp,.cc,.h,.hpp,.js,.mjs,.ts,.tsx,.sql,.java,.rs,.go,.yaml,.yml,.tex,.log"'} style="display:none" multiple>
-         <button type="button" class="composer-plus-btn" id="btnComposerPlus-${slotIdx}" data-composer-plus="${slotIdx}" title="上传文件/图片、切换对话模式、挂载知识库与教学调节" aria-label="更多输入与模式选项">
+         <button type="button" class="composer-plus-btn" id="btnComposerPlus-${slotIdx}" data-composer-plus="${slotIdx}" title="上传文件/图片、切换模型、挂载资料库、技能与无痕模式" aria-label="更多输入与模式选项">
           <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 3.5v11M3.5 9h11"/></svg>
          </button>
-         <span class="tiny hide-on-mobile composer-enter-hint" style="margin-left:4px">${this.app?.interactionPrefs?.send_on_enter !== false ? '按 Enter 发送，Shift+Enter 换行' : 'Enter 换行，Ctrl/Cmd+Enter 发送'}</span>
+         <button type="button" class="composer-model-subtle hide-on-mobile" data-pop="model" title="${explicitModel ? '当前会话指定模型（点击可切换）' : '当前跟随任务默认路由模型（点击可切换）'}">
+          <span>${esc(activeModel.name)}</span>
+          ${CHEV_SVG}
+         </button>
         </div>
         <div class="composer-foot-right">
          ${this.renderContextRingButtonHTML(sid, slotIdx)}
@@ -2323,6 +2772,23 @@ export class ChatController {
    pickBtn.classList.toggle('is-skill-on', otherPinnedCnt > 0);
    const lbl = pickBtn.querySelector('.skill-btn-lbl');
    if (lbl) lbl.textContent = otherPinnedCnt ? `技能 (${otherPinnedCnt})` : '技能';
+  }
+  const qt = st.quickToggles || {};
+  const guidedBtn = barScroll.querySelector(`[data-toggle-quick="guided_learning"]`);
+  if (guidedBtn) {
+   const on = Boolean(qt.guided_learning);
+   guidedBtn.classList.toggle('is-skill-on', on);
+   guidedBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+   const lbl = guidedBtn.querySelector('.quick-btn-lbl');
+   if (lbl) lbl.textContent = on ? '引导学 · 开' : '引导学';
+  }
+  const visualExBtn = barScroll.querySelector(`[data-toggle-quick="visual_examples"]`);
+  if (visualExBtn) {
+   const on = Boolean(qt.visual_examples);
+   visualExBtn.classList.toggle('is-skill-on', on);
+   visualExBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+   const lbl = visualExBtn.querySelector('.quick-btn-lbl');
+   if (lbl) lbl.textContent = on ? '配事例图 · 开' : '配事例图';
   }
 
   barScroll.querySelectorAll('.kw-active-skill-pill').forEach((el) => el.remove());
@@ -2484,9 +2950,14 @@ export class ChatController {
   const st = this.slotState(sid);
   const { activeModel } = this.resolveSessionModel(s);
   const u = st.contextUsage || s?.meta?.context_usage || null;
-  const sessWin = Number(s?.settings?.context_window || 0);
-  const windowLimit = Math.max(4096, Number(windowOverride || sessWin || u?.window_limit || activeModel?.context_window || 128000));
-  const budgetLimit = Number(s?.settings?.context_budget || u?.context_budget || Math.round(windowLimit * 0.65));
+  const modelNativeWin = Math.max(4096, Math.round(Number(activeModel?.context_window || 128000)));
+  const rawSessWin = Number(s?.settings?.context_window || 0);
+  const clampedSessWin = rawSessWin > 0 ? Math.min(rawSessWin, modelNativeWin) : 0;
+  const rawUsageWin = Number(u?.window_limit || 0);
+  const clampedUsageWin = rawUsageWin > 0 ? Math.min(rawUsageWin, modelNativeWin) : 0;
+  const overrideWin = Number(windowOverride || 0) > 0 ? Math.min(Number(windowOverride), modelNativeWin) : 0;
+  const windowLimit = Math.max(4096, overrideWin || clampedSessWin || clampedUsageWin || modelNativeWin);
+  const budgetLimit = Math.min(windowLimit, Number(s?.settings?.context_budget || u?.context_budget || Math.round(windowLimit * 0.65)));
 
   const attChars = (st.pendingUploads || []).reduce(
    (acc, it) => acc + Number(it.chars || (it.kind === 'image' ? 1100 : 0)),
@@ -2601,6 +3072,9 @@ export class ChatController {
   } else {
    btn.innerHTML = this.renderContextRingInnerHTML(m);
   }
+  try {
+   document.querySelector('.kw-ctx-effort-pop')?._updateLiveMetrics?.();
+  } catch {}
  }
 
  openContextUsagePopover(anchorBtn, sid, slotIdx) {
@@ -2641,18 +3115,22 @@ export class ChatController {
     mode: item.mode || 'tutor',
     icon: item.isCode ? ICONS.code : modeIconMap[item.mode] || ICONS.modeTutor,
     title: item.title,
-    desc: item.claimed ? `今天聊过了 ✓ · ${item.reason}` : item.reason,
+    desc: item.claimed ? `今天聊过了 · ${item.reason}` : item.reason,
     prompt: item.prompt,
    })),
   };
  }
 
- mountPaneMessages(sid, slotIdx) {
+ mountPaneMessages(sid, slotIdx, { deferScroll = false, keepLastTraceOpen = false } = {}) {
   const container = document.getElementById(`msgs-${slotIdx}`);
   const scrollBox = document.getElementById(`scroll-${slotIdx}`);
   if (!container) return;
   const st = this.slotState(sid);
   const s = this.getSession(sid);
+  const inlineSnap =
+   !deferScroll && container.querySelector('.msg-row')
+    ? this._capturePaneScrollSnapshot(slotIdx, sid)
+    : null;
 
   const isLocalPreviewHost = typeof location !== 'undefined' && (location.hostname === '127.0.0.1' || location.hostname === 'localhost');
   const forcePreviewEmpty = isLocalPreviewHost && new URLSearchParams(location.search || '').get('kw_preview_empty') === '1';
@@ -2693,8 +3171,34 @@ export class ChatController {
      : s?.mode === 'quiz'
      ? '挑个知识点做几道题检验一下'
      : '今天想弄懂哪个问题？';
-   container.innerHTML =
-    isEmptyUser || !cards.length
+   const isIncognitoEmpty = Boolean(s?.meta?.incognito);
+   const neutralIncogStarters = [
+    { title: '用直观类比解释一个抽象概念', desc: '不带任何历史偏好，从零清晰拆解原理', prompt: '请用生活类比和最小步骤，清晰讲透香农信息熵的物理直觉。' },
+    { title: '帮我推导并验证一道数学或物理题', desc: '逐步演算每一步依据，可交互画图验证', prompt: '请推导一阶 RC 低通滤波器的幅频响应，并用可调截止频率的函数图展示。' },
+    { title: '审阅一段思路或代码边界', desc: '独立临时讨论，结束后不写入记忆与知识网', prompt: '请帮我分析二分查找中左右闭区间与左闭右开写法的循环不变量区别。' },
+   ];
+   container.innerHTML = isIncognitoEmpty
+    ? `
+    ${mobOfflineBanner}
+    <div class="welcome is-incognito-welcome">
+     <div class="kw-incog-welcome-ico" aria-hidden="true">${ICONS.incognito}</div>
+     <h1>临时无痕对话</h1>
+     <p class="welcome-empty-desc">本次对话不读取也不写入你的个人学习画像、长期记忆、历史记录与知识网，退出清空后不留痕迹。</p>
+     <div class="starter-grid">
+      ${neutralIncogStarters
+       .map(
+        (c) => `<button type="button" class="starter-card" data-starter-mode="chat" data-starter="${esc(c.prompt)}">
+         <div class="starter-card-body">
+          <div class="s-title">${esc(c.title)}</div>
+          <div class="s-desc">${esc(c.desc)}</div>
+         </div>
+        </button>`
+       )
+       .join('')}
+     </div>
+    </div>
+   `
+    : isEmptyUser || !cards.length
      ? `
     ${mobOfflineBanner}
     <div class="welcome is-empty-user">
@@ -2727,7 +3231,7 @@ export class ChatController {
          <div class="starter-card-head">
           <span class="s-sym">${c.icon}</span>
           <span class="chip ${c.kind === 'wrong' ? 'err' : c.kind === 'review' ? 'warn' : 'accent'}">${esc(c.subject || '今日推荐')}</span>
-          <span class="starter-card-go">${c.claimed ? '已学 ✓' : '开始 →'}</span>
+          <span class="starter-card-go">${c.claimed ? '已学' : '开始 →'}</span>
          </div>
          <div class="starter-card-body">
           <div class="s-title">${renderInlineMath(c.title)}</div>
@@ -2826,6 +3330,14 @@ export class ChatController {
    if (m.role === 'user') {
     lastUserContent = m.content || '';
     const cmd = m.meta?.command;
+    const rawUserContent = String(m.content || '');
+    let displayUserContent = rawUserContent;
+    if (cmd) {
+     const cmdClean = String(cmd).trim();
+     const escCmd = cmdClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+     const stripped = rawUserContent.replace(new RegExp(`^\\s*${escCmd}(?=$|[\\s:：,，;；/\\-])\\s*`), '');
+     if (stripped !== rawUserContent) displayUserContent = stripped;
+    }
     const imgs = Array.isArray(m.meta?.images) ? m.meta.images : [];
     const atts = Array.isArray(m.meta?.attachments) ? m.meta.attachments : [];
     const imgsHTML = imgs.length
@@ -2841,7 +3353,7 @@ export class ChatController {
      : '';
     htmlParts.push(`
      <div class="msg-row user" data-mid="${esc(m.id)}">
-      <div class="msg-user-bubble">${imgsHTML}${cmd ? `<span class="msg-cmd-tag">${esc(cmd)}</span>` : ''}${renderInlineMath(m.content || '')}${attsHTML}</div>
+      <div class="msg-user-bubble">${imgsHTML}${cmd ? `<span class="msg-cmd-tag">${esc(cmd)}</span>` : ''}${renderInlineMath(displayUserContent)}${attsHTML}</div>
       <div class="msg-hover-bar">
        <button type="button" data-msg-act="edit" data-mid="${esc(m.id)}">编辑重发</button>
        <button type="button" data-msg-act="fork" data-mid="${esc(m.id)}">从此分叉</button>
@@ -2876,6 +3388,7 @@ export class ChatController {
    const answerParts = [];
    const mergedSources = [];
    const usageTotal = { input: 0, output: 0 };
+   let totalThinkingMs = 0;
    let primaryMid = turnMsgs[turnMsgs.length - 1]?.id || m.id;
 
    turnMsgs.forEach((tm, idx) => {
@@ -2890,13 +3403,35 @@ export class ChatController {
       usageTotal.input += Number(tm.meta.usage.input || 0);
       usageTotal.output += Number(tm.meta.usage.output || 0);
      }
-     const { thoughts, cleanText } = extractThinkingSegments(tm.content || '');
-     for (const th of thoughts) {
-      if (th.text) traceItems.push({ kind: 'think', text: th.text });
+     if (Number(tm.meta?.thinking_ms || 0) > 0) {
+      totalThinkingMs += Number(tm.meta.thinking_ms);
      }
+     const { thoughts, cleanText } = extractThinkingSegments(tm.content || '');
+     const seenThink = new Set();
+     const metaThink = typeof tm.meta?.thinking === 'string' ? tm.meta.thinking.trim() : '';
+     if (metaThink) {
+      seenThink.add(metaThink);
+      traceItems.push({ kind: 'think', text: metaThink });
+     }
+     for (const th of thoughts) {
+      const thTxt = String(th.text || '').trim();
+      if (thTxt && !seenThink.has(thTxt)) {
+       seenThink.add(thTxt);
+       traceItems.push({ kind: 'think', text: thTxt });
+      }
+     }
+     const isSubstantive = Boolean(
+      cleanText && (
+       cleanText.length >= 140 ||
+       /```(?:stepboard|whiteboard|plot|quiz|mermaid|svg|code|[a-z]*)/i.test(cleanText) ||
+       /^#{1,4}\s/m.test(cleanText) ||
+       /^\|.+\|/m.test(cleanText) ||
+       /\$\$[\s\S]+\$\$/.test(cleanText)
+      )
+     );
      const isIntermediateStep = idx < lastAssistantIdx || Boolean(tm.tool_calls?.length && idx < turnMsgs.length - 1);
      if (cleanText) {
-      if (isIntermediateStep) {
+      if (isIntermediateStep && !isSubstantive) {
        traceItems.push({ kind: 'think', text: cleanText });
       } else {
        answerParts.push(cleanText);
@@ -2930,7 +3465,9 @@ export class ChatController {
    const finalAnswer = answerParts.filter(Boolean).join('\n\n').trim();
    this._cleanAnswers.set(primaryMid, finalAnswer);
    const tutorTitle = this.app.tutorName || 'AI 导师';
-   const traceHTML = traceItems.length ? this.renderUnifiedTraceBoxHTML(traceItems, { open: false, streaming: false }) : '';
+   const traceHTML = traceItems.length
+    ? this.renderUnifiedTraceBoxHTML(traceItems, { open: false, streaming: false, elapsedMs: totalThinkingMs })
+    : '';
    const answerHTML = finalAnswer
     ? renderMarkdown(finalAnswer, { sources: mergedSources })
     : !traceHTML
@@ -2943,9 +3480,9 @@ export class ChatController {
    const runCps = turnRunId && st.runCheckpoints ? st.runCheckpoints[turnRunId] : null;
    const activeCps = Array.isArray(runCps) ? runCps.filter((c) => !c.reverted) : [];
    const undoRunHTML = activeCps.length
-    ? `<button type="button" class="msg-draft-ref-pill" data-revert-run="${esc(turnRunId)}" title="一键撤回本轮修改并字节级还原（${esc(activeCps.map((x) => x.display_path || x.path).join('、'))}）">↶ 一键撤回 (${activeCps.length} 项：${esc(activeCps.map((x) => x.display_path || x.path).slice(0, 2).join('、'))}${activeCps.length > 2 ? '…' : ''})</button>`
+    ? `<button type="button" class="msg-draft-ref-pill" data-revert-run="${esc(turnRunId)}" title="一键撤回本轮修改并还原原文件（${esc(activeCps.map((x) => x.display_path || x.path).join('、'))}）">↶ 一键撤回 (${activeCps.length} 项：${esc(activeCps.map((x) => x.display_path || x.path).slice(0, 2).join('、'))}${activeCps.length > 2 ? '…' : ''})</button>`
     : Array.isArray(runCps) && runCps.length
-    ? `<span class="tiny" data-reverted-run="${esc(turnRunId)}" style="color:var(--ink-3);margin-left:4px">✓ 已一键撤回本轮文件修改</span>`
+    ? `<span class="tiny" data-reverted-run="${esc(turnRunId)}" style="color:var(--ink-3);margin-left:4px">已一键撤回本轮文件修改</span>`
     : '';
    const sCurForTurn = this.getSession(sid);
    const turnDraftRefs = (sCurForTurn?.meta?.draft_refs || []).filter(
@@ -2955,11 +3492,14 @@ export class ChatController {
     ? `<div class="msg-draft-ref-row">${turnDraftRefs
        .map(
         (dr) =>
-         `<button type="button" class="msg-draft-ref-pill" data-open-draft-ref="${esc(dr.id)}" data-draft-sid="${esc(sid)}" data-draft-status="${esc(dr.status || 'pending')}" data-note-path="${esc(dr.note_path || '')}" title="点击直达草稿箱对应条目">${dr.status === 'accepted' ? `✓ 已入库：${esc(dr.title || '查看笔记')}` : `□ 草稿箱索引：${esc(dr.title || '点击审阅')} →`}</button>`
+         `<button type="button" class="msg-draft-ref-pill" data-open-draft-ref="${esc(dr.id)}" data-draft-sid="${esc(sid)}" data-draft-status="${esc(dr.status || 'pending')}" data-note-path="${esc(dr.note_path || '')}" title="点击直达草稿箱对应条目">${dr.status === 'accepted' ? `已入库：${esc(dr.title || '查看笔记')}` : `草稿箱索引：${esc(dr.title || '点击审阅')} →`}</button>`
        )
        .join('')}<button type="button" class="msg-draft-ref-goto" data-goto-drafts-box="1">前往草稿箱</button></div>`
     : '';
-   const enabledRules = loadLocalLearnRules().filter((r) => r && r.enabled !== false && String(r.text || '').trim());
+   const rawAppliedHabits = Array.isArray(st.context?.applied_habits)
+    ? st.context.applied_habits
+    : filterLocalLearnRulesForSession(loadLocalLearnRules(), sCurForTurn);
+   const enabledRules = rawAppliedHabits.filter((r) => r && r.enabled !== false && String(r.text || '').trim());
    const memStrat = st.context?.memory?.strategy || 'v6';
    const memHits = (st.context?.memory?.items || []).filter((it) => it && (it.content || it.key || it.title)).slice(0, 3);
    const attrCount = enabledRules.length + memHits.length;
@@ -2970,7 +3510,7 @@ export class ChatController {
          ${enabledRules
           .map(
            (r) => `<div class="kw-mem-attr-row">
-            <span class="chip">${esc(r.category || '习惯')}</span>
+            <span class="chip">${esc(r.category || '习惯')}${r.subject && r.subject !== 'global' ? ` · ${esc(r.subject)}` : ''}</span>
             <span class="kw-mem-attr-txt">${esc(r.text)}</span>
             <button type="button" class="btn sm ghost danger" data-forget-rule="${esc(r.id || r.text)}">忘掉这条</button>
            </div>`
@@ -3031,6 +3571,7 @@ export class ChatController {
      <div class="msg-hover-bar">
       <button type="button" data-msg-act="copy" data-mid="${esc(primaryMid)}">复制解答</button>
       <button type="button" data-msg-act="regen" data-mid="${esc(primaryMid)}">重新生成</button>
+      <button type="button" data-msg-act="quick-thought" data-mid="${esc(primaryMid)}" title="随手记下此刻的顿悟、疑问或反驳，自动存入草稿箱并关联本场主题">记一句想法</button>
       <button type="button" data-msg-act="save-note" data-mid="${esc(primaryMid)}" title="送入笔记草稿箱，可修改内容与知识脉络后再入库">存草稿箱</button>
       <button type="button" data-msg-act="retell" data-mid="${esc(primaryMid)}" title="遮住原回答用自己的话讲一遍，AI 会把你讲的模型画出来并标红纠偏">复述检验</button>
       <button type="button" data-msg-act="fork" data-mid="${esc(primaryMid)}">分叉探讨</button>
@@ -3091,7 +3632,11 @@ export class ChatController {
    mountEpicycleSpinner(container.querySelector('.epicycle-spin'));
   }
 
+  const curSessForHydrate = this.getSession(sid);
   hydrateInteractiveBlocks(container, {
+   completedPrereqs: Array.isArray(curSessForHydrate?.meta?.completed_prereqs)
+    ? curSessForHydrate.meta.completed_prereqs
+    : [],
    onQuizSignal: async (kind, concept) => {
     const res = await api.post(`/api/chat/sessions/${sid}/signal`, { kind, concept });
     toast(
@@ -3100,8 +3645,22 @@ export class ChatController {
     );
    },
    onSaveQuiz: async (quizPayload) => {
-    await api.post('/api/learn/questions/from-chat', { ...quizPayload, session_id: sid });
-    toast(quizPayload.add_to_wrong ? '已收入题库并记入错题本' : '已收入 对话随堂题库 ', '✓');
+    const res = await api.post('/api/learn/questions/from-chat', { ...quizPayload, session_id: sid });
+    if (!quizPayload.silent) {
+     toast(quizPayload.add_to_wrong ? '已收入题库并记入错题本' : '已收入 对话随堂题库 ', '✓');
+    }
+    return res;
+   },
+   onGradeQuiz: async ({ question_id, answer, reasoning = '' }) => {
+    if (!question_id) return null;
+    const res = await api.post('/api/learn/grade', {
+     question_id,
+     answer: String(answer || ''),
+     reasoning: String(reasoning || ''),
+     session_id: sid,
+    });
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'chat_quiz' } }));
+    return res;
    },
    onLessonParsed: (lesson) => {
     st.lesson = lesson;
@@ -3128,14 +3687,19 @@ export class ChatController {
    onCollectModel: async ({ title, alt, raw }) => {
     const s = this.getSession(sid);
     const bodyMd = `> [!abstract] 思维模型摘要\n> ${alt || title}\n\n${raw}`;
+    const inferredFolder = this._inferSessionSubjectFolder(s);
     const draft = await api.post(`/api/chat/sessions/${sid}/message-draft`, {
      title: `思维模型 · ${title || s?.title || '白板图解'}`,
      body: bodyMd,
-     folder: this.app.defaultNoteFolder?.() || '思维模型',
+     folder: inferredFolder,
+     subject: inferredFolder,
     });
+    window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'chat_note' } }));
     this._syncLocalDraftRef(sid, draft, {});
-    toast('已将这张白板模型收入笔记草稿箱 ✓', '✓', 3200);
+    toast('已将这张白板模型收入笔记草稿箱', '✓', 3200);
    },
+   onInsertFigureToNote: (fig) => this._openInsertFigureToNoteModal(sid, fig),
   });
 
   this._bindInlineCodeCards(container, sid);
@@ -3143,7 +3707,13 @@ export class ChatController {
   this._restoreMessageHighlights(container, sid);
   this._bindSelectionPopover(container, sid, slotIdx);
   this._renderQuoteStrip(sid, slotIdx);
-  this.scrollToBottomIfPinned(scrollBox, st, slotIdx, false);
+  if (!deferScroll) {
+   if (inlineSnap) {
+    this._restorePaneScrollSnapshot(inlineSnap, sid, { keepLastTraceOpen });
+   } else {
+    this.scrollToBottomIfPinned(scrollBox, st, slotIdx, false);
+   }
+  }
  }
 
  _bindInlineCodeCards(container, sid) {
@@ -3225,7 +3795,7 @@ export class ChatController {
   strip.classList.remove('hidden');
   strip.innerHTML = `
    <span class="composer-quote-tag">↳ 追问摘录</span>
-   <span class="composer-quote-txt" title="${esc(q)}">「${esc(q.slice(0, 96))}${q.length > 96 ? '…' : ''}」</span>
+   <span class="composer-quote-txt" title="${esc(q)}">“${esc(q.slice(0, 96))}${q.length > 96 ? '…' : ''}”</span>
    <button type="button" class="composer-quote-x" data-clear-quote="${slotIdx}" aria-label="取消引用" title="取消引用">×</button>
   `;
   strip.querySelector('[data-clear-quote]')?.addEventListener('click', () => {
@@ -3426,50 +3996,49 @@ export class ChatController {
   }
  }
 
- renderUnifiedTraceBoxHTML(traceItems = [], { open = false, streaming = false, elapsedMs = 0 } = {}) {
-  if (!traceItems.length) return '';
+ _buildTraceTitle(traceItems = [], { streaming = false, elapsedMs = 0 } = {}) {
   const toolSteps = traceItems.filter((x) => x.kind === 'tool');
   const secStr = elapsedMs > 0 ? (elapsedMs / 1000).toFixed(1) : '';
   const stepCount = traceItems.length;
-  let title = '';
   if (streaming) {
    const runningTool = [...toolSteps].reverse().find((t) => t.running);
-   title = runningTool
+   return runningTool
     ? `调用 ${runningTool.name} · ${secStr || '0.0'} 秒`
     : `思考中 · ${secStr || '0.0'} 秒`;
-  } else {
-   title = secStr ? `思考 ${secStr} 秒 · ${stepCount} 步` : `思考过程 · ${stepCount} 步`;
   }
+  return secStr ? `思考 ${secStr} 秒 · ${stepCount} 步` : `思考过程 · ${stepCount} 步`;
+ }
 
-  let subSessionId = '';
-  const stepsHTML = traceItems
-   .map((it) => {
-    if (it.kind === 'think') {
-     const inner = renderMarkdown(it.text || '', { _insideThink: true });
-     return `<div class="think-trace-step">${inner || '<span class="tiny">思考中…</span>'}</div>`;
-    }
-    const subMatch = String(it.result || '').match(/\[子会话 #([a-z0-9]+)/i);
-    if (subMatch && !subSessionId) subSessionId = subMatch[1];
-    const argBrief =
-     it.args && Object.keys(it.args).length ? esc(JSON.stringify(it.args)).slice(0, 84) : '';
-    return `<div class="think-trace-step">
-     <div class="trace-tool-pill">
-      <div class="trace-tool-head">
-       ${renderStatusMark(it.running ? 'running' : 'done', it.running ? '执行中' : '已完成')}
-       <span>${it.running ? '调用工具' : '工具执行'}</span>
-       <span class="trace-tool-name">${esc(it.name || 'tool')}</span>
-       ${argBrief ? `<span class="tiny mono" style="opacity:.8">${argBrief}</span>` : ''}
-       ${
-        subMatch
-         ? `<button type="button" class="btn sm ghost" data-open-sub="${esc(subMatch[1])}" style="margin-left:auto">并排查看子会话 →</button>`
-         : ''
-       }
-      </div>
-      ${it.result ? `<div class="trace-tool-res">${esc(it.result)}</div>` : ''}
-     </div>
-    </div>`;
-   })
-   .join('');
+ _renderSingleTraceStepHTML(it) {
+  if (it.kind === 'think') {
+   const inner = renderMarkdown(it.text || '', { _insideThink: true });
+   return `<div class="think-trace-step" data-trace-kind="think">${inner || '<span class="tiny">思考中…</span>'}</div>`;
+  }
+  const subMatch = String(it.result || '').match(/\[子会话 #([a-z0-9_-]+)/i);
+  const argBrief =
+   it.args && Object.keys(it.args).length ? esc(JSON.stringify(it.args)).slice(0, 84) : '';
+  return `<div class="think-trace-step" data-trace-kind="tool">
+   <div class="trace-tool-pill">
+    <div class="trace-tool-head">
+     ${renderStatusMark(it.running ? 'running' : 'done', it.running ? '执行中' : '已完成')}
+     <span>${it.running ? '调用工具' : '工具执行'}</span>
+     <span class="trace-tool-name">${esc(it.name || 'tool')}</span>
+     ${argBrief ? `<span class="tiny mono" style="opacity:.8">${argBrief}</span>` : ''}
+     ${
+      subMatch
+       ? `<button type="button" class="btn sm ghost" data-open-sub="${esc(subMatch[1])}" style="margin-left:auto">并排查看子会话 →</button>`
+       : ''
+     }
+    </div>
+    ${it.result ? `<div class="trace-tool-res">${esc(it.result)}</div>` : ''}
+   </div>
+  </div>`;
+ }
+
+ renderUnifiedTraceBoxHTML(traceItems = [], { open = false, streaming = false, elapsedMs = 0 } = {}) {
+  if (!traceItems.length) return '';
+  const title = this._buildTraceTitle(traceItems, { streaming, elapsedMs });
+  const stepsHTML = traceItems.map((it) => this._renderSingleTraceStepHTML(it)).join('');
 
   return `<details class="think-trace-box kw-thought-line ${streaming ? 'is-streaming' : 'is-settled'}" ${open ? 'open' : ''}>
    <summary>
@@ -3493,7 +4062,13 @@ export class ChatController {
      traceItems.push({ kind: 'think', text: th.text, closed: th.closed });
     }
     if (cleanText) {
-     if (hasLaterTool) {
+     const isSubstantive =
+      cleanText.length >= 140 ||
+      /```(?:stepboard|whiteboard|plot|quiz|mermaid|svg|code|[a-z]*)/i.test(cleanText) ||
+      /^#{1,4}\s/m.test(cleanText) ||
+      /^\|.+\|/m.test(cleanText) ||
+      /\$\$[\s\S]+\$\$/.test(cleanText);
+     if (hasLaterTool && !isSubstantive) {
       traceItems.push({ kind: 'think', text: cleanText, closed: true });
      } else {
       liveAnswerParts.push(cleanText);
@@ -3559,14 +4134,7 @@ export class ChatController {
    };
   });
 
-  container.querySelectorAll('[data-open-sub]').forEach((btn) => {
-   btn.onclick = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const childId = btn.dataset.openSub;
-    this.refreshSessions().then(() => this.openInSplit(childId));
-   };
-  });
+  // [data-open-sub] 由 bindWorkspaceEvents() 统一在 .chat-workspace 上委托监听，流式更新与静态内容均稳定响应
 
   container.querySelectorAll('[data-edit-tutor-name]').forEach((el) => {
    el.onclick = () => {
@@ -3664,7 +4232,14 @@ export class ChatController {
   container.querySelectorAll('[data-forget-rule]').forEach((btn) => {
    btn.onclick = async () => {
     const key = btn.dataset.forgetRule;
-    const rules = loadLocalLearnRules().map((r) =>
+    let baseRules = loadLocalLearnRules();
+    if (!isMobileUnconfigured()) {
+     try {
+      const prof = await api.get('/api/learn/profile');
+      if (Array.isArray(prof?.prefs?.rules)) baseRules = prof.prefs.rules;
+     } catch {}
+    }
+    const rules = baseRules.map((r) =>
      r.id === key || r.text === key ? { ...r, enabled: false } : r
     );
     saveLocalLearnRules(rules);
@@ -3672,6 +4247,10 @@ export class ChatController {
      const active = rules.filter((r) => r.enabled !== false && String(r.text || '').trim());
      const mergedNote = active.map((r, i) => `${i + 1}. [${r.category || '习惯'}] ${r.text}`).join('；');
      await api.put('/api/learn/profile', { prefs: { rules, custom_note: mergedNote } }).catch(() => {});
+    }
+    const stCur = this.slotState(sid);
+    if (Array.isArray(stCur.context?.applied_habits)) {
+     stCur.context.applied_habits = stCur.context.applied_habits.filter((r) => r.id !== key && r.text !== key);
     }
     btn.closest('.kw-mem-attr-row')?.remove();
     toast('已停用该条讲解规则（可在设置中随时恢复或回滚快照）', '✓');
@@ -3766,22 +4345,141 @@ export class ChatController {
          this.syncSkillToolbarUI(sid, this.slotOf(sid));
         }
         const promptText =
-         `复述检验：以下是我凭记忆用自己的话对刚才内容的复述，请严格按复述可视化纠偏规则点评，先用 1–2 句指出对错，再画两张同布局对比白板（第一张「你讲的模型」红标偏差与虚线空框遗漏，第二张「修正后的完整模型」亮黄点出改动）：\n\n${retellTxt}`;
-        await this.sendMessage(sid, promptText);
+         `复述检验：以下是我凭记忆用自己的话对刚才内容的复述，请严格按复述可视化纠偏规则点评，先用 1–2 句指出对错，再画两张同布局对比白板（第一张“你讲的模型”红标偏差与虚线空框遗漏，第二张“修正后的完整模型”亮黄点出改动）：\n\n${retellTxt}`;
+        try {
+         await this.sendMessage(sid, promptText);
+        } finally {
+         if (!hadVisual) {
+          const liveSt = this.slotState(sid);
+          liveSt.pinnedSkills = (liveSt.pinnedSkills || []).filter((x) => x !== 'visual');
+          liveSt.activeSkills = (liveSt.activeSkills || []).filter((x) => (x?.id || x?.name) !== 'visual');
+          this.syncSkillToolbarUI(sid, this.slotOf(sid));
+         }
+        }
        };
+      },
+     });
+    } else if (act === 'quick-thought') {
+     const s = this.getSession(sid);
+     const cleanBody = this._cleanAnswers.get(mid) ?? extractThinkingSegments(msg.content || '').cleanText;
+     const snippet = this._buildCleanQuoteSnippet(cleanBody || msg.content || '', 110);
+     const inferredFolder = this._inferSessionSubjectFolder(s);
+     const defaultTag = String(s?.topic || s?.title || '')
+      .replace(/^(?:学习|对话|精读|提问|想法|顿悟)[：:\s·-]*/g, '')
+      .replace(/(?:求助|讲解|问题|如何|怎么办|是什么|怎么学|分析|详解)$/g, '')
+      .trim()
+      .slice(0, 18);
+     const THOUGHT_KINDS = [
+      { id: 'insight', label: '顿悟灵感', callout: 'tip' },
+      { id: 'question', label: '疑问待查', callout: 'question' },
+      { id: 'pitfall', label: '易错提醒', callout: 'warning' },
+      { id: 'critique', label: '反驳补充', callout: 'note' },
+     ];
+     let pickedKind = THOUGHT_KINDS[0];
+     openModal({
+      title: '记一句想法',
+      width: 480,
+      bodyHTML: `
+       <div style="display:grid;gap:10px">
+        <div class="seg" id="kwThoughtKindSeg" role="group" aria-label="想法类型">
+         ${THOUGHT_KINDS.map((k, idx) => `<button type="button" data-tkind="${esc(k.id)}" class="${idx === 0 ? 'on' : ''}">${esc(k.label)}</button>`).join('')}
+        </div>
+        <textarea class="textarea" id="kwQuickThoughtInp" rows="4" placeholder="随手记下此刻的顿悟、反例、疑问或吐槽…（Ctrl+Enter 快速记下）"></textarea>
+        <div style="display:flex;align-items:center;gap:8px">
+         <span class="tiny" style="flex:none;min-width:68px">归属目录</span>
+         <input class="input" id="kwQuickThoughtFolder" value="${esc(inferredFolder)}" placeholder="留空自动按会话学科归类（如 英语、政治、操作系统）" style="flex:1;height:30px;font-size:12.5px">
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+         <span class="tiny" style="flex:none;min-width:68px">关联 #标签</span>
+         <input class="input" id="kwQuickThoughtTag" value="${esc(defaultTag)}" placeholder="可选：如 虚拟内存 或 矛盾转化" style="flex:1;height:30px;font-size:12.5px">
+        </div>
+       </div>
+      `,
+      footHTML: `
+       <button type="button" class="btn ghost" id="btnThoughtCancel">取消</button>
+       <button type="button" class="btn primary" id="btnThoughtSave">存入草稿箱</button>
+      `,
+      onMount: (mRoot, close) => {
+       const inp = mRoot.querySelector('#kwQuickThoughtInp');
+       const folderInp = mRoot.querySelector('#kwQuickThoughtFolder');
+       const tagInp = mRoot.querySelector('#kwQuickThoughtTag');
+       const saveBtn = mRoot.querySelector('#btnThoughtSave');
+       setTimeout(() => inp?.focus(), 40);
+       mRoot.querySelector('#kwThoughtKindSeg')?.addEventListener('click', (ev) => {
+        const b = ev.target.closest('[data-tkind]');
+        if (!b) return;
+        const found = THOUGHT_KINDS.find((x) => x.id === b.dataset.tkind);
+        if (!found) return;
+        pickedKind = found;
+        mRoot.querySelectorAll('#kwThoughtKindSeg button').forEach((x) => x.classList.toggle('on', x === b));
+       });
+       mRoot.querySelector('#btnThoughtCancel').onclick = close;
+       const doSave = async () => {
+        const thoughtTxt = String(inp?.value || '').trim();
+        if (!thoughtTxt) {
+         toast('先写下你的想法吧', '△');
+         inp?.focus();
+         return;
+        }
+        const folderClean = String(folderInp?.value || '').trim().replace(/^\/+|\/+$/g, '');
+        const tagClean = String(tagInp?.value || '')
+         .trim()
+         .replace(/^#+/, '')
+         .replace(/^(?:想法|顿悟|疑问|易错)\s*[·：:\-]\s*/, '')
+         .trim();
+        saveBtn.disabled = true;
+        try {
+         const quotedThought = thoughtTxt.split(/\r?\n/).map((ln) => `> ${ln}`).join('\n');
+         const bodyMd = [
+          `> [!${pickedKind.callout}] ${pickedKind.label}`,
+          quotedThought,
+          tagClean ? `\n#${tagClean}` : '',
+          snippet ? `\n> [!quote]- 关联回答摘录\n> ${snippet}` : '',
+         ]
+          .filter(Boolean)
+          .join('\n');
+         const draft = await api.post(`/api/chat/sessions/${sid}/message-draft`, {
+          message_id: mid,
+          title: `想法 · ${tagClean || s?.title || '学习灵感'}`,
+          body: bodyMd,
+          folder: folderClean,
+          subject: folderClean,
+          is_idea: true,
+         });
+         this._syncLocalDraftRef(sid, draft, { messageId: mid });
+         window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+         window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'chat_note' } }));
+         close();
+         this.render();
+         toast('已记下你的想法并存入草稿箱', '✓', 3200);
+        } catch (e) {
+         saveBtn.disabled = false;
+         toast(e?.message || '保存想法失败', '✕');
+        }
+       };
+       saveBtn.onclick = doSave;
+       inp?.addEventListener('keydown', (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+         ev.preventDefault();
+         doSave();
+        }
+       });
       },
      });
     } else if (act === 'save-note') {
      const s = this.getSession(sid);
      const cleanBody = this._cleanAnswers.get(mid) ?? extractThinkingSegments(msg.content || '').cleanText;
+     const inferredFolder = this._inferSessionSubjectFolder(s);
      try {
       const draft = await api.post(`/api/chat/sessions/${sid}/message-draft`, {
        message_id: mid,
        title: `${s?.title || '对话摘录'}`,
        body: cleanBody || msg.content || '',
-       folder: this.app.defaultNoteFolder?.() || '学习笔记',
+       folder: inferredFolder,
+       subject: inferredFolder,
       });
       this._syncLocalDraftRef(sid, draft, { messageId: mid });
+      window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
       this.render();
       toast('已放进草稿箱，点消息旁或顶部的 草稿箱索引 就能随时查看和保存', '□', 3800);
      } catch (e) {
@@ -4270,8 +4968,8 @@ export class ChatController {
   const quoted = st.quotedSelection?.text ? String(st.quotedSelection.text).trim() : '';
   if (quoted) {
    text = text
-    ? `针对刚才提到的「${quoted}」：${text}`
-    : `请针对刚才提到的「${quoted}」，用更直观的因果逻辑和一个最小具体例子进一步讲透。`;
+    ? `针对刚才提到的“${quoted}”：${text}`
+    : `请针对刚才提到的“${quoted}”，用更直观的因果逻辑和一个最小具体例子进一步讲透。`;
    st.quotedSelection = null;
    this._renderQuoteStrip(sid, this.slotOf(sid));
   }
@@ -4279,12 +4977,25 @@ export class ChatController {
   playSoundCue('send');
   st.pendingUploads = [];
   const logicParentId = st.logicChain?.focus_node_id || undefined;
+  const qt = st.quickToggles || {};
+  const tsPrefs = this.app?.teachingStylePrefs || {};
+  const effectiveSkills = Array.from(
+   new Set([
+    ...(st.pinnedSkills || []),
+    ...(tsPrefs.stepboard_enabled !== false && tsPrefs.visual_density === 'rich' ? ['visual'] : []),
+   ])
+  );
+  const quickToggles = {
+   guided_learning: Boolean(qt.guided_learning),
+   visual_examples: Boolean(qt.visual_examples || (tsPrefs.figure_cards_enabled !== false && tsPrefs.visual_density !== 'minimal')),
+  };
   await this.streamTurn(sid, `/api/chat/sessions/${sid}/send`, {
    content: text,
    images: images.length ? images : undefined,
    attachments: attachments.length ? attachments : undefined,
-   skills: st.pinnedSkills,
+   skills: effectiveSkills,
    logic_parent_id: logicParentId,
+   quick_toggles: quickToggles,
   });
  }
 
@@ -4323,7 +5034,9 @@ export class ChatController {
      const created = await api.post('/api/chat/sessions', {
       mode: curS?.mode || 'chat',
       title: curS?.title || '新对话',
+      ...(curS?.meta?.incognito ? { incognito: true } : {}),
       ...(curS?.persona_id ? { persona_id: curS.persona_id } : {}),
+      ...(curS?.memory_strategy ? { memory_strategy: curS.memory_strategy } : {}),
       ...(curS?.model_id ? { model_id: curS.model_id } : {}),
       ...(Array.isArray(curS?.kb_ids) && curS.kb_ids.length ? { kb_ids: curS.kb_ids } : {}),
       ...(curS?.settings && Object.keys(curS.settings).length ? { settings: curS.settings } : {}),
@@ -4360,6 +5073,7 @@ export class ChatController {
   let streamHadCancelOrErr = false;
   const ctrl = new AbortController();
   st.userScrolledUp = false;
+  st._forceScrollBottomOnce = true;
   st.streaming = {
    runId: null,
    ctrl,
@@ -4381,54 +5095,111 @@ export class ChatController {
   this.render();
 
   let rafPending = false;
+  let flushTimer = 0;
   const slotIdx = sid === this.splitSid ? 1 : 0;
   const flushStream = () => {
    rafPending = false;
+   if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = 0;
+   }
    if (!st.streaming) return;
+   const sm = st.streaming;
    const proseEl = document.getElementById(`stream-prose-${slotIdx}`);
    const traceHost = document.getElementById(`stream-trace-host-${slotIdx}`);
    const sc = document.getElementById(`scroll-${slotIdx}`);
    const savedTop = sc ? sc.scrollTop : 0;
 
-   const { traceItems, liveAnswer } = this.partitionStreamingTimeline(st.streaming.timeline);
+   const { traceItems, liveAnswer } = this.partitionStreamingTimeline(sm.timeline);
+   const isThinkingNow = !liveAnswer;
+   if (isThinkingNow && sm.thinkStartTs) {
+    sm.thinkElapsedMs = performance.now() - sm.thinkStartTs;
+   }
 
    if (traceHost) {
     const prevDetails = traceHost.querySelector('details.think-trace-box');
-    const prevBody = traceHost.querySelector('.think-trace-body');
-    const userToggled = prevDetails?.dataset.userToggled === '1';
-    const prevOpen = prevDetails?.open;
-    const prevTraceScroll = prevBody ? prevBody.scrollTop : 0;
-    const prevHeight = prevBody?.style.height || '';
-
-    if (!liveAnswer && st.streaming?.thinkStartTs) {
-     st.streaming.thinkElapsedMs = performance.now() - st.streaming.thinkStartTs;
-    }
-    const shouldOpen = userToggled ? Boolean(prevOpen) : !liveAnswer;
-    traceHost.innerHTML = traceItems.length
-     ? this.renderUnifiedTraceBoxHTML(traceItems, {
-        open: shouldOpen,
-        streaming: !liveAnswer,
-        elapsedMs: st.streaming?.thinkElapsedMs || 0,
-       })
-     : '';
-
-    const nextDetails = traceHost.querySelector('details.think-trace-box');
-    const nextBody = traceHost.querySelector('.think-trace-body');
-    if (nextDetails) {
-     if (userToggled) nextDetails.dataset.userToggled = '1';
-     nextDetails.querySelector('summary')?.addEventListener('click', () => {
-      nextDetails.dataset.userToggled = '1';
+    if (!traceItems.length) {
+     if (prevDetails) traceHost.innerHTML = '';
+    } else if (!prevDetails) {
+     // 首次出现思考/工具步骤时创建一次 <details>，后续全量原地补丁，彻底杜绝重建闪烁
+     traceHost.innerHTML = this.renderUnifiedTraceBoxHTML(traceItems, {
+      open: isThinkingNow,
+      streaming: isThinkingNow,
+      elapsedMs: sm.thinkElapsedMs || 0,
      });
-    }
-    if (nextBody) {
-     if (prevHeight) nextBody.style.height = prevHeight;
-     nextBody.scrollTop = prevTraceScroll || nextBody.scrollHeight;
+     const createdDetails = traceHost.querySelector('details.think-trace-box');
+     if (createdDetails) {
+      createdDetails.querySelector('summary')?.addEventListener('click', () => {
+       createdDetails.dataset.userToggled = '1';
+      });
+     }
+     sm._traceStepSigs = traceItems.map((it) =>
+      it.kind === 'think' ? `t:${it.text || ''}` : `u:${it.name}|${it.running ? 1 : 0}|${it.result || ''}`
+     );
+     sm._lastTraceStreaming = isThinkingNow;
+     sm._lastTitleTs = performance.now();
+    } else {
+     // 原地更新 <details> 状态、标题与变更的步骤节点（绝不销毁外层 <details>）
+     const userToggled = prevDetails.dataset.userToggled === '1';
+     if (!isThinkingNow && !userToggled && !prevDetails.dataset.autoCollapsed) {
+      prevDetails.dataset.autoCollapsed = '1';
+      prevDetails.open = false;
+     }
+     if (sm._lastTraceStreaming !== isThinkingNow) {
+      sm._lastTraceStreaming = isThinkingNow;
+      prevDetails.classList.toggle('is-streaming', isThinkingNow);
+      prevDetails.classList.toggle('is-settled', !isThinkingNow);
+      const dot = prevDetails.querySelector('summary > .kw-thought-dot, summary > .kw-thought-done-dot');
+      if (dot) dot.className = isThinkingNow ? 'kw-thought-dot' : 'kw-thought-done-dot';
+     }
+     const nowTs = performance.now();
+     const lbl = prevDetails.querySelector('.kw-thought-lbl');
+     if (lbl && (!isThinkingNow || nowTs - (sm._lastTitleTs || 0) >= 180 || traceItems.length !== (sm._traceStepSigs?.length || 0))) {
+      const nextTitle = this._buildTraceTitle(traceItems, { streaming: isThinkingNow, elapsedMs: sm.thinkElapsedMs || 0 });
+      if (lbl.textContent !== nextTitle) lbl.textContent = nextTitle;
+      sm._lastTitleTs = nowTs;
+     }
+     const bodyEl = prevDetails.querySelector('.think-trace-body');
+     if (bodyEl) {
+      const prevBodyNearBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight <= 28;
+      const prevBodyScroll = bodyEl.scrollTop;
+      const prevSigs = Array.isArray(sm._traceStepSigs) ? sm._traceStepSigs : [];
+      let bodyChanged = false;
+      for (let i = 0; i < traceItems.length; i++) {
+       const it = traceItems[i];
+       const sig = it.kind === 'think' ? `t:${it.text || ''}` : `u:${it.name}|${it.running ? 1 : 0}|${it.result || ''}`;
+       const existingStep = bodyEl.children[i];
+       if (!existingStep) {
+        bodyEl.insertAdjacentHTML('beforeend', this._renderSingleTraceStepHTML(it));
+        bodyChanged = true;
+       } else if (prevSigs[i] !== sig) {
+        if (it.kind === 'think' && existingStep.dataset.traceKind === 'think') {
+         existingStep.innerHTML = renderMarkdown(it.text || '', { _insideThink: true }) || '<span class="tiny">思考中…</span>';
+        } else {
+         existingStep.outerHTML = this._renderSingleTraceStepHTML(it);
+        }
+        bodyChanged = true;
+       }
+      }
+      while (bodyEl.children.length > traceItems.length) {
+       bodyEl.lastElementChild?.remove();
+       bodyChanged = true;
+      }
+      if (bodyChanged) {
+       sm._traceStepSigs = traceItems.map((it) =>
+        it.kind === 'think' ? `t:${it.text || ''}` : `u:${it.name}|${it.running ? 1 : 0}|${it.result || ''}`
+       );
+       if (prevBodyNearBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
+       else bodyEl.scrollTop = prevBodyScroll;
+      }
+     }
     }
    }
 
-   if (proseEl) {
+   if (proseEl && liveAnswer !== (sm._lastAnswerRaw ?? '')) {
+    sm._lastAnswerRaw = liveAnswer;
     proseEl.innerHTML = renderMarkdown(liveAnswer, {
-     sources: st.streaming.sources,
+     sources: sm.sources,
      streaming: true,
     });
    }
@@ -4441,10 +5212,26 @@ export class ChatController {
    }
   };
   const scheduleFlush = () => {
-   if (!rafPending) {
-    rafPending = true;
-    requestAnimationFrame(flushStream);
+   if (rafPending || flushTimer) return;
+   const sinceLast = performance.now() - (st.streaming?._lastFlushAt || 0);
+   if (sinceLast < 40) {
+    flushTimer = setTimeout(() => {
+     flushTimer = 0;
+     if (!rafPending) {
+      rafPending = true;
+      requestAnimationFrame(() => {
+       if (st.streaming) st.streaming._lastFlushAt = performance.now();
+       flushStream();
+      });
+     }
+    }, 40 - sinceLast);
+    return;
    }
+   rafPending = true;
+   requestAnimationFrame(() => {
+    if (st.streaming) st.streaming._lastFlushAt = performance.now();
+    flushStream();
+   });
   };
 
    const curSess = this.getSession(sid);
@@ -4472,7 +5259,12 @@ export class ChatController {
        }
       }
      } else if (type === 'skills_active') {
-      st.activeSkills = Array.isArray(ev.skills) ? ev.skills : [];
+      const incoming = Array.isArray(ev.skills) ? ev.skills : [];
+      const pinnedSet = new Set(st.pinnedSkills || []);
+      st.activeSkills = incoming;
+      st.autoAttachedSkills = incoming
+       .map((x) => (typeof x === 'string' ? x : (x?.id || x?.name || '')))
+       .filter((id) => id && !pinnedSet.has(id));
       this.syncSkillToolbarUI(sid, slotIdx);
      } else if (type === 'plan_state') {
       const nextPlan = ev.plan && ev.plan.active && Array.isArray(ev.plan.steps) && ev.plan.steps.length >= 3 ? ev.plan : null;
@@ -4486,7 +5278,7 @@ export class ChatController {
       const stg = document.getElementById(`stream-stage-${slotIdx}`);
       if (stg) stg.textContent = st.streaming.stageText;
       this.updateComposerContextRing(sid, slotIdx);
-      if (this.inspectorOpen && this.inspectorTab !== 'logic' && this.inspectorTab !== 'code') {
+      if (this.inspectorOpen && !this.inspectorDesktopCollapsed && (this.inspectorTab === 'sources' || this.inspectorTab === 'lesson')) {
        this.refreshInspector();
       }
      } else if (type === 'usage') {
@@ -4573,11 +5365,11 @@ export class ChatController {
           ${diffRowsHTML || `<div class="tiny" style="padding:8px 10px">（内容无文本行差异）</div>`}
          </div>
          <div class="tiny" style="margin-bottom:8px;color:var(--ink-2)">
-          未经批准前，硬盘目标文件保持零改动；批准后系统将自动保存字节级快照，支持一键撤回。
+          未经批准前，硬盘原文件不会被改动；批准后系统会自动留存修改前快照，支持一键撤回。
          </div>
          <div class="perm-actions-row" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
           <button type="button" class="btn sm primary" data-decision="approve_once" data-allow="1">批准本次</button>
-          <button type="button" class="btn sm" data-decision="allow_session" data-allow="1" title="仅对当前工程会话免重复确认（绝不影响其他会话，.env / 私钥 / .git 仍永久拦截）">本场免重复确认</button>
+          <button type="button" class="btn sm" data-decision="allow_session" data-allow="1" title="仅对当前工程会话免重复确认（不影响其他会话，.env、私钥与 .git 仍永久受保护）">本场免重复确认</button>
           <button type="button" class="btn sm ghost danger" data-decision="reject" data-allow="0">拒绝</button>
          </div>`;
        } else {
@@ -4608,14 +5400,14 @@ export class ChatController {
           }
           const statusMsg =
            decision === 'allow_session'
-            ? '✓ 已批准并开启本场免重复确认（仅限当前会话）'
+            ? '已批准并开启本场免重复确认（仅限当前会话）'
             : decision === 'approve_once'
             ? hasDiffPreview
-              ? '✓ 已批准本次修改并写入磁盘（已留存字节级撤回快照）'
-              : '✓ 已批准本次工具执行'
+              ? '已批准本次修改并写入磁盘（已留存修改前快照，可一键撤回）'
+              : '已批准本次工具执行'
             : hasDiffPreview
-            ? '✕ 已拒绝本次修改，硬盘目标文件保持零改动'
-            : '✕ 已拒绝本次工具执行';
+            ? '已拒绝本次修改，硬盘原文件保持不变'
+            : '已拒绝本次工具执行';
           const actRow = pDiv.querySelector('.perm-actions-row');
           if (actRow) {
            actRow.innerHTML = `<span class="tiny" data-diff-decision-result="${esc(decision)}" style="font-weight:600;color:${allow ? 'var(--ok)' : 'var(--danger)'}">${statusMsg}</span>`;
@@ -4652,14 +5444,36 @@ export class ChatController {
       const hit = [...st.streaming.timeline].reverse().find((x) => x.kind === 'tool' && (x.id === ev.id || x.result === null));
       if (hit) hit.result = ev.result || '';
       else st.streaming.timeline.push({ kind: 'tool', id: ev.id, name: ev.name || 'tool', args: {}, result: ev.result || '' });
+      const resolvedToolName = String(ev.name || hit?.name || '').trim();
+      if (resolvedToolName === 'manage_skill') {
+       this.refreshMeta()
+        .then(() => {
+         if (this.activeSid) this.syncSkillToolbarUI(this.activeSid, 0);
+         if (this.splitSid) this.syncSkillToolbarUI(this.splitSid, 1);
+        })
+        .catch(() => {});
+      }
       scheduleFlush();
+     } else if (type === 'skills_updated') {
+      this.refreshMeta()
+       .then(() => {
+        if (this.activeSid) this.syncSkillToolbarUI(this.activeSid, 0);
+        if (this.splitSid) this.syncSkillToolbarUI(this.splitSid, 1);
+       })
+       .catch(() => {});
      } else if (type === 'text_replace') {
       const nextTxt = String(ev.text ?? '');
       const tl = st.streaming.timeline;
       let replaced = false;
       for (let i = tl.length - 1; i >= 0; i--) {
        if (tl[i].kind === 'text') {
-        tl[i].raw = nextTxt;
+        // 保留已收到的 <think>...</think> 推理段，避免后置文本清洗把思考框洗掉
+        const prevThoughts = extractThinkingSegments(tl[i].raw || '').thoughts || [];
+        const thoughtPrefix = prevThoughts
+         .map((th) => (th.text ? `<think>${th.text}</think>` : ''))
+         .filter(Boolean)
+         .join('\n');
+        tl[i].raw = thoughtPrefix && !/<think(?:ing)?>/i.test(nextTxt) ? `${thoughtPrefix}\n\n${nextTxt}` : nextTxt;
         replaced = true;
         break;
        }
@@ -4767,7 +5581,7 @@ export class ChatController {
       role: 'assistant',
       content: directRes.assistantContent,
       created: new Date().toISOString(),
-      meta: { sources: directRes.sources, usage: directRes.usage },
+      meta: { sources: directRes.sources, usage: directRes.usage, thinking: directRes.thinking || '' },
      });
      // 自动在手机本地生长关键逻辑链节点（日常闲聊不凭空造节点，保持逻辑画布克制忠实）
      const prevNodes = st.logicChain?.nodes || [];
@@ -4841,7 +5655,7 @@ export class ChatController {
         role: 'assistant',
         content: directRes.assistantContent,
         created: new Date().toISOString(),
-        meta: { sources: directRes.sources, usage: directRes.usage },
+        meta: { sources: directRes.sources, usage: directRes.usage, thinking: directRes.thinking || '' },
        });
        st._cachedHistChars = undefined;
        this._saveLocalSessionState(sid);
@@ -4857,7 +5671,7 @@ export class ChatController {
        role: 'assistant',
        content: isNativeMobileShell() || (window.innerWidth || 1280) <= 860
         ? '手机上还没配直连模型，也没连上电脑。\n\n选下面任意一种就能马上开始聊：\n\n1. 去 设置 → 手机模型设置，填个千问、百炼、DeepSeek、硅基流动、智谱、Kimi、OpenAI、Claude 或 Gemini 密钥，或者连手机本机离线小模型，不用开电脑也能随时问。\n2. 想同步电脑上的笔记库，或者借电脑编译跑多语言代码，让手机和电脑连同一个 Wi-Fi，去 设置 → 连接电脑与同步 搜一下电脑就行。'
-        : '当前还没在这台电脑上配好可用大模型，或本机后台暂未响应。\n\n你可以这样马上开始聊：\n\n1. 打开左侧 设置 → 模型服务，填入 DeepSeek、硅基流动、通义千问、智谱、Kimi、OpenAI、Claude、Gemini 的 API 密钥，或连上这台电脑本地运行的 Ollama 模型。\n2. 如果本机后台刚启动，稍等几秒刷新页面就能恢复完整知识库检索和本地代码编译。',
+        : '当前还没在这台电脑上配好可用大模型，或本机后台暂未响应。\n\n你可以这样马上开始聊：\n\n1. 打开左侧 设置 → 模型服务，填入 DeepSeek、硅基流动、通义千问、智谱、Kimi、OpenAI、Claude、Gemini 的 API 密钥，或连上这台电脑本地运行的本地模型服务（如 Ollama / LM Studio / llama.cpp / vLLM 等）。\n2. 如果本机后台刚启动，稍等几秒刷新页面就能恢复完整知识库检索和本地代码编译。',
        meta: { offline_guide: true },
       });
       st._cachedHistChars = undefined;
@@ -4866,6 +5680,15 @@ export class ChatController {
      toast(err.message || '请求异常', '△', 3800);
     }
    } finally {
+    if (flushTimer) {
+     clearTimeout(flushTimer);
+     flushTimer = 0;
+    }
+    const streamTraceEl = document.querySelector(`#stream-row-${slotIdx} details.think-trace-box`);
+    const keepLastTraceOpen = Boolean(streamTraceEl?.open && streamTraceEl?.dataset?.userToggled === '1');
+    const prevInspOpen = this.inspectorOpen;
+    const prevInspTab = this.inspectorTab;
+    const prevInspDeskCol = this.inspectorDesktopCollapsed;
     st.streaming = null;
     if (!usedDirectEngine && !String(sid).startsWith('local-') && !isMobileUnconfigured()) {
      await this.ensureLoaded(sid, { force: true }).catch(() => {});
@@ -4873,18 +5696,84 @@ export class ChatController {
     } else {
      this._saveLocalSessionState(sid);
     }
+    // 单轮后端动态挂载的一次性技能（不在用户手动固定 pinnedSkills 中）回复完成后自动撤下，防止跨轮粘在底栏
+    if (Array.isArray(st.autoAttachedSkills) && st.autoAttachedSkills.length) {
+     const pinnedNow = new Set(st.pinnedSkills || []);
+     const autoSet = new Set(st.autoAttachedSkills);
+     st.activeSkills = (st.activeSkills || []).filter((x) => {
+      const xid = typeof x === 'string' ? x : (x?.id || x?.name || '');
+      return xid && (pinnedNow.has(xid) || !autoSet.has(xid));
+     });
+     st.autoAttachedSkills = [];
+     this.syncSkillToolbarUI(sid, slotIdx);
+    }
     this.maybeAutoTriggerCodePractice(sid);
     if (turnSucceeded) {
      this.maybeAutoOpenInspector(sid, { prevLastAiId, prevLogicNodeCount });
      playSoundCue('receive');
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'chat_turn', sessionId: sid } }));
     }
-    this.render();
+    const layoutChanged =
+     this.inspectorOpen !== prevInspOpen ||
+     this.inspectorTab !== prevInspTab ||
+     this.inspectorDesktopCollapsed !== prevInspDeskCol;
+    const stillMountedHere =
+     this.homeMode === 'chat' &&
+     ((slotIdx === 0 && this.activeSid === sid) || (slotIdx === 1 && this.splitSid === sid)) &&
+     Boolean(document.getElementById(`msgs-${slotIdx}`));
+    if (stillMountedHere && !layoutChanged) {
+     const restoreSendBtn = () => {
+      const paneEl = document.getElementById(`msgs-${slotIdx}`)?.closest('.chat-pane');
+      const stopBtn = paneEl?.querySelector('[data-stop-run]');
+      if (!stopBtn) return;
+      const nextSendBtn = document.createElement('button');
+      nextSendBtn.type = 'button';
+      nextSendBtn.className = 'btn primary composer-send-btn';
+      nextSendBtn.dataset.sendBtn = String(sid);
+      nextSendBtn.innerHTML = `<span>发送</span>${ICONS.send}`;
+      nextSendBtn.addEventListener('click', () => {
+       const inp = document.getElementById(`input-${slotIdx}`);
+       const txt = (inp?.value || '').trim();
+       const hasUp = (this.slotState(sid).pendingUploads || []).length > 0;
+       if (txt || hasUp) {
+        if (inp) inp.value = '';
+        this._setComposerDraft(sid, '');
+        this.clearDraftKbRecommend(slotIdx);
+        this.sendMessage(sid, txt);
+       }
+      });
+      stopBtn.replaceWith(nextSendBtn);
+     };
+     try {
+      // 流式结束后原地更新消息区与发送按钮，彻底避免整页 innerHTML 重绘导致的闪回顶部与打字断焦
+      this.mountPaneMessages(sid, slotIdx, { keepLastTraceOpen });
+     } catch (mountErr) {
+      console.warn('[chat] mountPaneMessages error after stream:', mountErr);
+     } finally {
+      restoreSendBtn();
+     }
+     // 同步更新顶部逻辑链节点计数与右侧面板（不销毁聊天滚动容器）
+     const focusedSidNow = this.focusedSessionId();
+     const logicCntNow = (this.slotState(focusedSidNow)?.logicChain?.nodes || []).filter((n) => n.stage !== 'session_branch').length;
+     const inspBtn = document.getElementById('btnToggleInsp');
+     if (inspBtn) {
+      inspBtn.innerHTML = `${ICONS.drawer}<span>逻辑链</span>${logicCntNow ? `<span class="mono">(${logicCntNow})</span>` : ''}`;
+     }
+     this.updateComposerContextRing(sid, slotIdx);
+     if (this.inspectorOpen && focusedSidNow === sid) {
+      this.refreshInspector();
+     }
+     this.renderSidebarSessions();
+    } else {
+     this.render();
+    }
    }
  }
 
  maybeAutoOpenInspector(sid, { prevLastAiId = null, prevLogicNodeCount = 0 } = {}) {
   if (this.app?.interactionPrefs?.auto_open_inspector === false) return false;
-  if (this.isProjectModeSession(sid) && typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860) {
+  if (this._inspManualClosedSids?.has(sid)) return false;
+  if (typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860) {
    return false;
   }
   const st = this.slotState(sid);
@@ -4897,13 +5786,14 @@ export class ChatController {
   const hasNewLogic = prevLastAiId ? logicNodes.length > prevLogicNodeCount : logicNodes.length > 0;
   const hasVisualBlock = /```(?:stepboard|whiteboard|mermaid|svg)/i.test(String(lastAi.content || ''));
   if (!sources.length && !hasNewLogic && !hasVisualBlock) return false;
+  const wasOpenOnCode = this.inspectorOpen && this.inspectorTab === 'code';
   this.inspectorOpen = true;
   this.inspectorDesktopCollapsed = false;
   this.inspectorMobileCollapsed = false;
   this._inspUserExpanded = true;
   if (sources.length && !hasNewLogic && !hasVisualBlock) {
    this.inspectorTab = 'sources';
-  } else if (this.inspectorTab !== 'code') {
+  } else if (!wasOpenOnCode) {
    this.inspectorTab = 'logic';
   }
   return true;
@@ -5010,6 +5900,96 @@ export class ChatController {
    const fSid = this.focusedSessionId();
    if (fSid) this.openCreateSessionFileModal(fSid);
   });
+  this.root.querySelector('#chatMobTitle')?.addEventListener('click', () => {
+   const cur = this.getSession(this.activeSid);
+   if (cur) this.openRenameSessionModal(cur);
+  });
+
+  this.root.querySelector('#btnChatMobMore')?.addEventListener('click', (ev) => {
+   const fSid = this.focusedSessionId();
+   openPopover(
+    ev.currentTarget,
+    [
+     { value: 'logic', icon: ICONS.drawer, label: this.inspectorOpen && this.inspectorTab === 'logic' ? '收起逻辑链画布' : '查看逻辑链画布' },
+     { value: 'summarize', icon: ICONS.archive, label: '整理并存成笔记' },
+     { value: 'code', icon: ICONS.code, label: '代码练习板' },
+     { value: 'kb', icon: ICONS.kb, label: '参考资料库' },
+     { value: 'new_chat', icon: ICONS.plus, label: '新开一段对话' },
+     { value: 'incognito', icon: ICONS.incognito, label: '临时无痕对话' },
+     { value: 'daily', icon: ICONS.navHome, label: '回到今日学习总览' },
+    ],
+    '',
+    async (val) => {
+     if (val === 'logic') {
+      const wasLogic = this.inspectorOpen && this.inspectorTab === 'logic';
+      this.inspectorMobileCollapsed = false;
+      this.inspectorMobileHeightVh = Math.max(76, this.inspectorMobileHeightVh || 76);
+      this.inspectorTab = 'logic';
+      this.inspectorOpen = !wasLogic;
+      this.render();
+     } else if (val === 'summarize' && fSid) {
+      this.openSummarizeChoicePopover(ev.currentTarget, fSid);
+     } else if (val === 'code') {
+      this.inspectorMobileCollapsed = false;
+      this.inspectorMobileHeightVh = Math.max(76, this.inspectorMobileHeightVh || 76);
+      this.openCodePracticeDeck();
+     } else if (val === 'kb') {
+      this.app?.switchView?.('studio', 'kb');
+     } else if (val === 'new_chat') {
+      await this.createNewSession('chat', '', '');
+     } else if (val === 'incognito') {
+      await this.createNewSession('chat', '', '', null, { incognito: true });
+     } else if (val === 'daily') {
+      await this.setHomeMode('daily', null, { refreshDaily: true });
+     }
+    },
+    { width: 224, compact: true }
+   );
+  });
+
+  this.root.querySelector('#btnChatTopMore')?.addEventListener('click', (ev) => {
+   const fSid = this.focusedSessionId();
+   const fileCnt = fSid ? this.getSessionFiles(fSid).length : 0;
+   const cCnt = getPendingSyncConflicts().length;
+   const items = [
+    {
+     value: 'new_file',
+     icon: ICONS.filePlus,
+     label: fileCnt ? `新建会话文件 (${fileCnt})` : '新建会话文件',
+     sub: '在当前会话下新建附属文档并归档至左侧会话树',
+    },
+    {
+     value: 'kb',
+     icon: ICONS.kb,
+     label: '参考资料库',
+     sub: '搜索、导入或挂载参考资料库（教材、讲义、笔记库）',
+    },
+   ];
+   if (cCnt > 0) {
+    items.push({
+     value: 'conflicts',
+     icon: ICONS.alert,
+     label: `待确认同步冲突 (${cCnt})`,
+     sub: '前往多端同步中心逐项确认冲突副本',
+    });
+   }
+   openPopover(
+    ev.currentTarget,
+    items,
+    '',
+    (val) => {
+     if (val === 'new_file' && fSid) {
+      this.openCreateSessionFileModal(fSid);
+     } else if (val === 'kb') {
+      if (typeof this.app?.openStudioOverlay === 'function') this.app.openStudioOverlay('kb');
+      else this.app?.switchView?.('studio', 'kb');
+     } else if (val === 'conflicts') {
+      this.app.switchView('studio', 'sync', null, { fast: true });
+     }
+    },
+    { headerTitle: '更多会话操作', width: 280 }
+   );
+  });
   this.root.querySelectorAll('[data-open-sess-file]').forEach((btn) => {
    btn.addEventListener('click', () => {
     this.openSessionFileEditorModal(btn.dataset.sid, btn.dataset.openSessFile);
@@ -5042,25 +6022,38 @@ export class ChatController {
   });
 
   this.root.querySelector('#btnToggleCodeWs')?.addEventListener('click', () => {
+   const curSid = this.focusedSessionId();
+   if (!this._inspManualClosedSids) this._inspManualClosedSids = new Set();
    if (this.inspectorOpen && this.inspectorTab === 'code') {
     this.inspectorOpen = false;
+    this.inspectorTab = 'logic';
     this._inspUserManualOpen = false;
+    this._codeWsManualClosed = true;
+    if (curSid) this._inspManualClosedSids.add(curSid);
     this.render();
    } else {
     this._inspUserManualOpen = true;
+    this._codeWsManualClosed = false;
+    if (curSid) this._inspManualClosedSids.delete(curSid);
     this.openCodePracticeDeck();
    }
   });
 
   this.root.querySelector('#btnToggleInsp')?.addEventListener('click', () => {
+   const curSid = this.focusedSessionId();
+   if (!this._inspManualClosedSids) this._inspManualClosedSids = new Set();
    if (this.inspectorOpen && this.inspectorTab === 'logic' && !this.inspectorDesktopCollapsed) {
     this.inspectorOpen = false;
     this._inspUserManualOpen = false;
+    if (curSid) this._inspManualClosedSids.add(curSid);
    } else {
     this.inspectorOpen = true;
     this.inspectorDesktopCollapsed = false;
+    this.inspectorMobileCollapsed = false;
+    this.inspectorMobileHeightVh = Math.max(76, this.inspectorMobileHeightVh || 76);
     this._inspUserExpanded = true;
     this._inspUserManualOpen = true;
+    if (curSid) this._inspManualClosedSids.delete(curSid);
     this.inspectorTab = 'logic';
    }
    this.render();
@@ -5068,8 +6061,42 @@ export class ChatController {
 
   this.bindInspectorEvents();
 
+  // 单一事件委托响应 [data-open-sub]（流式输出动态刷 traceHost 与静态消息均零失效）
+  const wsEl = this.root.querySelector('.chat-workspace');
+  if (wsEl) {
+   wsEl.addEventListener('click', (e) => {
+    const subBtn = e.target instanceof Element ? e.target.closest('[data-open-sub]') : null;
+    if (!subBtn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const childId = subBtn.getAttribute('data-open-sub') || '';
+    if (childId) this.openSubSessionInSplit(childId, e);
+   });
+  }
+
+  // 实时同步底部悬浮输入舱高度到 --kw-composer-h，动态抬高消息区底部净空与 mask 渐隐边界（保留底部悬浮渐变透明美学）
+  if (Array.isArray(this._composerResizeObservers)) {
+   this._composerResizeObservers.forEach((ro) => {
+    try { ro.disconnect(); } catch {}
+   });
+  }
+  this._composerResizeObservers = [];
+
   // 每个会话面板独立绑定控件
   this.root.querySelectorAll('.chat-pane[data-pane-sid]').forEach((pane) => {
+   const dockEl = pane.querySelector('.composer-dock');
+   if (dockEl) {
+    const syncDockHeight = () => {
+     const h = Math.ceil(dockEl.offsetHeight || 0);
+     if (h > 40) pane.style.setProperty('--kw-composer-h', `${h}px`);
+    };
+    syncDockHeight();
+    if (typeof ResizeObserver !== 'undefined') {
+     const ro = new ResizeObserver(syncDockHeight);
+     ro.observe(dockEl);
+     this._composerResizeObservers.push(ro);
+    }
+   }
    const sid = pane.dataset.paneSid;
    const slot = Number(pane.dataset.slot);
    const s = this.getSession(sid);
@@ -5250,7 +6277,7 @@ export class ChatController {
            : m.id === routedId
              ? '默认'
              : '';
-        const ctxK = m.context_window ? `${Math.round(m.context_window / 1000)}K` : '64K';
+        const ctxK = formatCtxShort(m.context_window || 64000);
         const routeHint = isMobUi ? (m.direct_local ? ' · 手机直接请求低延迟' : ' · 手机未配，经已连电脑调用') : '';
         return {
          value: m.id,
@@ -5281,9 +6308,17 @@ export class ChatController {
         nextTargetModel = buildAdhocSessionModel(pid, mid) || routedModel;
        }
        const rememberedEffort = getRememberedModelEffort(nextTargetModel, {});
-       const mergedSettings = { ...(s.settings || {}), reasoning_effort: rememberedEffort };
+       const nextCtxWin = getRememberedModelContextWindow(nextTargetModel, {});
+       const mergedSettings = {
+        ...(s.settings || {}),
+        reasoning_effort: rememberedEffort,
+        context_window: nextCtxWin,
+        context_budget: Math.round(nextCtxWin * 0.65),
+       };
        s.model_id = nextModelId || null;
        s.settings = mergedSettings;
+       if (st.contextUsage) st.contextUsage.window_limit = nextCtxWin;
+       if (s.meta?.context_usage) s.meta.context_usage.window_limit = nextCtxWin;
        this._persistOfflineSessionsCache();
        const liveSid = s?.id || sid;
        if (!String(liveSid).startsWith('local-') && !isMobileUnconfigured() && !nextTargetModel?.direct_local) {
@@ -5332,7 +6367,7 @@ export class ChatController {
               <span class="tiny">${esc(o.sub || '')}</span>
              </span>
              ${o.badge ? `<span class="chip">${esc(o.badge)}</span>` : ''}
-             ${o.value === curVal ? `<span style="color:var(--accent);font-weight:700">✓</span>` : ''}
+             ${o.value === curVal ? `<span class="p-active-dot" aria-hidden="true"></span>` : ''}
             </button>`
            )
            .join('')}
@@ -5441,12 +6476,38 @@ export class ChatController {
    pane.querySelector('[data-clarify-gen]')?.addEventListener('click', () => this.openSummaryModal(s?.id || sid));
    pane.querySelector('[data-return-prereq-main]')?.addEventListener('click', async (ev) => {
     const retSid = ev.currentTarget.dataset.returnPrereqMain;
-    if (retSid && this.getSession(retSid)) {
+    const missingName = String(s?.meta?.prereq_missing || '').trim();
+    const retSess = retSid ? this.getSession(retSid) : null;
+    if (retSid && retSess) {
+     if (missingName) {
+      const prevDone = Array.isArray(retSess.meta?.completed_prereqs) ? retSess.meta.completed_prereqs : [];
+      const hasAlready = prevDone.some((x) => String(x || '').trim().toLowerCase() === missingName.toLowerCase());
+      if (!hasAlready) {
+       const nextMeta = { ...(retSess.meta || {}), completed_prereqs: [...prevDone, missingName] };
+       retSess.meta = nextMeta;
+       if (!String(retSid).startsWith('local-') && !isMobileUnconfigured()) {
+        await api.put(`/api/chat/sessions/${encodeURIComponent(retSid)}`, { meta: nextMeta }).catch(() => {});
+       } else {
+        this._persistOfflineSessionsCache();
+       }
+      }
+     }
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'prereq_done' } }));
      await this.selectSession(retSid);
-     toast('前置巩固完成，已回到主线继续学习 ✓', '✓');
+     toast('前置巩固完成，已回到主线继续学习', '✓');
     } else {
      toast('原主线会话已不在列表中', '△');
     }
+   });
+   pane.querySelector('[data-exit-incognito]')?.addEventListener('click', async (ev) => {
+    const targetSid = s?.id || ev.currentTarget.dataset.exitIncognito || sid;
+    const curSt = this.cache.get(targetSid);
+    if (curSt?.streaming?.ctrl) {
+     try {
+      curSt.streaming.ctrl.abort();
+     } catch {}
+    }
+    await this.deleteSession(targetSid, { toastText: '已清空并退出临时无痕对话' });
    });
    pane.querySelector('[data-end-summarize]')?.addEventListener('click', (ev) => {
     this.openSummarizeChoicePopover(ev.currentTarget, s?.id || sid);
@@ -5526,7 +6587,27 @@ export class ChatController {
      curSt.pinnedSkills = Array.from(cur);
      this.syncSkillToolbarUI(curSid, slot);
      if (skId === 'visual') {
-      toast(turnedOn ? '已开启「分步白板」：本轮将边讲边画互动图解' : '已关闭「分步白板」', turnedOn ? '✓' : '◎', 2200);
+      toast(turnedOn ? '已开启“分步白板”：本轮将边讲边画互动图解' : '已关闭“分步白板”', turnedOn ? '✓' : '◎', 2200);
+     }
+    });
+   });
+
+   // 快捷学习开关：「引导学」与「配事例图」（通过 quick_toggles 透传给后端）
+   pane.querySelectorAll(`[data-toggle-quick][data-quick-slot="${slot}"]`).forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+     e.stopPropagation();
+     const key = btn.dataset.toggleQuick;
+     if (!key) return;
+     const curSid = s?.id || sid;
+     const curSt = this.slotState(curSid);
+     if (!curSt.quickToggles) curSt.quickToggles = { guided_learning: false, visual_examples: false };
+     const nextVal = !curSt.quickToggles[key];
+     curSt.quickToggles[key] = nextVal;
+     this.syncSkillToolbarUI(curSid, slot);
+     if (key === 'guided_learning') {
+      toast(nextVal ? '已开启“引导学”：本轮将一步步启发提问' : '已关闭“引导学”', nextVal ? '✓' : '◎', 2200);
+     } else if (key === 'visual_examples') {
+      toast(nextVal ? '已开启“配事例图”：适合配图时将展示权威实图卡' : '已关闭“配事例图”', nextVal ? '✓' : '◎', 2200);
      }
     });
    });
@@ -5670,18 +6751,30 @@ export class ChatController {
    });
    this._bindComposerToolbarScroll(pane, slot);
 
-   // 输入区左下角「+」统一菜单：普通会话不暴露全局工程挂载，只提供「新开独立工程项目模式对话」保持物理隔离
+   // 输入区左下角「+」统一菜单（13 → 3 极简减负：统一收纳附件、模型、资料库、技能、引导学、解题分支、工程项目、无痕与图解设置）
    pane.querySelectorAll(`[data-composer-plus="${slot}"]`).forEach((plusBtn) => {
     plusBtn.addEventListener('click', (ev) => {
      const anchor = ev.currentTarget;
+     const curSid = s?.id || sid;
+     const curSt = this.slotState(curSid);
      const curModeObj = MODE_MAP[s.mode] || MODE_MAP.chat;
      const kbCnt = (s.kb_ids || []).length;
+     const pinnedCnt = (curSt.pinnedSkills || []).filter((x) => x !== 'visual').length;
+     const guidedOn = Boolean(curSt.quickToggles?.guided_learning);
+     const { activeModel } = this.resolveSessionModel(s);
      const isProjSess = this.isProjectModeSession(s);
-     const sessProj = isProjSess ? this.getSessionProjectStatus(s?.id || sid) : null;
+     const sessProj = isProjSess ? this.getSessionProjectStatus(curSid) : null;
      openPopover(
       anchor,
       [
+       { value: 'photo', icon: ICONS.camera, label: '拍照或上传图片', sub: '拍题识图与公式解析' },
        { value: 'file', icon: ICONS.attachment, label: '上传文档 / 代码文件', sub: 'Markdown、PDF、Word 或源码' },
+       { value: 'kb', icon: ICONS.kb, label: kbCnt ? `参考资料库（已挂 ${kbCnt}）` : '挂载参考资料库', sub: '选择教材、讲义或个人资料库' },
+       { value: 'model', icon: ICONS.model, label: `切换模型（${activeModel.name}）`, sub: '为当前对话指定模型或跟随路由' },
+       { value: 'guided', icon: ICONS.modeTutor, label: guidedOn ? '关闭本轮引导学' : '开启本轮引导学', sub: '苏格拉底式分步提问，先带你思考再给结论' },
+       { value: 'skills', icon: ICONS.skill, label: pinnedCnt ? `专项教学技能（已选 ${pinnedCnt}）` : '选择专项教学技能', sub: '按需挂载代码、数学或自定义技能' },
+       { value: 'mode', icon: curModeObj.icon || ICONS.modeChat, label: `对话模式（${curModeObj.label}）`, sub: '自由问答、分步辅导、费曼自测、刷题与伴读' },
+       { value: 'solver', icon: ICONS.branch, label: '开启解题分支', sub: '独立子会话完成复杂推导，不打乱主线' },
        isProjSess
         ? {
            value: 'project',
@@ -5695,12 +6788,10 @@ export class ChatController {
            value: 'new_project_session',
            icon: ICONS.folder,
            label: '新开工程项目模式对话',
-           sub: '单会话物理隔离挂载本地代码目录，红绿差异审批并可一键撤回',
+           sub: '单会话隔离挂载本地目录，差异审批与撤回',
           },
-       { value: 'photo', icon: ICONS.camera, label: '拍照 / 上传图片', sub: '拍题识图与公式解析' },
-       { value: 'mode', icon: curModeObj.icon || ICONS.modeChat, label: '切换对话模式', sub: `当前：${curModeObj.label}（自由/辅导/费曼/刷题/伴读/工程）` },
-       { value: 'kb', icon: ICONS.kb, label: '挂载参考知识库', sub: kbCnt ? `已挂载 ${kbCnt} 个资料库` : '选择教材或个人资料库' },
-       { value: 'tune', icon: ICONS.tune, label: '教学调节与风格', sub: '讲解习惯、图解配比与资料严格度' },
+       { value: 'incognito', icon: ICONS.incognito, label: '临时无痕对话', sub: '不读写长期记忆、历史记录与知识网' },
+       { value: 'visuals_cfg', icon: ICONS.image, label: '图解与教学风格设置', sub: '统一配置图解丰富度、分步白板与事例实图' },
        { value: 'feynman_oral', icon: ICONS.oralRecall, label: '费曼口语复述体检', sub: '三栏检验已讲清、遗漏卡与引导追问' },
       ],
       null,
@@ -5709,8 +6800,45 @@ export class ChatController {
         openModePicker(anchor);
        } else if (act === 'kb') {
         openKbPicker(anchor);
-       } else if (act === 'tune') {
-        this.openTeachingTuneModal(s?.id || sid);
+       } else if (act === 'model') {
+        const modelBtn = pane.querySelector('[data-pop="model"]');
+        if (modelBtn && modelBtn.offsetParent) {
+         modelBtn.click();
+        } else {
+         this._openModelPopFromAnchor?.(anchor, s, sid) || modelBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        }
+       } else if (act === 'skills') {
+        openSkillsPicker(anchor);
+       } else if (act === 'guided') {
+        if (!curSt.quickToggles) curSt.quickToggles = { guided_learning: false, visual_examples: false };
+        curSt.quickToggles.guided_learning = !curSt.quickToggles.guided_learning;
+        toast(curSt.quickToggles.guided_learning ? '已开启本轮“引导学”' : '已关闭“引导学”', curSt.quickToggles.guided_learning ? '✓' : '◎', 1800);
+        this.render();
+       } else if (act === 'solver') {
+        openModal({
+         title: '开启独立解题分支',
+         width: 520,
+         bodyHTML: `<p class="tiny" style="margin:0 0 8px;line-height:1.6">将在独立子会话中执行推导或验算，完成后把精炼结论带回当前对话，你也可以双栏点开查看完整草稿。</p>
+          <textarea class="textarea" id="subTaskInput" rows="3" placeholder="输入需要单独推导或验算的题目…"></textarea>`,
+         footHTML: `<button type="button" class="btn primary" id="runSubBtn">启动解题分支</button>`,
+         onMount: (mRoot, close) => {
+          mRoot.querySelector('#runSubBtn').onclick = async () => {
+           const tVal = mRoot.querySelector('#subTaskInput').value.trim();
+           close();
+           if (tVal) {
+            await this.sendMessage(curSid, `/tool delegate_subsession ${JSON.stringify({ role: 'solver', task: tVal })}`);
+           }
+          };
+         },
+        });
+       } else if (act === 'incognito') {
+        await this.createNewSession('chat', '', '', null, { incognito: true });
+       } else if (act === 'visuals_cfg') {
+        if (typeof this.app?.openStudioOverlay === 'function' && (window.innerWidth || 1280) > 860) {
+         this.app.openStudioOverlay('custom_visuals');
+        } else {
+         this.app.switchView('studio', 'custom_visuals');
+        }
        } else if (act === 'photo') {
         photoInp?.click();
        } else if (act === 'file') {
@@ -5727,10 +6855,41 @@ export class ChatController {
         openFeynmanOralRecallModal({ app: this.app, topic: s?.title || '当前对话主题', referenceText: refTxt });
        }
       },
-      { preferTop: true, headerTitle: '附件、模式与教学调节', width: 280 }
+      { preferTop: true, headerTitle: '添加内容与对话选项', width: 292, maxHeight: 380 }
      );
     });
    });
+   pane.querySelectorAll('[data-dismiss-quick]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+     ev.stopPropagation();
+     const key = btn.dataset.dismissQuick;
+     const curSt = this.slotState(s?.id || sid);
+     if (curSt.quickToggles && key) {
+      curSt.quickToggles[key] = false;
+      this.render();
+     }
+    });
+   });
+   // 移动端软键盘避让：监听 visualViewport 高度收缩与输入框获焦，自动挂 .is-kb-open 收起辅助横条
+   if (input && !this._kbViewportBound) {
+    this._kbViewportBound = true;
+    const syncKbState = () => {
+     const chatView = document.getElementById('view-chat');
+     if (!chatView) return;
+     const isNarrow = (window.innerWidth || 1280) <= 860;
+     if (!isNarrow) {
+      chatView.classList.remove('is-kb-open');
+      return;
+     }
+     const vvH = window.visualViewport?.height || window.innerHeight || 844;
+     const activeTag = document.activeElement?.tagName;
+     const focusedComposer = Boolean(document.activeElement?.closest?.('.composer-box'));
+     chatView.classList.toggle('is-kb-open', vvH < 620 || (focusedComposer && (activeTag === 'TEXTAREA' || activeTag === 'INPUT')));
+    };
+    window.visualViewport?.addEventListener?.('resize', syncKbState, { passive: true });
+    document.addEventListener('focusin', syncKbState, { passive: true });
+    document.addEventListener('focusout', () => setTimeout(syncKbState, 80), { passive: true });
+   }
 
    // 轻提示「用了你的学习背景」+「草稿箱索引」+「前置巩固建议卡」点击事件委托
    pane.addEventListener('click', async (ev) => {
@@ -5799,6 +6958,7 @@ export class ChatController {
      try {
       const d = await api.get(`/api/chat/drafts/${did}`);
       if ((d?.status === 'accepted' || d?.status === 'committed') && d?.payload?.result?.note) {
+       this._patchDraftRefChipDOM(did, 'accepted', d.payload.result.note, d.payload?.title || '');
        await this.app.openNoteByPath(d.payload.result.note);
        return;
       }
@@ -5867,18 +7027,33 @@ export class ChatController {
    });
    this.logicDagPlugin.bindComposerBannerEvents(pane, s?.id || sid);
 
+   let prevInputLen = input ? input.value.length : 0;
+   let prevInputH = 26;
    if (input && input.value) {
     input.style.height = '26px';
-    input.style.height = `${Math.min(150, input.scrollHeight)}px`;
+    prevInputH = Math.min(150, Math.max(26, input.scrollHeight));
+    input.style.height = `${prevInputH}px`;
    }
    input?.addEventListener('input', () => {
     const liveSid = s?.id || sid;
-    this._setComposerDraft(liveSid, input.value);
-    input.style.height = '26px';
-    input.style.height = `${Math.min(150, input.scrollHeight)}px`;
-    this.updateComposerContextRing(liveSid, slot);
-    this.scheduleDraftKbRecommend(liveSid, slot, input.value);
     const val = input.value;
+    this._setComposerDraft(liveSid, val);
+    // 仅在文本缩短时才重置测高，避免每次按键把输入框瞬间压回 26px 导致消息流与上下文弹窗跳闪
+    if (val.length < prevInputLen && prevInputH > 26) {
+     input.style.height = '26px';
+     const shrunkH = Math.min(150, Math.max(26, input.scrollHeight));
+     input.style.height = `${shrunkH}px`;
+     prevInputH = shrunkH;
+    } else {
+     const nextH = Math.min(150, Math.max(prevInputH, input.scrollHeight));
+     if (nextH !== prevInputH) {
+      input.style.height = `${nextH}px`;
+      prevInputH = nextH;
+     }
+    }
+    prevInputLen = val.length;
+    this.updateComposerContextRing(liveSid, slot);
+    this.scheduleDraftKbRecommend(liveSid, slot, val);
     const slashEnabled = this.app?.interactionPrefs?.slash_autocomplete !== false;
     if (slashEnabled && val.startsWith('/') && !val.includes(' ')) {
      const q = val.toLowerCase();

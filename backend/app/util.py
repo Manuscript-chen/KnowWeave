@@ -185,26 +185,122 @@ def strip_thinking(text: str | None) -> str:
     return cleaned.strip()
 
 
+_JSON_STRING_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_LATEX_JSON_COLLISION_CMDS: frozenset[str] = frozenset({
+    # \t collisions
+    "to", "text", "textbf", "textit", "textrm", "texttt", "textsf", "textsc",
+    "times", "theta", "tau", "tan", "tanh", "tilde", "triangle", "triangleleft",
+    "triangleright", "top", "therefore", "tfrac", "tag", "tiny", "textstyle",
+    # \f collisions
+    "frac", "forall", "flat", "frown", "fbox", "footnotesize",
+    # \b collisions
+    "begin", "beta", "binom", "bmod", "bar", "bf", "bot", "bullet",
+    "big", "bigg", "bigl", "bigr", "biggl", "biggr", "boldsymbol", "boxed", "because",
+    # \r collisions
+    "right", "rightarrow", "rangle", "rceil", "rfloor", "rho", "rm", "rbrace", "rbrack",
+    # \n collisions (strict unambiguous LaTeX commands only; never touch plain \n newlines)
+    "neq", "ne", "nabla", "nu", "notin", "not", "neg", "newline", "ni", "nexists",
+    "nless", "ngtr", "nleq", "ngeq", "nmid", "nparallel", "nsubseteq", "nsupseteq",
+})
+_JSON_INNER_ESCAPE_RE = re.compile(r"(\\+)(u[0-9a-fA-F]{4}|[A-Za-z]+|.)")
+
+
+def escape_latex_in_json_strings(raw: str) -> str:
+    """在 json.loads() 之前保护 JSON 字符串字面量内的单反斜杠 LaTeX 命令（如 \\to / \\text / \\frac / \\begin / \\right / \\sqrt）。
+
+    仅改写奇数个连续反斜杠引导的 LaTeX 命令或非法 JSON 转义；普通换行 \\n、制表符 \\t、已双写的 \\\\to 与合法 \\uXXXX 保持原样。
+    """
+    if not raw or "\\" not in raw:
+        return raw
+
+    def _fix_inner(m: re.Match[str]) -> str:
+        bs = m.group(1)
+        tail = m.group(2)
+        if len(bs) % 2 == 0:
+            return m.group(0)
+        if len(tail) == 5 and tail[0] == "u" and all(c in "0123456789abcdefABCDEF" for c in tail[1:]):
+            return m.group(0)
+        first = tail[0]
+        if first in ('"', "\\", "/"):
+            return m.group(0)
+        if first in ("b", "f", "n", "r", "t"):
+            if tail in _LATEX_JSON_COLLISION_CMDS:
+                return bs + "\\" + tail
+            return m.group(0)
+        # 其余字符（如 \alpha、\sqrt、\cdot、\{、\}、\underline 等）在 JSON 中本就是非法转义，补双写保护
+        return bs + "\\" + tail
+
+    def _fix_str(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if "\\" not in inner:
+            return match.group(0)
+        return '"' + _JSON_INNER_ESCAPE_RE.sub(_fix_inner, inner) + '"'
+
+    return _JSON_STRING_LITERAL_RE.sub(_fix_str, raw)
+
+
+_MATH_SPAN_RE = re.compile(r"(\$\$[\s\S]+?\$\$|(?<![\\$])\$(?! )[^$\n]+?(?<! )\$)")
+_CTRL_LATEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\x09(o|ext(?:bf|it|rm|tt|sf|sc|style)?|imes|heta|au|anh?|ilde|riangle(?:left|right)?|op|herefore|frac|ag|iny)(?![A-Za-z])"), r"\\t\1"),
+    (re.compile(r"\x0c(rac|orall|lat|rown|box|ootnotesize)(?![A-Za-z])"), r"\\f\1"),
+    (re.compile(r"\x08(egin|eta|inom|mod|ar|f|ot|ullet|ig(?:g?[lr]?)?|oldsymbol|oxed|ecause)(?![A-Za-z])"), r"\\b\1"),
+    (re.compile(r"\x0d(ight(?:arrow)?|angle|ceil|floor|ho|m|brace|brack)(?![A-Za-z])"), r"\\r\1"),
+)
+_OUTSIDE_MATH_CTRL_LATEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\x09(ext(?:bf|it|rm|tt)?\{|imes\b|heta\b|frac\{|riangle\b)"), r"\\t\1"),
+    (re.compile(r"\x0c(rac\{|orall\b)"), r"\\f\1"),
+    (re.compile(r"\x08(egin\{|inom\{|oldsymbol\{|oxed\{)"), r"\\b\1"),
+    (re.compile(r"\x0d(ightarrow\b|ight[\])|.\\}])"), r"\\r\1"),
+)
+
+
+def repair_corrupted_latex_text(text: str | None) -> str:
+    """兜底还原已被控制字符（\\x09/\\x0c/\\x08/\\x0d）误吞的 LaTeX 命令（如 \\x09o -> \\to、\\x09ext -> \\text、\\x0crac -> \\frac）。"""
+    if not text:
+        return "" if text is None else str(text)
+    s = str(text)
+    if not any(ch in s for ch in ("\x09", "\x0c", "\x08", "\x0d")):
+        return s
+
+    def _fix_math(m: re.Match[str]) -> str:
+        seg = m.group(0)
+        for pat, repl in _CTRL_LATEX_RULES:
+            seg = pat.sub(repl, seg)
+        return seg
+
+    out = _MATH_SPAN_RE.sub(_fix_math, s)
+    for pat, repl in _OUTSIDE_MATH_CTRL_LATEX_RULES:
+        out = pat.sub(repl, out)
+    return out
+
+
 def parse_json(text: str, default: Any = None) -> Any:
-    """从 LLM 输出中稳健地提取 JSON（自动剥离 <think> 思考块、支持 ```json 代码块与前后多余文字）。"""
+    """从 LLM 输出中稳健地提取 JSON（自动剥离 <think> 思考块、支持 ```json 代码块，并在 json.loads 前保护 LaTeX 反斜杠）。"""
     if text is None:
         return default
     t = strip_thinking(text)
     m = re.search(r"```(?:json)?\s*([\s\S]*?)```", t)
     if m:
         t = m.group(1).strip()
-    try:
-        return json.loads(t)
-    except ValueError:
-        pass
+    candidates: list[str] = [t]
     for open_c, close_c in (("{", "}"), ("[", "]")):
         s = t.find(open_c)
         e = t.rfind(close_c)
         if s != -1 and e > s:
+            sub = t[s:e + 1]
+            if sub not in candidates:
+                candidates.append(sub)
+    for cand in candidates:
+        escaped = escape_latex_in_json_strings(cand)
+        try:
+            return json.loads(escaped)
+        except ValueError:
+            pass
+        if escaped != cand:
             try:
-                return json.loads(t[s:e + 1])
+                return json.loads(cand)
             except ValueError:
-                continue
+                pass
     return default
 
 
@@ -289,3 +385,32 @@ def stitch_chunks(texts: list[str], *, min_overlap: int = 16, max_window: int = 
         else:
             out = out + "\n\n" + nxt
     return out
+
+
+def extract_topic(user: str, fallback: str = "当前知识点") -> str:
+    """从用户输入里剥离指令客套话，提取干净的核心课题名（绝不把整句请求塞进大纲或题目）。"""
+    raw = (user or "").strip()
+    if not raw:
+        return fallback
+    first_line = raw.splitlines()[0].strip()
+    s = re.split(
+        r"[，,。；;]\s*(?:从我已经掌握|从已掌握|从基础|带我|帮我|请用|用通俗|循序渐进|先别给答案|别直接|结合|给出|并出|再出|最后)",
+        first_line,
+        maxsplit=1,
+    )[0].strip()
+    s = re.sub(
+        r"^(?:请帮我|帮我|请|带我学一下|带我学|讲讲|讲一下|什么是|介绍一下|解释一下|我想学|我要学|教我|学习|复习|补短板[：:\s]*|"
+        r"explain|teach me|what is|introduce)\s*",
+        "",
+        s,
+        flags=re.I,
+    ).strip("？?。！!：:「」\"' ")
+    s = re.sub(r"(?:的核心思想|的直观含义|是什么|怎么理解|怎么学|有哪些|的基础知识)?[？?。！!]*$", "", s).strip()
+    if not s:
+        s = first_line[:36].strip("？?。！! ")
+    if len(s) > 48:
+        cut = s[:48]
+        if re.search(r"[A-Za-z]$", cut) and " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        s = cut.strip(" ,;:.-")
+    return s or fallback

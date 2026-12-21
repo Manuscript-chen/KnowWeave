@@ -121,11 +121,11 @@ def _check_protocol_and_cache() -> list[EvalCaseResult]:
     from . import protocol, tools
 
     out: list[EvalCaseResult] = []
-    # 8. 核心工具上限 <= 10 保 Prompt Cache
+    # 8. 核心工具上限 <= 11 (< 12) 且 0 动态 enum 保 Prompt Cache
     specs_bc = protocol.build_protocol_tool_specs("hybrid_bc", mode="chat", baseline_specs=tools.specs())
-    ok_cap = len(specs_bc) <= 10
+    ok_cap = len(specs_bc) <= 11
     out.append(EvalCaseResult(
-        "protocol_core_tool_cap", "protocol", "核心工具数受控（<=10）保 Prompt Cache",
+        "protocol_core_tool_cap", "protocol", "核心工具数受控（<=11）保 Prompt Cache",
         ok_cap, f"exposed={len(specs_bc)}",
     ))
 

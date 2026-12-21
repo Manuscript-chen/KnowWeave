@@ -481,3 +481,69 @@ def test_chat_grounded_concise_paths_and_track_decluttering(client):
     )
     assert g.find_concept("数字电路基础") is None
     assert g.find_concept("离散数学基础") is None
+
+
+def test_merged_tracks_same_subject_upstream_collapse_and_chat_auto_sync(client):
+    """验证可合并路径自动归并（不再满屏零散小 Tab）、零假连边，且保留并强化基于聊天内容的自动同步与 AI 更新能力。"""
+    from app.graph import graph as g
+    from app.harness import agent, sessions
+
+    # 1. 构造同一学科「数字逻辑电路」下的两条链 + 高掌握上游节点：
+    #    链1：德摩根定律(0.65) -> 卡诺图画圈化简法则(0.35) -> 组合逻辑竞争与冒险消除(0.20)
+    #    链2（同科独立分支）：D触发器特性方程(0.50) -> 建立时间与保持时间约束(0.25)
+    c1 = _run(g.upsert_concept("德摩根定律", "数字逻辑电路", "逻辑化简基础", status="learning", source_origin="tag"))
+    c2 = _run(g.upsert_concept("卡诺图画圈化简法则", "数字逻辑电路", "卡诺图画圈", status="learning", source_origin="chat"))
+    c3 = _run(g.upsert_concept("组合逻辑竞争与冒险消除", "数字逻辑电路", "冗余圈消冒险", status="learning", source_origin="chat"))
+    c4 = _run(g.upsert_concept("D触发器特性方程", "数字逻辑电路", "边沿触发", status="learning", source_origin="tag"))
+    c5 = _run(g.upsert_concept("建立时间与保持时间约束", "数字逻辑电路", "时序约束", status="learning", source_origin="chat"))
+    g.record_concept_event(c1["id"], "user_manual_mastery", {"mastery": 0.65, "status": "learning", "source": "ui_manual"})
+    g.record_concept_event(c2["id"], "user_manual_mastery", {"mastery": 0.35, "status": "learning", "source": "ui_manual"})
+    g.record_concept_event(c3["id"], "user_manual_mastery", {"mastery": 0.20, "status": "learning", "source": "ui_manual"})
+    g.record_concept_event(c4["id"], "user_manual_mastery", {"mastery": 0.50, "status": "learning", "source": "ui_manual"})
+    g.record_concept_event(c5["id"], "user_manual_mastery", {"mastery": 0.25, "status": "learning", "source": "ui_manual"})
+    g.add_link(c1["id"], c2["id"], "prereq", "化简前置", confirmed=True)
+    g.add_link(c2["id"], c3["id"], "prereq", "冒险前置", confirmed=True)
+    g.add_link(c4["id"], c5["id"], "prereq", "时序前置", confirmed=True)
+
+    # 另一个完全不同的学科「微积分」，应保持为独立一条轨道
+    c_calc = _run(g.upsert_concept("泰勒展开余项估计", "微积分", "拉格朗日余项", status="learning", source_origin="tag"))
+    g.record_concept_event(c_calc["id"], "user_manual_mastery", {"mastery": 0.40, "status": "learning", "source": "ui_manual"})
+
+    # 2. 获取首页路径：5 个数字逻辑节点应全部合并为 1 条「数字逻辑电路」轨道，加上「微积分」共仅 2 条轨道（绝非 6 个碎 Tab）
+    lp = client.get("/api/learn/learning-paths").json()
+    tracks = lp["tracks"]
+    assert len(tracks) == 2
+    dig_tr = next(t for t in tracks if t["subject"] == "数字逻辑电路")
+    assert dig_tr["label"] == "数字逻辑电路"
+    assert dig_tr["merged_count"] >= 2
+    assert dig_tr["path_length"] == 5
+
+    # 拉取合并后的完整路径详情：5 个节点同屏展示，但边严格只有 3 条真实 prereq 边（链1与链2间零假箭头）
+    inc_q = ",".join(dig_tr["merged_ids"])
+    dig_detail = client.get(f"/api/learn/learning-paths/{dig_tr['id']}?include={inc_q}").json()
+    assert dig_detail["length"] == 5
+    assert len(dig_detail["edges"]) == 3
+    edge_pairs = {(e["src"], e["dst"]) for e in dig_detail["edges"]}
+    assert edge_pairs == {(c1["id"], c2["id"]), (c2["id"], c3["id"]), (c4["id"], c5["id"])}
+
+    # 3. 保留并强化“按聊天内容自动更新”：即使在泛化标题「新对话」里自然提到已有原子概念，也能零 LLM 自动同步会话锚点与活动
+    chat_sess = sessions.create_session(title="新对话", mode="tutor", topic="")
+    sessions.add_message(chat_sess["id"], "user", "请问建立时间与保持时间约束如果违例了，为什么降频解决不了保持时间问题？")
+    sessions.add_message(chat_sess["id"], "user", "能结合D触发器采样窗口再举个时钟偏斜的例子吗？")
+    _run(
+        agent._sync_chat_to_daily_and_graph(
+            session_id=chat_sess["id"],
+            query="请问建立时间与保持时间约束如果违例了，为什么降频解决不了保持时间问题？",
+            answer="保持时间约束发生在同一个时钟沿，时钟周期 T 互相抵消，因此降频无效，需增加组合路径最小延时或减小正向偏斜。",
+            seed_ids=[],
+            tool_concepts=[],
+        )
+    )
+    sess_after = sessions.get_session(chat_sess["id"])
+    assert (sess_after.get("meta") or {}).get("last_active_concept_id") == c5["id"]
+
+    # 4. AI 梳理短板（kind='gaps'）也保持结合近期聊天内容自动更新，返回 grounded_sessions 且零粗粒度节点
+    gap_res = client.post("/api/learn/ai-arrange", json={"kind": "gaps", "focus": "数字逻辑电路"}).json()
+    assert gap_res["kind"] == "gaps"
+    assert any(gs["id"] == chat_sess["id"] for gs in (gap_res.get("grounded_sessions") or []))
+    assert 1 <= len(gap_res.get("concepts") or []) <= 6

@@ -3690,6 +3690,34 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
                         visited: list[str] = []
                         max_overflow_x = 0
 
+                        if is_mob:
+                            # Scheme 2 contract: mobile floating ball is OFF by default and MUST NOT block bottom taps
+                            spiro_state = page.evaluate(
+                                """([vw, vh]) => {
+                                    const root = document.querySelector('.spiro-float-root');
+                                    const hit = document.getElementById('spiroCoreHit');
+                                    const rootCs = root ? getComputedStyle(root) : null;
+                                    const hitCs = hit ? getComputedStyle(hit) : null;
+                                    const hitRect = hit ? hit.getBoundingClientRect() : null;
+                                    const cornerEl = document.elementFromPoint(Math.max(8, vw - 36), Math.max(8, vh - 36));
+                                    const blocksCorner = Boolean(
+                                        cornerEl && (
+                                            cornerEl.id === 'spiroCoreHit' ||
+                                            cornerEl.closest?.('.spiro-float-root') ||
+                                            cornerEl.closest?.('#kwSpiroSwitchDock')
+                                        )
+                                    );
+                                    const rootHidden = !root || root.classList.contains('is-hidden') || rootCs.display === 'none' || rootCs.visibility === 'hidden' || rootCs.pointerEvents === 'none';
+                                    const hitHidden = !hit || hitCs.display === 'none' || hitCs.visibility === 'hidden' || hitCs.pointerEvents === 'none' || (hitRect && hitRect.width === 0 && hitRect.height === 0);
+                                    return { rootHidden, hitHidden, blocksCorner };
+                                }""",
+                                [vw, vh],
+                            )
+                            if not (spiro_state["rootHidden"] or spiro_state["hitHidden"]) or spiro_state["blocksCorner"]:
+                                raise SystemExit(
+                                    f"[FAIL] Layer 4 [{vp_key}] default mobile floating ball must be hidden and non-blocking: {spiro_state}"
+                                )
+
                         for dest in PRIMARY_DESTINATIONS:
                             if not is_mob:
                                 if page.evaluate('() => Boolean(document.getElementById("view-studio")?.classList.contains("is-modal-overlay"))'):
@@ -3697,12 +3725,23 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
                                     page.wait_for_timeout(140)
                                 page.click(f'#mainNav button[data-view="{dest}"]')
                             else:
-                                dial_id = "nav_dialogue" if dest == "chat" else f"nav_{dest}"
-                                page.wait_for_selector("#spiroCoreHit", state="visible", timeout=8000)
-                                page.click("#spiroCoreHit")
-                                dial_sel = f'.spiro-dial-item[data-dial-id="{dial_id}"]'
-                                page.wait_for_selector(dial_sel, state="visible", timeout=8000)
-                                page.click(dial_sel)
+                                # Scheme 2: open shared mobile drawer via currently active view/layer's ≡ button, then click #mainNav destination
+                                active_menu_sel = (
+                                    "#view-chat.active #homeDailyLayer.active .kw-mob-menu-btn, "
+                                    "#view-chat.active #homeChatLayer.active .kw-mob-menu-btn, "
+                                    "#view-notes.active .kw-mob-menu-btn, "
+                                    "#view-graph.active .kw-mob-menu-btn, "
+                                    "#view-learn.active .kw-mob-menu-btn, "
+                                    "#view-media.active .kw-mob-menu-btn, "
+                                    "#view-studio.active .kw-mob-menu-btn"
+                                )
+                                menu_btn = page.locator(active_menu_sel).locator("visible=true").first
+                                menu_btn.wait_for(state="visible", timeout=8000)
+                                menu_btn.click()
+                                page.wait_for_selector("#sidebar.mob-open", state="visible", timeout=8000)
+                                nav_sel = f'#sidebar.mob-open #mainNav button[data-view="{dest}"]'
+                                page.wait_for_selector(nav_sel, state="visible", timeout=8000)
+                                page.click(nav_sel)
 
                             page.wait_for_timeout(380)
 
@@ -3790,10 +3829,12 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
                                     page.wait_for_timeout(140)
                                 else:
                                     page.locator("#view-studio .st-mob-index-page, #view-studio button").first.wait_for(state="visible", timeout=6000)
-                                    # Verify mobile dial navigates cleanly back out of Settings to Today
-                                    page.click("#spiroCoreHit")
-                                    page.wait_for_selector('.spiro-dial-item[data-dial-id="nav_daily"]', state="visible", timeout=6000)
-                                    page.click('.spiro-dial-item[data-dial-id="nav_daily"]')
+                                    # Verify unified mobile ≡ drawer navigates cleanly back out of Settings to Today
+                                    menu_btn = page.locator("#view-studio .kw-mob-menu-btn >> visible=true").first
+                                    menu_btn.wait_for(state="visible", timeout=6000)
+                                    menu_btn.click()
+                                    page.wait_for_selector("#sidebar.mob-open", state="visible", timeout=6000)
+                                    page.click('#sidebar.mob-open #mainNav button[data-view="daily"]')
                                     page.wait_for_timeout(200)
 
                             visited.append(dest)
@@ -3907,6 +3948,27 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
     }
 
 
+def check_layer3_version_ssot() -> dict[str, Any]:
+    """Layer 3A-2: Verify single-source version.json matches Python, C# launcher/installer, and Android Gradle."""
+    t0 = _step("Layer 3A-2: 单一版本真源 (version.json) 跨端一致性校验")
+    sync_script = ROOT / "scripts" / "sync_version.py"
+    if not sync_script.is_file():
+        raise SystemExit(f"[FAIL] Layer 3A-2 Missing {sync_script}")
+    res = subprocess.run(
+        [sys.executable, str(sync_script), "--check"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if res.returncode != 0:
+        raise SystemExit(f"[FAIL] Layer 3A-2 Version SSOT drift:\n{res.stdout}\n{res.stderr}")
+    msg = (res.stdout or "aligned").strip().splitlines()[-1]
+    _ok(t0, msg.replace("[OK] ", ""))
+    return {"ok": True, "detail": msg}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="KnowWeave four-layer preflight verification gate")
     ap.add_argument(
@@ -3924,6 +3986,7 @@ def main() -> None:
     t_all = time.perf_counter()
     # Layer 3: Static contracts, security & architecture guardrails
     check_repo_hygiene()
+    check_layer3_version_ssot()
     check_layer3_android_security_contracts()
     check_mobile_web_parity(check_only=args.check_only)
     check_js_syntax()

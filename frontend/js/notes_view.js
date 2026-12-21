@@ -1,12 +1,14 @@
 /* Obsidian 兼容笔记库工作台：文件树 / 全文+语义+混合搜索 / 分栏实时 KaTeX 编辑器 / 反链与未链接提及 / AI 草稿箱 */
 import { api, apiUrl, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { getUiLang } from './i18n.js?v=84';
-import { esc, toast, openModal, openPopover } from './ui.js?v=84';
+import { esc, toast, flashButtonConfirm, openModal, openPopover, renderMobTopbarHTML } from './ui.js?v=84';
 import { renderMarkdown, renderInlineMath, hydrateInteractiveBlocks } from './markdown.js?v=84';
 import { openUnderstandSynthesisModal } from './note_understand.js?v=84';
 import { getLocalSyncedNotes, saveLocalDraftNoteForSync } from './sync_manager.js?v=84';
 import { ICONS } from './icons.js?v=84';
+import { pruneRecentNoteItems } from './shortcuts.js?v=84';
 import { attachNotesPanels } from './notes_panels.js?v=84';
+import { attachNoteEditorEnhancements } from './notes_editor_tools.js?v=84';
 
 export function resolveWikilinkCreationTarget(rawTarget, currentPath = '', defaultFolder = '') {
  const cleanedRaw = String(rawTarget || '')
@@ -86,10 +88,37 @@ export class NotesController {
   this.headingFilter = '';
   this._pendingAnchor = '';
   this.mode = (typeof window !== 'undefined' ? window.innerWidth : 1280) <= 860 ? 'preview' : 'split'; // split | preview | source
+  this._desktopPreferredMode = this.mode === 'split' ? 'split' : null;
+  if (typeof window !== 'undefined') {
+   if (window.matchMedia) {
+    this._mobMediaQuery = window.matchMedia('(max-width: 860px)');
+    const onMobChange = (ev) => {
+     if (ev.matches) {
+      if (this.mode === 'split') {
+       this._desktopPreferredMode = 'split';
+       this.mode = 'preview';
+       if (this.app?.currentView === 'notes') this.render();
+      }
+     } else if (this.mode === 'preview' && this._desktopPreferredMode === 'split') {
+      this.mode = 'split';
+      if (this.app?.currentView === 'notes') this.render();
+     }
+    };
+    this._mobMediaQuery.addEventListener?.('change', onMobChange);
+   }
+   window.addEventListener('kw:drafts-changed', () => {
+    this._refreshDraftsSilently();
+   });
+  }
   this.mobileTreeOpen = false;
   this.mobileLinksOpen = false;
   this.backlinksOpen = false;
   this.reviewStripOpen = false;
+  this.propsExpanded = false;
+  this.noteMetaOpen = false;
+  this._committingTags = false;
+  this._vaultSearchAbort = null;
+  this._vaultSearchSeq = 0;
   this.searchMode = 'hybrid';
   this.graphOverlayOpen = false;
   this.graphOverlayExpanded = false;
@@ -157,7 +186,27 @@ export class NotesController {
      this._watchEs = null;
     }
    };
+   if (!this._watchPagehideBound && typeof window !== 'undefined') {
+    this._watchPagehideBound = () => this.closeWatchStream();
+    window.addEventListener('pagehide', this._watchPagehideBound);
+   }
   } catch {}
+ }
+
+ closeWatchStream() {
+  if (this._watchEs) {
+   try {
+    this._watchEs.close();
+   } catch {}
+   this._watchEs = null;
+  }
+ }
+
+ hide() {
+  this._snapshotCurrentDraft();
+  if (this.offline || isMobileUnconfigured()) {
+   this.closeWatchStream();
+  }
  }
 
  async _refreshGraphTags() {
@@ -321,7 +370,7 @@ export class NotesController {
     ? `${path} was removed on disk; window draft is preserved — click Save to restore it.`
     : lang.startsWith('ja')
     ? `ディスク上の ${path} が削除されましたが、下書きは保持されています。保存で復元できます。`
-    : `检测到硬盘上的 ${path} 已被外部移除，窗口内容已保留，点击「保存」可重新写盘`;
+    : `检测到硬盘上的 ${path} 已被外部移除，窗口内容已保留，点击“保存”可重新写盘`;
    toast(delMsg, '△', 4200);
   }
  }
@@ -342,6 +391,209 @@ export class NotesController {
    const entries = Array.from(this._unsavedDrafts.entries()).slice(-12);
    sessionStorage.setItem('kw_note_unsaved_v1', JSON.stringify(Object.fromEntries(entries)));
   } catch {}
+ }
+
+ _effectiveMode() {
+  const isMob = (typeof window !== 'undefined' ? window.innerWidth : 1280) <= 860;
+  if (isMob && this.mode === 'split') {
+   if (!this._desktopPreferredMode) this._desktopPreferredMode = 'split';
+   this.mode = 'preview';
+   return 'preview';
+  }
+  return this.mode || (isMob ? 'preview' : 'split');
+ }
+
+ async _refreshDraftsSilently() {
+  if (this.offline || isMobileUnconfigured()) return;
+  try {
+   const [drafts, list] = await Promise.all([
+    api.get('/api/chat/drafts?status=pending').catch(() => null),
+    api.get('/api/notes/list').catch(() => null),
+   ]);
+   let changed = false;
+   if (Array.isArray(drafts)) {
+    this.drafts = drafts;
+    changed = true;
+   }
+   if (Array.isArray(list)) {
+    this.notes = list;
+    changed = true;
+   }
+   if (changed && this.app?.currentView === 'notes') {
+    this.render();
+   }
+  } catch {}
+ }
+
+ _parseTagsList(rawFmTags) {
+  const PLACEHOLDERS = new Set(['标签', 'tag', 'tags', '知识点', '关键词', '示例', '待补充', '分类']);
+  const cleanOne = (raw) => {
+   let s = String(raw || '').trim().replace(/^#+/, '').trim();
+   // 清理未闭合括号残片（如 #脏位(Dirty Bit ）
+   const openPar = (s.match(/[(（]/g) || []).length;
+   const closePar = (s.match(/[)）]/g) || []).length;
+   if (openPar > closePar) {
+    s = s.replace(/[(（][^()（）]*$/, '').trim();
+   }
+   if (!s || PLACEHOLDERS.has(s.toLowerCase())) return '';
+   return s;
+  };
+  let parts = [];
+  if (Array.isArray(rawFmTags)) {
+   parts = rawFmTags;
+  } else {
+   const str = String(rawFmTags || '').trim();
+   if (str) {
+    // 括号深度感知切分：仅在括号外部按逗号/顿号拆分，严禁把 #脏位(Dirty Bit) 按括号内空格劈碎
+    let depth = 0;
+    let cur = '';
+    for (let i = 0; i < str.length; i++) {
+     const ch = str[i];
+     if (ch === '(' || ch === '（') depth++;
+     else if ((ch === ')' || ch === '）') && depth > 0) depth--;
+     if (depth === 0 && (ch === ',' || ch === '，' || ch === '、')) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+     } else {
+      cur += ch;
+     }
+    }
+    if (cur.trim()) parts.push(cur.trim());
+   }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const p of parts) {
+   const c = cleanOne(p);
+   if (c && !seen.has(c.toLowerCase())) {
+    seen.add(c.toLowerCase());
+    out.push(c);
+   }
+  }
+  return out;
+ }
+
+ _renderNotePropertiesHTML(note) {
+  const fm = note?.frontmatter && typeof note.frontmatter === 'object' ? note.frontmatter : {};
+  const subj = String(fm.subject || note?.subject || '').trim();
+  const curSt = String(fm.status || note?.status || 'new').trim();
+  const stLabels = { new: '未开始', learning: '学习中', review: '待巩固', mastered: '已学会' };
+  const stLbl = stLabels[curSt] || '未开始';
+  const rawM = fm.mastery ?? note?.mastery;
+  const fallbackM = { new: 0, learning: 0.35, review: 0.65, mastered: 0.95 }[curSt] ?? 0;
+  const mPct = Math.max(0, Math.min(100, Math.round(Number(rawM !== undefined && rawM !== null && rawM !== '' ? rawM : fallbackM) * 100)));
+  const nextReview = String(fm.next_review || '').trim();
+  const todayIso = (() => {
+   const d = new Date();
+   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  })();
+  const isReviewDue = Boolean(nextReview && /^\d{4}-\d{2}-\d{2}/.test(nextReview) && nextReview.slice(0, 10) <= todayIso);
+  const styleMap = {
+   deep_logic: '深度逻辑推导',
+   one_page: '一页纸速记',
+   onepage: '一页纸速记',
+   outline: '核心大纲',
+   cornell: '康奈尔笔记',
+   feynman: '费曼讲解',
+   cards: '速记卡片',
+   exam: '考点复盘',
+  };
+  const originMap = {
+   ai: 'AI 整理',
+   ai_summary: 'AI 整理',
+   summary: 'AI 整理',
+   user: '个人手写',
+   manual: '个人手写',
+   import: '导入资料',
+   idea: '随手想法',
+  };
+  const styleKey = String(fm.note_style || fm.style || '').trim().toLowerCase();
+  const styleLbl = styleMap[styleKey] || String(fm.note_style || '').trim();
+  const originKey = String(fm.origin || '').trim().toLowerCase();
+  const originLbl = originMap[originKey] || String(fm.origin || '').trim();
+  const sourceRaw = String(fm.source || '').trim();
+  const sessMatch = sourceRaw.match(/^session-([a-zA-Z0-9_-]+)$/);
+  const sourceSid = sessMatch ? sessMatch[1] : '';
+
+  const skipKeys = new Set([
+   'tags', 'title', 'subject', 'status', 'mastery', 'next_review',
+   'note_style', 'style', 'origin', 'source', 'archived', 'pinned',
+  ]);
+  const extraEntries = Object.entries(fm)
+   .filter(([k, v]) => !skipKeys.has(String(k)) && v !== null && v !== undefined && String(v).trim() !== '' && !(Array.isArray(v) && !v.length))
+   .map(([k, v]) => [k, Array.isArray(v) ? v.join(' · ') : typeof v === 'object' ? JSON.stringify(v) : String(v)]);
+
+  const extraKeyMap = {
+   aliases: '别名',
+   last_reviewed: '上次复盘',
+   source_type: '来源类型',
+   draft_id: '草稿编号',
+   created: '创建时间',
+   updated: '更新时间',
+   confidence: '置信度',
+   review_count: '复习次数',
+  };
+
+  return `<section class="kw-note-props" id="notePropertiesBar" aria-label="笔记属性">
+   <div class="kw-note-props-row">
+    <button type="button" class="kw-prop-pill is-interactive" data-prop-edit-subject="1" title="点击修改本篇笔记归属学科">
+     <span class="kw-prop-k">学科</span>
+     <span class="kw-prop-v" data-no-i18n="1">${esc(subj || '未设学科')}</span>
+    </button>
+    <button type="button" class="kw-prop-pill is-interactive ${this.reviewStripOpen ? 'is-active' : ''}" data-prop-open-review="1" title="点击展开掌握度与复习排期调节条">
+     <span class="kw-note-dot is-${esc(curSt)}"></span>
+     <span class="kw-prop-v">${esc(stLbl)}</span>
+     <span class="kw-prop-meter" aria-hidden="true"><span style="width:${mPct}%"></span></span>
+     <span class="mono tiny kw-num">${mPct}%</span>
+    </button>
+    ${
+     nextReview
+      ? `<span class="kw-prop-pill ${isReviewDue ? 'is-due' : ''}" title="${isReviewDue ? '已到计划复盘日，建议今天回顾' : '计划下次复习日期'}">
+          <span class="kw-prop-k">${isReviewDue ? '待复盘' : '下次复习'}</span>
+          <span class="mono kw-prop-v">${esc(nextReview.slice(5, 10) || nextReview)}</span>
+         </span>`
+      : ''
+    }
+    ${
+     styleLbl
+      ? `<span class="kw-prop-pill"><span class="kw-prop-k">体裁</span><span class="kw-prop-v">${esc(styleLbl)}</span></span>`
+      : ''
+    }
+    ${
+     originLbl
+      ? `<span class="kw-prop-pill"><span class="kw-prop-k">来源</span><span class="kw-prop-v">${esc(originLbl)}</span></span>`
+      : ''
+    }
+    ${
+     sourceSid
+      ? `<button type="button" class="kw-prop-pill is-link" data-jump-source-sess="${esc(sourceSid)}" title="一键回到生成本篇笔记的原对话">
+          <span>回到原对话 →</span>
+         </button>`
+      : ''
+    }
+    ${
+     extraEntries.length
+      ? `<button type="button" class="kw-prop-pill is-subtle" data-toggle-props-detail="1" aria-expanded="${this.propsExpanded ? 'true' : 'false'}" style="margin-left:auto">
+          <span>${this.propsExpanded ? '收起属性' : `属性 (${extraEntries.length})`}</span>
+         </button>`
+      : ''
+    }
+   </div>
+   ${
+    extraEntries.length && this.propsExpanded
+     ? `<dl class="kw-note-props-table">
+         ${extraEntries
+          .map(
+           ([k, v]) => `<div class="kw-note-prop-kv">
+             <dt>${esc(extraKeyMap[k] || k)}</dt>
+             <dd data-no-i18n="1">${esc(v)}</dd>
+            </div>`
+          )
+          .join('')}
+        </dl>`
+     : ''
+   }
+  </section>`;
  }
 
  async show(target = null) {
@@ -589,6 +841,20 @@ export class NotesController {
  }
 
  render() {
+  const prevTreeScroll = this.root.querySelector('.vault-tree')?.scrollTop || 0;
+  const prevSamePath = this._lastRenderedNotePath === this.currentPath;
+  const prevPreviewScroll = prevSamePath ? this.root.querySelector('.vault-preview')?.scrollTop || 0 : 0;
+  const prevLinksScroll = prevSamePath ? this.root.querySelector('.vault-backlinks')?.scrollTop || 0 : 0;
+  const prevEditor = prevSamePath ? this.root.querySelector('#noteEditor') : null;
+  const prevEditorSnap = prevEditor
+   ? {
+      scrollTop: prevEditor.scrollTop,
+      wasFocused: document.activeElement === prevEditor,
+      selStart: typeof prevEditor.selectionStart === 'number' ? prevEditor.selectionStart : null,
+      selEnd: typeof prevEditor.selectionEnd === 'number' ? prevEditor.selectionEnd : null,
+     }
+   : null;
+  this._lastRenderedNotePath = this.currentPath;
   const activeNotesAll = (this.notes || []).filter((n) => !n.archived);
   const tagMatchedSet = this.activeTagFilter
    ? new Set((this.tagQueryResult?.notes || []).map((n) => n.path))
@@ -641,10 +907,8 @@ export class NotesController {
      ${
       isArchived
        ? `<button type="button" class="note-restore-btn" data-note-act="unarchive" data-note-path="${esc(it.path)}" title="恢复此笔记到原文件夹">${ICONS.unarchive || ''}<span>恢复</span></button>
-          <button type="button" data-note-act="more" data-note-path="${esc(it.path)}" title="重命名或永久删除"><span class="mono" style="font-size:13px;font-weight:700;letter-spacing:-1px">⋯</span></button>`
-       : `<button type="button" class="${it.pinned ? 'is-pinned' : ''}" data-note-act="pin" data-note-path="${esc(it.path)}" title="${it.pinned ? '取消置顶' : '置顶笔记'}">${it.pinned ? ICONS.pinFilled : ICONS.pin}</button>
-          <button type="button" data-note-act="archive" data-note-path="${esc(it.path)}" title="归档笔记（不删除，可随时在底部已归档中恢复）">${ICONS.archive}</button>
-          <button type="button" data-note-act="more" data-note-path="${esc(it.path)}" title="更多操作（重命名/移动/复制/永久删除）"><span class="mono" style="font-size:13px;font-weight:700;letter-spacing:-1px">⋯</span></button>`
+          <button type="button" class="kw-note-row-more" data-note-act="more" data-note-path="${esc(it.path)}" title="更多操作" aria-label="更多操作">${ICONS.more}</button>`
+       : `<button type="button" class="kw-note-row-more" data-note-act="more" data-note-path="${esc(it.path)}" title="置顶、重命名、移动、归档或删除" aria-label="更多笔记操作">${ICONS.more}</button>`
      }
     </span>
    </div>`;
@@ -664,16 +928,20 @@ export class NotesController {
    .map(([folder, items]) => {
     const collapsed = this.collapsedFolders.has(folder);
     const isAddingHere = this.inlineNoteTargetFolder === folder;
+    const isRootFolder = folder === '根目录';
     return `
     <div class="tree-folder-group">
-     <div class="tree-folder" style="justify-content:space-between;padding:7px 6px 4px;border-radius:6px">
+     <div class="tree-folder" ${isRootFolder ? '' : `data-folder-row="${esc(folder)}"`} style="justify-content:space-between;padding:7px 6px 4px;border-radius:6px">
       <button type="button" data-toggle-folder="${esc(folder)}" style="display:inline-flex;align-items:center;gap:5px;min-width:0;flex:1;text-align:left;color:var(--ink-2);font-weight:500">
        <span style="width:12px;display:inline-grid;place-items:center;opacity:0.7;transform:rotate(${collapsed ? '-90deg' : '0deg'});transition:transform .16s">${ICONS.chevDown}</span>
        <span style="color:var(--accent);display:inline-flex">${folderIco}</span>
        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(folder)}</span>
        <span class="tiny mono" style="margin-left:2px;opacity:0.75">(${items.length})</span>
       </button>
-      <button type="button" class="icon-btn" data-add-in-folder="${esc(folder)}" title="在 ${esc(folder)} 内新建笔记" aria-label="在 ${esc(folder)} 内新建笔记" style="width:22px;height:22px">${ICONS.plus}</button>
+      <span class="tree-folder-actions">
+       <button type="button" class="icon-btn" data-add-in-folder="${esc(folder)}" title="在 ${esc(folder)} 内新建笔记" aria-label="在 ${esc(folder)} 内新建笔记" style="width:22px;height:22px">${ICONS.plus}</button>
+       ${isRootFolder ? '' : `<button type="button" class="icon-btn tree-folder-more" data-folder-more="${esc(folder)}" title="重命名或删除文件夹 ${esc(folder)}" aria-label="更多文件夹操作：${esc(folder)}">${ICONS.more}</button>`}
+      </span>
      </div>
      ${
       isAddingHere
@@ -721,7 +989,7 @@ export class NotesController {
   this.root.innerHTML = `
    <div class="vault-layout ${this.backlinksOpen ? 'with-backlinks' : ''}">
     <div class="vault-drawer-backdrop ${(this.mobileTreeOpen || this.mobileLinksOpen) ? 'show' : ''}" id="vaultBackdrop"></div>
-    <aside class="vault-tree ${this.mobileTreeOpen ? 'mobile-open' : ''}">
+    <aside class="vault-tree ${this.mobileTreeOpen ? 'mobile-open' : ''}" data-edge-fade="y">
      <div class="row-between" style="padding:2px 4px 8px;gap:6px;flex-wrap:nowrap">
       <b style="font-size:13.5px;white-space:nowrap;flex:none">笔记</b>
       <div style="display:flex;gap:4px;align-items:center">
@@ -735,7 +1003,6 @@ export class NotesController {
       <input id="vaultSearchInp" placeholder="搜索笔记（回车混合检索）">
       <button type="button" class="icon-btn" id="btnOrganizeNotes" style="width:24px;height:24px;margin-right:-6px" title="按学科归类整理与批量收纳笔记 (${activeNotes.length})" aria-label="整理笔记">${ICONS.folder}</button>
      </div>
-     <button type="button" class="btn sm ghost mobile-bar" id="btnNotesTreeOpenStore" style="width:100%;margin-bottom:8px;justify-content:center">${ICONS.archive}<span>去资料商城下载开放讲义 →</span></button>
      ${
       this.inlineNewFolderOpen
        ? `<div class="card" style="padding:8px;margin-bottom:8px;background:var(--bg-subtle);border-color:var(--accent)">
@@ -750,27 +1017,29 @@ export class NotesController {
      <div id="vaultSearchResults"></div>
      ${
       vaultTags.length
-       ? `<div class="kw-vault-tags-box" id="vaultTagsBar">
-          <div class="row-between" style="margin-bottom:5px">
+       ? `<details class="kw-vault-tags-fold" id="vaultTagsBar" ${this.activeTagFilter ? 'open' : ''}>
+          <summary class="kw-vault-tags-sum">
            <span class="tiny" style="letter-spacing:.04em"># 标签索引 (${this.vaultIndex?.tags?.length || vaultTags.length})</span>
            ${this.activeTagFilter ? `<button type="button" class="kw-text-link tiny" id="btnClearTagFilter">清除 #${esc(this.activeTagFilter)} ×</button>` : ''}
+          </summary>
+          <div class="kw-vault-tags-box">
+           <div class="kw-vault-tag-chips">
+            ${vaultTags
+             .map(
+              (tg) => `<button type="button" class="kw-vault-tag-chip ${this.activeTagFilter.toLowerCase() === tg.tag.toLowerCase() ? 'is-active' : ''}" data-filter-tag="${esc(tg.tag)}" title="点击按 #${esc(tg.tag)} 互查关联笔记">#${esc(tg.tag)} <span class="mono">${tg.count}</span></button>`
+             )
+             .join('')}
+           </div>
+           ${
+            this.activeTagFilter && this.tagQueryResult
+             ? `<div class="kw-tag-filter-summary tiny">
+                 <span>命中 <b>${this.tagQueryResult.count || 0}</b> 篇含 <code class="mono">#${esc(this.activeTagFilter)}</code> 笔记</span>
+                 ${(this.tagQueryResult.subtags || []).length ? `<div style="margin-top:3px">子标签：${this.tagQueryResult.subtags.slice(0, 5).map((st) => `<button type="button" class="kw-text-link tiny" data-filter-tag="${esc(st)}">#${esc(st)}</button>`).join(' ')}</div>` : ''}
+                </div>`
+             : ''
+           }
           </div>
-          <div class="kw-vault-tag-chips">
-           ${vaultTags
-            .map(
-             (tg) => `<button type="button" class="kw-vault-tag-chip ${this.activeTagFilter.toLowerCase() === tg.tag.toLowerCase() ? 'is-active' : ''}" data-filter-tag="${esc(tg.tag)}" title="点击按 #${esc(tg.tag)} 互查关联笔记">#${esc(tg.tag)} <span class="mono">${tg.count}</span></button>`
-            )
-            .join('')}
-          </div>
-          ${
-           this.activeTagFilter && this.tagQueryResult
-            ? `<div class="kw-tag-filter-summary tiny">
-                <span>命中 <b>${this.tagQueryResult.count || 0}</b> 篇含 <code class="mono">#${esc(this.activeTagFilter)}</code> 笔记</span>
-                ${(this.tagQueryResult.subtags || []).length ? `<div style="margin-top:3px">子标签：${this.tagQueryResult.subtags.slice(0, 5).map((st) => `<button type="button" class="kw-text-link tiny" data-filter-tag="${esc(st)}">#${esc(st)}</button>`).join(' ')}</div>` : ''}
-               </div>`
-            : ''
-          }
-         </div>`
+         </details>`
        : ''
      }
      ${
@@ -799,10 +1068,24 @@ export class NotesController {
      ${pinnedSectionHTML}
      <div>${treeHTML || `<div class="tiny" style="padding:8px">暂无笔记</div>`}</div>
      ${archivedSectionHTML}
+     <div class="vault-tree-foot">
+      <button type="button" class="btn sm" id="btnNotesOpenKb" title="打开参考资料库（导入教材/PDF 讲义、管理笔记参考库）">${ICONS.kb}<span>参考资料库</span></button>
+      <button type="button" class="btn sm ghost" id="btnNotesOpenStore" title="打开资料商城下载开放讲义与 PDF 练习册">${ICONS.archive}<span>资料商城</span></button>
+     </div>
     </aside>
 
     <div class="vault-main">
-     <div class="vault-bar">
+     ${renderMobTopbarHTML({
+      title: note?.title || (note?.path ? note.path.split('/').pop().replace(/\.md$/i, '') : '') || '笔记',
+      titleAttr: note ? 'data-no-i18n="1"' : '',
+      rightHTML: `<button type="button" class="icon-btn kw-mob-circle-btn" id="btnMobNotesDir" title="笔记目录" aria-label="笔记目录">${ICONS.folder}</button>${
+       note
+        ? `<button type="button" class="icon-btn kw-mob-circle-btn" id="btnMobNotesMore" title="笔记更多操作" aria-label="笔记更多操作">${ICONS.more}</button>`
+        : `<button type="button" class="icon-btn kw-mob-circle-btn" id="btnMobNotesNew" title="新建笔记" aria-label="新建笔记">${ICONS.plus}</button>`
+      }`,
+      extraClass: 'kw-notes-mob-topbar',
+     })}
+     <div class="vault-bar ${note && this._effectiveMode() === 'source' ? 'is-mob-source' : 'hide-on-mobile'}">
       <button type="button" class="btn sm ghost mobile-bar" id="btnMobileVaultTree" title="笔记目录">目录</button>
       ${this.offline || note?.offline_synced ? `<span class="chip" style="flex:none">已同步</span>` : ''}
       <span class="mono tiny vault-path-lbl" style="margin-right:auto" title="${esc(note?.path || '')}">
@@ -813,15 +1096,18 @@ export class NotesController {
          (this.notes.length ? `共 ${this.notes.length} 篇笔记` : '暂无笔记')
        )}</span>
       </span>
-      <button type="button" class="btn sm ghost hide-on-mobile" id="btnNotesOpenStore" title="打开资料商城下载开放讲义与 PDF 练习册">${ICONS.archive}<span>资料商城</span></button>
       ${
        note
         ? `
+       ${(() => {
+        const effMode = this._effectiveMode();
+        return `
        <div class="seg" id="vaultModeSeg">
-        <button type="button" data-m="split" class="hide-on-mobile ${this.mode === 'split' ? 'on' : ''}">分栏</button>
-        <button type="button" data-m="preview" class="${this.mode === 'preview' ? 'on' : ''}">阅读</button>
-        <button type="button" data-m="source" class="${this.mode === 'source' ? 'on' : ''}">源码</button>
-       </div>
+        <button type="button" data-m="split" class="hide-on-mobile ${effMode === 'split' ? 'on' : ''}">分栏</button>
+        <button type="button" data-m="preview" class="${effMode === 'preview' ? 'on' : ''}">阅读</button>
+        <button type="button" data-m="source" class="${effMode === 'source' ? 'on' : ''}">源码</button>
+       </div>`;
+       })()}
        <button type="button" class="btn sm ghost ${this.reviewStripOpen ? 'on' : ''}" id="btnNoteReviewToggle" title="掌握状态：${esc(curStLabel)} · 点击设置复习排期" aria-label="掌握状态：${esc(curStLabel)}">
         ${curSt !== 'new' ? `<span class="kw-note-dot is-${esc(curSt)}"></span>` : ''}<span>${esc(curStLabel)}</span>
        </button>
@@ -849,28 +1135,44 @@ export class NotesController {
       }
      </div>
 
-     ${
-      note
-       ? `<div class="kw-note-tagbar" id="noteTagBar">
+     ${(() => {
+      if (!note) return '';
+      const rawFmTags = note?.frontmatter?.tags ?? note?.tags ?? [];
+      const tagsArr = this._parseTagsList(rawFmTags);
+      const effMode = this._effectiveMode();
+      const subjLabel = String(note?.frontmatter?.subject || note?.subject || '').trim() || '未设学科';
+      const rawM = note?.frontmatter?.mastery ?? note?.mastery;
+      const fallbackM = { new: 0, learning: 0.35, review: 0.65, mastered: 0.95 }[curSt] ?? 0;
+      const mPct = Math.round(Number(rawM !== undefined && rawM !== null && rawM !== '' ? rawM : fallbackM) * 100);
+      const metaFoldHTML = `<details class="kw-note-meta-fold" id="noteMetaFold" ${this.noteMetaOpen ? 'open' : ''}>
+        <summary class="kw-note-meta-sum">
+         <span class="kw-note-meta-sum-txt">
+          <span class="kw-note-dot is-${esc(curSt)}"></span>
+          <span data-no-i18n="1">${esc(subjLabel)}</span>
+          <span class="kw-meta-sep">·</span>
+          <span>${esc(curStLabel)} ${mPct}%</span>
+          <span class="kw-meta-sep">·</span>
+          <span>${tagsArr.length ? `${tagsArr.length} 个标签` : '添加 #Tag'}</span>
+         </span>
+         <span class="kw-note-meta-chev">${ICONS.chevDown}</span>
+        </summary>
+        <div class="kw-note-meta-panel">
+         ${this._renderNotePropertiesHTML(note)}
+         <div class="kw-note-tagbar" id="noteTagBar">
           <span class="tiny" style="flex:none">知识 #Tag：</span>
           <div class="kw-note-tag-list">
-           ${(() => {
-            const rawFmTags = note?.frontmatter?.tags ?? note?.tags ?? [];
-            const tagsArr = Array.isArray(rawFmTags)
-             ? rawFmTags.map((x) => String(x || '').trim().replace(/^#+/, '')).filter(Boolean)
-             : String(rawFmTags || '').split(/[,\s]+/).map((x) => x.trim().replace(/^#+/, '')).filter(Boolean);
-            if (!tagsArr.length) {
-             return `<span class="tiny" style="color:var(--ink-3)">未打标签（不入知识网 · 添加或造新 #Tag 即自动织入）</span>`;
-            }
-            return tagsArr
-             .map(
-              (tg) => `<span class="kw-note-tag-chip" data-no-i18n="1">
-                <span>#${esc(tg)}</span>
-                <button type="button" class="kw-note-tag-rm" data-remove-note-tag="${esc(tg)}" title="移除标签 #${esc(tg)}" aria-label="移除标签 #${esc(tg)}">×</button>
-               </span>`
-             )
-             .join('');
-           })()}
+           ${
+            !tagsArr.length
+             ? `<span class="tiny" style="color:var(--ink-3)">未打标签（添加或造新 #Tag 自动织入知识网）</span>`
+             : tagsArr
+                .map(
+                 (tg) => `<span class="kw-note-tag-chip" data-no-i18n="1">
+                   <span>#${esc(tg)}</span>
+                   <button type="button" class="kw-note-tag-rm" data-remove-note-tag="${esc(tg)}" title="移除标签 #${esc(tg)}" aria-label="移除标签 #${esc(tg)}">×</button>
+                  </span>`
+                )
+                .join('')
+           }
           </div>
           <div class="kw-note-tag-add-wrap">
            <input type="text" class="input kw-note-tag-input" id="noteTagInput" list="kwNoteTagDatalist" placeholder="+ 添加或造新 #Tag（回车）" autocomplete="off" aria-label="添加或新建知识点 Tag">
@@ -880,15 +1182,18 @@ export class NotesController {
            <button type="button" class="btn sm ghost" id="btnNoteSuggestTags" title="由 AI 在常量窗口内对比已有词表推荐复用或新造 Tag">AI 推荐 Tag</button>
           </div>
          </div>
-         <div class="vault-editor-split mode-${this.mode}">
+        </div>
+       </details>`;
+      return `${effMode === 'source' ? metaFoldHTML : ''}
+         <div class="vault-editor-split mode-${effMode}">
          ${
-          this.mode !== 'preview'
-           ? `<textarea class="vault-source" id="noteSourceArea" spellcheck="false">${esc(note.content || '')}</textarea>`
+          effMode !== 'preview'
+           ? `<textarea class="vault-source" id="noteSourceArea" data-edge-fade="y" spellcheck="false">${esc(note.content || '')}</textarea>`
            : ''
          }
          ${
-          this.mode !== 'source'
-           ? `<div class="vault-preview">
+          effMode !== 'source'
+           ? `<div class="vault-preview" data-edge-fade="y">
              <div class="note-review-strip ${this.reviewStripOpen ? '' : 'is-collapsed'}" id="noteReviewStrip">
               <div class="nrs-group">
                <span class="tiny">掌握度</span>
@@ -896,21 +1201,16 @@ export class NotesController {
                 ['new', '未开始'],
                 ['learning', '学习中'],
                 ['review', '待巩固'],
-                ['mastered', curSt === 'mastered' ? '已标为学会 ✓' : '标为学会'],
+                ['mastered', curSt === 'mastered' ? '已标为学会' : '标为学会'],
                ]
                 .map(([stVal, stLbl]) => {
                  return `<button type="button" class="btn sm ${curSt === stVal ? 'primary' : 'ghost'}" data-note-state="${stVal}">${stLbl}</button>`;
                 })
                 .join('')}
-               ${(() => {
-                const rawM = note?.frontmatter?.mastery ?? note?.mastery;
-                const fallbackM = { new: 0, learning: 0.35, review: 0.65, mastered: 0.95 }[curSt] ?? 0;
-                const mPct = Math.round(Number(rawM !== undefined && rawM !== null && rawM !== '' ? rawM : fallbackM) * 100);
-                return `<label style="display:inline-flex;align-items:center;gap:6px;margin-left:4px" title="手动调节本篇关联概念的掌握度">
-                 <input type="range" id="noteMasterySlider" min="0" max="100" step="1" value="${mPct}" aria-label="手动调节笔记掌握度滑块" style="width:86px">
-                 <span class="mono tiny kw-num" id="noteMasterySliderVal">${mPct}%</span>
-                </label>`;
-               })()}
+               <label style="display:inline-flex;align-items:center;gap:6px;margin-left:4px" title="手动调节本篇关联概念的掌握度">
+                <input type="range" id="noteMasterySlider" min="0" max="100" step="1" value="${mPct}" aria-label="手动调节笔记掌握度滑块" style="width:86px">
+                <span class="mono tiny kw-num" id="noteMasterySliderVal">${mPct}%</span>
+               </label>
               </div>
               <div class="nrs-group">
                <span class="tiny">下次复习${note?.frontmatter?.next_review ? `（${esc(String(note.frontmatter.next_review))}）` : ''}</span>
@@ -921,11 +1221,16 @@ export class NotesController {
                <button type="button" class="btn sm" id="btnNoteForgotCard" title="将本篇笔记要点加入待确认复习卡草稿箱">生成复习卡</button>
               </div>
              </div>
+             ${metaFoldHTML}
              <div class="prose" id="noteLivePreview" data-no-i18n="1">${renderMarkdown(note.body || note.content || '')}</div>
             </div>`
            : ''
          }
-        </div>`
+        </div>`;
+     })()}
+     ${
+      note
+       ? ''
        : `<div style="padding:28px 18px 88px;max-width:560px;margin:0 auto">
            <div class="card" style="padding:20px;text-align:center">
             <div style="font-weight:600;font-size:15px;margin-bottom:6px">${
@@ -976,7 +1281,7 @@ export class NotesController {
           <div style="display:flex;gap:4px;align-items:center">
            <button type="button" class="btn sm ghost" id="btnVgoExpand" style="height:24px;padding:0 7px;font-size:12px">${this.graphOverlayExpanded ? '收窄' : '放大'}</button>
            <button type="button" class="btn sm ghost" id="btnVgoJumpFull" style="height:24px;padding:0 7px;font-size:12px">全屏脉络 →</button>
-           <button type="button" class="icon-btn" id="btnVgoClose" style="width:22px;height:22px" title="收起叠览" aria-label="收起叠览">✕</button>
+           <button type="button" class="icon-btn" id="btnVgoClose" style="width:22px;height:22px" title="收起叠览" aria-label="收起叠览">${ICONS.close}</button>
           </div>
          </div>
          <canvas id="vaultMiniGraphCanvas"></canvas>
@@ -986,7 +1291,7 @@ export class NotesController {
      }
     </div>
 
-    <aside class="vault-backlinks ${this.mobileLinksOpen ? 'mobile-open' : ''}">
+    <aside class="vault-backlinks ${this.mobileLinksOpen ? 'mobile-open' : ''}" data-edge-fade="y">
      <div class="row-between" style="margin-bottom:8px;gap:6px">
       <div class="seg kw-ob-tabs" id="vaultRightTabSeg">
        <button type="button" data-rtab="outline" class="${this.rightTab === 'outline' ? 'on' : ''}">大纲 (${curHeadings.length})</button>
@@ -1115,6 +1420,32 @@ export class NotesController {
   `;
 
   this.bindEvents();
+  if (prevTreeScroll > 0) {
+   const nextTree = this.root.querySelector('.vault-tree');
+   if (nextTree) nextTree.scrollTop = prevTreeScroll;
+  }
+  if (prevPreviewScroll > 0) {
+   const nextPrev = this.root.querySelector('.vault-preview');
+   if (nextPrev) nextPrev.scrollTop = prevPreviewScroll;
+  }
+  if (prevLinksScroll > 0) {
+   const nextLinks = this.root.querySelector('.vault-backlinks');
+   if (nextLinks) nextLinks.scrollTop = prevLinksScroll;
+  }
+  if (prevEditorSnap) {
+   const nextEd = this.root.querySelector('#noteEditor');
+   if (nextEd) {
+    nextEd.scrollTop = prevEditorSnap.scrollTop;
+    if (prevEditorSnap.wasFocused) {
+     try {
+      nextEd.focus({ preventScroll: true });
+      if (prevEditorSnap.selStart !== null && prevEditorSnap.selEnd !== null) {
+       nextEd.setSelectionRange(prevEditorSnap.selStart, prevEditorSnap.selEnd);
+      }
+     } catch {}
+    }
+   }
+  }
   if (note && this.graphOverlayOpen) {
    this.mountMiniGraphOverlay();
   }
@@ -1151,6 +1482,16 @@ export class NotesController {
    hydrateInteractiveBlocks(previewEl, hydrateNoteOpts);
   }
 
+  const openNotesKb = (e) => {
+   this.mobileTreeOpen = false;
+   if (typeof this.app.openStudioOverlay === 'function') {
+    this.app.openStudioOverlay('kb');
+   } else {
+    this.app.switchView('studio', 'kb', e);
+   }
+  };
+  this.root.querySelector('#btnNotesOpenKb')?.addEventListener('click', openNotesKb);
+  this.root.querySelector('#btnNotesTreeOpenKb')?.addEventListener('click', openNotesKb);
   const openNotesStore = (e) => {
    this.mobileTreeOpen = false;
    this.app.switchView('store', { fullView: true, tab: 'docs', returnView: 'notes' }, e);
@@ -1161,6 +1502,69 @@ export class NotesController {
    this.mobileTreeOpen = true;
    this.mobileLinksOpen = false;
    this.render();
+  });
+  this.root.querySelector('#btnMobNotesDir')?.addEventListener('click', () => {
+   this.mobileTreeOpen = true;
+   this.mobileLinksOpen = false;
+   this.render();
+  });
+  this.root.querySelector('#btnMobNotesNew')?.addEventListener('click', () => {
+   this.root.querySelector('#btnNewNote')?.click();
+  });
+  this.root.querySelector('#noteMetaFold')?.addEventListener('toggle', (e) => {
+   this.noteMetaOpen = Boolean(e.currentTarget?.open);
+  });
+  this.root.querySelector('#btnMobNotesMore')?.addEventListener('click', (e) => {
+   const anchor = e.currentTarget;
+   const effMode = this._effectiveMode();
+   const blCount = (this.backlinks?.backlinks?.length || 0) + (this.backlinks?.unlinked?.length || 0);
+   const curIsArchived = Boolean(this.currentNote?.frontmatter?.archived || this.notes.find((n) => n.path === this.currentPath)?.archived);
+   const curIsPinned = Boolean(this.currentNote?.frontmatter?.pinned || this.notes.find((n) => n.path === this.currentPath)?.pinned);
+   const items = [
+    { value: 'toggle_mode', icon: ICONS.file, label: effMode === 'source' ? '切换到阅读视图' : '编辑源码 (Markdown)', sub: effMode === 'source' ? '返回渲染阅读排版' : '编辑原文与公式' },
+    { value: 'save', icon: ICONS.check, label: '保存笔记', sub: '保存当前修改到笔记库' },
+    { value: 'new_note', icon: ICONS.plus, label: '新建笔记', sub: '创建一篇新的 Markdown 笔记' },
+    { value: 'review', icon: ICONS.sparkles, label: this.reviewStripOpen ? '收起掌握度与复习条' : '掌握度与复习排期', sub: '调整掌握进度与下次复习安排' },
+    { value: 'tutor', icon: ICONS.modeTutor, label: 'AI 分步深讲', sub: '围绕本篇笔记开启导师带学' },
+    { value: 'understand', icon: ICONS.think, label: '理解自测与梳理', sub: '先答理解题再生成梳理笔记' },
+    { value: 'links', icon: ICONS.link, label: this.mobileLinksOpen ? '收起大纲与反链' : `大纲与反向链接 (${blCount})`, sub: '查看小标题目录与关联引用' },
+    { value: 'kb', icon: ICONS.kb, label: '参考资料库', sub: '搜索、导入或挂载教材与讲义' },
+    ...(!curIsArchived ? [{ value: 'pin', icon: curIsPinned ? ICONS.pinFilled : ICONS.pin, label: curIsPinned ? '取消置顶' : '置顶笔记', sub: '固定在目录顶部' }] : []),
+    { value: 'rename', icon: ICONS.file, label: '重命名笔记…', sub: '修改文件名并保留双链' },
+    { value: 'archive', icon: ICONS.archive, label: curIsArchived ? '取消归档' : '归档保留', sub: '收纳或恢复笔记' },
+    { value: 'copy', icon: ICONS.copy, label: '复制纯正文', sub: '复制去除元数据的正文' },
+    { value: 'delete', icon: ICONS.trash, label: '永久删除', sub: '彻底删除本篇笔记' },
+   ];
+   openPopover(
+    anchor,
+    items,
+    null,
+    (act) => {
+     if (act === 'toggle_mode') {
+      this._snapshotCurrentDraft();
+      this.mode = effMode === 'source' ? 'preview' : 'source';
+      this.render();
+     } else if (act === 'save') this.root.querySelector('#btnSaveNote')?.click();
+     else if (act === 'new_note') this.root.querySelector('#btnNewNote')?.click();
+     else if (act === 'review') {
+      this.reviewStripOpen = !this.reviewStripOpen;
+      if (this.reviewStripOpen && this.mode === 'source') this.mode = 'preview';
+      this.render();
+     } else if (act === 'tutor') this.root.querySelector('#btnTutorFromNote')?.click();
+     else if (act === 'understand') this.root.querySelector('#btnUnderstandNote')?.click();
+     else if (act === 'links') {
+      this.mobileLinksOpen = !this.mobileLinksOpen;
+      this.mobileTreeOpen = false;
+      this.render();
+     } else if (act === 'kb') this.root.querySelector('#btnNotesOpenKb')?.click();
+     else if (act === 'pin') this.togglePinNote(this.currentPath, !curIsPinned);
+     else if (act === 'rename') this.openRenameNoteModal();
+     else if (act === 'archive') this.toggleArchiveNote(this.currentPath, !curIsArchived);
+     else if (act === 'copy') this.root.querySelector('#btnCopyNoteText')?.click();
+     else if (act === 'delete') this.root.querySelector('#btnDelNote')?.click();
+    },
+    { headerTitle: '笔记操作', width: 268, maxHeight: 440 }
+   );
   });
   this.root.querySelector('#btnMobileVaultLinks')?.addEventListener('click', () => {
    this.mobileLinksOpen = true;
@@ -1256,7 +1660,9 @@ export class NotesController {
   });
   this.root.querySelector('#btnNoteReviewToggle')?.addEventListener('click', () => {
    this.reviewStripOpen = !this.reviewStripOpen;
-   if (this.reviewStripOpen && this.mode === 'source') this.mode = 'split';
+   if (this.reviewStripOpen && this.mode === 'source') {
+    this.mode = (window.innerWidth || 1280) <= 860 ? 'preview' : 'split';
+   }
    this.render();
   });
   this.root.querySelector('#btnVaultAiMenu')?.addEventListener('click', (e) => {
@@ -1370,13 +1776,21 @@ export class NotesController {
    const b = e.target.closest('[data-m]');
    if (!b) return;
    this._snapshotCurrentDraft();
-   this.mode = b.dataset.m;
+   const nextMode = b.dataset.m;
+   const isMob = (window.innerWidth || 1280) <= 860;
+   this.mode = isMob && nextMode === 'split' ? 'preview' : nextMode;
+   if (!isMob) this._desktopPreferredMode = this.mode === 'split' ? 'split' : null;
    this.render();
   });
 
   const srcArea = this.root.querySelector('#noteSourceArea');
   if (srcArea) {
    this._attachEditorAutocomplete(srcArea);
+   this._cleanupNoteTools?.();
+   this._cleanupNoteTools = attachNoteEditorEnhancements(srcArea, {
+    app: this.app,
+    onInsertLogicDag: () => this.root.querySelector('#btnInsertNoteLogicDag')?.click(),
+   });
    srcArea.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
      e.preventDefault();
@@ -1415,7 +1829,10 @@ export class NotesController {
     this._clearUnsavedDraft(saved.path);
     this.currentNote = { ...saved, _savedContent: saved.content || '', _hasUnsavedDraft: false };
     this.app?.graph?.queuePendingAchievement?.({ name: saved.title || this.currentNote.title || '', note_path: saved.path, kind: 'note' });
-    toast(`已保存 ${saved.path}`, '✓');
+    const saveBtnEl = this.root.querySelector('#btnSaveNote');
+    if (saveBtnEl) flashButtonConfirm(saveBtnEl, '已保存', { durationMs: 1500 });
+    window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'note_save' } }));
     await this.show(saved.path);
    } catch {
     const localSaved = await saveLocalDraftNoteForSync(this.currentNote.path, content);
@@ -1441,6 +1858,7 @@ export class NotesController {
       cur.frontmatter = { ...(cur.frontmatter || {}), status: stVal };
      });
      window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'note_state' } }));
      toast(`已手动标定：${btn.textContent.trim()}`, '✓');
      this.render();
     } catch {
@@ -1473,6 +1891,7 @@ export class NotesController {
     });
     this._applyReviewNoteUpdate(res?.note);
     window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'note_mastery' } }));
     toast(`已手动调节本篇掌握度为 ${pct}%`, '✓');
     this.render();
    } catch (e) {
@@ -1480,29 +1899,146 @@ export class NotesController {
    }
   });
 
-  // 笔记多对多 #Tag 实时增删与 AI 推荐（写回 Markdown frontmatter 并同步知识网）
-  const commitNoteTags = async (nextTags) => {
+  // 笔记属性条交互：展开/收起自定义 YAML、点掌握度展开调节条、修改学科、一键回到原对话
+  this.root.querySelector('[data-toggle-props-detail]')?.addEventListener('click', () => {
+   this.propsExpanded = !this.propsExpanded;
+   this.render();
+  });
+  this.root.querySelector('[data-prop-open-review]')?.addEventListener('click', () => {
+   this.reviewStripOpen = !this.reviewStripOpen;
+   this.render();
+  });
+  this.root.querySelector('[data-jump-source-sess]')?.addEventListener('click', async (ev) => {
+   const targetSid = String(ev.currentTarget.dataset.jumpSourceSess || '').trim();
+   if (!targetSid) return;
+   const chat = this.app?.chat;
+   if (!chat) return;
+   let sess = chat.getSession?.(targetSid);
+   if (!sess && !isMobileUnconfigured()) {
+    const detail = await api.get(`/api/chat/sessions/${encodeURIComponent(targetSid)}`).catch(() => null);
+    const sObj = detail?.session || (detail && detail.id ? detail : null);
+    if (sObj?.id) {
+     if (!chat.sessions.some((x) => x.id === sObj.id)) chat.sessions.unshift(sObj);
+     sess = sObj;
+    }
+   }
+   if (!sess) {
+    toast('原对话已不在会话列表中（可能已被删除）', '△');
+    return;
+   }
+   chat.homeMode = 'chat';
+   if (this.app.currentView !== 'chat') {
+    await this.app.switchView('chat', null, ev);
+   }
+   await chat.selectSession(targetSid);
+  });
+  this.root.querySelector('[data-prop-edit-subject]')?.addEventListener('click', () => {
    if (!this.currentNote) return;
-   const clean = Array.from(new Set(nextTags.map((x) => String(x || '').trim().replace(/^#+/, '')).filter(Boolean)));
+   const curSubj = String(this.currentNote?.frontmatter?.subject || this.currentNote?.subject || '').trim();
+   const knownSubjects = Array.from(
+    new Set([
+     ...(this.notes || []).map((n) => String(n?.subject || '').trim()).filter(Boolean),
+     '高等数学', '线性代数', '概率统计', '操作系统', '计算机组成原理', '数据结构与算法', '计算机网络', '英语', '政治', '嵌入式系统',
+    ])
+   ).slice(0, 12);
+   openModal({
+    title: '修改笔记归属学科',
+    width: 420,
+    bodyHTML: `
+     <div style="display:grid;gap:10px">
+      <input class="input" id="kwNoteSubjInp" value="${esc(curSubj)}" placeholder="输入学科名，如 操作系统、高等数学、英语…">
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+       ${knownSubjects.map((s) => `<button type="button" class="chip" style="cursor:pointer" data-pick-note-subj="${esc(s)}">${esc(s)}</button>`).join('')}
+      </div>
+     </div>
+    `,
+    footHTML: `<button type="button" class="btn ghost" id="btnCancelNoteSubj">取消</button><button type="button" class="btn primary" id="btnSaveNoteSubj">保存学科</button>`,
+    onMount: (mRoot, close) => {
+     const inp = mRoot.querySelector('#kwNoteSubjInp');
+     const saveBtn = mRoot.querySelector('#btnSaveNoteSubj');
+     setTimeout(() => { inp?.focus(); inp?.select(); }, 30);
+     mRoot.querySelectorAll('[data-pick-note-subj]').forEach((b) => {
+      b.onclick = () => { if (inp) inp.value = b.dataset.pickNoteSubj || ''; };
+     });
+     mRoot.querySelector('#btnCancelNoteSubj').onclick = close;
+     const doSave = async () => {
+      const nextSubj = String(inp?.value || '').trim();
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+       const updated = await api.patch('/api/notes/frontmatter', {
+        path: this.currentNote.path,
+        changes: { subject: nextSubj },
+       });
+       this.currentNote = {
+        ...this.currentNote,
+        ...updated,
+        subject: nextSubj,
+        frontmatter: { ...(this.currentNote.frontmatter || {}), ...(updated?.frontmatter || {}), subject: nextSubj },
+       };
+       close();
+       window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+       window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'note_subject' } }));
+       this.render();
+       toast(nextSubj ? `已更新归属学科为「${nextSubj}」` : '已清空归属学科', '✓');
+      } catch (e) {
+       toast(e?.message || '更新学科失败', '✕');
+       if (saveBtn) saveBtn.disabled = false;
+      }
+     };
+     saveBtn.onclick = doSave;
+     inp?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); doSave(); }
+     });
+    },
+   });
+  });
+
+  // 笔记多对多 #Tag 实时增删与 AI 推荐（带并发锁与加载状态反馈，防重复回车阻塞）
+  const commitNoteTags = async (nextTags) => {
+   if (!this.currentNote || this._committingTags) return;
+   const clean = this._parseTagsList(nextTags);
+   this._committingTags = true;
+   const liveTagInp = this.root.querySelector('#noteTagInput');
+   const sugBtn = this.root.querySelector('#btnNoteSuggestTags');
+   const prevPh = liveTagInp?.placeholder || '';
+   if (liveTagInp) {
+    liveTagInp.disabled = true;
+    liveTagInp.placeholder = '同步标签中…';
+   }
+   if (sugBtn) sugBtn.disabled = true;
    try {
     const updated = await api.patch('/api/notes/frontmatter', {
      path: this.currentNote.path,
      changes: { tags: clean },
     });
-    this.currentNote = { ...this.currentNote, ...updated, tags: updated?.tags || clean };
+    this.currentNote = {
+     ...this.currentNote,
+     ...updated,
+     tags: updated?.tags || clean,
+     frontmatter: { ...(this.currentNote.frontmatter || {}), ...(updated?.frontmatter || {}), tags: clean },
+    };
     this._refreshGraphTags?.();
     window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+    window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'note_tags' } }));
     this.render();
     toast(clean.length ? `已同步 ${clean.length} 个知识 #Tag 至知识网` : '已清空标签，该笔记不再挂载于知识网', '✓');
    } catch (e) {
     toast(e?.message || '更新标签失败', '✕');
+   } finally {
+    this._committingTags = false;
+    const restoredInp = this.root.querySelector('#noteTagInput');
+    const restoredSug = this.root.querySelector('#btnNoteSuggestTags');
+    if (restoredInp) {
+     restoredInp.disabled = false;
+     if (prevPh) restoredInp.placeholder = prevPh;
+    }
+    if (restoredSug) restoredSug.disabled = false;
    }
   };
   const currentNoteTagsList = () => {
    const rawFm = this.currentNote?.frontmatter?.tags ?? this.currentNote?.tags ?? [];
-   return Array.isArray(rawFm)
-    ? rawFm.map((x) => String(x || '').trim().replace(/^#+/, '')).filter(Boolean)
-    : String(rawFm || '').split(/[,\s]+/).map((x) => x.trim().replace(/^#+/, '')).filter(Boolean);
+   return this._parseTagsList(rawFm);
   };
   this.root.querySelectorAll('[data-remove-note-tag]').forEach((btn) => {
    btn.onclick = () => {
@@ -1772,7 +2308,7 @@ export class NotesController {
    const nextContent = `${fmPart}${dagBlock}${bodyPart.trimStart()}`;
    const saved = await api.put('/api/notes/write', { path: this.currentNote.path, content: nextContent });
    this.currentNote = saved;
-   if (this.mode === 'source') this.mode = 'split';
+   if (this.mode === 'source') this.mode = (window.innerWidth || 1280) <= 860 ? 'preview' : 'split';
    toast('已为当前笔记生成并嵌入交互式知识逻辑链', '⑂');
    this.render();
   });
@@ -1837,6 +2373,29 @@ export class NotesController {
    };
   });
 
+  this.root.querySelectorAll('[data-folder-more]').forEach((btn) => {
+   btn.onclick = (e) => {
+    e.stopPropagation();
+    const f = btn.dataset.folderMore;
+    if (f && f !== '根目录') this.openFolderContextMenu(btn, f);
+   };
+  });
+
+  this.root.querySelectorAll('[data-folder-row]').forEach((row) => {
+   row.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const f = row.dataset.folderRow;
+    if (!f || f === '根目录') return;
+    const pointAnchor = {
+     classList: { add() {}, remove() {} },
+     contains: () => false,
+     getBoundingClientRect: () => ({ left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY, width: 0, height: 0 }),
+    };
+    this.openFolderContextMenu(pointAnchor, f);
+   });
+  });
+
   const createNoteInTargetFolder = async () => {
    const title = this.root.querySelector('#inlineNoteTitleInp')?.value?.trim();
    if (!title) return;
@@ -1881,6 +2440,10 @@ export class NotesController {
       target_folder: picked === '根目录' ? '' : picked,
      });
      const movedPath = res.moved?.[0]?.path || this.currentNote.path;
+     if (movedPath && movedPath !== this.currentNote.path) {
+      pruneRecentNoteItems({ pathMap: { [this.currentNote.path]: movedPath } });
+     }
+     window.dispatchEvent(new CustomEvent('kw:notes-changed'));
      toast(`已将笔记收纳至 ${picked} `, '✓');
      await this.show(movedPath);
     },
@@ -1907,11 +2470,13 @@ export class NotesController {
    const menuItems = [
     ...(isMob
      ? [
+        { value: 'review', icon: ICONS.check || ICONS.sparkles, label: this.reviewStripOpen ? '收起掌握度与复习条' : '掌握度与复习排期', sub: '手动调整本篇笔记的掌握进度与复习安排' },
         { value: 'tutor', icon: ICONS.modeTutor, label: 'AI 分步深讲', sub: '围绕本篇笔记开启导师分步带学' },
         { value: 'understand', icon: ICONS.think, label: '理解自测与梳理', sub: '先答理解题再按你的理解生成梳理' },
         { value: 'logic', icon: ICONS.pluginLogicDag, label: '嵌入交互逻辑链', sub: '自动提炼标题层级并插入交互逻辑链' },
        ]
      : []),
+    { value: 'kb', icon: ICONS.kb, label: '参考资料库（教材 / PDF）', sub: '搜索、导入或挂载参考资料库（教材、讲义、笔记库）' },
     { value: 'store', icon: ICONS.archive, label: '资料商城（下载开放讲义）', sub: '浏览并一键导入开源讲义与 PDF 练习册' },
     { value: 'graph', icon: ICONS.navGraph, label: this.graphOverlayOpen ? '收起脉络叠览窗' : '知识脉络叠览窗', sub: '在笔记右下角叠览关联概念节点' },
     { value: 'links', icon: ICONS.link, label: (isMob ? this.mobileLinksOpen : this.backlinksOpen) ? '收起反向链接栏' : `反向链接与提及 (${blCount})`, sub: '查看引用本篇笔记的关联笔记' },
@@ -1928,7 +2493,13 @@ export class NotesController {
     menuItems,
     null,
     (act) => {
-     if (act === 'store') openNotesStore();
+     if (act === 'kb') openNotesKb();
+     else if (act === 'store') openNotesStore();
+     else if (act === 'review') {
+      this.reviewStripOpen = !this.reviewStripOpen;
+      if (this.reviewStripOpen && this.mode === 'source') this.mode = 'preview';
+      this.render();
+     }
      else if (act === 'graph') this.root.querySelector('#btnToggleVaultGraph')?.click();
      else if (act === 'logic') this.root.querySelector('#btnInsertNoteLogicDag')?.click();
      else if (act === 'understand') this.root.querySelector('#btnUnderstandNote')?.click();
@@ -2029,17 +2600,349 @@ export class NotesController {
   const searchInp = this.root.querySelector('#vaultSearchInp');
   const resBox = this.root.querySelector('#vaultSearchResults');
   searchInp?.addEventListener('keydown', async (e) => {
-   if (e.key !== 'Enter') return;
+   if (e.key !== 'Enter' || e.isComposing) return;
+   e.preventDefault();
    const q = searchInp.value.trim();
-   if (!q) { resBox.innerHTML = ''; return; }
-   const data = await api.get(`/api/notes/search?q=${encodeURIComponent(q)}&mode=hybrid`);
+   if (!q) {
+    this._vaultSearchAbort?.abort();
+    if (resBox) resBox.innerHTML = '';
+    return;
+   }
+   this._vaultSearchAbort?.abort();
+   const ctrl = new AbortController();
+   this._vaultSearchAbort = ctrl;
+   const mySeq = ++this._vaultSearchSeq;
+   if (resBox) {
+    resBox.innerHTML = `<div class="card" style="padding:8px;margin-bottom:8px"><div class="tiny">检索中…</div></div>`;
+   }
+   let data = null;
+   let usedFallback = false;
+   try {
+    data = await api.get(`/api/notes/search?q=${encodeURIComponent(q)}&mode=hybrid`, { signal: ctrl.signal });
+   } catch (err) {
+    if (ctrl.signal.aborted || err?.name === 'AbortError') return;
+    try {
+     usedFallback = true;
+     data = await api.get(`/api/notes/search?q=${encodeURIComponent(q)}&mode=fts`, { signal: ctrl.signal });
+    } catch (err2) {
+     if (ctrl.signal.aborted || err2?.name === 'AbortError') return;
+     if (resBox && mySeq === this._vaultSearchSeq) {
+      resBox.innerHTML = `<div class="card" style="padding:8px;margin-bottom:8px"><div class="tiny">检索暂时失败，请稍后重试</div></div>`;
+     }
+     return;
+    }
+   }
+   if (mySeq !== this._vaultSearchSeq || !resBox?.isConnected) return;
+   const hits = Array.isArray(data?.results) ? data.results : [];
    resBox.innerHTML = `<div class="card" style="padding:8px;margin-bottom:8px">
-    <div class="tiny" style="margin-bottom:4px">混合检索结果 (${data.results?.length || 0})</div>
-    ${(data.results || []).map((r) => `<div class="tree-file" data-res-path="${esc(r.path)}" style="padding-left:6px"><span class="mono">∇</span><span>${esc(r.title)}</span></div>`).join('')}
+    <div class="tiny" style="margin-bottom:4px">${usedFallback ? '关键词检索结果' : '混合检索结果'} (${hits.length})</div>
+    ${
+     hits.length
+      ? hits.map((r) => `<div class="tree-file" data-res-path="${esc(r.path)}" style="padding-left:6px"><span class="mono">∇</span><span>${esc(r.title)}</span></div>`).join('')
+      : `<div class="tiny" style="padding:4px 2px;color:var(--ink-3)">未找到包含该关键词的笔记</div>`
+    }
    </div>`;
    resBox.querySelectorAll('[data-res-path]').forEach((el) => {
     el.onclick = () => this.loadNote(el.dataset.resPath);
    });
+  });
+ }
+
+ _countFolderNotes(folder) {
+  const clean = String(folder || '').replace(/^\/+|\/+$/g, '');
+  if (!clean) return 0;
+  const prefixLow = `${clean.toLowerCase()}/`;
+  return (this.notes || []).filter((n) => String(n?.path || '').toLowerCase().startsWith(prefixLow)).length;
+ }
+
+ openFolderContextMenu(anchorEl, folder) {
+  if (!folder || folder === '根目录') return;
+  const count = this._countFolderNotes(folder);
+  openPopover(
+   anchorEl,
+   [
+    {
+     value: 'new_note',
+     icon: ICONS.plus,
+     label: '在此新建笔记',
+     sub: `在「${folder}」内创建新 Markdown 笔记`,
+    },
+    {
+     value: 'rename',
+     icon: ICONS.folder,
+     label: '重命名文件夹…',
+     sub: '修改文件夹名或路径，内部笔记双链自动同步保留',
+    },
+    {
+     value: 'delete',
+     icon: ICONS.trash,
+     label: '删除文件夹…',
+     sub: count > 0 ? `内含 ${count} 篇笔记，可安全移回根目录或移入回收站` : '移除该空文件夹',
+    },
+   ],
+   null,
+   (act) => {
+    if (act === 'new_note') {
+     this.collapsedFolders.delete(folder);
+     this.inlineNoteTargetFolder = folder;
+     this.render();
+     this.root.querySelector('#inlineNoteTitleInp')?.focus();
+    } else if (act === 'rename') {
+     this.openRenameFolderModal(folder);
+    } else if (act === 'delete') {
+     this.openDeleteFolderModal(folder);
+    }
+   },
+   { headerTitle: `文件夹：${folder}`, width: 272 }
+  );
+ }
+
+ _validateFolderRename(oldFolder, rawInput) {
+  const next = String(rawInput || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!next) return { ok: false, error: '请输入新的文件夹名称' };
+  if (next === oldFolder) return { ok: false, error: '新名称与原名称相同' };
+  const segs = next.split('/');
+  if (segs.some((s) => !s || s === '.' || s === '..' || s.startsWith('.') || /[<>:"|?*]/.test(s))) {
+   return { ok: false, error: '文件夹名不能包含 ..、前导点或 <>:"|?* 等非法字符' };
+  }
+  const firstLow = segs[0].toLowerCase();
+  if (firstLow === '_trash' || firstLow === '_private') {
+   return { ok: false, error: '不能使用系统保留目录名（_trash / _private）' };
+  }
+  if (next.toLowerCase().startsWith(`${oldFolder.toLowerCase()}/`)) {
+   return { ok: false, error: '不能将文件夹移动到自身子目录内' };
+  }
+  return { ok: true, value: next };
+ }
+
+ openRenameFolderModal(folder) {
+  if (!folder || folder === '根目录') return;
+  const noteCount = this._countFolderNotes(folder);
+  openModal({
+   title: '重命名文件夹',
+   width: 450,
+   bodyHTML: `
+    <div style="display:grid;gap:10px">
+     <div class="tiny">原路径：<code class="mono">${esc(folder)}</code>${noteCount > 0 ? `（含 ${noteCount} 篇笔记，双链与索引将同步更新）` : ''}</div>
+     <div>
+      <div class="tiny" style="margin-bottom:4px">新文件夹名称（支持多级路径如 <code class="mono">嵌入式/STM32</code>）</div>
+      <input class="input" id="renameFolderInp" value="${esc(folder)}" placeholder="输入新文件夹名称…">
+      <div class="field-err hidden" id="renameFolderErr" style="margin-top:4px"></div>
+     </div>
+    </div>
+   `,
+   footHTML: `
+    <button type="button" class="btn ghost" id="btnCancelRenameFolder">取消</button>
+    <button type="button" class="btn primary" id="btnConfirmRenameFolder">确认重命名</button>
+   `,
+   onMount: (mRoot, close) => {
+    const inp = mRoot.querySelector('#renameFolderInp');
+    const errEl = mRoot.querySelector('#renameFolderErr');
+    const submitBtn = mRoot.querySelector('#btnConfirmRenameFolder');
+    mRoot.querySelector('#btnCancelRenameFolder').onclick = close;
+    if (inp) {
+     inp.focus();
+     const slashIdx = folder.lastIndexOf('/');
+     try { inp.setSelectionRange(slashIdx >= 0 ? slashIdx + 1 : 0, folder.length); } catch {}
+    }
+    const doSubmit = async () => {
+     const v = this._validateFolderRename(folder, inp?.value || '');
+     if (!v.ok) {
+      if (errEl) {
+       errEl.textContent = v.error;
+       errEl.classList.remove('hidden');
+      }
+      return;
+     }
+     if (errEl) errEl.classList.add('hidden');
+     if (submitBtn) submitBtn.disabled = true;
+     try {
+      this._snapshotCurrentDraft();
+      const res = await api.post('/api/notes/folders/rename', { old: folder, new: v.value });
+      const pathMap = res?.path_map && typeof res.path_map === 'object' ? res.path_map : {};
+      const remapPath = (rawPath) => {
+       const p = String(rawPath || '');
+       if (!p) return p;
+       if (pathMap[p]) return pathMap[p];
+       if (p.toLowerCase().startsWith(`${folder.toLowerCase()}/`)) {
+        return `${v.value}${p.slice(folder.length)}`;
+       }
+       return p;
+      };
+      if (this.currentPath) {
+       this.currentPath = remapPath(this.currentPath);
+      }
+      if (this.activeTagFilter && Array.isArray(this.tagQueryResult?.notes)) {
+       this.tagQueryResult = {
+        ...this.tagQueryResult,
+        notes: this.tagQueryResult.notes.map((item) => (item?.path ? { ...item, path: remapPath(item.path) } : item)),
+       };
+      }
+      const nextCollapsed = new Set();
+      for (const cf of this.collapsedFolders) {
+       if (cf === folder) nextCollapsed.add(v.value);
+       else if (cf.startsWith(`${folder}/`)) nextCollapsed.add(`${v.value}${cf.slice(folder.length)}`);
+       else nextCollapsed.add(cf);
+      }
+      this.collapsedFolders = nextCollapsed;
+      pruneRecentNoteItems({ pathMap });
+      window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+      close();
+      toast(`已将文件夹重命名为「${v.value}」`, '✓');
+      const refreshTagP = this.activeTagFilter
+       ? api
+          .get(`/api/notes/by-tag?tag=${encodeURIComponent(this.activeTagFilter)}`)
+          .then((fresh) => {
+           if (fresh && this.activeTagFilter) this.tagQueryResult = fresh;
+          })
+          .catch(() => {})
+       : Promise.resolve();
+      await Promise.all([this.show(this.currentPath || null), refreshTagP]);
+      if (this.activeTagFilter) this.render();
+      this.app?.graph?.invalidate?.();
+     } catch (err) {
+      if (errEl) {
+       errEl.textContent = err?.message || '重命名文件夹失败';
+       errEl.classList.remove('hidden');
+      } else {
+       toast(err?.message || '重命名文件夹失败', '△');
+      }
+     } finally {
+      if (submitBtn) submitBtn.disabled = false;
+     }
+    };
+    submitBtn.onclick = doSubmit;
+    inp?.addEventListener('keydown', (e) => {
+     if (e.key === 'Enter') {
+      e.preventDefault();
+      doSubmit();
+     }
+    });
+   },
+  });
+ }
+
+ openDeleteFolderModal(folder, { forceNonEmpty = false, serverCount = null } = {}) {
+  if (!folder || folder === '根目录') return;
+  const noteCount = serverCount !== null ? Number(serverCount) : this._countFolderNotes(folder);
+  const hasSubfolders = (this.folders || []).some((f) => f.toLowerCase().startsWith(`${folder.toLowerCase()}/`));
+  const isNonEmpty = forceNonEmpty || noteCount > 0 || hasSubfolders;
+
+  const pruneCollapsedAfterDelete = () => {
+   const nextCollapsed = new Set();
+   for (const cf of this.collapsedFolders) {
+    if (cf === folder || cf.startsWith(`${folder}/`)) continue;
+    nextCollapsed.add(cf);
+   }
+   this.collapsedFolders = nextCollapsed;
+  };
+
+  if (!isNonEmpty) {
+   openModal({
+    title: '删除空文件夹',
+    width: 420,
+    bodyHTML: `<div style="line-height:1.65;font-size:13.5px">确认删除空文件夹 <code class="mono">${esc(folder)}</code> 吗？此操作不会影响任何笔记。</div>`,
+    footHTML: `
+     <button type="button" class="btn ghost" id="btnCancelDelEmptyFolder">取消</button>
+     <button type="button" class="btn danger primary" id="btnConfirmDelEmptyFolder">确认删除</button>
+    `,
+    onMount: (mRoot, close) => {
+     mRoot.querySelector('#btnCancelDelEmptyFolder').onclick = close;
+     const btn = mRoot.querySelector('#btnConfirmDelEmptyFolder');
+     btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+       await api.del(`/api/notes/folders?folder=${encodeURIComponent(folder)}&mode=empty_only`);
+       pruneCollapsedAfterDelete();
+       close();
+       toast(`已删除空文件夹「${folder}」`, '✓');
+       await this.show(this.currentPath || null);
+      } catch (err) {
+       const notEmptyErr =
+        err?.errorCode === 'ERR_VAULT_FOLDER_NOT_EMPTY' ||
+        err?.detail?.error_code === 'ERR_VAULT_FOLDER_NOT_EMPTY' ||
+        err?.status === 409;
+       if (notEmptyErr) {
+        close();
+        const cnt = Number(err?.params?.note_count ?? err?.params?.count ?? err?.detail?.note_count ?? 1) || 1;
+        this.openDeleteFolderModal(folder, { forceNonEmpty: true, serverCount: cnt });
+        return;
+       }
+       toast(err?.message || '删除文件夹失败', '△');
+      } finally {
+       btn.disabled = false;
+      }
+     };
+    },
+   });
+   return;
+  }
+
+  openModal({
+   title: '删除非空文件夹',
+   width: 480,
+   bodyHTML: `
+    <div style="display:grid;gap:10px">
+     <div style="font-size:13.5px;line-height:1.6">
+      文件夹 <code class="mono">${esc(folder)}</code> 内包含 <b>${noteCount > 0 ? `${noteCount} 篇笔记` : '子目录或文件'}</b>，请选择删除后的处理方式：
+     </div>
+     <label class="kw-folder-del-choice">
+      <input type="radio" name="kwDelFolderMode" value="move_to_root" checked>
+      <span class="kw-folder-del-choice-meta">
+       <b>仅删除文件夹，将内部笔记移回根目录（推荐）</b>
+       <span>完整保留所有笔记正文、双链与知识网，仅移除该文件夹外壳。</span>
+      </span>
+     </label>
+     <label class="kw-folder-del-choice is-danger">
+      <input type="radio" name="kwDelFolderMode" value="trash">
+      <span class="kw-folder-del-choice-meta">
+       <b>将文件夹及内部笔记一并移入回收站</b>
+       <span>移入本地回收站（_trash/），支持随时还原，并从当前目录树和搜索中移除。</span>
+      </span>
+     </label>
+    </div>
+   `,
+   footHTML: `
+    <button type="button" class="btn ghost" id="btnCancelDelFolder">取消</button>
+    <button type="button" class="btn danger primary" id="btnConfirmDelFolder">确认执行</button>
+   `,
+   onMount: (mRoot, close) => {
+    mRoot.querySelector('#btnCancelDelFolder').onclick = close;
+    const btn = mRoot.querySelector('#btnConfirmDelFolder');
+    btn.onclick = async () => {
+     const mode = mRoot.querySelector('input[name="kwDelFolderMode"]:checked')?.value || 'move_to_root';
+     btn.disabled = true;
+     try {
+      this._snapshotCurrentDraft();
+      const res = await api.del(`/api/notes/folders?folder=${encodeURIComponent(folder)}&mode=${encodeURIComponent(mode)}`);
+      const pathMap = res?.path_map && typeof res.path_map === 'object' ? res.path_map : {};
+      if (mode === 'move_to_root') {
+       if (this.currentPath && pathMap[this.currentPath]) {
+        this.currentPath = pathMap[this.currentPath];
+       }
+      } else if (this.currentPath && this.currentPath.toLowerCase().startsWith(`${folder.toLowerCase()}/`)) {
+       this.currentPath = '';
+       this.currentNote = null;
+      }
+      pruneCollapsedAfterDelete();
+      pruneRecentNoteItems(mode === 'move_to_root' ? { pathMap } : { removedPrefix: folder });
+      window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+      close();
+      toast(
+       mode === 'trash'
+        ? `已将文件夹「${folder}」及内部笔记移入回收站`
+        : `已删除文件夹「${folder}」，内部笔记已安全移回根目录`,
+       '✓'
+      );
+      await this.show(this.currentPath || null);
+      this.app?.graph?.invalidate?.();
+     } catch (err) {
+      toast(err?.message || '删除文件夹失败', '△');
+     } finally {
+      btn.disabled = false;
+     }
+    };
+   },
   });
  }
 

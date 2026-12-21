@@ -159,9 +159,10 @@ def test_elastic_plan_rollover_drawer_and_adjust_actions(client):
 
 
 def test_zero_llm_chat_sync_prereq_block_draft_concept_and_daily_dirty_sse(client):
-    """验证零额外小模型聊天动态联动：
+    """验证零额外小模型聊天动态联动（P0-2 软提案契约）：
     - 全新话题聊满 2 轮自动落初步 learning(0.15) 节点；
-    - 主模型顺手吐出 ```prereq 块自动建前置节点与边，并触红区自动插队进今日计划；
+    - 主模型吐出 ```prereq 块仅落库为待确认软提案（confirmed=0 / proposed_nodes），不未经确认直接污染正式边或强行插队今日计划；
+    - 用户显式确认该前置边后，再正式进入红区前置诊断与今日计划补漏；
     - SSE 发出 daily_dirty 同步信号。
     """
     orig_mock = mock_provider._handlers.get("chat")
@@ -196,14 +197,34 @@ def test_zero_llm_chat_sync_prereq_block_draft_concept_and_daily_dirty_sse(clien
         assert c_rtos["status"] == "learning"
         assert float(c_rtos["mastery"]) >= 0.15
 
-        # 2) ```prereq 块已自动建前置节点与 prereq 边，并被红区自动插队进今日计划
+        # 2) ```prereq 块落库为待确认软提案（confirmed=0），记录在 session.meta.pending_prereq_proposals，绝不零审核强行插队今日计划
         c_ctx = graph.find_concept("上下文切换")
         assert c_ctx is not None
+        assert c_ctx["status"] == "new"
+        links = graph.list_links(concept_id=c_ctx["id"])
+        prereq_lk = next((lk for lk in links if lk["src"] == c_ctx["id"] and lk["dst"] == c_rtos["id"] and lk["type"] == "prereq"), None)
+        assert prereq_lk is not None
+        assert prereq_lk["confirmed"] is False
+        assert prereq_lk["origin"] == "chat_prereq"
+
+        s_after = sessions.get_session(s["id"])
+        proposals = (s_after.get("meta") or {}).get("pending_prereq_proposals") or []
+        assert any(p.get("name") == "上下文切换" and p.get("confirmed") is False for p in proposals)
+
         diag = planner.prereq_diagnostics(anchor_ref=c_rtos["id"])
-        assert any(n["full_name"] == "上下文切换" and n["zone"] == "red" for n in diag["nodes"])
+        assert any(n["full_name"] == "上下文切换" and n["confirmed"] is False for n in diag["proposed_nodes"])
+        assert not any(n["full_name"] == "上下文切换" for n in diag["red_nodes"])
 
         plan = planner.daily_plan()
-        assert any(b["kind"] == "prereq" and "上下文切换" in b["title"] for b in plan["blocks"])
+        assert not any("上下文切换" in b["title"] for b in plan["blocks"])
+
+        # 3) 用户显式确认该提案边后，升级为 confirmed=1 正式边并自动触发红区前置补漏插队
+        confirmed_lk = graph.confirm_link(prereq_lk["id"], True)
+        assert confirmed_lk is not None and confirmed_lk["confirmed"] is True
+        diag_confirmed = planner.prereq_diagnostics(anchor_ref=c_rtos["id"])
+        assert any(n["full_name"] == "上下文切换" and n["zone"] == "red" and n["confirmed"] is True for n in diag_confirmed["red_nodes"])
+        plan_confirmed = planner.daily_plan(regenerate=True)
+        assert any(b["kind"] == "prereq" and "上下文切换" in b["title"] for b in plan_confirmed["blocks"])
     finally:
         if orig_mock is not None:
             mock_provider.register_mock("chat", orig_mock)
@@ -216,11 +237,11 @@ def test_zero_llm_chat_sync_prereq_block_draft_concept_and_daily_dirty_sse(clien
 
 
 def test_adjust_today_plan_cold_tool_and_core_tool_cap_preserved(client):
-    """验证 adjust_today_plan 在冷工具目录中、不突破 hybrid_bc ≤10 核心工具上限，且执行后生效。"""
+    """验证 adjust_today_plan 在冷工具目录中、不突破 hybrid_bc ≤11 (<12) 核心工具上限，且执行后生效。"""
     assert "adjust_today_plan" in protocol.COLD_TOOL_CATALOG
     all_specs = tools.specs()
     core_bc = protocol.build_protocol_tool_specs("hybrid_bc", mode="chat", baseline_specs=all_specs)
-    assert len(core_bc) <= 10
+    assert len(core_bc) <= 11
 
     s = sessions.create_session(title="调整计划测试", mode="chat")
     tctx = tools.ToolContext(session_id=s["id"])

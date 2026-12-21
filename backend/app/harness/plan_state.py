@@ -436,14 +436,31 @@ def update_step(
     )
 
 
+_HOMEWORK_ANSWER_CHECK_RE = re.compile(
+    r"算完了|做完了|写完了|帮我核|核对一下|看看对不对|对不对|批改|我的答案|答案如下|帮我改|对一下答案|帮我检查一下|帮我看下答案|这几[道题问]",
+    re.I,
+)
+_EXPLICIT_WORKFLOW_VERB_RE = re.compile(
+    r"先[^。\n]{1,20}再[^。\n]{1,20}最后|按步骤生成|分[三四五345]步(?:带我|帮我)|系统(?:啃完|梳理)|逐步带我",
+    re.I,
+)
+
+
 def detect_multi_step_task(user_text: str) -> list[dict[str, Any]] | None:
-    """从用户提问中确定性识别 3 步及以上复杂多步骤任务；单轮或 1–2 步轻巧问答严格返回 None。"""
+    """从用户提问中确定性识别 3 步及以上复杂多步骤任务；单轮或 1–2 步轻巧问答及对答案消息严格返回 None。"""
     raw = str(user_text or "").strip()
     if not raw or raw.startswith("/tool "):
         return None
     # 剥离上传附件块与系统标签，只检查用户真实意图文本
     clean = re.sub(r"<uploaded_file[^>]*>[\s\S]*?(?:</uploaded_file>|$)", "", raw, flags=re.I).strip()
     if len(clean) < 10:
+        return None
+    # 普通做题/作业对答案消息（如“我算完了，帮我核对：(1)...(2)...(3)...(4)...”）不误触发 0/N 多步骤任务清单
+    if (
+        _HOMEWORK_ANSWER_CHECK_RE.search(clean)
+        and not _EXPLICIT_WORKFLOW_VERB_RE.search(clean)
+        and not _COMPLEX_MULTI_STEP_RE.search(clean)
+    ):
         return None
 
     # 1. 优先解析显式列举的有序步骤（1. / 1、 / 第一步 ...）
@@ -478,8 +495,8 @@ def detect_multi_step_task(user_text: str) -> list[dict[str, Any]] | None:
 
     # 2. 明确要求 3+ 步系统长任务（如“系统啃完这一章”“分4步带我做综合实战”）但未逐条列清单时生成标准 4 步骨架
     if _COMPLEX_MULTI_STEP_RE.search(clean):
-        from ..providers.mock import extract_mock_topic
-        topic = extract_mock_topic(clean, "本专题")[:24]
+        from ..util import extract_topic
+        topic = extract_topic(clean, "本专题")[:24]
         defaults = [
             f"建立「{topic}」的核心定义与前置直觉",
             f"逐步推导「{topic}」的关键机制与公式",

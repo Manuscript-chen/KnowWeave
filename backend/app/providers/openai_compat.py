@@ -12,6 +12,8 @@ from ..util import count_tokens
 from .base import ChatRequest, Message, Provider, ProviderError, ToolCall, Usage
 
 _WIRE_TOOL_INVALID_RE = re.compile(r"[^a-zA-Z0-9_-]")
+# 运行时记忆不支持 response_format={"type":"json_object"} 的 (base_url, model) 端点，避免后台整理任务每次先撞 400 重试
+_LEARNED_NO_JSON_MODE: set[tuple[str, str]] = set()
 
 
 def _to_wire_tool_name(name: str) -> str:
@@ -34,11 +36,21 @@ def _msg(m: Message) -> dict:
     if m.role == "tool":
         return {"role": "tool", "tool_call_id": m.tool_call_id, "content": m.content or ""}
     d: dict = {"role": m.role}
+    wc = m.wire_context if (m.role == "user" and m.wire_context) else None
+    wc_block = f"<turn_context>\n{wc}\n</turn_context>" if wc else ""
     if m.images and m.role == "user":
-        d["content"] = [{"type": "text", "text": m.content or ""}] + [
+        parts: list[dict] = [{"type": "text", "text": m.content or ""}] + [
             {"type": "image_url", "image_url": {"url": u}} for u in m.images]
+        if wc_block:
+            parts.append({"type": "text", "text": wc_block})
+        d["content"] = parts
     else:
-        d["content"] = m.content or ""
+        base_c = m.content or ""
+        if wc_block:
+            sep = "\n\n" if base_c else ""
+            d["content"] = f"{base_c}{sep}{wc_block}"
+        else:
+            d["content"] = base_c
     if m.tool_calls:
         d["tool_calls"] = [{"id": t.id, "type": "function",
                             "function": {"name": _to_wire_tool_name(t.name), "arguments": json.dumps(t.arguments, ensure_ascii=False)}}
@@ -64,7 +76,7 @@ def _trim_oldest_messages_safely(messages: list[Message]) -> list[Message]:
             c = m.content or ""
             if len(c) > 12000:
                 c = c[:7000] + "\n\n...[长文本中间部分已自动节选以适配模型窗口上限]...\n\n" + c[-3500:]
-            trimmed.append(Message(m.role, c, tool_calls=m.tool_calls, tool_call_id=m.tool_call_id, name=m.name, images=m.images))
+            trimmed.append(Message(m.role, c, tool_calls=m.tool_calls, tool_call_id=m.tool_call_id, name=m.name, images=m.images, wire_context=m.wire_context if len(m.content or "") <= 12000 else None))
         return trimmed
 
     cut = max(1, len(messages) // 2)
@@ -115,14 +127,17 @@ class OpenAICompatProvider(Provider):
                     insert_idx = idx
                     break
             if insert_idx < len(conv):
-                cur_c = conv[insert_idx].get("content")
-                if isinstance(cur_c, str):
-                    sep = "\n\n" if cur_c else ""
-                    conv[insert_idx] = {**conv[insert_idx], "content": f"{cur_c}{sep}{dyn_block}"}
-                elif isinstance(cur_c, list):
-                    conv[insert_idx] = {**conv[insert_idx], "content": [*cur_c, {"type": "text", "text": dyn_block}]}
-                else:
-                    conv[insert_idx] = {**conv[insert_idx], "content": dyn_block}
+                # 若该条用户消息已通过 wire_context 还原了 <turn_context>，严禁重复拼接
+                already_has_wc = bool(insert_idx < len(req.messages) and req.messages[insert_idx].wire_context)
+                if not already_has_wc:
+                    cur_c = conv[insert_idx].get("content")
+                    if isinstance(cur_c, str):
+                        sep = "\n\n" if cur_c else ""
+                        conv[insert_idx] = {**conv[insert_idx], "content": f"{cur_c}{sep}{dyn_block}"}
+                    elif isinstance(cur_c, list):
+                        conv[insert_idx] = {**conv[insert_idx], "content": [*cur_c, {"type": "text", "text": dyn_block}]}
+                    else:
+                        conv[insert_idx] = {**conv[insert_idx], "content": dyn_block}
             else:
                 conv.append({"role": "user", "content": dyn_block})
         msgs += conv
@@ -138,9 +153,12 @@ class OpenAICompatProvider(Provider):
             body["temperature"] = req.temperature
 
         # 预估输入 Token 并动态钳制 max_tokens，防止 prompt_tokens + max_tokens > context_window 触发 HTTP 400
-        win_limit = int(req.context_window_override or self.model.get("context_window") or 128000)
+        model_max_win = max(4096, int(self.model.get("context_window") or 128000))
+        req_win = int(req.context_window_override or 0)
+        win_limit = max(4096, min(req_win, model_max_win) if req_win > 0 else model_max_win)
         est_in = count_tokens(sys or "") + sum(
-            count_tokens(m.content or "") + (len(m.tool_calls or []) * 48) for m in req.messages
+            count_tokens(m.content or "") + count_tokens(m.wire_context or "") + (len(m.tool_calls or []) * 48)
+            for m in req.messages
         ) + (len(req.tools or []) * 72)
         desired_out = int(req.max_tokens or self.model.get("max_output") or 4096)
         if req.max_tokens or self.model.get("max_output"):
@@ -156,19 +174,37 @@ class OpenAICompatProvider(Provider):
             sorted_tools = sorted(req.tools, key=lambda t: t.name)
             body["tools"] = [{"type": "function", "function": {"name": _to_wire_tool_name(t.name), "description": t.description,
                                                                 "parameters": t.parameters}} for t in sorted_tools]
-        if req.json_mode and extra.get("json_mode", True):
+        base_u = self._base().lower()
+        m_id = (self.model.get("model") or "").lower()
+        json_mode_supported = bool(extra.get("json_mode", True)) and ((base_u, m_id) not in _LEARNED_NO_JSON_MODE)
+        if req.json_mode and json_mode_supported:
             body["response_format"] = {"type": "json_object"}
         if extra.get("no_stream_options"):
             body.pop("stream_options", None)
 
-        base_u = self._base().lower()
         # OpenAI 官方端点支持显式 prompt_cache_key 将同会话请求路由至同一热缓存副本（不发给 DashScope/DeepSeek 以免 400）
         if req.session_id and "api.openai.com" in base_u and not extra.get("no_prompt_cache_key"):
             body["prompt_cache_key"] = f"kw-{req.session_id[:24]}"
-        m_id = (self.model.get("model") or "").lower()
         is_qwen_family = "qwen" in m_id or "qwq" in m_id or "qianwenaiapi.com" in base_u or "dashscope" in base_u
         is_glm_family = "glm" in m_id or "bigmodel.cn" in base_u
-        aux_purposes = ("title", "compact", "summarize", "ctx_filter", "ctx_compress", "verify", "extract")
+        aux_purposes = (
+            "title",
+            "compact",
+            "summarize",
+            "ctx_filter",
+            "ctx_compress",
+            "verify",
+            "extract",
+            "session_summary",
+            "wrong_cause",
+            "wrong_analysis",
+            "grade",
+            "gen_questions",
+            "link_suggest",
+            "mem_consolidate",
+            "mem_triples",
+            "report",
+        )
         interactive_chat = (not req.json_mode) and (req.purpose not in aux_purposes)
 
         # 先合并模型静态自定义 body，再由当前会话的思考强度滑块（reasoning_effort）精准覆盖
@@ -220,7 +256,13 @@ class OpenAICompatProvider(Provider):
                 ):
                     if not extra.get("no_enable_thinking"):
                         body["enable_thinking"] = True
-                    body["thinking_budget"] = 1024 if req.purpose == "tutor" else 768
+                    has_tool_history = any(m.role == "tool" for m in (req.messages or []))
+                    if has_tool_history:
+                        body["thinking_budget"] = 2048
+                    elif req.purpose in ("tutor", "quiz", "subsession_solver"):
+                        body["thinking_budget"] = 1536
+                    else:
+                        body["thinking_budget"] = 1024
 
         if extra.get("thinking_restricted_true") and body.get("enable_thinking") is False:
             body.pop("enable_thinking", None)
@@ -311,6 +353,7 @@ class OpenAICompatProvider(Provider):
                             cur_extra = dict(loads(self.model.get("extra"), {}) or {})
                             req2_dict = {**req.__dict__, "extra": {**(req.extra or {}), "_param_retry": True}}
                             if "response_format" in low_txt:
+                                _LEARNED_NO_JSON_MODE.add((self._base().lower(), (self.model.get("model") or "").lower()))
                                 req2_dict["json_mode"] = False
                                 cur_extra["json_mode"] = False
                             if "stream_options" in low_txt:
@@ -361,7 +404,7 @@ class OpenAICompatProvider(Provider):
                         interactive_chat = (not req.json_mode) and (req.purpose in ("chat", "tutor", "feynman", "quiz", "reading"))
                         for ch in obj.get("choices") or []:
                             delta = ch.get("delta") or {}
-                            rc = delta.get("reasoning_content")
+                            rc = delta.get("reasoning_content") or delta.get("reasoning")
                             if rc and interactive_chat:
                                 if not in_reasoning:
                                     in_reasoning = True

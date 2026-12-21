@@ -71,7 +71,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset({
     "verify_math", "symbolic_series", "find_isomorphism", "web_search", "web_fetch",
     "list_user_files", "read_user_file", "list_project_files", "search_project", "read_project_file",
     "search_store_packs", "read_tool_output", "read_tool_spill", "search_past_sessions",
-    "load_skill", "discover_extra_tools", "export_flashcards",
+    "load_skill", "discover_extra_tools", "export_flashcards", "search_visual_example",
 })
 
 SPILL_CHAR_THRESHOLD = 9600
@@ -84,6 +84,7 @@ TOOL_TIMEOUTS: dict[str, float] = {
     "run_project_check": 45.0,
     "web_search": 18.0,
     "web_fetch": 18.0,
+    "search_visual_example": 15.0,
     "calculate": 12.0,
     "verify_math": 12.0,
     "symbolic_series": 12.0,
@@ -151,6 +152,23 @@ def get_effective_policy(
         base_policy=cand_pol,
         base_deny_reason=cand_reason,
     )
+    if (
+        final_pol == "deny"
+        and name in ("read_project_file", "list_project_files", "search_project", "edit_project_file", "run_project_check")
+        and final_reason
+        and "ERR_PROJECT_MODE_REQUIRED" in str(final_reason)
+    ):
+        path_arg = str((args or {}).get("path") or (args or {}).get("subdir") or "").strip().lower()
+        practice_hint = (
+            "检测到路径位于代码练习工作区（practice/ 等），"
+            if any(k in path_arg for k in ("practice", "scratch", "upload", "algorithm"))
+            else ""
+        )
+        final_reason = (
+            f"{final_reason} — 当前为普通学习会话（未开启项目模式），禁止继续调用 `{name}`。"
+            f"{practice_hint}若要读取代码练习工作区文件或对话上传附件，请改用 `read_user_file` 或 `list_user_files`（免项目模式）；"
+            "若用户消息已内联附带源码与运行结果，请直接审阅点评，无需再次读文件。"
+        )
     return final_pol, final_reason
 
 
@@ -465,14 +483,28 @@ def _build_safe_sympy_env() -> tuple[dict[str, Any], dict[str, Any]]:
         return sp.Product(expr, *limits)
 
     def _safe_expand(expr: Any) -> Any:
+        if isinstance(expr, (list, tuple)):
+            mapped = [_safe_expand(item) for item in expr]
+            return tuple(mapped) if isinstance(expr, tuple) else mapped
         if not sympy_expand_cost_safe(expr):
             raise ValueError("expression expansion complexity exceeds safe limit")
         return sp.expand(expr)
 
     def _safe_simplify(expr: Any) -> Any:
+        if isinstance(expr, (list, tuple)):
+            mapped = [_safe_simplify(item) for item in expr]
+            return tuple(mapped) if isinstance(expr, tuple) else mapped
         if not sympy_expand_cost_safe(expr):
             raise ValueError("expression simplification complexity exceeds safe limit")
         return sp.simplify(expr)
+
+    def _safe_factor(expr: Any) -> Any:
+        if isinstance(expr, (list, tuple)):
+            mapped = [_safe_factor(item) for item in expr]
+            return tuple(mapped) if isinstance(expr, tuple) else mapped
+        if not sympy_expand_cost_safe(expr):
+            raise ValueError("expression factorization complexity exceeds safe limit")
+        return sp.factor(expr)
 
     def _safe_eye(n: Any) -> Any:
         return sp.eye(_safe_matrix_dim(n))
@@ -495,6 +527,9 @@ def _build_safe_sympy_env() -> tuple[dict[str, Any], dict[str, Any]]:
         return sp.Float(val)
 
     def _safe_n(expr_v: Any, n: Any | None = None) -> Any:
+        if isinstance(expr_v, (list, tuple)):
+            mapped = [_safe_n(item, n) for item in expr_v]
+            return tuple(mapped) if isinstance(expr_v, tuple) else mapped
         if n is not None:
             if not isinstance(n, sp.Integer) or int(n) < 1 or int(n) > 100:
                 raise ValueError("N precision out of safe range [1, 100]")
@@ -524,7 +559,7 @@ def _build_safe_sympy_env() -> tuple[dict[str, Any], dict[str, Any]]:
         "limit": sp.limit, "Limit": sp.Limit,
         "series": _safe_series, "summation": _safe_summation, "Sum": _safe_sum,
         "product": _safe_product, "Product": _safe_prod,
-        "simplify": _safe_simplify, "expand": _safe_expand, "factor": sp.factor,
+        "simplify": _safe_simplify, "expand": _safe_expand, "factor": _safe_factor,
         "collect": sp.collect, "cancel": sp.cancel, "apart": sp.apart,
         "together": sp.together, "trigsimp": sp.trigsimp, "radsimp": sp.radsimp,
         "nsimplify": sp.nsimplify, "solve": sp.solve,
@@ -663,6 +698,12 @@ def safe_sympy_expr(expr_str: str, local_dict: dict[str, Any] | None = None) -> 
                         raise ValueError("division by zero")
                     return sp.Rational(left, right)
                 return left / right
+            if isinstance(node.op, ast.FloorDiv):
+                if isinstance(left, (list, tuple)) or isinstance(right, (list, tuple)):
+                    raise ValueError("sequence floor division is forbidden in math expressions")
+                if right == 0:
+                    raise ValueError("division by zero")
+                return sp.floor(left / right)
             if isinstance(node.op, ast.Mod):
                 return sp.Mod(left, right)
             if isinstance(node.op, ast.Pow):
@@ -1122,6 +1163,63 @@ async def _parking(args, ctx):
 
 
 @tool(
+    "resolve_parking",
+    "当本轮对话已经讲透或解答完学习者此前暂存在“停车场/稍后查”中的问题时调用，正式将对应条目标记为已完成（parking.done=1）并从首页抽屉销账。",
+    {
+        "parking_id": {"type": "string", "description": "可选：待销账的停车场条目 ID"},
+        "keyword": {"type": "string", "description": "可选：按名称或原因关键词匹配待销账条目"},
+        "name": {"type": "string", "description": "可选：keyword 别名，待销账主题名称"},
+    },
+    [],
+    "learning",
+)
+async def _resolve_parking(args, ctx):
+    from ..learn import planner
+    safe_args = args if isinstance(args, dict) else {}
+    pid = str(safe_args.get("parking_id") or safe_args.get("id") or "").strip()
+    kw = str(safe_args.get("keyword") or safe_args.get("name") or safe_args.get("target") or "").strip()
+    pending = planner.list_parking(done=False)
+    if not pending:
+        return "当前停车场暂无待解决条目。"
+
+    matched: list[dict] = []
+    if pid:
+        hit = next((p for p in pending if str(p.get("id") or "") == pid), None)
+        if hit:
+            matched.append(hit)
+    if not matched and kw:
+        kw_low = kw.casefold()
+        for p in pending:
+            nm = str(p.get("name") or "").strip()
+            rs = str(p.get("reason") or "").strip()
+            blob = f"{nm} {rs}".casefold()
+            if kw_low in blob or (len(nm) >= 2 and nm.casefold() in kw_low):
+                matched.append(p)
+        if not matched:
+            toks = [
+                t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{2,}", kw_low)
+                if t not in ("问题", "区别", "暂缓", "停车场")
+            ]
+            if toks:
+                for p in pending:
+                    blob = f"{p.get('name') or ''} {p.get('reason') or ''}".casefold()
+                    if any(t in blob for t in toks):
+                        matched.append(p)
+
+    if not matched:
+        names_preview = "、".join(str(p.get("name") or "") for p in pending[:6])
+        return f"未找到与「{pid or kw}」匹配的待办停车场条目。当前待办：{names_preview}"
+
+    done_names: list[str] = []
+    for p in matched:
+        planner.done_parking(p["id"])
+        done_names.append(str(p.get("name") or p["id"]))
+    summary = "已从停车场销账：" + "、".join(done_names)
+    ctx.extra["daily_plan_adjusted"] = summary
+    return summary
+
+
+@tool(
     "adjust_today_plan",
     "仅在用户明确要求调整今日学习计划时调用（不得擅自修改长期目标）：支持置顶主题、顺延任务、插入前置补漏、调整今日预算分钟数或放入稍后查抽屉。",
     {
@@ -1149,6 +1247,137 @@ async def _adjust_today_plan(args, ctx):
     summary = str(res.get("summary") or "已更新今日计划。")
     ctx.extra["daily_plan_adjusted"] = summary
     return summary
+
+
+@tool(
+    "update_learning_goal",
+    "仅在学习者明确变更长期备考目标、改考科目/考纲、调整目标日期或长期每日学习时长时调用：同步更新长期目标、刷新今日计划并令冲突的旧考纲记忆失效（仅改今天安排时请改用 adjust_today_plan）。",
+    {
+        "title": {"type": "string", "description": "更新后的长期目标名称（如“考研408与数学二冲刺”）"},
+        "target_date": {"type": "string", "description": "可选：目标截止日期（YYYY-MM-DD）"},
+        "daily_minutes": {"type": "integer", "description": "可选：长期每日学习预算分钟数（15-240）"},
+        "concepts": {"type": "array", "items": {"type": "string"}, "description": "可选：目标涵盖的核心知识点列表"},
+        "goal_id": {"type": "string", "description": "可选：指定要更新的目标编号；省略时自动匹配对应长期目标"},
+        "match": {"type": "string", "description": "可选：按旧目标关键词定位要修改的长期目标"},
+        "reason": {"type": "string", "description": "可选：变更原因或考纲变动说明（如“改考数学二，不考概率论”）"},
+    },
+    [],
+    "learning",
+)
+async def _update_learning_goal(args, ctx):
+    from ..learn import daily_plan
+    from ..memory import filters as mem_filters
+    from ..memory import strategies as mem_strat
+
+    safe_args = args if isinstance(args, dict) else {}
+    gid = str(safe_args.get("goal_id") or "").strip()
+    match_kw = str(safe_args.get("match") or "").strip()
+    new_title = str(safe_args.get("title") or "").strip()
+    target_date = str(safe_args.get("target_date") or "").strip()
+    reason = str(safe_args.get("reason") or "").strip()
+    daily_minutes = safe_args.get("daily_minutes")
+    concepts = safe_args.get("concepts") if isinstance(safe_args.get("concepts"), list) else None
+
+    fields: dict = {}
+    if new_title:
+        fields["title"] = new_title
+    if target_date:
+        fields["target_date"] = target_date
+    if daily_minutes is not None:
+        try:
+            dm = int(daily_minutes)
+            if 15 <= dm <= 720:
+                fields["daily_minutes"] = dm
+        except (TypeError, ValueError):
+            log.debug("Ignoring invalid daily_minutes in update_learning_goal: %r", daily_minutes)
+    if concepts is not None:
+        fields["concepts"] = [str(x).strip() for x in concepts if str(x).strip()]
+
+    active_goals = daily_plan.list_goals(active_only=True)
+    target_goal = None
+    if gid:
+        target_goal = next((g for g in active_goals if str(g.get("id") or "") == gid), None) or daily_plan.get_goal(gid)
+    if target_goal is None and match_kw:
+        kw_low = match_kw.casefold()
+        target_goal = next((g for g in active_goals if kw_low in str(g.get("title") or "").casefold()), None)
+    if target_goal is None and active_goals:
+        probe_track = mem_filters._goal_track_id(f"{new_title} {reason}")
+        if probe_track:
+            target_goal = next(
+                (g for g in active_goals if mem_filters._goal_track_id(str(g.get("title") or "")) == probe_track),
+                None,
+            )
+        if target_goal is None:
+            target_goal = active_goals[0]
+
+    if target_goal is not None:
+        if not fields:
+            return f"长期目标「{target_goal.get('title') or ''}」未检测到需要更新的字段。"
+        updated = daily_plan.update_goal(target_goal["id"], fields)
+        action_verb = "已更新长期学习目标"
+    elif new_title:
+        updated = daily_plan.create_goal(
+            new_title,
+            target_date=target_date or None,
+            concepts=fields.get("concepts") or [],
+            daily_minutes=int(fields.get("daily_minutes") or 60),
+        )
+        action_verb = "已新建长期学习目标"
+    else:
+        return "当前暂无进行中的长期目标，请提供新的目标名称后再更新。"
+
+    # 同步令冲突的旧考纲长期记忆失效，并写入最新目标三元组避免旧考纲复燃
+    syllabus_blob = f"{new_title} {reason}".strip()
+    now_ts = db.now()
+    expired_cnt = 0
+    if syllabus_blob:
+        expired_cnt = mem_strat.expire_retired_syllabus_memories(syllabus_blob, ts=now_ts)
+    if new_title:
+        try:
+            key = f"用户|目标|{new_title}"
+            desc = f"用户 目标 {new_title}"
+            existing_triples = db.q(
+                "SELECT id, key FROM memory_items WHERE strategy='v6' AND kind='triple' AND valid_to IS NULL"
+            )
+            found_same = None
+            for old in existing_triples:
+                os_, op_, oo_ = (old.get("key") or "||").split("|", 2)
+                if old.get("key") == key:
+                    found_same = old
+                    continue
+                if os_ == "用户" and mem_filters._is_triple_conflict("目标", op_, oo_, new_title):
+                    db.update("memory_items", "id", old["id"], {"valid_to": now_ts, "updated": now_ts})
+                    expired_cnt += 1
+            if found_same:
+                db.update("memory_items", "id", found_same["id"], {"updated": now_ts})
+            else:
+                mem_strat._insert_item(
+                    "v6",
+                    "triple",
+                    desc,
+                    key=key,
+                    meta={"s": "用户", "p": "目标", "o": new_title},
+                    importance=0.9,
+                    valid_from=now_ts,
+                    session_id=ctx.session_id,
+                    ts=now_ts,
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Failed syncing goal triple during update_learning_goal: %s", exc)
+
+    daily_plan.invalidate_today_plan()
+    final_title = str(updated.get("title") or new_title)
+    parts = [f"{action_verb}：「{final_title}」"]
+    if updated.get("target_date"):
+        parts.append(f"截止 {updated['target_date']}")
+    if updated.get("daily_minutes"):
+        parts.append(f"每日 {updated['daily_minutes']} 分钟")
+    if expired_cnt > 0:
+        parts.append(f"已同步清理 {expired_cnt} 条旧考纲记录")
+    summary = "（" + "，".join(parts[1:]) + "）" if len(parts) > 1 else ""
+    out = f"{parts[0]}{summary}，并已刷新今日计划。"
+    ctx.extra["daily_plan_adjusted"] = out
+    return out
 
 
 @tool(
@@ -1214,25 +1443,348 @@ async def _quiz(args, ctx):
     return "\n\n".join(blocks)
 
 
-@tool("calculate", "用 SymPy 精确计算 / 化简 / 求导 / 积分，或等价性核验。表达式使用 SymPy 语法。",
-      {"expression": {"type": "string"}, "mode": {"type": "string", "enum": ["simplify", "verify_equal"]}, "compare_expression": {"type": "string"}},
-      ["expression"], "math")
+_CALC_PERCENT_RE = re.compile(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*%(?=\s*(?:$|[+\-*/),\]}]))")
+_CALC_TIME_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(ms|us|\u03bcs|\u00b5s|ns|ps|secs?|seconds?)(?![A-Za-z0-9_\u03bc\u00b5])"
+)
+_CALC_BARE_SEC_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*s(?![A-Za-z0-9_\u03bc\u00b5])"
+)
+_CALC_STORAGE_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|kB|bytes?)(?![A-Za-z0-9_])"
+)
+_CALC_BARE_BYTE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*B(?![A-Za-z0-9_])"
+)
+_CALC_FREQ_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(GHz|MHz|kHz|Hz)(?![A-Za-z0-9_])"
+)
+
+_TIME_UNIT_FACTORS: dict[str, tuple[str, str]] = {
+    "s": ("1", "s"),
+    "sec": ("1", "s"),
+    "secs": ("1", "s"),
+    "second": ("1", "s"),
+    "seconds": ("1", "s"),
+    "ms": ("Rational(1, 1000)", "10^-3 s"),
+    "us": ("Rational(1, 1000000)", "10^-6 s"),
+    "\u03bcs": ("Rational(1, 1000000)", "10^-6 s"),
+    "\u00b5s": ("Rational(1, 1000000)", "10^-6 s"),
+    "ns": ("Rational(1, 1000000000)", "10^-9 s"),
+    "ps": ("Rational(1, 1000000000000)", "10^-12 s"),
+}
+_STORAGE_UNIT_FACTORS: dict[str, tuple[str, str]] = {
+    "B": ("1", "B"),
+    "byte": ("1", "B"),
+    "bytes": ("1", "B"),
+    "kB": ("1000", "10^3 B"),
+    "KB": ("1024", "2^10 B"),
+    "KiB": ("1024", "2^10 B"),
+    "MB": ("1048576", "2^20 B"),
+    "MiB": ("1048576", "2^20 B"),
+    "GB": ("1073741824", "2^30 B"),
+    "GiB": ("1073741824", "2^30 B"),
+    "TB": ("1099511627776", "2^40 B"),
+    "TiB": ("1099511627776", "2^40 B"),
+}
+_FREQ_UNIT_FACTORS: dict[str, tuple[str, str]] = {
+    "Hz": ("1", "Hz"),
+    "kHz": ("1000", "10^3 Hz"),
+    "MHz": ("1000000", "10^6 Hz"),
+    "GHz": ("1000000000", "10^9 Hz"),
+}
+
+
+def _decimal_to_rational_expr(num_str: str, extra_pow10_denom: int = 0) -> str:
+    """将十进制小数文本精确表示为 SymPy Rational 表达式，避免浮点舍入误差。"""
+    s = num_str.strip()
+    if "e" in s.lower():
+        return f"({s} / {10 ** extra_pow10_denom})" if extra_pow10_denom else s
+    if "." in s:
+        whole, frac = s.split(".", 1)
+        digits = (whole + frac).lstrip("0") or "0"
+        denom = 10 ** (len(frac) + extra_pow10_denom)
+        return f"Rational({int(digits)}, {denom})"
+    if extra_pow10_denom:
+        return f"Rational({int(s)}, {10 ** extra_pow10_denom})"
+    return s
+
+
+def _normalize_calc_units(raw_expr: str) -> tuple[str, dict[str, Any]]:
+    """识别并标准化常见时间/存储/频率单位与百分数，返回 (SymPy 表达式, 单位换算元信息)。"""
+    s = (
+        str(raw_expr or "")
+        .replace("\u00d7", "*")
+        .replace("\u00f7", "/")
+        .replace("\u2212", "-")
+        .strip()
+    )
+    meta: dict[str, Any] = {
+        "has_time": False,
+        "has_storage": False,
+        "has_freq": False,
+        "has_percent": False,
+        "conversions": [],
+    }
+    conv_seen: set[str] = set()
+
+    def _add_conv(note: str) -> None:
+        if note not in conv_seen and len(meta["conversions"]) < 8:
+            conv_seen.add(note)
+            meta["conversions"].append(note)
+
+    def _repl_pct(m: re.Match) -> str:
+        num = m.group(1)
+        meta["has_percent"] = True
+        try:
+            dec_val = float(num) / 100.0
+            _add_conv(f"{num}% = {dec_val:.8g}")
+        except ValueError:
+            _add_conv(f"{num}% = {num}/100")
+        return f"({_decimal_to_rational_expr(num, extra_pow10_denom=2)})"
+
+    s = _CALC_PERCENT_RE.sub(_repl_pct, s)
+
+    def _repl_time(m: re.Match) -> str:
+        num, unit = m.group(1), m.group(2)
+        factor_expr, scale_lbl = _TIME_UNIT_FACTORS[unit]
+        meta["has_time"] = True
+        if unit == "ms":
+            try:
+                ns_val = float(num) * 1e6
+                _add_conv(f"{num}ms = {num}×10^-3 s = {ns_val:.6g} ns")
+            except ValueError:
+                _add_conv(f"{num}ms = {num}×10^-3 s")
+        elif unit != "s":
+            _add_conv(f"{num}{unit} = {num}×{scale_lbl}")
+        return f"({_decimal_to_rational_expr(num)} * {factor_expr})"
+
+    s = _CALC_TIME_UNIT_RE.sub(_repl_time, s)
+    if meta["has_time"]:
+        def _repl_bare_sec(m: re.Match) -> str:
+            num = m.group(1)
+            _add_conv(f"{num}s = {num}×1 s")
+            return f"({_decimal_to_rational_expr(num)} * 1)"
+        s = _CALC_BARE_SEC_RE.sub(_repl_bare_sec, s)
+
+    def _repl_storage(m: re.Match) -> str:
+        num, unit = m.group(1), m.group(2)
+        factor_expr, scale_lbl = _STORAGE_UNIT_FACTORS[unit]
+        meta["has_storage"] = True
+        _add_conv(f"{num}{unit} = {num}×{scale_lbl}")
+        return f"({_decimal_to_rational_expr(num)} * {factor_expr})"
+
+    s = _CALC_STORAGE_UNIT_RE.sub(_repl_storage, s)
+    if meta["has_storage"]:
+        def _repl_bare_byte(m: re.Match) -> str:
+            num = m.group(1)
+            _add_conv(f"{num}B = {num}×1 B")
+            return f"({_decimal_to_rational_expr(num)} * 1)"
+        s = _CALC_BARE_BYTE_RE.sub(_repl_bare_byte, s)
+
+    def _repl_freq(m: re.Match) -> str:
+        num, unit = m.group(1), m.group(2)
+        factor_expr, scale_lbl = _FREQ_UNIT_FACTORS[unit]
+        meta["has_freq"] = True
+        _add_conv(f"{num}{unit} = {num}×{scale_lbl}")
+        return f"({_decimal_to_rational_expr(num)} * {factor_expr})"
+
+    s = _CALC_FREQ_UNIT_RE.sub(_repl_freq, s)
+    return s, meta
+
+
+def _format_unit_verification_hint(meta: dict[str, Any], num_val: float | None) -> str:
+    hints: list[str] = []
+    if meta.get("conversions"):
+        hints.append("换算明细：" + "；".join(meta["conversions"]))
+    if meta.get("has_time"):
+        hints.append("时间基准换算核对：1 s = 10^3 ms = 10^6 μs = 10^9 ns（注意 1 ms = 10^6 ns，非 10^3 ns）")
+        if num_val is not None and math.isfinite(num_val):
+            hints.append(
+                f"若结果为时间量：≈ {num_val:.6g} s = {num_val * 1e3:.6g} ms = {num_val * 1e6:.6g} μs = {num_val * 1e9:.6g} ns"
+            )
+    if meta.get("has_storage"):
+        hints.append("存储口径核对（二进制）：1 KB = 2^10 B = 1024 B，1 MB = 2^20 B，1 GB = 2^30 B")
+        if num_val is not None and math.isfinite(num_val):
+            hints.append(
+                f"若结果为存储容量：≈ {num_val:.6g} B = {num_val / 1024.0:.6g} KB = {num_val / 1048576.0:.6g} MB"
+            )
+    if meta.get("has_freq"):
+        hints.append("频率基准换算核对：1 GHz = 10^3 MHz = 10^6 kHz = 10^9 Hz")
+    if not hints:
+        return ""
+    return "\n[" + " | ".join(hints) + "]"
+
+
+def _split_top_level_commas(inner: str) -> list[str]:
+    """按括号深度 0 切分逗号分隔的子表达式，避免拆分 log(128, 2) 等多参函数内部逗号。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in inner:
+        if ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _unwrap_str_expr_list(s: str) -> list[str] | None:
+    """识别字符串形态的表达式列表（如 "[a, b]" 或 "simplify([a, b])"），拆成独立子表达式防 list.replace 崩溃。"""
+    txt = str(s or "").strip()
+    if not txt:
+        return None
+    wrapper = ""
+    inner = ""
+    if txt.startswith("[") and txt.endswith("]"):
+        # 验证首尾中括号是同一对最外层括号
+        depth = 0
+        matched = True
+        for i, ch in enumerate(txt):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0 and i < len(txt) - 1:
+                    matched = False
+                    break
+        if matched and depth == 0:
+            inner = txt[1:-1].strip()
+    else:
+        m = re.match(r"^(simplify|expand|factor|N)\s*\(\s*\[([\s\S]+)\]\s*\)$", txt)
+        if m:
+            wrapper = m.group(1)
+            candidate_inner = m.group(2).strip()
+            # 确认括号平衡
+            depth = 0
+            balanced = True
+            for ch in candidate_inner:
+                if ch in "([":
+                    depth += 1
+                elif ch in ")]":
+                    depth -= 1
+                    if depth < 0:
+                        balanced = False
+                        break
+            if balanced and depth == 0:
+                inner = candidate_inner
+    if not inner:
+        return None
+    items = _split_top_level_commas(inner)
+    if not items:
+        return None
+    if wrapper and wrapper != "simplify":
+        return [f"{wrapper}({it})" for it in items[:12]]
+    return items[:12]
+
+
+def _coerce_calc_expr_list(raw: Any) -> list[str]:
+    """容错处理模型误传 list/tuple/字符串形态列表/数字/字典的表达式参数，避免 TypeError 与 list.replace 崩溃。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        for item in raw[:12]:
+            if isinstance(item, dict):
+                val = item.get("expression") or item.get("expr") or ""
+                s = str(val).strip()
+            else:
+                s = str(item).strip()
+            if s:
+                out.append(s)
+        return out
+    if isinstance(raw, dict):
+        val = raw.get("expression") or raw.get("expr") or ""
+        s = str(val).strip()
+        if not s:
+            return []
+        unwrapped = _unwrap_str_expr_list(s)
+        return unwrapped if unwrapped else [s]
+    s = str(raw).strip()
+    if not s:
+        return []
+    unwrapped = _unwrap_str_expr_list(s)
+    return unwrapped if unwrapped else [s]
+
+
+@tool(
+    "calculate",
+    "用 SymPy 精确计算 / 化简 / 求导 / 积分，或等价性核验；支持整除 //、表达式列表、常见时间/存储/频率单位换算（s/ms/us/μs/ns、B/KB/MB/GB、Hz/MHz/GHz）与百分数（如 0.01%）。涉及物理单位或数值计算请务必调用本工具验算。",
+    {"expression": {"type": "string"}, "mode": {"type": "string", "enum": ["simplify", "verify_equal"]}, "compare_expression": {"type": "string"}},
+    ["expression"],
+    "math",
+)
 async def _calc(args, ctx):
     import sympy as sp
+
+    safe_args = args if isinstance(args, dict) else {}
     loc = {"pi": sp.pi, "e": sp.E, "E": sp.E, "I": sp.I, "oo": sp.oo}
-    if args.get("mode") == "verify_equal" and args.get("compare_expression"):
-        a = safe_sympy_expr(args["expression"], local_dict=loc)
-        b = safe_sympy_expr(args["compare_expression"], local_dict=loc)
+    expr_items = _coerce_calc_expr_list(safe_args.get("expression"))
+    cmp_items = _coerce_calc_expr_list(safe_args.get("compare_expression"))
+    if not expr_items:
+        return "表达式为空，请提供有效的数学或单位换算表达式。"
+
+    def _format_single_sympy(val: Any, unit_meta: dict[str, Any]) -> str:
+        res = sp.simplify(val.doit() if hasattr(val, "doit") else val)
+        num = ""
+        num_val: float | None = None
+        try:
+            num_val = float(sp.N(res))
+            num = f" ≈ {num_val:.6g}"
+        except (TypeError, ValueError):
+            num_val = None
+        hint = _format_unit_verification_hint(unit_meta, num_val)
+        return f"{sp.latex(res)}{num}{hint}"
+
+    def _eval_one(raw_s: str) -> str:
+        norm_s, unit_meta = _normalize_calc_units(raw_s)
+        expr = safe_sympy_expr(norm_s, local_dict=loc)
+        if isinstance(expr, (list, tuple)):
+            parts = [_format_single_sympy(el, unit_meta) for el in expr[:12]]
+            return "[" + ", ".join(parts) + "]"
+        return _format_single_sympy(expr, unit_meta)
+
+    if safe_args.get("mode") == "verify_equal" and (cmp_items or len(expr_items) == 2):
+        lhs_raw = expr_items[0]
+        rhs_raw = cmp_items[0] if cmp_items else expr_items[1]
+        lhs_norm, lhs_meta = _normalize_calc_units(lhs_raw)
+        rhs_norm, rhs_meta = _normalize_calc_units(rhs_raw)
+        a = safe_sympy_expr(lhs_norm, local_dict=loc)
+        b = safe_sympy_expr(rhs_norm, local_dict=loc)
         diff = sp.simplify(a - b)
-        return "等价" if diff == 0 else f"不等价（差为 {diff}）"
-    expr = safe_sympy_expr(args["expression"], local_dict=loc)
-    res = sp.simplify(expr.doit() if hasattr(expr, "doit") else expr)
-    num = ""
-    try:
-        num = f" ≈ {float(sp.N(res)):.6g}"
-    except (TypeError, ValueError):
-        pass
-    return f"{sp.latex(res)}{num}"
+        merged_meta = {
+            "has_time": lhs_meta["has_time"] or rhs_meta["has_time"],
+            "has_storage": lhs_meta["has_storage"] or rhs_meta["has_storage"],
+            "has_freq": lhs_meta["has_freq"] or rhs_meta["has_freq"],
+            "has_percent": lhs_meta["has_percent"] or rhs_meta["has_percent"],
+            "conversions": list(dict.fromkeys([*lhs_meta["conversions"], *rhs_meta["conversions"]]))[:8],
+        }
+        hint = _format_unit_verification_hint(merged_meta, None)
+        return ("等价" if diff == 0 else f"不等价（差为 {diff}）") + hint
+
+    if len(expr_items) == 1:
+        return _eval_one(expr_items[0])
+
+    # 模型误传表达式列表时，安全逐项计算返回，避免 TypeError
+    lines: list[str] = []
+    for idx, item in enumerate(expr_items, 1):
+        try:
+            lines.append(f"{idx}. {item} => {_eval_one(item)}")
+        except (TypeError, ValueError) as exc:
+            lines.append(f"{idx}. {item} => 计算失败（{exc}）")
+    return "\n".join(lines)
 
 
 @tool("verify_math", "判断两个数学表达式是否等价（SymPy）。", {"a": {"type": "string"}, "b": {"type": "string"}}, ["a", "b"], "math")
@@ -1414,14 +1966,16 @@ async def _delegate_subsession(args, ctx):
     sys_prompt = (
         f"你是知络中的 {label}。{role_criterion}\n"
         f"{_expr.SYSTEM_EXPRESSION_RULES}\n"
+        "严格验算要求：涉及数值计算、单位换算或多步推导时，必须先在思考中完整算清每一步并核对最终数值，再填写 `### 结论`；"
+        "严禁 `### 结论` 中的数值或判断与 `### 依据` 最后一步推导结果自相矛盾。\n"
         "请严格使用以下三个三级标题组织输出，供主会话区分有依据事实与待确认边界：\n"
-        "### 结论\n（直接给出具体、可操作的结论）\n"
+        "### 结论\n（直接给出与下方推导完全一致、可操作的最终结论）\n"
         "### 依据\n（列出检索出处编号、定理前提或关键推导验证步骤）\n"
         "### 不确定处\n（如实说明资料未覆盖处、前提假设或边界限制；若无则写“无”）"
     )
     if pre_notes:
         sys_prompt += f"\n\n检索证据：\n{pre_notes}"
-    res = await llm.complete([Message("user", f"{prefix}\n{task_text}")], system=sys_prompt, purpose="chat", session_id=child["id"])
+    res = await llm.complete([Message("user", f"{prefix}\n{task_text}")], system=sys_prompt, purpose="tutor", session_id=child["id"])
     structured_txt = _normalize_subsession_sections(res.text, role_key=role_key, has_evidence=has_evidence)
     structured_txt, _ = _expr.sanitize_learner_text(structured_txt, user_text=task_text)
     sessions.add_message(child["id"], "assistant", structured_txt, tokens_in=res.usage.input, tokens_out=res.usage.output)
@@ -1431,7 +1985,7 @@ async def _delegate_subsession(args, ctx):
 # =================================================================== Harness 通用代码与文件工具集
 @tool(
     "list_user_files",
-    "列出用户的代码练习工作区文件、当前对话已上传的代码/文档附件以及最近笔记文件，帮助查看用户有哪些代码或文档可供阅读和修改。",
+    "列出代码练习工作区（practice/ 等，免项目模式即可调用）、当前对话上传的代码/文档附件以及最近笔记文件。",
     {},
     [],
     "workspace",
@@ -1458,9 +2012,9 @@ async def _list_user_files(args, ctx):
 
 @tool(
     "read_user_file",
-    "读取用户的代码文件、当前对话上传的附件或笔记（带行号），用于查看用户的练习代码、审阅定位 Bug 或配合讲解。",
+    "读取代码练习工作区文件（如 practice/scratch.py，免项目模式直接可读）、当前对话上传的附件或笔记（带行号），用于代码审阅与定位 Bug。",
     {
-        "path": {"type": "string", "description": "文件相对路径或附件文件名，如 embedded/ring_buffer.cpp 或 uploads/main.py"},
+        "path": {"type": "string", "description": "文件相对路径或附件文件名，如 practice/scratch.py 或 uploads/main.py"},
     },
     ["path"],
     "workspace",
@@ -1675,14 +2229,18 @@ async def _write_note_outline(args, ctx):
 
 @tool(
     "discover_extra_tools",
-    "延迟加载冷门扩展工具（联网搜索、笔记目录索引、泰勒级数、跨学科同构、闪卡导出、工作区读写、专家子会话等）。",
-    {"tool_name": {"type": "string", "description": "要解锁的冷门工具名称"}},
+    "查询或按需代理调用冷门扩展工具（联网搜索、笔记读写、知识网、停车场销账、工作区读写、专家子会话等）；仅传 tool_name 返回参数 Schema，附带 arguments 可一步调用（全程冻结 tools 列表保 KV 缓存）。",
+    {
+        "tool_name": {"type": "string", "description": "要查询或调用的冷门扩展工具名称"},
+        "arguments": {"type": "object", "description": "可选：若已知该工具参数 Schema，直接附带 arguments 代理执行该扩展工具"},
+    },
     ["tool_name"],
     "harness",
 )
 async def _discover_extra_tools(args, ctx):
-    tname = (args.get("tool_name") or "").strip()
-    eff_pol, deny_reason = get_effective_policy(tname, mode=ctx.mode, session_id=ctx.session_id)
+    safe_args = args if isinstance(args, dict) else {}
+    tname = (safe_args.get("tool_name") or "").strip()
+    eff_pol, deny_reason = get_effective_policy(tname, mode=ctx.mode, args=safe_args.get("arguments") if isinstance(safe_args.get("arguments"), dict) else None, session_id=ctx.session_id)
     if eff_pol == "deny":
         return f"[权限拦截] {deny_reason or f'工具 `{tname}` 在当前会话策略下已被禁止解锁。'}"
     found = next((s for s in specs([tname]) if s.name == tname), None)
@@ -1691,6 +2249,9 @@ async def _discover_extra_tools(args, ctx):
     unlocked = ctx.extra.setdefault("unlocked_cold_tools", [])
     if not any(s.name == found.name for s in unlocked):
         unlocked.append(found)
+    unlocked_names = ctx.extra.setdefault("unlocked_cold_tool_names", set())
+    if isinstance(unlocked_names, set):
+        unlocked_names.add(found.name)
     paired_note = ""
     # 解锁 web_search 时顺带解锁配套的 web_fetch（反之亦然），省去一次多轮往返
     pair_map = {"web_search": "web_fetch", "web_fetch": "web_search"}
@@ -1699,8 +2260,41 @@ async def _discover_extra_tools(args, ctx):
         pair_spec = next((s for s in specs([pair_name]) if s.name == pair_name), None)
         if pair_spec and not any(s.name == pair_spec.name for s in unlocked):
             unlocked.append(pair_spec)
-            paired_note = f"\n同时已配套解锁 `{pair_spec.name}`（{pair_spec.description}）。"
-    return f"已解锁工具 `{found.name}`：{found.description}\n参数 Schema：{json.dumps(found.parameters, ensure_ascii=False)}{paired_note}\n现在你可以在下一步直接调用它。"
+            if isinstance(unlocked_names, set):
+                unlocked_names.add(pair_spec.name)
+            paired_note = f"\n同时已配套解锁 `{pair_spec.name}`（{pair_spec.description}），Schema：{json.dumps(pair_spec.parameters, ensure_ascii=False)}。"
+    if isinstance(safe_args.get("arguments"), dict):
+        return await execute(found.name, safe_args["arguments"], ctx)
+    return (
+        f"已解锁扩展工具 `{found.name}`：{found.description}\n"
+        f"参数 Schema：{json.dumps(found.parameters, ensure_ascii=False)}{paired_note}\n"
+        f"下一步请调用 `discover_extra_tools` 并传入 `tool_name=\"{found.name}\"` 与对应的 `arguments` 对象执行（保持工具列表冻结不破坏缓存）。"
+    )
+
+
+@tool(
+    "invoke_extra_tool",
+    "常驻冷门扩展工具代理：通过指定 tool_name 与 arguments 调用已解锁的扩展工具，无需改动顶层 tools 声明，完整复用权限审批与钩子。",
+    {
+        "tool_name": {"type": "string", "description": "目标扩展工具名称"},
+        "arguments": {"type": "object", "description": "传给目标扩展工具的参数对象"},
+    },
+    ["tool_name"],
+    "harness",
+)
+async def _invoke_extra_tool(args, ctx):
+    safe_args = args if isinstance(args, dict) else {}
+    tname = str(safe_args.get("tool_name") or "").strip()
+    targs = safe_args.get("arguments") if isinstance(safe_args.get("arguments"), dict) else {}
+    if not tname or tname in ("invoke_extra_tool", "discover_extra_tools"):
+        return "错误：请提供有效的目标扩展工具名称 tool_name。"
+    eff_pol, deny_reason = get_effective_policy(tname, mode=ctx.mode, args=targs, session_id=ctx.session_id)
+    if eff_pol == "deny":
+        return f"[权限拦截] {deny_reason or f'工具 `{tname}` 在当前会话策略下已被禁止执行。'}"
+    found = next((s for s in specs([tname]) if s.name == tname), None)
+    if not found:
+        return f"未找到扩展工具「{tname}」，可能已被禁用或不存在。"
+    return await execute(found.name, targs, ctx)
 
 
 @tool(
@@ -1820,6 +2414,44 @@ async def _read_tool_spill(args, ctx):
 
 
 @tool(
+    "search_visual_example",
+    "检索并缓存权威科普事例实图（Wikimedia Commons 与中/英文 Wikipedia），返回本机安全图片路径 /api/media/visual-cache/<id> 及授权出处，供输出 ```figure 事例实图卡（纯断网或未找到时提示改用 plot / stepboard / mermaid，严禁编造外部图片链接）。",
+    {
+        "query": {"type": "string", "description": "要配图的中文或英文核心概念/实物名称（如“惠斯通电桥”“红黑树旋转”“突触结构”）"},
+        "en_query": {"type": "string", "description": "可选：对应英文学术检索词（如 Wheatstone bridge / Red-black tree），有助于命中高清原理图"},
+        "concept": {"type": "string", "description": "可选：关联知识点名称，便于输出 figure 卡片 concept 字段"},
+        "limit": {"type": "integer", "description": "返回图片张数（1-3，默认 2）"},
+    },
+    ["query"],
+    "harness",
+)
+async def _search_visual_example(args, ctx):
+    from . import visual_examples
+
+    q = str(args.get("query") or "").strip()
+    en_q = str(args.get("en_query") or "").strip()
+    concept_lbl = str(args.get("concept") or q).strip()[:40]
+    try:
+        lim = max(1, min(3, int(args.get("limit") or 2)))
+    except (TypeError, ValueError):
+        lim = 2
+    res = await visual_examples.search_visual_examples(q, en_query=en_q, limit=lim)
+    items = res.get("items") or []
+    if not items:
+        return str(res.get("fallback_hint") or "未检索到合适示例图，请改用 plot / stepboard / mermaid 直观展示，严禁编造外部图片链接。")
+    lines = [
+        f"已检索并缓存 {len(items)} 张权威示例图（请直接使用下方本机 `/api/media/visual-cache/...` 路径输出三行 ```figure 块，严禁改写为外部 URL）："
+    ]
+    for idx, it in enumerate(items, 1):
+        lines.append(
+            f"{idx}. url={it['url']} | title={it['title']} | source={it['source']} | source_url={it['source_url']}"
+            + (f" | concept={concept_lbl}" if concept_lbl else "")
+            + (f" | caption={it['caption']}" if it.get("caption") else "")
+        )
+    return "\n".join(lines)
+
+
+@tool(
     "search_past_sessions",
     "跨历史会话 FTS5 全文检索过往对话原文（类似 Hermes session_search），用于按需找回几周前讨论过的推导、反例或结论，避免把历史全塞进上下文。",
     {
@@ -1831,7 +2463,13 @@ async def _read_tool_spill(args, ctx):
     "harness",
 )
 async def _search_past_sessions(args, ctx):
+    from .. import config as _cfg
     from . import sessions
+
+    is_incog = sessions.is_incognito_session(getattr(ctx, "session_id", None))
+    ref_hist = bool(_cfg.get_teaching_style_prefs().get("reference_chat_history", True))
+    if is_incog or not ref_hist:
+        return "当前已关闭「参考历史对话记录」或处于临时无痕对话模式，暂不检索过往会话记录。"
     q = str(args.get("query") or "").strip()
     if not q:
         return "请提供要检索的历史对话关键词。"
@@ -1852,17 +2490,17 @@ async def _search_past_sessions(args, ctx):
 
 @tool(
     "manage_skill",
-    "程序性记忆技能管理（对标 Hermes skill_manage）：在总结出可复用的解题套路、错因排查清单或专属教学流程后，自主 create / patch / archive / restore / list 个人技能（受单技能 2400 字硬上限与 14/30 天老化治理约束，内置技能受保护不可覆写）。",
+    "程序性记忆技能管理：在总结出可复用的解题套路、错因排查清单或专属教学流程后，自主查看、创建、原地修订、归档或恢复个人技能（支持 get 查看全文与原地修订保留原编号及既有工具，受单技能 2400 字硬上限与 14/30 天老化治理约束，系统内置技能受保护不可覆写）。",
     {
-        "action": {"type": "string", "enum": ["create", "patch", "archive", "restore", "list"], "description": "操作类型"},
-        "skill_id": {"type": "string", "description": "技能英文 ID（2-40 位小写字母/数字/下划线/短横线）"},
+        "action": {"type": "string", "enum": ["get", "create", "patch", "archive", "restore", "list"], "description": "操作类型（get 读取全文与工具，patch 原地修订保留原编号与未改动工具）"},
+        "skill_id": {"type": "string", "description": "技能英文标识（2-40 位小写字母/数字/下划线/短横线）"},
         "name": {"type": "string", "description": "技能中文/可读名称"},
         "description": {"type": "string", "description": "一句话说明何时触发该技能"},
-        "instructions": {"type": "string", "description": "create 时的技能执行步骤（<= 2400 字）"},
-        "old_str": {"type": "string", "description": "patch 时要局部替换的原文本片段"},
-        "new_str": {"type": "string", "description": "patch 时的替换后新文本"},
+        "instructions": {"type": "string", "description": "新建或原地整段修订时的技能执行步骤（<= 2400 字）"},
+        "old_str": {"type": "string", "description": "局部替换时要匹配的原文本片段"},
+        "new_str": {"type": "string", "description": "局部替换后的新文本"},
         "trigger": {"type": "string", "description": "可选：触发关键词正则，用 | 分隔"},
-        "tools": {"type": "array", "items": {"type": "string"}, "description": "可选：关联常用工具名列表"},
+        "tools": {"type": "array", "items": {"type": "string"}, "description": "可选：关联常用工具名列表；修订时省略则原样保留既有工具"},
     },
     ["action"],
     "harness",
@@ -1883,31 +2521,50 @@ async def _manage_skill(args, ctx):
     if not res.get("ok"):
         return f"技能操作失败：{res.get('error') or '未知错误'}"
     act = res["action"]
+    if act in ("create", "patch", "archive", "restore") and ctx is not None and isinstance(getattr(ctx, "extra", None), dict):
+        ctx.extra["skills_mutated"] = True
     if act == "list":
         sks = res.get("skills") or []
         if not sks:
             return "当前没有技能。"
         lines = [f"技能列表（共 {len(sks)} 项）："]
         for s in sks:
+            tools_txt = f" · 关联工具={','.join(s.get('tools') or [])}" if s.get("tools") else ""
             lines.append(
-                f"- `{s['id']}` ({s['name']}) · 来源={s['origin']} · 状态={s['status']} · 使用={s['use_count']}次 · {s['chars']}/{protocol.SKILL_MAX_CHARS}字"
+                f"- `{s['id']}`（{s['name']}）· 状态={s['status']} · 使用={s['use_count']}次 · {s['chars']}/{protocol.SKILL_MAX_CHARS}字{tools_txt}"
             )
         return "\n".join(lines)
+    if act == "get":
+        sk = res.get("skill") or {}
+        tools_list = sk.get("tools") or []
+        tools_line = "、".join(tools_list) if tools_list else "无"
+        return (
+            f"技能详情：「{sk.get('name') or sk.get('id')}」（标识：{sk.get('id')}）\n"
+            f"简介：{sk.get('description') or '无'}\n"
+            f"触发条件：{sk.get('trigger') or '按需调用'}\n"
+            f"关联工具：{tools_line}\n"
+            f"状态：{sk.get('status')} · 字数：{sk.get('chars')}/{sk.get('limit')}\n"
+            f"正文：\n{sk.get('instructions') or ''}"
+        )
     if act == "create":
-        return f"已创建程序性技能 `{res['skill_id']}`（{res['chars']}/{res['limit']} 字），后续相关场景可通过 load_skill 按需调用。"
+        lbl = res.get("name") or res["skill_id"]
+        return f"已创建程序性技能「{lbl}」（{res['chars']}/{res['limit']} 字），后续遇到同类问题时将自动复用。"
     if act == "patch":
-        return f"已局部修补技能 `{res['skill_id']}`（{res['chars']}/{res['limit']} 字）。"
+        lbl = res.get("name") or res["skill_id"]
+        return f"已局部修补技能「{lbl}」（{res['chars']}/{res['limit']} 字，保留原有配置与关联工具）。"
     if act == "archive":
-        return f"已归档技能 `{res['skill_id']}`（停用且不再占目录预算，可随时 restore 恢复）。"
+        lbl = res.get("name") or res["skill_id"]
+        return f"已归档技能「{lbl}」（已暂存停用，后续可随时重新启用）。"
     if act == "restore":
-        return f"已恢复并重新激活技能 `{res['skill_id']}`。"
+        lbl = res.get("name") or res["skill_id"]
+        return f"已恢复并重新激活技能「{lbl}」。"
     return json.dumps(res, ensure_ascii=False)
 
 
 # =================================================================== 本地项目工作区工具（边做边教）
 @tool(
     "list_project_files",
-    "列出当前已关联本地项目中的目录与源码文件（自动过滤 .git / node_modules / __pycache__ / build 等噪声目录），用于先摸清项目结构再动手讲解或修改。",
+    "列出当前已关联外部本地项目中的目录与源码文件（仅限已开启项目模式的会话；代码练习工作区 practice/ 请改用 list_user_files）。",
     {
         "subdir": {"type": "string", "description": "可选：仅查看某个子目录，如 src 或 backend/app"},
         "query": {"type": "string", "description": "可选：按路径关键词过滤文件名"},
@@ -1918,12 +2575,17 @@ async def _manage_skill(args, ctx):
 )
 async def _list_project_files(args, ctx):
     from . import project_workspace
-    res = project_workspace.list_project_files(
-        subdir=str(args.get("subdir") or ""),
-        query=str(args.get("query") or ""),
-        max_files=int(args.get("max_files") or 120),
-        session_id=ctx.session_id,
-    )
+    try:
+        res = project_workspace.list_project_files(
+            subdir=str(args.get("subdir") or ""),
+            query=str(args.get("query") or ""),
+            max_files=int(args.get("max_files") or 120),
+            session_id=ctx.session_id,
+        )
+    except PermissionError as exc:
+        if "ERR_PROJECT_MODE_REQUIRED" in str(exc):
+            return "[权限拦截] ERR_PROJECT_MODE_REQUIRED — 当前非项目模式，禁止调用 `list_project_files`。若要查看代码练习工作区（practice/）或对话附件，请改用 `list_user_files`。"
+        raise
     proj = res["project"]
     stack_s = " / ".join(res.get("stack") or []) or "通用项目"
     lines = [
@@ -1966,7 +2628,7 @@ async def _search_project(args, ctx):
 
 @tool(
     "read_project_file",
-    "按行号范围读取当前已关联本地项目中的源码或配置文件（带行号），用于逐行阅读、定位 Bug 或边改边教。",
+    "按行号范围读取当前已关联外部本地项目中的源码（仅限已开启项目模式的会话；代码练习工作区 practice/ 文件或附件请改用 read_user_file）。",
     {
         "path": {"type": "string", "description": "项目内相对路径，如 src/main.c 或 backend/app/main.py"},
         "start_line": {"type": "integer", "description": "起始行号（从 1 开始），默认 1"},
@@ -1977,13 +2639,18 @@ async def _search_project(args, ctx):
 )
 async def _read_project_file(args, ctx):
     from . import project_workspace
-    info = project_workspace.read_project_file(
-        str(args.get("path") or ""),
-        start_line=int(args.get("start_line") or 1),
-        end_line=int(args["end_line"]) if args.get("end_line") else None,
-        with_line_numbers=True,
-        session_id=ctx.session_id,
-    )
+    try:
+        info = project_workspace.read_project_file(
+            str(args.get("path") or ""),
+            start_line=int(args.get("start_line") or 1),
+            end_line=int(args["end_line"]) if args.get("end_line") else None,
+            with_line_numbers=True,
+            session_id=ctx.session_id,
+        )
+    except PermissionError as exc:
+        if "ERR_PROJECT_MODE_REQUIRED" in str(exc):
+            return "[权限拦截] ERR_PROJECT_MODE_REQUIRED — 当前非项目模式，禁止调用 `read_project_file`。若要读取代码练习工作区（practice/）或对话附件，请改用 `read_user_file`；若用户已内联源码，请直接点评。"
+        raise
     n = ctx.add_source(f"{info['project']}/{info['path']}", info["content"][:700], "project", info["path"])
     return (
         f"[{n}] 项目文件：{info['path']}（项目：{info['project']} · 语言：{info['language']} · "

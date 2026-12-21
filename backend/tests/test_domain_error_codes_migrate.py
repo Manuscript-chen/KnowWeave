@@ -612,7 +612,7 @@ def test_slice8_providers_structured_english_errors(client):
     with pytest.raises(ProviderError) as ei_rr_ssrf:
         asyncio.run(registry.LLM(rr_ssrf, task="rerank", explicit_override=True).rerank("q", ["doc1"]))
     assert isinstance(ei_rr_ssrf.value, AppError)
-    assert ei_rr_ssrf.value.error_code == "ERR_PROVIDER_SSRF_METADATA"
+    assert ei_rr_ssrf.value.error_code == "ERR_SSRF_BLOCKED_IP"
     assert not cjk.search(str(ei_rr_ssrf.value))
 
     # Budget gate (per-model call limit)

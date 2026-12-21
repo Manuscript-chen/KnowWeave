@@ -1124,8 +1124,8 @@ async def get_pack_detail(pack_id: str) -> dict[str, Any]:
                     "concepts": q["concepts"][:4],
                 })
         elif item.get("local_path"):
-            pdir = _seed_packs_root() / item["local_path"]
-            if pdir.exists():
+            pdir = _resolve_under_seed_root(item["local_path"], expect_dir=True)
+            if pdir is not None:
                 files = sorted(
                     f for f in pdir.rglob("*")
                     if f.is_file() and f.suffix.lower() in (".md", ".markdown", ".txt", ".wiki", ".pdf", ".html")
@@ -2120,8 +2120,8 @@ def resolve_pack_asset(pack_id: str, rel_path: str) -> Path | None:
     item = _find_entry_sync(pack_id)
     if not item or item.get("delivery") != "builtin-seed" or not item.get("local_path"):
         return None
-    pack_dir = (_seed_packs_root() / item["local_path"]).resolve()
-    if not pack_dir.exists():
+    pack_dir = _resolve_under_seed_root(item["local_path"], expect_dir=True)
+    if pack_dir is None:
         return None
     clean = str(rel_path or "").replace("\\", "/").lstrip("/")
     if not clean or ".." in clean.split("/"):
@@ -2443,8 +2443,8 @@ def _load_material_items_for_pack(catalog_item: dict[str, Any] | None, target_kb
     elif catalog_item:
         pid = catalog_item["id"]
         if catalog_item.get("delivery") == "builtin-seed" and catalog_item.get("local_path"):
-            pdir = _seed_packs_root() / catalog_item["local_path"]
-            if pdir.exists():
+            pdir = _resolve_under_seed_root(catalog_item["local_path"], expect_dir=True)
+            if pdir is not None:
                 files = sorted(
                     f for f in pdir.rglob("*")
                     if f.is_file()

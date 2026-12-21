@@ -272,8 +272,27 @@ def test_learning_path():
     assert set(path) == {B["id"], C["id"], D["id"], E["id"]}
     assert path.index(E["id"]) < path.index(C["id"])
     assert g.learning_path(A["id"]) == [A["id"]]
-    # 环路也能返回
-    g.add_link(D["id"], B["id"], "prereq")
+    # 写入口硬拦截新 prereq 成环；同时直插历史脏环验证 learning_path 读端容错仍成立
+    with pytest.raises(ValueError) as cycle_exc:
+        g.add_link(D["id"], B["id"], "prereq")
+    assert getattr(cycle_exc.value, "error_code", None) == "ERR_GRAPH_PREREQ_CYCLE"
+    ts_leg = db.now()
+    db.insert(
+        "concept_links",
+        {
+            "id": db.new_id(),
+            "src": D["id"],
+            "dst": B["id"],
+            "type": "prereq",
+            "reason": "legacy_dirty_cycle",
+            "confirmed": 1,
+            "origin": "legacy",
+            "confidence": 0.5,
+            "valid_from": ts_leg,
+            "valid_to": None,
+            "created": ts_leg,
+        },
+    )
     p2 = g.learning_path(D["id"])
     assert p2[-1] == D["id"] and set(p2) == set(path)
     with pytest.raises(ValueError):

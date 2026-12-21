@@ -9,6 +9,19 @@ import { api, isMobileUnconfigured } from './api.js?v=84';
 
 export const DEFAULT_CODE_EXERCISES = [
   {
+    id: 'ex-scratch',
+    title: '自由代码草稿纸',
+    subject: '通用练习',
+    lang: 'python',
+    path: 'practice/scratch.py',
+    stem: '自由编写、运行并调试任意 Python / C / C++ / SQL / JavaScript 代码片段，完成后可直接点击「请 AI 审阅辅导」发送当前源码与运行结果。',
+    ioExample: '',
+    hint: '可随时在右上角切换编程语言或填写标准输入（stdin）运行测试；点击上方翻页按钮可切换内置算法/嵌入式/SQL 练习题。',
+    starterCode:
+      '# 在此自由编写练习代码，完成后可点击「请 AI 审阅辅导」直接发送源码与运行输出\n\ndef main():\n    print("ready")\n\nif __name__ == "__main__":\n    main()\n',
+    stdin: '',
+  },
+  {
     id: 'ex-graph-bfs',
     title: '图的广度优先遍历 (BFS)',
     subject: '数据结构',
@@ -290,12 +303,12 @@ export function detectInlineCodeCard(assistantText = '', userText = '', sessionT
     subject: '消息流随堂写码',
     lang,
     path: buildExercisePath(cleanTitle, lang, `inline_${lang}`),
-    stem: plainSummary || '点开后可直接改写代码并实跑验证，也可点击「请 AI 逐行批改」获取诊断反馈。',
+    stem: plainSummary || '点开后可直接改写代码并实跑验证，也可点击“请 AI 逐行批改”获取诊断反馈。',
     ioExample: '',
     hint:
       lang === 'javascript'
         ? 'JavaScript 可在浏览器隔离沙箱（sandbox iframe）内直接安全运行，无需连接电脑。'
-        : '电脑端或已配对连电脑的手机可直接安全运行；未连电脑时可切换 JS 隔离沙箱试跑或点「请 AI 逐行批改」。',
+        : '电脑端或已配对连电脑的手机可直接安全运行；未连电脑时可切换 JS 隔离沙箱试跑或点“请 AI 逐行批改”。',
     starterCode,
     stdin: '',
     isLightweightWeb: lang === 'javascript',

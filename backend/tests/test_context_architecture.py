@@ -179,10 +179,10 @@ def test_t1_to_t5_assembler_whitelist_contracts():
 
 
 def test_adapt_teaching_habit_cold_tool_guardrails_and_core_cap():
-    """验证 adapt_teaching_habit 冷工具：不破 ≤10 核心上限、保护 pinned 规则、遵守自动微调开关、限流与快照。"""
+    """验证 adapt_teaching_habit 冷工具：不破 ≤11 (<12) 核心上限、保护 pinned 规则、遵守自动微调开关、限流与快照。"""
     assert "adapt_teaching_habit" in protocol.COLD_TOOL_CATALOG
     core_bc = protocol.build_protocol_tool_specs("hybrid_bc", mode="chat", baseline_specs=tools.specs())
-    assert len(core_bc) <= 10
+    assert len(core_bc) <= 11
 
     # 预置一条被用户手动锁定的数学规则
     learner.update_profile({

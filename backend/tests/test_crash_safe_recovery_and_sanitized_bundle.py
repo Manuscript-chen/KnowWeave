@@ -686,12 +686,10 @@ def test_slice5_settings_diagnostics_ui_exports_zero_leak_zip_on_desktop_and_mob
                         page.wait_for_selector('#studioSubTabsHost [data-st-subtab="stack"]', state="visible", timeout=8000)
                         page.click('#studioSubTabsHost [data-st-subtab="stack"]')
                     else:
-                        # Mobile real user entry: open studio via direct nav or spiro dial -> system tab -> stack
+                        # Mobile real user entry: open Settings home list -> tap Diagnostics & Status row directly
                         page.goto(f"{base_url}/?view=studio&lang=zh-CN", wait_until="networkidle")
-                        page.wait_for_selector('#mobSettingsTabBar [data-mob-st-tab="system"]', state="visible", timeout=8000)
-                        page.click('#mobSettingsTabBar [data-mob-st-tab="system"]')
-                        page.wait_for_selector('[data-open-st-tab="stack"]', state="visible", timeout=8000)
-                        page.click('[data-open-st-tab="stack"]')
+                        page.wait_for_selector('#view-studio [data-open-st-tab="stack"]', state="visible", timeout=8000)
+                        page.click('#view-studio [data-open-st-tab="stack"]')
 
                     page.wait_for_selector("#kwDiagCrashBundleCard", state="visible", timeout=8000)
                     card_txt = page.locator("#kwDiagCrashBundleCard").inner_text()

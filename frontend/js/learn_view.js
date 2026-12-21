@@ -1,9 +1,9 @@
 /* 学习与题库中心：每日规划 / FSRS 3D 镜像翻转卡片 / 习题集导入+AI出题+经典题检索+SymPy判分 / 错题本 / 停车场 */
 import { api, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
-import { recordLocalCardReviewForSync, recordLocalPlanCompletionForSync } from './sync_manager.js?v=84';
+import { getSyncedBundle, recordLocalCardReviewForSync, recordLocalPlanCompletionForSync } from './sync_manager.js?v=84';
 import { getUiLang, t } from './i18n.js?v=84';
 import { ICONS } from './icons.js?v=84';
-import { esc, toast, openModal, enhanceSelects } from './ui.js?v=84';
+import { esc, toast, openModal, openPopover, enhanceSelects, CHEV_SVG, renderMobTopbarHTML } from './ui.js?v=84';
 import {
  renderMarkdown,
  renderInlineMath,
@@ -15,7 +15,17 @@ import {
  bindCodePrecheckEvents,
 } from './markdown.js?v=84';
 import { openGoalPlannerModal } from './onboarding_goals.js?v=84';
-import { getSyncedBundle } from './sync_manager.js?v=84';
+
+const NOTE_DRAFT_STYLES = [
+ { id: 'deep_logic', label: '深度逻辑推导', sub: '因果推演、算例与易混对比' },
+ { id: 'outline', label: '简明大纲', sub: '层级要点清单，快速复盘' },
+ { id: 'onepage', label: '一页纸速记', sub: '考前 30 秒高密度精华速查' },
+ { id: 'cornell', label: '康奈尔笔记', sub: '线索提问 × 推演笔记双栏表' },
+ { id: 'atomic', label: '原子卡片', sub: '多张独立可复用概念知识卡' },
+ { id: 'qa', label: '问答式', sub: '由浅入深的连续追问推演链' },
+ { id: 'textbook', label: '教科书式', sub: '严格定义、定理推导与例题' },
+ { id: 'vocab', label: '语言学习', sub: '双语语境例句与近义辨析表' },
+];
 
  export class LearnController {
  constructor(app) {
@@ -40,8 +50,8 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     const isDebt = u.event_type === 'wrong_debt';
     const stLbl = { new: '未开始', learning: '学习中', review: '待巩固', mastered: '已掌握' }[u.status] || u.status || '';
     const title = isDebt
-     ? `概念「${u.concept_name || ''}」掌握度已温和回调至 ${pct}%（${stLbl}）`
-     : `概念「${u.concept_name || ''}」错题债务已解除，恢复至 ${pct}%（${stLbl}）`;
+     ? `概念“${u.concept_name || ''}”掌握度已温和回调至 ${pct}%（${stLbl}）`
+     : `概念“${u.concept_name || ''}”错题债务已解除，恢复至 ${pct}%（${stLbl}）`;
     return `<div class="kw-grade-mastery-note ${isDebt ? 'is-debt' : 'is-cleared'}">
      <div><b>${esc(title)}</b></div>
      ${u.reason ? `<div class="tiny" style="margin-top:3px;line-height:1.5">${esc(u.reason)}</div>` : ''}
@@ -86,6 +96,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
  }
 
  async show(param = null) {
+  const mySeq = (this._showSeq = (this._showSeq || 0) + 1);
   if (param && typeof param === 'object') {
    if (param.tab) this.tab = param.tab;
    if (param.setId) {
@@ -108,6 +119,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     api.get('/api/learn/drafts?status=pending').catch(() => []),
    ]);
    this.offline = false;
+   if (mySeq !== this._showSeq) return;
    const localDrafts = this._loadLocalDrafts();
    this.data = {
     plan,
@@ -123,6 +135,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    };
   } catch {
    const bundle = await getSyncedBundle();
+   if (mySeq !== this._showSeq) return;
    const lrn = bundle?.learn || {};
    this.offline = true;
    this._offlineQuestions = lrn.questions || [];
@@ -140,6 +153,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     cardIdx: 0,
    };
   }
+  if (mySeq !== this._showSeq || !this.root?.isConnected) return;
   this.render();
   if (this.tab === 'practice') {
    const sets = this.data?.sets || [];
@@ -153,30 +167,38 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
  }
 
  render() {
+  const prevScrollTop = this._lastRenderedLearnTab === this.tab ? this.root.querySelector('.scroll-page')?.scrollTop || 0 : 0;
+  this._lastRenderedLearnTab = this.tab;
   const { plan, cards, wrong, sets, parking, goals, recs, drafts = [], cardIdx } = this.data;
   const activeGoals = (goals || []).filter((g) => g && g.active !== false);
   const curCard = cards[cardIdx];
+  const dueCardsRemain = Math.max(0, (cards || []).length - (cardIdx || 0));
 
   this.root.innerHTML = `
-   <div class="scroll-page kw-learn-page">
-    <div class="kw-page-topbar">
-     <div class="kw-page-topbar-left">
-      <span class="kw-page-title">${esc(t('learn.title'))}</span>
-      <div class="kw-underline-tabs" id="learnTabSeg" role="tablist">
-       <button type="button" class="kw-utab ${this.tab === 'practice' ? 'on' : ''}" data-t="practice">${esc(t('learn.tab_sets'))} <span class="kw-utab-cnt">${sets.length}</span></button>
-       <button type="button" class="kw-utab ${this.tab === 'overview' ? 'on' : ''}" data-t="overview">${esc(t('learn.tab_plan'))} ${cards.length ? `<span class="kw-utab-cnt">${cards.length}</span>` : ''}</button>
-       <button type="button" class="kw-utab ${this.tab === 'wrong' ? 'on' : ''}" data-t="wrong">${esc(t('learn.tab_wrong'))} ${wrong.length ? `<span class="kw-utab-cnt">${wrong.length}</span>` : ''}</button>
-       <button type="button" class="kw-utab ${this.tab === 'drafts' ? 'on' : ''}" data-t="drafts">${esc(t('learn.tab_drafts'))} ${drafts.length ? `<span class="kw-utab-cnt is-accent">${drafts.length}</span>` : ''}</button>
-       <button type="button" class="kw-utab" id="btnLearnOpenStore" data-t="store" title="打开资料商城浏览与一键下载开放题库、竞赛题和课程讲义">${esc(t('learn.tab_store'))}</button>
-      </div>
-     </div>
-     <div class="kw-page-topbar-right">
-      <button type="button" class="btn sm ghost" id="btnOpenUnifiedCodeDeck" aria-label="${esc(t('learn.code_deck'))}" title="${esc(t('learn.code_deck'))}">${ICONS.code}<span>${esc(t('learn.code_deck'))}</span></button>
-      <button type="button" class="btn sm ghost" id="btnImportMdQ">${esc(t('learn.import_q'))}</button>
-      <button type="button" class="btn sm ghost" id="btnLearnGoals">${esc(t('learn.goals'))}${activeGoals.length ? ` (${activeGoals.length})` : ''}</button>
+   ${renderMobTopbarHTML({
+    title: '练习与复习',
+    rightHTML: `<button type="button" class="icon-btn kw-mob-circle-btn" id="btnMobLearnMore" title="更多练习工具" aria-label="更多练习工具">${ICONS.more}</button>`,
+    extraClass: 'kw-learn-mob-topbar',
+   })}
+   <div class="kw-page-topbar">
+    <div class="kw-page-topbar-left" data-edge-fade="x">
+     <span class="kw-page-title hide-on-mobile">${esc(t('learn.title'))}</span>
+     <div class="kw-underline-tabs" id="learnTabSeg" role="tablist">
+      <button type="button" class="kw-utab ${this.tab === 'practice' ? 'on' : ''}" data-t="practice">${esc(t('learn.tab_sets'))} <span class="kw-utab-cnt">${sets.length}</span></button>
+      <button type="button" class="kw-utab ${this.tab === 'overview' ? 'on' : ''}" data-t="overview">${esc(t('learn.tab_plan'))} ${dueCardsRemain ? `<span class="kw-utab-cnt">${dueCardsRemain}</span>` : ''}</button>
+      <button type="button" class="kw-utab ${this.tab === 'wrong' ? 'on' : ''}" data-t="wrong">${esc(t('learn.tab_wrong'))} ${wrong.length ? `<span class="kw-utab-cnt">${wrong.length}</span>` : ''}</button>
+      <button type="button" class="kw-utab ${this.tab === 'drafts' ? 'on' : ''}" data-t="drafts">${esc(t('learn.tab_drafts'))} ${drafts.length ? `<span class="kw-utab-cnt is-accent">${drafts.length}</span>` : ''}</button>
+      <button type="button" class="kw-utab" id="btnLearnOpenStore" data-t="store" title="打开资料商城浏览与一键下载开放题库、竞赛题和课程讲义">${esc(t('learn.tab_store'))}</button>
      </div>
     </div>
+    <div class="kw-page-topbar-right hide-on-mobile">
+     <button type="button" class="btn sm ghost" id="btnOpenUnifiedCodeDeck" aria-label="${esc(t('learn.code_deck'))}" title="${esc(t('learn.code_deck'))}">${ICONS.code}<span>${esc(t('learn.code_deck'))}</span></button>
+     <button type="button" class="btn sm ghost" id="btnImportMdQ">${esc(t('learn.import_q'))}</button>
+     <button type="button" class="btn sm ghost" id="btnLearnGoals">${esc(t('learn.goals'))}${activeGoals.length ? ` (${activeGoals.length})` : ''}</button>
+    </div>
+   </div>
 
+   <div class="scroll-page kw-learn-page" data-edge-fade="y">
     <div class="page-wrap kw-learn-wrap">
      ${(() => {
       if (!drafts.length || this.tab === 'drafts') return '';
@@ -208,6 +230,10 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   `;
   enhanceSelects(this.root);
   this.bindEvents();
+  if (prevScrollTop > 0) {
+   const nextScroller = this.root.querySelector('.scroll-page');
+   if (nextScroller) nextScroller.scrollTop = prevScrollTop;
+  }
  }
 
  renderDraftsHTML(drafts = []) {
@@ -224,7 +250,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   const selectedInVisible = visible.filter((d) => this._selectedDraftIds.has(String(d.id)));
   const allVisChecked = visible.length > 0 && selectedInVisible.length === visible.length;
   const QTYPE_LBL = { choice: '单选', multi: '多选', judge: '判断', blank: '填空', numeric: '数值', short: '简答', proof: '证明', programming: '编程' };
-  const SRC_LBL = { chat_summary: '对话总结', chat_message: '单条回答', ai_review: 'AI 闪卡', ai_generate: 'AI 自动出题', classic_web: '经典题抽取', classic_recall: '经典题回忆', goal: '目标拆解', note: '笔记提取', graph: '知识网', graph_curator: 'AI 图谱整理', media: '网课伴学', pack: '学习包', tool_outline: '提纲工具' };
+  const SRC_LBL = { chat_summary: '对话总结', chat_message: '单条回答', ai_review: 'AI 闪卡', ai_generate: 'AI 自动出题', classic_web: '经典题抽取', classic_recall: '经典题回忆', goal: '目标拆解', note: '笔记提取', graph: '知识网', graph_curator: 'AI 图谱整理', media: '网课伴学', media_note: '网课笔记', media_quiz: '网课随堂题', pack: '学习包', tool_outline: '提纲工具' };
 
   return `
    <div class="card" style="padding:16px">
@@ -242,11 +268,11 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
            </label>
            ${
             selectedInVisible.length
-             ? `<button type="button" class="btn sm primary" id="btnDraftCommitSelected">✓ 批量批准 (${selectedInVisible.length})</button>
+             ? `<button type="button" class="btn sm primary" id="btnDraftCommitSelected">批量批准 (${selectedInVisible.length})</button>
                 <button type="button" class="btn sm ghost danger" id="btnDraftDiscardSelected">批量丢弃 (${selectedInVisible.length})</button>`
              : ''
            }
-           <button type="button" class="btn sm primary" id="btnDraftCommitAll">✓ 全部批准入库 (${drafts.length})</button>
+           <button type="button" class="btn sm primary" id="btnDraftCommitAll">全部批准入库 (${drafts.length})</button>
           </div>`
        : ''
      }
@@ -267,9 +293,15 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
            const idStr = String(d.id);
            const checked = this._selectedDraftIds.has(idStr);
            const srcTag = SRC_LBL[d.source_type] || d.source_type || '';
+           const cleanSrcRef = String(d.source_label || '').trim() || (/^media:ml_/i.test(String(d.source_ref || '')) ? '' : String(d.source_ref || '').slice(0, 22));
+           const srcDisplay = d.source_label
+            ? String(d.source_label)
+            : srcTag
+            ? `${srcTag}${cleanSrcRef ? ` · ${cleanSrcRef}` : ''}`
+            : cleanSrcRef;
            const srcBtn =
-            d.source_ref || srcTag
-             ? `<button type="button" class="chip" style="cursor:pointer" data-draft-src-type="${esc(d.source_type || '')}" data-draft-src-ref="${esc(d.source_ref || '')}">来源：${esc(srcTag ? `${srcTag}${d.source_ref ? ` · ${String(d.source_ref).slice(0, 22)}` : ''}` : String(d.source_ref).slice(0, 28))} →</button>`
+            d.source_ref || srcTag || d.source_label
+             ? `<button type="button" class="chip" style="cursor:pointer" data-draft-src-type="${esc(d.source_type || '')}" data-draft-src-ref="${esc(d.source_ref || '')}">来源：${esc(srcDisplay)} →</button>`
              : '';
 
            if (d.kind === 'graph_patch') {
@@ -307,7 +339,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
                ${srcBtn}
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
-               <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">✓ 批准并应用到图谱</button>
+               <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">批准并应用到图谱</button>
                <button type="button" class="btn sm ghost danger" data-draft-del="${esc(idStr)}">丢弃</button>
               </div>
              </div>
@@ -318,8 +350,14 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
 
            if (d.kind === 'note') {
             const rawStyle = String(pl.style_id || pl.style || 'deep_logic').replace(/^style:/, '');
+            const curStyleMeta = NOTE_DRAFT_STYLES.find((s) => s.id === rawStyle) || {
+             id: rawStyle,
+             label: pl.style_name || rawStyle,
+            };
+            const isDeep = rawStyle === 'deep_logic';
             const isOutline = rawStyle === 'outline';
-            const isDeep = !isOutline;
+            const isOnepage = rawStyle === 'onepage';
+            const isOtherStyle = !isDeep && !isOutline && !isOnepage;
             const bodyTxt = String(pl.body || '');
             const titleTxt = String(pl.title || d.title || '学习笔记');
             const folderTxt = String(pl.folder || pl.subject || '学习笔记');
@@ -328,7 +366,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                <input type="checkbox" data-draft-sel="${esc(idStr)}" ${checked ? 'checked' : ''} aria-label="选择此草稿">
                <span class="chip accent">笔记草稿</span>
-               <span class="chip ${isDeep ? 'ok' : ''}" data-draft-style-chip="${esc(idStr)}">${esc(isOutline ? '简明大纲 (outline)' : '深度逻辑推导 (deep_logic)')}</span>
+               <span class="chip ${isDeep ? 'ok' : ''}" data-draft-style-chip="${esc(idStr)}">${esc(`${curStyleMeta.label} (${rawStyle})`)}</span>
                ${Array.isArray(pl.cards) && pl.cards.length ? `<span class="chip">附带 ${pl.cards.length} 张随文闪卡</span>` : ''}
                ${srcBtn}
               </div>
@@ -336,10 +374,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
                <div class="seg kw-draft-style-seg" role="group" aria-label="切换笔记体裁">
                 <button type="button" class="${isDeep ? 'on' : ''}" data-draft-restyle="${esc(idStr)}" data-style="deep_logic">深度逻辑推导</button>
                 <button type="button" class="${isOutline ? 'on' : ''}" data-draft-restyle="${esc(idStr)}" data-style="outline">简明大纲</button>
+                <button type="button" class="${isOnepage ? 'on' : ''}" data-draft-restyle="${esc(idStr)}" data-style="onepage">一页纸速记</button>
                </div>
+               <button type="button" class="btn sm ghost ${isOtherStyle ? 'on' : ''}" data-draft-style-more="${esc(idStr)}" data-cur-style="${esc(rawStyle)}" title="选择康奈尔笔记、原子卡片、问答式等完整体裁"><span>${esc(isOtherStyle ? curStyleMeta.label : '更多体裁')}</span>${CHEV_SVG}</button>
                <button type="button" class="btn sm ghost" data-draft-save="${esc(idStr)}">保存修改</button>
                <button type="button" class="btn sm ghost" data-draft-modal="${esc(idStr)}">知识网关联</button>
-               <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">✓ 批准入库</button>
+               <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">批准入库</button>
                <button type="button" class="btn sm ghost danger" data-draft-del="${esc(idStr)}">丢弃</button>
               </div>
              </div>
@@ -377,7 +417,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
              </div>
              <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button type="button" class="btn sm ghost" data-draft-save="${esc(idStr)}">保存修改</button>
-              <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">✓ 批准入库</button>
+              <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">批准入库</button>
               <button type="button" class="btn sm ghost danger" data-draft-del="${esc(idStr)}">丢弃</button>
              </div>
             </div>
@@ -412,7 +452,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
       : `<div class="empty-state" style="padding:36px 16px">${
          drafts.length
           ? '当前分类下暂无待审草稿，切换上方分类可查看其他待审内容。'
-          : '草稿箱已经清空 ✓ 你在对话总结、单条回答转存、AI 闪卡提炼或 AI 出题中生成的内容，都会先暂存在这里等你审阅确认。'
+          : '草稿箱已经清空。你在对话总结、单条回答转存、AI 闪卡提炼或 AI 出题中生成的内容，都会先暂存在这里等你审阅确认。'
         }</div>`
     }
    </div>
@@ -425,14 +465,20 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   const draftsCnt = (this.data?.drafts || []).length;
   const doneCnt = Number(plan.progress?.done || 0);
   const totBlocks = Number(plan.progress?.total || (plan.blocks || []).length || 0);
+  const scheduledMins =
+   Number(plan.progress?.minutes_total ?? 0) ||
+   (plan.blocks || []).reduce((acc, b) => acc + Number(b?.minutes || 0), 0);
+  const budgetMins = Number(plan.total_minutes || 0);
+  const displayPlanMins = scheduledMins > 0 ? scheduledMins : budgetMins;
 
   return `
    <div class="kw-overview-cols">
     <div class="kw-overview-col">
      <div class="card">
       <div class="row-between" style="margin-bottom:10px;gap:8px;flex-wrap:wrap">
-       <div style="display:flex;align-items:center;gap:8px">
-        <b>今日编排计划 (${plan.total_minutes || 0} 分钟)</b>
+       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <b>今日编排计划 (${displayPlanMins} 分钟)</b>
+        ${budgetMins > 0 && scheduledMins > 0 && budgetMins !== scheduledMins ? `<span class="tiny">日预算 ${budgetMins} 分钟</span>` : ''}
         ${totBlocks ? `<span class="chip">${doneCnt}/${totBlocks} 已完成</span>` : ''}
        </div>
        <button type="button" class="btn sm ghost" id="btnRegenPlan">重新编排</button>
@@ -491,13 +537,13 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
      </div>
     </div>
 
-    <div class="kw-overview-col">
+    <div class="kw-overview-col kw-overview-col-flash">
      <div class="card">
       <div class="row-between" style="margin-bottom:12px;gap:8px;flex-wrap:wrap">
        <b>间隔复习记忆卡</b>
        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
         <button type="button" class="btn sm ghost" id="btnOverviewAiFlash">AI 提炼新闪卡</button>
-        <span class="chip ${totalCards ? 'warn' : 'ok'}">${totalCards ? `待复习 ${cardIdx + 1} / ${totalCards}` : '今日已清零'}</span>
+        <span class="chip ${curCard ? 'warn' : 'ok'}">${curCard ? `待复习 ${Math.min(cardIdx + 1, totalCards)} / ${totalCards}${curCard._requeued ? ' · 重练' : ''}` : '今日已清零'}</span>
        </div>
       </div>
       ${
@@ -515,11 +561,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
          </div>
         </div>
        </div>
-       <div style="display:flex;justify-content:center;gap:8px;margin-top:12px;flex-wrap:wrap">
+       <div style="display:flex;justify-content:center;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center">
         <button type="button" class="btn sm" data-rate="1">没想起来</button>
         <button type="button" class="btn sm" data-rate="2">有点吃力</button>
         <button type="button" class="btn sm primary" data-rate="3">记住了</button>
         <button type="button" class="btn sm" data-rate="4">很熟练</button>
+        <button type="button" class="btn sm ghost" data-card-tutor="1" data-card-front="${esc(curCard.front || '')}" data-card-back="${esc(curCard.back || '')}" title="结合这张记忆卡让 AI 用追问与反例带你彻底吃透">AI 带练 →</button>
        </div>
       `
         : `
@@ -611,7 +658,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
 
   return `
    <div class="kw-learn-workbench">
-    <aside class="kw-learn-sidebar">
+    <aside class="kw-learn-sidebar" data-edge-fade="y">
      <div class="kw-lside-section">
       <div class="kw-lside-hd">
        <span>${esc(t('learn.my_sets'))}</span>
@@ -619,7 +666,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
       </div>
       ${
        sets.length
-        ? `<div class="kw-lside-list">
+        ? `<div class="kw-lside-list" data-edge-fade="y">
             ${sets
              .map((s) => {
               const cnt = Number(s.question_count ?? s.count ?? 0);
@@ -643,12 +690,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
 
      ${
       banks.length
-       ? `<div class="kw-lside-section">
-           <div class="kw-lside-hd">
+       ? `<details class="kw-lside-section kw-lside-banks-fold" ${(window.innerWidth || 1280) > 860 ? 'open' : ''}>
+           <summary class="kw-lside-hd">
             <span>${esc(t('learn.official_banks'))}</span>
             ${notInstalledCount ? `<button type="button" class="kw-lside-link" id="btnInstallAllBanks">${esc(t('learn.install_all'))}</button>` : `<span class="kw-lside-cnt">${esc(t('learn.ready'))}</span>`}
-           </div>
-           <div class="kw-lside-list">
+           </summary>
+           <div class="kw-lside-list" data-edge-fade="y">
             ${banks
              .map(
               (b) => `<div class="kw-lside-bank" title="${esc(b.description || b.title)}">
@@ -666,7 +713,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
              .join('')}
            </div>
            <button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;margin-top:8px;justify-content:center">${ICONS.archive}<span>浏览资料商城（35+ 套题库与讲义）→</span></button>
-          </div>`
+          </details>`
        : `<div class="kw-lside-section">
            <button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;justify-content:center">${ICONS.archive}<span>浏览资料商城（35+ 套题库与讲义）→</span></button>
           </div>`
@@ -717,22 +764,51 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     ${
      wrong.length
       ? wrong
-        .map(
-         (w) => `<div style="padding:14px 0;border-bottom:1px solid var(--line)">
-         <div class="row-between">
-          <div style="display:flex;gap:6px;align-items:center">
-           <span class="chip err">${esc(w.cause || '还没标错因')}</span>
-           <span class="tiny mono">累计错 ${w.count || 1} 次 · 连对 ${w.streak || 0}/3</span>
+        .map((w) => {
+         let anaObj = {};
+         if (w.analysis && typeof w.analysis === 'object') {
+          anaObj = w.analysis;
+         } else if (typeof w.analysis === 'string' && w.analysis.trim().startsWith('{')) {
+          try {
+           anaObj = JSON.parse(w.analysis);
+          } catch {}
+         }
+         const diagReason = String(w.reason || anaObj.reason || anaObj.analysis || '').trim();
+         const lastGiven = String(w.last_given_text || w.last_given || anaObj.last_given_text || anaObj.last_given || '').trim();
+         const expText = String(w.expected_text || anaObj.expected_text || '').trim();
+         const stuReasoning = String(w.student_reasoning || anaObj.student_reasoning || '').trim();
+         const hasSavedDiag = Boolean(diagReason || lastGiven || stuReasoning);
+         return `<div class="kw-wrong-card-item">
+          <div class="row-between" style="gap:6px;flex-wrap:wrap">
+           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <span class="chip err">${esc(w.cause || '还没标错因')}</span>
+            <span class="tiny mono">累计错 ${w.count || 1} 次 · 连对 ${w.streak || 0}/3</span>
+           </div>
           </div>
-          <div style="display:flex;gap:6px">
-           <button type="button" class="btn sm" data-analyze-w="${w.question_id}">看看错在哪 + 练一题</button>
-           <button type="button" class="btn sm primary" data-redo-w="${w.question_id}">再做一遍</button>
+          <div class="prose" style="margin-top:8px">${renderMarkdown(w.question?.stem || w.stem || '')}</div>
+          ${
+           hasSavedDiag
+            ? `<div class="kw-wrong-diag-box">
+                ${
+                 lastGiven || expText || stuReasoning
+                  ? `<div class="kw-wrong-diag-meta">
+                      ${lastGiven ? `<span><b>上次作答：</b>${renderInlineMath(lastGiven)}</span>` : ''}
+                      ${expText ? `<span><b>标准答案：</b>${renderInlineMath(expText)}</span>` : ''}
+                      ${stuReasoning ? `<span><b>当时思路：</b>${esc(stuReasoning)}</span>` : ''}
+                     </div>`
+                  : ''
+                }
+                ${diagReason ? `<div><b>错因诊断：</b>${renderInlineMath(diagReason)}</div>` : ''}
+               </div>`
+            : `<div class="tiny" style="margin-top:6px;color:var(--ink-3)">暂无保存的错因说明，点击下方「看看错在哪 + 练一题」可生成针对性剖析。</div>`
+          }
+          <div class="kw-wrong-card-acts">
+           <button type="button" class="btn sm ghost" data-analyze-w="${w.question_id}">看看错在哪 + 练一题</button>
+           <button type="button" class="btn sm" data-redo-w="${w.question_id}">再做一遍</button>
           </div>
-         </div>
-         <div class="prose" style="margin-top:8px">${renderMarkdown(w.question?.stem || w.stem || '')}</div>
-         <div id="wana-${w.question_id}"></div>
-        </div>`
-        )
+          <div id="wana-${w.question_id}"></div>
+         </div>`;
+        })
         .join('')
       : `<div class="muted" style="padding:30px;text-align:center">${esc(t('learn.empty_wrong'))}</div>`
     }
@@ -744,9 +820,28 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
   const openGoals = () =>
    openGoalPlannerModal(this.app, async () => {
     await this.show();
-    await this.app.chat?.daily?.load(true);
+    await this.app.refreshDaily?.(true);
    });
   this.root.querySelector('#btnLearnGoals')?.addEventListener('click', openGoals);
+  this.root.querySelector('#btnMobLearnMore')?.addEventListener('click', (e) => {
+   openPopover(
+    e.currentTarget,
+    [
+     { value: 'store', icon: ICONS.archive, label: '浏览资料商城', sub: '下载开放题库、讲义与练习册' },
+     { value: 'import', icon: ICONS.plus, label: t('learn.import_q'), sub: '从 Markdown 或粘贴题目导入题库' },
+     { value: 'code', icon: ICONS.code, label: t('learn.code_deck'), sub: '打开代码练习运行与 AI 诊断面板' },
+     { value: 'goals', icon: ICONS.target, label: t('learn.goals'), sub: '制定或修改多任务学习目标' },
+    ],
+    null,
+    (act) => {
+     if (act === 'store') goFullStore(e);
+     else if (act === 'import') this.root.querySelector('#btnImportMdQ')?.click();
+     else if (act === 'code') this.root.querySelector('#btnOpenUnifiedCodeDeck')?.click();
+     else if (act === 'goals') openGoals();
+    },
+    { headerTitle: '练习工具', width: 256 }
+   );
+  });
   const goFullStore = (e) => {
    this.app.switchView?.('store', { fullView: true, tab: 'all', returnView: 'learn' }, e);
   };
@@ -766,6 +861,18 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     const sets = this.data?.sets || [];
     const pick = sets.find((s) => String(s.id) === String(this.activeSetId)) || sets.find((s) => Number(s.question_count ?? s.count ?? 0) > 0) || sets[0];
     if (pick?.id) this.loadSetQuestions(pick.id);
+   } else if (this.tab === 'wrong' && !this.offline) {
+    api.get('/api/learn/wrong')
+     .then((latestWrong) => {
+      if (!Array.isArray(latestWrong) || !this.data) return;
+      const prevSig = JSON.stringify((this.data.wrong || []).map((x) => [x.question_id, x.count, x.streak, x.cause, x.analysis]));
+      const nextSig = JSON.stringify(latestWrong.map((x) => [x.question_id, x.count, x.streak, x.cause, x.analysis]));
+      this.data.wrong = latestWrong;
+      const cntEl = this.root?.querySelector('#learnTabSeg [data-t="wrong"] .kw-utab-cnt');
+      if (cntEl) cntEl.textContent = String(latestWrong.length);
+      if (this.tab === 'wrong' && prevSig !== nextSig) this.render();
+     })
+     .catch(() => {});
    }
   });
 
@@ -878,70 +985,36 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    this.render();
   });
 
-  const commitAllDrafts = async () => {
-   let lastNoteDraft = null;
-   const renderedCards = Array.from(this.root.querySelectorAll('[data-draft-card]'));
-   for (const cardEl of renderedCards) {
-    const id = String(cardEl.dataset.draftCard || '');
-    if (!id || id.startsWith('ldr_')) continue;
-    const target = (this.data.drafts || []).find((x) => String(x.id) === id);
-    if (!target) continue;
-    const edits = collectDraftEdits(id, target);
-    if (target.kind === 'note') lastNoteDraft = { name: edits?.title || target.payload?.title || target.title };
-    if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
+  const commitAllDrafts = async (ev) => {
+   const triggerBtn = ev?.currentTarget || null;
+   const prevLabel = triggerBtn ? triggerBtn.textContent : '';
+   if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = '入库中…';
    }
-   if (!lastNoteDraft) {
-    const anyNote = (this.data.drafts || []).find((x) => x.kind === 'note');
-    if (anyNote) lastNoteDraft = { name: anyNote.payload?.title || anyNote.title };
-   }
-   await api.post('/api/learn/drafts/commit-all', {}).catch(() => {});
-   if (lastNoteDraft?.name) {
-    this.app?.graph?.queuePendingAchievement?.({ name: lastNoteDraft.name, kind: 'note' });
-   }
-   const local = this._loadLocalDrafts();
-   for (const d of local) {
-    if (d.kind === 'card') {
-     const edits = collectDraftEdits(d.id, d);
-     await api.post('/api/learn/cards', {
-      kind: 'concept',
-      ref_id: d.source_ref || 'draft',
-      front: edits?.payload?.front || d.payload?.front || d.title,
-      back: edits?.payload?.back || d.payload?.back || '（待补充）',
-     }).catch(() => {});
-    }
-   }
-   this._saveLocalDrafts([]);
-   this._selectedDraftIds.clear();
-   toast('已将全部待审草稿批准写入对应正式库', '✓');
-   await this.show();
-  };
-  this.root.querySelector('#btnCommitAllDraftsBanner')?.addEventListener('click', commitAllDrafts);
-  this.root.querySelector('#btnDraftCommitAll')?.addEventListener('click', commitAllDrafts);
-
-  this.root.querySelector('#btnDraftCommitSelected')?.addEventListener('click', async () => {
-   const ids = getVisibleSelectedIds();
-   if (!ids.length) return;
-   const serverIds = ids.filter((id) => !id.startsWith('ldr_'));
-   const localIds = new Set(ids.filter((id) => id.startsWith('ldr_')));
-   let lastNoteDraft = null;
-   for (const id of serverIds) {
-    const target = (this.data.drafts || []).find((x) => String(x.id) === id);
-    if (target) {
+   try {
+    let lastNoteDraft = null;
+    const renderedCards = Array.from(this.root.querySelectorAll('[data-draft-card]'));
+    for (const cardEl of renderedCards) {
+     const id = String(cardEl.dataset.draftCard || '');
+     if (!id || id.startsWith('ldr_')) continue;
+     const target = (this.data.drafts || []).find((x) => String(x.id) === id);
+     if (!target) continue;
      const edits = collectDraftEdits(id, target);
      if (target.kind === 'note') lastNoteDraft = { name: edits?.title || target.payload?.title || target.title };
      if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
     }
-   }
-   if (serverIds.length) {
-    await api.post('/api/learn/drafts/commit-all', { ids: serverIds });
+    if (!lastNoteDraft) {
+     const anyNote = (this.data.drafts || []).find((x) => x.kind === 'note');
+     if (anyNote) lastNoteDraft = { name: anyNote.payload?.title || anyNote.title };
+    }
+    await api.post('/api/learn/drafts/commit-all', {}).catch(() => {});
     if (lastNoteDraft?.name) {
      this.app?.graph?.queuePendingAchievement?.({ name: lastNoteDraft.name, kind: 'note' });
     }
-   }
-   if (localIds.size) {
-    const curLocal = this._loadLocalDrafts();
-    for (const d of curLocal) {
-     if (localIds.has(d.id) && d.kind === 'card') {
+    const local = this._loadLocalDrafts();
+    for (const d of local) {
+     if (d.kind === 'card') {
       const edits = collectDraftEdits(d.id, d);
       await api.post('/api/learn/cards', {
        kind: 'concept',
@@ -951,11 +1024,71 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
       }).catch(() => {});
      }
     }
-    this._saveLocalDrafts(curLocal.filter((d) => !localIds.has(d.id)));
+    this._saveLocalDrafts([]);
+    this._selectedDraftIds.clear();
+    window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+    toast('已将全部待审草稿批准写入对应正式库', '✓');
+    await this.show();
+   } finally {
+    if (triggerBtn && triggerBtn.isConnected) {
+     triggerBtn.disabled = false;
+     triggerBtn.textContent = prevLabel;
+    }
    }
-   ids.forEach((id) => this._selectedDraftIds.delete(id));
-   toast(`已批量批准 ${ids.length} 条草稿入库 ✓`, '✓');
-   await this.show();
+  };
+  this.root.querySelector('#btnCommitAllDraftsBanner')?.addEventListener('click', commitAllDrafts);
+  this.root.querySelector('#btnDraftCommitAll')?.addEventListener('click', commitAllDrafts);
+
+  this.root.querySelector('#btnDraftCommitSelected')?.addEventListener('click', async (ev) => {
+   const ids = getVisibleSelectedIds();
+   if (!ids.length) return;
+   const triggerBtn = ev.currentTarget;
+   const prevLabel = triggerBtn.textContent;
+   triggerBtn.disabled = true;
+   triggerBtn.textContent = '入库中…';
+   try {
+    const serverIds = ids.filter((id) => !id.startsWith('ldr_'));
+    const localIds = new Set(ids.filter((id) => id.startsWith('ldr_')));
+    let lastNoteDraft = null;
+    for (const id of serverIds) {
+     const target = (this.data.drafts || []).find((x) => String(x.id) === id);
+     if (target) {
+      const edits = collectDraftEdits(id, target);
+      if (target.kind === 'note') lastNoteDraft = { name: edits?.title || target.payload?.title || target.title };
+      if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
+     }
+    }
+    if (serverIds.length) {
+     await api.post('/api/learn/drafts/commit-all', { ids: serverIds });
+     if (lastNoteDraft?.name) {
+      this.app?.graph?.queuePendingAchievement?.({ name: lastNoteDraft.name, kind: 'note' });
+     }
+    }
+    if (localIds.size) {
+     const curLocal = this._loadLocalDrafts();
+     for (const d of curLocal) {
+      if (localIds.has(d.id) && d.kind === 'card') {
+       const edits = collectDraftEdits(d.id, d);
+       await api.post('/api/learn/cards', {
+        kind: 'concept',
+        ref_id: d.source_ref || 'draft',
+        front: edits?.payload?.front || d.payload?.front || d.title,
+        back: edits?.payload?.back || d.payload?.back || '（待补充）',
+       }).catch(() => {});
+      }
+     }
+     this._saveLocalDrafts(curLocal.filter((d) => !localIds.has(d.id)));
+    }
+    ids.forEach((id) => this._selectedDraftIds.delete(id));
+    window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+    toast(`已批量批准 ${ids.length} 条草稿入库`, '✓');
+    await this.show();
+   } finally {
+    if (triggerBtn.isConnected) {
+     triggerBtn.disabled = false;
+     triggerBtn.textContent = prevLabel;
+    }
+   }
   });
 
   this.root.querySelector('#btnDraftDiscardSelected')?.addEventListener('click', async () => {
@@ -970,33 +1103,51 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     this._saveLocalDrafts(this._loadLocalDrafts().filter((d) => !localIds.has(d.id)));
    }
    ids.forEach((id) => this._selectedDraftIds.delete(id));
+   window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
    toast(`已批量丢弃 ${ids.length} 条草稿`, '×');
    await this.show();
   });
 
-  this.root.querySelectorAll('[data-draft-restyle]').forEach((btn) => {
-   btn.onclick = async () => {
-    const id = btn.dataset.draftRestyle;
-    const style = btn.dataset.style || 'deep_logic';
-    btn.disabled = true;
-    try {
-     const target = (this.data.drafts || []).find((x) => String(x.id) === String(id));
-     if (target) {
-      const edits = collectDraftEdits(id, target);
-      if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
-     }
-     const updated = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/restyle`, { style });
-     const idx = (this.data.drafts || []).findIndex((x) => String(x.id) === String(id));
-     if (idx >= 0 && updated) this.data.drafts[idx] = updated;
-     toast(style === 'outline' ? '已切换为简明大纲体裁' : '已切换为深度逻辑推导体裁', '✓');
-     this.render();
-     requestAnimationFrame(() => {
-      this.root.querySelector(`[data-draft-card="${CSS.escape(String(id))}"]`)?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
-     });
-    } catch (err) {
-     toast(err?.message || '切换体裁失败', '✕');
-     btn.disabled = false;
+  const applyDraftRestyle = async (id, style, triggerBtn = null) => {
+   const cleanStyle = String(style || 'deep_logic').replace(/^style:/, '');
+   const styleMeta = NOTE_DRAFT_STYLES.find((s) => s.id === cleanStyle);
+   const styleLbl = styleMeta?.label || cleanStyle;
+   if (triggerBtn) triggerBtn.disabled = true;
+   try {
+    const target = (this.data.drafts || []).find((x) => String(x.id) === String(id));
+    if (target) {
+     const edits = collectDraftEdits(id, target);
+     if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
     }
+    const updated = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/restyle`, { style: cleanStyle });
+    const idx = (this.data.drafts || []).findIndex((x) => String(x.id) === String(id));
+    if (idx >= 0 && updated) this.data.drafts[idx] = updated;
+    toast(`已切换为 ${styleLbl} 体裁`, '✓');
+    this.render();
+    requestAnimationFrame(() => {
+     this.root.querySelector(`[data-draft-card="${CSS.escape(String(id))}"]`)?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+    });
+   } catch (err) {
+    toast(err?.message || '切换体裁失败', '✕');
+    if (triggerBtn) triggerBtn.disabled = false;
+   }
+  };
+
+  this.root.querySelectorAll('[data-draft-restyle]').forEach((btn) => {
+   btn.onclick = () => applyDraftRestyle(btn.dataset.draftRestyle, btn.dataset.style || 'deep_logic', btn);
+  });
+
+  this.root.querySelectorAll('[data-draft-style-more]').forEach((btn) => {
+   btn.onclick = () => {
+    const id = btn.dataset.draftStyleMore;
+    const curStyle = btn.dataset.curStyle || 'deep_logic';
+    openPopover(
+     btn,
+     NOTE_DRAFT_STYLES.map((s) => ({ value: s.id, label: s.label, sub: s.sub })),
+     curStyle,
+     (picked) => applyDraftRestyle(id, picked, btn),
+     { headerTitle: '选择笔记体裁', width: 256, compact: true }
+    );
    };
   });
 
@@ -1036,45 +1187,60 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
 
   this.root.querySelectorAll('[data-draft-commit]').forEach((btn) => {
    btn.onclick = async () => {
+    if (btn.disabled) return;
     const id = btn.dataset.draftCommit;
     const target = (this.data.drafts || []).find((x) => String(x.id) === String(id));
     if (!target) return;
-    const edits = collectDraftEdits(id, target);
-    if (String(id).startsWith('ldr_')) {
-     const rest = this._loadLocalDrafts().filter((x) => x.id !== id);
-     this._saveLocalDrafts(rest);
-     if (!this.offline && target.kind === 'card') {
-      await api.post('/api/learn/cards', {
-       kind: 'concept',
-       ref_id: target.source_ref || 'draft',
-       front: edits?.payload?.front || target.payload?.front || target.title,
-       back: edits?.payload?.back || target.payload?.back || '（待补充）',
-      }).catch(() => {});
-     }
-    } else {
-     if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
-     const committed = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/commit`, {});
-     if (target.kind === 'graph_patch') return null;
-   if (target.kind === 'note') {
-      const noteName = edits?.title || target.payload?.title || target.title || '';
-      const notePath = committed?.result?.path || committed?.path || '';
-      if (noteName || notePath) {
-       this.app?.graph?.queuePendingAchievement?.({ name: noteName, note_path: notePath, kind: 'note' });
+    const prevLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '入库中…';
+    try {
+     const edits = collectDraftEdits(id, target);
+     if (String(id).startsWith('ldr_')) {
+      const rest = this._loadLocalDrafts().filter((x) => x.id !== id);
+      this._saveLocalDrafts(rest);
+      if (!this.offline && target.kind === 'card') {
+       await api.post('/api/learn/cards', {
+        kind: 'concept',
+        ref_id: target.source_ref || 'draft',
+        front: edits?.payload?.front || target.payload?.front || target.title,
+        back: edits?.payload?.back || target.payload?.back || '（待补充）',
+       }).catch(() => {});
+      }
+     } else {
+      if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
+      const committed = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/commit`, {});
+      const notePath = committed?.result?.path || committed?.result?.note || committed?.path || committed?.note || '';
+      window.dispatchEvent(new CustomEvent('kw:draft-status-changed', {
+       detail: { id, status: 'accepted', notePath, title: edits?.title || target.payload?.title || target.title || '' },
+      }));
+      if (target.kind === 'note') {
+       const noteName = edits?.title || target.payload?.title || target.title || '';
+       if (noteName || notePath) {
+        this.app?.graph?.queuePendingAchievement?.({ name: noteName, note_path: notePath, kind: 'note' });
+       }
       }
      }
+     this._selectedDraftIds.delete(String(id));
+     window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+     toast(
+      target.kind === 'note'
+       ? '笔记草稿已批准写入正式笔记库'
+       : target.kind === 'card'
+        ? '复习闪卡已批准入库'
+        : target.kind === 'graph_patch'
+         ? '图谱整理提案已批准并应用到知识网'
+         : '练习题已批准入正式题库',
+      '✓'
+     );
+     await this.show();
+    } catch (e) {
+     toast(e?.message || '草稿入库失败', '✕');
+     if (btn.isConnected) {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+     }
     }
-    this._selectedDraftIds.delete(String(id));
-    toast(
-     target.kind === 'note'
-      ? '笔记草稿已批准写入正式笔记库 ✓'
-      : target.kind === 'card'
-       ? '复习闪卡已批准入库 ✓'
-       : target.kind === 'graph_patch'
-        ? '图谱整理提案已批准并应用到知识网 ✓'
-        : '练习题已批准入正式题库 ✓',
-     '✓'
-    );
-    await this.show();
    };
   });
 
@@ -1087,6 +1253,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
      await api.del(`/api/learn/drafts/${encodeURIComponent(id)}`).catch(() => {});
     }
     this._selectedDraftIds.delete(String(id));
+    window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
     toast('已丢弃该条草稿', '×');
     await this.show();
    };
@@ -1190,7 +1357,20 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
      toast(r?.offline_queued ? '复习进度已暂存本机，下次同步自动更新到电脑' : `复习进度已更新 · 下次复习 ${(r?.due || '').slice(0, 10)}`, '✓');
     }
     this.data.cardIdx++;
+    window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'learn_card' } }));
     this.render();
+   };
+  });
+
+  this.root.querySelectorAll('[data-card-tutor]').forEach((btn) => {
+   btn.onclick = (e) => {
+    const front = (btn.dataset.cardFront || '').trim();
+    const back = (btn.dataset.cardBack || '').trim();
+    const brief = front.replace(/\s+/g, ' ').slice(0, 20) || '到期记忆卡';
+    const prompt = `这张记忆卡我还没完全吃透，请用追问和直观反例带我理顺：\n- 问题：${front}\n${back ? `- 参考要点：${back.slice(0, 260)}` : ''}`;
+    this.app.switchView?.('chat', { homeMode: 'chat' }, e);
+    this.app.chat.createNewSession('tutor', prompt, `闪卡带练 · ${brief}`);
    };
   });
 
@@ -1368,8 +1548,9 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     const wItem = (this.data.wrong || []).find((x) => x.question_id === qid);
     const q = wItem?.question || {};
     const isChoice = Boolean(q.options?.length);
+    const isJudge = String(q.qtype || '').toLowerCase() === 'judge' && !isChoice;
     const rawRedoStem = q.stem || wItem?.stem || '';
-    const stemRes = isChoice
+    const stemRes = isChoice || isJudge
      ? { html: renderMarkdown(rawRedoStem), blankCount: 0 }
      : renderStemWithInlineBlanks(rawRedoStem, { qid: `redo-${qid}`, placeholder: '填空重做' });
     const redoCodeCtx = detectQuestionCodeContext({
@@ -1397,6 +1578,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
            })
            .join('')}</div>
            <textarea class="textarea qa-thought-inp" rows="2" id="redoThoughtInp" placeholder="写下你的解题思路或补充说明（选填）…"></textarea>`
+         : isJudge
+         ? `<div class="quiz-opts">
+             <button type="button" class="quiz-opt" data-redo-opt="正确"><span class="opt-key">✓</span><span style="flex:1">正确</span></button>
+             <button type="button" class="quiz-opt" data-redo-opt="错误"><span class="opt-key">×</span><span style="flex:1">错误</span></button>
+            </div>
+            <textarea class="textarea qa-thought-inp" rows="2" id="redoThoughtInp" placeholder="写下你的判断依据或反例（选填）…"></textarea>`
          : stemRes.blankCount === 0
          ? `<input class="input" id="redoAnsInp" placeholder="输入你的重做答案（支持数值或代数表达式如 1/3、2*x）">`
          : ''
@@ -1436,7 +1623,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
       mRoot.querySelector('#btnSubmitRedo').onclick = async () => {
        const thought = (mRoot.querySelector('#redoThoughtInp')?.value || '').trim();
        let ans = '';
-       if (isChoice) ans = picked || thought;
+       if (isChoice || isJudge) ans = picked || thought;
        else {
         const inps = Array.from(mRoot.querySelectorAll(`.inline-blank-inp[data-blank-for="redo-${qid}"]`));
         ans = inps.length
@@ -1447,7 +1634,7 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
         toast('请先填写答案或选择选项', '△');
         return;
        }
-       const res = await api.post('/api/learn/grade', { question_id: qid, answer: ans });
+       const res = await api.post('/api/learn/grade', { question_id: qid, answer: ans, reasoning: thought });
        const fb = mRoot.querySelector('#redoFbBox');
        fb.className = `qa-answer-box ${res.correct ? 'is-ok' : 'is-warn'}`;
        fb.innerHTML =
@@ -1460,9 +1647,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
          userAnswer: ans,
          userReasoning: thought,
          explanation: res.explanation || q.explanation || '',
+         wrongCause: res.correct ? '' : res.cause || '',
+         wrongReason: res.correct ? '' : res.cause_reason || res.reason || '',
         }) + this._renderConceptUpdatesHTML(res.concept_updates);
        window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
-       toast(res.correct ? '✓ 回答正确！连对进度 +1' : `✕ 仍需巩固（${res.cause || '再检查一下'}）`, res.correct ? '✓' : '△');
+       window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'learn_redo' } }));
+       toast(res.correct ? '回答正确，连对进度 +1' : `仍需巩固（${res.cause || '再检查一下'}）`, res.correct ? '✓' : '△');
        await this.show();
       };
      },
@@ -1523,6 +1713,8 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    hasTranslatableInSet &&
    translatableQs.every((q) => this._qShowTranslated.has(String(q.id)) && this._qTranslations.has(`${q.id}:${trTarget}`));
 
+  const prevArenaScroll = this._lastRenderedArenaSetId === String(setId) ? this.root.querySelector('.scroll-page')?.scrollTop || 0 : 0;
+  this._lastRenderedArenaSetId = String(setId);
   arena.innerHTML = `
    <div class="kw-arena-head" style="flex-wrap:wrap;gap:8px">
     <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
@@ -1552,11 +1744,12 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
        ? trRec.options
        : q.options || [];
      const isChoice = Boolean(displayOpts?.length);
+     const isJudge = String(q.qtype || '').toLowerCase() === 'judge' && !isChoice;
      const isProg = q.qtype === 'programming';
      const needsTrQ = this._needsTranslation(q.stem || '', trTarget);
      const isBusyTr = this._translatingQids.has(qidStr);
      const stemRes =
-      isChoice || isProg
+      isChoice || isJudge || isProg
        ? { html: renderMarkdown(displayStem).replace(/^<p>|<\/p>\s*$/g, ''), blankCount: 0 }
        : renderStemWithInlineBlanks(displayStem, { qid: q.id, placeholder: '填空作答' });
      const qCodeCtx = detectQuestionCodeContext({
@@ -1596,6 +1789,21 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
            <summary>记录推演草稿（选填）</summary>
            <textarea class="textarea qa-thought-inp" rows="2" id="qnote-${q.id}" placeholder="记录排除过程或关键推理步骤…"></textarea>
           </details>`
+        : isJudge
+        ? `<div class="quiz-opts" style="margin-bottom:8px">
+            <button type="button" class="quiz-opt" data-pick-q="${q.id}" data-pick-val="正确">
+             <span class="opt-key">✓</span>
+             <span style="flex:1">正确</span>
+            </button>
+            <button type="button" class="quiz-opt" data-pick-q="${q.id}" data-pick-val="错误">
+             <span class="opt-key">×</span>
+             <span style="flex:1">错误</span>
+            </button>
+           </div>
+           <details class="kw-q-thought-fold">
+            <summary>记录判断依据（选填）</summary>
+            <textarea class="textarea qa-thought-inp" rows="2" id="qnote-${q.id}" placeholder="写下你的判断理由或反例…"></textarea>
+           </details>`
         : stemRes.blankCount === 0
         ? `<div class="qa-inline-fallback">
            <input class="input" id="qans-${q.id}" placeholder="输入答案或代数表达式（如 1/3、2*x）">
@@ -1635,6 +1843,10 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    this._questionRenderLimit = (this._questionRenderLimit || 25) + 25;
    this.loadSetQuestions(setId);
   });
+  if (prevArenaScroll > 0) {
+   const scroller = this.root.querySelector('.scroll-page');
+   if (scroller) scroller.scrollTop = prevArenaScroll;
+  }
   arena.querySelector('#btnTranslatePack')?.addEventListener('click', async (ev) => {
    const btn = ev.currentTarget;
    if (allVisibleTranslated) {
@@ -1773,9 +1985,10 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
    const q = qMap[String(qid)] || {};
    const box = arena.querySelector(`[data-qbox="${qid}"]`);
    const isChoice = Boolean(q.options?.length);
+   const isJudge = String(q.qtype || '').toLowerCase() === 'judge' && !isChoice;
    let ans = '';
    let reasoning = '';
-   if (isChoice) {
+   if (isChoice || isJudge) {
     reasoning = (arena.querySelector(`#qnote-${qid}`)?.value || '').trim();
     ans = pickedChoice[qid] || reasoning;
    } else {
@@ -1788,13 +2001,24 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
     toast('请先填写答案或选择选项后再提交判分', '△');
     return;
    }
-   const res = await api.post('/api/learn/grade', { question_id: qid, answer: ans });
+   const res = await api.post('/api/learn/grade', { question_id: qid, answer: ans, reasoning });
    if (isChoice) {
     const expLetter = String(res.expected || q.answer || '').trim().toUpperCase();
     arena.querySelectorAll(`[data-pick-q="${qid}"]`).forEach((b) => {
      const val = b.dataset.pickVal;
      b.classList.remove('selected', 'correct', 'wrong');
      if (expLetter.includes(val)) b.classList.add('correct');
+     else if (val === pickedChoice[qid] && !res.correct) b.classList.add('wrong');
+    });
+   } else if (isJudge) {
+    const expRaw = String(res.expected || q.answer || '').trim().toLowerCase();
+    const expTrue = /^(?:正确|对|是|true|t|1|yes|✓|√)$/.test(expRaw);
+    const expFalse = /^(?:错误|错|否|false|f|0|no|×|✗)$/.test(expRaw);
+    const expVal = expTrue ? '正确' : expFalse ? '错误' : '';
+    arena.querySelectorAll(`[data-pick-q="${qid}"]`).forEach((b) => {
+     const val = b.dataset.pickVal;
+     b.classList.remove('selected', 'correct', 'wrong');
+     if (expVal && val === expVal) b.classList.add('correct');
      else if (val === pickedChoice[qid] && !res.correct) b.classList.add('wrong');
     });
    }
@@ -1810,8 +2034,21 @@ import { getSyncedBundle } from './sync_manager.js?v=84';
      userAnswer: ans,
      userReasoning: reasoning,
      explanation: res.explanation || q.explanation || '',
+     wrongCause: res.correct ? '' : res.cause || '',
+     wrongReason: res.correct ? '' : res.cause_reason || res.reason || '',
     }) + this._renderConceptUpdatesHTML(res.concept_updates);
    window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+   window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'learn_practice' } }));
+   if (!this.offline) {
+    api.get('/api/learn/wrong')
+     .then((latestWrong) => {
+      if (!Array.isArray(latestWrong)) return;
+      if (this.data) this.data.wrong = latestWrong;
+      const cntEl = this.root?.querySelector('#learnTabSeg [data-t="wrong"] .kw-utab-cnt');
+      if (cntEl) cntEl.textContent = String(latestWrong.length);
+     })
+     .catch(() => {});
+   }
   };
 
   arena.querySelectorAll('[data-submit-q]').forEach((btn) => {

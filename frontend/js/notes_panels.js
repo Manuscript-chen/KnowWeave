@@ -1,8 +1,9 @@
 /* 笔记库子模块：局部知识网叠览画布 / 批量目录整理弹窗 / 置顶归档移动重命名删除菜单 / [[双链]] 与 #标签 自动补全 */
 import { api, isMobileUnconfigured } from './api.js?v=84';
 import { getUiLang } from './i18n.js?v=84';
-import { esc, toast, openModal, openPopover } from './ui.js?v=84';
+import { esc, toast, openModal, openPopover, composeControllerMethods } from './ui.js?v=84';
 import { ICONS } from './icons.js?v=84';
+import { pruneRecentNoteItems } from './shortcuts.js?v=84';
 import { recordLocalDeletedNoteForSync } from './sync_manager.js?v=84';
 
 export function buildLineDiffComparison(draftText, diskText) {
@@ -456,6 +457,8 @@ class _NotesPanels {
        this.currentPath = '';
        this.currentNote = null;
       }
+      pruneRecentNoteItems({ removedPaths: [targetPath] });
+      window.dispatchEvent(new CustomEvent('kw:notes-changed'));
       await this.show(this.currentPath || null);
      } catch (err) {
       toast(err.message || '删除笔记失败', '✕');
@@ -495,6 +498,8 @@ class _NotesPanels {
       const res = await api.post('/api/notes/rename', { old: oldPath, new: nextPath });
       close();
       const targetAfter = res?.path || nextPath;
+      pruneRecentNoteItems({ pathMap: { [oldPath]: targetAfter } });
+      window.dispatchEvent(new CustomEvent('kw:notes-changed'));
       toast(`已重命名为 ${targetAfter}`, '✓');
       await this.show(this.currentPath === oldPath ? targetAfter : this.currentPath || targetAfter);
      } catch (err) {
@@ -720,7 +725,7 @@ class _NotesPanels {
       keepBtn: '保留我的窗口草稿',
       useDiskBtn: '改用磁盘新版',
       copyBtn: '把磁盘版另存为副本对比',
-      keptToast: '已保留你的窗口草稿，可继续编辑并随时点击「保存」写回硬盘',
+      keptToast: '已保留你的窗口草稿，可继续编辑并随时点击“保存”写回硬盘',
       usedToast: '已改用硬盘上的外部最新版本',
       copyToast: (p) => `已将硬盘新版另存为副本：${p}（窗口草稿已完整保留）`,
       copySuffix: '（外部副本）',
@@ -857,7 +862,5 @@ class _NotesPanels {
 }
 
 export function attachNotesPanels(proto) {
- for (const key of Object.getOwnPropertyNames(_NotesPanels.prototype)) {
-  if (key !== 'constructor') proto[key] = _NotesPanels.prototype[key];
- }
+ composeControllerMethods(proto, _NotesPanels, 'NotesPanels');
 }

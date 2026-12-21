@@ -50,6 +50,7 @@ class ReplayCaptureProvider(Provider):
                 tool_call_id=m.tool_call_id,
                 name=m.name,
                 images=list(m.images) if m.images else None,
+                wire_context=m.wire_context,
             )
             for m in req.messages
         ]

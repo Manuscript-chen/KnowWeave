@@ -696,10 +696,17 @@ def test_slice6_css_zindex_wcag_tokens_mobile_shell_and_a11y(live_browser):
     finally:
         ctx.close()
 
-    # 3) Mobile 390x844 EN check: vault-graph-overlay clearance + EN spiro petals fit cleanly without clipping
+    # 3) Mobile 390x844 EN check: default floating_ball=false hides ball, and when explicitly enabled via prefs,
+    #    vault-graph-overlay clearance + EN spiro petals fit cleanly without clipping
     mob_ctx = browser.new_context(viewport={"width": 390, "height": 844}, locale="en-US")
     mob_page = mob_ctx.new_page()
     try:
+        # Enable optional mobile floating ball via preferences API before verifying petal layout
+        pref_on = mob_page.request.put(
+            f"{base_url}/api/system/preferences",
+            data={"interaction": {"floating_ball": True}},
+        )
+        assert pref_on.ok, f"Failed enabling optional floating_ball pref: {pref_on.status}"
         mob_page.goto(f"{base_url}/?lang=en", wait_until="networkidle")
         mob_page.wait_for_selector("#spiroCoreHit", state="visible", timeout=10000)
         if mob_page.locator("#btnObSkip").is_visible():
@@ -738,6 +745,10 @@ def test_slice6_css_zindex_wcag_tokens_mobile_shell_and_a11y(live_browser):
             assert not p["clipped"], f"EN mobile petal label clipped: {p}"
             assert p["left"] >= 0 and p["right"] <= 390, f"EN mobile petal out of 390px viewport: {p}"
     finally:
+        mob_page.request.put(
+            f"{base_url}/api/system/preferences",
+            data={"interaction": {"floating_ball": False}},
+        )
         mob_ctx.close()
 
 

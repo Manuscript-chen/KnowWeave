@@ -577,8 +577,8 @@ namespace KnowWeaveLauncher
             {
                 string[] localCandidates = new[]
                 {
-                    Path.Combine(rootDir, @"backend\.venv\Scripts\python.exe"),
                     Path.Combine(rootDir, @"runtime\python\python.exe"),
+                    Path.Combine(rootDir, @"backend\.venv\Scripts\python.exe"),
                 };
                 foreach (string c in localCandidates)
                 {
@@ -658,6 +658,11 @@ namespace KnowWeaveLauncher
             }
 
             string bindHost = allowLan ? "0.0.0.0" : "127.0.0.1";
+            string bundledPy = Path.GetFullPath(Path.Combine(rootDir, @"runtime\python\python.exe"));
+            string venvPy = Path.GetFullPath(Path.Combine(rootDir, @"backend\.venv\Scripts\python.exe"));
+            bool isBundledPy = string.Equals(Path.GetFullPath(pyExe), bundledPy, StringComparison.OrdinalIgnoreCase);
+            bool isVenvPy = string.Equals(Path.GetFullPath(pyExe), venvPy, StringComparison.OrdinalIgnoreCase);
+
             jobHandle = NativeWin32.CreateKillOnCloseJob();
             var psi = new ProcessStartInfo
             {
@@ -674,6 +679,14 @@ namespace KnowWeaveLauncher
             };
             psi.EnvironmentVariables["PYTHONUTF8"] = "1";
             psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+            psi.EnvironmentVariables["KW_APP_ROOT"] = rootDir;
+            psi.EnvironmentVariables["KW_PYTHON_MODE"] = isBundledPy ? "bundled" : (isVenvPy ? "venv" : "system");
+            if (isBundledPy)
+            {
+                psi.EnvironmentVariables["PYTHONNOUSERSITE"] = "1";
+                if (psi.EnvironmentVariables.ContainsKey("PYTHONPATH")) psi.EnvironmentVariables.Remove("PYTHONPATH");
+                if (psi.EnvironmentVariables.ContainsKey("PYTHONHOME")) psi.EnvironmentVariables.Remove("PYTHONHOME");
+            }
             // 当应用安装于 Program Files 等受限只读目录时，自动将可写数据与笔记库定向到 %LOCALAPPDATA%\KnowWeave
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KW_DATA")) && !IsDirWritable(Path.Combine(backendDir, "data")))
             {
@@ -1200,11 +1213,208 @@ namespace KnowWeaveLauncher
                 }
             }
 
-            // 极淡底部分隔线，与页面自然衔接
-            using (var lp = new Pen(Color.FromArgb(_isDark ? 45 : 70, _lineColor), 1f))
+            // 顶栏与工作区底色画布融为一体，不绘生硬底部分隔横杠
+        }
+    }
+
+    /// <summary>
+    /// 书卷纸墨风启动载入视图：自绘双缓冲（抗锯齿轨道徽章 + 精准旋转进位环 + 阶段文案 + 细线游标进度条）。
+    /// 在 WebView2 导航完成后自动停表隐藏，零资源占用。
+    /// </summary>
+    internal sealed class KnowWeaveSplashPanel : Control
+    {
+        private Color _bg = Color.FromArgb(246, 242, 233);
+        private Color _ink = Color.FromArgb(35, 29, 23);
+        private Color _inkSub = Color.FromArgb(109, 97, 83);
+        private Color _line = Color.FromArgb(207, 195, 174);
+        private Color _accent = Color.FromArgb(154, 82, 30);
+        private bool _dark;
+        private bool _isError;
+        private string _title = "知络 KnowWeave";
+        private string _status = "正在启动本机知识引擎…";
+        private string _caption = "本地优先 · 离线可用";
+        private float _phase = 0f;
+        private readonly System.Windows.Forms.Timer _animTimer;
+
+        public KnowWeaveSplashPanel()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw,
+                true);
+            Dock = DockStyle.Fill;
+            _animTimer = new System.Windows.Forms.Timer { Interval = 28 };
+            _animTimer.Tick += (s, e) =>
             {
-                g.SmoothingMode = SmoothingMode.None;
-                g.DrawLine(lp, 0, Height - 1, Width, Height - 1);
+                if (!Visible || _isError) return;
+                _phase = (_phase + 0.032f) % 1f;
+                Invalidate();
+            };
+            _animTimer.Start();
+        }
+
+        public void ApplyPalette(Color bg, Color ink, Color line, bool dark)
+        {
+            _dark = dark;
+            _bg = bg;
+            _ink = dark ? Color.FromArgb(239, 233, 223) : Color.FromArgb(35, 29, 23);
+            _inkSub = ink;
+            _line = line;
+            _accent = dark ? Color.FromArgb(223, 160, 91) : Color.FromArgb(154, 82, 30);
+            BackColor = bg;
+            Invalidate();
+        }
+
+        public void SetStage(string status, bool isError = false)
+        {
+            _status = string.IsNullOrWhiteSpace(status) ? "正在载入工作台…" : status.Trim();
+            _isError = isError;
+            if (_isError) _animTimer.Stop();
+            Invalidate();
+        }
+
+        public void StopAndHide()
+        {
+            _animTimer.Stop();
+            Visible = false;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _animTimer != null)
+            {
+                _animTimer.Stop();
+                _animTimer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private static GraphicsPath CreateRoundedRect(RectangleF r, float radius)
+        {
+            float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+            var path = new GraphicsPath();
+            if (d <= 0.1f) { path.AddRectangle(r); return path; }
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            g.Clear(_bg);
+
+            float dpi = DeviceDpi / 96f;
+            float cx = Width / 2f;
+            float cy = Height / 2f - 18f * dpi;
+
+            // 1. 外圈精准旋转环 + 居中知络三轨圆徽
+            float ringR = 30f * dpi;
+            Color trackCol = _dark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(62, 110, 98, 82);
+            Color arcCol = _isError ? (_dark ? Color.FromArgb(248, 113, 113) : Color.FromArgb(176, 73, 63)) : _accent;
+            using (var trackPen = new Pen(trackCol, Math.Max(1.4f, 1.5f * dpi)))
+            {
+                g.DrawEllipse(trackPen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f);
+            }
+            if (!_isError)
+            {
+                using (var arcPen = new Pen(arcCol, Math.Max(1.8f, 1.9f * dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                {
+                    g.DrawArc(arcPen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f, _phase * 360f - 90f, 108f);
+                }
+            }
+
+            float boxSz = 40f * dpi;
+            var badgeRect = new RectangleF(cx - boxSz / 2f, cy - boxSz / 2f, boxSz, boxSz);
+            using (var badgePath = CreateRoundedRect(badgeRect, 10f * dpi))
+            using (var badgeFill = new SolidBrush(Color.FromArgb(18, 22, 38)))
+            using (var badgeBorder = new Pen(Color.FromArgb(45, 53, 82), Math.Max(1.1f, 1.2f * dpi)))
+            {
+                g.FillPath(badgeFill, badgePath);
+                g.DrawPath(badgeBorder, badgePath);
+            }
+
+            float orbR = 11.5f * dpi;
+            using (var orbPen = new Pen(Color.FromArgb(244, 246, 251), Math.Max(1.4f, 1.6f * dpi)))
+            {
+                var st = g.Save();
+                g.TranslateTransform(cx, cy);
+                for (int i = 0; i < 3; i++)
+                {
+                    g.DrawEllipse(orbPen, -orbR, -orbR * 0.44f, orbR * 2f, orbR * 0.88f);
+                    g.RotateTransform(60f);
+                }
+                g.Restore(st);
+            }
+            float coreR = 3.2f * dpi;
+            using (var coreBrush = new SolidBrush(Color.FromArgb(91, 108, 242)))
+            {
+                g.FillEllipse(coreBrush, cx - coreR, cy - coreR, coreR * 2f, coreR * 2f);
+            }
+            float dotR = 1.45f * dpi;
+            using (var dotBrush = new SolidBrush(Color.FromArgb(248, 250, 255)))
+            {
+                g.FillEllipse(dotBrush, cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
+            }
+
+            // 2. 产品标题与当前阶段文案
+            float titleY = cy + ringR + 18f * dpi;
+            using (var titleFont = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold))
+            using (var titleBrush = new SolidBrush(_ink))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
+            {
+                g.DrawString(_title, titleFont, titleBrush, new RectangleF(cx - 260f * dpi, titleY, 520f * dpi, 32f * dpi), sf);
+            }
+
+            float statusY = titleY + 30f * dpi;
+            using (var subFont = new Font("Microsoft YaHei UI", 9.75f, FontStyle.Regular))
+            using (var subBrush = new SolidBrush(_isError ? arcCol : _inkSub))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
+            {
+                g.DrawString(_status, subFont, subBrush, new RectangleF(cx - 280f * dpi, statusY, 560f * dpi, 48f * dpi), sf);
+            }
+
+            // 3. 扁平细线进度条（平滑游标往返，与前端 .kw-progress-track 同源）
+            float barW = 210f * dpi;
+            float barH = Math.Max(5f, 5.5f * dpi);
+            float barX = cx - barW / 2f;
+            float barY = statusY + (_isError ? 52f : 32f) * dpi;
+            var railRect = new RectangleF(barX, barY, barW, barH);
+            using (var railPath = CreateRoundedRect(railRect, barH / 2f))
+            using (var railFill = new SolidBrush(_dark ? Color.FromArgb(40, 34, 28) : Color.FromArgb(234, 227, 214)))
+            using (var railBorder = new Pen(_line, 1f))
+            {
+                g.FillPath(railFill, railPath);
+                if (!_isError)
+                {
+                    var clipPrev = g.Save();
+                    g.SetClip(railPath);
+                    float segW = barW * 0.36f;
+                    float segX = barX - segW + (barW + segW) * _phase;
+                    var segRect = new RectangleF(segX, barY, segW, barH);
+                    using (var segPath = CreateRoundedRect(segRect, barH / 2f))
+                    using (var segBrush = new SolidBrush(_accent))
+                    {
+                        g.FillPath(segBrush, segPath);
+                    }
+                    g.Restore(clipPrev);
+                }
+                g.DrawPath(railBorder, railPath);
+            }
+
+            // 4. 底部轻量特性说明
+            using (var capFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular))
+            using (var capBrush = new SolidBrush(Color.FromArgb(160, _inkSub)))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
+            {
+                g.DrawString(_caption, capFont, capBrush, new RectangleF(cx - 200f * dpi, barY + 16f * dpi, 400f * dpi, 24f * dpi), sf);
             }
         }
     }
@@ -1220,8 +1430,7 @@ namespace KnowWeaveLauncher
 
         private WindowStateStore _state;
         private KnowWeaveTitleBar _titleBar;
-        private Panel _loadingPanel;
-        private Label _loadingLabel;
+        private KnowWeaveSplashPanel _loadingPanel;
         private WebView2 _webView;
         private Process _ownedBackend;
         private IntPtr _jobHandle = IntPtr.Zero;
@@ -1254,9 +1463,9 @@ namespace KnowWeaveLauncher
 
             _state = WindowStateStore.Load(_stateFile);
             _isDark = string.Equals(_state.Theme, "dark", StringComparison.OrdinalIgnoreCase);
-            _currentBg = ParseColor(_state.BgHex, _isDark ? Color.FromArgb(18, 20, 27) : Color.FromArgb(237, 241, 250));
-            Color initInk = ParseColor(_state.InkHex, _isDark ? Color.FromArgb(186, 194, 212) : Color.FromArgb(60, 66, 87));
-            Color initLine = ParseColor(_state.LineHex, _isDark ? Color.FromArgb(38, 44, 58) : Color.FromArgb(220, 226, 240));
+            _currentBg = ParseColor(_state.BgHex, _isDark ? Color.FromArgb(21, 18, 15) : Color.FromArgb(246, 242, 233));
+            Color initInk = ParseColor(_state.InkHex, _isDark ? Color.FromArgb(194, 182, 166) : Color.FromArgb(95, 84, 71));
+            Color initLine = ParseColor(_state.LineHex, _isDark ? Color.FromArgb(43, 37, 31) : Color.FromArgb(226, 218, 203));
 
             Text = "知络 KnowWeave";
             FormBorderStyle = FormBorderStyle.Sizable;
@@ -1272,20 +1481,9 @@ namespace KnowWeaveLauncher
             _titleBar = new KnowWeaveTitleBar(this);
             _titleBar.ApplyPalette(_currentBg, initInk, initLine, _isDark);
 
-            _loadingPanel = new Panel
-            {
-                Dock = DockStyle.Fill,
-                BackColor = _currentBg,
-            };
-            _loadingLabel = new Label
-            {
-                Text = "知络 KnowWeave\n正在连接本机知识引擎…",
-                ForeColor = initInk,
-                Font = new Font("Microsoft YaHei UI", 10.5f),
-                TextAlign = ContentAlignment.MiddleCenter,
-                Dock = DockStyle.Fill,
-            };
-            _loadingPanel.Controls.Add(_loadingLabel);
+            _loadingPanel = new KnowWeaveSplashPanel();
+            _loadingPanel.ApplyPalette(_currentBg, initInk, initLine, _isDark);
+            _loadingPanel.SetStage("正在启动本机知识引擎…");
 
             _webView = new WebView2
             {
@@ -1476,7 +1674,7 @@ namespace KnowWeaveLauncher
 
                 if (!ok)
                 {
-                    _loadingLabel.Text = "启动失败\n" + (err ?? "无法连接本机后端服务");
+                    _loadingPanel.SetStage("启动失败：" + (err ?? "无法连接本机后端服务"), true);
                     ShellLog.Write("后端启动失败: " + err);
                     MessageBox.Show((err ?? "无法启动知络本地后端服务。") + "\n\n后端日志：" + ShellLog.BackendLogPath,
                         "知络 KnowWeave", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -1484,7 +1682,7 @@ namespace KnowWeaveLauncher
                     return;
                 }
 
-                _loadingLabel.Text = "知络 KnowWeave\n正在准备独立桌面窗口…";
+                _loadingPanel.SetStage("正在初始化安全桌面视窗…");
 
                 // 兼容 WebView2 常见 0x800700AA (ERROR_BUSY / 用户数据目录短暂被占或参数冲突)：
                 // 依次尝试：1) 标准目录+回环直连参数；2) 稍等后默认参数；3) 独立临时目录兜底，避免弹窗报错退出。
@@ -1569,6 +1767,7 @@ namespace KnowWeaveLauncher
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(
                     "window.__KW_DESKTOP_SHELL__ = true;");
 
+                _loadingPanel.SetStage("正在载入工作台…");
                 core.Navigate(_baseUrl + "/");
             }
             catch (Exception ex)
@@ -1670,7 +1869,20 @@ namespace KnowWeaveLauncher
             if (!_webView.Visible)
             {
                 _webView.Visible = true;
-                _loadingPanel.Visible = false;
+                _loadingPanel.StopAndHide();
+            }
+            if (e != null && e.IsSuccess && _webView != null && _webView.Source != null && IsLocalAppUri(_webView.Source.AbsoluteUri))
+            {
+                if (_titleBar != null && _titleBar.Visible)
+                {
+                    _titleBar.Visible = false;
+                    PerformLayout();
+                }
+            }
+            else if (_titleBar != null && !_titleBar.Visible)
+            {
+                _titleBar.Visible = true;
+                PerformLayout();
             }
         }
 
@@ -1716,15 +1928,14 @@ namespace KnowWeaveLauncher
                     string titleTxt = dict.ContainsKey("title") ? Convert.ToString(dict["title"]) : null;
 
                     bool dark = string.Equals(theme, "dark", StringComparison.OrdinalIgnoreCase);
-                    Color bg = ParseColor(bgHex, dark ? Color.FromArgb(18, 20, 27) : Color.FromArgb(237, 241, 250));
-                    Color ink = ParseColor(inkHex, dark ? Color.FromArgb(186, 194, 212) : Color.FromArgb(60, 66, 87));
-                    Color line = ParseColor(lineHex, dark ? Color.FromArgb(38, 44, 58) : Color.FromArgb(220, 226, 240));
+                    Color bg = ParseColor(bgHex, dark ? Color.FromArgb(21, 18, 15) : Color.FromArgb(246, 242, 233));
+                    Color ink = ParseColor(inkHex, dark ? Color.FromArgb(194, 182, 166) : Color.FromArgb(95, 84, 71));
+                    Color line = ParseColor(lineHex, dark ? Color.FromArgb(43, 37, 31) : Color.FromArgb(226, 218, 203));
 
                     _isDark = dark;
                     _currentBg = bg;
                     BackColor = bg;
-                    _loadingPanel.BackColor = bg;
-                    _loadingLabel.ForeColor = ink;
+                    _loadingPanel.ApplyPalette(bg, ink, line, dark);
                     if (_webView != null) _webView.DefaultBackgroundColor = bg;
                     _titleBar.ApplyPalette(bg, ink, line, dark, titleTxt);
 
@@ -1740,6 +1951,19 @@ namespace KnowWeaveLauncher
                     if (action == "minimize") WindowState = FormWindowState.Minimized;
                     else if (action == "maximize") WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
                     else if (action == "close") Close();
+                    else if (action == "drag")
+                    {
+                        NativeWin32.ReleaseCapture();
+                        NativeWin32.SendMessage(Handle, NativeWin32.WM_NCLBUTTONDOWN, new IntPtr(NativeWin32.HTCAPTION), IntPtr.Zero);
+                    }
+                    else if (action == "use_integrated_titlebar")
+                    {
+                        if (_titleBar != null && _webView != null && _webView.Visible && _titleBar.Visible)
+                        {
+                            _titleBar.Visible = false;
+                            PerformLayout();
+                        }
+                    }
                 }
             }
             catch { }

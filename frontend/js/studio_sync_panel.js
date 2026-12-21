@@ -1,6 +1,6 @@
 /* 工坊子模块：跨设备同步与配对面板（Wi-Fi 局域网配对 / 二维码扫码 / 账号同步 / 云端数据库 / 备份与冲突解决） */
 import { api, getApiBase, isNativeMobileShell, isMobileUnconfigured, isLoopbackUrl, discoverLanDevices, listTrustedLanPeers, isLanCircuitOpen } from './api.js?v=84';
-import { esc, toast, openModal, enhanceSelects, attachFluidSegSlider } from './ui.js?v=84';
+import { esc, toast, openModal, enhanceSelects, attachFluidSegSlider, composeControllerMethods } from './ui.js?v=84';
 import { renderMarkdown } from './markdown.js?v=84';
 import { openQrScannerModal } from './qr_scanner.js?v=84';
 import {
@@ -226,10 +226,18 @@ class _StudioSyncPanel {
       chat_sessions: (bundle.chat_sessions || []).length,
      }
    : status.counts || info?.counts || {};
-  const syncedProf = bundle?.user_preferences?.profile || bundle?.learn?.profile || null;
-  const syncedEduTag = syncedProf
-   ? [syncedProf.stage, syncedProf.grade, syncedProf.major].filter(Boolean).join(' · ')
-   : '';
+  const localAppProf = this.app?.userPrefs?.profile || null;
+  const syncedProf =
+   bundle?.user_preferences?.profile ||
+   bundle?.learn?.profile ||
+   prefs?.profile ||
+   localAppProf ||
+   null;
+  const syncedEduTag =
+   (syncedProf ? [syncedProf.stage, syncedProf.grade, syncedProf.major].filter(Boolean).join(' · ') : '') ||
+   this.app?.userEduLabel ||
+   '';
+  const syncedDailyMins = Number(syncedProf?.daily_minutes || this.app?.userDailyMinutes || 0);
 
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:14px;gap:10px;flex-wrap:wrap">
@@ -350,7 +358,7 @@ class _StudioSyncPanel {
               </div>
               ${
                liveLanBase && isLanCircuitOpen()
-                ? `<div class="tiny" style="padding:7px 10px;border-radius:9px;background:var(--bg-subtle);border:1px solid var(--line);color:var(--ink-2)">⚡ 当前处于实时连电脑模式且连接暂时中断，建议切回「按需传数据」彻底告别断连提示。</div>`
+                ? `<div class="tiny" style="padding:7px 10px;border-radius:9px;background:var(--bg-subtle);border:1px solid var(--line);color:var(--ink-2)">当前处于实时连电脑模式且连接暂时中断，建议切回“按需传数据”彻底告别断连提示。</div>`
                 : ''
               }
              </div>`
@@ -473,15 +481,15 @@ class _StudioSyncPanel {
           </span>
          </div>
          <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <span class="chip ok">白名单调参（外观/时长/切日）</span>
-          <span class="chip ok">防爆代码沙箱代跑</span>
-          <span class="chip mono">403 禁明文密钥/抹库/覆库/MCP/越界文件</span>
+          <span class="chip ok">白名单调参（外观、时长与切日）</span>
+          <span class="chip ok">隔离代码环境代跑</span>
+          <span class="chip mono">禁止读取密钥、清空或越权访问文件</span>
          </div>
          <div class="tiny" style="line-height:1.55">
           ${
            isMobView
-            ? '仅通过 AES-256-GCM 加密信封执行白名单偏好调节与隔离防爆沙箱教学代码检验，绝不接触电脑明文 API 密钥、整库覆盖或宿主机命令。'
-            : '离线双端做题、闪卡与行为事件自动无损取并集，手标掌握度按最新操作时间戳收敛，笔记并发修改自动留存同目录 .conflict 副本（零检索索引污染）；配对终端仅限白名单调参与防爆沙箱代跑，越权操作 100% 返回 403。'
+            ? '仅通过 AES-256-GCM 加密通道执行白名单偏好调节与隔离代码运行检验，绝不接触电脑明文 API 密钥、整库覆盖或系统命令。'
+            : '离线双端做题、闪卡与行为事件自动无损合并，手标掌握度按最新操作时间收敛，笔记并发修改自动保留同目录 .conflict 副本且不干扰搜索；配对终端仅限白名单调参与隔离代码代跑，越权请求均被拦截。'
           }
          </div>
          ${
@@ -545,7 +553,7 @@ class _StudioSyncPanel {
          <button type="button" class="card" data-jump-synced="prefs" style="padding:12px 14px;background:var(--bg-subtle);text-align:left;cursor:pointer">
           <div class="tiny">学段与专业设置</div>
           <b style="font-size:14px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(syncedEduTag || '未设置')}</b>
-          <div class="tiny" style="margin-top:2px">${syncedProf?.daily_minutes ? `每日 ${syncedProf.daily_minutes} 分钟` : '点击查看/修改 →'}</div>
+          <div class="tiny" style="margin-top:2px">${syncedDailyMins ? `每日 ${syncedDailyMins} 分钟` : '点击查看/修改 →'}</div>
          </button>
         </div>
         <div class="tiny" style="line-height:1.6">${
@@ -685,7 +693,7 @@ class _StudioSyncPanel {
        <div class="card">
         <b style="display:block;margin-bottom:10px">跨公网按需双向同步说明</b>
         <div style="display:grid;gap:8px;font-size:13px;color:var(--ink-2);line-height:1.6">
-         <div><b>不受局域网限制</b>：电脑和手机分别填入同一个云端地址与空间名，平时各自离线运行，需要时点一次「立即双向同步」即可在 4G/5G 下双向合并笔记、删除记录、闪卡复习、学习规则与对话。</div>
+         <div><b>不受局域网限制</b>：电脑和手机分别填入同一个云端地址与空间名，平时各自离线运行，需要时点一次“立即双向同步”即可在 4G/5G 下双向合并笔记、删除记录、闪卡复习、学习规则与对话。</div>
          <div><b>WebDAV（最省心）</b>：支持坚果云、Nextcloud、群晖 NAS，免建表直接读写 <code class="mono">&lt;空间名&gt;.kwdb.json</code>。</div>
          <div><b>Turso / Supabase</b>：支持免费云数据库，凭证仅保存在各设备本地加密存储。</div>
         </div>
@@ -938,11 +946,11 @@ class _StudioSyncPanel {
      { language: 'python', code: 'print("KnowWeave Remote Sandbox OK:", sum(range(1, 11)))', stdin: '' },
      { targetUrl: connectedLan }
     );
-    showRemoteOut(`${r?.ok ? '✓ 通过' : '✕ 失败'} (${r?.duration_ms ?? 0}ms): ${String(r?.stdout || r?.stderr || '').trim()}`);
-    toast(r?.ok ? '电脑防爆沙箱代跑通过' : '电脑防爆沙箱返回异常', r?.ok ? '✓' : '△', 3200);
+    showRemoteOut(`${r?.ok ? '运行通过' : '运行未通过'} (${r?.duration_ms ?? 0}ms): ${String(r?.stdout || r?.stderr || '').trim()}`);
+    toast(r?.ok ? '电脑代码运行环境代跑通过' : '电脑代码运行环境返回异常', r?.ok ? '✓' : '△', 3200);
    } catch (e) {
-    showRemoteOut(`✕ 拦截/失败: ${e?.message || '远控沙箱异常'}`);
-    toast(sanitizeNoLanIp(e?.message || '远程沙箱请求失败'), '✕', 3800);
+    showRemoteOut(`拦截或失败：${e?.message || '远程运行环境异常'}`);
+    toast(sanitizeNoLanIp(e?.message || '远程运行环境请求失败'), '✕', 3800);
    } finally {
     btn.disabled = false;
    }
@@ -990,7 +998,7 @@ class _StudioSyncPanel {
    if (!b) return;
    const next = setLanLinkPolicy(b.dataset.lanPolicy);
    await this.app.chat?.refreshMeta?.().catch(() => {});
-   toast(next === 'ondemand' ? '已切到「按需传数据」模式：平时纯本地运行，告别断连' : '已切到「实时直连」模式：可调用电脑端编译器与本地模型', '✓', 3200);
+   toast(next === 'ondemand' ? '已切到“按需传数据”模式：平时纯本地运行，告别断连' : '已切到“实时直连”模式：可调用电脑端编译器与本地模型', '✓', 3200);
    await this.renderSync(box);
   });
 
@@ -1001,7 +1009,7 @@ class _StudioSyncPanel {
     return;
    }
    setLocalDeviceName(val);
-   toast(`本机设备名已更新为「${val}」，下次同步自动更新到电脑`, '✓');
+   toast(`本机设备名已更新为“${val}”，下次同步自动更新到电脑`, '✓');
   });
 
   box.querySelectorAll('[data-revoke-dev-id]').forEach((revBtn) => {
@@ -1462,7 +1470,5 @@ class _StudioSyncPanel {
 }
 
 export function attachStudioSyncPanel(proto) {
- for (const key of Object.getOwnPropertyNames(_StudioSyncPanel.prototype)) {
-  if (key !== 'constructor') proto[key] = _StudioSyncPanel.prototype[key];
- }
+ composeControllerMethods(proto, _StudioSyncPanel, 'StudioSyncPanel');
 }

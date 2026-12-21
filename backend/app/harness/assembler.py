@@ -10,10 +10,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 from typing import Any
 
 from ..util import count_tokens, truncate_tokens
 from . import expression, prompts
+
+log = logging.getLogger("kw.harness.assembler")
 
 TEMPLATE_CONTRACTS: dict[str, dict[str, Any]] = {
     "T1": {
@@ -366,6 +369,17 @@ def build_scenario_prompt(
         if spec.template != "T5":
             static_parts.append(_EXPR_RULES_EN_ASSEMBLER)
         static_parts.append(f"## Factuality & Anti-Fabrication Boundary\n{en_anti}")
+    elif lang_code == "ja":
+        en_title, en_role, en_anti = _SCENARIO_SPECS_EN.get(spec.id, _SCENARIO_SPECS_EN["chat"])
+        static_parts = [
+            f"## シナリオ役割：{en_title}\n{en_role}\nすべての説明・見出し・要約・追問は自然な日本語で出力してください。",
+            lang_policy,
+        ]
+        if spec.template != "T5":
+            static_parts.append(
+                "表現原則：明快で自然な教師の語り口を用い、機械的な見出しや定型フレーズを避け、必要な専門用語は正確かつ簡潔に説明してください。"
+            )
+        static_parts.append(f"## 事実性・捏造防止境界\n{en_anti}")
     else:
         static_parts = [
             f"## 场景职责：{spec.title}\n{spec.role_prompt}",
@@ -389,7 +403,17 @@ def build_scenario_prompt(
                 lang=lang_code,
             )
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("Failed building learner slot in assembler", exc_info=True)
+
+    user_memory_md = ""
+    is_incognito = bool((session_settings or {}).get("incognito"))
+    if "memory" in allowed_slots and not is_incognito:
+        try:
+            from ..learn import profile_summary as _profile_summary
+
+            user_memory_md = _profile_summary.read_user_memory_md(max_chars=1800, only_if_user_edited=True)
+        except Exception:  # noqa: BLE001
+            log.debug("Failed reading user MEMORY.md in assembler", exc_info=True)
 
     dyn_blocks: list[str] = []
     slot_tokens: dict[str, int] = {}
@@ -398,6 +422,21 @@ def build_scenario_prompt(
     dyn_limit = max(600, spec.total_budget - spec.slot_budgets.get("task", 1200))
 
     for slot_name in ("learner", "memory", "logic_dag", "graph", "summary", "evidence"):
+        if slot_name == "memory" and user_memory_md:
+            # 用户亲手维护的 MEMORY.md 主档案仅注入动态层（绝不改静态前缀），优先级高于自动捕获碎片记忆
+            if lang_code == "en":
+                hdr = "Highest-priority learner-maintained study memory archive (MEMORY.md; takes precedence over auto-captured memories):"
+            elif lang_code == "ja":
+                hdr = "最優先・学習者自身が編集した学習記憶アーカイブ（MEMORY.md・自動抽出記憶より優先）："
+            else:
+                hdr = "最高优先级：学习者亲手维护的学习记忆档案（MEMORY.md，若与自动捕获记忆冲突请以本档案为准）："
+            umd_cap = min(max(spec.slot_budgets.get("memory", 600), 750), max(120, dyn_limit - used_dyn))
+            if umd_cap > 0:
+                umd_trimmed = truncate_tokens(f"{hdr}\n{user_memory_md}", umd_cap)
+                umd_toks = count_tokens(umd_trimmed)
+                used_dyn += umd_toks
+                slot_tokens["user_memory_archive"] = umd_toks
+                dyn_blocks.append(f"<user_memory_archive>\n{umd_trimmed}\n</user_memory_archive>")
         val = str(raw_slots.get(slot_name) or "").strip()
         if not val:
             continue

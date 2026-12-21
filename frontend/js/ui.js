@@ -2,6 +2,7 @@
 import { getApiBase, setApiBase, testBackendHealth, isNativeMobileShell, discoverLanBackend } from './api.js?v=84';
 import { getUiLang, translateUiString } from './i18n.js?v=84';
 import { ICONS } from './icons.js?v=84';
+import { computePopoverOrigin, isReducedMotion, overlayExitMs, scaledMs } from './motion.js?v=84';
 
 export const UI_SKINS = [
  {
@@ -171,7 +172,7 @@ export const MATH_META = {
   { value: 'chat', sym: '○', icon: ICONS.modeChat, label: '自由问答', sub: '日常提问、解题或跨学科探讨，自动结合你的学习记录' },
   { value: 'tutor', sym: '◎', icon: ICONS.modeTutor, label: '分步辅导', sub: '从已懂的基础循序渐进讲清，配互动图解与小测' },
   { value: 'feynman', sym: '⇄', icon: ICONS.modeFeynman, label: '我讲你问（自测）', sub: '由你用自己的话讲一遍，AI 帮你找出遗漏和漏洞' },
-  { value: 'quiz', sym: '✓', icon: ICONS.modeQuiz, label: '专项刷题', sub: '围绕目标知识点连续出题练习，答完立即看解析' },
+  { value: 'quiz', sym: '◇', icon: ICONS.modeQuiz, label: '专项刷题', sub: '围绕目标知识点连续出题练习，答完立即看解析' },
   { value: 'reading', sym: '□', icon: ICONS.modeReading, label: '资料伴读', sub: '对照你上传的讲义或教材逐段拆解并标明出处' },
  ],
  strictness: [
@@ -228,12 +229,37 @@ export function stripThinkingText(raw) {
  return s.trim();
 }
 
+export function renderMobTopbarHTML({
+ title = '',
+ subText = '',
+ titleId = '',
+ titleAttr = '',
+ rightHTML = '',
+ backAction = '',
+ backAriaLabel = '返回',
+ extraClass = '',
+} = {}) {
+ const leftBtn = backAction
+  ? `<button type="button" class="icon-btn kw-mob-circle-btn kw-mob-back-btn" data-mob-back="${esc(backAction)}" aria-label="${esc(translateUiString(backAriaLabel))}" title="${esc(translateUiString(backAriaLabel))}">${ICONS.arrowLeft}</button>`
+  : `<button type="button" class="icon-btn kw-mob-circle-btn kw-mob-menu-btn" data-open-mob-nav="1" aria-label="${esc(translateUiString('打开导航菜单'))}" title="${esc(translateUiString('打开导航菜单'))}">${ICONS.menu}</button>`;
+ const safeTitle = esc(translateUiString(title));
+ const safeSub = subText ? `<span class="kw-mob-topbar-sub">${esc(translateUiString(subText))}</span>` : '';
+ return `<header class="kw-mob-topbar ${extraClass}">
+  <div class="kw-mob-topbar-left">${leftBtn}</div>
+  <div class="kw-mob-topbar-mid">
+   <span class="kw-mob-topbar-title"${titleId ? ` id="${esc(titleId)}"` : ''}${titleAttr ? ` ${titleAttr}` : ''}>${safeTitle}</span>
+   ${safeSub}
+  </div>
+  <div class="kw-mob-topbar-right">${rightHTML || '<span class="kw-mob-topbar-spacer" aria-hidden="true"></span>'}</div>
+ </header>`;
+}
+
 export function symToIconHTML(sym) {
  const raw = String(sym ?? '').trim();
  if (!raw) return '';
  if (raw.startsWith('<svg')) return raw;
  const map = {
-  '✓': ICONS.check,
+  '✓': '<span class="kw-inline-dot is-ok" aria-hidden="true"></span>',
   '✕': ICONS.close,
   '×': ICONS.close,
   '△': ICONS.navLearn,
@@ -242,7 +268,7 @@ export function symToIconHTML(sym) {
   '⑂': ICONS.branch,
   '□': ICONS.navNotes,
   '○': ICONS.navGraph,
-  '◌': ICONS.skinClassic,
+  '◌': ICONS.loading,
   '◎': ICONS.modeTutor,
   '◈': ICONS.navHome,
   '◇': ICONS.modeChat,
@@ -336,18 +362,33 @@ export function playSoundCue(kind = 'tap') {
  }
 }
 
-export function toast(msg, sym = 'check', durationMs = 2800) {
+export function toast(msg, sym = 'check', durationMs = 2800, opts = {}) {
  const root = document.getElementById('toastRoot');
  if (!root) return;
  if (isSoundCueEnabled()) {
   const cueKind = sym === '✕' || sym === '!' || sym === '△' ? 'warn' : sym === 'check' || sym === '✓' ? 'success' : 'tap';
   playSoundCue(cueKind);
  }
- const icoHTML = sym === 'check' ? ICONS.check : symToIconHTML(sym) || ICONS.check;
+ // 桌面端单槽克制 Toast：新通知平滑替换旧通知，避免堆叠遮挡工作区
+ if ((window.innerWidth || 1280) > 860) {
+  root.querySelectorAll('.toast-item:not(.is-leaving)').forEach((prev) => {
+   prev.remove();
+  });
+ }
+ const rawSym = String(sym ?? 'check').trim();
+ const icoHTML =
+  rawSym === 'check' || rawSym === '✓' || rawSym === 'ok'
+   ? '<span class="toast-dot is-ok" aria-hidden="true"></span>'
+   : rawSym === '✕' || rawSym === '×' || rawSym === 'err'
+     ? '<span class="toast-dot is-err" aria-hidden="true"></span>'
+     : rawSym === '△' || rawSym === '!' || rawSym === '⚠' || rawSym === 'warn'
+       ? '<span class="toast-dot is-warn" aria-hidden="true"></span>'
+       : symToIconHTML(rawSym) || '<span class="toast-dot" aria-hidden="true"></span>';
+ const act = opts && opts.action && opts.action.label && typeof opts.action.onClick === 'function' ? opts.action : null;
  const el = document.createElement('div');
  el.className = 'toast-item';
  el.setAttribute('role', 'status');
- el.innerHTML = `<span class="toast-ico" style="display:inline-grid;place-items:center;color:var(--accent);flex:none">${icoHTML}</span><span class="toast-msg">${esc(translateUiString(msg))}</span>`;
+ el.innerHTML = `<span class="toast-ico" style="display:inline-grid;place-items:center;color:var(--accent);flex:none">${icoHTML}</span><span class="toast-msg">${esc(translateUiString(msg))}</span>${act ? `<button type="button" class="toast-action-btn">${esc(translateUiString(act.label))}</button>` : ''}`;
  root.appendChild(el);
 
  // 提示浮在内容上方，不挤开布局；悬停暂停倒计时，横滑或上滑超过 40px 即关闭
@@ -360,12 +401,18 @@ export function toast(msg, sym = 'check', durationMs = 2800) {
   gone = true;
   clearTimeout(timer);
   el.classList.add('is-leaving');
-  const reduceMo =
-   document.documentElement.dataset.motion === '0' || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
-  if (!reduceMo || dx || dy) el.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : 'translateY(-8px)';
+  const reduceMo = isReducedMotion();
+  if (!reduceMo || dx || dy) el.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : 'translateY(4px)';
   el.style.opacity = '0';
-  setTimeout(() => el.remove(), 200);
+  setTimeout(() => el.remove(), Math.max(100, overlayExitMs() + 20));
  };
+ if (act) {
+  el.querySelector('.toast-action-btn')?.addEventListener('click', (ev) => {
+   ev.stopPropagation();
+   dismiss();
+   try { act.onClick(); } catch {}
+  });
+ }
  const arm = () => {
   clearTimeout(timer);
   startedAt = performance.now();
@@ -418,15 +465,214 @@ export function toast(msg, sym = 'check', durationMs = 2800) {
  arm();
 }
 
+/** 锁宽原位瞬态确认：复制/保存等短动作在触发按钮原位确认 1.5s，零 1px 宽度跳动、不打扰 Toast。 */
+const _btnConfirmState = new WeakMap();
+export function flashButtonConfirm(btn, label = '已复制', { durationMs = 1500, icon = ICONS.check } = {}) {
+ if (!(btn instanceof HTMLElement)) return;
+ const prev = _btnConfirmState.get(btn);
+ if (prev) {
+  clearTimeout(prev.timer);
+ } else {
+  const rect = btn.getBoundingClientRect();
+  _btnConfirmState.set(btn, {
+   html: btn.innerHTML,
+   minWidth: btn.style.minWidth,
+   widthPx: rect.width > 0 ? Math.ceil(rect.width) : 0,
+   timer: 0,
+  });
+ }
+ const st = _btnConfirmState.get(btn);
+ if (st.widthPx > 0) btn.style.minWidth = `${st.widthPx}px`;
+ btn.classList.add('kw-btn-confirmed');
+ btn.innerHTML = `${icon || ''}<span>${esc(translateUiString(label))}</span>`;
+ st.timer = window.setTimeout(() => {
+  if (btn.isConnected) {
+   btn.innerHTML = st.html;
+   btn.style.minWidth = st.minWidth;
+   btn.classList.remove('kw-btn-confirmed');
+  }
+  _btnConfirmState.delete(btn);
+ }, Math.max(800, scaledMs(durationMs)));
+}
+
+/** 溢出感知 Tooltip：仅当单行省略文本真正被裁切时挂载 title，未截断文本保持零打扰。 */
+let _smartTruncBound = false;
+const _TRUNC_CANDIDATE_SELECTOR =
+ '.sess-title, .vault-tree-label, .kw-ms-title, .kw-trunc-auto, .kw-sb-nav .nav-btn > span, .pop-item .p-title-row > span:first-child';
+export function initSmartTruncTooltips() {
+ if (_smartTruncBound || typeof document === 'undefined') return;
+ _smartTruncBound = true;
+ document.addEventListener(
+  'pointerover',
+  (ev) => {
+   const el = ev.target instanceof Element ? ev.target.closest(_TRUNC_CANDIDATE_SELECTOR) : null;
+   if (!(el instanceof HTMLElement)) return;
+   if (el.hasAttribute('title') && el.dataset.kwAutoTitle !== '1') return;
+   const text = (el.textContent || '').trim();
+   if (!text) return;
+   const isOverflow = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 2;
+   if (isOverflow) {
+    el.setAttribute('title', text);
+    el.dataset.kwAutoTitle = '1';
+   } else if (el.dataset.kwAutoTitle === '1') {
+    el.removeAttribute('title');
+    delete el.dataset.kwAutoTitle;
+   }
+  },
+  { passive: true }
+ );
+}
+
+/** 统一滚动边缘动态渐隐观察器（覆盖全站 [data-edge-fade="x|y"] 与 .messages-scroll 顶边渐隐） */
+let _edgeFadeInitialized = false;
+export function initGlobalEdgeFades() {
+ if (_edgeFadeInitialized || typeof document === 'undefined') return;
+ _edgeFadeInitialized = true;
+
+ const boundFade = new WeakSet();
+ const boundMsg = new WeakSet();
+ const liveFade = new Set();
+ const liveMsg = new Set();
+
+ const updateFadeEl = (el) => {
+  if (!el || !el.isConnected) return;
+  const dir = el.dataset.edgeFade;
+  let start = false;
+  let end = false;
+  if (dir === 'x') {
+   const max = el.scrollWidth - el.clientWidth;
+   start = max > 3 && el.scrollLeft > 2;
+   end = max > 3 && el.scrollLeft < max - 2;
+  } else if (dir === 'y') {
+   const max = el.scrollHeight - el.clientHeight;
+   start = max > 4 && el.scrollTop > 2;
+   end = max > 4 && el.scrollTop < max - 2;
+  } else {
+   return;
+  }
+  const curStart = el.dataset.fadeStart === '1';
+  const curEnd = el.dataset.fadeEnd === '1';
+  if (start !== curStart) {
+   if (start) el.dataset.fadeStart = '1';
+   else delete el.dataset.fadeStart;
+  }
+  if (end !== curEnd) {
+   if (end) el.dataset.fadeEnd = '1';
+   else delete el.dataset.fadeEnd;
+  }
+ };
+
+ const updateMsgEl = (el) => {
+  if (!el || !el.isConnected) return;
+  const hasTop = el.scrollHeight - el.clientHeight > 4 && el.scrollTop > 2;
+  el.classList.toggle('has-scroll-top', hasTop);
+ };
+
+ const ro =
+  typeof ResizeObserver === 'function'
+   ? new ResizeObserver((entries) => {
+      for (const entry of entries) {
+       const t = entry.target;
+       if (t instanceof HTMLElement) {
+        if (t.dataset.edgeFade) updateFadeEl(t);
+        if (t.classList.contains('messages-scroll')) updateMsgEl(t);
+       }
+      }
+     })
+   : null;
+
+ const attachFadeEl = (el) => {
+  if (!(el instanceof HTMLElement) || !el.dataset.edgeFade) return;
+  if (!boundFade.has(el)) {
+   boundFade.add(el);
+   liveFade.add(el);
+   el.addEventListener('scroll', () => updateFadeEl(el), { passive: true });
+   if (el.dataset.edgeFade === 'x') {
+    el.addEventListener(
+     'wheel',
+     (ev) => {
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      const max = el.scrollWidth - el.clientWidth;
+      if (max <= 3) return;
+      if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+      const before = el.scrollLeft;
+      const next = Math.max(0, Math.min(max, before + ev.deltaY));
+      if (Math.abs(next - before) > 0.5) {
+       ev.preventDefault();
+       el.scrollLeft = next;
+       updateFadeEl(el);
+      }
+     },
+     { passive: false }
+    );
+   }
+   ro?.observe(el);
+  }
+  updateFadeEl(el);
+ };
+
+ const attachMsgEl = (el) => {
+  if (!(el instanceof HTMLElement)) return;
+  if (!boundMsg.has(el)) {
+   boundMsg.add(el);
+   liveMsg.add(el);
+   el.addEventListener('scroll', () => updateMsgEl(el), { passive: true });
+   ro?.observe(el);
+  }
+  updateMsgEl(el);
+ };
+
+ let scanRaf = 0;
+ const runScan = () => {
+  scanRaf = 0;
+  for (const el of liveFade) {
+   if (!el.isConnected) {
+    ro?.unobserve(el);
+    liveFade.delete(el);
+   } else {
+    updateFadeEl(el);
+   }
+  }
+  for (const el of liveMsg) {
+   if (!el.isConnected) {
+    ro?.unobserve(el);
+    liveMsg.delete(el);
+   } else {
+    updateMsgEl(el);
+   }
+  }
+  document.querySelectorAll('[data-edge-fade]').forEach(attachFadeEl);
+  document.querySelectorAll('.messages-scroll').forEach(attachMsgEl);
+ };
+
+ const scheduleScan = () => {
+  if (scanRaf) return;
+  scanRaf = requestAnimationFrame(runScan);
+ };
+
+ if (typeof MutationObserver === 'function' && document.body) {
+  const mo = new MutationObserver(scheduleScan);
+  mo.observe(document.body, { childList: true, subtree: true });
+ }
+ window.addEventListener('resize', scheduleScan, { passive: true });
+ scheduleScan();
+}
+
 /* ==================== 自定义浮动选择菜单（零原生 OS 下拉框） ==================== */
 let activePop = null;
 
-export function closePopover({ restoreFocus = false } = {}) {
+export function closePopover({ restoreFocus = false, immediate = false } = {}) {
  if (activePop) {
-  const btn = activePop.btn;
-  btn?.classList.remove('open', 'pop-open-up', 'pop-open-down');
-  activePop.el.remove();
+  const { el, btn } = activePop;
   activePop = null;
+  btn?.classList.remove('open', 'pop-open-up', 'pop-open-down');
+  if (immediate || !el?.isConnected) {
+   el?.remove?.();
+  } else {
+   el.classList.add('is-closing');
+   const dur = overlayExitMs();
+   window.setTimeout(() => el.remove(), Math.max(80, dur + 16));
+  }
   if (restoreFocus && btn && btn.isConnected) {
    try { btn.focus({ preventScroll: true }); } catch {}
   }
@@ -458,12 +704,21 @@ export function openPopover(
  pop.className = `popover${compact || isMob ? ' is-compact-pop' : ''}`;
  if (width > 0) pop.style.width = `${Math.min(width, innerWidth - 16)}px`;
  const selectedSet = new Set(Array.isArray(currentValue) ? currentValue : [currentValue]);
+ const rawEmptyText = options?.emptyText || '暂无可选项';
+ const normOptions = (Array.isArray(options) ? options : [])
+  .filter((opt) => opt && typeof opt === 'object')
+  .map((opt) => ({
+   ...opt,
+   value: opt.value ?? opt.v,
+   label: opt.label ?? opt.l ?? '',
+   sub: opt.sub ?? opt.d ?? '',
+  }));
 
  const renderItems = () => {
   const headHTML = headerTitle ? `<div class="pop-head">${esc(translateUiString(headerTitle))}</div>` : '';
   let lastGroup = '';
-  const listHTML = options.length
-   ? options
+  const listHTML = normOptions.length
+   ? normOptions
      .map((opt) => {
       const grpHdr =
        opt.group && opt.group !== lastGroup
@@ -479,11 +734,11 @@ export function openPopover(
         <div class="p-title-row"><span>${esc(translateUiString(opt.label))}</span>${opt.badge ? `<span class="pop-badge">${esc(translateUiString(opt.badge))}</span>` : ''}</div>
         ${opt.sub ? `<div class="p-sub">${esc(translateUiString(opt.sub))}</div>` : ''}
        </span>
-       <span class="p-check">${isAct ? ICONS.check : ''}</span>
+       <span class="p-check">${isAct ? '<span class="p-active-dot" aria-hidden="true"></span>' : ''}</span>
       </button>`;
      })
      .join('')
-   : `<div class="tiny" style="padding:12px 14px">${esc(translateUiString(options.emptyText || '暂无可选项'))}</div>`;
+   : `<div class="tiny" style="padding:12px 14px">${esc(translateUiString(rawEmptyText))}</div>`;
   const footHTML = footerAction
    ? `<div class="pop-foot"><button type="button" class="pop-foot-btn" id="popFootAct">${footerAction.icon || ''}<span>${esc(translateUiString(footerAction.label))}</span></button></div>`
    : '';
@@ -501,7 +756,7 @@ export function openPopover(
   const item = e.target.closest('.pop-item');
   if (!item) return;
   const rawVal = item.dataset.val;
-  const matched = options.find((o) => String(o.value) === rawVal);
+  const matched = normOptions.find((o) => String(o.value ?? '') === rawVal);
   if (!matched) return;
   if (multi) {
    if (selectedSet.has(matched.value)) selectedSet.delete(matched.value);
@@ -537,6 +792,7 @@ export function openPopover(
  let top = openUp ? Math.max(8, r.top - ph - 5) : Math.min(innerHeight - ph - 8, r.bottom + 5);
  pop.style.left = `${Math.round(left)}px`;
  pop.style.top = `${Math.round(top)}px`;
+ pop.style.transformOrigin = computePopoverOrigin(r, left, top, pw, ph, openUp);
 
  const actEl = pop.querySelector('.pop-item.active');
  if (actEl && listEl) {
@@ -585,6 +841,7 @@ export function openCustomPopover(
   const top = openUp ? Math.max(8, r.top - ph - 6) : Math.min(innerHeight - ph - 8, r.bottom + 6);
   pop.style.left = `${Math.round(left)}px`;
   pop.style.top = `${Math.round(top)}px`;
+  pop.style.transformOrigin = computePopoverOrigin(r, left, top, pw, ph, openUp);
  };
 
  activePop = { el: pop, btn: anchorBtn };
@@ -707,15 +964,66 @@ export function enhanceSelects(root = document) {
  });
 }
 
-/* ==================== 通用线性状态小圆圈 (Status Mark) ==================== */
+/* ==================== 通用线性状态小圆圈 (Status Mark) 与载入/下载/更新组件 ==================== */
 export function renderStatusMark(state = 'pending', label = '') {
  if (state === 'running') {
-  return `<span class="kw-sm is-running" title="${esc(label || '进行中')}" aria-label="${esc(label || '进行中')}"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" aria-hidden="true"><circle class="kw-sm-track" cx="9" cy="9" r="6.75" stroke-width="1.35"></circle><circle class="kw-sm-arc" cx="9" cy="9" r="6.75" stroke-width="1.4" stroke-linecap="round"></circle></svg></span>`;
+  return `<span class="kw-sm is-running" title="${esc(label || '进行中')}" aria-label="${esc(label || '进行中')}"><svg class="kw-sm-svg" viewBox="0 0 18 18" fill="none" stroke="currentColor" aria-hidden="true"><circle class="kw-sm-track" cx="9" cy="9" r="6.75" stroke-width="1.35"></circle><circle class="kw-sm-arc" cx="9" cy="9" r="6.75" stroke-width="1.4" stroke-linecap="round" pathLength="100"></circle></svg></span>`;
  }
  if (state === 'done') {
-  return `<span class="kw-sm is-done" title="${esc(label || '已完成')}" aria-label="${esc(label || '已完成')}"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" aria-hidden="true"><circle class="kw-sm-ring" cx="9" cy="9" r="6.75" stroke-width="1.35"></circle><path class="kw-sm-check" d="M5.7 9.2l2.2 2.2 4.4-4.6" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"></path></svg></span>`;
+  return `<span class="kw-sm is-done" title="${esc(label || '已完成')}" aria-label="${esc(label || '已完成')}"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" aria-hidden="true"><circle class="kw-sm-ring" cx="9" cy="9" r="6.75" stroke-width="1.35"></circle><circle class="kw-sm-core" cx="9" cy="9" r="3" fill="currentColor"></circle></svg></span>`;
  }
  return `<span class="kw-sm is-pending" title="${esc(label || '待开始')}" aria-label="${esc(label || '待开始')}"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" aria-hidden="true"><circle class="kw-sm-dash" cx="9" cy="9" r="6.75" stroke-width="1.3" stroke-dasharray="2.4 2.4"></circle></svg></span>`;
+}
+
+export function renderSpinnerHTML(size = 'md', label = '') {
+ const szCls = size === 'sm' ? ' is-sm' : size === 'lg' ? ' is-lg' : '';
+ return `<span class="kw-spinner${szCls}" role="status" aria-label="${esc(label || '载入中')}"><svg class="kw-spinner-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle class="kw-spinner-track" cx="10" cy="10" r="7.5" stroke-width="1.75"></circle><circle class="kw-spinner-arc" cx="10" cy="10" r="7.5" stroke-width="1.85" stroke-linecap="round" pathLength="100"></circle></svg></span>`;
+}
+
+export function renderLoadingInlineHTML(text = '正在载入…') {
+ return `<span class="kw-loading-inline kw-delayed-loading">${renderSpinnerHTML('sm', text)}<span>${esc(text)}</span></span>`;
+}
+
+export function renderLoadingCardHTML({ title = '正在载入…', detail = '', showRail = true, showSkeleton = false } = {}) {
+ const skel = showSkeleton
+  ? `<div class="kw-skeleton-grid kw-delayed-loading" aria-hidden="true">${Array.from({ length: 3 })
+     .map(
+      () => `<div class="kw-skeleton-card"><div class="kw-skel-line is-short"></div><div class="kw-skel-line is-title"></div><div class="kw-skel-line"></div></div>`
+     )
+     .join('')}</div>`
+  : '';
+ return `<div class="kw-loading-card kw-delayed-loading" role="status" aria-live="polite">
+  ${renderSpinnerHTML('lg', title)}
+  <div class="kw-loading-title">${esc(title)}</div>
+  ${detail ? `<div class="kw-loading-sub">${esc(detail)}</div>` : ''}
+  ${showRail ? `<div class="kw-loading-rail"><div class="kw-progress-track is-sm is-indeterminate"><div class="kw-progress-fill"></div></div></div>` : ''}
+ </div>${skel}`;
+}
+
+export function renderTransferBarHTML({ label = '正在下载…', detail = '', pct = null, tone = 'accent' } = {}) {
+ const hasPct = pct !== null && pct !== undefined && Number.isFinite(Number(pct));
+ const clamped = hasPct ? Math.max(0, Math.min(100, Math.round(Number(pct)))) : 0;
+ const toneCls = tone === 'ok' ? ' is-ok' : tone === 'warn' ? ' is-warn' : '';
+ return `<div class="kw-transfer-bar" role="status" aria-live="polite">
+  <div class="kw-transfer-head">
+   <span class="kw-transfer-head-left">${renderSpinnerHTML('sm', label)}<span>${esc(label)}</span></span>
+   ${hasPct ? `<span class="kw-transfer-pct">${clamped}%</span>` : detail ? `<span class="tiny">${esc(detail)}</span>` : ''}
+  </div>
+  <div class="kw-progress-track is-sm ${hasPct ? '' : 'is-indeterminate'}"><div class="kw-progress-fill${toneCls}"${hasPct ? ` style="width:${clamped}%"` : ''}></div></div>
+ </div>`;
+}
+
+export function dismissBootVeil() {
+ if (typeof document === 'undefined') return;
+ const veil = document.getElementById('kwBootVeil');
+ if (!veil || veil.dataset.dismissed === '1') return;
+ veil.dataset.dismissed = '1';
+ veil.classList.add('is-done');
+ if (isReducedMotion()) {
+  veil.classList.add('hidden');
+ } else {
+  setTimeout(() => veil.classList.add('hidden'), scaledMs(200));
+ }
 }
 
 /* ==================== 统一浮层/模态栈（Focus Trap、LIFO Esc 逐层关闭、焦点归还与卡片 FLIP 过渡） ==================== */
@@ -878,7 +1186,8 @@ export function closeAllModals() {
  }
  const root = document.getElementById('modalRoot');
  if (root && !root.classList.contains('hidden')) {
-  root.classList.add('hidden');
+  root.className = 'modal-backdrop hidden';
+  root.style.cssText = '';
   root.innerHTML = '';
  }
 }
@@ -892,21 +1201,39 @@ export function dismissFloatingPopovers() {
  document.querySelectorAll('.kw-note-ac-menu').forEach((el) => el.classList.add('hidden'));
 }
 
-export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount, onClose = null, originEl = null }) {
+export function openModal({
+ title,
+ bodyHTML,
+ footHTML = '',
+ width = 920,
+ onMount,
+ onClose = null,
+ onBeforeClose = null,
+ originEl = null,
+ backdropClass = '',
+ boxClass = '',
+ hideHeader = false,
+ ariaLabel = '',
+ closeDurationMs = null,
+}) {
  dismissFloatingPopovers();
  _ensureOverlayKeyListener();
  const seq = ++_modalSeq;
  const baseRoot = document.getElementById('modalRoot');
  const useBaseRoot = Boolean(baseRoot && !_modalInstances.some((inst) => inst.isBaseRoot));
+ const extraBackdropClasses = String(backdropClass || '').split(/\s+/).filter(Boolean);
+ const extraBoxClasses = String(boxClass || '').split(/\s+/).filter(Boolean);
  let host;
  if (useBaseRoot) {
   clearTimeout(_rootFinishTimer);
   _rootFinishTimer = 0;
   host = baseRoot;
-  host.classList.remove('hidden');
+  host.className = 'modal-backdrop';
+  host.style.cssText = '';
+  if (extraBackdropClasses.length) host.classList.add(...extraBackdropClasses);
  } else {
   host = document.createElement('div');
-  host.className = 'modal-backdrop kw-modal-stack-layer';
+  host.className = `modal-backdrop kw-modal-stack-layer${extraBackdropClasses.length ? ` ${extraBackdropClasses.join(' ')}` : ''}`;
   const depth = _modalInstances.length;
   host.dataset.modalDepth = String(depth);
   const rootCs = getComputedStyle(document.documentElement);
@@ -919,24 +1246,29 @@ export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount
 
  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
  const fromRect = originEl && typeof originEl.getBoundingClientRect === 'function' ? originEl.getBoundingClientRect() : null;
- const reduced =
-  Number(document.documentElement.dataset.motion ?? 2) === 0 ||
-  window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+ const reduced = isReducedMotion();
  const safeTitle = String(translateUiString(title) ?? '')
   .replace(/&(?!amp;|lt;|gt;|quot;|#39;)/g, '&amp;')
   .replace(/</g, '&lt;')
   .replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;');
+ const safeAriaLabel = esc(translateUiString(ariaLabel || title || '对话框'));
  const titleId = useBaseRoot ? 'modalTitleText' : `modalTitleText_${seq}`;
  const closeBtnId = useBaseRoot ? 'modalCloseBtn' : `modalCloseBtn_${seq}`;
- host.innerHTML = `<div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="${titleId}" tabindex="-1" style="width:min(${width}px, 95vw)">
-  <div class="modal-head">
+ const boxCls = `modal-box${extraBoxClasses.length ? ` ${extraBoxClasses.join(' ')}` : ''}`;
+ const ariaAttr = hideHeader ? `aria-label="${safeAriaLabel}"` : `aria-labelledby="${titleId}"`;
+ host.innerHTML = `<div class="${boxCls}" role="dialog" aria-modal="true" ${ariaAttr} tabindex="-1" style="width:min(${width}px, 95vw)">
+  ${
+   hideHeader
+    ? ''
+    : `<div class="modal-head">
    <div id="${titleId}" style="font-weight:600;font-size:15.5px">${safeTitle}</div>
    <button type="button" class="icon-btn modal-close-btn" id="${closeBtnId}" title="${esc(translateUiString('关闭 (Esc)'))}" aria-label="${esc(translateUiString('关闭 (Esc)'))}">
     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
    </button>
-  </div>
-  <div class="modal-body">${bodyHTML}</div>
+  </div>`
+  }
+  <div class="modal-body" data-edge-fade="y">${bodyHTML}</div>
   ${footHTML ? `<div class="modal-foot">${footHTML}</div>` : ''}
  </div>`;
  const box = host.querySelector('.modal-box');
@@ -962,7 +1294,7 @@ export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount
  let closing = false;
  let popLayer = null;
  const instance = { seq, isBaseRoot: useBaseRoot, host, close: null };
- const close = ({ restoreFocus = true, skipAnim = false } = {}) => {
+ const close = ({ restoreFocus = true, skipAnim = false, reason = 'dismiss' } = {}) => {
   if (closing) return;
   closing = true;
   const idx = _modalInstances.indexOf(instance);
@@ -971,9 +1303,6 @@ export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount
   const popNow = popLayer;
   popLayer = null;
   popNow?.({ restore: false });
-  try {
-   onClose?.();
-  } catch {}
   closePopover();
   const restoreIfNoNewerModal = () => {
    if (!restoreFocus || !prevFocus || !prevFocus.isConnected) return;
@@ -991,9 +1320,13 @@ export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount
    finished = true;
    clearTimeout(closeTimer);
    if (useBaseRoot && _rootFinishTimer === closeTimer) _rootFinishTimer = 0;
+   try {
+    onClose?.({ reason });
+   } catch {}
    if (useBaseRoot) {
     if (host.dataset.modalSeq === String(seq)) {
-     host.classList.add('hidden');
+     host.className = 'modal-backdrop hidden';
+     host.style.cssText = '';
      host.innerHTML = '';
     }
    } else {
@@ -1001,28 +1334,22 @@ export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount
    }
    restoreIfNoNewerModal();
   };
-  const liveOriginRect =
-   !skipAnim && originEl && originEl.isConnected && typeof originEl.getBoundingClientRect === 'function'
-    ? originEl.getBoundingClientRect()
-    : null;
-  if (box && liveOriginRect && liveOriginRect.width > 20 && !reduced) {
-   const curRect = box.getBoundingClientRect();
-   const dx = liveOriginRect.left + liveOriginRect.width / 2 - (curRect.left + curRect.width / 2);
-   const dy = liveOriginRect.top + liveOriginRect.height / 2 - (curRect.top + curRect.height / 2);
-   const sx = Math.max(0.45, Math.min(1.05, liveOriginRect.width / Math.max(1, curRect.width)));
-   const sy = Math.max(0.45, Math.min(1.05, liveOriginRect.height / Math.max(1, curRect.height)));
-   const anim = box.animate(
-    [
-     { transform: 'translate(0, 0) scale(1, 1)', opacity: 1 },
-     { transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`, opacity: 0 },
-    ],
-    { duration: 220, easing: 'cubic-bezier(0.65, 0, 0.35, 1)', fill: 'forwards' }
-   );
-   anim.onfinish = finish;
-   closeTimer = setTimeout(finish, 260);
-   if (useBaseRoot) _rootFinishTimer = closeTimer;
-  } else {
+  if (skipAnim) {
    finish();
+  } else {
+   let customDur = null;
+   try {
+    customDur = onBeforeClose?.({ host, box, reason }) ?? null;
+   } catch {}
+   // 浮层关闭默认走 100ms 干脆纯淡出，允许组件提供自定义收起时长（如搜索舱原位收起）
+   host.classList.add('is-closing');
+   const resolvedDur = Number.isFinite(Number(customDur))
+    ? Number(customDur)
+    : Number.isFinite(Number(closeDurationMs))
+      ? Number(closeDurationMs)
+      : overlayExitMs();
+   closeTimer = setTimeout(finish, Math.max(80, resolvedDur + 16));
+   if (useBaseRoot) _rootFinishTimer = closeTimer;
   }
  };
  instance.close = close;
@@ -1030,19 +1357,20 @@ export function openModal({ title, bodyHTML, footHTML = '', width = 920, onMount
  popLayer = pushOverlayLayer({
   id: `modal_${seq}`,
   element: box || host,
-  onClose: () => close(),
+  onClose: () => close({ reason: 'escape' }),
   trapFocus: true,
   restoreFocus: true,
   prevFocus,
   isModal: true,
  });
 
- host.querySelector('.modal-close-btn').onclick = () => close();
+ const closeBtnEl = host.querySelector('.modal-close-btn');
+ if (closeBtnEl) closeBtnEl.onclick = () => close({ reason: 'button' });
  host.onclick = (e) => {
-  if (e.target === host) close();
+  if (e.target === host) close({ reason: 'backdrop' });
  };
  enhanceSelects(host);
- onMount?.(host, () => close());
+ onMount?.(host, (opts) => close(opts || {}));
  enhanceSelects(host);
  requestAnimationFrame(() => {
   if (!closing && box && box.isConnected && !box.contains(document.activeElement)) {
@@ -1067,10 +1395,32 @@ export function mountEpicycleSpinner(canvas) {
 
  const step = (now) => {
   if (!canvas.isConnected) return;
+  const reduced =
+   document.documentElement.dataset.motion === '0' ||
+   Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
   const cs = getComputedStyle(document.documentElement);
   const ink = cs.getPropertyValue('--ink-3').trim() || '#888';
   const acc = cs.getPropertyValue('--accent').trim() || '#9A521E';
   ctx.clearRect(0, 0, 32, 32);
+  if (reduced) {
+   const ang = ((now || 0) * 0.0044) % (Math.PI * 2);
+   ctx.beginPath();
+   ctx.arc(16, 16, 9, 0, Math.PI * 2);
+   ctx.strokeStyle = ink;
+   ctx.globalAlpha = 0.28;
+   ctx.lineWidth = 1.3;
+   ctx.stroke();
+   ctx.beginPath();
+   ctx.arc(16, 16, 9, ang - Math.PI / 2, ang + Math.PI * 0.45);
+   ctx.strokeStyle = acc;
+   ctx.globalAlpha = 0.95;
+   ctx.lineWidth = 1.7;
+   ctx.lineCap = 'round';
+   ctx.stroke();
+   ctx.globalAlpha = 1;
+   requestAnimationFrame(step);
+   return;
+  }
   const t = now * 0.0038;
   let x = 16, y = 16;
   for (const [r, f] of terms) {
@@ -1311,7 +1661,7 @@ export function openServerConfigModal(onConnected) {
     btn.disabled = false;
     if (hit && hit.ok) {
      setApiBase(hit.url);
-     box.innerHTML = `<span style="color:var(--ok)">✓ ${isMob ? `连上电脑 ${esc(hit.serverName || '知络电脑')} 了` : `本机局域网配对通道正常（${esc(hit.serverName || '知络电脑端')}）`} · 延迟 ${hit.latencyMs} ms</span>`;
+     box.innerHTML = `<span style="color:var(--ok)">${isMob ? `已连上电脑 ${esc(hit.serverName || '知络电脑')}` : `本机局域网配对通道正常（${esc(hit.serverName || '知络电脑端')}）`} · 延迟 ${hit.latencyMs} ms</span>`;
      toast(isMob ? `连上电脑 ${hit.serverName || ''} 了` : `本机无线配对通道就绪 ${hit.serverName || ''}`, '✓');
      close();
      onConnected?.();
@@ -1341,9 +1691,9 @@ export function openServerConfigModal(onConnected) {
     box.innerHTML = `<span class="tiny">${isMob ? '正在看能不能连上电脑…' : '正在检测本机后台服务状态…'}</span>`;
     const res = await testBackendHealth(target);
     if (res.ok) {
-     box.innerHTML = `<span style="color:var(--ok)">✓ ${isMob ? '和电脑连着呢' : '本机后台服务运行正常'} · v${esc(res.version)} · 延迟 ${res.latencyMs} ms</span>`;
+     box.innerHTML = `<span style="color:var(--ok)">${isMob ? '已连接电脑' : '本机后台服务运行正常'} · v${esc(res.version)} · 延迟 ${res.latencyMs} ms</span>`;
     } else {
-     box.innerHTML = `<span style="color:var(--err)">✕ ${isMob ? '还没连上' : '本机服务暂未响应'}：${esc(res.error || (isMob ? '电脑没响应' : '服务不可达'))}</span>`;
+     box.innerHTML = `<span style="color:var(--err)">${isMob ? '暂未连上电脑' : '本机服务暂未响应'}：${esc(res.error || (isMob ? '电脑没响应' : '服务不可达'))}</span>`;
     }
     return { res, target };
    };
@@ -1353,7 +1703,7 @@ export function openServerConfigModal(onConnected) {
     try {
      setApiBase(target);
     } catch (e) {
-     box.innerHTML = `<span style="color:var(--err)">✕ ${esc(e.message)}</span>`;
+     box.innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
      return;
     }
     const { res } = await runTest();
@@ -1628,12 +1978,37 @@ export function attachFluidSegSlider(segEl, { itemSelector = 'button', activeCla
  requestAnimationFrame(() => sync(false));
  segEl.addEventListener('click', () => requestAnimationFrame(() => sync(true)));
  if (typeof ResizeObserver !== 'undefined') {
-  const ro = new ResizeObserver(() => sync(false));
+  segEl._kwSegRo?.disconnect?.();
+  const ro = new ResizeObserver(() => {
+   if (!segEl.isConnected) {
+    ro.disconnect();
+    if (segEl._kwSegRo === ro) segEl._kwSegRo = null;
+    return;
+   }
+   sync(false);
+  });
+  segEl._kwSegRo = ro;
   ro.observe(segEl);
  }
 }
 
-/* ==================== 全局轻量按压涟漪定位（零 DOM 增删，纯 CSS 变量驱动 GPU 微光反馈） ==================== */
+/* ==================== 统一范围滑块进度轨道同步 (--range-pct) ==================== */
+export function syncRangeTrack(el) {
+ if (!el || el.tagName !== 'INPUT' || el.type !== 'range' || el.classList.contains('kw-cp-range')) return;
+ const min = Number(el.min === '' ? 0 : el.min);
+ const max = Number(el.max === '' ? 100 : el.max);
+ const val = Number(el.value);
+ const span = max - min;
+ const pct = span > 0 && Number.isFinite(val) ? Math.max(0, Math.min(100, ((val - min) / span) * 100)) : 0;
+ el.style.setProperty('--range-pct', `${pct.toFixed(2)}%`);
+}
+
+export function syncAllRangeTracks(root = document) {
+ if (!root || typeof root.querySelectorAll !== 'function') return;
+ root.querySelectorAll('input[type="range"]:not(.kw-cp-range)').forEach((el) => syncRangeTrack(el));
+}
+
+/* ==================== 全局轻量按压涟漪定位 & 滑块轨道自动同步 ==================== */
 if (typeof document !== 'undefined') {
  document.addEventListener(
   'pointerdown',
@@ -1650,4 +2025,68 @@ if (typeof document !== 'undefined') {
   },
   { passive: true }
  );
+
+ const _onRangeEvent = (e) => {
+  const t = e.target;
+  if (t && t.tagName === 'INPUT' && t.type === 'range') syncRangeTrack(t);
+ };
+ document.addEventListener('input', _onRangeEvent, true);
+ document.addEventListener('change', _onRangeEvent, true);
+
+ let _rangeSyncRaf = 0;
+ const _scheduleRangeSync = () => {
+  if (_rangeSyncRaf) return;
+  _rangeSyncRaf = requestAnimationFrame(() => {
+   _rangeSyncRaf = 0;
+   syncAllRangeTracks(document);
+  });
+ };
+ if (typeof MutationObserver !== 'undefined') {
+  const _startObs = () => {
+   if (!document.body) return;
+   syncAllRangeTracks(document);
+   const mo = new MutationObserver((records) => {
+    for (const rec of records) {
+     if (rec.addedNodes && rec.addedNodes.length) {
+      _scheduleRangeSync();
+      break;
+     }
+    }
+   });
+   mo.observe(document.body, { childList: true, subtree: true });
+  };
+  if (document.readyState === 'loading') {
+   document.addEventListener('DOMContentLoaded', _startObs, { once: true });
+  } else {
+   _startObs();
+  }
+ }
+}
+
+/**
+ * 显式受检的控制器面板方法组合器：替代裸原型循环，自动记录已挂载面板并拦截方法名碰撞。
+ */
+export function composeControllerMethods(targetProto, PanelClass, panelName = '') {
+ const srcProto = PanelClass?.prototype;
+ if (!targetProto || !srcProto) return;
+ if (!Object.prototype.hasOwnProperty.call(targetProto, '__composedPanels')) {
+  Object.defineProperty(targetProto, '__composedPanels', {
+   value: [],
+   enumerable: false,
+   configurable: false,
+   writable: false,
+  });
+ }
+ const tag = panelName || PanelClass.name || 'Panel';
+ const attached = [];
+ for (const key of Object.getOwnPropertyNames(srcProto)) {
+  if (key === 'constructor') continue;
+  if (Object.prototype.hasOwnProperty.call(targetProto, key)) {
+   throw new Error(`[composeControllerMethods] Method collision on "${key}" while attaching ${tag}`);
+  }
+  const desc = Object.getOwnPropertyDescriptor(srcProto, key);
+  if (desc) Object.defineProperty(targetProto, key, desc);
+  attached.push(key);
+ }
+ targetProto.__composedPanels.push({ name: tag, methods: attached });
 }

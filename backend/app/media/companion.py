@@ -9,14 +9,16 @@
 from __future__ import annotations
 
 import html as html_lib
+import json
 import re
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin
 
 import httpx
 
-from .. import net_guard
+from .. import config, net_guard
 
 _MAX_FETCH_BYTES = 2 * 1024 * 1024
 _PROTECTED_HTTP_CODES = frozenset({401, 402, 403, 451})
@@ -338,4 +340,74 @@ def extract_timestamp_window(
         "current": current,
         "after": after,
         "segments": packed_all,
+    }
+
+
+def media_dir() -> Path:
+    d = config.data_dir() / "media_uploads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def resolve_safe_media_path(filename: str) -> Path | None:
+    """严格校验媒体文件名，防止目录穿越或越界读取 media_uploads 目录外文件。"""
+    raw = str(filename or "").strip()
+    if not raw or "\x00" in raw or "/" in raw or "\\" in raw or ".." in raw:
+        return None
+    if Path(raw).name != raw or Path(raw).is_absolute():
+        return None
+    root = media_dir().resolve()
+    cand = (root / raw).resolve()
+    if cand.parent != root or not cand.is_relative_to(root):
+        return None
+    return cand
+
+
+def hydrate_lesson(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """将 media_lessons 数据库行反序列化为完整的课程字典（含安全媒体文件存在性检查与学习进度计算）。"""
+    if not row:
+        return None
+
+    def _j(field: str, default: Any):
+        try:
+            val = json.loads(row.get(field) or "")
+            return val if isinstance(val, type(default)) else default
+        except (TypeError, ValueError):
+            return default
+
+    safe_fp = resolve_safe_media_path(row.get("media_filename") or "")
+    chapters = _j("chapters_json", [])
+    completed_raw = _j("completed_chapters_json", [])
+    completed_chapters = sorted({int(x) for x in completed_raw if isinstance(x, int) or (isinstance(x, str) and x.isdigit())})
+    duration_sec = float(row.get("duration_sec") or 0)
+    playback_sec = max(0.0, float(row.get("playback_sec") or 0))
+    if chapters:
+        valid_done = [idx for idx in completed_chapters if 0 <= idx < len(chapters)]
+        progress_pct = min(100, round(100.0 * len(valid_done) / max(1, len(chapters))))
+    elif duration_sec > 0:
+        progress_pct = min(100, round(100.0 * playback_sec / duration_sec))
+    else:
+        progress_pct = 0
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "source_type": row["source_type"],
+        "media_filename": row.get("media_filename") or "",
+        "has_media_file": bool(safe_fp and safe_fp.exists()),
+        "mime_type": row.get("mime_type") or "",
+        "source_url": row.get("source_url") or "",
+        "duration_sec": duration_sec,
+        "playback_sec": round(playback_sec, 2),
+        "progress_pct": int(progress_pct),
+        "transcript": _j("transcript_json", []),
+        "chapters": chapters,
+        "completed_chapters": completed_chapters,
+        "notes_markdown": row.get("notes_markdown") or "",
+        "notes_path": row.get("notes_path") or "",
+        "mindmap_mermaid": row.get("mindmap_mermaid") or "",
+        "slides": _j("slides_json", []),
+        "qa_history": _j("qa_history_json", []),
+        "tags": _j("tags_json", []),
+        "created": row["created"],
+        "updated": row["updated"],
     }

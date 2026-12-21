@@ -147,10 +147,19 @@ def _resolve_skill_trigger(s: SkillIn) -> str | None:
 
 
 @router.get("/skills")
-def skills():
-    rows = db.q("SELECT * FROM skills ORDER BY builtin DESC, created")
+def skills(include_archived: bool = False):
+    if include_archived:
+        rows = db.q("SELECT * FROM skills ORDER BY builtin DESC, created")
+    else:
+        rows = db.q(
+            "SELECT * FROM skills WHERE COALESCE(status, 'active') != 'archived' ORDER BY builtin DESC, created"
+        )
     for r in rows:
         r["tools"] = config.loads(r.get("tools"), [])
+        r["origin"] = str(r.get("origin") or ("builtin" if r.get("builtin") else "user"))
+        r["status"] = str(r.get("status") or "active")
+        r["use_count"] = int(r.get("use_count") or 0)
+        r["last_used"] = str(r.get("last_used") or "")
     return rows
 
 

@@ -25,13 +25,25 @@ async function ensureWasm() {
   }
 }
 
+function clampNum(v, lo, hi, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
 onmessage = async (ev) => {
-  const { id, nodes, edges, centers } = ev.data;
+  const { id, nodes, edges, centers, forces } = ev.data;
   const n = nodes.length;
   if (n === 0) {
     postMessage({ id, positions: [], wasm: false, stepsRun: 0 });
     return;
   }
+
+  const fCfg = forces || {};
+  const centerScale = clampNum(fCfg.center, 0.15, 3.0, 1.0);
+  const repelScale = clampNum(fCfg.repel, 0.25, 3.0, 1.0);
+  const linkScale = clampNum(fCfg.link, 0.2, 3.0, 1.0);
+  const distScale = clampNum(fCfg.distance, 0.45, 2.2, 1.0);
 
   // 自适应迭代步数：小图精雕，中大图（300~1000 节点）迅速收敛避免卡顿
   const defaultSteps = n <= 80 ? 200 : n <= 220 ? 150 : n <= 550 ? 110 : 80;
@@ -44,15 +56,17 @@ onmessage = async (ev) => {
   const vy = new Float64Array(n);
   const cx = new Float64Array(n);
   const cy = new Float64Array(n);
+  const gravMul = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     x[i] = nodes[i].x;
     y[i] = nodes[i].y;
     const c = centers[i];
     cx[i] = c ? c[0] : 0;
     cy[i] = c ? c[1] : 0;
+    gravMul[i] = nodes[i].anchorWeight ? clampNum(nodes[i].anchorWeight, 0.4, 3.0, 1.0) : 1.0;
   }
 
-  // 预打包边表为连续类型数组（SoA 布局）
+  // 预打包边表为连续类型数组（SoA 布局，区分三级拓扑与 Obsidian 双链权重）
   const m = edges.length;
   const eSrc = new Int32Array(m);
   const eDst = new Int32Array(m);
@@ -64,8 +78,33 @@ onmessage = async (ev) => {
     if (e.si < 0 || e.ti < 0 || e.si >= n || e.ti >= n) continue;
     eSrc[validM] = e.si;
     eDst[validM] = e.ti;
-    eRest[validM] = e.type === 'idea' ? 195 : e.type === 'cross' ? 250 : 135;
-    eStiff[validM] = e.type === 'idea' ? 0.015 : 0.032;
+    const t = e.type || '';
+    let baseRest = 135;
+    let baseStiff = 0.032;
+    if (t === 'tag_note') {
+      baseRest = 82;
+      baseStiff = 0.056;
+    } else if (t === 'part') {
+      baseRest = 118;
+      baseStiff = 0.05;
+    } else if (t === 'subj_contains') {
+      baseRest = 138;
+      baseStiff = 0.046;
+    } else if (t === 'unresolved_link') {
+      baseRest = 94;
+      baseStiff = 0.03;
+    } else if (t === 'note_wikilink' || t === 'note_link') {
+      baseRest = 116;
+      baseStiff = 0.036;
+    } else if (t === 'idea') {
+      baseRest = 195;
+      baseStiff = 0.015;
+    } else if (t === 'cross') {
+      baseRest = 248;
+      baseStiff = 0.022;
+    }
+    eRest[validM] = baseRest * distScale;
+    eStiff[validM] = baseStiff * linkScale;
     validM++;
   }
 
@@ -80,7 +119,7 @@ onmessage = async (ev) => {
   for (let s = 0; s < steps; s++) {
     stepsRun = s + 1;
     const alpha = Math.max(0.04, 1 - s / steps);
-    const repK = 6800.0 * alpha;
+    const repK = 6800.0 * repelScale * alpha;
 
     if (useWasm) {
       if (wasmExports.memory.buffer !== cachedBuf) {
@@ -179,11 +218,12 @@ onmessage = async (ev) => {
       vy[b] -= fy;
     }
 
-    const grav = 0.025 * alpha;
+    const gravBase = 0.025 * centerScale * alpha;
     let maxStepSq = 0;
     for (let i = 0; i < n; i++) {
-      const nvx = (vx[i] + (cx[i] - x[i]) * grav) * 0.8;
-      const nvy = (vy[i] + (cy[i] - y[i]) * grav) * 0.8;
+      const g = gravBase * gravMul[i];
+      const nvx = (vx[i] + (cx[i] - x[i]) * g) * 0.8;
+      const nvy = (vy[i] + (cy[i] - y[i]) * g) * 0.8;
       vx[i] = nvx;
       vy[i] = nvy;
       x[i] += nvx;

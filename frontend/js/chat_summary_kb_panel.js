@@ -1,7 +1,7 @@
 /* 对话工作台子模块：会话重命名 / 知识总结与草稿复审弹窗 / 参考知识库挂载浮窗与智能推荐 */
 import { api, isMobileUnconfigured } from './api.js?v=84';
 import { t } from './i18n.js?v=84';
-import { esc, toast, openCustomPopover, openModal, enhanceSelects } from './ui.js?v=84';
+import { esc, toast, openCustomPopover, openModal, enhanceSelects, composeControllerMethods, renderLoadingInlineHTML } from './ui.js?v=84';
 import { renderMarkdown } from './markdown.js?v=84';
 import { ICONS } from './icons.js?v=84';
 
@@ -51,6 +51,12 @@ class _ChatSummaryKbPanel {
   };
   meta.draft_refs = [entry, ...prev.filter((r) => r?.id !== draft.id)].slice(0, 16);
   s.meta = meta;
+  this._patchDraftRefChipDOM?.(draft.id, nextStatus, entry.note_path, entry.title);
+  try {
+   window.dispatchEvent(new CustomEvent('kw:draft-status-changed', {
+    detail: { id: draft.id, sid, status: nextStatus, notePath: entry.note_path, title: entry.title },
+   }));
+  } catch {}
  }
 
  async openSummaryModal(sid, styleId = null) {
@@ -105,8 +111,24 @@ class _ChatSummaryKbPanel {
    }
    return Array.from(set).filter(Boolean).slice(0, 32);
   };
+  const FALLBACK_STYLES = [
+   { id: 'style:deep_logic', name: '深度逻辑推导' },
+   { id: 'style:outline', name: '简明大纲' },
+   { id: 'style:onepage', name: '一页纸速记' },
+   { id: 'style:cornell', name: '康奈尔笔记' },
+   { id: 'style:atomic', name: '原子卡片' },
+   { id: 'style:qa', name: '问答式' },
+   { id: 'style:textbook', name: '教科书式' },
+   { id: 'style:vocab', name: '语言学习（词汇-例句-辨析）' },
+  ];
+  const allStyles = (this.meta?.styles || []).length ? this.meta.styles : FALLBACK_STYLES;
+  const styleLabelMap = {};
+  for (const st of [...FALLBACK_STYLES, ...allStyles]) {
+   const shortKey = String(st.id || '').replace(/^style:/, '');
+   if (shortKey) styleLabelMap[shortKey] = st.name || shortKey;
+  }
   const rawStyleShort = String(p.style_id || p.style || 'deep_logic').replace(/^style:/, '');
-  const styleOptions = (this.meta.styles || [])
+  const styleOptions = allStyles
    .map((t) => `<option value="${esc(t.id)}" ${t.id === p.style || t.id === `style:${rawStyleShort}` ? 'selected' : ''}>${esc(t.name)}</option>`)
    .join('');
 
@@ -152,9 +174,10 @@ class _ChatSummaryKbPanel {
     <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
      <div style="flex:1;min-width:180px"><input class="input" id="draftTitle" value="${esc(p.title || '')}" placeholder="笔记标题"></div>
      <div style="width:140px"><input class="input" id="draftFolder" value="${esc(p.folder || p.subject || this.app.defaultNoteFolder?.() || '学习笔记')}" placeholder="文件夹"></div>
-     <div class="seg kw-draft-style-seg" id="modalQuickStyleSeg" role="group" aria-label="快捷切换深度推导或简明大纲">
-      <button type="button" data-quick-style="deep_logic" class="${rawStyleShort !== 'outline' ? 'on' : ''}">深度逻辑推导</button>
+     <div class="seg kw-draft-style-seg" id="modalQuickStyleSeg" role="group" aria-label="快捷切换笔记体裁">
+      <button type="button" data-quick-style="deep_logic" class="${rawStyleShort === 'deep_logic' ? 'on' : ''}">深度逻辑推导</button>
       <button type="button" data-quick-style="outline" class="${rawStyleShort === 'outline' ? 'on' : ''}">简明大纲</button>
+      <button type="button" data-quick-style="onepage" class="${rawStyleShort === 'onepage' ? 'on' : ''}">一页纸速记</button>
      </div>
      ${
       styleOptions
@@ -267,7 +290,7 @@ class _ChatSummaryKbPanel {
 
     const applyRestyleInPlace = async (stId, stLabel = '') => {
      const cleanShort = String(stId || 'deep_logic').replace(/^style:/, '');
-     const lbl = stLabel || (cleanShort === 'outline' ? '简明大纲' : '深度逻辑推导');
+     const lbl = stLabel || styleLabelMap[cleanShort] || cleanShort;
      if (regenBtn) regenBtn.disabled = true;
      quickSeg?.querySelectorAll('button').forEach((b) => { b.disabled = true; });
      badgeBox.innerHTML = `<span class="chip accent">正在原地按 ${esc(lbl)} 切换体裁…</span>`;
@@ -294,7 +317,7 @@ class _ChatSummaryKbPanel {
       badgeBox.innerHTML = renderModelBadge(p);
       const curShort = String(p.style_id || p.style || cleanShort).replace(/^style:/, '');
       quickSeg?.querySelectorAll('[data-quick-style]').forEach((b) => {
-       b.classList.toggle('on', b.dataset.quickStyle === (curShort === 'outline' ? 'outline' : 'deep_logic'));
+       b.classList.toggle('on', b.dataset.quickStyle === curShort);
       });
       if (selEl) {
        const matchOpt = Array.from(selEl.options).find((o) => o.value === p.style || o.value === `style:${curShort}`);
@@ -353,19 +376,34 @@ class _ChatSummaryKbPanel {
      toast('修改已存进草稿箱，点 草稿箱索引 随时可以继续改', '□');
     };
 
-    mRoot.querySelector('#btnAcceptDraft').onclick = async () => {
-     const res = await api.post(`/api/chat/drafts/${activeDraft.id}/accept`, {
-      title: titleInp.value.trim(),
-      folder: folderInp.value.trim(),
-      body: bodyInp.value,
-      links: collectLinksPayload(true),
-     });
-     this._syncLocalDraftRef(sid || activeDraft.session_id, activeDraft, { status: 'accepted', notePath: res.note || '' });
-     close();
-     await this.refreshMeta();
-     this.render();
-     toast(`已写入 ${res.note} · 连入 ${res.links?.length || 0} 条关系 · 新增 ${res.cards || 0} 张复习卡`, '✓');
-     this.app.openNoteByPath(res.note);
+    mRoot.querySelector('#btnAcceptDraft').onclick = async (ev) => {
+     const btn = ev.currentTarget;
+     if (btn.disabled) return;
+     const prevTxt = btn.textContent;
+     btn.disabled = true;
+     btn.textContent = '入库中…';
+     try {
+      const res = await api.post(`/api/chat/drafts/${activeDraft.id}/accept`, {
+       title: titleInp.value.trim(),
+       folder: folderInp.value.trim(),
+       body: bodyInp.value,
+       links: collectLinksPayload(true),
+      });
+      this._syncLocalDraftRef(sid || activeDraft.session_id, activeDraft, { status: 'accepted', notePath: res.note || '' });
+      window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+      close();
+      await this.refreshMeta();
+      this.refreshSessions().catch(() => {});
+      this.render();
+      toast(`已写入 ${res.note} · 连入 ${res.links?.length || 0} 条关系 · 新增 ${res.cards || 0} 张复习卡`, '✓');
+      this.app.openNoteByPath(res.note);
+     } catch (e) {
+      toast(e?.message || '批准入库失败', '✕');
+      if (btn.isConnected) {
+       btn.disabled = false;
+       btn.textContent = prevTxt;
+      }
+     }
     };
    },
   });
@@ -431,7 +469,7 @@ class _ChatSummaryKbPanel {
     let sc = 0;
     if (hay.includes(q)) sc += 10;
     for (const tk of toks) if (hay.includes(tk)) sc += 4;
-    return { ...k, score: sc, reason: sc > 0 ? `匹配「${query.trim().slice(0, 14)}」` : '' };
+    return { ...k, score: sc, reason: sc > 0 ? `匹配“${query.trim().slice(0, 14)}”` : '' };
    })
    .filter((x) => x.score > 0)
    .sort((a, b) => b.score - a.score)
@@ -532,7 +570,7 @@ class _ChatSummaryKbPanel {
     });
 
     const sourceLabel = (src, ctxLbl = '') => {
-     const clip = ctxLbl ? `「${ctxLbl.slice(0, 14)}${ctxLbl.length > 14 ? '…' : ''}」` : '';
+     const clip = ctxLbl ? `“${ctxLbl.slice(0, 14)}${ctxLbl.length > 14 ? '…' : ''}”` : '';
      if (src === 'query') return `自动推荐 · 基于输入${clip}`;
      if (src === 'session') return `自动推荐 · 基于${clip || '当前对话'}`;
      if (src === 'profile') return '自动推荐 · 贴合你的专业';
@@ -550,7 +588,7 @@ class _ChatSummaryKbPanel {
        ${reasonText ? `<div class="kb-pop-reason">${esc(reasonText)}</div>` : ''}
        <div class="kb-pop-meta">${esc(metaStr + subDesc)}</div>
       </span>
-      <span class="p-check">${active ? ICONS.check : ''}</span>
+      <span class="p-check">${active ? '<span class="p-active-dot" aria-hidden="true"></span>' : ''}</span>
      </button>`;
     };
 
@@ -602,7 +640,7 @@ class _ChatSummaryKbPanel {
        });
 
       if (!matched.length) {
-       scrollEl.innerHTML = `<div class="kb-pop-empty">未找到与「${esc(q)}」匹配的参考库<br>可尝试换个学科名或核心定理关键词</div>`;
+       scrollEl.innerHTML = `<div class="kb-pop-empty">未找到与“${esc(q)}”匹配的参考库<br>可尝试换个学科名或核心定理关键词</div>`;
       } else {
        scrollEl.innerHTML = `
         <div class="kb-pop-sec-hd"><span>匹配结果 (${matched.length})</span></div>
@@ -624,7 +662,7 @@ class _ChatSummaryKbPanel {
 
      let recHTML = '';
      if (autoLoading) {
-      recHTML = `<div class="kb-pop-rec"><div class="kb-pop-sec-hd"><span>自动推荐加载中…</span></div></div>`;
+      recHTML = `<div class="kb-pop-rec"><div class="kb-pop-sec-hd">${renderLoadingInlineHTML('自动推荐加载中…')}</div></div>`;
      } else if (autoRecs.length) {
       const unmountedRecs = autoRecs.filter((r) => !selectedSet.has(r.id));
       recHTML = `<div class="kb-pop-rec">
@@ -857,7 +895,7 @@ class _ChatSummaryKbPanel {
      const target = picks.find((x) => x.id === kid);
      const nextIds = Array.from(new Set([...(s.kb_ids || []), kid]));
      await this.saveSessionKbIds(curSid, slot, nextIds);
-     toast(`已挂载「${target?.name || '参考库'}」`, '✓', 2200);
+     toast(`已挂载“${target?.name || '参考库'}”`, '✓', 2200);
      addBtn.remove();
      if (!strip.querySelector('[data-rec-mount-kb]')) {
       strip.classList.add('hidden');
@@ -870,7 +908,5 @@ class _ChatSummaryKbPanel {
 }
 
 export function attachChatSummaryKbPanel(proto) {
- for (const key of Object.getOwnPropertyNames(_ChatSummaryKbPanel.prototype)) {
-  if (key !== 'constructor') proto[key] = _ChatSummaryKbPanel.prototype[key];
- }
+ composeControllerMethods(proto, _ChatSummaryKbPanel, 'ChatSummaryKbPanel');
 }

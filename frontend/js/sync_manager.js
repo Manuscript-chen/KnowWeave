@@ -17,6 +17,7 @@ import {
   isMobileUnconfigured,
   isNativeMobileShell,
   listTrustedLanPeers,
+  mergeUserPreferencesLww,
   normalizeBaseUrl,
   probeLanKnowWeave,
   resetLanCircuit,
@@ -26,13 +27,11 @@ import {
 import { retryLocalOp } from './boot_guard.js?v=84';
 import {
   loadLocalLearnRules,
-  nativeSafeFetch,
   nativeSecretGet,
   nativeSecretSet,
-  nativeStorageGet,
-  nativeStorageSet,
   saveLocalLearnRules,
 } from './mobile_direct_llm.js?v=84';
+import { nativeSafeFetch, nativeStorageGet, nativeStorageSet } from './native_bridge.js?v=84';
 
 const SYNC_META_KEY = 'kw_sync_meta_v2';
 const SYNC_BUNDLE_KEY = 'kw_sync_bundle_v1';
@@ -1278,31 +1277,7 @@ export async function storeSyncedBundle(bundle, extraMeta = {}) {
       let localP = {};
       const rawLp = nativeStorageGet('kw_local_prefs_v1') || localStorage.getItem('kw_local_prefs_v1');
       if (rawLp) localP = JSON.parse(rawLp) || {};
-      const incP = bundle.user_preferences;
-      const locAppearTs = Number(localP.appearance_updated_at || 0);
-      const incAppearTs = Number(incP.appearance_updated_at || 0);
-      const keepLocAppear = Boolean(localP.appearance && locAppearTs > incAppearTs);
-      const mergedProfile = { ...(localP.profile || {}), ...(incP.profile || {}) };
-      if (bundle.learn?.profile) {
-        const lp = bundle.learn.profile;
-        if (!mergedProfile.stage && lp.stage) mergedProfile.stage = lp.stage;
-        if (!mergedProfile.grade && lp.grade) mergedProfile.grade = lp.grade;
-        if (!mergedProfile.major && lp.major) mergedProfile.major = lp.major;
-        if (!mergedProfile.display_name && lp.name) mergedProfile.display_name = lp.name;
-        if (!mergedProfile.daily_minutes && lp.daily_minutes) mergedProfile.daily_minutes = lp.daily_minutes;
-        if ((!mergedProfile.learning_tracks || !mergedProfile.learning_tracks.length) && Array.isArray(lp.learning_tracks) && lp.learning_tracks.length) {
-          mergedProfile.learning_tracks = lp.learning_tracks;
-        }
-      }
-      if (mergedProfile.stage || mergedProfile.major) mergedProfile.onboarded = true;
-      mergedUserPrefs = {
-        ...localP,
-        ...incP,
-        profile: mergedProfile,
-        appearance: keepLocAppear ? { ...(incP.appearance || {}), ...(localP.appearance || {}) } : { ...(localP.appearance || {}), ...(incP.appearance || {}) },
-        appearance_updated_at: Math.max(locAppearTs, incAppearTs) || Date.now(),
-        profile_updated_at: Math.max(Number(localP.profile_updated_at || 0), Number(incP.profile_updated_at || 0)) || Date.now(),
-      };
+      mergedUserPrefs = mergeUserPreferencesLww(localP, bundle.user_preferences, { learnProfile: bundle.learn?.profile });
       const str = JSON.stringify(mergedUserPrefs);
       localStorage.setItem('kw_local_prefs_v1', str);
       nativeStorageSet('kw_local_prefs_v1', str);
@@ -1808,7 +1783,7 @@ export async function runRemoteSandboxedCodeCheck(
     },
     { targetUrl }
   );
-  return opened?.result || { ok: false, stage: 'error', language, stdout: '', stderr: '远程防爆沙箱未返回结果' };
+  return opened?.result || { ok: false, stage: 'error', language, stdout: '', stderr: '远程代码运行环境未返回结果' };
 }
 
 export async function autoDiscoverAndSyncLan({ onProgress, deviceName = '', pin = '' } = {}) {
@@ -1816,7 +1791,7 @@ export async function autoDiscoverAndSyncLan({ onProgress, deviceName = '', pin 
   const found = await discoverLanBackend({ onProgress });
   if (!found || !found.ok) {
     const msg =
-      '在当前 Wi-Fi 下没找到电脑。请确认手机和电脑在同一 Wi-Fi/热点且电脑知络已打开；如果不在同一局域网，可切到「云端数据库」直连按需同步。';
+      '在当前 Wi-Fi 下没找到电脑。请确认手机和电脑在同一 Wi-Fi 或热点且电脑知络已打开；如果不在同一局域网，可切到“云端数据库”直连按需同步。';
     saveMeta({ status: 'error', lastError: msg });
     throw new Error(msg);
   }
@@ -2699,7 +2674,10 @@ export async function searchLocalKbOffline(query, { k = 6, includeNotes = true }
   }
   if (includeNotes || !kbDocs.length) {
     for (const n of Array.isArray(bundle.notes) ? bundle.notes : []) {
-      if (n.is_memory) continue;
+      const relPath = String(n.path || '').replace(/\\/g, '/');
+      if (n.is_memory || /(?:^|\/)(?:_private|_memories|_inbox)(?:\/|$)/i.test(relPath) || /\.conflict-[^/]+\.md$/i.test(relPath)) {
+        continue;
+      }
       const body = n.body || n.content || '';
       const sc = scoreText(n.title || n.path, body);
       if (sc > 0) {

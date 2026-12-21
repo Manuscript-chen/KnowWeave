@@ -694,27 +694,28 @@ def set_safe_mode_state(
     now = db.now()
 
     if enabled:
-        currently_enabled = [
-            str(r["id"])
-            for r in db.q("SELECT id FROM plugins WHERE builtin=0 AND enabled=1")
-            if r.get("id")
-        ]
-        merged_paused = list(dict.fromkeys([*prev_paused, *currently_enabled]))
-        if currently_enabled:
-            db.exec("UPDATE plugins SET enabled=0 WHERE builtin=0 AND enabled=1")
-        next_state = {
-            "active": True,
-            "consecutive_failures": int(
-                consecutive_failures
-                if consecutive_failures is not None
-                else (prev.get("consecutive_failures") or 0)
-            ),
-            "reason": sanitize_diagnostic_text(reason or prev.get("reason") or "safe_mode_enabled")[:64],
-            "entered_at": str(prev.get("entered_at") or now),
-            "exited_at": "",
-            "paused_plugin_ids": merged_paused,
-        }
-        db.set_setting("safe_mode_state", next_state)
+        with db.tx():
+            currently_enabled = [
+                str(r["id"])
+                for r in db.q("SELECT id FROM plugins WHERE builtin=0 AND enabled=1")
+                if r.get("id")
+            ]
+            merged_paused = list(dict.fromkeys([*prev_paused, *currently_enabled]))
+            if currently_enabled:
+                db.exec("UPDATE plugins SET enabled=0 WHERE builtin=0 AND enabled=1")
+            next_state = {
+                "active": True,
+                "consecutive_failures": int(
+                    consecutive_failures
+                    if consecutive_failures is not None
+                    else (prev.get("consecutive_failures") or 0)
+                ),
+                "reason": sanitize_diagnostic_text(reason or prev.get("reason") or "safe_mode_enabled")[:64],
+                "entered_at": str(prev.get("entered_at") or now),
+                "exited_at": "",
+                "paused_plugin_ids": merged_paused,
+            }
+            db.set_setting("safe_mode_state", next_state)
         summary = get_safe_mode_state()
         return {
             "ok": True,
@@ -726,21 +727,22 @@ def set_safe_mode_state(
         }
 
     restored: list[str] = []
-    if restore_plugins and prev_paused:
-        for pid in prev_paused:
-            row = db.q1("SELECT id FROM plugins WHERE id=? AND builtin=0", (pid,))
-            if row:
-                db.update("plugins", "id", pid, {"enabled": 1})
-                restored.append(pid)
-    next_state = {
-        "active": False,
-        "consecutive_failures": 0,
-        "reason": "",
-        "entered_at": "",
-        "exited_at": now,
-        "paused_plugin_ids": [],
-    }
-    db.set_setting("safe_mode_state", next_state)
+    with db.tx():
+        if restore_plugins and prev_paused:
+            for pid in prev_paused:
+                row = db.q1("SELECT id FROM plugins WHERE id=? AND builtin=0", (pid,))
+                if row:
+                    db.update("plugins", "id", pid, {"enabled": 1})
+                    restored.append(pid)
+        next_state = {
+            "active": False,
+            "consecutive_failures": 0,
+            "reason": "",
+            "entered_at": "",
+            "exited_at": now,
+            "paused_plugin_ids": [],
+        }
+        db.set_setting("safe_mode_state", next_state)
     summary = get_safe_mode_state()
     return {
         "ok": True,

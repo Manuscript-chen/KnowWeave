@@ -21,6 +21,9 @@
     --bg-subtle: #F1F1EC;
     --bg-hover: rgba(22, 22, 26, 0.045);
     --panel: #F9F9F6;
+    --shell-bg: #F1F1EC;
+    --stage-bg: #FFFFFF;
+    --stage-border: #E2E2DA;
 
     /* Ink hierarchy (WCAG AA >= 4.5:1 on --bg, --bg-elev, --bg-subtle) */
     --ink: #151519;
@@ -84,6 +87,16 @@
     --space-lg: 16px;
     --space-xl: 24px;
 
+    /* Dynamic edge-fade & HUD layout defaults */
+    --kw-fade-x: 28px;
+    --kw-fade-y: 36px;
+    --kw-fade-top: 36px;
+    --kw-fade-bot: 30px;
+    --graph-hud-bottom: 96px;
+    --kw-composer-h: 188px;
+    --mob-topbar-h: 48px;
+    --sheet-radius: 16px;
+
     /* 4-step corner radius scale (6 / 10 / 16 / 999) */
     --radius-sm: 6px;
     --radius: 10px;
@@ -94,18 +107,33 @@
     --shadow-sm: 0 1px 2px rgba(15, 15, 20, 0.04);
     --shadow-pop: 0 12px 36px rgba(15, 15, 25, 0.11), 0 1px 3px rgba(15, 15, 25, 0.06);
 
-    /* Typography families & 6-step size scale */
+    /* Typography families & dynamic size scale (driven by --font-size-body, 13px–18px; WCAG floor >= 12px) */
     --font-sans: "KW Sans Latin", "Inter", "HarmonyOS Sans SC", "MiSans", "OPPO Sans", "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI", sans-serif;
-    --font-serif: "KW Editorial Latin", "KW Serif SC", "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "NSimSun", Georgia, "Times New Roman", serif;
+    --font-serif: "KW Editorial Latin", "KW Serif SC", "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia, "Times New Roman", serif;
+    --font-fangsong: "KW Editorial Latin", "FangSong", "STFangsong", "仿宋", "FZFangSong-Z02", "KW Serif SC", "Songti SC", serif;
+    --font-kaiti: "KW Editorial Latin", "KaiTi", "STKaiti", "Kaiti SC", "楷体", "LXGW WenKai", "KW Serif SC", serif;
+    --font-rounded: "KW Sans Latin", "YouYuan", "幼圆", "Yuanti SC", "STYuanti-SC", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", ui-rounded, sans-serif;
+    --font-mono-reading: "JetBrains Mono", "Cascadia Code", "Sarasa Mono SC", Consolas, "PingFang SC", "Microsoft YaHei UI", monospace;
+    --font-system: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Roboto", sans-serif;
     --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    --font-reading: var(--font-sans);
+    --reading-lh: 1.68;
+    --reading-ls: 0em;
+    --reading-heading-weight: 600;
     --font-size-body: 15px;
-    --fs-xs: 12px;
-    --fs-sm: 13px;
+    --font-scale: 1;
+    --fs-delta: calc(var(--font-size-body, 15px) - 15px);
+    --fs-2xs: max(11px, calc(11.5px + var(--fs-delta) * 0.5));
+    --fs-xs: max(12px, calc(12px + var(--fs-delta) * 0.65));
+    --fs-sm: max(12px, calc(13px + var(--fs-delta) * 0.8));
+    --fs-ui: max(12.5px, calc(13.5px + var(--fs-delta) * 0.85));
+    --fs-body-sm: max(13px, calc(14px + var(--fs-delta) * 0.92));
     --fs-base: var(--font-size-body, 15px);
-    --fs-md: 16px;
-    --fs-lg: 19px;
-    --fs-xl: 24px;
+    --fs-md: calc(16px + var(--fs-delta));
+    --fs-lg: calc(19px + var(--fs-delta) * 1.15);
+    --fs-xl: calc(24px + var(--fs-delta) * 1.25);
     --math-scale: 1.04;
+    --range-pct: 50%;
 
     /* Density spacing tokens (comfortable default; overridden by html[data-density="compact"|"spacious"]) */
     --density-card-py: 16px;
@@ -134,7 +162,9 @@
     --z-popover: 280;
     --z-toast: 340;
 
-    /* Motion scale (120 / 240 / 320 / 480ms) */
+    /* Motion scale (100 / 120 / 240 / 320 / 480ms) */
+    --motion-slow: 1;
+    --dur-exit: 100ms;
     --dur-micro: 120ms;
     --dur-fast: 120ms;
     --dur-comp: 240ms;
@@ -144,8 +174,10 @@
     --ease-micro: cubic-bezier(0.2, 0, 0, 1);
     --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
     --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
-    --ease-spring: cubic-bezier(0.3, 1.12, 0.6, 1);
+    --ease-spring: cubic-bezier(0.2, 1.02, 0.34, 1);
     --stagger: 30ms;
+    --radius-inner-md: calc(var(--radius) - var(--space-xs));
+    --radius-inner-lg: calc(var(--radius-lg) - var(--space-xs));
 
     /* Safe-area & function ball timing tokens */
     --kw-safe-top: env(safe-area-inset-top, 0px);
@@ -217,12 +249,61 @@
     --density-stack-gap: 18px;
   }
 
-  /* Motion tiers: 0 off / 1 gentle / 2 standard flow / 3 follow pointer */
-  html[data-motion="1"] {
-    --ease-spring: var(--ease-out);
-    --stagger: 0ms;
+  /* Reading font presets: 7 offline cross-platform typography stacks (html + body dual selectors for compat) */
+  html[data-font="sans"],
+  body[data-font="sans"] {
+    --font-reading: var(--font-sans);
+    --reading-lh: 1.68;
+    --reading-ls: 0em;
+    --reading-heading-weight: 600;
   }
-  html[data-motion="0"] {
+  html[data-font="serif"],
+  body[data-font="serif"] {
+    --font-reading: var(--font-serif);
+    --reading-lh: 1.88;
+    --reading-ls: 0.02em;
+    --reading-heading-weight: 600;
+  }
+  html[data-font="fangsong"],
+  body[data-font="fangsong"] {
+    --font-reading: var(--font-fangsong);
+    --reading-lh: 1.86;
+    --reading-ls: 0.025em;
+    --reading-heading-weight: 600;
+  }
+  html[data-font="kaiti"],
+  body[data-font="kaiti"] {
+    --font-reading: var(--font-kaiti);
+    --reading-lh: 1.86;
+    --reading-ls: 0.02em;
+    --reading-heading-weight: 600;
+  }
+  html[data-font="rounded"],
+  body[data-font="rounded"] {
+    --font-reading: var(--font-rounded);
+    --reading-lh: 1.74;
+    --reading-ls: 0.01em;
+    --reading-heading-weight: 600;
+  }
+  html[data-font="mono"],
+  body[data-font="mono"] {
+    --font-reading: var(--font-mono-reading);
+    --reading-lh: 1.72;
+    --reading-ls: -0.01em;
+    --reading-heading-weight: 600;
+  }
+  html[data-font="system"],
+  body[data-font="system"] {
+    --font-reading: var(--font-system);
+    --reading-lh: 1.68;
+    --reading-ls: 0em;
+    --reading-heading-weight: 600;
+  }
+
+  /* Motion tiers: UI motion decoupled from background shader flow (data-bg-motion) */
+  html[data-safe-mode="1"],
+  html[data-ui-motion="0"] {
+    --dur-exit: 120ms;
     --dur-comp: 120ms;
     --dur-layout: 120ms;
     --dur-story: 120ms;
@@ -232,6 +313,7 @@
   @media (prefers-reduced-motion: reduce) {
     :root,
     html[data-motion] {
+      --dur-exit: 120ms;
       --dur-comp: 120ms;
       --dur-layout: 120ms;
       --dur-story: 120ms;
@@ -250,6 +332,9 @@
     --bg-subtle: #212633;
     --bg-hover: rgba(255, 255, 255, 0.065);
     --panel: #171B25;
+    --shell-bg: #0E1016;
+    --stage-bg: #171B24;
+    --stage-border: rgba(255, 255, 255, 0.09);
     --ink: #ECEFF6;
     --ink-2: #B3BAC9;
     --ink-3: #9BA4B7;
@@ -274,7 +359,7 @@
     --rule: #2D3746;
     --code-bg: var(--bg-subtle);
     --marker: #E4C04A;
-    --marker-ink: #171200;
+    --marker-ink: #F3D574;
     --marker-soft: rgba(228, 192, 74, 0.16);
     --r-contains: #8D9CFF;
     --r-isa: #B9A4F5;
@@ -309,6 +394,9 @@
     --bg-subtle: #F3F4F6;
     --bg-hover: rgba(15, 23, 42, 0.04);
     --panel: #FAFAFA;
+    --shell-bg: #F3F4F6;
+    --stage-bg: #FFFFFF;
+    --stage-border: rgba(15, 23, 42, 0.085);
     --ink: #0F172A;
     --ink-2: #475569;
     --ink-3: #5C6F8A;
@@ -341,6 +429,9 @@
     --bg-subtle: #1B1E26;
     --bg-hover: rgba(255, 255, 255, 0.055);
     --panel: #0B0C0F;
+    --shell-bg: #08090C;
+    --stage-bg: #12141A;
+    --stage-border: rgba(255, 255, 255, 0.085);
     --ink: #F1F5F9;
     --ink-2: #A6B6CC;
     --ink-3: #8FA0B8;
@@ -375,6 +466,9 @@
     --bg-subtle: #EDE7DA;
     --bg-hover: rgba(56, 42, 28, 0.05);
     --panel: #F6F2E9;
+    --shell-bg: #EFE9DC;
+    --stage-bg: #FCF9F4;
+    --stage-border: #DFD6C5;
     --ink: #231D17;
     --ink-2: #5F5447;
     --ink-3: #6D6153;
@@ -408,6 +502,9 @@
     --bg-subtle: #28221C;
     --bg-hover: rgba(245, 232, 212, 0.06);
     --panel: #15120F;
+    --shell-bg: #110F0C;
+    --stage-bg: #1B1713;
+    --stage-border: rgba(235, 220, 198, 0.11);
     --ink: #EFE9DF;
     --ink-2: #C2B6A6;
     --ink-3: #A69A89;
@@ -514,5 +611,13 @@
     --accent: #D2CEC6;
     --accent-soft: rgba(210, 206, 198, 0.14);
     --accent-ink: #141311;
+  }
+
+  /* Mobile legibility floor (>= 13px for readable copy while scaling smoothly with --font-size-body) */
+  @media (max-width: 860px) {
+    :root {
+      --fs-xs: max(13px, calc(12.5px + var(--fs-delta) * 0.65));
+      --fs-sm: max(13px, calc(13px + var(--fs-delta) * 0.8));
+    }
   }
 }

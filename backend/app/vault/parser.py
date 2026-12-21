@@ -33,15 +33,34 @@ __all__ = [
 ]
 
 # ---------------------------------------------------------------- 正则
-_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_FENCE_RE = re.compile(r"^([ \t]*(?:>[ \t]*)*)(`{3,}|~{3,})")
+_CODE_DIRECTIVE_TAGS: frozenset[str] = frozenset({
+    "include",
+    "define",
+    "ifdef",
+    "ifndef",
+    "endif",
+    "elif",
+    "undef",
+    "pragma",
+    "error",
+    "warning",
+    "line",
+    "region",
+    "endregion",
+    "import",
+})
+_HEX_COLOR_TAG_RE = re.compile(r"^[0-9a-f]{6}(?:[0-9a-f]{2})?$", re.I)
 _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 _LINK_RE = re.compile(r"(!?)\[\[([^\[\]\n]+?)\]\]")
 _INLINE_CODE_RE = re.compile(r"(`+)(.+?)\1")
 _COMMENT_RE = re.compile(r"%%.*?%%")
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S+")
 _MD_LINK_URL_RE = re.compile(r"\]\([^)\s]*\)")
-# 标签：行首或空白/中文标点之后的 #xxx；标签字符为 Unicode 单词字符、- 与 /
-_TAG_RE = re.compile(r"(?:^|(?<=[\s，。；：、（(]))#([\w\-/]+)")
+# 标签：行首或空白/中文标点之后的 #xxx；支持紧邻的平衡英文括号注释如 #脏位(Dirty Bit)，绝不截断出半边括号
+_TAG_RE = re.compile(
+    r"(?:^|(?<=[\s，。；：、（(]))#([\w\-/]+(?:\([A-Za-z0-9][A-Za-z0-9 \-_/+]{0,31}\))?)"
+)
 _BLOCK_RE = re.compile(r"(?:^|\s)\^([A-Za-z0-9][A-Za-z0-9\-]*)\s*$")
 _INT_RE = re.compile(r"[-+]?\d+")
 _FLOAT_RE = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+(?:\.\d*)?[eE][-+]?\d+)")
@@ -451,6 +470,7 @@ def content_lines(text: str) -> Iterator[tuple[int, int, str, str]]:
     """
     _, _, body_off = split_frontmatter(text)
     fence: str | None = None
+    fence_qdepth = 0
     offset = 0
     for idx, raw in enumerate(text.split("\n")):
         line_off = offset
@@ -460,13 +480,38 @@ def content_lines(text: str) -> Iterator[tuple[int, int, str, str]]:
         line = raw[:-1] if raw.endswith("\r") else raw
         m = _FENCE_RE.match(line)
         if fence is not None:
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) \
-                    and line.strip() == m.group(1):
-                fence = None
-            continue
+            # 若引用块内的围栏遇到退出引用块的行（> 层级降低），自动闭合该引用块围栏防误吞后续正文
+            if fence_qdepth > 0:
+                lead_q = re.match(r"^[ \t]*(?:>[ \t]*)*", line)
+                cur_qdepth = lead_q.group(0).count(">") if lead_q else 0
+                if cur_qdepth < fence_qdepth:
+                    fence = None
+                    fence_qdepth = 0
+            if fence is not None:
+                if m:
+                    cand_prefix = m.group(1)
+                    cand_fence = m.group(2)
+                    cand_qdepth = cand_prefix.count(">")
+                    remainder = line[m.end():]
+                    if (
+                        cand_qdepth == fence_qdepth
+                        and cand_fence[0] == fence[0]
+                        and len(cand_fence) >= len(fence)
+                        and not remainder.strip()
+                    ):
+                        fence = None
+                        fence_qdepth = 0
+                continue
         if m:
-            fence = m.group(1)
-            continue
+            fence_prefix = m.group(1)
+            fence_marker = m.group(2)
+            # 反引号围栏的 info string 不能含反引号（CommonMark 规则，避免误把行内三反引号当围栏）
+            if fence_marker[0] == "`" and "`" in line[m.end():]:
+                pass
+            else:
+                fence = fence_marker
+                fence_qdepth = fence_prefix.count(">")
+                continue
         masked = _mask(_COMMENT_RE, _mask(_INLINE_CODE_RE, line))
         yield idx + 1, line_off, masked, line
 
@@ -519,8 +564,64 @@ def iter_link_spans(text: str) -> Iterator[dict]:
             }
 
 
+_PLACEHOLDER_TAGS: frozenset[str] = frozenset({
+    "标签", "tag", "tags", "知识点", "关键词", "示例", "待补充", "分类",
+})
+
+
+def _split_paren_aware(text: str, *, split_spaces: bool) -> list[str]:
+    """括号深度感知切分：在 (...) / （...） 内部严禁按空格或分隔符劈断标签。"""
+    out: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in ("(", "（"):
+            depth += 1
+            buf.append(ch)
+        elif ch in (")", "）"):
+            if depth > 0:
+                depth -= 1
+            buf.append(ch)
+        elif depth == 0 and (ch in (",", "，", "、") or (split_spaces and ch.isspace())):
+            if buf:
+                tok = "".join(buf).strip()
+                if tok:
+                    out.append(tok)
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        tok = "".join(buf).strip()
+        if tok:
+            out.append(tok)
+    return out
+
+
+def _clean_tag_token(raw: str) -> str:
+    """规范化单个标签：剥除前导 #、修剪未闭合括号残缺尾部（如 脏位(Dirty Bit → 脏位），保留完整平衡括号。"""
+    s = str(raw or "").strip().lstrip("#").strip("/")
+    if not s:
+        return ""
+    open_stack: list[int] = []
+    drop_indices: set[int] = set()
+    for idx, ch in enumerate(s):
+        if ch in ("(", "（"):
+            open_stack.append(idx)
+        elif ch in (")", "）"):
+            if open_stack:
+                open_stack.pop()
+            else:
+                drop_indices.add(idx)
+    if open_stack:
+        # 存在未闭合左括号（如 脏位(Dirty Bit），直接截去未闭合尾部，杜绝残缺半边括号入索引
+        s = s[: open_stack[0]]
+    elif drop_indices:
+        s = "".join(ch for i, ch in enumerate(s) if i not in drop_indices)
+    return re.sub(r"\s+", " ", s).strip().strip("/")
+
+
 def _as_list(v: Any, *, split_spaces: bool) -> list[str]:
-    """把 frontmatter 中的 tags/aliases 统一成字符串列表。"""
+    """把 frontmatter 中的 tags/aliases 统一成字符串列表（括号内空格不误切）。"""
     if v is None:
         return []
     items: list[Any]
@@ -529,7 +630,7 @@ def _as_list(v: Any, *, split_spaces: bool) -> list[str]:
         for x in v:
             items.extend(x if isinstance(x, (list, tuple)) else [x])
     else:
-        items = re.split(r"[,\s]+" if split_spaces else r",", str(v))
+        items = _split_paren_aware(str(v), split_spaces=split_spaces)
     out: list[str] = []
     for x in items:
         if x is None or isinstance(x, (dict, list, tuple)):
@@ -541,7 +642,23 @@ def _as_list(v: Any, *, split_spaces: bool) -> list[str]:
 
 
 def _valid_tag(tag: str) -> bool:
-    return bool(tag) and re.search(r"[^\d/\-_]", tag) is not None
+    s = str(tag or "").strip().strip("/")
+    if not s or re.search(r"[^\d/\-_]", s) is None:
+        return False
+    low = s.casefold()
+    if low in _PLACEHOLDER_TAGS or low in _CODE_DIRECTIVE_TAGS:
+        return False
+    if (
+        len(low) in (6, 8)
+        and _HEX_COLOR_TAG_RE.fullmatch(low)
+        and any(c.isdigit() for c in low)
+        and any(c.isalpha() for c in low)
+    ):
+        return False
+    segs = [seg.strip().casefold() for seg in s.split("/") if seg.strip()]
+    if not segs or segs[-1] in _PLACEHOLDER_TAGS:
+        return False
+    return True
 
 
 def _dedupe(items: list[str]) -> list[str]:
@@ -593,7 +710,7 @@ def parse_markdown(text: str, path: str = "") -> dict:
         # 标签：先屏蔽链接、URL 与 Markdown 链接地址
         tag_line = _mask(_MD_LINK_URL_RE, _mask(_URL_RE, _mask(_LINK_RE, masked)))
         for tm in _TAG_RE.finditer(tag_line):
-            tag = tm.group(1).strip("/")
+            tag = _clean_tag_token(tm.group(1))
             if _valid_tag(tag):
                 body_tags.append(tag)
         # 块 id
@@ -609,8 +726,8 @@ def parse_markdown(text: str, path: str = "") -> dict:
         else:
             para.append(raw.strip())
 
-    fm_tags = [t.lstrip("#") for t in _as_list(fm.get("tags", fm.get("tag")), split_spaces=True)]
-    tags = _dedupe([t for t in fm_tags if t] + body_tags)
+    fm_tags = [_clean_tag_token(t) for t in _as_list(fm.get("tags", fm.get("tag")), split_spaces=True)]
+    tags = _dedupe([t for t in fm_tags if _valid_tag(t)] + body_tags)
     aliases = _dedupe(_as_list(fm.get("aliases", fm.get("alias")), split_spaces=False))
 
     title = fm.get("title")

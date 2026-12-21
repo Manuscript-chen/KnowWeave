@@ -7,21 +7,75 @@ run_turn() 是一个异步生成器，产出推送给前端的事件（dict，�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass, field
 
 from typing import Any
 
-from .. import db
+from .. import config, db
 from ..providers.base import Message, ToolCall, Usage
 from ..providers.mock import register_mock
 from ..providers.registry import llm_by_id, llm_for
-from ..util import count_tokens
+from ..util import count_tokens, extract_topic
 from . import context as ctxeng
 from . import expression, hooks, prompts, sessions, tools
 from .seed import settings as harness_settings
+
+log = logging.getLogger(__name__)
+
+_INCOGNITO_BLOCKED_WRITE_TOOLS = frozenset({
+    "memory",
+    "adapt_teaching_habit",
+    "adjust_today_plan",
+    "update_learning_goal",
+    "add_to_parking",
+    "resolve_parking",
+    "manage_skill",
+})
+
+
+def _build_quick_toggles_block(quick_toggles: dict[str, Any] | None, *, lang_code: str = "zh-CN") -> str:
+    """将本轮快捷开关（引导学 / 配事例图）组装为极简动态指令块（严格不进静态前缀，保 KV 缓存 100% 不变）。"""
+    if not isinstance(quick_toggles, dict):
+        return ""
+    lines: list[str] = []
+    if quick_toggles.get("guided_learning"):
+        if lang_code == "en":
+            lines.append(
+                "- Guided Learning ON: Do not spoil the final answer or full solution upfront; activate prior knowledge "
+                "and ask one small heuristic question to guide the learner one step forward."
+            )
+        elif lang_code == "ja":
+            lines.append(
+                "- ガイド学習 ON：最終結論や完全解答を先出しせず、既知の知識を呼び起こしてから小さな問いを 1 つ投げ、1 歩ずつ自力導出を促してください。"
+            )
+        else:
+            lines.append(
+                "- 本轮学习者开启了“引导学”开关：不要直接剧透最终结论或整套标准答案，先激活旧知并用 1 个小步启发问题引导对方自己推导，每轮只推进一步。"
+            )
+    if quick_toggles.get("visual_examples"):
+        if lang_code == "en":
+            lines.append(
+                "- Visual Examples ON: If the topic involves circuit topologies, hardware structures, anatomy, geography, physics apparatus, or standard diagrams, "
+                "call `search_visual_example` directly to emit a local cached ```figure card; "
+                "for mathematical functions or parameter relationships, prefer an interactive ```plot block with `params` sliders, `presets`, and `markers`."
+            )
+        elif lang_code == "ja":
+            lines.append(
+                "- 図解・事例図 ON：回路・構造・解剖・地理・物理装置など実物や原理図が有効な話題では `search_visual_example` を直接呼び出し、本機キャッシュの ```figure カードを出力してください。関数やパラメータ比較では `params` スライダー・`presets`・`markers` 付き ```plot を優先してください。"
+            )
+        else:
+            lines.append(
+                "- 本轮学习者开启了“配事例图”开关：若本话题涉及电路拓扑、硬件结构、生物解剖、地理地貌、物理实验装置或经典结构图，请直接调用 `search_visual_example` "
+                "获取本机缓存高清实图并输出 ```figure 卡；若属数学函数或参数关系，优先输出带 `params` 滑块、`presets` 与 `markers` 的 ```plot 互动图。"
+            )
+    if not lines:
+        return ""
+    return "<quick_toggles>\n" + "\n".join(lines) + "\n</quick_toggles>"
 
 
 @dataclass
@@ -120,7 +174,7 @@ def _mock_domain(topic: str, user: str) -> str:
 
 
 def _mock_tutor(req) -> str:
-    from ..providers.mock import extract_mock_topic
+    from ..util import extract_topic
 
     real_users = [
         m.content or ""
@@ -130,9 +184,9 @@ def _mock_tutor(req) -> str:
     user = real_users[-1] if real_users else next((m.content for m in reversed(req.messages) if m.role == "user"), "")
     first_user = real_users[0] if real_users else user
     n_user = len(real_users)
-    topic = extract_mock_topic(user, "当前概念")
+    topic = extract_topic(user, "当前概念")
     if len(topic) <= 2 or re.search(r"没听懂|不懂|太难|太简单|讲深|继续|然后", topic):
-        topic = extract_mock_topic(first_user, topic)
+        topic = extract_topic(first_user, topic)
     domain = _mock_domain(topic, first_user)
     reply_lang, _ = prompts.resolve_reply_language()
     if reply_lang == "en":
@@ -409,7 +463,7 @@ def _mock_tutor(req) -> str:
 
 
 def _mock_feynman(req) -> str:
-    from ..providers.mock import extract_mock_topic
+    from ..util import extract_topic
 
     real_users = [
         m.content or ""
@@ -418,7 +472,7 @@ def _mock_feynman(req) -> str:
     ]
     user = real_users[-1] if real_users else next((m.content for m in reversed(req.messages) if m.role == "user"), "")
     first_user = real_users[0] if real_users else user
-    topic = extract_mock_topic(first_user, "这个知识点")
+    topic = extract_topic(first_user, "这个知识点")
     if re.search(r"讲完|结束|就这样", user):
         feyn = json.dumps(
             {"right": [f"用自己的话梳理了「{topic}」的主线思路"],
@@ -462,10 +516,10 @@ def _mock_feynman(req) -> str:
 
 
 def _mock_quiz(req) -> str:
-    from ..providers.mock import extract_mock_topic
+    from ..util import extract_topic
 
     user = next((m.content for m in reversed(req.messages) if m.role == "user"), "")
-    topic = extract_mock_topic(user, "基础概念")
+    topic = extract_topic(user, "基础概念")
     domain = _mock_domain(topic, user)
     if domain == "fourier":
         q = {"question": "$\\int_{0}^{2\\pi} \\sin 3x \\cdot \\cos 5x\\,dx$ 的值是？", "options": ["0", "$\\pi$", "$2\\pi$", "1"],
@@ -488,7 +542,7 @@ CHECKPOINT_TAG_CLOSE = "</conversation_checkpoint>"
 CHECKPOINT_PREAMBLE = "这是对之前对话的压缩记录，当作已知背景，不要复述，直接接着后面的消息继续。"
 
 # ------------------------------------------------------------------ 历史：检查点承接 + 大工具输出修剪 + 约束程序兜底压缩
-COMPACT_PROMPT = """请将下面的历史学习对话浓缩为一份结构化承接摘要（总篇幅控制在 700 字以内），严格按以下 6 个栏目整理（某栏确实无内容可省略）：
+COMPACT_PROMPT = """请将下面的历史学习对话浓缩为一份结构化承接摘要（总篇幅控制在 1800 字以内，保持 6 栏结构、核心公式与关键推导结论完整，勿中途截断），严格按以下 6 个栏目整理（某栏确实无内容可省略）：
 - 学习目标：
 - 学习者明确提出的要求：（如“先别给答案”“用提问带我”“不要展开支线”“用英文回答”等教学方式、范围或语言约定，尽量保留原话）
 - 已理清的结论与学习者洞察：
@@ -538,6 +592,12 @@ _EXTRA_CONSTRAINT_PATTERNS: list[re.Pattern[str]] = [
     ),
     re.compile(r"(?:记住要求|注意要求|我的要求是|请遵守|务必做到)[：:\s]*([^。！？\n]{3,48})", re.I),
 ]
+_TRANSIENT_CONSTRAINT_RE = re.compile(
+    r"三句话|3\s*句话|两三句|几句话|简短说|这次先|本轮先|这一次先|这一轮先|"
+    r"先用\s*\d+\s*分钟|只有\s*\d+\s*分钟|赶地铁|赶时间|临时(?:先|极简|简单)|就这一次|"
+    r"平时(?:还是|照常)|just\s+this\s+once|one[- ]?off|in\s+a\s+hurry",
+    re.I,
+)
 _FORMULA_SPAN_RE = re.compile(r"\$\$([^$]+?)\$\$|\$(?!\$)([^$\n]+?)\$")
 
 
@@ -587,7 +647,7 @@ def extract_learner_constraints(old_rows: list[dict], prev_summary: str = "") ->
         if m_prev:
             for item in re.split(r"[；;]+", m_prev.group(1)):
                 cl = item.strip().strip("。，, ")
-                if not cl or cl in ("无", "暂无", "未指定"):
+                if not cl or cl in ("无", "暂无", "未指定") or _TRANSIENT_CONSTRAINT_RE.search(cl):
                     continue
                 if _SOCRATIC_CONSTRAINT_RE.search(cl):
                     if cl not in socratic_clauses:
@@ -606,24 +666,36 @@ def extract_learner_constraints(old_rows: list[dict], prev_summary: str = "") ->
         else:
             for seg in re.split(r"[。！？!\?\n]+", txt):
                 seg_s = seg.strip()
-                if not seg_s:
+                if not seg_s or _TRANSIENT_CONSTRAINT_RE.search(seg_s):
                     continue
                 if _SOCRATIC_CONSTRAINT_RE.search(seg_s):
                     # 截取包含触发语的紧凑原话子句
                     sub_clauses = [
                         sc.strip()
                         for sc in re.split(r"[，,；;]+", seg_s)
-                        if _SOCRATIC_CONSTRAINT_RE.search(sc)
-                        or any(ep.search(sc) for ep in _EXTRA_CONSTRAINT_PATTERNS)
+                        if not _TRANSIENT_CONSTRAINT_RE.search(sc)
+                        and (
+                            _SOCRATIC_CONSTRAINT_RE.search(sc)
+                            or any(ep.search(sc) for ep in _EXTRA_CONSTRAINT_PATTERNS)
+                        )
                     ]
                     picked = "，".join(sub_clauses)[:56] if sub_clauses else seg_s[:56]
-                    if picked and picked not in socratic_clauses:
+                    if picked and not _TRANSIENT_CONSTRAINT_RE.search(picked) and picked not in socratic_clauses:
                         socratic_clauses.append(picked)
-        for pat in _EXTRA_CONSTRAINT_PATTERNS:
-            for m in pat.finditer(txt):
-                val = (m.group(1) if m.lastindex else m.group(0)).strip().strip("，,。；; ")
-                if val and val not in other_clauses and val not in socratic_clauses:
-                    other_clauses.append(val[:56])
+        for seg in re.split(r"[。！？!\?\n]+", txt):
+            seg_s = seg.strip()
+            if not seg_s or _TRANSIENT_CONSTRAINT_RE.search(seg_s):
+                continue
+            for pat in _EXTRA_CONSTRAINT_PATTERNS:
+                for m in pat.finditer(seg_s):
+                    val = (m.group(1) if m.lastindex else m.group(0)).strip().strip("，,。；; ")
+                    if (
+                        val
+                        and not _TRANSIENT_CONSTRAINT_RE.search(val)
+                        and val not in other_clauses
+                        and val not in socratic_clauses
+                    ):
+                        other_clauses.append(val[:56])
 
     merged: list[str] = []
     for c in [*socratic_clauses, *other_clauses]:
@@ -729,6 +801,56 @@ def extract_unanswered_questions(old_rows: list[dict], limit: int = 2, prev_summ
     return pending[-limit:]
 
 
+def _truncate_summary_boundary(text: str, max_chars: int = 2200) -> str:
+    """按换行或句号边界安全截断摘要，严禁拦腰切断 LaTeX 公式（$...$ / $$...$$）或六栏结构。"""
+    s = str(text or "").strip()
+    if len(s) <= max_chars:
+        return s
+
+    # 先确保上限位置不落在任何完整公式跨度内部
+    limit = max_chars
+    for m in _FORMULA_SPAN_RE.finditer(s):
+        if m.start() < limit < m.end():
+            limit = m.start()
+            break
+    if limit <= 0:
+        limit = max_chars
+
+    min_keep = int(max_chars * 0.60)
+    cut = -1
+    # 1) 优先在换行边界截断，保住完整栏目行
+    nl_pos = s.rfind("\n", min_keep, limit + 1)
+    if nl_pos != -1:
+        cut = nl_pos
+    else:
+        # 2) 其次在中文/英文句末标点边界截断
+        best_punct = -1
+        for sep in ("。", "！", "？", "；", ". ", "! ", "? "):
+            pos = s.rfind(sep, min_keep, limit + 1)
+            if pos != -1:
+                end_pos = pos + len(sep)
+                if end_pos <= limit and end_pos > best_punct:
+                    best_punct = end_pos
+        if best_punct != -1:
+            cut = best_punct
+        else:
+            cut = limit
+
+    # 再次校验切点不落入公式内部且不遗留未闭合的 $
+    for m in _FORMULA_SPAN_RE.finditer(s):
+        if m.start() < cut < m.end():
+            cut = m.start()
+            break
+    candidate = s[:cut].rstrip()
+    # 防止尾部残留孤立的未配对 $ 或 $$
+    no_disp = candidate.replace("$$", "")
+    if no_disp.count("$") % 2 == 1:
+        last_dollar = candidate.rfind("$")
+        if last_dollar > min_keep // 2:
+            candidate = candidate[:last_dollar].rstrip()
+    return candidate
+
+
 def _enforce_summary_anchors(summary: str, old_rows: list[dict], prev_summary: str = "") -> str:
     """对模型或本地生成的摘要做程序化锚点兜底，确保学习者约束、关键公式和未答提问不丢失。"""
     base = re.sub(r"<think(?:ing)?>[\s\S]*?(?:</think(?:ing)?>|$)", "", (summary or ""), flags=re.I).strip()
@@ -777,7 +899,7 @@ def _enforce_summary_anchors(summary: str, old_rows: list[dict], prev_summary: s
             else:
                 base = f"{base}\n- 当前卡点与尚未回答的提问：{q_join}".strip()
 
-    return base[:880]
+    return _truncate_summary_boundary(base, 2200)
 
 
 def _build_compaction_dialog(old_rows: list[dict], max_chars: int = 12000) -> str:
@@ -824,7 +946,7 @@ def _local_extractive_summary(prev_summary: str, old_rows: list[dict]) -> str:
     """当摘要模型超时或连接异常时的本地兜底压缩：给旧摘要预留独立头部额度，绝不因尾部切片丢掉旧摘要与约束。"""
     head_part = ""
     if prev_summary and prev_summary.strip():
-        head_part = prev_summary.strip()[:280]
+        head_part = _truncate_summary_boundary(prev_summary.strip(), 800)
 
     turn_snippets: list[str] = []
     dialog_rows = [r for r in old_rows if r.get("role") in ("user", "assistant") and (r.get("content") or "").strip()]
@@ -842,7 +964,7 @@ def _local_extractive_summary(prev_summary: str, old_rows: list[dict]) -> str:
             turn_snippets.append(f"{role_lbl}：{clean_c}")
 
     # 从最新片段往前填充剩余预算，优先丢弃中间较旧的常规叙述，绝不截掉开头的 head_part
-    tail_budget = 400 if head_part else 640
+    tail_budget = 1100 if head_part else 1700
     kept_tail: list[str] = []
     used = 0
     for sn in reversed(turn_snippets):
@@ -872,9 +994,9 @@ def _mock_compact(req) -> str:
             pseudo_rows.append({"role": "user", "content": ln[5:].strip()})
         elif ln.startswith("assistant:"):
             pseudo_rows.append({"role": "assistant", "content": ln[10:].strip()})
-    from ..providers.mock import extract_mock_topic
+    from ..util import extract_topic
     first_u = next((r["content"] for r in pseudo_rows if r["role"] == "user"), "")
-    goal = extract_mock_topic(first_u, "当前学习主题")
+    goal = extract_topic(first_u, "当前学习主题")
     if prev_txt:
         gm = re.search(r"学习目标[：:]\s*([^\n]+)", prev_txt)
         if gm and gm.group(1).strip():
@@ -897,7 +1019,7 @@ def _mock_compact(req) -> str:
     if pending_qs:
         lines.append(f"- 当前卡点与尚未回答的提问：{'；'.join(pending_qs)}")
     lines.append(f"- 下一步推进计划：承接「{goal[:28]}」继续检验边界条件或回答遗留问题")
-    return "\n".join(lines)[:700]
+    return _truncate_summary_boundary("\n".join(lines), 2200)
 
 
 def _mock_chat(req) -> str:
@@ -906,9 +1028,12 @@ def _mock_chat(req) -> str:
 
     user = _mock_mod._last_user(req)
     sys_full = req.full_system() or ""
+    wc_tail = "\n".join(m.wire_context for m in req.messages if m.role == "user" and m.wire_context)
+    if wc_tail:
+        sys_full = f"{sys_full}\n{wc_tail}" if sys_full else wc_tail
     all_ctx = sys_full + "\n" + "\n".join(m.content or "" for m in req.messages if m.role == "user")
     has_sources = bool(re.search(r"<sources>\s*\S[\s\S]*?</sources>", all_ctx))
-    topic = _mock_mod.extract_mock_topic(user, "当前问题")
+    topic = extract_topic(user, "当前问题")
 
     visual_pinned = bool(re.search(r"(?:已启用技能|置顶技能|触发技能)：[^\n]*分步白板", sys_full))
     visual_requested = bool(visual_pinned or re.search(r"白板|边讲边画|分步图|画图|stepboard|图解", user, re.I))
@@ -1146,8 +1271,7 @@ def build_checkpoint_message(conv_summary: str, session: dict | None = None) -> 
     clean_sum = _plan_state.strip_plan_marker(conv_summary)
     if not clean_sum:
         return None
-    from ..util import truncate_tokens
-    body = truncate_tokens(clean_sum, 860)
+    body = _truncate_summary_boundary(clean_sum, 2200)
     goal_txt = resolve_active_learning_goal(session)
     if goal_txt and goal_txt.split("（", 1)[0] not in body and "持久学习目标：" not in body:
         body = f"- 当前持久学习目标：{goal_txt}\n{body}"
@@ -1183,40 +1307,77 @@ async def load_history(session: dict, budget: int, hs: dict, run_id: str | None 
     summary = _plan_state.strip_plan_marker(session.get("summary") or "")
 
     def total(rs):
-        return sum(count_tokens(r.get("content")) + count_tokens(json.dumps(r.get("tool_calls") or "")) for r in rs)
+        return sum(
+            count_tokens(r.get("content"))
+            + count_tokens(json.dumps(r.get("tool_calls") or ""))
+            + (count_tokens((r.get("meta") or {}).get("wire_context") or "") if r.get("id") != current_user_mid else 0)
+            for r in rs
+        )
 
     eff_budget = max(1800, int(budget))
     keep_n = int(hs.get("keep_tool_results", 2))
+    compact_threshold = float(hs.get("compact_threshold", 0.8))
+    compact_budget = eff_budget
+    if model_window >= 96000 and eff_budget >= 4000:
+        # 对 128K+ 大窗口模型放宽首次（32K）及续压（26K）触发线，大幅延长连续多轮稳定前缀寿命
+        win_floor = min(int(model_window * (0.25 if not summary else 0.20)), 32000 if not summary else 26000)
+        compact_budget = max(eff_budget, win_floor)
 
-    def _apply_pre_prune_tool_rows(src_rows: list[dict]) -> list[dict]:
-        """在评估是否需要调用模型做全量压缩前，先对超出保留轮次的旧大块工具输出掐头去尾；若压力已降下即可跳过全量摘要。"""
-        if total(src_rows) <= int(eff_budget * 0.65):
-            return src_rows
-        u_pos = [idx for idx, rr in enumerate(src_rows) if rr["role"] == "user"]
-        cut_idx = u_pos[-keep_n] if len(u_pos) >= keep_n else 0
-        if cut_idx <= 0:
+    def _apply_latched_pruning(src_rows: list[dict], pruned_ids: set[str]) -> list[dict]:
+        """第 1 步（确定性重放既有水位）：对已锁存在 microcompact_pruned_ids 中的消息始终确定性渲染为修剪/脱水形态。"""
+        if not pruned_ids:
             return src_rows
         out_rows: list[dict] = []
-        for idx, rr in enumerate(src_rows):
-            rc = rr.get("content") or ""
-            if rr.get("role") == "tool" and idx < cut_idx and count_tokens(rc) > 320 and "...[较早工具 " not in rc:
-                pruned_c = _prune_old_tool_result_text(
-                    rc,
-                    rr.get("name") or "tool",
-                    msg_id=str(rr.get("id") or ""),
-                    call_id=str(rr.get("tool_call_id") or ""),
-                )
-                out_rows.append({**rr, "content": pruned_c, "_tool_pruned": True})
-            elif rr.get("role") == "assistant" and idx < cut_idx and "```stepboard" in rc.lower() and re.search(r"<(?:svg|g|rect|circle|path)\b", rc, re.I):
-                dehydrated = _dehydrate_stepboard_blocks(rc)
-                out_rows.append({**rr, "content": dehydrated, "_svg_dehydrated": True})
-            else:
-                out_rows.append(rr)
+        for rr in src_rows:
+            rid = str(rr.get("id") or "")
+            if rid and rid in pruned_ids:
+                rc = rr.get("content") or ""
+                if rr.get("role") == "tool" and count_tokens(rc) > 320 and "...[较早工具 " not in rc:
+                    pruned_c = _prune_old_tool_result_text(
+                        rc,
+                        rr.get("name") or "tool",
+                        msg_id=rid,
+                        call_id=str(rr.get("tool_call_id") or ""),
+                    )
+                    out_rows.append({**rr, "content": pruned_c, "_tool_pruned": True})
+                    continue
+                if rr.get("role") == "assistant" and "```stepboard" in rc.lower() and re.search(r"<(?:svg|g|rect|circle|path)\b", rc, re.I):
+                    dehydrated = _dehydrate_stepboard_blocks(rc)
+                    out_rows.append({**rr, "content": dehydrated, "_svg_dehydrated": True})
+                    continue
+            out_rows.append(rr)
         return out_rows
 
-    rows = _apply_pre_prune_tool_rows(rows)
+    # 离散水位锁存微压缩（Epoch-Frozen Microcompaction）：
+    # 1) 已有修剪 ID 始终确定性重放；
+    # 2) 仅当总 token 超过 compact_budget * 0.75 时才批量推进 1 次水位并落库，期间多轮历史 0 字节改写。
+    pruned_ids_set: set[str] = {str(x) for x in (meta.get("microcompact_pruned_ids") or []) if x}
+    rows = _apply_latched_pruning(rows, pruned_ids_set)
+    micro_watermark = int(compact_budget * 0.75)
+    if total(rows) > micro_watermark:
+        u_pos = [idx for idx, rr in enumerate(rows) if rr["role"] == "user"]
+        cut_idx = u_pos[-keep_n] if len(u_pos) >= keep_n else 0
+        if cut_idx > 0:
+            newly_latched: list[str] = []
+            for idx, rr in enumerate(rows[:cut_idx]):
+                rid = str(rr.get("id") or "")
+                if not rid or rid in pruned_ids_set:
+                    continue
+                rc = rr.get("content") or ""
+                if rr.get("role") == "tool" and count_tokens(rc) > 320 and "...[较早工具 " not in rc:
+                    newly_latched.append(rid)
+                elif rr.get("role") == "assistant" and "```stepboard" in rc.lower() and re.search(r"<(?:svg|g|rect|circle|path)\b", rc, re.I):
+                    newly_latched.append(rid)
+            if newly_latched:
+                pruned_ids_set.update(newly_latched)
+                rows = _apply_latched_pruning(rows, pruned_ids_set)
+                meta["microcompact_pruned_ids"] = sorted(pruned_ids_set)
+                try:
+                    sessions.update_session(session["id"], {"meta": meta})
+                except Exception:  # noqa: BLE001
+                    log.debug("Failed persisting microcompact_pruned_ids for session %s", session["id"], exc_info=True)
 
-    if total(rows) > eff_budget * float(hs.get("compact_threshold", 0.8)) and len(rows) > 4:
+    if total(rows) > compact_budget * compact_threshold and len(rows) > 4:
         keep_from = max(1, len(rows) - 6)
         while keep_from > 0 and rows[keep_from]["role"] != "user":
             keep_from -= 1
@@ -1235,6 +1396,10 @@ async def load_history(session: dict, budget: int, hs: dict, run_id: str | None 
                 timeout=20.0,
             )
             meta["compacted_upto"] = old[-1]["id"]
+            alive_ids = {str(r.get("id") or "") for r in rows}
+            meta["microcompact_pruned_ids"] = sorted(pid for pid in pruned_ids_set if pid in alive_ids)
+            meta["delivered_skill_ids"] = []
+            meta.pop("delivered_sigs", None)
             stored_sum = _plan_state.preserve_plan_in_summary(session["id"], summary)
             sessions.update_session(session["id"], {"summary": stored_sum, "meta": meta})
             events.append({"type": "compacted", "messages": len(old), "summary": summary[:200]})
@@ -1251,18 +1416,20 @@ async def load_history(session: dict, budget: int, hs: dict, run_id: str | None 
     if hard_dropped:
         summary = _local_extractive_summary(summary, hard_dropped)
         meta["compacted_upto"] = hard_dropped[-1]["id"]
+        alive_ids = {str(r.get("id") or "") for r in rows}
+        meta["microcompact_pruned_ids"] = sorted(pid for pid in pruned_ids_set if pid in alive_ids)
+        meta["delivered_skill_ids"] = []
+        meta.pop("delivered_sigs", None)
         stored_sum = _plan_state.preserve_plan_in_summary(session["id"], summary)
         sessions.update_session(session["id"], {"summary": stored_sum, "meta": meta})
         events.append({"type": "compacted", "messages": len(hard_dropped), "summary": summary[:200], "hard_cap": True})
 
-    # 缓存友好微压缩（Microcompaction）：
-    # 1) 历史总 token 低于预算 65% 时，绝不改写历史中的旧 tool 消息，保持 KV 提示缓存前缀 100% 字节稳定；
-    # 2) 仅当历史逼近预算（> 65%）时，对超出 keep_tool_results 的大块旧工具输出做掐头去尾修剪，保留会话日志定位符。
-    rows = _apply_pre_prune_tool_rows(rows)
     single_msg_token_cap = max(480, int(model_window * 0.38))
     msgs: list[Message] = []
     for r in rows:
-        m = sessions.to_message(r)
+        # 对未压缩窗口内全部历史 user 消息开启 include_wire_context=True，实现跨轮 100% 字节级精确重放；
+        # 当前本轮 user_msg 留空，由 Step 0 经 req.system_dynamic 注入并在 Step 1..N 冻结锚定。
+        m = sessions.to_message(r, include_wire_context=(r.get("id") != current_user_mid))
         if m.content and count_tokens(m.content) > single_msg_token_cap:
             char_cap = single_msg_token_cap * 2
             m.content = (
@@ -1475,7 +1642,27 @@ async def _sync_chat_to_daily_and_graph(
         if hit:
             _add_match(hit)
 
+    # 零 LLM 轻量扫描本轮提问中明确提到的已有原子概念（即使会话标题泛化也能自动同步学习路径）
+    q_low = str(query or "").strip().casefold()
+    if len(q_low) >= 4:
+        q_hits: list[tuple[int, dict[str, Any]]] = []
+        for c_row in _g.list_concepts() or []:
+            if c_row.get("kind") == "idea":
+                continue
+            cname = str(c_row.get("name") or "").strip()
+            if len(cname) < 3 or _curator.is_coarse_concept(c_row):
+                continue
+            if cname.casefold() in q_low:
+                q_hits.append((len(cname), c_row))
+        q_hits.sort(key=lambda pair: pair[0], reverse=True)
+        for _, c_hit in q_hits[:2]:
+            _add_match(c_hit, front=not matched_ids)
+
     # 1) 真实互动 >= 2 轮：已有概念记 dialogue_learning；全新话题（无已有节点命中）复用干净会话标题落初步 learning 节点
+    session_subject_hint = _planner._infer_discipline(
+        f"{(cur_sess or {}).get('topic') or ''} {(cur_sess or {}).get('title') or ''} {str(query or '')[:120]}",
+        "",
+    ) or ""
     created_draft_node = ""
     if u_turns >= 2 and len((query or "").strip()) >= 8 and answer:
         if matched_ids:
@@ -1487,7 +1674,7 @@ async def _sync_chat_to_daily_and_graph(
             clean_name = _se._clean_concept_name(raw_topic)
             if _se._is_valid_concept_name(clean_name) and not _curator.is_coarse_concept_name(clean_name):
                 try:
-                    subj = _planner._infer_discipline(clean_name, "") or None
+                    subj = _planner._infer_discipline(clean_name, session_subject_hint) or None
                     c_new = await _g.upsert_concept(clean_name, subj, f"对话进行中初步建立的学习主题：{clean_name}", status="learning", source_origin="chat")
                     _g.record_concept_event(c_new["id"], "dialogue_learning", {"session_id": session_id, "turns": u_turns, "auto_draft": True})
                     _add_match(c_new)
@@ -1495,8 +1682,9 @@ async def _sync_chat_to_daily_and_graph(
                 except Exception:  # noqa: BLE001
                     log.debug("Failed creating draft chat concept node", exc_info=True)
 
-    # 2) 解析主模型回复中的 ```prereq 块 → 优先锚定本轮 current_topic，建立有序前置链并保护已掌握/手标掌握概念零降级
+    # 2) 解析主模型回复中的 ```prereq 块 → 仅作为待确认提案（confirmed=0）记录软建议，绝不零审核写入正式边或强行插队今日计划
     prereq_linked: list[str] = []
+    prereq_proposals: list[dict[str, Any]] = []
     prereq_anchor_name = ""
     for pq in _extract_prereq_blocks(answer):
         raw_chain = [
@@ -1519,14 +1707,14 @@ async def _sync_chat_to_daily_and_graph(
                 if _is_valid_prereq_name(ct, _se) and not _curator.is_coarse_concept_name(ct):
                     anchor_c = _g.find_concept(ct)
                     if not anchor_c:
-                        subj_ct = _planner._infer_discipline(ct, "") or None
+                        subj_ct = _planner._infer_discipline(ct, session_subject_hint) or None
                         anchor_c = await _g.upsert_concept(ct, subj_ct, f"对话在学主题：{ct}", status="learning", source_origin="chat")
                     _g.record_concept_event(anchor_c["id"], "dialogue_learning", {"session_id": session_id, "turns": max(1, u_turns)})
                     _add_match(anchor_c, front=True)
                     prereq_anchor_name = anchor_c.get("name") or ct
             if not anchor_c and matched_ids:
                 anchor_c = _g.get_concept(matched_ids[0])
-            subj_anchor = (anchor_c or {}).get("subject") or None
+            subj_anchor = (anchor_c or {}).get("subject") or session_subject_hint or None
 
             chain_nodes: list[dict[str, Any]] = []
             for miss_name in chain_names:
@@ -1543,58 +1731,97 @@ async def _sync_chat_to_daily_and_graph(
                         is_protected_mastered = True
                     miss_c = existing_m
                 else:
-                    subj_m = subj_anchor or _planner._infer_discipline(miss_name, "") or None
+                    subj_m = _planner._infer_discipline(miss_name, subj_anchor or "") or subj_anchor or None
+                    # 仅建待确认软提案节点（status='new'，不把未核验 AI 推导直接固化进永久摘要或强塞 review 队列）
                     miss_c = await _g.upsert_concept(
                         miss_name,
                         subj_m,
-                        pq.get("reason") or "对话中识别出的前置薄弱基础",
-                        status="review",
-                        source_origin="chat",
+                        f"对话中识别的待确认前置建议：{miss_name}",
+                        status="new",
+                        source_origin="chat_prereq",
                     )
-                    if float(miss_c.get("mastery") or 0.0) <= 0.0:
-                        _g.set_mastery(miss_c["id"], 0.2, "review")
                 chain_nodes.append(miss_c)
                 if not is_protected_mastered:
                     prereq_linked.append(miss_c.get("name") or miss_name)
 
-            # 按有序链连边：prereq_1 -> prereq_2 -> ... -> anchor_c（严防自环）
+            # 仅以待确认提案（confirmed=False）写入前置建议边，等待学习者确认后才升级为正式边与今日计划补漏
+            def _same_subj_ok(a_node: dict[str, Any], b_node: dict[str, Any]) -> bool:
+                da = _planner._infer_discipline(str(a_node.get("name") or ""), str(a_node.get("subject") or ""))
+                db_s = _planner._infer_discipline(str(b_node.get("name") or ""), str(b_node.get("subject") or ""))
+                if da and db_s and da.casefold() != db_s.casefold():
+                    return False
+                return True
+
             for idx_n, cur_n in enumerate(chain_nodes):
                 if idx_n + 1 < len(chain_nodes):
                     nxt_n = chain_nodes[idx_n + 1]
-                    if cur_n["id"] != nxt_n["id"]:
-                        _g.add_link(
+                    if (
+                        cur_n["id"] != nxt_n["id"]
+                        and _same_subj_ok(cur_n, nxt_n)
+                        and not _g.would_create_prereq_cycle(cur_n["id"], nxt_n["id"])
+                    ):
+                        lk_row = _g.add_link(
                             cur_n["id"],
                             nxt_n["id"],
                             "prereq",
-                            pq.get("reason") or f"学习「{nxt_n['name']}」所需前置基础",
-                            confirmed=True,
+                            pq.get("reason") or f"建议先巩固「{cur_n['name']}」再学「{nxt_n['name']}」（待确认）",
+                            confirmed=False,
                             origin="chat_prereq",
-                            confidence=0.9,
+                            confidence=0.6,
                         )
+                        prereq_proposals.append({
+                            "link_id": lk_row["id"],
+                            "concept_id": cur_n["id"],
+                            "name": cur_n["name"],
+                            "target_id": nxt_n["id"],
+                            "target_name": nxt_n["name"],
+                            "reason": str(pq.get("reason") or ""),
+                            "confirmed": bool(lk_row.get("confirmed")),
+                        })
             if chain_nodes and anchor_c:
                 last_n = chain_nodes[-1]
-                if last_n["id"] != anchor_c["id"]:
-                    _g.add_link(
+                if (
+                    last_n["id"] != anchor_c["id"]
+                    and _same_subj_ok(last_n, anchor_c)
+                    and not _g.would_create_prereq_cycle(last_n["id"], anchor_c["id"])
+                ):
+                    lk_row = _g.add_link(
                         last_n["id"],
                         anchor_c["id"],
                         "prereq",
-                        pq.get("reason") or f"学习「{anchor_c['name']}」所需前置基础",
-                        confirmed=True,
+                        pq.get("reason") or f"建议先巩固「{last_n['name']}」再学「{anchor_c['name']}」（待确认）",
+                        confirmed=False,
                         origin="chat_prereq",
-                        confidence=0.9,
+                        confidence=0.6,
                     )
+                    prereq_proposals.append({
+                        "link_id": lk_row["id"],
+                        "concept_id": last_n["id"],
+                        "name": last_n["name"],
+                        "target_id": anchor_c["id"],
+                        "target_name": anchor_c["name"],
+                        "reason": str(pq.get("reason") or ""),
+                        "confirmed": bool(lk_row.get("confirmed")),
+                    })
         except Exception:  # noqa: BLE001
-            log.debug("Failed wiring prereq chain from chat reply", exc_info=True)
+            log.debug("Failed wiring prereq proposal from chat reply", exc_info=True)
 
-    # 3) 记录本会话最近活跃概念 ID 到 session.meta（供学习路径锚点精准切换）
-    if matched_ids and cur_sess:
+    # 3) 记录本会话最近活跃概念 ID 与待确认前置提案到 session.meta（供前端轻提示卡片确认或一键撤销）
+    if (matched_ids or prereq_proposals) and cur_sess:
         try:
-            s_meta = {**(cur_sess.get("meta") or {}), "last_active_concept_id": matched_ids[0]}
+            s_meta = dict(cur_sess.get("meta") or {})
+            if matched_ids:
+                s_meta["last_active_concept_id"] = matched_ids[0]
+            if prereq_proposals:
+                prev_props = [x for x in (s_meta.get("pending_prereq_proposals") or []) if isinstance(x, dict)]
+                seen_lids = {str(x.get("link_id") or "") for x in prereq_proposals}
+                merged_props = [*prereq_proposals, *[x for x in prev_props if str(x.get("link_id") or "") not in seen_lids]][:12]
+                s_meta["pending_prereq_proposals"] = merged_props
             sessions.update_session(session_id, {"meta": s_meta})
         except Exception:  # noqa: BLE001
-            log.debug("Failed updating session last_active_concept_id", exc_info=True)
+            log.debug("Failed updating session meta for active concept / prereq proposals", exc_info=True)
 
-    # 4) 同步到今日计划（优先使用本轮精准聚焦概念，计划内标进行中 / 计划外记入今日实学 / 红区前置自动插队）
+    # 4) 同步到今日计划（优先使用本轮精准聚焦概念，计划内标进行中 / 计划外记入今日实学；仅已确认红区前置可自动插队）
     effective_topic = prereq_anchor_name or (matched_names[0] if matched_names else raw_topic)
     act_res = _planner.record_chat_activity(
         session_id,
@@ -1608,7 +1835,7 @@ async def _sync_chat_to_daily_and_graph(
     if act_res.get("auto_prereqs_added"):
         reasons.append("前置补漏已插队：" + "、".join(act_res["auto_prereqs_added"]))
     elif prereq_linked:
-        reasons.append("已识别前置薄弱：" + "、".join(prereq_linked))
+        reasons.append("待确认前置建议：" + "、".join(prereq_linked))
     if created_draft_node:
         reasons.append(f"已记入在学节点：{created_draft_node}")
     elif act_res.get("actual_explore_added"):
@@ -1621,16 +1848,115 @@ async def _sync_chat_to_daily_and_graph(
         "today_minutes": act_res.get("today_minutes", 0),
         "auto_prereqs_added": act_res.get("auto_prereqs_added") or [],
         "prereq_linked": prereq_linked,
+        "prereq_proposals": prereq_proposals,
         "draft_concept": created_draft_node,
         "plan_adjusted": bool(plan_adjusted_msg),
     }
+
+
+_COT_STRONG_META_RE = re.compile(
+    r"(?:prereq\s*(?:指向|的\s*current_topic|列未掌握|里填|放哪)"
+    r"|(?:^|\n)\s*写回复[。，：!！]"
+    r"|语言自然[、，,].{0,24}(?:全角标点|不用斜杠|不要用斜杠|不堆模板)"
+    r"|我先验证下数字再写"
+    r"|先用\s*calculate\s*算一下再写回复"
+    r"|下面按规范写给学生的回复)",
+    re.I,
+)
+_COT_WEAK_PLAN_RE = re.compile(
+    r"(?:^|\n)\s*(?:让我先(?:想一想|算一下|理一下|验证一下|确认一下)|好，先(?:算|核对|确认|规划)|接下来写回复|写正式回复)",
+    re.I,
+)
+_QUIZ_FENCE_RE = re.compile(r"```quiz[ \t]*\r?\n([\s\S]*?)\r?\n```", re.I)
+_QUIZ_SELF_CORRECT_RE = re.compile(
+    r"(?:等等|不对|算错了|写错了|标错了|让我重算|重新计算|更正一下|抱歉.{0,12}(?:重出|算错|有误)|修正如下|上面.{0,8}(?:答案|选项)有误|第一题.{0,8}有误)",
+    re.I,
+)
+
+
+def _looks_like_cot_leak(text: str | None) -> tuple[bool, str]:
+    """检测剥离 <think> 后仍残留的内部元指令草稿或未闭合残缺围栏，防止思考草稿直接暴露给学生或污染逻辑链。"""
+    s = str(text or "").strip()
+    if not s:
+        return False, ""
+    prose_only = re.sub(r"```[a-zA-Z0-9_-]*[ \t]*\r?\n[\s\S]*?\r?\n```", "", s)
+    prose_len = len(re.sub(r"\s+", "", prose_only))
+    if _COT_STRONG_META_RE.search(s) and prose_len < 320:
+        return True, "cot_meta_leak"
+    if _COT_WEAK_PLAN_RE.search(s) and prose_len < 160:
+        return True, "cot_plan_fragment"
+    fence_lines = re.findall(r"(?m)^[ \t]*```", s)
+    if len(fence_lines) % 2 == 1 and re.search(r"```[a-zA-Z0-9_-]*[ \t]*$", s):
+        if prose_len < 240 or _COT_STRONG_META_RE.search(s) or _COT_WEAK_PLAN_RE.search(s):
+            return True, "unclosed_fence_draft"
+    return False, ""
+
+
+def _bigram_jaccard(a: str, b: str) -> float:
+    na = re.sub(r"[\s，,。\.？?！!：:；;（）()\[\]【】「」\"'`$]+", "", str(a or "")).lower()
+    nb = re.sub(r"[\s，,。\.？?！!：:；;（）()\[\]【】「」\"'`$]+", "", str(b or "")).lower()
+    if len(na) < 4 or len(nb) < 4:
+        return 1.0 if (na and na == nb) else 0.0
+    sa = {na[i : i + 2] for i in range(len(na) - 1)}
+    sb = {nb[i : i + 2] for i in range(len(nb) - 1)}
+    union = sa | sb
+    return (len(sa & sb) / len(union)) if union else 0.0
+
+
+def _dedupe_self_corrected_quizzes(text: str) -> str:
+    """若同条回复因模型自我纠偏连贴两张同题干或带纠错语的 ```quiz 块，自动剔除前一张废题，仅保留最后修正版。"""
+    if not text or text.lower().count("```quiz") < 2:
+        return text
+    matches = list(_QUIZ_FENCE_RE.finditer(text))
+    if len(matches) < 2:
+        return text
+    from ..util import parse_json as _pj
+
+    parsed_objs = [_pj(m.group(1), default={}) for m in matches]
+    drop_spans: list[tuple[int, int]] = []
+    for idx in range(len(matches) - 1):
+        m_prev = matches[idx]
+        m_next = matches[idx + 1]
+        o_prev = parsed_objs[idx] if isinstance(parsed_objs[idx], dict) else {}
+        o_next = parsed_objs[idx + 1] if isinstance(parsed_objs[idx + 1], dict) else {}
+        q_prev = str(o_prev.get("question") or o_prev.get("stem") or "")
+        q_next = str(o_next.get("question") or o_next.get("stem") or "")
+        expl_prev = str(o_prev.get("explanation") or "")
+        gap_txt = text[m_prev.end() : m_next.start()]
+        similar_q = bool(q_prev and q_next and _bigram_jaccard(q_prev, q_next) >= 0.70)
+        self_corr_expl = bool(_QUIZ_SELF_CORRECT_RE.search(expl_prev))
+        self_corr_gap = bool(len(gap_txt.strip()) <= 180 and _QUIZ_SELF_CORRECT_RE.search(gap_txt))
+        if similar_q or self_corr_expl or self_corr_gap:
+            span_end = m_next.start() if (self_corr_gap or not gap_txt.strip()) else m_prev.end()
+            drop_spans.append((m_prev.start(), span_end))
+    if not drop_spans:
+        return text
+    out = text
+    for start_i, end_i in reversed(drop_spans):
+        out = out[:start_i] + out[end_i:]
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    return out
+
+
+def _unwrap_proxy_tool_call(call: ToolCall) -> tuple[str, dict[str, Any], bool]:
+    """解包代理工具调用（invoke_extra_tool 或带 arguments 的 discover_extra_tools），确保策略/审批/钩子作用于真实目标工具。"""
+    c_args = call.arguments if isinstance(call.arguments, dict) else {}
+    if call.name == "invoke_extra_tool" or (
+        call.name == "discover_extra_tools" and isinstance(c_args.get("arguments"), dict)
+    ):
+        target_name = str(c_args.get("tool_name") or "").strip()
+        target_args = c_args.get("arguments") if isinstance(c_args.get("arguments"), dict) else {}
+        if target_name and target_name not in ("invoke_extra_tool", "discover_extra_tools"):
+            return target_name, target_args, True
+    return call.name, c_args, False
 
 
 # ------------------------------------------------------------------ 主循环
 async def run_turn(session_id: str, user_text: str | None = None, *, images: list[str] | None = None,
                    attachments: list[dict] | None = None, regenerate: bool = False,
                    edit_message_id: str | None = None, skills: list[str] | None = None,
-                   logic_parent_id: str | None = None):
+                   logic_parent_id: str | None = None,
+                   quick_toggles: dict[str, bool] | None = None):
     session = sessions.get_session(session_id)
     if not session:
         yield {
@@ -1658,8 +1984,9 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 }
                 return
             expanded, cmd = prompts.expand_slash(user_text or m["content"])
-            sessions.update_message(edit_message_id, {"content": user_text or m["content"],
-                                                      "meta": {**(m.get("meta") or {}), "expanded": expanded if cmd else None}})
+            ed_meta = {**(m.get("meta") or {}), "expanded": expanded if cmd else None}
+            ed_meta.pop("wire_context", None)
+            sessions.update_message(edit_message_id, {"content": user_text or m["content"], "meta": ed_meta})
             sessions.delete_after(session_id, edit_message_id)
             user_msg = sessions.get_message(edit_message_id)
         elif regenerate:
@@ -1674,6 +2001,10 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 }
                 return
             sessions.delete_after(session_id, last_user["id"])
+            if isinstance(last_user.get("meta"), dict) and "wire_context" in last_user["meta"]:
+                clean_reg_meta = {k: v for k, v in last_user["meta"].items() if k != "wire_context"}
+                sessions.update_message(last_user["id"], {"meta": clean_reg_meta})
+                last_user = sessions.get_message(last_user["id"]) or last_user
             user_msg = last_user
         else:
             if not (user_text or "").strip() and not images and not attachments:
@@ -1753,44 +2084,32 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         task = "tutor" if mode in ("tutor", "feynman", "quiz", "reading") else "chat"
         llm = llm_by_id(session.get("model_id"), task)
         sess_settings = session.get("settings") or {}
-        eff_window_limit = int(sess_settings.get("context_window") or llm.context_window or 128000)
+        model_max_win = max(4096, int(llm.context_window or 128000))
+        req_win = int(sess_settings.get("context_window") or 0)
+        eff_window_limit = max(4096, min(req_win, model_max_win) if req_win > 0 else model_max_win)
         eff_reasoning_effort = sess_settings.get("reasoning_effort") or None
         eff_max_output = int(sess_settings["max_output"]) if sess_settings.get("max_output") else None
 
         ctx = await ctxeng.build(session, query, mode=mode, hs=hs, model_window=eff_window_limit, chat_model=llm.model)
-        if getattr(ctx, "frozen_prefix", None):
-            try:
-                sessions.update_session(session_id, {"meta": {"frozen_prefix": ctx.frozen_prefix}})
-                session = sessions.get_session(session_id) or session
-            except Exception:  # noqa: BLE001
-                pass
         yield {"type": "context", "report": ctx.report}
         if isinstance(ctx.report, dict) and ctx.report.get("memory_fallback"):
             fb = ctx.report["memory_fallback"]
             yield {"type": "memory_fallback", **fb, "retryable": True}
 
-        # ---------- 3. 系统提示与工具（支持 A/B/C/混合 B+C 协议切换）
+        # ---------- 3. 系统提示与工具（支持 A/B/C/混合 B+C 协议切换 + 会话级静态前缀 v2 冻结）
         from . import protocol
         protocol_mode = protocol.normalize_protocol(sess_settings.get("harness_protocol") or hs.get("harness_protocol"))
         persona = prompts.get_persona(session.get("persona_id"))
+        all_sk = protocol.list_all_enabled_skills()
         if protocol_mode == "baseline_a":
             active = prompts.active_skills(query, skills)
         else:
-            all_sk = protocol.list_all_enabled_skills()
             pin_set = set(skills or [])
             active = [s for s in all_sk if s["id"] in pin_set]
         if active:
             yield {"type": "skills_active", "skills": [{"id": s["id"], "name": s["name"]} for s in active]}
-        # 稳定静态前缀：用户随时开关快捷技能按钮（如「分步白板」）不改写静态系统前缀，确保多轮 provider KV 提示缓存 100% 稳定命中
-        static = prompts.build_static(
-            persona,
-            mode,
-            hs,
-            active,
-            sess_settings,
-            protocol_mode=protocol_mode,
-            pinned_skill_ids=None,
-        )
+
+        # 先加载历史（可能触发压缩并推进 compacted_upto），再统一组装静态前缀与增量动态覆写
         history, conv_summary, evs = await load_history(
             session,
             ctx.history_budget,
@@ -1801,19 +2120,174 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         )
         for ev in evs:
             yield ev
-        # 稳定前缀分层：会话首轮冻结的学习者画像（<learner>）与核心记忆块（<frozen_memory>）归入静态系统前缀，
-        # 整会话 100% 字节不变吃满 KV 提示缓存；承接摘要挪到历史开头作为检查点 user 消息。
+        just_compacted = any(e.get("type") == "compacted" for e in evs)
+        session = sessions.get_session(session_id) or session
+        cur_meta = dict(session.get("meta") or {})
+        cur_compacted = str(cur_meta.get("compacted_upto") or "")
+        compacted_boundary = just_compacted or bool(cur_compacted and cur_compacted != str(cur_meta.get("delivered_skills_compacted_upto") or ""))
+
+        cur_lang_code, _ = prompts.resolve_reply_language(session_settings=sess_settings, hs=hs)
+        cur_strict = str(sess_settings.get("strictness") or hs.get("strictness") or "balanced")
+        cur_visual = int(sess_settings.get("visual_level", hs.get("visual_level", 1)))
+        live_skill_ids = sorted(str(s["id"]) for s in all_sk)
+        is_incognito = bool(cur_meta.get("incognito"))
+        ts_prefs = config.get_teaching_style_prefs()
+        mem_enabled = (not is_incognito) and bool(ts_prefs.get("reference_saved_memories", True))
+        cur_ts_block = prompts.build_teaching_style_section(ts_prefs, lang_code=cur_lang_code)
+        cur_ts_sig = hashlib.sha1(cur_ts_block.encode("utf-8")).hexdigest()[:12] if cur_ts_block else ""
+
+        # 会话级冻结静态配置 v2：首轮冻结 visual_level / strictness / skill_catalog / teaching_style / mounted_kbs；
+        # 会话中途切换图解档位、严格度、个性化教学风格或新增/编辑自定义技能时，system_static 100% 字节不变，变化以极短 <runtime_override> 写入动态层。
+        fp = dict(ctx.frozen_prefix) if getattr(ctx, "frozen_prefix", None) else dict(cur_meta.get("frozen_prefix") or {})
+        fp_has_static_cfg = (
+            bool(fp)
+            and "visual_level" in fp
+            and "strictness" in fp
+            and "skill_catalog" in fp
+            and str(fp.get("lang_code") or cur_lang_code) == cur_lang_code
+            and str(fp.get("protocol_mode") or protocol_mode) == protocol_mode
+            and not fp.get("stale")
+        )
+        runtime_override_lines: list[str] = []
+        fp_dirty = bool(getattr(ctx, "frozen_prefix", None))
+        if fp_has_static_cfg:
+            frozen_visual = int(fp["visual_level"])
+            frozen_strict = str(fp["strictness"])
+            frozen_skill_catalog = str(fp["skill_catalog"])
+            frozen_ts_block = str(fp.get("teaching_style_block") or "")
+            frozen_ts_sig = str(fp.get("teaching_style_sig") or "")
+            last_visual = int(fp.get("last_visual_level", frozen_visual))
+            last_strict = str(fp.get("last_strictness", frozen_strict))
+            last_ts_sig = str(fp.get("last_teaching_style_sig", frozen_ts_sig))
+            last_announced_sk = set(fp.get("last_announced_skill_ids") or fp.get("skill_ids") or [])
+
+            if cur_visual != last_visual or (compacted_boundary and cur_visual != frozen_visual):
+                if cur_lang_code == "en":
+                    v_rule = prompts._VISUAL_EN.get(cur_visual, prompts._VISUAL_EN[1])
+                    runtime_override_lines.append(f"[Visual Level Override] Active visual level changed for this turn onward (overrides initial static prefix): {v_rule}")
+                elif cur_lang_code == "ja":
+                    v_rule = prompts._VISUAL_JA.get(cur_visual, prompts._VISUAL_JA[1])
+                    runtime_override_lines.append(f"[図解レベル更新] 本ターンより図解レベルを変更（初期設定を上書き）：{v_rule}")
+                else:
+                    v_rule = prompts.VISUAL.get(cur_visual, prompts.VISUAL[1])
+                    runtime_override_lines.append(f"[档位更新] 本轮起图解档位已切换（覆盖系统前缀初始档位）：{v_rule}")
+                fp["last_visual_level"] = cur_visual
+                fp_dirty = True
+
+            if cur_strict != last_strict or (compacted_boundary and cur_strict != frozen_strict):
+                if cur_lang_code == "en":
+                    s_rule = prompts._STRICTNESS_EN.get(cur_strict, prompts._STRICTNESS_EN["balanced"])
+                    runtime_override_lines.append(f"[Strictness Override] Active strictness changed for this turn onward (overrides initial static prefix): {s_rule}")
+                elif cur_lang_code == "ja":
+                    s_rule = prompts._STRICTNESS_JA.get(cur_strict, prompts._STRICTNESS_JA["balanced"])
+                    runtime_override_lines.append(f"[厳格度更新] 本ターンより厳格度を変更（初期設定を上書き）：{s_rule}")
+                else:
+                    s_rule = prompts.STRICTNESS.get(cur_strict, prompts.STRICTNESS["balanced"])
+                    runtime_override_lines.append(f"[严格度更新] 本轮起资料严格度已切换（覆盖系统前缀初始设定）：{s_rule}")
+                fp["last_strictness"] = cur_strict
+                fp_dirty = True
+
+            if cur_ts_sig != last_ts_sig or (compacted_boundary and cur_ts_sig != frozen_ts_sig):
+                if cur_ts_block:
+                    if cur_lang_code == "en":
+                        runtime_override_lines.append(
+                            f"[Teaching Style Update] Personalization updated from this turn onward (overrides initial static prefix):\n{cur_ts_block}"
+                        )
+                    elif cur_lang_code == "ja":
+                        runtime_override_lines.append(
+                            f"[指導スタイル更新] 本ターンより個別指導スタイルが更新されました（初期設定を上書き）：\n{cur_ts_block}"
+                        )
+                    else:
+                        runtime_override_lines.append(
+                            f"[个性化教学风格更新] 本轮起已更新全局个性化教学风格（覆盖系统前缀初始风格）：\n{cur_ts_block}"
+                        )
+                else:
+                    if cur_lang_code == "en":
+                        runtime_override_lines.append(
+                            "[Teaching Style Update] Reverted to default warm guided teaching style from this turn onward."
+                        )
+                    elif cur_lang_code == "ja":
+                        runtime_override_lines.append(
+                            "[指導スタイル更新] 本ターンより標準の丁寧なガイド指導スタイルに戻りました。"
+                        )
+                    else:
+                        runtime_override_lines.append(
+                            "[个性化教学风格更新] 本轮起已恢复默认温和引导教学风格，取消此前自定义风格覆盖。"
+                        )
+                fp["last_teaching_style_sig"] = cur_ts_sig
+                fp_dirty = True
+
+            if protocol_mode in ("progressive_b", "hybrid_bc"):
+                ref_sk_set = set(fp.get("skill_ids") or []) if compacted_boundary else last_announced_sk
+                new_sks = [s for s in all_sk if str(s["id"]) not in ref_sk_set]
+                if new_sks:
+                    sk_desc = "；".join(f"`{s['id']}`({s['name']}: {str(s.get('description') or '')[:40]})" for s in new_sks[:6])
+                    if cur_lang_code == "en":
+                        runtime_override_lines.append(f"[Skill Catalog Update] Newly available skills in this session (call `load_skill` when matched): {sk_desc}")
+                    else:
+                        runtime_override_lines.append(f"[技能目录更新] 本会话新增可用技能（匹配时可调 `load_skill`）：{sk_desc}")
+                    fp["last_announced_skill_ids"] = live_skill_ids
+                    fp_dirty = True
+                elif set(live_skill_ids) != last_announced_sk:
+                    fp["last_announced_skill_ids"] = live_skill_ids
+                    fp_dirty = True
+        else:
+            frozen_visual = cur_visual
+            frozen_strict = cur_strict
+            frozen_ts_block = cur_ts_block
+            if protocol_mode in ("progressive_b", "hybrid_bc"):
+                frozen_skill_catalog, _ = protocol.build_progressive_skill_section(None, lang_code=cur_lang_code)
+            else:
+                frozen_skill_catalog = ""
+            fp.update({
+                "version": 2,
+                "lang_code": cur_lang_code,
+                "protocol_mode": protocol_mode,
+                "visual_level": frozen_visual,
+                "strictness": frozen_strict,
+                "last_visual_level": frozen_visual,
+                "last_strictness": frozen_strict,
+                "teaching_style_block": frozen_ts_block,
+                "teaching_style_sig": cur_ts_sig,
+                "last_teaching_style_sig": cur_ts_sig,
+                "skill_catalog": frozen_skill_catalog,
+                "skill_ids": live_skill_ids,
+                "last_announced_skill_ids": live_skill_ids,
+            })
+            fp_dirty = True
+
+        static_sess_settings = {
+            **sess_settings,
+            "visual_level": frozen_visual,
+            "strictness": frozen_strict,
+        }
+        static = prompts.build_static(
+            persona,
+            mode,
+            hs,
+            active,
+            static_sess_settings,
+            protocol_mode=protocol_mode,
+            pinned_skill_ids=None,
+            frozen_skill_catalog=frozen_skill_catalog if protocol_mode in ("progressive_b", "hybrid_bc") else None,
+        )
+        # 稳定前缀分层：会话首轮冻结的个性化教学风格、学习者画像（<learner>）、核心记忆块（<frozen_memory>）与挂载参考库目录（<mounted_kbs>）
+        # 均归入静态系统前缀，整会话 100% 字节不变吃满 KV 提示缓存；承接摘要挪到历史开头作为检查点 user 消息。
         from ..util import truncate_tokens
+        if frozen_ts_block:
+            static = static + "\n\n" + frozen_ts_block
         if getattr(ctx, "learner_static", ""):
             static = static + "\n\n" + ctx.learner_static
         if getattr(ctx, "frozen_memory_static", ""):
             static = static + "\n\n" + ctx.frozen_memory_static
+        if getattr(ctx, "mounted_kbs_static", ""):
+            static = static + "\n\n" + ctx.mounted_kbs_static
         ckpt_msg = build_checkpoint_message(conv_summary, session=session)
         if ckpt_msg is not None:
             history = [ckpt_msg, *history]
 
         dynamic = ctx.dynamic
-        # 本轮显式勾选/触发的技能注入尾部动态块（绝不污染可缓存静态系统前缀，且在被动上下文去重后追加，保证连续多轮开启时每轮均生效）
+        # 本轮显式勾选/触发的技能注入尾部动态块（未压缩窗口内已下发过的技能正文改发 1 行延续标记，节省 ~1,500 字）
         visual_active = any(s.get("id") == "visual" for s in (active or [])) or (
             mode == "feynman" and any(k in (query or "") for k in ("讲完了", "复述", "检验", "对比"))
         )
@@ -1821,34 +2295,76 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         has_rag_sources = bool(ctx.sources)
         if visual_active:
             # 分步白板多能力协奏（ADR 0006）：
-            # 若学习者未手动关闭思考，自动提升至 medium；同时为“思考 + 闭合 SVG + 多段深度正文 + 引文 + 协同技能”预留充裕输出上限，避免末尾截断
+            # 1) 始终为“思考 + 闭合 SVG + 多段深度正文 + 引文 + 协同技能”预留充裕输出上限，避免末尾截断；
+            # 2) 对千问/QwQ/DashScope 等容易触发超长隐藏思考（且部分端点不严格截断 thinking_budget）的模型，
+            #    学习者未手动设定思考深度时不再强行抬升至 medium，避免画一张白板隐藏思考空耗 70 秒。
+            m_info = llm.model if isinstance(getattr(llm, "model", None), dict) else {}
+            m_name = str(m_info.get("model") or "").lower()
+            m_base = str(m_info.get("base_url") or "").lower()
+            m_extra = config.loads(m_info.get("extra"), {}) or {}
+            is_unbounded_thinker = (
+                "qwen" in m_name
+                or "qwq" in m_name
+                or "dashscope" in m_base
+                or "qianwenaiapi.com" in m_base
+                or bool(m_extra.get("no_thinking_budget"))
+            )
             cur_eff = (eff_reasoning_effort or "").strip().lower()
-            if cur_eff in ("", "minimal", "low"):
+            if cur_eff in ("", "minimal", "low") and not is_unbounded_thinker:
                 eff_reasoning_effort = "medium"
             min_headroom = 20480 if (has_co_skills or has_rag_sources) else 16384
             if not eff_max_output or eff_max_output < min_headroom:
                 eff_max_output = min_headroom
 
+        # 跨轮技能正文去重状态（压缩点推进后自动清空，保证重新下发完整规范）
+        skills_comp_upto = str(cur_meta.get("delivered_skills_compacted_upto") or "")
+        if just_compacted or skills_comp_upto != cur_compacted:
+            delivered_skill_ids: set[str] = set()
+            prev_active_skill_ids: set[str] = set()
+        else:
+            delivered_skill_ids = {str(x) for x in (cur_meta.get("delivered_skill_ids") or []) if x}
+            prev_active_skill_ids = {str(x) for x in (cur_meta.get("prev_active_skill_ids") or []) if x}
+
+        cur_active_skill_ids = {str(s["id"]) for s in (active or []) if s.get("id")}
+        turned_off_ids = prev_active_skill_ids - cur_active_skill_ids
+        if turned_off_ids:
+            id_to_name = {str(s["id"]): str(s.get("name") or s["id"]) for s in all_sk}
+            off_names = "、".join(id_to_name.get(x, x) for x in sorted(turned_off_ids))
+            runtime_override_lines.append(f"[技能状态] 本轮起已关闭技能：{off_names}，不再强制按该技能输出。")
+
         turn_skills_block = ""
+        newly_delivered_skills: set[str] = set()
         if active:
             pinned_set = set(skills or [])
             sk_lines: list[str] = []
             for s in active:
-                raw_instr = str(s.get("instructions") or "")
-                # 兜底清理旧库自定义残留的“正文不超过 4 句”截断锁，保障 ADR 0006 文图协奏
-                if s.get("id") == "visual":
-                    raw_instr = re.sub(r"（?正文不超过\s*4\s*句[^）\n]*）?", "（文图协同，无正文句数截断限制）", raw_instr)
-                if s.get("id") in pinned_set:
-                    sk_lines.append(f"### 已启用技能：{s['name']}\n{raw_instr}")
-                elif protocol_mode == "baseline_a":
-                    sk_lines.append(f"### 触发技能：{s['name']}\n{raw_instr}")
+                sid_s = str(s.get("id") or "")
+                already_sent = sid_s in delivered_skill_ids
+                if already_sent:
+                    if sid_s in pinned_set:
+                        sk_lines.append(f"### 已启用技能：{s['name']}（延续本会话已下发规范，继续协同生效）")
+                    elif protocol_mode == "baseline_a":
+                        sk_lines.append(f"### 触发技能：{s['name']}（延续本会话已下发规范，继续协同生效）")
+                else:
+                    raw_instr = str(s.get("instructions") or "")
+                    # 兜底清理旧库自定义残留的“正文不超过 4 句”截断锁，保障 ADR 0006 文图协奏
+                    if sid_s == "visual":
+                        raw_instr = re.sub(r"（?正文不超过\s*4\s*句[^）\n]*）?", "（文图协同，无正文句数截断限制）", raw_instr)
+                    if sid_s in pinned_set:
+                        sk_lines.append(f"### 已启用技能：{s['name']}\n{raw_instr}")
+                    elif protocol_mode == "baseline_a":
+                        sk_lines.append(f"### 触发技能：{s['name']}\n{raw_instr}")
+                    if sid_s:
+                        newly_delivered_skills.add(sid_s)
             if visual_active:
-                sk_lines.append(
-                    "<stepboard_synergy>\n"
-                    "多能力协奏要求：分步白板（```stepboard）与深度推导正文、参考资料引用（[n]）及本轮同期勾选的其它技能必须同时完整输出，互不覆盖；"
-                    "严禁将正文压缩至 4 句或屏蔽随堂测验/代码练习。请先完整闭合 ```stepboard 内的 </svg> 与收尾 ```，再顺畅展开多段深度推导与协同内容。\n"
-                    "</stepboard_synergy>"
-                )
+                if "visual" not in delivered_skill_ids:
+                    sk_lines.append(
+                        "<stepboard_synergy>\n"
+                        "多能力协奏要求：分步白板（```stepboard）与深度推导正文、参考资料引用（[n]）及本轮同期勾选的其它技能必须同时完整输出，互不覆盖；"
+                        "严禁将正文压缩至 4 句或屏蔽随堂测验/代码练习。请先完整闭合 ```stepboard 内的 </svg> 与收尾 ```，再顺畅展开多段深度推导与协同内容。\n"
+                        "</stepboard_synergy>"
+                    )
+                    newly_delivered_skills.add("visual")
                 # 画面延续性：提取本会话最近画过的 3 张白板的 title 与 alt，帮助下轮在同一套视觉场景上自然叠加
                 prev_visuals: list[str] = []
                 for hm in reversed(history):
@@ -1881,6 +2397,29 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                     + "\n</turn_skills>\n\n"
                 )
 
+        # 一次性持久化冻结前缀、去重签名与技能下发状态
+        meta_patch: dict[str, Any] = {}
+        if fp_dirty:
+            meta_patch["frozen_prefix"] = fp
+        if getattr(ctx, "delivered_sigs", None) is not None:
+            meta_patch["delivered_sigs"] = ctx.delivered_sigs
+        next_delivered_skills = sorted(delivered_skill_ids | newly_delivered_skills)
+        next_active_skills = sorted(cur_active_skill_ids)
+        if (
+            next_delivered_skills != sorted(delivered_skill_ids)
+            or next_active_skills != sorted(prev_active_skill_ids)
+            or skills_comp_upto != cur_compacted
+        ):
+            meta_patch["delivered_skill_ids"] = next_delivered_skills
+            meta_patch["prev_active_skill_ids"] = next_active_skills
+            meta_patch["delivered_skills_compacted_upto"] = cur_compacted
+        if meta_patch:
+            try:
+                sessions.update_session(session_id, {"meta": meta_patch})
+                session = sessions.get_session(session_id) or session
+            except Exception:  # noqa: BLE001
+                log.debug("Failed persisting frozen_prefix/delivery state for session %s", session_id, exc_info=True)
+
         # 跨会话关联/分支：若 branch_origin 摘要已存在于 conv_summary 中则不再重复注入
         dag_st = (session.get("meta") or {}).get("logic_dag_state") or {}
         cross_sums = list(dag_st.get("computed_cross_summaries") or [])
@@ -1903,7 +2442,6 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
 
         # 保留本轮动态上下文：OpenAICompat / Anthropic 仅在请求线缆上把 system_dynamic 附到当前用户消息末尾，
         # 不写入持久化 messages 表，因此多轮同主题追问时绝不能清空 dynamic，否则次轮模型会丢失检索证据与记忆。
-        import hashlib
         dyn_sig = hashlib.sha1(dynamic.encode("utf-8", "ignore")).hexdigest()[:16] if dynamic else ""
         if dyn_sig:
             _LAST_DYN_SIG[session_id] = dyn_sig
@@ -1937,6 +2475,31 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         plan_tail_anchor = _plan_state.format_plan_tail_anchor(active_plan)
         if plan_tail_anchor:
             dynamic = f"{dynamic_base}\n\n{plan_tail_anchor}" if dynamic_base else plan_tail_anchor
+        qt_block = _build_quick_toggles_block(quick_toggles, lang_code=cur_lang_code)
+        if qt_block:
+            dynamic = f"{dynamic}\n\n{qt_block}" if dynamic else qt_block
+        if runtime_override_lines:
+            ro_block = "<runtime_override>\n" + "\n".join(runtime_override_lines) + "\n</runtime_override>"
+            dynamic = f"{dynamic}\n\n{ro_block}" if dynamic else ro_block
+
+        # 冻结本轮最终动态块并持久化 wire_context 至当前用户消息的隐藏 meta（上限 6000 字，不污染前端与导出）：
+        # - Step 0 经 req.system_dynamic 发送，保障既有捕获契约与首次拼接；
+        # - Step 1..N（工具循环 / update_plan_state / CoT 纠偏 / Steer）锚定在 user_k.wire_context，step_dynamic 置空零漂移；
+        # - 下一轮 load_history() 以 include_wire_context=True 逐字节精确还原，跨轮 100% 吃满 KV 缓存。
+        turn_dynamic = dynamic[:6000] if dynamic else ""
+        if user_msg and turn_dynamic:
+            try:
+                um_meta = {**(user_msg.get("meta") or {}), "wire_context": turn_dynamic}
+                sessions.update_message(user_msg["id"], {"meta": um_meta})
+                user_msg["meta"] = um_meta
+            except Exception:  # noqa: BLE001
+                log.debug("Failed persisting wire_context for message %s", user_msg.get("id"), exc_info=True)
+
+        cur_user_hist_idx = -1
+        for _hi in range(len(history) - 1, -1, -1):
+            if history[_hi].role == "user":
+                cur_user_hist_idx = _hi
+                break
 
         baseline_specs = tools.specs(extra=ctx.memory_tools) if mode != "feynman" else tools.specs(["search_notes", "add_to_parking"])
         denied_names = {
@@ -1966,14 +2529,15 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             denied_names=denied_names,
             unlocked_cold_tools=explicit_unlocked,
         )
-        if protocol_mode != "baseline_a" and ctx.memory_tools:
+        if protocol_mode != "baseline_a" and ctx.memory_tools and mem_enabled:
             seen_t = {t.name for t in tool_specs}
             for mt in ctx.memory_tools:
                 if mt.name not in seen_t:
                     tool_specs.append(mt)
+        if not mem_enabled:
+            tool_specs = [t for t in tool_specs if t.name != "memory"]
         # 严格按工具名排序，保证多轮请求的 tools JSON 字节序恒定，避免无意义破坏 provider KV 提示缓存前缀
         tool_specs = sorted(tool_specs, key=lambda t: t.name)
-        import hashlib
         sys_prompt_tokens = count_tokens(static)
         tools_tokens = sum(
             count_tokens(t.name) + count_tokens(t.description or "") + count_tokens(json.dumps(t.parameters, ensure_ascii=False, sort_keys=True)) + 16
@@ -2012,15 +2576,26 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         max_steps = int(hs.get("max_steps", 6))
         max_code_retries = min(2, max(0, int(sess_settings.get("max_code_reflections", hs.get("max_code_reflections", 2)))))
         code_reflections = 0
+        cot_leak_retries = 0
+        leaked_thinking_carry: list[str] = []
         tool_call_counts: dict[str, int] = {}
         for step in range(max_steps):
             text_buf: list[str] = []
+            extra_thinking_buf: list[str] = []
+            think_started_at: float | None = None
+            think_ended_at: float | None = None
             calls = []
             purpose = mode if mode in ("tutor", "feynman", "quiz", "reading") else "chat"
+            if step == 0:
+                step_dynamic = turn_dynamic
+            else:
+                if turn_dynamic and cur_user_hist_idx >= 0 and not history[cur_user_hist_idx].wire_context:
+                    history[cur_user_hist_idx].wire_context = turn_dynamic
+                step_dynamic = ""
             async for ev in llm.stream(
                 history,
                 system=static,
-                system_dynamic=dynamic,
+                system_dynamic=step_dynamic,
                 tools=tool_specs or None,
                 purpose=purpose,
                 max_tokens=eff_max_output,
@@ -2031,9 +2606,21 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             ):
                 if st.cancelled:
                     break
-                if ev["type"] == "text":
-                    text_buf.append(ev["delta"])
-                    yield {"type": "text", "delta": ev["delta"]}
+                if ev["type"] == "thinking":
+                    th_delta = str(ev.get("delta") or "")
+                    if th_delta:
+                        if think_started_at is None:
+                            think_started_at = time.monotonic()
+                        extra_thinking_buf.append(th_delta)
+                        yield {"type": "text", "delta": f"<think>{th_delta}</think>"}
+                elif ev["type"] == "text":
+                    delta_s = str(ev["delta"] or "")
+                    if think_started_at is None and "<think" in delta_s.lower():
+                        think_started_at = time.monotonic()
+                    if think_started_at is not None and think_ended_at is None and "</think" in delta_s.lower():
+                        think_ended_at = time.monotonic()
+                    text_buf.append(delta_s)
+                    yield {"type": "text", "delta": delta_s}
                 elif ev["type"] == "tool_call":
                     calls.append(ev["call"])
                 elif ev["type"] == "usage":
@@ -2047,14 +2634,50 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             # 剥离 <think>...</think> 推理链后再保存历史与执行后置清洗/核查，避免思考链污染对话历史与误报
             from ..util import strip_thinking
             thinking_blocks = re.findall(r"<think(?:ing)?>([\s\S]*?)(?:</think(?:ing)?>|$)", raw_text, flags=re.I)
-            thinking_txt = "\n".join(t.strip() for t in thinking_blocks if t.strip()).strip()
+            thinking_parts = [t.strip() for t in thinking_blocks if t.strip()]
+            if extra_thinking_buf:
+                extra_joined = "".join(extra_thinking_buf).strip()
+                if extra_joined and extra_joined not in thinking_parts:
+                    thinking_parts.insert(0, extra_joined)
+            thinking_txt = "\n".join(thinking_parts).strip()
+            thinking_ms = 0
+            if thinking_txt and think_started_at is not None:
+                thinking_ms = max(100, int(((think_ended_at or time.monotonic()) - think_started_at) * 1000))
             text = strip_thinking(raw_text) if thinking_txt else raw_text
+            if leaked_thinking_carry:
+                thinking_txt = "\n".join([*leaked_thinking_carry, *([thinking_txt] if thinking_txt else [])]).strip()
+                leaked_thinking_carry.clear()
+
+            # R2-01 思考草稿外泄 / 未闭合围栏守卫：绝不把内部规划草稿落库给学生，静默纠偏重试 1 步
+            if not calls and not st.cancelled and text and cot_leak_retries < 1 and (step + 1) < max_steps:
+                is_cot_leak, leak_reason = _looks_like_cot_leak(text)
+                if is_cot_leak:
+                    cot_leak_retries += 1
+                    log.warning("Intercepted leaked CoT draft (%s) on session=%s step=%s; retrying cleanly", leak_reason, session_id, step)
+                    if thinking_txt:
+                        leaked_thinking_carry.append(thinking_txt)
+                    leaked_thinking_carry.append(text)
+                    yield {"type": "text_replace", "text": ""}
+                    history.append(
+                        Message(
+                            "user",
+                            "[系统纠偏] 你刚才的输出混入了内部规划草稿或未闭合代码块，已被拦截未展示给学习者。"
+                            "请跳过所有内部规划、元指令与自言自语，直接面向学习者输出完整、清晰、排版规范的正式解答。",
+                        )
+                    )
+                    continue
+
             sanitized_changed = False
             if text:
                 cleaned_text, cleaned_cats = expression.sanitize_learner_text(text, user_text=query)
                 if cleaned_text != text:
                     sanitized_changed = True
                     text = cleaned_text
+                if not calls:
+                    deduped_quiz = _dedupe_self_corrected_quizzes(text)
+                    if deduped_quiz != text:
+                        sanitized_changed = True
+                        text = deduped_quiz
             if sanitized_changed:
                 yield {"type": "text_replace", "text": text}
 
@@ -2105,7 +2728,9 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                             )
                             msg_meta_r: dict[str, Any] = {"step": step, "run_id": run_id, "code_reflection": code_reflections}
                             if thinking_txt:
-                                msg_meta_r["thinking"] = thinking_txt[:6000]
+                                msg_meta_r["thinking"] = thinking_txt[:32000]
+                                if thinking_ms > 0:
+                                    msg_meta_r["thinking_ms"] = thinking_ms
                             am = sessions.add_message(session_id, "assistant", text, tool_calls=[reflect_call], meta=msg_meta_r)
                             last_msg_id = am["id"]
                             sessions.add_message(session_id, "tool", fb_txt, tool_call_id=reflect_call.id, name="verify_code_snippet")
@@ -2133,10 +2758,12 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                             }
 
             answer_parts.append(text)
-            if text or calls:
+            if text or calls or thinking_txt:
                 msg_meta: dict[str, Any] = {"step": step, "run_id": run_id}
                 if thinking_txt:
-                    msg_meta["thinking"] = thinking_txt[:6000]
+                    msg_meta["thinking"] = thinking_txt[:32000]
+                    if thinking_ms > 0:
+                        msg_meta["thinking_ms"] = thinking_ms
                 am = sessions.add_message(session_id, "assistant", text, tool_calls=calls or None,
                                           meta=msg_meta)
                 last_msg_id = am["id"]
@@ -2160,22 +2787,30 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             # 将连续的只读 auto 工具归为并发批，写操作 / ask 审批 / 循环拦截保持严格串行
             planned: list[dict[str, Any]] = []
             for call in calls:
-                sig_key = f"{call.name}:{json.dumps(call.arguments or {}, sort_keys=True, ensure_ascii=False)}"
+                eff_name, eff_args, is_proxy = _unwrap_proxy_tool_call(call)
+                sig_key = f"{eff_name}:{json.dumps(eff_args or {}, sort_keys=True, ensure_ascii=False)}"
                 tool_call_counts[sig_key] = tool_call_counts.get(sig_key, 0) + 1
                 dup_cnt = tool_call_counts[sig_key]
-                if call.name in memory_tool_names:
-                    policy, deny_reason = tools.get_effective_policy(call.name, mode=mode, args=call.arguments, session_id=session_id)
+                if eff_name in memory_tool_names:
+                    policy, deny_reason = tools.get_effective_policy(eff_name, mode=mode, args=eff_args, session_id=session_id)
                     if policy != "deny":
                         policy, deny_reason = "auto", None
                 else:
-                    policy, deny_reason = tools.get_effective_policy(call.name, mode=mode, args=call.arguments, session_id=session_id)
+                    policy, deny_reason = tools.get_effective_policy(eff_name, mode=mode, args=eff_args, session_id=session_id)
+                is_incog_blocked = is_incognito and eff_name in _INCOGNITO_BLOCKED_WRITE_TOOLS
+                is_mem_blocked = (not mem_enabled) and eff_name == "memory"
                 can_parallel = (
-                    tools.is_read_only(call.name)
+                    (not is_incog_blocked)
+                    and (not is_mem_blocked)
+                    and tools.is_read_only(eff_name)
                     and policy == "auto"
                     and dup_cnt < 3
                 )
                 planned.append({
                     "call": call,
+                    "eff_name": eff_name,
+                    "eff_args": eff_args,
+                    "is_proxy": is_proxy,
                     "dup_cnt": dup_cnt,
                     "policy": policy,
                     "deny_reason": deny_reason,
@@ -2196,8 +2831,10 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                         ready: list[dict[str, Any]] = []
                         for bi in batch:
                             call = bi["call"]
-                            yield {"type": "tool_call", "id": call.id, "name": call.name, "args": call.arguments, "policy": "auto", "parallel": True}
-                            bctx = hooks.HookContext("before_tool", session, run_id, tool={"name": call.name, "args": call.arguments})
+                            eff_name = bi["eff_name"]
+                            eff_args = bi["eff_args"]
+                            yield {"type": "tool_call", "id": call.id, "name": eff_name, "args": eff_args, "policy": "auto", "parallel": True}
+                            bctx = hooks.HookContext("before_tool", session, run_id, tool={"name": eff_name, "args": eff_args})
                             for ev in await hooks.run("before_tool", bctx):
                                 yield ev
                             if bctx.veto:
@@ -2206,9 +2843,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                                 ready.append(bi)
 
                         async def _run_one_ro(bi_item: dict[str, Any]) -> tuple[str, int]:
-                            c_obj = bi_item["call"]
                             t_s = time.perf_counter()
-                            res_s = await tools.execute(c_obj.name, c_obj.arguments, tctx)
+                            res_s = await tools.execute(bi_item["eff_name"], bi_item["eff_args"], tctx)
                             return res_s, int((time.perf_counter() - t_s) * 1000)
 
                         if ready:
@@ -2221,34 +2857,38 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                                     bi["result"], bi["latency_ms"] = b_out
                                 if bi["dup_cnt"] == 2:
                                     bi["result"] = (
-                                        f"{bi['result']}\n\n[提示：你已用相同参数调用过一次 `{bi['call'].name}`，"
+                                        f"{bi['result']}\n\n[提示：你已用相同参数调用过一次 `{bi['eff_name']}`，"
                                         "若信息已足够请直接结合现有结果推进讲解，避免重复调用。]"
                                     )
 
                         from ..providers.registry import record_trace
                         for bi in batch:
                             call = bi["call"]
+                            eff_name = bi["eff_name"]
+                            eff_args = bi["eff_args"]
                             result = bi.get("result") or ""
                             if "latency_ms" in bi:
-                                record_trace(session_id=session_id, run_id=run_id, kind="tool", name=call.name, input=call.arguments,
+                                record_trace(session_id=session_id, run_id=run_id, kind="tool", name=eff_name, input=eff_args,
                                              output=result[:1000], latency_ms=bi["latency_ms"])
-                                actx = hooks.HookContext("after_tool", session, run_id, tool={"name": call.name, "args": call.arguments, "result": result})
+                                actx = hooks.HookContext("after_tool", session, run_id, tool={"name": eff_name, "args": eff_args, "result": result})
                                 for ev in await hooks.run("after_tool", actx):
                                     yield ev
                             sessions.add_message(session_id, "tool", result, tool_call_id=call.id, name=call.name)
                             history.append(Message("tool", result, tool_call_id=call.id, name=call.name))
-                            yield {"type": "tool_result", "id": call.id, "name": call.name, "result": result[:1500]}
-                            if call.name == "load_skill" and tctx.extra.get("loaded_skills"):
+                            yield {"type": "tool_result", "id": call.id, "name": eff_name, "result": result[:1500]}
+                            if eff_name == "load_skill" and tctx.extra.get("loaded_skills"):
                                 merged_sk = {s["id"]: s for s in [{"id": a["id"], "name": a["name"]} for a in (active or [])]}
                                 for ls in tctx.extra["loaded_skills"]:
                                     merged_sk[ls["id"]] = ls
                                 yield {"type": "skills_active", "skills": list(merged_sk.values())}
-                            if call.name == "discover_extra_tools" and tctx.extra.get("unlocked_cold_tools"):
-                                seen_t = {t.name for t in tool_specs}
-                                for ut in tctx.extra["unlocked_cold_tools"]:
-                                    if ut.name not in seen_t:
-                                        seen_t.add(ut.name)
-                                        tool_specs.append(ut)
+                            # R2-11：仅记录已解锁冷工具名称，绝不向顶层 tool_specs 追加，完整冻结 tools 前缀保 KV 缓存
+                            if eff_name == "discover_extra_tools" and tctx.extra.get("unlocked_cold_tools"):
+                                un_set = tctx.extra.setdefault("unlocked_cold_tool_names", set())
+                                if isinstance(un_set, set):
+                                    for ut in tctx.extra["unlocked_cold_tools"]:
+                                        un_set.add(ut.name)
+                            if tctx.extra.pop("skills_mutated", False):
+                                yield {"type": "skills_updated"}
                         if st.cancelled:
                             break
                         continue
@@ -2258,36 +2898,41 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                     idx_p += 1
 
                 call = item["call"]
+                eff_name = item["eff_name"]
+                eff_args = item["eff_args"]
                 dup_cnt = item["dup_cnt"]
                 # 串行执行前即时重算策略，确保前序 allow_session 立即生效且不可绕过的安全硬墙仍逐次校验
-                if call.name in memory_tool_names:
-                    policy, deny_reason = tools.get_effective_policy(call.name, mode=mode, args=call.arguments, session_id=session_id)
+                if eff_name in memory_tool_names:
+                    policy, deny_reason = tools.get_effective_policy(eff_name, mode=mode, args=eff_args, session_id=session_id)
                     if policy != "deny":
                         policy, deny_reason = "auto", None
                 else:
-                    policy, deny_reason = tools.get_effective_policy(call.name, mode=mode, args=call.arguments, session_id=session_id)
-                yield {"type": "tool_call", "id": call.id, "name": call.name, "args": call.arguments, "policy": policy}
+                    policy, deny_reason = tools.get_effective_policy(eff_name, mode=mode, args=eff_args, session_id=session_id)
+                yield {"type": "tool_call", "id": call.id, "name": eff_name, "args": eff_args, "policy": policy}
                 result = None
                 preview_payload: dict[str, Any] | None = None
-                if dup_cnt >= 3:
+                if is_incognito and eff_name in _INCOGNITO_BLOCKED_WRITE_TOOLS:
+                    result = "当前为临时无痕对话模式，不读写长期记忆、学习计划、习惯、停车场或个人技能。"
+                elif (not mem_enabled) and eff_name == "memory":
+                    result = "当前已关闭「参考已保存记忆」，暂不读写长期记忆。"
+                elif dup_cnt >= 3:
                     result = (
-                        f"[循环检测提示：你已使用完全相同的参数连续调用 `{call.name}` {dup_cnt} 次。"
+                        f"[循环检测提示：你已使用完全相同的参数连续调用 `{eff_name}` {dup_cnt} 次。"
                         "请停止重复调用该工具，换一种检索/验证方式，或停下来向学习者确认所需条件。]"
                     )
-                    yield {"type": "loop_detected", "tool": call.name, "count": dup_cnt}
+                    yield {"type": "loop_detected", "tool": eff_name, "count": dup_cnt}
                 elif policy == "deny":
                     result = deny_reason or "该工具已被用户策略禁止。"
                 elif policy == "ask":
                     from . import permissions as _perms, project_workspace as _pw
-                    if _perms.is_project_edit_tool(call.name):
+                    if _perms.is_project_edit_tool(eff_name):
                         try:
-                            c_args = call.arguments or {}
                             preview_payload = _pw.preview_project_edit(
-                                str(c_args.get("path") or ""),
-                                content=c_args.get("content"),
-                                target=c_args.get("target"),
-                                replacement=c_args.get("replacement"),
-                                reason=str(c_args.get("reason") or ""),
+                                str(eff_args.get("path") or ""),
+                                content=eff_args.get("content"),
+                                target=eff_args.get("target"),
+                                replacement=eff_args.get("replacement"),
+                                reason=str(eff_args.get("reason") or ""),
                                 session_id=session_id,
                             )
                         except PermissionError as pe:
@@ -2302,8 +2947,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                             "id": call.id,
                             "run_id": run_id,
                             "session_id": session_id,
-                            "name": call.name,
-                            "args": call.arguments,
+                            "name": eff_name,
+                            "args": eff_args,
                             "decisions": ["approve_once", "allow_session", "reject"],
                         }
                         if preview_payload is not None:
@@ -2324,8 +2969,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                         if dec == "reject":
                             result = "用户拒绝了这次工具调用，目标文件保持零改动。"
                         elif dec == "allow_session":
-                            _perms.grant_session(session_id, f"{call.name}(*)")
-                            if _perms.is_project_edit_tool(call.name):
+                            _perms.grant_session(session_id, f"{eff_name}(*)")
+                            if _perms.is_project_edit_tool(eff_name):
                                 _pw.set_session_approval_tier(session_id, "allow_session")
                                 yield {
                                     "type": "project_approval_tier",
@@ -2333,7 +2978,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                                     "tier": "allow_session",
                                 }
                 if result is None:
-                    bctx = hooks.HookContext("before_tool", session, run_id, tool={"name": call.name, "args": call.arguments})
+                    bctx = hooks.HookContext("before_tool", session, run_id, tool={"name": eff_name, "args": eff_args})
                     for ev in await hooks.run("before_tool", bctx):
                         yield ev
                     if bctx.veto:
@@ -2347,52 +2992,52 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                                 "created": bool(preview_payload.get("created")),
                             }
                         try:
-                            result = await tools.execute(call.name, call.arguments, tctx)
+                            result = await tools.execute(eff_name, eff_args, tctx)
                         finally:
                             tctx.extra.pop("expected_project_edit", None)
                         # 记录本轮工具触及的概念名（供结束时零成本联动今日计划与学习路径）
-                        if call.name in ("get_concept", "create_quiz", "learning_path", "get_wrong_questions", "expand_neighbors"):
-                            c_arg = str((call.arguments or {}).get("concept") or (call.arguments or {}).get("name") or (call.arguments or {}).get("target") or "").strip()
+                        if eff_name in ("get_concept", "create_quiz", "learning_path", "get_wrong_questions", "expand_neighbors"):
+                            c_arg = str(eff_args.get("concept") or eff_args.get("name") or eff_args.get("target") or "").strip()
                             if c_arg:
                                 tctx.extra.setdefault("touched_concepts", []).append(c_arg)
-                        elif call.name == "read_note":
-                            p_arg = str((call.arguments or {}).get("path") or "").strip()
+                        elif eff_name == "read_note":
+                            p_arg = str(eff_args.get("path") or "").strip()
                             if p_arg:
                                 stem = p_arg.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].replace(".md", "").strip()
                                 if stem:
                                     tctx.extra.setdefault("touched_concepts", []).append(stem)
                         if dup_cnt == 2:
                             result = (
-                                f"{result}\n\n[提示：你已用相同参数调用过一次 `{call.name}`，"
+                                f"{result}\n\n[提示：你已用相同参数调用过一次 `{eff_name}`，"
                                 "若信息已足够请直接结合现有结果推进讲解，避免重复调用。]"
                             )
                         from ..providers.registry import record_trace
-                        record_trace(session_id=session_id, run_id=run_id, kind="tool", name=call.name, input=call.arguments,
+                        record_trace(session_id=session_id, run_id=run_id, kind="tool", name=eff_name, input=eff_args,
                                      output=result[:1000], latency_ms=int((time.perf_counter() - t0) * 1000))
-                        actx = hooks.HookContext("after_tool", session, run_id, tool={"name": call.name, "args": call.arguments, "result": result})
+                        actx = hooks.HookContext("after_tool", session, run_id, tool={"name": eff_name, "args": eff_args, "result": result})
                         for ev in await hooks.run("after_tool", actx):
                             yield ev
                 sessions.add_message(session_id, "tool", result, tool_call_id=call.id, name=call.name)
                 history.append(Message("tool", result, tool_call_id=call.id, name=call.name))
-                yield {"type": "tool_result", "id": call.id, "name": call.name, "result": result[:1500]}
-                # 渐进披露技能激活回传前端胶囊 + 冷门工具动态解锁
-                if call.name == "load_skill" and tctx.extra.get("loaded_skills"):
+                yield {"type": "tool_result", "id": call.id, "name": eff_name, "result": result[:1500]}
+                # 渐进披露技能激活回传前端胶囊 + 冷门工具解锁（冻结 tool_specs 不追加，保 KV 缓存）
+                if eff_name == "load_skill" and tctx.extra.get("loaded_skills"):
                     merged_sk = {s["id"]: s for s in [{"id": a["id"], "name": a["name"]} for a in (active or [])]}
                     for ls in tctx.extra["loaded_skills"]:
                         merged_sk[ls["id"]] = ls
                     yield {"type": "skills_active", "skills": list(merged_sk.values())}
-                if call.name == "discover_extra_tools" and tctx.extra.get("unlocked_cold_tools"):
-                    seen_t = {t.name for t in tool_specs}
-                    for ut in tctx.extra["unlocked_cold_tools"]:
-                        if ut.name not in seen_t:
-                            seen_t.add(ut.name)
-                            tool_specs.append(ut)
-                if call.name == "update_plan_state" and "plan_state_updated" in tctx.extra:
+                if eff_name == "discover_extra_tools" and tctx.extra.get("unlocked_cold_tools"):
+                    un_set = tctx.extra.setdefault("unlocked_cold_tool_names", set())
+                    if isinstance(un_set, set):
+                        for ut in tctx.extra["unlocked_cold_tools"]:
+                            un_set.add(ut.name)
+                if tctx.extra.pop("skills_mutated", False):
+                    yield {"type": "skills_updated"}
+                if eff_name == "update_plan_state" and "plan_state_updated" in tctx.extra:
                     upd_plan = tctx.extra.pop("plan_state_updated")
                     if isinstance(upd_plan, dict):
                         active_plan = upd_plan
-                        plan_tail_anchor = _plan_state.format_plan_tail_anchor(active_plan)
-                        dynamic = f"{dynamic_base}\n\n{plan_tail_anchor}" if (dynamic_base and plan_tail_anchor) else (plan_tail_anchor or dynamic_base)
+                        # 同轮内绝不原地改写已冻结的 user_k <turn_context>（tool_result 已告知模型最新进度，下一轮 user_{k+1} 再更新锚点）
                         yield {"type": "plan_state", "plan": active_plan}
                 if st.cancelled:
                     break
@@ -2479,19 +3124,20 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             "model": llm.model.get("name"),
             "is_mock": is_mock_model,
         }
-        # 零额外小模型聊天动态联动：解析 prereq 块、更新概念学习态/初步节点、同步今日计划与红区前置自动插队
+        # 零额外小模型聊天动态联动：解析 prereq 块、更新概念学习态/初步节点、同步今日计划与红区前置自动插队（无痕会话跳过全链路写入）
         daily_sync: dict[str, Any] | None = None
-        try:
-            daily_sync = await _sync_chat_to_daily_and_graph(
-                session_id=session_id,
-                query=query,
-                answer=answer,
-                seed_ids=list(ctx.seeds or []),
-                tool_concepts=list(tctx.extra.get("touched_concepts") or []),
-                plan_adjusted_msg=str(tctx.extra.get("daily_plan_adjusted") or ""),
-            )
-        except Exception:  # noqa: BLE001
-            daily_sync = None
+        if not is_incognito:
+            try:
+                daily_sync = await _sync_chat_to_daily_and_graph(
+                    session_id=session_id,
+                    query=query,
+                    answer=answer,
+                    seed_ids=list(ctx.seeds or []),
+                    tool_concepts=list(tctx.extra.get("touched_concepts") or []),
+                    plan_adjusted_msg=str(tctx.extra.get("daily_plan_adjusted") or ""),
+                )
+            except Exception:  # noqa: BLE001
+                daily_sync = None
         if last_msg_id:
             m = sessions.get_message(last_msg_id)
             meta = {**(m.get("meta") or {}), "sources": tctx.sources, "usage": usage_payload}

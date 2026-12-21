@@ -1,6 +1,6 @@
 # 知络 KnowWeave v6.0 · 垂直切片与宽重构工单总表
 
-本目录承载知络 v6.0 公开发行版的全套可执行工单（共 **26 张主仓工单 `01`–`26`** + **1 项解耦外部中继子工程 `EXT-01`**），严格对齐 [GLOSSARY.md](../../GLOSSARY.md)、[PRODUCT.md](../../PRODUCT.md)、[DESIGN.md](../../DESIGN.md) 与 [docs/adr/0001–0008](../adr/0001-client-first-remote-envelope-and-external-relay.md)。
+本目录承载知络 v6.0 公开发行版的全套可执行工单（共 **27 张主仓工单 `01`–`27`** + **1 项解耦外部中继子工程 `EXT-01`**），严格对齐 [GLOSSARY.md](../../GLOSSARY.md)、[PRODUCT.md](../../PRODUCT.md)、[DESIGN.md](../../DESIGN.md) 与 [docs/adr/0001–0008](../adr/0001-client-first-remote-envelope-and-external-relay.md)。
 
 ## 已锁定的五项工程与治理基准
 
@@ -12,7 +12,7 @@
 
 ## 六条工程轨道与工单索引
 
-> **当前总进度**：主仓 `01`–`25` 全部 **`resolved`**；收官票 `26` 已全绿通关四层自动化预检门禁、Android Debug 构建/原生单测及 Windows 启动/装卸校验，依治理策略 A5（当前开发机无正式发布 `.jks` 签名密钥库且未连接实体 Android 真机）置为 **`ready-for-human`**，待人工完成最终 Release 签名与真机安装冒烟。
+> **当前总进度（2026-12-14 核验）**：主仓 `01`–`25` 及 `27` 全部 **`resolved`**；发版收官票 `26` 已全绿通关四层自动化预检门禁、Android Debug 构建/原生单测及 Windows 启动/装卸校验，依治理策略 A5（当前开发机无正式发布 `.jks` 签名密钥库且未连接实体 Android 真机）置为 **`ready-for-human`**，待人工完成最终 Release 签名与真机安装冒烟。
 
 | 编号 | 轨道 | 类型 | 状态 | 工单文件 | Blocked by |
 |---|---|---|---|---|---|
@@ -42,6 +42,7 @@
 | `24` | 轨道 F · 加密互联与发版 | 垂直切片 | `resolved` | [24-append-only-sync-conflict-backups-and-paired-remote-terminal.md](./issues/24-append-only-sync-conflict-backups-and-paired-remote-terminal.md) | `09`, `14`, `23` |
 | `25` | 轨道 F · 加密互联与发版 | 垂直切片 | `resolved` | [25-two-crash-safe-recovery-and-sanitized-crash-bundle.md](./issues/25-two-crash-safe-recovery-and-sanitized-crash-bundle.md) | `05`, `19` |
 | `26` | 轨道 F · 加密互联与发版 | 垂直切片 | `ready-for-human` | [26-android-minsdk23-windows-installer-and-four-layer-release-gate.md](./issues/26-android-minsdk23-windows-installer-and-four-layer-release-gate.md) | `11`, `18`, `22`, `24`, `25` |
+| `27` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [27-three-tier-knowledge-graph-and-obsidian-workbench.md](./issues/27-three-tier-knowledge-graph-and-obsidian-workbench.md) | `09` |
 
 ## 独立外部子工程（不阻塞客户端发版）
 

@@ -167,10 +167,20 @@ def test_slice2_font_size_math_scale_density_and_system_theme_live():
                                 host.innerHTML = '<p id="kwProbeBody">正文测验</p><span class="katex" id="kwProbeMath">E=mc^2</span>';
                                 document.body.appendChild(host);
                             }
+                            const setLbl = document.querySelector('#kwPrefsPrimary4 .kw-set-lbl');
+                            const tinyEl = document.querySelector('#kwPrefsPrimary4 .tiny');
+                            const navEl = document.querySelector('#mainNav .nav-btn');
+                            const prevEl = document.getElementById('apFontSizePreview');
+                            const rangeEl = document.getElementById('apFontSizeRange');
                             return {
                                 bodyFs: parseFloat(getComputedStyle(document.body).fontSize),
                                 proseFs: parseFloat(getComputedStyle(host).fontSize),
                                 mathFs: parseFloat(getComputedStyle(document.getElementById('kwProbeMath')).fontSize),
+                                setLblFs: setLbl ? parseFloat(getComputedStyle(setLbl).fontSize) : 0,
+                                tinyFs: tinyEl ? parseFloat(getComputedStyle(tinyEl).fontSize) : 0,
+                                navFs: navEl ? parseFloat(getComputedStyle(navEl).fontSize) : 0,
+                                previewFs: prevEl ? parseFloat(getComputedStyle(prevEl).fontSize) : 0,
+                                rangePct: rangeEl ? rangeEl.style.getPropertyValue('--range-pct').trim() : '',
                                 cssBodyVar: getComputedStyle(document.documentElement).getPropertyValue('--font-size-body').trim(),
                                 cssMathVar: getComputedStyle(document.documentElement).getPropertyValue('--math-scale').trim(),
                             };
@@ -179,6 +189,7 @@ def test_slice2_font_size_math_scale_density_and_system_theme_live():
 
                 base_t = _measure_typo()
                 assert abs(base_t["bodyFs"] - 15.0) < 0.6, base_t
+                assert base_t["rangePct"] == "40.00%", f"Expected 15px slider rangePct=40.00%, got {base_t}"
 
                 # Change font_size via real UI range slider -> 18px
                 page.locator("#apFontSizeRange").fill("18")
@@ -188,6 +199,11 @@ def test_slice2_font_size_math_scale_density_and_system_theme_live():
                 big_font_t = _measure_typo()
                 assert abs(big_font_t["bodyFs"] - 18.0) < 0.5, f"font_size did not scale body: {big_font_t}"
                 assert abs(big_font_t["proseFs"] - 18.0) < 0.5, f"font_size did not scale prose: {big_font_t}"
+                assert big_font_t["setLblFs"] > base_t["setLblFs"] + 1.5, f"Settings label did not scale: {base_t} -> {big_font_t}"
+                assert big_font_t["tinyFs"] > base_t["tinyFs"] + 1.2, f"Caption .tiny did not scale: {base_t} -> {big_font_t}"
+                assert big_font_t["navFs"] > base_t["navFs"] + 1.5, f"Sidebar .nav-btn did not scale: {base_t} -> {big_font_t}"
+                assert abs(big_font_t["previewFs"] - 18.0) < 0.5, f"Preview line did not scale: {big_font_t}"
+                assert big_font_t["rangePct"] == "100.00%", f"Range fill pct did not sync to 100%: {big_font_t}"
 
                 # 2) Open adjacent folded 4-item <details> (#kwPrefsMore4) and change math_scale independently
                 assert page.evaluate("() => !document.getElementById('kwPrefsMore4')?.open"), (
@@ -721,33 +737,33 @@ def test_slice4_settings_primary4_more4_hierarchy_and_dev_lab_v0_v5_hidden():
                     "cardHiddenWhenClosed": True,
                 }, f"Skill/Tool A/B/C protocol card not collapsed in Developer Lab: {proto_dev_lab}"
 
-                # 4) Mobile viewport (390x844) Settings index also follows Primary-4 + immediately adjacent collapsed More-4
+                # 4) Mobile viewport (390x844) Settings home uses ChatGPT-style grouped single-line list + Customize Hero + collapsed Dev Lab in memlab
                 page.set_viewport_size({"width": 390, "height": 844})
-                page.wait_for_timeout(250)
-                page.wait_for_selector("#mobPrefsPrimary4", state="visible", timeout=8000)
+                page.goto(f"{base_url}/?view=studio&lang=zh-CN", wait_until="networkidle")
+                page.wait_for_selector("#view-studio .st-mob-index-page", state="visible", timeout=8000)
                 mob_layout = page.evaluate(
                     """() => {
-                        const p4 = document.getElementById('mobPrefsPrimary4');
-                        const m4 = document.getElementById('mobPrefsMore4');
-                        const p4Rect = p4?.getBoundingClientRect();
+                        const hero = document.getElementById('btnMobCustomizeHero');
+                        const heroRect = hero?.getBoundingClientRect();
+                        const groups = document.querySelectorAll('#view-studio [data-st-group]').length;
+                        const rows = document.querySelectorAll('#view-studio .kw-cg-row[data-open-st-tab]').length;
+                        const searchInp = document.getElementById('mobSettingsSearch');
                         return {
-                            p4Rows: p4 ? p4.querySelectorAll('.kw-set-row').length : 0,
-                            m4IsNextSibling: Boolean(p4 && p4.nextElementSibling === m4),
-                            m4Tag: m4 ? m4.tagName : '',
-                            m4Open: Boolean(m4 && m4.open),
-                            m4Rows: m4 ? m4.querySelectorAll('.kw-set-row').length : 0,
-                            p4InFirstFold: Boolean(p4Rect && p4Rect.top >= 0 && p4Rect.bottom <= window.innerHeight),
+                            heroVisible: Boolean(heroRect && heroRect.width > 0 && heroRect.height > 0 && heroRect.top >= 0 && heroRect.bottom <= window.innerHeight),
+                            groups,
+                            rows,
+                            hasSearch: Boolean(searchInp),
                         };
                     }"""
                 )
-                assert mob_layout == {
-                    "p4Rows": 4,
-                    "m4IsNextSibling": True,
-                    "m4Tag": "DETAILS",
-                    "m4Open": False,
-                    "m4Rows": 4,
-                    "p4InFirstFold": True,
-                }, mob_layout
+                assert mob_layout["heroVisible"] is True, mob_layout
+                assert mob_layout["groups"] >= 4 and mob_layout["rows"] >= 12, mob_layout
+                assert mob_layout["hasSearch"] is True, mob_layout
+
+                # Verify mobile memlab subpage also keeps Developer Lab collapsed by default
+                page.click('#view-studio [data-open-st-tab="memlab"]')
+                page.wait_for_selector("#kwMemDevLabFold", state="visible", timeout=8000)
+                assert page.evaluate("() => Boolean(document.getElementById('kwMemDevLabFold')?.open)") is False
 
                 assert errs == [], f"Errors during Slice 4: {errs}"
                 ctx.close()
@@ -788,20 +804,22 @@ def test_slice5_mobile_custom_hsv_picker_replaces_native_color_input_with_44px_t
                 page.on("response", lambda r: errs.append(f"http:{r.status}:{r.url}") if r.status >= 400 else None)
 
                 page.goto(f"{base_url}/?view=studio&lang=zh-CN", wait_until="networkidle")
-                page.wait_for_selector("#mobPaletteGrid", state="visible", timeout=10000)
                 _dismiss_onboarding(page)
+                page.wait_for_selector('#view-studio [data-open-st-tab="set_theme"]', state="visible", timeout=10000)
+                page.click('#view-studio [data-open-st-tab="set_theme"]')
+                page.wait_for_selector("#apPaletteGrid", state="visible", timeout=10000)
 
                 # Zero <input type="color"> in live mobile DOM
                 assert page.locator('input[type="color"]').count() == 0
 
                 # Trigger button itself must be >= 44x44px on mobile
-                trig_box = page.locator("#mobCustomColorBtn").bounding_box()
+                trig_box = page.locator("#apCustomColorBtn").bounding_box()
                 assert trig_box is not None and trig_box["width"] >= 44.0 and trig_box["height"] >= 44.0, (
                     f"Mobile custom color trigger too small: {trig_box}"
                 )
 
                 # Open custom HSV picker modal
-                page.click("#mobCustomColorBtn")
+                page.click("#apCustomColorBtn")
                 page.wait_for_selector('.kw-cp-wrap[data-hsv-picker="1"]', state="visible", timeout=6000)
                 assert page.locator('input[type="color"]').count() == 0
 
@@ -878,7 +896,9 @@ def test_slice5_mobile_custom_hsv_picker_replaces_native_color_input_with_44px_t
                 assert srv_prefs["appearance"]["custom_accent"].upper() == chosen_hex.upper(), srv_prefs["appearance"]
 
                 page.reload(wait_until="networkidle")
-                page.wait_for_selector("#mobPaletteGrid", state="visible", timeout=10000)
+                page.wait_for_selector('#view-studio [data-open-st-tab="set_theme"]', state="visible", timeout=10000)
+                page.click('#view-studio [data-open-st-tab="set_theme"]')
+                page.wait_for_selector("#apPaletteGrid", state="visible", timeout=10000)
                 reloaded = page.evaluate(
                     """() => ({
                         palette: document.documentElement.dataset.palette || '',
@@ -941,39 +961,30 @@ def test_slice6_mobile_first_launch_static_motion_zero_and_explicit_opt_in():
                     f"Mobile first launch unexpectedly started continuous rAF GPU loop: {init_mob}"
                 )
 
-                # 2) Open mobile Settings -> verify '静止' (data-v="0") is active and preview canvas has zero continuous rAF loop
+                # 2) Open mobile Settings -> Background & Motion subpage -> verify '静止' (data-v="0") is active with zero continuous rAF GPU loop
                 p_mob.goto(f"{base_url}/?view=studio&lang=zh-CN", wait_until="networkidle")
-                p_mob.wait_for_selector("#mobMotionSeg", state="visible", timeout=10000)
-                assert p_mob.locator('#mobMotionSeg button[data-v="0"].on').count() == 1
+                p_mob.wait_for_selector('#view-studio [data-open-st-tab="set_bg"]', state="visible", timeout=10000)
+                p_mob.click('#view-studio [data-open-st-tab="set_bg"]')
+                p_mob.wait_for_selector("#apMotionSeg", state="visible", timeout=10000)
+                assert p_mob.locator('#apMotionSeg button[data-v="0"].on').count() == 1
                 p_mob.wait_for_timeout(180)
                 prev_snap1 = p_mob.evaluate(
-                    """() => {
-                        const c = document.getElementById('mobBgLiveCanvas');
-                        return {
-                            rafRunning: c?.dataset?.previewRafRunning || '',
-                            frames: Number(c?.dataset?.previewFrames || 0),
-                            shaderLoop: Boolean(window.KWApp?.shader?.getDebugState?.()?.loopRunning),
-                        };
-                    }"""
+                    """() => ({
+                        shaderLoop: Boolean(window.KWApp?.shader?.getDebugState?.()?.loopRunning),
+                        effMotion: window.KWApp?.shader?.getDebugState?.()?.effectiveMotion ?? -1,
+                    })"""
                 )
                 p_mob.wait_for_timeout(320)
                 prev_snap2 = p_mob.evaluate(
-                    """() => {
-                        const c = document.getElementById('mobBgLiveCanvas');
-                        return {
-                            rafRunning: c?.dataset?.previewRafRunning || '',
-                            frames: Number(c?.dataset?.previewFrames || 0),
-                            shaderLoop: Boolean(window.KWApp?.shader?.getDebugState?.()?.loopRunning),
-                        };
-                    }"""
+                    """() => ({
+                        shaderLoop: Boolean(window.KWApp?.shader?.getDebugState?.()?.loopRunning),
+                        effMotion: window.KWApp?.shader?.getDebugState?.()?.effectiveMotion ?? -1,
+                    })"""
                 )
-                assert prev_snap1["rafRunning"] == "0" and prev_snap2["rafRunning"] == "0", (prev_snap1, prev_snap2)
                 assert prev_snap1["shaderLoop"] is False and prev_snap2["shaderLoop"] is False, (prev_snap1, prev_snap2)
-                assert prev_snap1["frames"] >= 1 and prev_snap2["frames"] == prev_snap1["frames"], (
-                    f"Preview canvas kept spinning rAF at motion=0: {prev_snap1} -> {prev_snap2}"
-                )
+                assert prev_snap1["effMotion"] == 0 and prev_snap2["effMotion"] == 0, (prev_snap1, prev_snap2)
 
-                p_mob.click('#mobMotionSeg button[data-v="1"]')
+                p_mob.click('#apMotionSeg button[data-v="1"]')
                 p_mob.wait_for_timeout(450)
                 opted_in = p_mob.evaluate(
                     """() => ({
@@ -989,13 +1000,15 @@ def test_slice6_mobile_first_launch_static_motion_zero_and_explicit_opt_in():
 
                 # 3) Reload mobile -> explicit opt-in persists!
                 p_mob.reload(wait_until="networkidle")
-                p_mob.wait_for_selector("#mobMotionSeg", state="visible", timeout=10000)
+                p_mob.wait_for_selector('#view-studio [data-open-st-tab="set_bg"]', state="visible", timeout=10000)
+                p_mob.click('#view-studio [data-open-st-tab="set_bg"]')
+                p_mob.wait_for_selector("#apMotionSeg", state="visible", timeout=10000)
                 p_mob.wait_for_timeout(300)
                 after_reload_optin = p_mob.evaluate(
                     """() => ({
                         dataMotion: document.documentElement.dataset.motion || '',
                         shader: window.KWApp?.shader?.getDebugState?.() || null,
-                        btn1On: Boolean(document.querySelector('#mobMotionSeg button[data-v="1"].on')),
+                        btn1On: Boolean(document.querySelector('#apMotionSeg button[data-v="1"].on')),
                     })"""
                 )
                 assert after_reload_optin["dataMotion"] == "1", after_reload_optin
@@ -1003,10 +1016,12 @@ def test_slice6_mobile_first_launch_static_motion_zero_and_explicit_opt_in():
                 assert after_reload_optin["btn1On"] is True, after_reload_optin
 
                 # 4) Switch back to '静止' (0) -> returns to static low-power mode and persists
-                p_mob.click('#mobMotionSeg button[data-v="0"]')
+                p_mob.click('#apMotionSeg button[data-v="0"]')
                 p_mob.wait_for_timeout(450)
                 p_mob.reload(wait_until="networkidle")
-                p_mob.wait_for_selector("#mobMotionSeg", state="visible", timeout=10000)
+                p_mob.wait_for_selector('#view-studio [data-open-st-tab="set_bg"]', state="visible", timeout=10000)
+                p_mob.click('#view-studio [data-open-st-tab="set_bg"]')
+                p_mob.wait_for_selector("#apMotionSeg", state="visible", timeout=10000)
                 p_mob.wait_for_timeout(200)
                 after_back_static = p_mob.evaluate(
                     """() => ({

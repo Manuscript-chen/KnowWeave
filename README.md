@@ -2,7 +2,7 @@
 
 面向公开用户的本地优先 AI 知识库与跨端自适应学习系统（支持完整中英双语），以 **Line & Inversion（线与反演）** 几何纸墨美学为视觉语言，贯通 **今日动态主线**、**多能力协奏对话与 Harness**、**Obsidian 兼容本地笔记库**、**双轨知识脉络网**、**全学段资料商城与自适应练习**、**网课伴学** 及 **双端加密互联**。
 
-> **当前仓库定位（v6.0 公开发行候选）**：[Manuscript-chen/1](https://github.com/Manuscript-chen/1) 托管了知络全栈业务源码（`backend/`、`frontend/`、`mobile/` 原生壳、轻量离线种子包 `knowweave-content-packs/`）、四层自动化预检总门禁（[scripts/preflight.py](./scripts/preflight.py) 及其本地 Git 钩子 [.githooks/pre-commit](./.githooks/pre-commit) 与 CI 工作流 [.github/workflows/preflight.yml](./.github/workflows/preflight.yml)）、代码评审规范（[CODING_STANDARDS.md](./CODING_STANDARDS.md)）、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、架构决策记录（[docs/adr/](./docs/adr/)）、产品与设计宪法（[PRODUCT.md](./PRODUCT.md) / [DESIGN.md](./DESIGN.md)）、`docs/plans/00–21` 蓝图以及 **26 张垂直切片工单（[docs/tickets/](./docs/tickets/)，`01`–`25` 已验收关闭，`26` 已过全部自动化四层门禁、待人工签名与真机验收）**。本地大型用户库、虚拟环境、移动端派生拷贝 `mobile/www/` 与密钥文件均已通过 `.gitignore` 严格隔离。
+> **当前仓库定位（v6.0 公开发行候选）**：[Manuscript-chen/1](https://github.com/Manuscript-chen/1) 托管了知络全栈业务源码（`backend/`、`frontend/`、`mobile/` 原生壳、轻量离线种子包 `knowweave-content-packs/`）、四层自动化预检总门禁（[scripts/preflight.py](./scripts/preflight.py) 及其本地 Git 钩子 [.githooks/pre-commit](./.githooks/pre-commit) 与 CI 工作流 [.github/workflows/preflight.yml](./.github/workflows/preflight.yml)）、代码评审规范（[CODING_STANDARDS.md](./CODING_STANDARDS.md)）、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、架构决策记录（[docs/adr/](./docs/adr/)）、产品与设计宪法（[PRODUCT.md](./PRODUCT.md) / [DESIGN.md](./DESIGN.md)）、`docs/plans/00–21` 蓝图以及 **27 张垂直切片工单（[docs/tickets/](./docs/tickets/)，`01`–`25` 与 `27` 已验收关闭，`26` 已过全部自动化四层门禁、待人工 Release 签名与真机验收）**。本地大型用户库、虚拟环境、移动端派生拷贝 `mobile/www/` 与密钥文件均已通过 `.gitignore` 严格隔离。
 
 ## 规划体系索引（Phase 2–4 核心蓝图）
 
@@ -17,7 +17,7 @@
   - `10–12` Harness 与多媒体域（`plan_state` 与项目协同 / 分步白板去锁与温和习惯卡 / 合规网课在线伴学）
   - `13–16` 视觉与双语域（CSS `@layer` 视觉系统 / 门把手交互与 8 项设定 / WebGL2 与图谱动画 / 中英全链路双语错误码架构）
   - `17–18` 跨端同步域（桌面与 Android 6.0+ 壳 / 端到端加密信封同步与 `.conflict` 防丢）
-  - `19–21` 参数总字典、安全隐私门禁（含脱敏故障包）与 184 项历史问题追踪。
+  - `19–21` 参数总字典、安全隐私门禁（含脱敏故障包）与 192 条历史问题追踪。
 - **[技术栈清单](./docs/技术栈.md)**：真实核验的后端、C++17 原生加速核、前端 ES Modules、桌面 WebView2 壳与 Android Capacitor 6 组件版本清单。
 
 ## 一键启动（独立桌面 App）
@@ -50,14 +50,15 @@ backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --hos
 AGENTS.md / CODING_STANDARDS.md        Agent 导航指针、Rule ↔ Enforcer 表与评审判断规范
 docs/agents/                           工单追踪、分诊标签与领域词根读取规则
 GLOSSARY.md / PRODUCT.md / DESIGN.md   唯一领域词表、公开版产品定位与「线与反演」设计宪法
-docs/总架构与板块规划书.md             全站架构总纲与阶段 2–4 实施路线
+docs/总架构与板块规划书.md             全站架构总纲与阶段 2–4 落地收口路线
+docs/新版项目总规划与任务排期_20261213.md  阶段总排期与 01–27 工单映射台账
 docs/adr/                              核心架构决策记录（ADR 0001–0008）
-docs/plans/00–21                       22 份专项规划、参数字典与历史台账
-docs/tickets/                          26 张垂直切片与 Expand–Contract 工单（01–26）
+docs/plans/00–21                       22 份专项规划、参数字典与 192 条历史问题台账
+docs/tickets/                          27 张垂直切片与 Expand–Contract 工单（01–27）
 scripts/preflight.py                   零端口冲突四层发版预检总门禁（支持 --fast 极速内循环与 --check-only 只读核验）
 .githooks/ & .github/workflows/        本地 pre-commit 极速钩子与 GitHub Actions 四层 CI 门禁
-backend/                               Python 3.13 + FastAPI（11 路由域）+ C++17 kw_accel + 隔离 pytest 回归套件与 Harness eval_suite
-frontend/                              零构建原生 ES Modules + 原生 CSS @layer（frontend/css/tokens.css）+ WebGL2 + WASM
+backend/                               Python 3.13 + FastAPI（11 路由域 / 305 OpenAPI 路由）+ C++17 kw_accel + 63 套隔离 pytest 回归套件与 33 项 Harness eval_suite
+frontend/                              零构建原生 ES Modules（47 模块）+ 原生 CSS @layer（frontend/css/tokens.css，150 令牌）+ WebGL2 + WASM
 mobile/                                Capacitor 6 Android 工程（API 23+，`www/` 由 sync_web.mjs 构建派生）
 knowweave-content-packs/               轻量开源合法离线种子内容包（<=8 MB）
 ```
@@ -67,8 +68,8 @@ knowweave-content-packs/               轻量开源合法离线种子内容包�
 1. **「今日动态主线 ↔ 多能力协奏对话」闭环**：
    - 今日主线打破开箱预设专业锁定，根据当天真实在学领域（即使跨学科零基础提问）实时重构剩余计划路径与前置补漏；
    - 对话支持自由选模型、挂载参考库 RAG、工程项目对话勾选文件“边学边干”（红绿差异预览确认+撤回，锁死密钥目录）、解除 4 句限制的分步白板协奏、内嵌可展开代码题、按需 `plan_state` 多步断点清单、语音与文件上传。
-2. **「7 项统一一级导航 + 合规网课伴学 + 资料商城」**：
-   - 桌面左侧栏与手机功能球全面统一为 **`今日 / 对话 / 笔记 / 知识网 / 练习 / 网课 / 设置`**；网课支持本地媒体无缝播放、公开字幕拉取及防盗页面分屏听写伴学、卡点实时问 AI；
+2. **「7 项统一一级导航 + 三级知识脉络网 + 合规网课伴学 + 资料商城」**：
+   - 桌面左侧栏与手机功能球全面统一为 **`今日 / 对话 / 笔记 / 知识网 / 练习 / 网课 / 设置`**；知识网支持「L1 学科 → L2 分支 Tag / 概念 → L3 具体笔记 / 未创建双链」真实三级拓扑、Obsidian 组合查询/色组/力导向滑块/生长时间轴与双轨掌握度；网课支持本地媒体无缝播放、公开字幕拉取及防盗页面分屏听写伴学、卡点实时问 AI；
    - 练习与资料商城覆盖幼儿园至考研竞赛开源经典包与基础文献箱，支持公共网页/PDF 抽题与自定义任意目标语言翻译，**所有 AI 产出经草稿箱用户确认后入正式库**。
 3. **Agent Harness 全套可扩展工坊**：
    - **内置 7 款核心插件**（`⊞` Obsidian 桥接、`∮` 欧拉符号工坊、`⊗` 跨学科同构棱镜、`⧖` FSRS 闪卡导出器、`⇄` 费曼反演镜、`⊢` 公理溯源守卫、`⟐` 逻辑因果链等）及 JSON 自定义清单；支持工具三档审批（自动 / 询问 / 禁止）、正交技能叠加与 6 套三语人格。

@@ -476,10 +476,21 @@ def test_qwen3_default_thinking_budget_capped_when_unset():
     )
     body_chat = prov._body(ChatRequest(messages=[Message("user", "解释补码")], purpose="chat"))
     assert body_chat["enable_thinking"] is True
-    assert body_chat["thinking_budget"] == 768
+    assert body_chat["thinking_budget"] == 1024
 
     body_tutor = prov._body(ChatRequest(messages=[Message("user", "带我推导补码")], purpose="tutor"))
-    assert body_tutor["thinking_budget"] == 1024
+    assert body_tutor["thinking_budget"] == 1536
+
+    body_tool_chain = prov._body(
+        ChatRequest(
+            messages=[
+                Message("user", "算 4 路组相联 Cache"),
+                Message("tool", "512", tool_call_id="c1", name="calculate"),
+            ],
+            purpose="chat",
+        )
+    )
+    assert body_tool_chain["thinking_budget"] == 2048
 
     body_sum = prov._body(ChatRequest(messages=[Message("user", "整理笔记")], purpose="summarize", json_mode=True))
     assert body_sum["enable_thinking"] is False

@@ -21,7 +21,7 @@ Single-context repo:
 │   ├── adr/0001..0008-*.md
 │   ├── agents/{domain,issue-tracker,triage-labels}.md
 │   ├── plans/00..21_*.md
-│   └── tickets/issues/01..26-*.md
+│   └── tickets/issues/01..27-*.md
 ├── backend/
 ├── frontend/
 └── mobile/

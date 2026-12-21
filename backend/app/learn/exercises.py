@@ -85,9 +85,13 @@ def list_sets() -> list[dict]:
     return rows
 
 
-def _find_or_create_set(name: str, source: str, description: str = "") -> dict:
+def find_or_create_set(name: str, source: str, description: str = "") -> dict:
+    """按名称与来源查找已有题集，不存在则创建并返回。"""
     r = db.q1("SELECT id FROM question_sets WHERE name=? AND source=?", (name, source))
     return get_set(r["id"]) if r else create_set(name, source, description)
+
+
+_find_or_create_set = find_or_create_set
 
 
 def _purge_questions(qids: list[str]) -> None:
@@ -133,13 +137,15 @@ def _norm_list(v: Any, field: str) -> list[str]:
 
 
 def _clean_fields(fields: dict) -> dict:
-    """校验并规范化题目字段（用于新增与更新）。"""
+    """校验并规范化题目字段（用于新增与更新），顺带清洗受损 LaTeX 控制字符。"""
+    from ..util import repair_corrupted_latex_text
+
     out: dict[str, Any] = {}
     for k, v in fields.items():
         if k not in QUESTION_FIELDS:
             raise DomainValueError("ERR_LEARN_QUESTION_FIELD_UNKNOWN", params={"field": str(k)})
         if k == "stem":
-            v = (v or "").strip()
+            v = repair_corrupted_latex_text((v or "").strip())
             if not v:
                 raise DomainValueError("ERR_LEARN_QUESTION_STEM_EMPTY")
             out[k] = v[:8000]
@@ -148,7 +154,10 @@ def _clean_fields(fields: dict) -> dict:
                 raise DomainValueError("ERR_LEARN_QUESTION_TYPE_INVALID", params={"allowed": ", ".join(QTYPES)})
             out[k] = v
         elif k in ("options", "concepts"):
-            out[k] = config.dumps(_norm_list(v, k)[:12 if k == "options" else 20])
+            items = _norm_list(v, k)[:12 if k == "options" else 20]
+            if k == "options":
+                items = [repair_corrupted_latex_text(x) for x in items]
+            out[k] = config.dumps(items)
         elif k == "difficulty":
             try:
                 d = float(v)
@@ -162,7 +171,10 @@ def _clean_fields(fields: dict) -> dict:
                 raise NotFound("ERR_LEARN_SET_NOT_FOUND", params={"set_id": str(v)})
             out[k] = v
         else:
-            out[k] = "" if v is None else str(v)[:8000]
+            raw_s = "" if v is None else str(v)[:8000]
+            if k in ("answer", "explanation"):
+                raw_s = repair_corrupted_latex_text(raw_s)
+            out[k] = raw_s
     return out
 
 
@@ -645,32 +657,35 @@ GRADE_PROMPT = f"""你是耐心且严谨的阅卷老师。请根据参考答案�
 参考答案：{{answer}}
 学生答案：{{given}}"""
 
-WRONG_CAUSE_PROMPT = f"""学生答错了一道题。请从以下错因中选择最主要的一个：概念不清 / 方法不会 / 计算失误 / 审题错误 / 粗心。
-只输出 JSON：{{{{"cause": "错因", "reason": "一句话直说错在哪一步，不要用工单编号或审计腔"}}}}
+WRONG_CAUSE_PROMPT = f"""学生答错了一道题。请结合学习者背景，严格依据下方给出的选项原文、参考答案与学生思路，从以下错因中选择最主要的一个：概念不清 / 方法不会 / 计算失误 / 审题错误 / 粗心。
+硬性约束：必须对照真实选项原文解释为什么学生所选选项不对以及思路卡在哪一步；严禁凭空猜测其他选项含义，严禁质疑或推翻已给定的标准答案。
+只输出 JSON：{{{{"cause": "错因", "reason": "一两句话精准点出学生为什么会选/算出这个错误答案、究竟卡在哪一步，不要用工单编号或审计腔"}}}}
 
 题型：{{qtype}}
 题目：{{stem}}
-参考答案：{{answer}}
-学生答案：{{given}}"""
+{{options_block}}参考答案：{{expected_detail}}
+学生答案：{{given_detail}}
+{{student_reasoning}}"""
 
 WRONG_ANALYSIS_PROMPT = f"""请像老师面对面讲错题一样分析下面这道错题，只输出 JSON：
 {{{{"cause": "概念不清|方法不会|计算失误|审题错误|粗心", "analysis": "直接说清错在哪一步、为什么会这样想", "approach": "下次遇到这类题怎么一步步下手",
   "variant": {{{{"stem": "一道同考点、老师口述风格的变式题", "answer": "变式题答案", "explanation": "简明解析"}}}}}}}}
 {_QUIZ_STYLE_GUARD}
+硬性约束：必须严格对照下方给出的选项原文、参考答案与学生错选来剖析；严禁凭空猜测选项内容或把正确选项与错选说反。
 坏例子：排查风险项 R1/R2，完成安全审计与门禁闭环。
 好例子：你把带负权边的图也直接套了 Dijkstra，忽略了“已确定最短距离的点不会再变短”这个前提；下次先看边权有没有负数。
 
 题目：{{stem}}
-参考答案：{{answer}}
+{{options_block}}参考答案：{{expected_detail}}
 解析：{{explanation}}
-学生答案：{{given}}
+学生答案：{{given_detail}}
 错因：{{cause}}"""
 
 GEN_PROMPT = f"""请围绕概念出练习题，只输出 JSON：{{{{"questions": [题目, ...]}}}}
 每道题：{{{{"stem": "题干", "qtype": "choice|numeric|short|blank|judge", "options": ["选项", ...]（仅选择题）,
  "answer": "答案（选择题用字母）", "explanation": "解析", "difficulty": 0-1,
  "check": "仅数值题：可被 sympy 计算出答案的算式，如 3*4+2"}}}}
-要求：题型多样；难度贴近目标难度；数值题必须给出 check 以便程序核验。
+要求：题型多样；难度贴近目标难度；数值题必须给出 check 以便程序核验；选择题的每个错误干扰项必须对应真实的经典误区或易混点，不用凑数的弱智选项。
 {_QUIZ_STYLE_GUARD}
 坏例子：某网关遭遇红队渗透触发门禁驳回，请核查风险项 R1。
 好例子：在非负权有向图中，为什么 Dijkstra 每次从优先队列弹出的最小距离顶点可以直接确定最短路？若出现一条负权边，哪一步假设会失效？
@@ -999,8 +1014,13 @@ async def generate_questions(concept: str, n: int = 5, difficulty: float = 0.5,
         include_learner=True,
         subject=c_subj,
     )
-    sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
-    data = await _llm().json(assembled.user_prompt, system=sys_full, purpose="gen_questions", default={"questions": []})
+    data = await _llm().json(
+        assembled.user_prompt,
+        system=assembled.system_static,
+        system_dynamic=assembled.system_dynamic,
+        purpose="gen_questions",
+        default={"questions": []},
+    )
     raw = data.get("questions", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
     if stage_to_drafts:
         return _stage_llm_questions(
@@ -1049,10 +1069,13 @@ async def search_classic(concept: str, n: int = 8, *, stage_to_drafts: bool = Tr
                     task_payload=EXTRACT_PROMPT.format(concept=concept, n=n, results=json.dumps(results, ensure_ascii=False)),
                     include_learner=False,
                 )
-                sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
                 data = await _llm().json(
-                    assembled.user_prompt, system=sys_full,
-                    purpose="extract_questions", default={"questions": []})
+                    assembled.user_prompt,
+                    system=assembled.system_static,
+                    system_dynamic=assembled.system_dynamic,
+                    purpose="extract_questions",
+                    default={"questions": []},
+                )
                 raw = data.get("questions", []) if isinstance(data, dict) else []
                 if stage_to_drafts:
                     questions = _stage_llm_questions(
@@ -1084,9 +1107,13 @@ async def search_classic(concept: str, n: int = 8, *, stage_to_drafts: bool = Tr
             include_learner=True,
             subject=c_subj,
         )
-        sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
-        data = await _llm().json(assembled.user_prompt, system=sys_full, purpose="recall_classic",
-                                 default={"questions": []})
+        data = await _llm().json(
+            assembled.user_prompt,
+            system=assembled.system_static,
+            system_dynamic=assembled.system_dynamic,
+            purpose="recall_classic",
+            default={"questions": []},
+        )
         raw = data.get("questions", []) if isinstance(data, dict) else []
         if stage_to_drafts:
             questions = _stage_llm_questions(
@@ -1122,25 +1149,100 @@ async def search_classic(concept: str, n: int = 8, *, stage_to_drafts: bool = Tr
 
 
 # ================================================================ 判分 + 错题本
+_COMPOSITE_CONCEPT_SPLIT_RE = re.compile(r"[-—–：:/（）()\[\]【】·、,，|+]+")
+_NORM_CONCEPT_STRIP_RE = re.compile(r"[\s\-—–：:/（）()\[\]【】·、,，|+.]+")
+
+
+def _norm_concept_key(raw: str) -> str:
+    return _NORM_CONCEPT_STRIP_RE.sub("", str(raw or "").strip()).casefold()
+
+
 def _resolve_concept_ids(names: list[str]) -> list[str]:
+    """四级概念名解析：精确匹配 → 复合词分段（如 '银行家算法-安全序列判定'）→ 归一化子串包含（len>=3 优先最长）→ 去重保序。"""
     ids: list[str] = []
-    for nm in names:
+    if not names:
+        return ids
+    all_concepts_cache: list[tuple[str, str, str]] | None = None  # (norm_key, cid, raw_name)
+
+    def _load_all_concepts() -> list[tuple[str, str, str]]:
+        nonlocal all_concepts_cache
+        if all_concepts_cache is not None:
+            return all_concepts_cache
+        items: list[tuple[str, str, str]] = []
+        for c in (_gcall("list_concepts", default=[]) or []):
+            if c.get("kind") == "idea":
+                continue
+            cid_ = str(c.get("id") or "")
+            cname_ = str(c.get("name") or "").strip()
+            if not cid_ or not cname_:
+                continue
+            nk = _norm_concept_key(cname_)
+            if len(nk) >= 3:
+                items.append((nk, cid_, cname_))
+            for al in (c.get("aliases") or []):
+                ak = _norm_concept_key(str(al or ""))
+                if len(ak) >= 3:
+                    items.append((ak, cid_, str(al)))
+        items.sort(key=lambda x: -len(x[0]))
+        all_concepts_cache = items
+        return items
+
+    for raw_nm in names:
+        nm = str(raw_nm or "").strip()
+        if not nm:
+            continue
+        # Tier 1: 精确匹配 ID / 名称 / 别名
         c = _gcall("get_concept", nm) or _gcall("find_concept", nm)
-        if c and c.get("id") and c["id"] not in ids:
-            ids.append(c["id"])
+        if c and c.get("id"):
+            if c["id"] not in ids:
+                ids.append(c["id"])
+            continue
+
+        # Tier 2: 复合词按分隔符拆主前缀与各子段逐段匹配
+        segs = [s.strip() for s in _COMPOSITE_CONCEPT_SPLIT_RE.split(nm) if len(s.strip()) >= 2]
+        seg_hits: list[str] = []
+        for seg in segs:
+            sc = _gcall("find_concept", seg)
+            if sc and sc.get("id") and sc["id"] not in seg_hits:
+                seg_hits.append(sc["id"])
+                if len(seg_hits) >= 3:
+                    break
+        if seg_hits:
+            for sid in seg_hits:
+                if sid not in ids:
+                    ids.append(sid)
+            continue
+
+        # Tier 3: 归一化子串包含匹配（库中概念名长度 >= 3 完整出现在题目标签中，优先取最长，最多 3 个）
+        nm_key = _norm_concept_key(nm)
+        if len(nm_key) >= 3:
+            sub_hits: list[str] = []
+            for ck, cid_, _cname in _load_all_concepts():
+                if cid_ in sub_hits:
+                    continue
+                if ck in nm_key or (len(nm_key) >= 4 and nm_key in ck):
+                    sub_hits.append(cid_)
+                    if len(sub_hits) >= 3:
+                        break
+            for sid in sub_hits:
+                if sid not in ids:
+                    ids.append(sid)
     return ids
 
 
 def _concept_has_active_wrong(cid: str) -> bool:
-    """检查指定概念在错题本中是否仍有未毕业错题。"""
+    """检查指定概念在错题本中是否仍有未毕业错题（兼容复合概念标签解析）。"""
     c = _gcall("get_concept", cid)
     if not c:
         return False
     needles = {str(cid).casefold(), str(c.get("name") or "").strip().casefold()}
+    norm_needles = {_norm_concept_key(str(c.get("name") or ""))}
     for a in c.get("aliases") or []:
         s = str(a or "").strip().casefold()
         if s:
             needles.add(s)
+            norm_needles.add(_norm_concept_key(s))
+    norm_needles = {x for x in norm_needles if len(x) >= 3}
     rows = db.q(
         "SELECT q.concepts AS concepts FROM wrong_book w "
         "JOIN questions q ON q.id = w.question_id WHERE COALESCE(w.graduated, 0) = 0"
@@ -1148,44 +1250,173 @@ def _concept_has_active_wrong(cid: str) -> bool:
     for r in rows:
         vals = config.loads(r.get("concepts"), []) or []
         for v in vals:
-            if str(v or "").strip().casefold() in needles:
+            vs = str(v or "").strip()
+            if not vs:
+                continue
+            if vs.casefold() in needles:
+                return True
+            vk = _norm_concept_key(vs)
+            if any(nk in vk for nk in norm_needles):
                 return True
     return False
 
 
-async def _wrong_cause(q: dict, answer: str) -> tuple[str, str]:
+def _format_options_and_choice_text(q: dict, raw_val: str) -> tuple[str, str]:
+    """将选择题的选项列表格式化为完整原文块，并把字母/下标答案解析为“字母（选项原文）”。"""
+    opts = [str(o or "").strip() for o in (q.get("options") or []) if str(o or "").strip()]
+    raw_s = str(raw_val or "").strip()
+    if not opts:
+        return "", raw_s
+    lines: list[str] = ["选项原文："]
+    letter_to_text: dict[str, str] = {}
+    for idx, opt in enumerate(opts[:12]):
+        letter = chr(ord("A") + idx)
+        stripped = re.sub(r"^[A-La-l][\.\)、:：\s]+", "", opt).strip() or opt
+        letter_to_text[letter] = stripped
+        lines.append(f"{letter}. {stripped}")
+    options_block = "\n".join(lines) + "\n"
+    if not raw_s:
+        return options_block, "（未作答）"
+    letters = _choice_letters(raw_s, opts)
+    if letters:
+        resolved_parts = [f"{ch}（{letter_to_text[ch]}）" if ch in letter_to_text else ch for ch in letters]
+        return options_block, "、".join(resolved_parts)
+    if raw_s.isdigit():
+        i_val = int(raw_s)
+        if 0 <= i_val < len(opts):
+            ch = chr(ord("A") + i_val)
+            return options_block, f"{ch}（{letter_to_text.get(ch, opts[i_val])}）"
+    return options_block, raw_s
+
+
+async def _wrong_cause(q: dict, answer: str, reasoning: str = "", *, include_learner: bool = True) -> tuple[str, str]:
     from ..harness import assembler
+    from ..util import repair_corrupted_latex_text
+
+    q_first_c = (q.get("concepts") or [""])[0]
+    c_obj = (_gcall("get_concept", q_first_c) or _gcall("find_concept", q_first_c)) if q_first_c else None
+    q_subj = str((c_obj or {}).get("subject") or q_first_c or "").strip()
+    options_block, expected_detail = _format_options_and_choice_text(q, str(q.get("answer") or ""))
+    _, given_detail = _format_options_and_choice_text(q, answer)
+    clean_reasoning = str(reasoning or "").strip()[:400]
+    reasoning_line = f"学生解题思路：{clean_reasoning}\n" if clean_reasoning else ""
     assembled = assembler.build_scenario_prompt(
         "exercise_explain",
-        task_payload=WRONG_CAUSE_PROMPT.format(qtype=q["qtype"], stem=q["stem"], answer=q.get("answer", ""), given=answer),
-        include_learner=False,
+        task_payload=WRONG_CAUSE_PROMPT.format(
+            qtype=q["qtype"],
+            stem=q["stem"],
+            options_block=options_block,
+            expected_detail=expected_detail,
+            given_detail=given_detail,
+            student_reasoning=reasoning_line,
+        ),
+        include_learner=include_learner,
+        subject=q_subj,
     )
-    sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
-    data = await _llm().json(assembled.user_prompt, system=sys_full, purpose="wrong_cause",
-                             default={"cause": "概念不清", "reason": ""})
+    data = await _llm().json(
+        assembled.user_prompt,
+        system=assembled.system_static,
+        system_dynamic=assembled.system_dynamic,
+        purpose="wrong_cause",
+        default={"cause": "概念不清", "reason": ""},
+    )
     cause = data.get("cause") if isinstance(data, dict) else None
     if cause not in CAUSES:
         cause = "概念不清"
-    raw_reason = str((data or {}).get("reason", ""))[:300] if isinstance(data, dict) else ""
+    raw_reason = repair_corrupted_latex_text(str((data or {}).get("reason", ""))[:300]) if isinstance(data, dict) else ""
     return cause, _clean_study_copy(raw_reason, q.get("stem", ""))
 
 
-def _wb_upsert_wrong(q: dict, cause: str) -> dict:
+def _build_question_card_back(q: dict, expected_text: str = "") -> str:
+    """构造错题复习闪卡背面内容：包含完整正确选项正文 + 简明解析，杜绝只存光秃单字母 A/B/C/D。"""
+    ans_text = str(expected_text or "").strip()
+    if not ans_text:
+        _, ans_text = _format_options_and_choice_text(q, str(q.get("answer") or ""))
+    ans_text = ans_text or str(q.get("answer") or "").strip()
+    exp_brief = re.sub(r"\s+", " ", str(q.get("explanation") or "").strip())[:260]
+    if ans_text:
+        out = f"标准答案：{ans_text}"
+        if exp_brief:
+            out += f"\n\n解析：{exp_brief}"
+    else:
+        out = exp_brief
+    return out[:800]
+
+
+def _wb_upsert_wrong(
+    q: dict,
+    cause: str,
+    reason: str = "",
+    *,
+    given: str = "",
+    reasoning: str = "",
+) -> dict:
+    from ..util import repair_corrupted_latex_text
+
     now = db.now()
+    clean_reason = repair_corrupted_latex_text(str(reason or "").strip()[:300])
+    clean_given = str(given or "").strip()[:300]
+    clean_reasoning = str(reasoning or "").strip()[:300]
+    _, expected_text = _format_options_and_choice_text(q, str(q.get("answer") or ""))
+    _, given_text = _format_options_and_choice_text(q, clean_given)
+    card_back = _build_question_card_back(q, expected_text)
     wb = db.q1("SELECT * FROM wrong_book WHERE question_id=?", (q["id"],))
+    existing_ana = config.loads(wb.get("analysis"), None) if wb else None
+    base_extra: dict[str, Any] = {
+        "question_id": q["id"],
+        "cause": cause,
+        "last_given": clean_given,
+        "last_given_text": given_text,
+        "expected_text": expected_text,
+        "student_reasoning": clean_reasoning,
+    }
+    if isinstance(existing_ana, dict):
+        ana_obj = {**existing_ana, **base_extra}
+        if clean_reason:
+            ana_obj["reason"] = clean_reason
+            # 若尚无深度 analyze_wrong 的 approach/variant，直接用最新精准错因更新 analysis；若已有深度剖析则保留并更新 reason
+            if not (ana_obj.get("approach") or ana_obj.get("variant")) or not ana_obj.get("analysis"):
+                ana_obj["analysis"] = clean_reason
+        analysis_json = config.dumps(ana_obj)
+    elif clean_reason or clean_given or clean_reasoning:
+        ana_obj = {**base_extra}
+        if clean_reason:
+            ana_obj["reason"] = clean_reason
+            ana_obj["analysis"] = clean_reason
+        analysis_json = config.dumps(ana_obj)
+    else:
+        analysis_json = wb.get("analysis") if wb else None
+
     if wb:
         card_id = wb.get("card_id")
-        if not card_id or not fsrs.get_card(card_id):
-            card_id = fsrs.new_card("question", q["id"], q["stem"][:500], str(q.get("answer") or "")[:500])["id"]
+        existing_card = fsrs.get_card(card_id) if card_id else None
+        if not card_id or not existing_card:
+            card_id = fsrs.new_card("question", q["id"], q["stem"][:500], card_back)["id"]
+        elif card_back and existing_card.get("back") != card_back:
+            db.update("review_cards", "id", card_id, {"back": card_back})
         fsrs.review(card_id, 1)
-        db.update("wrong_book", "question_id", q["id"], {"cause": cause, "count": int(wb["count"] or 0) + 1,
-                                                         "last_wrong": now, "card_id": card_id,
-                                                         "graduated": 0, "streak": 0})
+        db.update("wrong_book", "question_id", q["id"], {
+            "cause": cause,
+            "count": int(wb["count"] or 0) + 1,
+            "last_wrong": now,
+            "card_id": card_id,
+            "graduated": 0,
+            "streak": 0,
+            "analysis": analysis_json,
+        })
     else:
-        card_id = fsrs.new_card("question", q["id"], q["stem"][:500], str(q.get("answer") or "")[:500])["id"]
+        card_id = fsrs.new_card("question", q["id"], q["stem"][:500], card_back)["id"]
         fsrs.review(card_id, 1)
-        db.insert("wrong_book", {"question_id": q["id"], "cause": cause, "count": 1, "last_wrong": now,
-                                 "card_id": card_id, "graduated": 0, "streak": 0, "analysis": None})
+        db.insert("wrong_book", {
+            "question_id": q["id"],
+            "cause": cause,
+            "count": 1,
+            "last_wrong": now,
+            "card_id": card_id,
+            "graduated": 0,
+            "streak": 0,
+            "analysis": analysis_json,
+        })
     return db.q1("SELECT * FROM wrong_book WHERE question_id=?", (q["id"],)) or {}
 
 
@@ -1200,7 +1431,12 @@ def _wb_correct(qid: str) -> dict | None:
     return db.q1("SELECT * FROM wrong_book WHERE question_id=?", (qid,))
 
 
-async def grade(question_id: str, answer: str, session_id: str | None = None) -> dict:
+async def grade(
+    question_id: str,
+    answer: str,
+    session_id: str | None = None,
+    reasoning: str = "",
+) -> dict:
     """判分：规则题规则判、简答/证明 LLM 判；答错归因并收录错题本（建 FSRS 卡），答对累计 streak，连续 3 次毕业。"""
     q = get_question(question_id)
     if not q:
@@ -1219,21 +1455,51 @@ async def grade(question_id: str, answer: str, session_id: str | None = None) ->
         q_first_c = (q.get("concepts") or [""])[0]
         c_obj = (_gcall("get_concept", q_first_c) or _gcall("find_concept", q_first_c)) if q_first_c else None
         q_subj = str((c_obj or {}).get("subject") or q_first_c or "").strip()
+        _incog_grade = False
+        if session_id:
+            from ..harness import sessions as _hsess_g
+            _incog_grade = _hsess_g.is_incognito_session(session_id)
         assembled = assembler.build_scenario_prompt(
             "exercise_grade",
             task_payload=GRADE_PROMPT.format(qtype=q["qtype"], stem=q["stem"], answer=q.get("answer", ""), given=answer),
-            include_learner=True,
+            include_learner=not _incog_grade,
             subject=q_subj,
         )
-        sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
-        data = await _llm().json(assembled.user_prompt, system=sys_full, purpose="grade",
-                                 default={"score": 0, "correct": False, "feedback": "判分失败"})
+        data = await _llm().json(
+            assembled.user_prompt,
+            system=assembled.system_static,
+            system_dynamic=assembled.system_dynamic,
+            purpose="grade",
+            default={"score": 0, "correct": False, "feedback": "判分失败"},
+        )
         try:
             score = max(0.0, min(1.0, float(data.get("score", 0))))
         except (TypeError, ValueError, AttributeError):
             score = 0.0
         correct = bool(data.get("correct")) if isinstance(data, dict) and "correct" in data else score >= 0.6
         feedback = _clean_study_copy(str(data.get("feedback", "")) if isinstance(data, dict) else "", q.get("stem", ""))
+
+    is_incognito = False
+    if session_id:
+        from ..harness import sessions as _hsess
+        is_incognito = _hsess.is_incognito_session(session_id)
+    if is_incognito:
+        cause, reason = (None, "") if correct else await _wrong_cause(q, answer, reasoning=reasoning, include_learner=False)
+        return {
+            "question_id": q["id"],
+            "attempt_id": None,
+            "correct": correct,
+            "score": round(score, 3),
+            "feedback": feedback,
+            "expected": q.get("answer", ""),
+            "explanation": q.get("explanation", ""),
+            "cause": cause,
+            "reason": reason,
+            "cause_reason": reason,
+            "concept_updates": [],
+            "wrong_book": None,
+            "incognito": True,
+        }
 
     cause, reason, wb = None, "", None
     was_graduated = False
@@ -1242,8 +1508,8 @@ async def grade(question_id: str, answer: str, session_id: str | None = None) ->
         was_graduated = bool(wb_before and wb_before.get("graduated"))
         wb = _wb_correct(q["id"])
     else:
-        cause, reason = await _wrong_cause(q, answer)
-        wb = _wb_upsert_wrong(q, cause)
+        cause, reason = await _wrong_cause(q, answer, reasoning=reasoning)
+        wb = _wb_upsert_wrong(q, cause, reason, given=answer, reasoning=reasoning)
 
     attempt_id = db.new_id()
     db.insert("attempts", {"id": attempt_id, "question_id": q["id"], "session_id": session_id, "answer": answer,
@@ -1285,7 +1551,13 @@ async def grade(question_id: str, answer: str, session_id: str | None = None) ->
             c_obj = _gcall("get_concept", cid) or {}
             c_subj = c_obj.get("subject")
             c_name = str(c_obj.get("name") or cid)
-            learner.record_signal(kind, concept_id=None, value=q.get("difficulty", 0.5), subject=c_subj)
+            learner.record_signal(
+                kind,
+                concept_id=cid,
+                value=q.get("difficulty", 0.5),
+                subject=c_subj,
+                emit_graph_event=False,
+            )
             if not correct:
                 ev_res = _gcall(
                     "record_concept_event",
@@ -1340,9 +1612,10 @@ async def grade(question_id: str, answer: str, session_id: str | None = None) ->
 
     return {"question_id": q["id"], "attempt_id": attempt_id, "correct": correct, "score": round(score, 3),
             "feedback": feedback, "expected": q.get("answer", ""), "explanation": q.get("explanation", ""),
-            "cause": cause, "cause_reason": reason,
+            "cause": cause, "reason": reason, "cause_reason": reason,
             "concept_updates": concept_updates,
-            "wrong_book": ({"count": wb["count"], "streak": wb["streak"], "graduated": bool(wb["graduated"])}
+            "wrong_book": ({"count": wb["count"], "streak": wb["streak"], "graduated": bool(wb["graduated"]),
+                            "analysis": config.loads(wb.get("analysis"), None)}
                            if wb else None)}
 
 
@@ -1402,7 +1675,20 @@ def wrong_book(cause: str | None = None, include_graduated: bool = False) -> lis
         if not q:
             continue
         r["graduated"] = bool(r["graduated"])
-        r["analysis"] = config.loads(r.get("analysis"), None)
+        ana = config.loads(r.get("analysis"), None)
+        r["analysis"] = ana
+        if isinstance(ana, dict):
+            r["reason"] = str(ana.get("reason") or ana.get("analysis") or "")
+            r["last_given"] = str(ana.get("last_given") or "")
+            r["last_given_text"] = str(ana.get("last_given_text") or r["last_given"])
+            r["student_reasoning"] = str(ana.get("student_reasoning") or "")
+            r["expected_text"] = str(ana.get("expected_text") or "")
+        else:
+            r["reason"] = ""
+            r["last_given"] = ""
+            r["last_given_text"] = ""
+            r["student_reasoning"] = ""
+            r["expected_text"] = ""
         r["retrievability"] = fsrs.retrievability({"last_review": r.get("last_review"), "stability": r.get("stability"),
                                                    "state": r.get("card_state")}, now)
         r["question"] = q
@@ -1418,35 +1704,58 @@ async def analyze_wrong(question_id: str) -> dict:
     wb = db.q1("SELECT * FROM wrong_book WHERE question_id=?", (question_id,))
     last = db.q1("SELECT answer, cause FROM attempts WHERE question_id=? AND correct=0 ORDER BY created DESC LIMIT 1",
                  (question_id,))
+    existing_ana = config.loads(wb.get("analysis"), None) if wb else None
     cause = (wb or {}).get("cause") or (last or {}).get("cause") or "未知"
+    last_given = (last or {}).get("answer") or (existing_ana.get("last_given") if isinstance(existing_ana, dict) else "") or ""
+    options_block, expected_detail = _format_options_and_choice_text(q, str(q.get("answer") or ""))
+    _, given_detail = _format_options_and_choice_text(q, str(last_given))
+    if not last_given:
+        given_detail = "（无记录）"
     from ..harness import assembler
     q_first_c = (q.get("concepts") or [""])[0]
-    c_obj = (_gcall("get_concept", q_first_c) or _gcall("find_concept", q_first_c)) if q_first_c else None
+    resolved_cids = _resolve_concept_ids([q_first_c]) if q_first_c else []
+    c_obj = _gcall("get_concept", resolved_cids[0]) if resolved_cids else None
     q_subj = str((c_obj or {}).get("subject") or q_first_c or "").strip()
     assembled = assembler.build_scenario_prompt(
         "exercise_explain",
         task_payload=WRONG_ANALYSIS_PROMPT.format(
-            stem=q["stem"], answer=q.get("answer", ""),
+            stem=q["stem"],
+            options_block=options_block,
+            expected_detail=expected_detail,
             explanation=q.get("explanation", ""),
-            given=(last or {}).get("answer", "（无记录）"), cause=cause,
+            given_detail=given_detail,
+            cause=cause,
         ),
         include_learner=True,
         subject=q_subj,
         mode="tutor",
     )
-    sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
-    data = await _llm().json(assembled.user_prompt, system=sys_full, purpose="wrong_analysis", default={})
+    data = await _llm().json(
+        assembled.user_prompt,
+        system=assembled.system_static,
+        system_dynamic=assembled.system_dynamic,
+        purpose="wrong_analysis",
+        default={},
+    )
     if not isinstance(data, dict):
         data = {}
     variant = data.get("variant") if isinstance(data.get("variant"), dict) else {}
     topic_ctx = f"{q.get('stem', '')} {' '.join(q.get('concepts') or [])}"
-    result = {"question_id": question_id,
-              "cause": data.get("cause") if data.get("cause") in CAUSES else (cause if cause in CAUSES else "概念不清"),
-              "analysis": _clean_study_copy(str(data.get("analysis", "")), topic_ctx),
-              "approach": _clean_study_copy(str(data.get("approach", "")), topic_ctx),
-              "variant": {"stem": _clean_study_copy(str(variant.get("stem", "")), topic_ctx),
-                          "answer": str(variant.get("answer", "")),
-                          "explanation": _clean_study_copy(str(variant.get("explanation", "")), topic_ctx)}}
+    result = {
+        **(existing_ana if isinstance(existing_ana, dict) else {}),
+        "question_id": question_id,
+        "cause": data.get("cause") if data.get("cause") in CAUSES else (cause if cause in CAUSES else "概念不清"),
+        "expected_text": expected_detail,
+        "last_given": str(last_given),
+        "last_given_text": given_detail,
+        "analysis": _clean_study_copy(str(data.get("analysis", "")), topic_ctx),
+        "approach": _clean_study_copy(str(data.get("approach", "")), topic_ctx),
+        "variant": {
+            "stem": _clean_study_copy(str(variant.get("stem", "")), topic_ctx),
+            "answer": str(variant.get("answer", "")),
+            "explanation": _clean_study_copy(str(variant.get("explanation", "")), topic_ctx),
+        },
+    }
     if wb:
         db.update("wrong_book", "question_id", question_id, {"analysis": config.dumps(result)})
     return result
@@ -1954,6 +2263,23 @@ def save_chat_quiz(
     stem = (stem or "").strip()
     if not stem:
         raise DomainValueError("ERR_LEARN_QUESTION_STEM_EMPTY")
+    if session_id:
+        from ..harness import sessions as _hsess_q
+        if _hsess_q.is_incognito_session(session_id):
+            return {
+                "question": {
+                    "id": None,
+                    "stem": stem,
+                    "qtype": qtype if qtype in QTYPES else ("choice" if options else "blank"),
+                    "options": options or [],
+                    "answer": answer,
+                    "explanation": explanation,
+                },
+                "set": None,
+                "wrong_book": None,
+                "incognito": True,
+                "skipped": True,
+            }
     qset = _find_or_create_set("对话随堂题库", "chat", "从 AI 对话随堂检测中一键收藏与收录的题目")
     # 按题干去重
     existing = next((q for q in list_questions(set_id=qset["id"]) if q["stem"].strip() == stem), None)

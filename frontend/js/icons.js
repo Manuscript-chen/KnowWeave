@@ -57,7 +57,7 @@ export const ICONS = {
  modeChat: S('<path d="M4.2 4.2h11.6a1.8 1.8 0 0 1 1.8 1.8v6.2a1.8 1.8 0 0 1-1.8 1.8H8.2L4.2 16.8V14a1.8 1.8 0 0 1-1.8-1.8V6a1.8 1.8 0 0 1 1.8-1.8Z"/>'),
  modeTutor: S('<circle cx="10" cy="10" r="7"/><polygon points="12.9,7.1 11.1,11.1 7.1,12.9 8.9,8.9" fill="currentColor" fill-opacity="0.22"/>'),
  modeFeynman: S('<path d="M4 7.2h11.2l-2.6-2.6"/><path d="M16 12.8H4.8l2.6 2.6"/>'),
- modeQuiz: S('<rect x="3.6" y="3.2" width="12.8" height="13.6" rx="2.2"/><path d="M7 10.2l2.1 2.1 4-4.2"/>'),
+ modeQuiz: S('<rect x="3.6" y="3.2" width="12.8" height="13.6" rx="2.2"/><line x1="6.8" y1="7.4" x2="13.2" y2="7.4"/><line x1="6.8" y1="10.4" x2="11.4" y2="10.4"/><circle cx="12.8" cy="13.4" r="1.15" fill="currentColor" stroke="none"/>'),
  modeReading: S('<path d="M10 5.3c-1.8-1.2-4.3-1.4-6.4-.8v10.2c2.1-.6 4.6-.4 6.4.8 1.8-1.2 4.3-1.4 6.4-.8V4.5c-2.1-.6-4.6-.4-6.4.8Z"/><line x1="10" y1="5.3" x2="10" y2="15.5"/>'),
 
  // 知识库、教学调节、严格度、图解强度、操作类图标
@@ -73,7 +73,7 @@ export const ICONS = {
  drawer: S('<rect x="2.8" y="3.6" width="14.4" height="12.8" rx="2"/><line x1="12.4" y1="3.6" x2="12.4" y2="16.4"/>'),
  archive: S('<rect x="3" y="4" width="14" height="3.6" rx="1.2"/><path d="M4.4 7.6v7.4a1.6 1.6 0 0 0 1.6 1.6h8a1.6 1.6 0 0 0 1.6-1.6V7.6"/><line x1="8" y1="11.4" x2="12" y2="11.4"/>'),
  branch: S('<circle cx="6" cy="5.2" r="1.9"/><circle cx="6" cy="14.8" r="1.9"/><circle cx="14.2" cy="8.2" r="1.9"/><path d="M6 7.1v5.8M6 11.2c0-2.2 8.2-0.8 8.2-1.1"/>'),
- think: S('<circle cx="10" cy="9.2" r="5.6"/><path d="M8 16.6h4M8.8 9.4l1.2 1.3 2.2-2.4"/>'),
+ think: S('<circle cx="10" cy="9.2" r="5.6"/><path d="M8 16.6h4"/><circle cx="10" cy="9.2" r="1.4" fill="currentColor" stroke="none"/>'),
  send: S('<path d="M3.6 10h12"/><path d="M11.2 5.6L15.8 10l-4.6 4.4"/>'),
  down: S('<path d="M10 4.2v11"/><path d="M5.8 11l4.2 4.4 4.2-4.4"/>'),
  check: S('<path d="M4.2 10.4l3.8 3.8 7.8-8.2"/>'),
@@ -85,6 +85,8 @@ export const ICONS = {
  close: S('<path d="M5.6 5.6l8.8 8.8M14.4 5.6l-8.8 8.8"/>'),
  file: S('<path d="M5.8 2.8h5.6l3.4 3.4v10a1.6 1.6 0 0 1-1.6 1.6H5.8a1.6 1.6 0 0 1-1.6-1.6V4.4a1.6 1.6 0 0 1 1.6-1.6Z"/><path d="M11.2 2.9v3.5h3.5"/><path d="M7.6 10.6l-1.4 1.4 1.4 1.4M12.4 10.6l1.4 1.4-1.4 1.4"/>'),
  code: S('<path d="M5.6 6.8L2.4 10l3.2 3.2M14.4 6.8L17.6 10l-3.2 3.2M11 5.2L9 14.8"/>'),
+ keyboard: S('<rect x="2.6" y="4.8" width="14.8" height="10.4" rx="2.1"/><line x1="5.6" y1="8.2" x2="6.6" y2="8.2"/><line x1="9.2" y1="8.2" x2="10.8" y2="8.2"/><line x1="13.4" y1="8.2" x2="14.4" y2="8.2"/><line x1="6.4" y1="12" x2="13.6" y2="12"/>'),
+ info: S('<circle cx="10" cy="10" r="7"/><line x1="10" y1="9.2" x2="10" y2="13.8"/><circle cx="10" cy="6.6" r="0.9" fill="currentColor" stroke="none"/>'),
  // 聊天输入「+」菜单统一线框矢量图标（20x20 视口 · 1.65px 均衡线宽，彻底替代风格不统一的 Emoji）
  camera: S('<path d="M3.2 7.2a1.8 1.8 0 0 1 1.8-1.8h1.8l1.2-1.8h4l1.2 1.8H15a1.8 1.8 0 0 1 1.8 1.8v7.6a1.8 1.8 0 0 1-1.8 1.8H5a1.8 1.8 0 0 1-1.8-1.8V7.2Z"/><circle cx="10" cy="11" r="2.7"/>'),
  mic: S('<rect x="7.2" y="3" width="5.6" height="8.4" rx="2.8"/><path d="M4.8 9.8a5.2 5.2 0 0 0 10.4 0"/><line x1="10" y1="15" x2="10" y2="17.2"/><line x1="7.4" y1="17.2" x2="12.6" y2="17.2"/>'),
@@ -97,6 +99,14 @@ export const ICONS = {
  chevUp: S('<path d="M5.5 12.2L10 7.7l4.5 4.5"/>'),
  filePlus: S('<path d="M5.6 2.8h5.6l3.4 3.4v10a1.6 1.6 0 0 1-1.6 1.6H5.6a1.6 1.6 0 0 1-1.6-1.6V4.4a1.6 1.6 0 0 1 1.6-1.6Z"/><path d="M11 2.9v3.5h3.5"/><path d="M9.3 9.5v4.6M7 11.8h4.6"/>'),
  unarchive: S('<rect x="3" y="4" width="14" height="3.6" rx="1.2"/><path d="M4.4 7.6v7.4a1.6 1.6 0 0 0 1.6 1.6h8a1.6 1.6 0 0 0 1.6-1.6V7.6"/><path d="M10 14.2V9.8M7.9 11.8L10 9.7l2.1 2.1"/>'),
+ image: S('<rect x="3" y="4" width="14" height="12" rx="2"/><circle cx="7.4" cy="8.2" r="1.3"/><path d="M3.5 14l4.1-3.8 2.8 2.6 2.2-2 3.9 3.2"/>'),
+ incognito: S('<path d="M2.8 10.6h14.4"/><path d="M5.2 10.6L6.9 5.2a1.2 1.2 0 0 1 1.15-.85h3.9a1.2 1.2 0 0 1 1.15.85l1.7 5.4"/><circle cx="7.2" cy="14.2" r="2.1"/><circle cx="12.8" cy="14.2" r="2.1"/><path d="M9.3 14.2h1.4"/>'),
+ menu: S('<line x1="3.4" y1="6" x2="16.6" y2="6"/><line x1="3.4" y1="10" x2="16.6" y2="10"/><line x1="3.4" y1="14" x2="16.6" y2="14"/>'),
+ arrowLeft: S('<path d="M15.4 10H4.6"/><path d="M9.2 5.4L4.6 10l4.6 4.6"/>'),
+ arrowUp: S('<path d="M10 15.6V4.4"/><path d="M5.6 8.8L10 4.4l4.4 4.4"/>'),
+ moreVert: S('<circle cx="10" cy="4.8" r="1.25" fill="currentColor" stroke="none"/><circle cx="10" cy="10" r="1.25" fill="currentColor" stroke="none"/><circle cx="10" cy="15.2" r="1.25" fill="currentColor" stroke="none"/>'),
+ filter: S('<path d="M3.4 4.6h13.2l-4.8 5.6v4.6l-3.6 1.4v-6L3.4 4.6Z"/>'),
+ loading: `<svg class="kw-ico kw-spinner-ring" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.8" stroke-opacity="0.22"/><path d="M10 3.2a6.8 6.8 0 0 1 6.8 6.8"/></svg>`,
 
  // 插件中心六枚光学居中高清几何矢量图标（严格对齐 (10,10) 中心，消除字体字符错位）
  pluginLogicDag: S('<circle cx="5.2" cy="5.2" r="2.1"/><circle cx="14.8" cy="6.2" r="2.1"/><circle cx="10" cy="15" r="2.3" fill="currentColor" fill-opacity="0.2"/><path d="M7.3 5.6l5.4.5M6.3 7.1l2.7 5.8M13.8 8.1l-2.8 4.8"/>'),

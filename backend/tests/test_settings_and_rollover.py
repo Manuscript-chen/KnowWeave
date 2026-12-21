@@ -381,4 +381,113 @@ def test_chat_view_does_not_autocreate_blank_session_and_rollover_ui_present():
     assert 'id="pfRolloverHour"' in studio_js
 
 
+def test_preferences_home_layout_roundtrip_and_compat(client):
+    """验证 appearance.home_layout 的向后默认兼容（None）、合法配置 PUT/GET 持久化往返与非法脏键安全过滤。"""
+    from app import db
+
+    # 1) 旧存档不含 home_layout 键时，GET /api/system/preferences 默认返回 None（零影响）
+    db.set_setting("user_preferences", {"appearance": {"theme": "dark", "palette": "indigo"}})
+    r_legacy = client.get("/api/system/preferences")
+    assert r_legacy.status_code == 200, r_legacy.text
+    ap_legacy = r_legacy.json()["appearance"]
+    assert ap_legacy["theme"] == "dark"
+    assert ap_legacy["home_layout"] is None
+
+    # 2) PUT 写入自定义布局（含合法 size 与非法顶层键、未知模块 ID、非法 zone/size 与重复模块），后端安全过滤不抛 422
+    custom_layout = {
+        "version": 1,
+        "preset": "review_first",
+        "evil_extra": "drop_me",
+        "items": [
+            {"id": "review_guard", "zone": "top", "visible": True, "size": "wide", "injected": 123},
+            {"id": "calibration", "zone": "top", "visible": True, "size": "compact"},
+            {"id": "learning_path", "zone": "left", "visible": True, "size": "standard"},
+            {"id": "hero", "zone": "left", "visible": True, "size": "tall"},
+            {"id": "extensions", "zone": "left", "visible": False, "size": "giant_invalid"},
+            {"id": "flashcards", "zone": "right", "visible": True, "size": 999},
+            {"id": "plan", "zone": "right", "visible": True},
+            {"id": "cross_insight", "zone": "right", "visible": True, "size": "WIDE"},
+            # 应被安全过滤的脏数据
+            {"id": "review_guard", "zone": "right", "visible": False, "size": "compact"},
+            {"id": "unknown_widget", "zone": "left", "visible": True, "size": "standard"},
+            {"id": "hero", "zone": "bottom", "visible": True, "size": "wide"},
+            "not-a-dict",
+        ],
+    }
+    r_put = client.put("/api/system/preferences", json={"appearance": {"home_layout": custom_layout}})
+    assert r_put.status_code == 200, r_put.text
+    saved_hl = r_put.json()["appearance"]["home_layout"]
+    assert saved_hl["version"] == 1
+    assert saved_hl["preset"] == "review_first"
+    assert "evil_extra" not in saved_hl
+    assert len(saved_hl["items"]) == 8
+    by_id = {it["id"]: it for it in saved_hl["items"]}
+    assert saved_hl["items"][0] == {"id": "review_guard", "zone": "top", "visible": True, "size": "wide"}
+    assert by_id["calibration"]["size"] == "compact"
+    assert by_id["learning_path"]["size"] == "standard"
+    assert by_id["hero"]["size"] == "tall"
+    assert by_id["cross_insight"]["size"] == "wide"
+    # 非法 size 或省略 size 均安全忽略（不报错、不写入脏值）
+    assert "size" not in by_id["extensions"]
+    assert "size" not in by_id["flashcards"]
+    assert "size" not in by_id["plan"]
+    assert by_id["extensions"]["visible"] is False
+
+    # 3) 再次 GET 严格一致，且仅修改其他外观字段时不丢失已存 home_layout
+    r_patch_other = client.put("/api/system/preferences", json={"appearance": {"font_size": 16}})
+    assert r_patch_other.status_code == 200
+    r_get = client.get("/api/system/preferences")
+    assert r_get.status_code == 200
+    got_ap = r_get.json()["appearance"]
+    assert got_ap["font_size"] == 16
+    assert got_ap["home_layout"] == saved_hl
+
+    # 4) 纯 v2 Bento 布局（每项仅含 id/size/visible、不含旧版 zone 字段）必须完整持久化往返，绝不清空为 []
+    bento_v2_layout = {
+        "version": 2,
+        "preset": "custom",
+        "items": [
+            {"id": "calibration", "size": "wide", "visible": True},
+            {"id": "hero", "size": "standard", "visible": True},
+            {"id": "review_guard", "size": "wide", "visible": True},
+            {"id": "learning_path", "size": "standard", "visible": True},
+            {"id": "plan", "size": "tall", "visible": True},
+            {"id": "cross_insight", "size": "compact", "visible": True},
+            {"id": "extensions", "size": "standard", "visible": False},
+            {"id": "flashcards", "size": "tall", "visible": True},
+            # 无 zone 且非法 size 的脏项应被过滤
+            {"id": "unknown_bento", "size": "wide", "visible": True},
+        ],
+    }
+    r_v2 = client.put("/api/system/preferences", json={"appearance": {"home_layout": bento_v2_layout}})
+    assert r_v2.status_code == 200, r_v2.text
+    got_v2 = client.get("/api/system/preferences").json()["appearance"]["home_layout"]
+    assert got_v2["version"] == 2
+    assert got_v2["preset"] == "custom"
+    assert len(got_v2["items"]) == 8
+    assert got_v2["items"][0] == {"id": "calibration", "size": "wide", "visible": True}
+    assert got_v2["items"][1] == {"id": "hero", "size": "standard", "visible": True}
+    assert all("zone" not in it for it in got_v2["items"])
+
+    # 5) 恢复默认（显式写入 balanced 布局对象）正常覆盖持久化
+    balanced_layout = {
+        "version": 2,
+        "preset": "balanced",
+        "items": [
+            {"id": "calibration", "size": "wide", "visible": True},
+            {"id": "hero", "size": "standard", "visible": True},
+            {"id": "review_guard", "size": "standard", "visible": True},
+            {"id": "learning_path", "size": "standard", "visible": True},
+            {"id": "extensions", "size": "standard", "visible": True},
+            {"id": "plan", "size": "tall", "visible": True},
+            {"id": "cross_insight", "size": "compact", "visible": True},
+            {"id": "flashcards", "size": "tall", "visible": True},
+        ],
+    }
+    r_reset = client.put("/api/system/preferences", json={"appearance": {"home_layout": balanced_layout}})
+    assert r_reset.status_code == 200
+    assert client.get("/api/system/preferences").json()["appearance"]["home_layout"] == balanced_layout
+
+
+
 

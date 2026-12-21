@@ -81,13 +81,21 @@ _SLOT_ALIAS_MAP: dict[str, str] = {
 
 _HABIT_ORIGINS = {"manual", "ai_observed", "preset"}
 _HABIT_FAMILY_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"嵌入式|stm32|单片机|mcu|硬件|数字逻辑|数字电路|模拟电路|模电|数电|verilog|fpga|gpio|dma|nvic|c\+\+|c语言|指针|寄存器|电路", re.I), "embedded_hw"),
-    (re.compile(r"数学|高数|微积分|线代|线性代数|概率|数理统计|实变|泛函|抽象代数|群论|拓扑|微分方程|复变|离散数学|数值分析|运筹|建模|傅里叶|泰勒", re.I), "math"),
-    (re.compile(r"计算机|算法|数据结构|操作系统|组成原理|计网|计算机网络|数据库|sql|编译|python|java|软件|机器学习|密码学|并发|系统底层|编程", re.I), "cs"),
+    (re.compile(r"嵌入式|stm32|单片机|mcu|硬件|数字逻辑|数字电路|模拟电路|模电|数电|verilog|fpga|gpio|dma|nvic|寄存器|电路", re.I), "embedded_hw"),
+    (re.compile(r"数学|高数|微积分|线代|线性代数|概率|数理统计|统计学|实变|泛函|抽象代数|群论|拓扑|微分方程|复变|离散数学|数值分析|运筹|建模|傅里叶|泰勒", re.I), "math"),
+    (re.compile(r"计算机|算法|数据结构|操作系统|组成原理|计网|计算机网络|数据库|sql|编译|python|java|rust|c\+\+|c语言|指针|软件|机器学习|密码学|并发|系统底层|编程", re.I), "cs"),
     (re.compile(r"物理|力学|电磁|热力学|光学|量子|相对论", re.I), "physics"),
-    (re.compile(r"自动控制|控制|pid|信号与系统|通信", re.I), "control_signal"),
-    (re.compile(r"英语|英文|日语|外语|词汇|语法|阅读理解|写作|语文|文学|历史|政治|哲学", re.I), "humanities_lang"),
-    (re.compile(r"化学|生物|医学|地理|经济|金融|会计|管理", re.I), "other_sci"),
+    (re.compile(r"自动控制|控制原理|pid|信号与系统|通信原理", re.I), "control_signal"),
+    (re.compile(r"英语|英文|雅思|托福|四六级|考研英语", re.I), "english"),
+    (re.compile(r"日语|日文|jlpt", re.I), "japanese"),
+    (re.compile(r"语文|文学|古文|现代文|中文写作", re.I), "chinese_lit"),
+    (re.compile(r"历史|政治|哲学", re.I), "history_pol_phil"),
+    (re.compile(r"化学|有机化学|无机化学|物理化学", re.I), "chemistry"),
+    (re.compile(r"生物|分子生物|细胞|遗传|医学|生理", re.I), "biology_med"),
+    (re.compile(r"经济|宏观|微观|金融|衍生品|会计|财务|管理学", re.I), "econ_finance"),
+    (re.compile(r"法学|民法|刑法|宪法|法考", re.I), "law"),
+    (re.compile(r"心理|认知偏差|认知心理", re.I), "psychology"),
+    (re.compile(r"音乐|乐理|和声|美术|艺术", re.I), "music_art"),
 ]
 _NON_SUBJECT_NOISE_RE = re.compile(
     r"我的笔记|本地内置讲义|知识库|教材|扩展库|专项|合集|跨学科思想|延伸专题|学习资料|学习路线|模块|术语表|练习册|讲义|最优化库|核心$|wikibooks|oi-wiki|kuphaldt|[：:/（）()]",
@@ -566,6 +574,12 @@ def update_profile(changes: dict, *, _sync_prefs: bool = True) -> dict:
             cur[k] = m
     for k in norm_changes:
         _lset(f"profile.{k}", cur[k])
+    if "prefs" in norm_changes:
+        try:
+            from ..harness import context as _ctxeng
+            _ctxeng.invalidate_all()
+        except Exception:  # noqa: BLE001
+            log.debug("Failed to invalidate context cache after profile prefs update", exc_info=True)
     if _sync_prefs:
         sync_to_preferences(cur, keys=set(norm_changes))
     return get_profile()
@@ -600,20 +614,38 @@ def sync_to_preferences(prof: dict[str, Any], *, keys: set[str] | None = None) -
         db.set_setting("user_preferences", saved)
 
 
-def sync_from_preferences(pref_profile: dict[str, Any]) -> dict:
-    """将 user_preferences.profile 同步至 learner 画像（共享写路径）。"""
+def sync_from_preferences(pref_profile: dict[str, Any], *, explicit_clear: bool = False) -> dict:
+    """将 user_preferences.profile 同步至 learner 画像（共享写路径，非显式清空时严禁空值抹除已有学段/专业）。"""
     if not isinstance(pref_profile, dict):
         return get_profile()
+    cur = get_profile()
     patch: dict[str, Any] = {}
     if "display_name" in pref_profile:
         dn = str(pref_profile.get("display_name") or "").strip()
-        if dn:
+        if dn or explicit_clear:
             patch["name"] = dn
-    for k in ("stage", "grade", "major", "learning_tracks", "daily_minutes"):
+    for k in ("stage", "grade", "major"):
         if k in pref_profile and pref_profile[k] is not None:
-            patch[k] = pref_profile[k]
+            val = str(pref_profile[k]).strip()
+            if val or explicit_clear or not str(cur.get(k) or "").strip():
+                patch[k] = val
+    if "learning_tracks" in pref_profile and pref_profile["learning_tracks"] is not None:
+        raw_tracks = pref_profile["learning_tracks"]
+        tracks = [str(x).strip() for x in raw_tracks if str(x).strip()] if isinstance(raw_tracks, list) else []
+        cur_tracks = cur.get("learning_tracks") if isinstance(cur.get("learning_tracks"), list) else []
+        if tracks or explicit_clear or not cur_tracks:
+            patch["learning_tracks"] = tracks
+    if "daily_minutes" in pref_profile and pref_profile["daily_minutes"] is not None:
+        raw_dm = pref_profile["daily_minutes"]
+        if not isinstance(raw_dm, bool):
+            try:
+                dm = int(raw_dm)
+                if config.DAILY_MINUTES_MIN <= dm <= config.DAILY_MINUTES_MAX:
+                    patch["daily_minutes"] = dm
+            except (TypeError, ValueError):
+                log.debug("Ignoring non-integer profile.daily_minutes=%r", raw_dm)
     if not patch:
-        return get_profile()
+        return cur
     return update_profile(patch, _sync_prefs=False)
 
 
@@ -735,15 +767,26 @@ def _graph():
         return None
 
 
+_SIGNAL_TO_GRAPH_EVENT: dict[str, str] = {
+    "quiz_correct": "quiz_passed",
+    "quiz_wrong": "wrong_debt",
+    "lost": "deferred",
+    "easy": "dialogue_understood",
+    "recall_good": "card_recalled",
+    "recall_bad": "deferred",
+}
+
+
 def record_signal(kind: str, concept_id: str | None = None, value: float | None = None,
-                  subject: str | None = None) -> dict:
-    """记录一个学习信号：更新概念掌握度（graph.set_mastery）与学科能力 θ（类 IRT/Elo 更新）。
+                  subject: str | None = None, *, emit_graph_event: bool = True) -> dict:
+    """记录一个学习信号：通过 graph.record_concept_event 单一双轨入口演进掌握度，并更新学科能力 θ（类 IRT/Elo）。
 
     value：可选题目难度 b∈[0,1]（quiz 类信号用于 IRT 期望），缺省 0.5。
+    emit_graph_event：调用方若已自行写入带明细载荷的 graph 行为事件，可传 False 避免重复记账。
     """
     if kind not in SIGNALS:
         raise DomainValueError("ERR_LEARN_SIGNAL_UNKNOWN", params={"kind": str(kind), "allowed": ", ".join(SIGNALS)})
-    delta, outcome = SIGNALS[kind]
+    _delta, outcome = SIGNALS[kind]
     b = 0.5
     if value is not None:
         try:
@@ -760,12 +803,14 @@ def record_signal(kind: str, concept_id: str | None = None, value: float | None 
             if c:
                 if not subject and c.get("subject"):
                     subject = c["subject"]
-                m = float(c.get("mastery") or 0)
-                # 难题答对收益更大、易题答错惩罚更大
-                scale = (0.5 + b) if kind == "quiz_correct" else ((1.5 - b) if kind == "quiz_wrong" else 1.0)
-                new_m = round(max(0.0, min(1.0, m + delta * scale)), 4)
-                G.set_mastery(concept_id, new_m)
-                result["mastery"] = new_m
+                ev_type = _SIGNAL_TO_GRAPH_EVENT.get(kind) if emit_graph_event else None
+                if ev_type:
+                    ev_res = G.record_concept_event(
+                        concept_id,
+                        ev_type,
+                        {"source": "learner_signal", "signal": kind, "difficulty": b},
+                    )
+                    result["mastery"] = ev_res.get("mastery")
         except Exception as e:  # noqa: BLE001 - 知识网异常不影响信号记录
             log.warning("更新掌握度失败: %s", e)
 
@@ -880,6 +925,34 @@ def _select_active_habits(
             continue
         selected.append(candidate)
     return selected[:5]
+
+
+def select_active_habits(
+    subject: str | None = None,
+    *,
+    mode: str | None = None,
+    task_kind: str = "teach",
+) -> list[dict[str, Any]]:
+    """对外暴露本轮真正注入模型的分学科习惯列表（供 context report 与前端透明归因面板保持 100% 一致）。"""
+    if str(task_kind or "teach").strip().lower() != "teach":
+        return []
+    prof = get_profile()
+    rules = (prof.get("prefs") or {}).get("rules")
+    if not isinstance(rules, list) or not rules:
+        return []
+    selected = _select_active_habits(rules, subject, mode=mode)
+    return [
+        {
+            "id": str(r.get("id") or ""),
+            "subject": _normalize_habit_subject(r.get("subject")),
+            "category": str(r.get("category") or "专属习惯"),
+            "text": str(r.get("text") or "").strip(),
+            "origin": str(r.get("origin") or "manual"),
+            "pinned": bool(r.get("pinned")),
+            "enabled": True,
+        }
+        for r in selected
+    ]
 
 
 def teaching_instruction(
@@ -1068,17 +1141,30 @@ def teaching_instruction(
     return text
 
 
-def _backup_profile_snapshot(reason: str) -> None:
+def save_profile_snapshot(reason: str, *, keep_latest: int = 10) -> str | None:
+    """持久化学习画像快照并按上限裁剪历史行，供自动备份与手动重置共用。"""
     try:
         prof = get_profile()
-        db.insert("profile_snapshots", {
-            "id": f"ps_{db.new_id()[:10]}",
-            "reason": str(reason or "自动快照")[:80],
-            "profile_json": config.dumps(prof),
-            "created": db.now(),
-        }, replace=True)
+        sid = f"ps_{db.new_id()[:10]}"
+        keep = max(1, int(keep_latest))
+        with db.tx():
+            db.insert("profile_snapshots", {
+                "id": sid,
+                "reason": str(reason or "自动快照")[:80],
+                "profile_json": config.dumps(prof),
+                "created": db.now(),
+            }, replace=True)
+            old = db.q("SELECT id FROM profile_snapshots ORDER BY created DESC LIMIT -1 OFFSET ?", (keep,))
+            for r in old:
+                db.exec("DELETE FROM profile_snapshots WHERE id=?", (r["id"],))
+        return sid
     except Exception:  # noqa: BLE001
         log.warning("Failed to save learner profile backup snapshot", exc_info=True)
+        return None
+
+
+def _backup_profile_snapshot(reason: str) -> None:
+    save_profile_snapshot(reason, keep_latest=10)
 
 
 _HABIT_UNLOCK_RE = re.compile(

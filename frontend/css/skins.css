@@ -85,12 +85,14 @@ html[data-skin][data-theme="dark"] a.chip,
 html[data-skin][data-theme="dark"] .chip[role="button"] {
   box-shadow: 0 1.5px 0 rgba(0, 0, 0, 0.48);
 }
-html[data-skin] button.chip:hover,
-html[data-skin] a.chip:hover,
-html[data-skin] .chip[role="button"]:hover {
-  border-color: var(--accent);
-  color: var(--accent-text, var(--accent));
-  background: color-mix(in srgb, var(--accent-soft) 45%, var(--bg-elev));
+@media (hover: hover) and (pointer: fine) {
+  html[data-skin] button.chip:hover,
+  html[data-skin] a.chip:hover,
+  html[data-skin] .chip[role="button"]:hover {
+    border-color: var(--accent);
+    color: var(--accent-text, var(--accent));
+    background: color-mix(in srgb, var(--accent-soft) 45%, var(--bg-elev));
+  }
 }
 html[data-skin] button.chip:active,
 html[data-skin] a.chip:active,
@@ -186,6 +188,9 @@ html[data-skin] .studio-tab.active {
   font-weight: 600;
   border: 1px solid transparent;
 }
+html[data-skin] .kw-studio-nav-list .studio-tab.active {
+  background: transparent;
+}
 html[data-skin] .studio-tab.active .sym {
   color: var(--accent-text, var(--accent));
 }
@@ -196,10 +201,12 @@ html[data-skin] .new-chat-group {
   border: 1px solid var(--line-2);
   box-shadow: none;
 }
-html[data-skin] .new-chat-group:hover {
-  border-color: var(--accent);
-  background: var(--bg-elev);
-  color: var(--accent-text, var(--accent));
+@media (hover: hover) and (pointer: fine) {
+  html[data-skin] .new-chat-group:hover {
+    border-color: var(--accent);
+    background: var(--bg-elev);
+    color: var(--accent-text, var(--accent));
+  }
 }
 html[data-skin] .new-chat-mode {
   border-left: 1px solid var(--line);
@@ -220,18 +227,22 @@ html[data-skin] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):
   border-color: var(--line-2);
   background: var(--bg-elev);
 }
-html[data-skin] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn)):hover {
-  border-color: color-mix(in srgb, var(--accent) 52%, var(--line-2));
-  background: color-mix(in srgb, var(--bg-elev) 84%, var(--bg-hover));
+@media (hover: hover) and (pointer: fine) {
+  html[data-skin] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn)):hover {
+    border-color: color-mix(in srgb, var(--accent) 52%, var(--line-2));
+    background: color-mix(in srgb, var(--bg-elev) 84%, var(--bg-hover));
+  }
 }
 html[data-skin] .btn.kw-ob-chip {
   border-color: var(--line-2);
   background: var(--bg-elev);
   color: var(--ink-2);
 }
-html[data-skin] .btn.kw-ob-chip:hover {
-  border-color: color-mix(in srgb, var(--accent) 52%, var(--line-2));
-  color: var(--ink);
+@media (hover: hover) and (pointer: fine) {
+  html[data-skin] .btn.kw-ob-chip:hover {
+    border-color: color-mix(in srgb, var(--accent) 52%, var(--line-2));
+    color: var(--ink);
+  }
 }
 html[data-skin] .btn.kw-ob-chip.on,
 html[data-skin] .btn.kw-adapt-ai-btn {
@@ -243,11 +254,13 @@ html[data-skin] .btn.kw-adapt-ai-btn {
 html[data-skin] .btn.kw-ob-chip.on {
   border-color: var(--accent);
 }
-html[data-skin] .btn.kw-ob-chip.on:hover,
-html[data-skin] .btn.kw-adapt-ai-btn:hover {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent-soft) 100%, var(--bg-elev));
-  color: var(--accent-text, var(--accent));
+@media (hover: hover) and (pointer: fine) {
+  html[data-skin] .btn.kw-ob-chip.on:hover,
+  html[data-skin] .btn.kw-adapt-ai-btn:hover {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent-soft) 100%, var(--bg-elev));
+    color: var(--accent-text, var(--accent));
+  }
 }
 html[data-skin] .btn:active,
 html[data-skin] .icon-btn:active,
@@ -268,9 +281,11 @@ html[data-skin][data-btn-style="crisp"] .btn:not(.ghost) {
   box-shadow: none;
   border-width: 1px;
 }
-html[data-skin][data-btn-style="crisp"] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost)):hover {
-  border-color: var(--ink);
-  color: var(--ink);
+@media (hover: hover) and (pointer: fine) {
+  html[data-skin][data-btn-style="crisp"] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost)):hover {
+    border-color: var(--ink);
+    color: var(--ink);
+  }
 }
 html[data-skin][data-btn-style="crisp"] .btn:active {
   transform: translateY(1px);
@@ -302,11 +317,13 @@ html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-ask-btn {
   border-color: rgba(148, 188, 255, 0.62);
   color: #FFFFFF;
 }
-html[data-skin] .vsc-ide-card .vsc-action-left .btn:not(.primary):hover,
-html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-act-btn:hover {
-  background: #3A4768;
-  border-color: #A4C5FF;
-  color: #FFFFFF;
+@media (hover: hover) and (pointer: fine) {
+  html[data-skin] .vsc-ide-card .vsc-action-left .btn:not(.primary):hover,
+  html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-act-btn:hover {
+    background: #3A4768;
+    border-color: #A4C5FF;
+    color: #FFFFFF;
+  }
 }
 html[data-skin] .vsc-ide-card .vsc-action-left .btn:not(.primary):active,
 html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-act-btn:active {
@@ -315,14 +332,81 @@ html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-act-btn:active {
   transform: translateY(1px) scale(0.985);
   box-shadow: inset 0 1.5px 3.5px rgba(0, 0, 0, 0.5);
 }
-html[data-skin][data-motion="0"] .btn:active,
-html[data-skin][data-motion="0"] .icon-btn:active,
-html[data-skin][data-motion="0"] .pill-select:active,
-html[data-skin][data-motion="0"] .new-chat-group:active,
-html[data-skin][data-motion="0"] button.chip:active,
-html[data-skin][data-motion="0"] .kw-btn-style-card:active,
-html[data-skin][data-motion="0"] .vsc-ide-card .vsc-action-left .btn:not(.primary):active {
+/* 界面弹性微交互开关（置于 @layer skins .btn:active 之后，凌驾于皮肤默认按压态） */
+@keyframes kwStudioPopIn {
+  from { opacity: 0; transform: scale(0.965) translateY(6px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .btn:active,
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .pill-select:active,
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .new-chat-group:active {
+  transform: scale(0.96) translateY(1.5px);
+  box-shadow: 0 0 0 transparent;
+  transition: transform 90ms var(--ease-spring), border-color 140ms ease, background 140ms ease;
+}
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .icon-btn:active {
+  transform: scale(0.92);
+  transition: transform 90ms var(--ease-spring), background 140ms ease;
+}
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) button.chip:active,
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .kw-btn-style-card:active,
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .kw-skin-tile:active,
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .kw-mood-card:active,
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .kw-font-cmp-card:active,
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .starter-card:active,
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .daily-rec-card:active {
+  transform: scale(0.975) translateY(1px);
+  transition: transform 90ms var(--ease-spring), border-color 140ms ease, background 140ms ease;
+}
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .nav-btn.active svg {
+  transform: scale(1.06);
+  transition: transform var(--dur-fast) var(--ease-spring);
+}
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) #view-studio.is-modal-overlay > .studio-layout {
+  animation: kwStudioPopIn var(--dur-comp) var(--ease-spring) both;
+}
+
+html[data-skin][data-anim-expressive="0"] .btn:active,
+html[data-skin][data-anim-expressive="0"] .icon-btn:active,
+html[data-skin][data-anim-expressive="0"] .pill-select:active,
+html[data-skin][data-anim-expressive="0"] .new-chat-group:active,
+html[data-skin][data-anim-expressive="0"] button.chip:active,
+html[data-skin][data-anim-expressive="0"] .kw-btn-style-card:active,
+html[data-skin][data-anim-expressive="0"] .kw-skin-tile:active,
+html[data-skin][data-anim-expressive="0"] .kw-mood-card:active,
+html[data-skin][data-anim-expressive="0"] .kw-font-cmp-card:active,
+html[data-skin][data-anim-expressive="0"] .starter-card:active,
+html[data-skin][data-anim-expressive="0"] .daily-rec-card:active,
+html[data-skin][data-anim-expressive="0"] .vsc-ide-card .vsc-action-left .btn:not(.primary):active,
+html[data-skin][data-safe-mode="1"] .btn:active,
+html[data-skin][data-safe-mode="1"] .icon-btn:active,
+html[data-skin][data-safe-mode="1"] .pill-select:active,
+html[data-skin][data-safe-mode="1"] .new-chat-group:active,
+html[data-skin][data-safe-mode="1"] button.chip:active,
+html[data-skin][data-safe-mode="1"] .kw-btn-style-card:active,
+html[data-skin][data-safe-mode="1"] .vsc-ide-card .vsc-action-left .btn:not(.primary):active,
+html[data-skin][data-ui-motion="0"] .btn:active,
+html[data-skin][data-ui-motion="0"] .icon-btn:active,
+html[data-skin][data-ui-motion="0"] .pill-select:active,
+html[data-skin][data-ui-motion="0"] .new-chat-group:active,
+html[data-skin][data-ui-motion="0"] button.chip:active,
+html[data-skin][data-ui-motion="0"] .kw-btn-style-card:active,
+html[data-skin][data-ui-motion="0"] .vsc-ide-card .vsc-action-left .btn:not(.primary):active {
   transform: none;
+}
+html[data-skin][data-anim-expressive="0"] .nav-btn.active svg {
+  transform: none;
+}
+html[data-skin][data-anim-expressive="0"] .popover,
+html[data-skin][data-anim-expressive="0"] .modal-box,
+html[data-skin][data-anim-expressive="0"] #view-studio.is-modal-overlay > .studio-layout {
+  animation-name: kwFadeOnly;
+  animation-duration: 110ms;
+}
+html[data-skin][data-anim-expressive="0"] .kw-sb-nav-indicator,
+html[data-skin][data-anim-expressive="0"] .kw-st-nav-indicator,
+html[data-skin][data-anim-expressive="0"] .kw-seg-slider {
+  transition: opacity 110ms ease-out;
 }
 
 /* 3. 无界文档流对话排版：与底部输入舱共享 780px 中轴（响应界面密度令牌） */
@@ -367,15 +451,17 @@ html[data-skin] .think-card > summary {
   max-width: 100%;
   padding: 3px 4px 3px 0;
   border-radius: 4px;
-  font-size: 12.5px;
+  font-size: var(--fs-sm);
   color: var(--ink-3);
   background: transparent;
   border: 0;
 }
-html[data-skin] .think-trace-box > summary:hover,
-html[data-skin] .think-card > summary:hover {
-  color: var(--ink);
-  background: transparent;
+@media (hover: hover) and (pointer: fine) {
+  html[data-skin] .think-trace-box > summary:hover,
+  html[data-skin] .think-card > summary:hover {
+    color: var(--ink);
+    background: transparent;
+  }
 }
 html[data-skin] .think-trace-body,
 html[data-skin] .think-card .think-body {
@@ -404,7 +490,7 @@ html[data-skin] .composer-inner {
   width: 100%;
 }
 html[data-skin] .composer-toolbar .pill-select {
-  background: color-mix(in srgb, var(--bg-elev) 84%, transparent);
+  background: color-mix(in srgb, var(--bg-elev) 94%, transparent);
 }
 html[data-skin] .composer-box {
   border-radius: var(--skin-comp-radius);
@@ -438,7 +524,7 @@ html[data-skin] .daily-hero-title {
    风格 1：[data-skin="pure"] · 素白（色彩令牌已统一迁入 tokens.css @layer tokens）
    ========================================================================== */
 html[data-skin="pure"]:not([data-theme="dark"]) #shaderBg {
-  opacity: 0.24;
+  opacity: 0.78;
 }
 
 /* 素白：顶栏次级工具按钮去框幽灵化，悬停显形 */
@@ -449,11 +535,13 @@ html[data-skin="pure"] .pill-select:not(.open) {
   background: transparent;
   box-shadow: none;
 }
-html[data-skin="pure"] .chat-top-four-keys .btn.sm:not(.on):hover,
-html[data-skin="pure"] .vault-bar .btn:not(.primary):not(.on):hover,
-html[data-skin="pure"] .pill-select:hover {
-  background: var(--bg-hover);
-  border-color: transparent;
+@media (hover: hover) and (pointer: fine) {
+  html[data-skin="pure"] .chat-top-four-keys .btn.sm:not(.on):hover,
+  html[data-skin="pure"] .vault-bar .btn:not(.primary):not(.on):hover,
+  html[data-skin="pure"] .pill-select:hover {
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
 }
 html[data-skin="pure"] .card,
 html[data-skin="pure"] .daily-rec-card,
@@ -470,104 +558,59 @@ html[data-skin="pure"] .msg-user-bubble {
    风格 2：[data-skin="atelier"] · 书卷（色彩令牌已统一迁入 tokens.css @layer tokens）
    ========================================================================== */
 html[data-skin="atelier"]:not([data-theme="dark"]) #shaderBg {
-  opacity: 0.30;
+  opacity: 0.90;
 }
 
-/* 侧栏暖纸衬底 */
-html[data-skin="atelier"]:not([data-theme="dark"]) .sidebar,
-html[data-skin="atelier"]:not([data-theme="dark"]) .studio-nav,
+/* 书卷浅色：不再硬覆写桌面 .sidebar（与顶栏共用 --shell-bg 彻底消灭左上三色直角缺口）；手机侧栏抽屉保持不透明纸面 */
 html[data-skin="atelier"]:not([data-theme="dark"]) .vault-tree {
-  background: #EFE9DC;
+  background: color-mix(in srgb, var(--shell-bg) 52%, var(--stage-bg));
+}
+@media (max-width: 860px) {
+  html[data-skin] .sidebar.mobile-open {
+    background: var(--bg-elev);
+  }
 }
 
-/* 书卷衬线排印（当用户显式切换阅读字体时，无衬线/出版宋体均严格全阅读面生效且一眼可辨） */
+/* 全局阅读字体统一由 --font-reading / --reading-lh / --reading-ls 驱动（7 套离线字体平等生效，书卷不再强覆写宋体） */
 html[data-skin="atelier"] .brand-text {
   font-family: var(--font-serif);
 }
-html[data-skin="atelier"] body:not([data-font="sans"]) .daily-greet-title,
-html[data-skin="atelier"] body:not([data-font="sans"]) .daily-hero-title,
-html[data-skin="atelier"] body:not([data-font="sans"]) .welcome h1,
-html[data-skin="atelier"] body:not([data-font="sans"]) .prose,
-html[data-skin="atelier"] body:not([data-font="sans"]) .prose h1,
-html[data-skin="atelier"] body:not([data-font="sans"]) .prose h2,
-html[data-skin="atelier"] body:not([data-font="sans"]) .prose h3,
-html[data-skin="atelier"] body:not([data-font="sans"]) .qa-stem {
-  font-family: var(--font-serif);
+html[data-skin] .prose,
+html[data-skin] .vault-preview,
+html[data-skin] .qa-stem,
+html[data-skin] .qa-opt,
+html[data-skin] .qa-explain,
+html[data-skin] .msg-user-bubble,
+html[data-skin] .daily-hero-desc,
+html[data-skin] .daily-plan-detail,
+html[data-skin] .daily-rec-reason,
+html[data-skin] .kw-insight-cap-sub,
+html[data-skin] .ldag-node-summary,
+html[data-skin] .ldag-detail-body {
+  font-family: var(--font-reading);
+  line-height: var(--reading-lh);
+  letter-spacing: var(--reading-ls);
 }
-html[data-skin] body[data-font="sans"] .prose,
-html[data-skin] body[data-font="sans"] .prose h1,
-html[data-skin] body[data-font="sans"] .prose h2,
-html[data-skin] body[data-font="sans"] .prose h3,
-html[data-skin] body[data-font="sans"] .vault-preview,
-html[data-skin] body[data-font="sans"] .vault-preview h1,
-html[data-skin] body[data-font="sans"] .vault-preview h2,
-html[data-skin] body[data-font="sans"] .vault-preview h3,
-html[data-skin] body[data-font="sans"] .qa-stem,
-html[data-skin] body[data-font="sans"] .qa-opt,
-html[data-skin] body[data-font="sans"] .qa-explain,
-html[data-skin] body[data-font="sans"] .msg-user-bubble,
-html[data-skin] body[data-font="sans"] .daily-greet-title,
-html[data-skin] body[data-font="sans"] .daily-hero-title,
-html[data-skin] body[data-font="sans"] .daily-hero-desc,
-html[data-skin] body[data-font="sans"] .daily-plan-title,
-html[data-skin] body[data-font="sans"] .daily-plan-detail,
-html[data-skin] body[data-font="sans"] .daily-rec-title,
-html[data-skin] body[data-font="sans"] .daily-rec-reason,
-html[data-skin] body[data-font="sans"] .kw-insight-cap-title,
-html[data-skin] body[data-font="sans"] .kw-insight-cap-sub,
-html[data-skin] body[data-font="sans"] .welcome h1,
-html[data-skin] body[data-font="sans"] .ldag-node-title,
-html[data-skin] body[data-font="sans"] .ldag-node-summary {
-  font-family: var(--font-sans);
-  letter-spacing: 0;
-}
-html[data-skin] body[data-font="sans"] .prose,
-html[data-skin] body[data-font="sans"] .vault-preview,
-html[data-skin] body[data-font="sans"] .qa-stem,
-html[data-skin] body[data-font="sans"] .msg-user-bubble {
-  line-height: 1.64;
-}
-html[data-skin] body[data-font="serif"] .prose,
-html[data-skin] body[data-font="serif"] .vault-preview,
-html[data-skin] body[data-font="serif"] .qa-stem,
-html[data-skin] body[data-font="serif"] .qa-opt,
-html[data-skin] body[data-font="serif"] .qa-explain,
-html[data-skin] body[data-font="serif"] .msg-user-bubble,
-html[data-skin] body[data-font="serif"] .daily-hero-desc,
-html[data-skin] body[data-font="serif"] .daily-plan-detail,
-html[data-skin] body[data-font="serif"] .daily-rec-reason,
-html[data-skin] body[data-font="serif"] .kw-insight-cap-sub,
-html[data-skin] body[data-font="serif"] .ldag-node-summary {
-  font-family: var(--font-serif);
-  font-weight: 400;
-  line-height: 1.9;
-  letter-spacing: 0.025em;
-}
-html[data-skin] body[data-font="serif"] .daily-greet-title,
-html[data-skin] body[data-font="serif"] .daily-hero-title,
-html[data-skin] body[data-font="serif"] .daily-plan-title,
-html[data-skin] body[data-font="serif"] .daily-rec-title,
-html[data-skin] body[data-font="serif"] .kw-insight-cap-title,
-html[data-skin] body[data-font="serif"] .welcome h1,
-html[data-skin] body[data-font="serif"] .prose h1,
-html[data-skin] body[data-font="serif"] .prose h2,
-html[data-skin] body[data-font="serif"] .prose h3,
-html[data-skin] body[data-font="serif"] .vault-preview h1,
-html[data-skin] body[data-font="serif"] .vault-preview h2,
-html[data-skin] body[data-font="serif"] .vault-preview h3,
-html[data-skin] body[data-font="serif"] .ldag-node-title {
-  font-family: var(--font-serif);
-  font-weight: 600;
-  letter-spacing: -0.005em;
+html[data-skin] .daily-greet-title,
+html[data-skin] .daily-hero-title,
+html[data-skin] .daily-plan-title,
+html[data-skin] .daily-rec-title,
+html[data-skin] .kw-insight-cap-title,
+html[data-skin] .welcome h1,
+html[data-skin] .prose h1,
+html[data-skin] .prose h2,
+html[data-skin] .prose h3,
+html[data-skin] .vault-preview h1,
+html[data-skin] .vault-preview h2,
+html[data-skin] .vault-preview h3,
+html[data-skin] .ldag-node-title {
+  font-family: var(--font-reading);
+  font-weight: var(--reading-heading-weight);
 }
 
-/* 出版级双细线分隔 */
-html[data-skin="atelier"] .daily-topbar,
-html[data-skin="atelier"] .session-tabs-bar,
-html[data-skin="atelier"] .chat-header,
-html[data-skin="atelier"] .vault-bar,
+/* 书卷皮肤正文二级标题轻细线分隔（工作区顶栏统一走无双线清爽风格） */
 html[data-skin="atelier"] .prose h2 {
-  border-bottom: 3px double var(--line-2);
+  border-bottom: 1px solid var(--line-2);
 }
 
 /* 暖纸卡片：均匀 1px 四边细线，无单侧粗边、无投影 */
@@ -640,8 +683,10 @@ html[data-skin="atelier"][data-theme="dark"] .btn.primary {
   cursor: pointer;
   transition: border-color var(--dur-micro, 120ms) ease, background var(--dur-micro, 120ms) ease;
 }
-.kw-skin-tile:hover {
-  border-color: var(--accent);
+@media (hover: hover) and (pointer: fine) {
+  .kw-skin-tile:hover {
+    border-color: var(--accent);
+  }
 }
 .kw-skin-tile.on {
   border-color: var(--accent);
@@ -654,7 +699,7 @@ html[data-skin="atelier"][data-theme="dark"] .btn.primary {
   gap: 6px;
 }
 .kw-skin-tile-title {
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--ink);
   display: flex;
@@ -678,7 +723,7 @@ html[data-skin="atelier"][data-theme="dark"] .btn.primary {
   display: block;
 }
 .kw-skin-tile-sub {
-  font-size: 12px;
+  font-size: var(--fs-xs);
   line-height: 1.42;
   color: var(--ink-3);
 }

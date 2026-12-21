@@ -363,7 +363,7 @@ export class KnowledgeLogicDagPlugin {
         const nid = nd.id || `nd_${idx}`;
         const local = cState.localPos.get(nid);
         const px = Math.round(local ? local.x : Number(nd.x ?? 44));
-        const py = Math.round(local ? local.y : Number(nd.y ?? 28 + idx * 138));
+        const py = Math.round(local ? local.y : Number(nd.y ?? 28 + idx * 188));
         const cls = stageClsMap[nd.stage] || 'is-derive';
         const isPortal = nd.stage === 'session_branch';
         const isOrigin = nd.stage === 'session_origin';
@@ -479,7 +479,7 @@ export class KnowledgeLogicDagPlugin {
       .join('');
 
     const relatedBarHTML = relatedSessions.length
-      ? `<div class="ldag-related-strip">
+      ? `<div class="ldag-related-strip" data-edge-fade="x">
            <span class="tiny" style="flex-shrink:0">多会话关联：</span>
            ${relatedSessions
              .map(
@@ -583,7 +583,7 @@ export class KnowledgeLogicDagPlugin {
               ICONS.tune
             }</button>
           </div>
-          <div class="ldag-topbar-actions">
+          <div class="ldag-topbar-actions" data-edge-fade="x">
             <button type="button" class="ldag-act-pill" id="btnLogicOpenMemory" title="查看本场结构化记忆状态并跳转设置管理">记忆</button>
             <button type="button" class="ldag-act-pill" id="btnLinkSessionTop" title="与已有会话建立多会话逻辑关联或衍生新会话">⇄ 关联</button>
             <button type="button" class="ldag-act-pill" id="btnAddClipManual" title="手动添加知识假设或摘录节点">+ 节点</button>
@@ -806,7 +806,33 @@ export class KnowledgeLogicDagPlugin {
         });
       });
     };
+    const resolveSameColumnOverlaps = () => {
+      if (!cState.manualDraggedIds) cState.manualDraggedIds = new Set();
+      const entries = Array.from(stage.querySelectorAll('.logic-cnode[data-cnode-id]'))
+        .map((ce) => {
+          const nid = ce.dataset.cnodeId;
+          const xy = getNodeXY(ce);
+          const sz = boxSizeCache.get(nid) || { w: ce.offsetWidth || 228, h: ce.offsetHeight || 86 };
+          return { ce, nid, x: xy.x, y: xy.y, w: sz.w, h: sz.h };
+        })
+        .sort((a, b) => a.y - b.y || a.x - b.x);
+      let moved = false;
+      for (let i = 0; i < entries.length; i++) {
+        const a = entries[i];
+        for (let j = i + 1; j < entries.length; j++) {
+          const b = entries[j];
+          if (cState.manualDraggedIds.has(b.nid)) continue;
+          if (Math.abs(a.x - b.x) < Math.max(a.w, b.w) * 0.85 && b.y < a.y + a.h + 24) {
+            b.y = Math.round(a.y + a.h + 24);
+            setNodeXY(b.ce, b.x, b.y);
+            moved = true;
+          }
+        }
+      }
+      return moved;
+    };
     syncAllCardSizes();
+    resolveSameColumnOverlaps();
 
     const getCardMetrics = () => {
       const map = new Map();
@@ -1189,7 +1215,10 @@ export class KnowledgeLogicDagPlugin {
         if (!roRaf) {
           roRaf = requestAnimationFrame(() => {
             roRaf = 0;
-            if (stage.isConnected) redrawEdges();
+            if (stage.isConnected) {
+              resolveSameColumnOverlaps();
+              redrawEdges();
+            }
           });
         }
       });
@@ -1199,6 +1228,7 @@ export class KnowledgeLogicDagPlugin {
     const fitCanvas = async (resetServerPos = false) => {
       if (resetServerPos) {
         cState.localPos.clear();
+        cState.manualDraggedIds?.clear();
         await this.patchDag(sid, { reset_layout: true }, { silent: true });
         this.chat.refreshInspector();
         return;
@@ -1364,6 +1394,8 @@ export class KnowledgeLogicDagPlugin {
           cardEl.removeEventListener('pointerup', onUp);
           cardEl.removeEventListener('pointercancel', onUp);
           if (dragged) {
+            if (!cState.manualDraggedIds) cState.manualDraggedIds = new Set();
+            cState.manualDraggedIds.add(nid);
             setNodeXY(cardEl, pendingX, pendingY);
             redrawEdges({ fast: false });
             clearTimeout(this._savePosTimer);

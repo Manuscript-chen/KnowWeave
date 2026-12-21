@@ -602,7 +602,7 @@ def test_slice3_sync_credentials_keystore_checks_and_outbox_inflight_race(live_b
 
 
 def test_slice4_mobile_legibility_floor_13px_and_canonical_7_destinations(live_browser):
-    """Seam C2-4: Mobile spiro petals and mini-store tabs enforce DESIGN.md 13px legibility floor, canonical 7 EN destinations ('Practice', not 'Quiz'), and zero clipping/overflow at both 390x844 and 360x780."""
+    """Seam C2-4: Default mobile ≡ drawer #mainNav AND opt-in spiro petals + mini-store tabs enforce DESIGN.md 13px legibility floor, canonical 7 EN destinations ('Practice', not 'Quiz'), and zero clipping/overflow at both 390x844 and 360x780."""
     browser, base_url = live_browser
     expected_labels = ["Today", "Chat", "Notes", "Graph", "Practice", "Courses", "Settings"]
 
@@ -610,6 +610,60 @@ def test_slice4_mobile_legibility_floor_13px_and_canonical_7_destinations(live_b
         ctx = browser.new_context(viewport={"width": vw, "height": vh}, locale="en-US")
         page = ctx.new_page()
         try:
+            # Part A: Default Scheme 2 (floating_ball=false) -> #mainNav drawer carries canonical 7 EN labels >= 13px
+            r_off = page.request.put(
+                f"{base_url}/api/system/preferences",
+                data={"interaction": {"floating_ball": False}},
+            )
+            assert r_off.ok
+            page.goto(f"{base_url}/?lang=en", wait_until="networkidle")
+            page.wait_for_selector("#shell", state="visible", timeout=10000)
+            if page.locator("#btnObSkip").is_visible():
+                page.click("#btnObSkip")
+                page.wait_for_selector("#modalRoot.hidden", state="attached", timeout=5000)
+
+            menu_btn = page.locator(".kw-mob-menu-btn >> visible=true").first
+            menu_btn.wait_for(state="visible", timeout=8000)
+            menu_btn.click()
+            page.wait_for_selector("#sidebar.mob-open", state="visible", timeout=8000)
+            page.wait_for_timeout(200)
+
+            drawer_audit = page.evaluate(
+                """() => {
+                    const items = Array.from(document.querySelectorAll('#sidebar.mob-open #mainNav button[data-view]')).map((btn) => {
+                        const lbl = btn.querySelector('.nav-lbl') || btn;
+                        const r = btn.getBoundingClientRect();
+                        return {
+                            view: btn.dataset.view,
+                            text: (lbl.textContent || '').trim(),
+                            fontSize: parseFloat(getComputedStyle(lbl).fontSize),
+                            clipped: lbl.scrollWidth > lbl.clientWidth + 1,
+                            left: Math.round(r.left),
+                            right: Math.round(r.right),
+                        };
+                    });
+                    const ballRoot = document.querySelector('.spiro-float-root');
+                    const ballHidden = !ballRoot || ballRoot.classList.contains('is-hidden') || getComputedStyle(ballRoot).visibility === 'hidden' || getComputedStyle(ballRoot).pointerEvents === 'none';
+                    return { items, ballHidden };
+                }"""
+            )
+            assert drawer_audit["ballHidden"], f"Viewport {vw}x{vh}: floating ball must default hidden"
+            drawer_labels = [it["text"] for it in drawer_audit["items"]]
+            assert drawer_labels == expected_labels, f"Viewport {vw}x{vh}: expected canonical 7 EN drawer labels {expected_labels}, got {drawer_labels}"
+            assert "Quiz" not in drawer_labels
+            for it in drawer_audit["items"]:
+                assert it["fontSize"] >= 13.0, f"Viewport {vw}x{vh}: drawer item {it['view']} fontSize < 13px: {it}"
+                assert not it["clipped"], f"Viewport {vw}x{vh}: drawer item {it['view']} text clipped: {it}"
+                assert it["left"] >= 0 and it["right"] <= vw, f"Viewport {vw}x{vh}: drawer item {it['view']} overflows viewport: {it}"
+
+            # Part B: Explicitly enable optional floating_ball=true -> verify all 7 EN spiro petals >= 13px and zero clipping
+            r_on = page.request.put(
+                f"{base_url}/api/system/preferences",
+                data={"interaction": {"floating_ball": True}},
+            )
+            assert r_on.ok
+            # Clear localStorage cache from Part A so reload cleanly hydrates server interaction.floating_ball=true
+            page.evaluate("() => localStorage.clear()")
             page.goto(f"{base_url}/?lang=en", wait_until="networkidle")
             page.wait_for_selector("#spiroCoreHit", state="visible", timeout=10000)
             if page.locator("#btnObSkip").is_visible():
@@ -659,6 +713,10 @@ def test_slice4_mobile_legibility_floor_13px_and_canonical_7_destinations(live_b
                 assert p["left"] >= 0 and p["right"] <= vw, f"Viewport {vw}x{vh}: petal {p['id']} overflows viewport: {p}"
             assert audit["storeTabFs"] >= 13.0, f"Viewport {vw}x{vh}: mini-store mobile tab fontSize < 13px: {audit['storeTabFs']}"
         finally:
+            page.request.put(
+                f"{base_url}/api/system/preferences",
+                data={"interaction": {"floating_ball": False}},
+            )
             ctx.close()
 
 

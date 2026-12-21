@@ -17,6 +17,7 @@ import plaintext from '../vendor/hljs/languages/plaintext.js';
 import { api, isNativeMobileShell, isMobileUnconfigured } from './api.js?v=84';
 import { esc, toast, openPopover } from './ui.js?v=84';
 import { ICONS } from './icons.js?v=84';
+import { renderResultRingHTML } from './result_ring.js?v=84';
 import { hasPairedRemoteTerminal, runRemoteSandboxedCodeCheck } from './sync_manager.js?v=84';
 
 const HLJS_LANGS = [
@@ -523,13 +524,13 @@ export function mountVSCodeIDE(
       return '浏览器隔离沙箱已就绪 (sandbox iframe)';
     }
     if (isRemoteSandboxReadyFor(curLang)) {
-      return '配对远程防爆沙箱已就绪 (AES-256-GCM)';
+      return '配对远程代码运行环境已就绪 (AES-256-GCM)';
     }
     if (curLang === 'javascript' && (!backendConnected || !m.available || isRemoteBackend)) {
       return '浏览器隔离沙箱已就绪 (sandbox iframe)';
     }
     if (!backendConnected) {
-      return isRemoteBackend ? '手机离线可高亮写代码 · 扫码配对后可远程沙箱代跑 Python/JS/TS/SQL' : '本机后台未响应 · 暂仅代码高亮';
+      return isRemoteBackend ? '手机离线可高亮写代码 · 扫码配对后可由电脑代跑 Python、JS、TS 与 SQL' : '本机后台未响应 · 暂仅代码高亮';
     }
     if (isRemoteBackend) {
       return m.available ? `已连电脑 (${m.version || m.label})` : '电脑上还没装这个编译器';
@@ -540,19 +541,23 @@ export function mountVSCodeIDE(
   const buildOutputInnerHTML = (res) => {
     if (!res) {
       if (isRemoteSandboxReadyFor(curLang) && !(curLang === 'javascript' && isLightweightBrowserJs(curCode))) {
-        return `<div class="vsc-term-empty">配对远程防爆沙箱（AES-256-GCM）已就绪，点上方 ▷ 运行代码 即可由已配对电脑在隔离沙箱内代跑。</div>`;
+        return `<div class="vsc-term-empty">已连接电脑隔离代码运行环境（AES-256-GCM），点上方 ▷ 运行代码 即可由已配对电脑安全代跑。</div>`;
       }
       if (curLang === 'javascript' && (!backendConnected || isRemoteBackend)) {
         return `<div class="vsc-term-empty">轻量 JS 隔离沙箱（sandbox iframe）已就绪，点上方 ▷ 运行代码 即可在无宿主凭据权限的独立沙箱内安全试跑。</div>`;
       }
       if (!backendConnected && isRemoteBackend) {
-        return `<div class="vsc-term-empty">手机离线也能高亮写代码并请 AI 逐行批改；切成 JavaScript 可在隔离沙箱内直接跑，扫码配对电脑后可通过远程防爆沙箱代跑 Python / JS / TS / SQL。</div>`;
+        return `<div class="vsc-term-empty">手机离线也能高亮写代码并请 AI 逐行批改；切成 JavaScript 可在隔离沙箱内直接跑，扫码配对电脑后可远程代跑 Python、JS、TS 与 SQL。</div>`;
       }
       return `<div class="vsc-term-empty">写好代码后点上方 ▷ 运行代码，就能在这里看到安全沙箱运行输出</div>`;
     }
     if (res._running) {
       const targetEnv = isRemoteBackend ? '电脑上的' : '本机';
-      return `<div class="vsc-term-empty is-running">正在调用${targetEnv} ${esc(getLangMeta(curLang).label)} 编译并执行…</div>`;
+      const prog = Number.isFinite(Number(res._progress)) ? Number(res._progress) : 0.35;
+      return `<div class="vsc-term-status-row">
+        ${renderResultRingHTML({ state: 'running', progress: prog, size: 28, label: '运行中' })}
+        <span class="vsc-term-empty is-running" style="padding:0">正在调用${targetEnv} ${esc(getLangMeta(curLang).label)} 编译并执行…</span>
+      </div>`;
     }
     const ok = Boolean(res.ok);
     const stageLabelMap = {
@@ -567,10 +572,18 @@ export function mountVSCodeIDE(
     const verTxt = res.runtime_version ? ` · ${res.runtime_version}` : '';
     const stdout = String(res.stdout || '').trim();
     const stderr = String(res.stderr || '').trim();
+    const ringState = ok
+      ? 'ok'
+      : res.stage === 'compile' || res.stage === 'syntax'
+        ? 'ce'
+        : res.stage === 'runtime_missing'
+          ? 'blocked'
+          : 'bad';
 
     return `
       <div class="vsc-term-status-row">
-        <span class="vsc-status-pill ${ok ? 'is-ok' : 'is-err'}">${ok ? '✓' : '✕'} ${esc(title)}</span>
+        ${renderResultRingHTML({ state: ringState, progress: 1, size: 28, label: title })}
+        <span class="vsc-status-pill ${ok ? 'is-ok' : 'is-err'}">${esc(title)}</span>
         <span class="vsc-term-meta mono">${esc((res.language || curLang).toUpperCase())}${esc(verTxt)} · ${Number(res.duration_ms || 0)} ms</span>
       </div>
       ${
@@ -1237,8 +1250,8 @@ export function mountVSCodeIDE(
     const subFor = (r) => {
       if (isMob) return '';
       if (!backendConnected) {
-        if (isRemoteSandboxReadyFor(r.id)) return '已通过 AES-256-GCM 配对，可由电脑防爆沙箱代跑';
-        return isRemoteBackend ? '手机离线可高亮写代码；远程防爆沙箱仅开放 Python/JS/TS/SQL' : '本机后台服务启动后即可直接编译运行';
+        if (isRemoteSandboxReadyFor(r.id)) return '已通过 AES-256-GCM 配对，可由电脑隔离环境代跑';
+        return isRemoteBackend ? '手机离线可高亮写代码；远程代跑仅开放 Python、JS、TS 与 SQL' : '本机后台服务启动后即可直接编译运行';
       }
       if (isRemoteBackend) {
         return r.available ? `已连电脑：${r.version || '可用'}` : '所连电脑还没装这个编译器';
@@ -1396,7 +1409,7 @@ export function mountVSCodeIDE(
     if (canUseRemoteAeadSandbox) {
       if (runBtn) {
         runBtn.disabled = true;
-        runBtn.textContent = '远程防爆沙箱运行中…';
+        runBtn.textContent = '远程隔离环境运行中…';
       }
       outBox.innerHTML = buildOutputInnerHTML({ _running: true });
       try {
@@ -1415,7 +1428,7 @@ export function mountVSCodeIDE(
           stage: 'error',
           language: curLang,
           stdout: '',
-          stderr: e?.message || '配对远程防爆沙箱请求被拒绝或未连通',
+          stderr: e?.message || '配对远程代码运行请求被拒绝或未连通',
           duration_ms: 0,
         };
         outBox.innerHTML = buildOutputInnerHTML(lastResult);
@@ -1444,7 +1457,7 @@ export function mountVSCodeIDE(
         language: curLang,
         stdout: '',
         stderr:
-          '当前未连接电脑端编译环境：复杂语言请先在「设置 → 连接电脑与同步」配对连回电脑安全代跑，或点击上方「请 AI 逐行批改 / 请 AI 审阅辅导」由助手逐行分析纠错；切换为 JavaScript 可直接在隔离沙箱内实跑。',
+          '当前未连接电脑端编译环境：复杂语言请先在“设置 → 连接电脑与同步”配对连回电脑安全代跑，或点击上方“请 AI 逐行批改”“请 AI 审阅辅导”由助手逐行分析纠错；切换为 JavaScript 可直接在隔离沙箱内实跑。',
         duration_ms: 0,
       };
       outBox.innerHTML = buildOutputInnerHTML(lastResult);

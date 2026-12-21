@@ -21,9 +21,27 @@ def _clean_for_fts(content: str) -> str:
     return txt.strip()[:8000]
 
 
+def is_incognito_session(session_or_id: dict | str | None) -> bool:
+    """判断给定会话字典或 session_id 是否为临时无痕对话。"""
+    if isinstance(session_or_id, dict):
+        meta = session_or_id.get("meta")
+        if isinstance(meta, str):
+            meta = config.loads(meta, {})
+        return bool(isinstance(meta, dict) and meta.get("incognito"))
+    if isinstance(session_or_id, str) and session_or_id.strip():
+        row = db.q1("SELECT meta FROM sessions WHERE id=?", (session_or_id.strip(),))
+        if not row:
+            return False
+        meta = config.loads(row.get("meta"), {})
+        return bool(isinstance(meta, dict) and meta.get("incognito"))
+    return False
+
+
 def _sync_message_fts(msg_id: str, session_id: str, role: str, content: str, hidden: int = 0) -> None:
     try:
         db.exec("DELETE FROM messages_fts WHERE msg_id=?", (msg_id,))
+        if is_incognito_session(session_id):
+            return
         if role in ("user", "assistant") and not hidden:
             clean = _clean_for_fts(content)
             if clean:
@@ -33,6 +51,9 @@ def _sync_message_fts(msg_id: str, session_id: str, role: str, content: str, hid
                 )
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync messages_fts for msg %s (session %s)", msg_id, session_id, exc_info=True)
+
+
+sync_message_fts = _sync_message_fts
 
 
 def _fts_query_terms(query: str) -> tuple[list[str], list[str]]:
@@ -60,7 +81,7 @@ def _decode(row: dict | None) -> dict | None:
 def _dedupe_title(raw_title: str) -> str:
     """新建会话时若与现有未归档会话重名（排除通用占位名），自动追加 (2)/(3) 区分。"""
     t = (raw_title or "").strip()
-    if not t or t in ("新对话", "新的学习", "学习会话", "导师会话", "费曼会话", "出题会话", "精读会话", "工程项目对话"):
+    if not t or t in ("新对话", "新的学习", "学习会话", "导师会话", "费曼会话", "出题会话", "精读会话", "工程项目对话", "临时无痕对话"):
         return t
     existing = {str(r["title"] or "").strip() for r in db.q("SELECT title FROM sessions WHERE archived=0")}
     if t not in existing:
@@ -77,7 +98,7 @@ def find_active_session(topic: str | None = None, title: str | None = None, mode
     t_norm = (topic or "").strip().lower()
     title_norm = (title or "").strip().lower()
     for r in rows:
-        if r.get("ended"):
+        if r.get("ended") or is_incognito_session(r):
             continue
         if mode and r.get("mode") != mode:
             continue
@@ -92,7 +113,7 @@ def find_active_session(topic: str | None = None, title: str | None = None, mode
 
 def create_session(title: str | None = None, mode: str = "chat", persona_id: str | None = None, model_id: str | None = None,
                    memory_strategy: str | None = None, kb_ids: list | None = None, settings: dict | None = None,
-                   topic: str | None = None, reuse_existing: bool = False) -> dict:
+                   topic: str | None = None, reuse_existing: bool = False, incognito: bool = False) -> dict:
     from .seed import settings as hs
     from .prompts import get_persona
     if persona_id is None:
@@ -100,7 +121,8 @@ def create_session(title: str | None = None, mode: str = "chat", persona_id: str
     persona = get_persona(persona_id)
     if mode == "chat" and persona.get("settings", {}).get("mode"):
         mode = persona["settings"]["mode"]
-    if reuse_existing and (topic or title):
+    is_incog = bool(incognito)
+    if (not is_incog) and reuse_existing and (topic or title):
         hit = find_active_session(topic=topic, title=title, mode=mode)
         if hit:
             return {**hit, "reused": True}
@@ -116,12 +138,13 @@ def create_session(title: str | None = None, mode: str = "chat", persona_id: str
         eff_settings.pop("project_workspace", None)
         eff_settings.pop("project_mounted_files", None)
         eff_settings.pop("project_approval_tier", None)
-    default_title = "工程项目对话" if mode == "project" else ("新的学习" if mode != "chat" else "新对话")
+    default_title = "临时无痕对话" if is_incog else ("工程项目对话" if mode == "project" else ("新的学习" if mode != "chat" else "新对话"))
     final_title = _dedupe_title(title) if title else default_title
+    init_meta = {"incognito": True} if is_incog else {}
     db.insert("sessions", {"id": sid, "title": final_title, "mode": mode,
                            "persona_id": persona_id, "model_id": model_id, "memory_strategy": memory_strategy,
                            "kb_ids": config.dumps(kb_ids or []), "topic": topic, "settings": config.dumps(eff_settings),
-                           "created": t, "updated": t, "meta": "{}"})
+                           "created": t, "updated": t, "meta": config.dumps(init_meta)})
     return get_session(sid)
 
 
@@ -229,7 +252,10 @@ def add_message(sid: str, role: str, content: str = "", *, tool_calls: list[Tool
                            "tool_call_id": tool_call_id, "name": name, "created": db.now(),
                            "tokens_in": tokens_in, "tokens_out": tokens_out, "meta": config.dumps(meta or {})})
     _sync_message_fts(mid, sid, role, content, hidden=0)
-    db.exec("UPDATE sessions SET updated=? WHERE id=?", (db.now(), sid))
+    if role == "user":
+        db.exec("UPDATE sessions SET updated=?, ended=0 WHERE id=?", (db.now(), sid))
+    else:
+        db.exec("UPDATE sessions SET updated=? WHERE id=?", (db.now(), sid))
     return get_message(mid)
 
 
@@ -313,8 +339,9 @@ def search_past_sessions(
             pat = "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             params.append(pat)
         sql = (
-            f"SELECT m.id, m.content FROM messages m WHERE m.hidden=0 AND m.role IN ('user','assistant') "
-            f"AND ({conds})"
+            f"SELECT m.id, m.content, s.meta AS session_meta FROM messages m "
+            f"JOIN sessions s ON s.id = m.session_id "
+            f"WHERE m.hidden=0 AND m.role IN ('user','assistant') AND ({conds})"
         )
         if exclude_session_id:
             sql += " AND m.session_id != ?"
@@ -323,6 +350,8 @@ def search_past_sessions(
         like_rows = db.q(sql, params)
         scored = []
         for r in like_rows:
+            if config.loads(r.get("session_meta"), {}).get("incognito"):
+                continue
             body_low = (r.get("content") or "").lower()
             hits = [body_low.count(t.lower()) for t in terms]
             scored.append((sum(1 for h in hits if h), sum(hits), r["id"]))
@@ -340,7 +369,7 @@ def search_past_sessions(
     ph = ",".join("?" for _ in hit_ids)
     detail_rows = db.q(
         f"""SELECT m.id, m.session_id, m.role, m.content, m.created,
-                   s.title AS session_title, s.mode AS session_mode
+                   s.title AS session_title, s.mode AS session_mode, s.meta AS session_meta
             FROM messages m JOIN sessions s ON s.id = m.session_id
             WHERE m.id IN ({ph}) AND m.hidden=0""",
         hit_ids,
@@ -351,6 +380,8 @@ def search_past_sessions(
     for mid in hit_ids:
         r = by_id.get(mid)
         if not r:
+            continue
+        if config.loads(r.get("session_meta"), {}).get("incognito"):
             continue
         sid = r["session_id"]
         if exclude_session_id and sid == exclude_session_id:
@@ -373,7 +404,7 @@ def search_past_sessions(
     return out
 
 
-def to_message(r: dict) -> Message:
+def to_message(r: dict, *, include_wire_context: bool = False) -> Message:
     calls = [ToolCall.from_dict(c) for c in r["tool_calls"]] if r.get("tool_calls") else None
     content = r.get("content") or ""
     meta = r.get("meta") or {}
@@ -381,8 +412,13 @@ def to_message(r: dict) -> Message:
     sw_notice = meta.get("mode_switch_notice")
     if sw_notice and r.get("role") == "user":
         body = f"<mode_switch>\n{sw_notice}\n</mode_switch>\n\n{body}" if body else f"<mode_switch>\n{sw_notice}\n</mode_switch>"
+    wire_ctx = None
+    if include_wire_context and r.get("role") == "user":
+        raw_wc = meta.get("wire_context")
+        if isinstance(raw_wc, str) and raw_wc:
+            wire_ctx = raw_wc
     return Message(r["role"], body, tool_calls=calls, tool_call_id=r.get("tool_call_id"), name=r.get("name"),
-                   images=meta.get("images"))
+                   images=meta.get("images"), wire_context=wire_ctx)
 
 
 def export_markdown(sid: str) -> str:
@@ -402,6 +438,7 @@ def _strip_bulky_message_meta(meta: dict | None) -> dict:
         return {}
     out = dict(meta)
     out.pop("expanded", None)
+    out.pop("wire_context", None)
     if isinstance(out.get("attachments"), list):
         out["attachments"] = [
             {
@@ -514,10 +551,12 @@ def fork_session(
     else:
         for m in cut_msgs:
             calls = [ToolCall.from_dict(c) for c in m["tool_calls"]] if m.get("tool_calls") else None
+            c_meta = dict(m.get("meta") or {})
+            c_meta.pop("wire_context", None)
             add_message(
                 new_sess["id"], m["role"], m.get("content") or "",
                 tool_calls=calls, tool_call_id=m.get("tool_call_id"), name=m.get("name"),
-                meta=m.get("meta"), tokens_in=m.get("tokens_in") or 0, tokens_out=m.get("tokens_out") or 0,
+                meta=c_meta, tokens_in=m.get("tokens_in") or 0, tokens_out=m.get("tokens_out") or 0,
             )
     return get_session(new_sess["id"])
 

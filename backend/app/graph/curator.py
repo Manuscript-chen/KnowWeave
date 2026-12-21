@@ -56,6 +56,7 @@ _COARSE_CHAPTER_PREFIX_RE = re.compile(
 _COARSE_TEMPLATE_SUFFIX_RE = re.compile(
     r"(?:基础导论|基础概念|基础知识|基础框架|前置直觉|核心机制|核心原理|关键机制|典型方法|综合实战|实战应用|综合应用|核心体系|总览|概论|导论|综述|全解|合集|知识库|讲义|学习阶段)$"
 )
+COARSE_TEMPLATE_SUFFIX_RE = _COARSE_TEMPLATE_SUFFIX_RE
 _COARSE_BROAD_SUFFIX_RE = re.compile(r"(?:基础|入门|概述|体系|模块|专题)$")
 _COARSE_COURSE_PRINCIPLE_RE = re.compile(
     r"(?:操作系统|数据库|计算机组成|编译|通信|微机|电路|自动控制|软件工程|核心|基本|基础)原理$"
@@ -294,30 +295,13 @@ def would_create_prereq_cycle(
     extra_edges: list[tuple[str, str]] | None = None,
     removed_edges: set[tuple[str, str]] | None = None,
 ) -> bool:
-    """DAG 无环校验：判断新增 prereq 边 `src_id -> dst_id` 后是否出现有向环。"""
-    if not src_id or not dst_id or src_id == dst_id:
-        return True
-    removed = removed_edges or set()
-    adj: dict[str, list[str]] = defaultdict(list)
-    for lk in db.q("SELECT src, dst FROM concept_links WHERE type='prereq' AND valid_to IS NULL"):
-        u, v = str(lk.get("src") or ""), str(lk.get("dst") or "")
-        if u and v and (u, v) not in removed:
-            adj[u].append(v)
-    for u, v in extra_edges or []:
-        if u and v and (u, v) not in removed:
-            adj[u].append(v)
-
-    stack = [dst_id]
-    seen = {dst_id}
-    while stack:
-        cur = stack.pop()
-        if cur == src_id:
-            return True
-        for nxt in adj.get(cur, ()):
-            if nxt not in seen:
-                seen.add(nxt)
-                stack.append(nxt)
-    return False
+    """复用 graph.would_create_prereq_cycle 单一真值执行 DAG 无环校验。"""
+    return g.would_create_prereq_cycle(
+        src_id,
+        dst_id,
+        extra_edges=extra_edges,
+        removed_edges=removed_edges,
+    )
 
 
 def find_prereq_cycles() -> list[list[str]]:
@@ -774,14 +758,51 @@ async def suggest_tags_and_links_for_note(note_path: str) -> dict[str, Any]:
     new_tags: list[str] = []
     suggested_links: list[dict[str, Any]] = []
     tag_name_to_id = {t["name"].casefold(): t["id"] for t in registry}
+    tag_key_to_canonical = {t["name"].casefold(): t["name"] for t in registry}
+    known_subjects: set[str] = {"综合", "通用", "未分类"}
+    for t in registry:
+        subj_v = str(t.get("subject") or "").strip()
+        if subj_v:
+            known_subjects.add(subj_v.casefold())
+    if note_subj:
+        known_subjects.add(note_subj.casefold())
+
+    def _clean_recommended_tag(raw_tag: Any) -> str:
+        s = str(raw_tag or "").strip().lstrip("#").strip()
+        if not s:
+            return ""
+        # 剥离模型照抄词表的尾部 [学科:xxx] 元标记
+        while True:
+            nxt = re.sub(r"\s*\[(?:学科|subject)\s*[:：][^\]]*\]\s*$", "", s, flags=re.I).strip()
+            if nxt == s:
+                break
+            s = nxt
+        # 剥离冗余尾部 (学科) / （学科） / (综合)，仅在括号内为已知学科/泛化类目或剥离后精准命中已有标签时移除
+        while True:
+            m_par = re.search(r"\s*[（(]\s*([^）)]+?)\s*[）)]\s*$", s)
+            if not m_par:
+                break
+            inner = m_par.group(1).strip()
+            cand_base = s[: m_par.start()].strip()
+            if not cand_base:
+                break
+            inner_low = inner.casefold()
+            if inner_low in known_subjects or cand_base.casefold() in tag_name_to_id:
+                s = cand_base
+                continue
+            break
+        s = s.strip().strip("/")
+        if not s:
+            return ""
+        return tag_key_to_canonical.get(s.casefold(), s)
 
     try:
         from ..providers.registry import llm_for
-        vocab_lines = ", ".join(f"#{t['name']}({t['subject'] or '综合'})" for t in local_tags) or "暂无已有标签"
+        vocab_lines = ", ".join(f"#{t['name']} [学科:{t['subject'] or '综合'}]" for t in local_tags) or "暂无已有标签"
         prompt = (
             f"笔记标题：{title}\n已有标签：{', '.join(current_tags) or '无'}\n"
             f"笔记正文节选：\n{body[:1200]}\n\n"
-            f"已有局部知识 Tag 词表（优先复用，防同义分裂）：{vocab_lines}\n"
+            f"已有局部知识 Tag 词表（优先复用，防同义分裂；方括号内仅为所属学科提示，输出标签名时严禁附带方括号或括号学科后缀）：{vocab_lines}\n"
             + (f"局部知识网子图：\n{compact_sub}\n" if compact_sub else "")
             + (f"学科概览：\n{pyr_txt}\n" if pyr_txt else "")
             + "\n请判断这篇笔记对应哪些核心知识点 Tag（优先复用已有 Tag；若是全新知识点可造 1-2 个清晰 Tag，可使用 `#学科/知识点` 层级格式；不要输出纯状态词如 待复习/测试/草稿），"
@@ -791,19 +812,31 @@ async def suggest_tags_and_links_for_note(note_path: str) -> dict[str, Any]:
         )
         parsed = await llm_for("summarize").json(prompt, purpose="extract", default=None, max_tokens=420)
         if isinstance(parsed, dict):
+            seen_matched_low: set[str] = set()
             for tg in parsed.get("matched_tags") or []:
-                s = str(tg or "").strip().lstrip("#")
-                if s and not auto_link.is_meta_tag(s):
+                s = _clean_recommended_tag(tg)
+                if s and not auto_link.is_meta_tag(s) and s.casefold() not in seen_matched_low:
                     matched_tags.append(s)
+                    seen_matched_low.add(s.casefold())
+            seen_new_low: set[str] = set()
             for tg in parsed.get("new_tags") or []:
-                s = str(tg or "").strip().lstrip("#")
-                if s and not auto_link.is_meta_tag(s) and s.casefold() not in tag_name_to_id:
+                s = _clean_recommended_tag(tg)
+                if not s or auto_link.is_meta_tag(s):
+                    continue
+                low_s = s.casefold()
+                if low_s in tag_name_to_id:
+                    if low_s not in seen_matched_low:
+                        matched_tags.append(s)
+                        seen_matched_low.add(low_s)
+                    continue
+                if low_s not in seen_matched_low and low_s not in seen_new_low:
                     new_tags.append(s)
+                    seen_new_low.add(low_s)
             for lk in (parsed.get("suggested_links") or [])[:3]:
                 if isinstance(lk, dict) and lk.get("from") and lk.get("to") and lk.get("type") in g.LINK_TYPES:
                     suggested_links.append({
-                        "from": str(lk["from"]).strip(),
-                        "to": str(lk["to"]).strip(),
+                        "from": _clean_recommended_tag(lk["from"]) or str(lk["from"]).strip(),
+                        "to": _clean_recommended_tag(lk["to"]) or str(lk["to"]).strip(),
                         "type": str(lk["type"]).strip(),
                         "reason": str(lk.get("reason") or "").strip()[:120],
                     })

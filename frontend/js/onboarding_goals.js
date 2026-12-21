@@ -5,6 +5,7 @@
  */
 import { api, cacheSet, isMobileUnconfigured } from './api.js?v=84';
 import { COLOR_MOOD_PRESETS, esc, openModal, toast } from './ui.js?v=84';
+import { mountBrandIntro, renderLayeredBrandSVG } from './brand_emblem.js?v=84';
 import { getUiLang, setUiLang } from './i18n.js?v=84';
 import { saveLocalUserPreferencesForSync, recordLocalGoalForSync } from './sync_manager.js?v=84';
 import { hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
@@ -53,7 +54,7 @@ const ONBOARDING_CLOUD_PRESETS = [
   provider: 'openai',
   base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
   console_url: 'https://bailian.console.aliyun.com/',
-  hint: '按量参考轨 · 标准按量接口，汇总对话/摘要/记忆/嵌入/重排开销',
+  hint: '按量参考轨 · 标准按量接口，汇总对话、摘要、记忆、嵌入与重排开销',
  },
  {
   id: 'openai',
@@ -571,14 +572,17 @@ export async function openOnboardingModal(app, onFinished) {
   width: 680,
   bodyHTML: `
    <div style="display:grid;gap:14px">
-    <div class="row-between" style="flex-wrap:wrap;gap:8px;align-items:center">
-     <p class="muted" style="margin:0;font-size:13px;line-height:1.65;flex:1;min-width:220px">
-      ${esc(tx(
-       '优先接入云端大模型或常见包月套餐账号（百炼 Token Plan / 千问 / 智谱 Coding Plan / DeepSeek 等）；暂未准备密钥也可直接以离线演示模式零报错体验全部功能。',
-       'Start by connecting a cloud LLM or subscription plan (Bailian Token Plan, Zhipu Coding Plan, DeepSeek, OpenAI, Claude) — or skip keys to explore every section in honest zero-error Offline Demo Mode.',
-       'まずはクラウドLLMや月額プラン（Token Plan / Coding Plan / DeepSeek 等）を接続しましょう。キー未設定でもオフラインデモモードで全機能をエラーなく試せます。'
-      ))}
-     </p>
+    <div class="row-between" style="flex-wrap:wrap;gap:12px;align-items:center">
+     <div style="display:flex;align-items:center;gap:12px;flex:1;min-width:240px">
+      <div id="obBrandEmblemHost" style="flex:none">${renderLayeredBrandSVG({ size: 46, animated: savedProfile.onboarded === false, interactive: true, title: '知络 KnowWeave' })}</div>
+      <p class="muted" style="margin:0;font-size:13px;line-height:1.65;flex:1;min-width:180px">
+       ${esc(tx(
+        '优先接入云端大模型或常见包月套餐账号（百炼 Token Plan / 千问 / 智谱 Coding Plan / DeepSeek 等）；暂未准备密钥也可直接以离线演示模式零报错体验全部功能。',
+        'Start by connecting a cloud LLM or subscription plan (Bailian Token Plan, Zhipu Coding Plan, DeepSeek, OpenAI, Claude) — or skip keys to explore every section in honest zero-error Offline Demo Mode.',
+        'まずはクラウドLLMや月額プラン（Token Plan / Coding Plan / DeepSeek 等）を接続しましょう。キー未設定でもオフラインデモモードで全機能をエラーなく試せます。'
+       ))}
+      </p>
+     </div>
      <div class="seg" id="obLangSeg" aria-label="Interface language" style="flex:none">
       <button type="button" data-ob-lang="zh-CN" class="${uiLang === 'zh-CN' ? 'on' : ''}">中文</button>
       <button type="button" data-ob-lang="en" class="${uiLang === 'en' ? 'on' : ''}">EN</button>
@@ -586,20 +590,21 @@ export async function openOnboardingModal(app, onFinished) {
      </div>
     </div>
 
-    <div class="card" id="obCloudGuideCard" style="padding:13px 15px;display:grid;gap:10px;border-color:${isDemoNow ? 'var(--accent)' : 'var(--line)'}">
-     <div class="row-between" style="flex-wrap:wrap;gap:8px">
+    <details class="card" id="obCloudGuideCard" ${isDemoNow ? 'open' : ''} style="padding:11px 15px;border-color:${isDemoNow ? 'var(--accent)' : 'var(--line)'}">
+     <summary class="row-between" style="flex-wrap:wrap;gap:8px;cursor:pointer;list-style:none">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-       <b style="font-size:13.5px">${esc(tx('0. 云端大模型与包月套餐快速接入', '0. Cloud LLM & Subscription Plan Quick Setup', '0. クラウドLLM・月額プランかんたん接続'))}</b>
+       <b style="font-size:13.5px">${esc(tx('0. 云端大模型与包月套餐', '0. Cloud LLM & Plan Setup', '0. クラウドLLM設定'))}</b>
        <span class="chip ${isDemoNow ? 'warn' : 'ok'}" id="obDemoModeBadge">${
         isDemoNow
-         ? esc(tx('◇ 当前：离线演示模式（未配密钥 · 零报错）', '◇ Offline Demo Mode (No key · Zero-error)', '◇ オフラインデモモード（キー未設定）'))
-         : esc(tx('✓ 已接入实时 AI 模型', '✓ Live AI Model Active', '✓ オンラインモデル接続済み'))
+         ? esc(tx('当前：离线演示模式（未配密钥，可无报错体验）', 'Offline Demo Mode (No key, zero-error)', 'オフラインデモモード（キー未設定）'))
+         : esc(tx('已接入实时 AI 模型（点此可展开切换）', 'Live AI Model Active (click to switch)', 'オンラインモデル接続済み'))
        }</span>
       </div>
       <button type="button" class="btn sm ghost" id="btnObJumpModels">${esc(tx('进入完整模型工坊 →', 'Open Models Studio →', 'モデル設定へ →'))}</button>
-     </div>
+     </summary>
+     <div style="display:grid;gap:10px;margin-top:10px">
      <div style="display:grid;gap:6px">
-      <div class="tiny">${esc(tx('包月 / 套餐轨（按每日次数与 Token 额度管控，不显示虚构美元）：', 'Subscription / Plan Track (daily call & token quotas, no phantom USD):', '月額プラン（回数・トークン上限管理）：'))}</div>
+      <div class="tiny">${esc(tx('包月与套餐轨（按每日次数与 Token 额度管理，不显示虚构美元）：', 'Subscription / Plan Track (daily call & token quotas, no phantom USD):', '月額プラン（回数・トークン上限管理）：'))}</div>
       <div style="display:flex;flex-wrap:wrap;gap:6px" id="obPlanPresetRow">
        ${ONBOARDING_CLOUD_PRESETS.filter((p) => p.billing_mode === 'subscription')
         .map((p) => `<button type="button" class="btn sm kw-ob-chip" data-ob-cloud-preset="${esc(p.id)}">${esc(p.label)}</button>`)
@@ -629,8 +634,9 @@ export async function openOnboardingModal(app, onFinished) {
        <button type="button" class="btn sm primary" id="btnObQuickSaveModel">${esc(tx('保存并设为默认模型', 'Save & Activate Model', '保存して有効化'))}</button>
       </div>
      </div>
-     <div class="tiny" style="color:var(--ink-3)">${esc(tx('后台本地模型绝对禁用锁已开启：未显式选中本地模型时，绝不会在后台私自唤醒 Ollama 占用算力。', 'Background Local-Model Lock active: local Ollama ports are never contacted unless explicitly selected.', 'ローカルモデル自動起動防止ロック有効：明示選択しない限りローカル推論は起動しません。'))}</div>
-    </div>
+     <div class="tiny" style="color:var(--ink-3)">${esc(tx('后台任务不调用本地模型已开启：未手动选中本地模型时，绝不会在后台私自唤醒本地模型服务（Ollama / LM Studio / llama.cpp / vLLM 等）占用算力。', 'Background Local-Model Lock active: local model services (Ollama / LM Studio / llama.cpp / vLLM, etc.) are never contacted unless explicitly selected.', 'ローカルモデル自動起動防止ロック有効：明示選択しない限りローカル推論は起動しません。'))}</div>
+     </div>
+    </details>
 
     <div class="card" style="padding:14px 16px;display:grid;gap:13px">
      <div>
@@ -686,7 +692,7 @@ export async function openOnboardingModal(app, onFinished) {
        <div class="tiny" style="margin-bottom:4px">${esc(tx('每日总学习时长（可点选或输入任意正整数分钟）', 'Daily Study Goal (minutes)', '1日の学習時間目安（分）'))}</div>
        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
         <div class="seg" id="obMinSeg">
-         ${[30, 45, 60, 90]
+         ${[30, 60, 90, 120, 180]
           .map((m) => `<button type="button" data-min="${m}" class="${m === pickedMin ? 'on' : ''}">${m} ${esc(tx('分', 'm', '分'))}</button>`)
           .join('')}
         </div>
@@ -718,6 +724,10 @@ export async function openOnboardingModal(app, onFinished) {
    }
   },
   onMount: (mRoot, close) => {
+   const brandHost = mRoot.querySelector('#obBrandEmblemHost');
+   if (brandHost) {
+    mountBrandIntro(brandHost, { autoPlay: savedProfile.onboarded === false, replayOnClick: true, fastForwardScope: mRoot });
+   }
    const quickBox = mRoot.querySelector('#obQuickModelBox');
    const quickMeta = mRoot.querySelector('#obQuickPresetMeta');
    const quickConsole = mRoot.querySelector('#obQuickConsoleLink');
@@ -775,7 +785,7 @@ export async function openOnboardingModal(app, onFinished) {
       if (quickMidInp && firstId) quickMidInp.value = firstId;
       if (quickStatus) {
        quickStatus.style.color = 'var(--ok)';
-       quickStatus.textContent = tx(`✓ 已发现 ${res.models.length} 个模型，已预填 ${firstId}`, `✓ Found ${res.models.length} models (prefilled ${firstId})`, `✓ ${res.models.length}件取得（${firstId}）`);
+       quickStatus.textContent = tx(`已发现 ${res.models.length} 个模型，已预填 ${firstId}`, `Found ${res.models.length} models (prefilled ${firstId})`, `${res.models.length}件取得（${firstId}）`);
       }
      } else if (quickStatus) {
       quickStatus.style.color = 'var(--err)';
@@ -845,7 +855,7 @@ export async function openOnboardingModal(app, onFinished) {
      const badge = mRoot.querySelector('#obDemoModeBadge');
      if (badge) {
       badge.className = 'chip ok';
-      badge.textContent = tx(`✓ 已启用 ${midVal}`, `✓ Active: ${midVal}`, `✓ 有効：${midVal}`);
+      badge.textContent = tx(`已启用 ${midVal}`, `Active: ${midVal}`, `有効：${midVal}`);
      }
      if (quickStatus) {
       quickStatus.style.color = 'var(--ok)';
@@ -1085,7 +1095,7 @@ export async function openOnboardingModal(app, onFinished) {
     }
 
     actionCommitted = true;
-    app.applyUserPreferences(prefs);
+    app.applyUserPreferences(prefs, { persist: true });
     return { finalMajor, displayLabel, stageLabel };
    };
 
@@ -1114,7 +1124,7 @@ export async function openOnboardingModal(app, onFinished) {
       }
      }
      cacheSet('daily_bundle', null);
-     app?.applyUserPreferences?.(prefs);
+     app?.applyUserPreferences?.(prefs, { persist: true });
      close();
      toast(tx('已跳过身份填写，你可以直接开始提问、写笔记或随时在左上角设置方向', 'Skipped setup — start chatting or writing notes anytime', '設定をスキップしました。いつでも自由に始められます'), '✓', 3400);
      await onFinished?.();
@@ -1252,7 +1262,7 @@ export async function openGoalPlannerModal(app, onChanged) {
       <b style="font-size:13.5px" id="goalModalCountTitle">当前并行学习任务 (${activeGoalsCnt})</b>
       <div class="tiny">可同时保持多个跨学科任务进行中，系统会统筹分配你的每日学习计划</div>
      </div>
-     <button type="button" class="btn sm" id="btnSwitchEduIdentity">
+     <button type="button" class="btn sm kw-goal-identity-btn" id="btnSwitchEduIdentity">
       ${identityBadge ? `背景：${esc(identityBadge)}（修改多元方向）` : '设置学段与多元方向'}
      </button>
     </div>
@@ -1271,7 +1281,7 @@ export async function openGoalPlannerModal(app, onChanged) {
        <div class="tiny" style="margin-bottom:4px">目标名称</div>
        <input class="input" id="ngTitle" placeholder="例如：期末微积分冲刺、掌握 FreeRTOS 内核与驱动、中考物理力学专项">
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div class="kw-goal-two-col">
        <div>
         <div class="tiny" style="margin-bottom:4px">目标日期（可选）</div>
         <input class="input" type="date" id="ngDate" value="${defaultTargetDate(45)}">
@@ -1291,13 +1301,13 @@ export async function openGoalPlannerModal(app, onChanged) {
        <span style="font-size:13px">目标已记下。要不要现在让 AI 拆成今日任务与前置节点？</span>
        <button type="button" class="btn sm primary" id="btnNgQuickAiSplit">立即让 AI 拆解 →</button>
       </div>
-      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:2px">
-       <button type="button" class="btn ghost" id="btnManualCreateGoal">仅保存目标</button>
-       <button type="button" class="btn primary" id="btnAiCreateGoal">AI 拆解路径并排入今日计划</button>
-      </div>
      </div>
     </div>
    </div>
+  `,
+  footHTML: `
+   <button type="button" class="btn ghost" id="btnManualCreateGoal">仅保存目标</button>
+   <button type="button" class="btn primary" id="btnAiCreateGoal">AI 拆解路径并排入今日计划</button>
   `,
   onMount: (mRoot, close) => {
    const listBox = mRoot.querySelector('#goalListBox');

@@ -13,12 +13,14 @@
 """
 from __future__ import annotations
 
+import hashlib
 import heapq
 import logging
 import math
 import re
 import sqlite3
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
 import numpy as np
@@ -26,6 +28,7 @@ import numpy as np
 from .. import accel, config, db
 from ..errors import DomainValueError
 from ..util import cosine, from_blob, to_blob
+from . import subjects
 
 log = logging.getLogger("kw.graph")
 
@@ -70,6 +73,7 @@ _INDEPENDENT_ASSET_EVENTS = (
     "dialogue_learning",
     "dialogue_understood",
     "quiz_passed",
+    "card_recalled",
     "usable_verified",
     "user_manual_mastery",
     "wrong_debt",
@@ -283,44 +287,101 @@ async def ensure_embeddings(limit: int = 500) -> int:
     return len(rows)
 
 
+_GENERIC_OR_CONTAINER_SUBJECTS: frozenset[str] = frozenset({
+    "学习笔记", "未分类", "综合学习", "综合笔记", "我的笔记", "学习梳理", "核心主线", "默认", "通用", "考研408", "408",
+})
+
+
+def _is_generic_or_container_subject(subj: str | None) -> bool:
+    s = str(subj or "").strip()
+    if not s:
+        return True
+    return s in _GENERIC_OR_CONTAINER_SUBJECTS or s.lower() in {"uncategorized", "general", "notes"}
+
+
+def _concept_shares_note_binding(concept_row: dict, note_path: str | None) -> bool:
+    if not note_path:
+        return False
+    if str(concept_row.get("note_path") or "").strip() == note_path:
+        return True
+    cid = str(concept_row.get("id") or "").strip()
+    if not cid:
+        return False
+    hit = db.q1(
+        "SELECT 1 AS hit FROM concept_notes WHERE concept_id=? AND note_path=? LIMIT 1",
+        (cid, note_path),
+    )
+    return hit is not None
+
+
 async def upsert_concept(name: str, subject: str | None = None, summary: str | None = None, *,
                          kind: str = "concept", aliases: list[str] | None = None,
                          note_path: str | None = None, status: str | None = None,
                          source_origin: str | None = None,
-                         allow_cloud: bool = True) -> dict:
+                         allow_cloud: bool = True,
+                         defer_embed: bool = False) -> dict:
     """新建或合并概念（去重）。
 
-    去重顺序：① 名称或任一别名命中已有概念（同学科；或已有概念无学科）；
-    ② 嵌入相似度 ≥ 0.92 且同学科 → 视为同一概念，并把 name 加入其 aliases。
-    合并时：别名取并集；summary / subject / note_path 仅在原值为空时补充；显式给出的 status 覆盖。
+    去重顺序：① 名称或任一别名命中已有概念（同学科；或已有概念无学科/属泛化容器/绑定同一篇笔记）；
+    ② 嵌入相似度 ≥ 0.92 且同学科 → 视为同一概念，并把 name 加入其 aliases（`defer_embed=True` 时跳过同步嵌入，交后台补算）。
+    合并时：别名取并集；summary / subject / note_path 仅在原值为空或由泛化容器升级具体学科时补充；显式给出的 status 覆盖。
     返回概念 dict，额外键 `dedup` ∈ {None, "name", "alias", "embedding"} 表示命中方式。
     """
     name = _clean_name(name)
     subj = _clean_subject(subject)
+    note_path = _safe_note_path(note_path)
+    if subj:
+        norm_subj = subjects.normalize_subject(subj, name, note_path=note_path or "")
+        if norm_subj:
+            subj = norm_subj
+        elif subjects.is_generic_subject(subj):
+            subj = None
     kind = _check_kind(kind)
     if status is not None:
         _check_status(status)
     als = [a for a in _clean_aliases(aliases) if _norm(a) != _norm(name)]
-    note_path = _safe_note_path(note_path)
     summary = summary.strip() if isinstance(summary, str) and summary.strip() else None
 
-    # ① 名称 / 别名命中
+    # ① 名称 / 别名命中（避免泛化容器或同笔记概念因改科分裂出双胞胎节点）
     existing: dict | None = None
+    upgrade_subject = False
     for cand in [name, *als]:
         existing = find_concept(cand, subj)
         if existing is None and subj:
             c2 = find_concept(cand, None)
-            if c2 is not None and not c2.get("subject"):
-                existing = c2
+            if c2 is not None:
+                c2_subj = c2.get("subject")
+                if not c2_subj:
+                    existing = c2
+                elif (
+                    not _is_generic_or_container_subject(subj)
+                    and (_is_generic_or_container_subject(c2_subj) or _concept_shares_note_binding(c2, note_path))
+                ):
+                    existing = c2
+                    upgrade_subject = True
         if existing is not None:
             break
     if existing is not None:
         how = "name" if _norm(existing["name"]) == _norm(name) else "alias"
-        return await _merge_into(existing, how, name, subj, summary, als, note_path, status, allow_cloud=allow_cloud)
+        return await _merge_into(
+            existing,
+            how,
+            name,
+            subj,
+            summary,
+            als,
+            note_path,
+            status,
+            allow_cloud=allow_cloud,
+            upgrade_subject=upgrade_subject,
+            defer_embed=defer_embed,
+        )
 
-    # ② 嵌入相似（同学科；仅在配置了真实嵌入模型时执行向量去重与持久化）
-    vecs = await _embed([_embed_text(name, summary)], allow_cloud=allow_cloud)
-    vec = vecs[0] if vecs else None
+    # ② 嵌入相似（同学科；仅在配置了真实嵌入模型且非 defer_embed 时执行向量去重与持久化）
+    vec = None
+    if not defer_embed:
+        vecs = await _embed([_embed_text(name, summary)], allow_cloud=allow_cloud)
+        vec = vecs[0] if vecs else None
     if vec is not None:
         if subj:
             cands = db.q("SELECT * FROM concepts WHERE subject=? AND embedding IS NOT NULL", (subj,))
@@ -336,7 +397,8 @@ async def upsert_concept(name: str, subject: str | None = None, summary: str | N
                 best, best_sim = r, sim
         if best is not None and best_sim >= DEDUP_SIM_THRESHOLD:
             return await _merge_into(
-                _concept_row(best), "embedding", name, subj, summary, als, note_path, status, allow_cloud=allow_cloud
+                _concept_row(best), "embedding", name, subj, summary, als, note_path, status,
+                allow_cloud=allow_cloud, defer_embed=defer_embed,
             )
 
     # ③ 新建
@@ -361,7 +423,8 @@ async def upsert_concept(name: str, subject: str | None = None, summary: str | N
 
 async def _merge_into(existing: dict, how: str, name: str, subj: str | None, summary: str | None,
                       aliases: list[str], note_path: str | None, status: str | None,
-                      *, allow_cloud: bool = True) -> dict:
+                      *, allow_cloud: bool = True, upgrade_subject: bool = False,
+                      defer_embed: bool = False) -> dict:
     """把一次 upsert 的信息合并进已有概念。"""
     fields: dict[str, Any] = {}
     cur_aliases = list(existing.get("aliases") or [])
@@ -371,16 +434,19 @@ async def _merge_into(existing: dict, how: str, name: str, subj: str | None, sum
         fields["aliases"] = config.dumps(new_aliases)
     if summary and not existing.get("summary"):
         fields["summary"] = summary
-    if subj and not existing.get("subject"):
+    if subj and (not existing.get("subject") or (upgrade_subject and subj != existing.get("subject"))):
         fields["subject"] = subj
     if note_path and not existing.get("note_path"):
         fields["note_path"] = note_path
     if status and status != existing.get("status"):
         fields["status"] = status
     if "summary" in fields:
-        vecs = await _embed([_embed_text(existing["name"], fields["summary"])], allow_cloud=allow_cloud)
-        vec = vecs[0] if vecs else None
-        fields["embedding"] = to_blob(vec) if vec is not None else None
+        if defer_embed:
+            fields["embedding"] = None
+        else:
+            vecs = await _embed([_embed_text(existing["name"], fields["summary"])], allow_cloud=allow_cloud)
+            vec = vecs[0] if vecs else None
+            fields["embedding"] = to_blob(vec) if vec is not None else None
     if fields:
         fields["updated"] = db.now()
         try:
@@ -576,13 +642,18 @@ def list_tag_registry() -> list[dict]:
 
 
 def delete_concept(id: str) -> None:
-    """删除概念及其全部关系、笔记绑定、行为事件与 L1 概念卡。"""
+    """删除概念及其全部关系、笔记绑定、行为事件与 L1 概念卡，并失效今日计划缓存。"""
     with db.tx():
         db.exec("DELETE FROM concept_links WHERE src=? OR dst=?", (id, id))
         db.exec("DELETE FROM concept_notes WHERE concept_id=?", (id,))
         db.exec("DELETE FROM concept_behavior_events WHERE concept_id=?", (id,))
         db.exec("DELETE FROM summaries WHERE level=1 AND key=?", (id,))
         db.exec("DELETE FROM concepts WHERE id=?", (id,))
+    try:
+        from ..learn import daily_plan
+        daily_plan.invalidate_today_plan()
+    except Exception:  # noqa: BLE001
+        log.debug("Failed to invalidate today plan after deleting concept %s", id, exc_info=True)
 
 
 def merge_concepts(keep_id: str, drop_id: str) -> dict:
@@ -653,6 +724,7 @@ BEHAVIOR_EVENT_TYPES = {
     "dialogue_learning",   # 理解中
     "dialogue_understood", # 对话/费曼口述理解完成
     "quiz_passed",         # 真题测验作答通过
+    "card_recalled",       # FSRS 闪卡主动提取回忆通过（good/easy）
     "note_written",        # 已写关联笔记
     "wrong_debt",          # 有欠债（练习答错温和回调）
     "debt_cleared",        # 错题清债（连续答对毕业）
@@ -687,15 +759,39 @@ def find_primary_concept_for_note(note_path: str | None, title: str = "") -> dic
     return None
 
 
-def _analyze_concept_events(c: dict, evs: list[dict]) -> dict:
+def _analyze_concept_events(
+    c: dict,
+    evs: list[dict],
+    *,
+    has_note_binding: bool | None = None,
+) -> dict:
     """单一真相源：从按时间倒序排列的行为事件推导双轨掌握度归因、债务态与晋升资格。"""
     types = {e["event_type"] for e in evs}
     dialogue_understood = "dialogue_understood" in types
+    card_recalled = "card_recalled" in types
     quiz_passed = ("quiz_passed" in types) or ("usable_verified" in types)
-    active_verified = dialogue_understood or quiz_passed
+    active_verified = dialogue_understood or quiz_passed or card_recalled
     has_note_path = bool(str(c.get("note_path") or "").strip())
-    note_written = ("note_written" in types) or has_note_path
+    if has_note_binding is None and not has_note_path and c.get("id"):
+        try:
+            has_note_binding = db.q1(
+                "SELECT 1 AS hit FROM concept_notes WHERE concept_id=? LIMIT 1",
+                (str(c["id"]),),
+            ) is not None
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Failed checking concept_notes binding for %s: %s", c.get("id"), exc)
+            has_note_binding = False
+    note_written = ("note_written" in types) or has_note_path or bool(has_note_binding)
     dual_evidence_met = active_verified and note_written
+
+    quiz_pass_cnt = sum(1 for e in evs if e.get("event_type") in ("quiz_passed", "usable_verified"))
+    card_recall_cnt = sum(1 for e in evs if e.get("event_type") == "card_recalled")
+    debt_cleared_cnt = sum(1 for e in evs if e.get("event_type") == "debt_cleared")
+    multi_active_verified = (
+        quiz_pass_cnt >= 2
+        or (quiz_pass_cnt >= 1 and card_recall_cnt >= 2)
+        or debt_cleared_cnt >= 1
+    )
 
     latest_manual: dict | None = None
     latest_debt: dict | None = None
@@ -722,7 +818,7 @@ def _analyze_concept_events(c: dict, evs: list[dict]) -> dict:
                 "created": e.get("created") or "",
             }
         elif latest_manual is None and not passed_debt_boundary:
-            if et in ("dialogue_understood", "quiz_passed", "usable_verified"):
+            if et in ("dialogue_understood", "quiz_passed", "card_recalled", "usable_verified"):
                 seen_fresh_verify = True
             elif et in ("debt_cleared", "wrong_debt"):
                 passed_debt_boundary = True
@@ -745,13 +841,13 @@ def _analyze_concept_events(c: dict, evs: list[dict]) -> dict:
     if latest_manual is not None:
         latest_manual["active"] = manual_override_active
     manual_mastered = bool(manual_override_active and latest_manual_is_mastered)
-    can_master_auto = dual_evidence_met and not has_debt
+    can_master_auto = (dual_evidence_met or multi_active_verified) and not has_debt
     can_master = can_master_auto or manual_mastered
 
     missing = []
     if not active_verified:
         missing.append("dialogue_understood")
-    if not note_written:
+    if not note_written and not multi_active_verified:
         missing.append("note_written")
 
     decay_reason = (latest_debt["reason"] if (has_debt and latest_debt) else "")
@@ -766,7 +862,7 @@ def _analyze_concept_events(c: dict, evs: list[dict]) -> dict:
         attribution_source = latest_manual["source"]
         stage_label = "已掌握（手标）" if manual_mastered else "手动标定"
     elif can_master_auto:
-        attribution_source = "dual_evidence"
+        attribution_source = "dual_evidence" if dual_evidence_met else "multi_verified"
         stage_label = "已掌握"
     elif "deferred" in types and not active_verified:
         attribution_source = "auto_passive"
@@ -783,6 +879,7 @@ def _analyze_concept_events(c: dict, evs: list[dict]) -> dict:
 
     return {
         "dialogue_understood": dialogue_understood,
+        "card_recalled": card_recalled,
         "quiz_passed": quiz_passed,
         "active_verified": active_verified,
         "note_written": note_written,
@@ -821,12 +918,17 @@ def batch_mastery_attribution(concepts: list[dict]) -> dict[str, dict]:
     for cid in viewed_cids:
         by_cid[cid].append({"concept_id": cid, "event_type": "note_viewed", "payload": "{}", "created": ""})
 
+    note_bound_cids = {
+        r["concept_id"]
+        for r in db.q("SELECT DISTINCT concept_id FROM concept_notes")
+        if r.get("concept_id")
+    }
     out: dict[str, dict] = {}
     for c in concepts:
         cid = c.get("id")
         if not cid:
             continue
-        req = _analyze_concept_events(c, by_cid.get(cid) or [])
+        req = _analyze_concept_events(c, by_cid.get(cid) or [], has_note_binding=(cid in note_bound_cids))
         out[cid] = {
             "has_debt": req["has_debt"],
             "attribution_source": req["attribution_source"],
@@ -867,6 +969,168 @@ def compute_mastery_requirements(concept_id: str, cur: dict | None = None) -> di
     if nv:
         evs.append(nv)
     return _analyze_concept_events(c, evs)
+
+
+def _apply_mastery_transition(
+    et: str,
+    cur_m: float,
+    cur_st: str,
+    req: dict,
+    *,
+    manual_m: float | None = None,
+    manual_st: str | None = None,
+) -> tuple[float, str]:
+    """单一掌握度状态转移函数（实时记账与同步事件重放共用，确保双端零漂移）。"""
+    next_m = cur_m
+    next_st = cur_st
+
+    if et == "user_manual_mastery" and manual_m is not None and manual_st is not None:
+        # 显式手动标定立即生效，不受 0.72 自动上限拦截
+        next_m = manual_m
+        next_st = manual_st
+    elif et == "wrong_debt":
+        # 错题债务温和回调（对自动掌握与手标掌握均生效，不直接清零，亦不把 0 掌握度虚抬）
+        if cur_m > WRONG_DEBT_CAP:
+            next_m = WRONG_DEBT_CAP
+        elif cur_m > 0:
+            next_m = max(0.10, round(cur_m - 0.05, 3))
+        else:
+            next_m = 0.0
+        next_st = "review"
+    elif et == "debt_cleared":
+        # 连续答对毕业清债：此前有手标高分则回升恢复，否则达到自动变绿条件直接回到 >= 0.80 mastered
+        man = req.get("manual_override")
+        if req.get("manual_override_active") and isinstance(man, dict):
+            man_m = float(man.get("mastery") or 0.0)
+            man_st = str(man.get("status") or "learning")
+            restored_m = max(0.80, round(man_m - 0.05, 3)) if man_m >= MASTERED_AT else man_m
+            next_m = max(cur_m, restored_m)
+            next_st = "mastered" if (man_st == "mastered" or next_m >= MASTERED_AT) else man_st
+        elif req["can_master_auto"]:
+            next_m = max(cur_m, 0.80)
+            next_st = "mastered"
+        else:
+            next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.55))
+            next_st = "learning"
+    elif et == "touched":
+        # 仅浏览/点击卡片记入行为日志，绝不凭空把未开始节点标成「学习中」或覆盖用户手标掌握度
+        next_m = cur_m
+        next_st = cur_st
+    elif et == "note_viewed":
+        # 被动打开/浏览概念关联笔记：严守双证据上限（<= 0.72），且绝不压低或覆写有效手标掌握度
+        if req["has_debt"] or req["manual_override_active"] or cur_st == "mastered" or req["can_master"]:
+            next_m = cur_m
+            next_st = cur_st
+        else:
+            next_m = min(AUTO_PASSIVE_CAP, round(cur_m + 0.08, 3)) if cur_m < AUTO_PASSIVE_CAP else AUTO_PASSIVE_CAP
+            next_st = "review" if cur_st == "review" else "learning"
+    elif et == "deferred":
+        if req["manual_override_active"]:
+            next_m = cur_m
+            next_st = cur_st
+        else:
+            next_st = "review" if (cur_m > 0 or cur_st == "review") else "learning"
+            next_m = min(cur_m, AUTO_PASSIVE_CAP)
+    elif et == "dialogue_learning":
+        if req["manual_override_active"]:
+            next_m = cur_m
+            next_st = cur_st
+        else:
+            next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.15))
+            if next_st == "new":
+                next_st = "learning"
+    elif req["has_debt"]:
+        # 存在未解除错题债务时，答对单次/回忆通过但尚未毕业保持待巩固态，不提前标为已掌握
+        if et in ("quiz_passed", "card_recalled"):
+            next_m = min(0.65, max(cur_m, round(cur_m + 0.06, 3)))
+        else:
+            next_m = min(cur_m, WRONG_DEBT_CAP)
+        next_st = "review"
+    elif et in ("dialogue_understood", "note_written", "quiz_passed", "card_recalled", "usable_verified"):
+        if req["manual_override_active"]:
+            # 手标仍生效时（如用户手标为学会或手标调低后编辑笔记）保留手标状态，不擅自回弹
+            next_m = cur_m
+            next_st = cur_st
+        elif req["can_master_auto"]:
+            next_m = max(cur_m, 0.9 if et == "usable_verified" else 0.85)
+            next_st = "mastered"
+        elif cur_st == "mastered":
+            next_m = max(cur_m, MASTERED_AT)
+            next_st = "mastered"
+        else:
+            # 单边完成封顶 0.72，必须同时具备主动验证与关联笔记才能自动进入 mastered
+            base = (
+                0.62
+                if et in ("dialogue_understood", "note_written", "usable_verified")
+                else min(AUTO_PASSIVE_CAP, round(cur_m + (0.08 if et == "card_recalled" else 0.12), 3))
+            )
+            next_m = min(AUTO_PASSIVE_CAP, max(cur_m, base))
+            next_st = "learning"
+
+    return round(next_m, 3), next_st
+
+
+def recompute_concept_mastery(concept_id: str) -> dict | None:
+    """按完整概念行为事件流（UTC 升序 + id 确定性断平）重算双轨掌握度与状态（唯一重放入口）。"""
+    concept = get_concept(concept_id)
+    if not concept:
+        return None
+    rows = db.q(
+        "SELECT id, concept_id, event_type, payload, created FROM concept_behavior_events WHERE concept_id=?",
+        (concept_id,),
+    )
+    if not rows:
+        return concept
+
+    epoch0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    ordered: list[tuple[datetime, str, dict]] = []
+    for r in rows:
+        dt = config.parse_utc_dt(r.get("created")) or epoch0
+        ordered.append((dt, str(r.get("id") or ""), r))
+    ordered.sort(key=lambda x: (x[0], x[1]))
+
+    cur_m = 0.0
+    cur_st = "idea" if concept.get("kind") == "idea" else "new"
+    seen_desc: list[dict] = []
+    note_path = concept.get("note_path")
+
+    for _dt, _eid, ev in ordered:
+        et = str(ev.get("event_type") or "").strip().lower()
+        pl = config.loads(ev.get("payload"), {}) or {}
+        if et == "note_written" and pl.get("note_path") and not note_path:
+            note_path = str(pl["note_path"]).strip()
+        seen_desc.insert(0, ev)
+        snap = {**concept, "mastery": cur_m, "status": cur_st, "note_path": note_path}
+        req = _analyze_concept_events(snap, seen_desc)
+
+        manual_m: float | None = None
+        manual_st: str | None = None
+        if et == "user_manual_mastery":
+            raw_st = str(pl.get("status") or "").strip()
+            manual_st = raw_st if raw_st in STATUSES else None
+            if pl.get("mastery") is not None:
+                manual_m = round(max(0.0, min(1.0, float(pl["mastery"]))), 3)
+            elif manual_st is not None:
+                manual_m = STATUS_DEFAULT_MASTERY[manual_st]
+            else:
+                manual_m = STATUS_DEFAULT_MASTERY["mastered"]
+            if manual_st is None:
+                if manual_m >= MASTERED_AT:
+                    manual_st = "mastered"
+                elif manual_m > 0:
+                    manual_st = "learning"
+                else:
+                    manual_st = "idea" if cur_st == "idea" else "new"
+
+        cur_m, cur_st = _apply_mastery_transition(
+            et, cur_m, cur_st, req, manual_m=manual_m, manual_st=manual_st,
+        )
+
+    upd: dict[str, Any] = {"mastery": round(cur_m, 3), "status": cur_st, "updated": db.now()}
+    if note_path and not concept.get("note_path"):
+        upd["note_path"] = note_path
+    db.update("concepts", "id", concept_id, upd)
+    return get_concept(concept_id)
 
 
 def record_concept_event(concept_id: str, event_type: str, payload: dict | None = None) -> dict:
@@ -951,82 +1215,9 @@ def record_concept_event(concept_id: str, event_type: str, payload: dict | None 
         db.insert("concept_behavior_events", ev_row)
 
         req = compute_mastery_requirements(concept_id, cur)
-        next_m = cur_m
-        next_st = cur_st
-
-        if et == "user_manual_mastery" and manual_m is not None and manual_st is not None:
-            # 显式手动标定立即生效，不受 0.72 自动上限拦截
-            next_m = manual_m
-            next_st = manual_st
-        elif et == "wrong_debt":
-            # 错题债务温和回调（对自动掌握与手标掌握均生效，不直接清零，亦不把 0 掌握度虚抬）
-            if cur_m > WRONG_DEBT_CAP:
-                next_m = WRONG_DEBT_CAP
-            elif cur_m > 0:
-                next_m = max(0.10, round(cur_m - 0.05, 3))
-            else:
-                next_m = 0.0
-            next_st = "review"
-        elif et == "debt_cleared":
-            # 连续答对毕业清债：若此前存在有效手标或双证据齐全则恢复，否则保持在双证据封顶内
-            man = req.get("manual_override")
-            if req.get("manual_override_active") and isinstance(man, dict):
-                man_m = float(man.get("mastery") or 0.0)
-                man_st = str(man.get("status") or "learning")
-                next_m = max(cur_m, man_m)
-                next_st = "mastered" if (man_st == "mastered" or next_m >= MASTERED_AT) else man_st
-            elif req["can_master_auto"]:
-                next_m = max(cur_m, 0.85)
-                next_st = "mastered"
-            else:
-                next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.55))
-                next_st = "learning"
-        elif et == "touched":
-            # 仅浏览/点击卡片记入行为日志，绝不凭空把未开始节点标成「学习中」或覆盖用户手标掌握度
-            next_m = cur_m
-            next_st = cur_st
-        elif et == "note_viewed":
-            # 被动打开/浏览概念关联笔记：严守双证据上限（<= 0.72），且绝不压低或覆写有效手标掌握度
-            if req["has_debt"] or req["manual_override_active"] or cur_st == "mastered" or req["can_master"]:
-                next_m = cur_m
-                next_st = cur_st
-            else:
-                next_m = min(AUTO_PASSIVE_CAP, round(cur_m + 0.08, 3)) if cur_m < AUTO_PASSIVE_CAP else AUTO_PASSIVE_CAP
-                next_st = "review" if cur_st == "review" else "learning"
-        elif et == "deferred":
-            next_st = "review" if cur_m > 0 else "learning"
-            next_m = cur_m if req["manual_override_active"] else min(cur_m, AUTO_PASSIVE_CAP)
-        elif et == "dialogue_learning":
-            if req["manual_override_active"]:
-                next_m = cur_m
-                next_st = cur_st
-            else:
-                next_m = min(AUTO_PASSIVE_CAP, max(cur_m, 0.15))
-                if next_st == "new":
-                    next_st = "learning"
-        elif req["has_debt"]:
-            # 存在未解除错题债务时，答对单次但尚未毕业保持待巩固态，不提前标为已掌握
-            if et == "quiz_passed":
-                next_m = min(0.65, max(cur_m, round(cur_m + 0.06, 3)))
-            else:
-                next_m = min(cur_m, WRONG_DEBT_CAP)
-            next_st = "review"
-        elif et in ("dialogue_understood", "note_written", "quiz_passed", "usable_verified"):
-            if req["manual_override_active"]:
-                # 手标仍生效时（如用户手标为学会或手标调低后编辑笔记）保留手标状态，不擅自回弹
-                next_m = cur_m
-                next_st = cur_st
-            elif req["can_master_auto"]:
-                next_m = max(cur_m, 0.9 if et == "usable_verified" else 0.85)
-                next_st = "mastered"
-            elif cur_st == "mastered":
-                next_m = max(cur_m, MASTERED_AT)
-                next_st = "mastered"
-            else:
-                # 单边完成封顶 0.72，必须同时具备主动验证与关联笔记才能自动进入 mastered
-                base = 0.62 if et in ("dialogue_understood", "note_written", "usable_verified") else min(AUTO_PASSIVE_CAP, round(cur_m + 0.12, 3))
-                next_m = min(AUTO_PASSIVE_CAP, max(cur_m, base))
-                next_st = "learning"
+        next_m, next_st = _apply_mastery_transition(
+            et, cur_m, cur_st, req, manual_m=manual_m, manual_st=manual_st,
+        )
 
         db.update("concepts", "id", concept_id, {"mastery": round(next_m, 3), "status": next_st, "updated": db.now()})
         updated = get_concept(concept_id) or cur
@@ -1050,7 +1241,7 @@ def record_event_by_name(concept_name: str, event_type: str, payload: dict | Non
 
 
 def set_mastery(concept_id: str, mastery: float, status: str | None = None, *, enforce_requirements: bool = False) -> dict:
-    """设置掌握度（截断到 0–1）。支持统一口径直接更新，亦可通过 enforce_requirements=True 启用双证据门控。"""
+    """测试/演示种子专用掌握度写入工具（生产业务路径须一律走 record_concept_event，严禁绕过双轨账本）。"""
     cur = get_concept(concept_id)
     if cur is None:
         raise DomainValueError("ERR_GRAPH_CONCEPT_NOT_FOUND", status_code=404, params={"id": concept_id})
@@ -1093,10 +1284,42 @@ def _find_link(src: str, dst: str, type: str, exclude_id: str | None = None) -> 
     return None
 
 
+def would_create_prereq_cycle(
+    src_id: str,
+    dst_id: str,
+    *,
+    extra_edges: list[tuple[str, str]] | None = None,
+    removed_edges: set[tuple[str, str]] | None = None,
+) -> bool:
+    """DAG 无环校验（唯一真值）：判断新增 prereq 边 `src_id -> dst_id` 后是否出现有向环。"""
+    if not src_id or not dst_id or src_id == dst_id:
+        return True
+    removed = removed_edges or set()
+    adj: dict[str, list[str]] = defaultdict(list)
+    for lk in db.q("SELECT src, dst FROM concept_links WHERE type='prereq' AND valid_to IS NULL"):
+        u, v = str(lk.get("src") or ""), str(lk.get("dst") or "")
+        if u and v and (u, v) not in removed:
+            adj[u].append(v)
+    for u, v in extra_edges or []:
+        if u and v and (u, v) not in removed:
+            adj[u].append(v)
+
+    stack = [dst_id]
+    seen = {dst_id}
+    while stack:
+        cur = stack.pop()
+        if cur == src_id:
+            return True
+        for nxt in adj.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return False
+
+
 def add_link(src: str, dst: str, type: str, reason: str = "", confirmed: bool = False,
              origin: str = "ai", confidence: float = 0.5) -> dict:
-    """添加关系；同 src/dst/type 的有效关系已存在则更新（reason 非空时覆盖、置信度取大、
-    已确认不会被降级、origin 为 user 时覆盖）。"""
+    """添加关系；同 src/dst/type 的有效关系已存在则更新；对新 prereq 边强制执行 DAG 无环硬不变量。"""
     _check_type(type)
     if not src or not dst or src == dst:
         raise DomainValueError("ERR_GRAPH_LINK_SELF_OR_EMPTY")
@@ -1115,6 +1338,8 @@ def add_link(src: str, dst: str, type: str, reason: str = "", confirmed: bool = 
             upd["origin"] = "user"
         db.update("concept_links", "id", old["id"], upd)
         return get_link(old["id"])
+    if type == "prereq" and would_create_prereq_cycle(src, dst):
+        raise DomainValueError("ERR_GRAPH_PREREQ_CYCLE", params={"src": src, "dst": dst})
     lid = db.new_id()
     ts = db.now()
     db.insert("concept_links", {"id": lid, "src": src, "dst": dst, "type": type, "reason": reason,
@@ -1569,6 +1794,8 @@ def _canonical_subject_group(subj: str | None) -> str:
 
 
 def _are_subjects_truly_cross(sa: str | None, sb: str | None) -> bool:
+    if subjects.are_subjects_cross_insight_allowed(sa, sb):
+        return True
     if not sa or not sb or sa == sb:
         return False
     ga, gb = _canonical_subject_group(sa), _canonical_subject_group(sb)
@@ -1610,14 +1837,21 @@ def _is_umbrella_or_container_pair(a: dict, b: dict) -> bool:
 
 
 def insights(limit: int = 5) -> list[dict]:
-    """跨学科 / 思想节点连接发现：embedding 相似、学科真正不同（或一方是思想节点）、尚未直接相连。
+    """跨学科 / 思想节点连接发现：优先采用已有真实 embedding 跨科相似度；
+    在零伪向量模式（无 embedding）或结果不足时，平滑复用三层跨学科同构引擎（笔记跨科双链 + 结构同构原型），
+    严守诚实空态与“已直连不重复推荐”规则。
 
     返回 [{a, b, reason, kind, score, a_name, b_name, a_subject, b_subject}]，a/b 为概念 id，
-    kind ∈ {"cross", "idea"}，按相似度降序。只使用已有 embedding（可先调用 ensure_embeddings）。
+    kind ∈ {"cross", "idea"}，按相似度降序。
     """
     limit = max(0, int(limit))
     if limit == 0:
         return []
+    linked: set[tuple[str, str]] = set()
+    for l in _active_links():
+        linked.add((l["src"], l["dst"]))
+        linked.add((l["dst"], l["src"]))
+
     rows = db.q("SELECT * FROM concepts WHERE embedding IS NOT NULL ORDER BY id")
     items, vecs = [], []
     dim = None
@@ -1630,69 +1864,640 @@ def insights(limit: int = 5) -> list[dict]:
             continue
         items.append(_concept_row(r))
         vecs.append(v)
-    if len(items) < 2:
-        return []
-    m = np.vstack(vecs).astype(np.float64)
-    norms = np.linalg.norm(m, axis=1)
-    norms[norms == 0] = 1
-    m = m / norms[:, None]
-    sims = m @ m.T
-    linked = set()
-    for l in _active_links():
-        linked.add((l["src"], l["dst"]))
-        linked.add((l["dst"], l["src"]))
-    cands = []
-    n = len(items)
-    iu, ju = np.triu_indices(n, k=1)
-    order = np.argsort(-sims[iu, ju], kind="stable")
-    for t in order:
-        i, j = int(iu[t]), int(ju[t])
-        s = float(sims[i, j])
-        if s < INSIGHT_MIN_SIM:
-            break
-        a, b = items[i], items[j]
-        if (a["id"], b["id"]) in linked:
+
+    cands: list[dict] = []
+    seen_pairs: set[frozenset[str]] = set()
+    if len(items) >= 2:
+        m = np.vstack(vecs).astype(np.float64)
+        norms = np.linalg.norm(m, axis=1)
+        norms[norms == 0] = 1
+        m = m / norms[:, None]
+        sims = m @ m.T
+        n = len(items)
+        iu, ju = np.triu_indices(n, k=1)
+        order = np.argsort(-sims[iu, ju], kind="stable")
+        for t in order:
+            i, j = int(iu[t]), int(ju[t])
+            s = float(sims[i, j])
+            if s < INSIGHT_MIN_SIM:
+                break
+            a, b = items[i], items[j]
+            if (a["id"], b["id"]) in linked:
+                continue
+            is_idea = a["kind"] == "idea" or b["kind"] == "idea"
+            if not is_idea and _is_umbrella_or_container_pair(a, b):
+                continue
+            sa = subjects.normalize_subject(a.get("subject"), a.get("name") or "", note_path=str(a.get("note_path") or "")) or a.get("subject")
+            sb = subjects.normalize_subject(b.get("subject"), b.get("name") or "", note_path=str(b.get("note_path") or "")) or b.get("subject")
+            cross = _are_subjects_truly_cross(sa, sb)
+            if not (is_idea or cross):
+                continue
+            pct = int(round(s * 100))
+            if is_idea:
+                idea, other = (a, b) if a["kind"] == "idea" else (b, a)
+                other_sub = f"（{other['subject']}）" if other.get("subject") else ""
+                reason = f"共通思想：{idea['name']} 在 {other['name']}{other_sub} 中有对应体现 · 关联度 {pct}%"
+            else:
+                reason = f"{sa or a['subject']} × {sb or b['subject']} · 底层结构与思想可相互迁移印证 · 关联度 {pct}%"
+            seen_pairs.add(frozenset((a["id"], b["id"])))
+            cands.append({"a": a["id"], "b": b["id"], "reason": reason, "kind": "idea" if is_idea else "cross",
+                          "score": round(s, 4), "a_name": a["name"], "b_name": b["name"],
+                          "a_subject": sa or a["subject"], "b_subject": sb or b["subject"]})
+            if len(cands) >= limit:
+                break
+
+    if len(cands) < limit:
+        try:
+            from ..learn import analytics
+            fb_items = analytics.cross_insights(limit=max(limit * 3, 12), require_known=False)
+            for it in fb_items:
+                aid = str(it.get("anchor_id") or "")
+                bid = str(it.get("target_id") or "")
+                if not aid or not bid or aid == bid:
+                    continue
+                if (aid, bid) in linked:
+                    continue
+                pk = frozenset((aid, bid))
+                if pk in seen_pairs:
+                    continue
+                seen_pairs.add(pk)
+                cands.append({
+                    "a": aid,
+                    "b": bid,
+                    "reason": str(it.get("bridge_insight") or ""),
+                    "kind": "cross",
+                    "score": round(float(it.get("score") or 0.72), 4),
+                    "a_name": str(it.get("anchor_known") or ""),
+                    "b_name": str(it.get("target_concept") or ""),
+                    "a_subject": str(it.get("domain_a") or ""),
+                    "b_subject": str(it.get("domain_b") or ""),
+                })
+                if len(cands) >= limit:
+                    break
+        except Exception as exc:  # noqa: BLE001
+            log.debug("graph.insights cross_insights fallback failed: %s", exc)
+
+    cands.sort(key=lambda x: -float(x.get("score") or 0.0))
+    return cands[:limit]
+
+
+def note_node_id(rel_path: str) -> str:
+    """根据笔记相对路径生成稳定虚拟节点 ID（供显式并入未标 Tag 笔记与笔记叶节点投影使用）。"""
+    return "note_" + hashlib.sha1(str(rel_path).encode("utf-8")).hexdigest()[:12]
+
+
+def ghost_node_id(target_name: str) -> str:
+    """根据未创建双链目标名生成稳定占位节点 ID。"""
+    key = " ".join(str(target_name or "").strip().casefold().split())
+    return "ghost_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+
+_GRAPH_NON_SUBJECT_FOLDERS: set[str] = {
+    "我的笔记", "未分类", "默认", "通用", "杂项", "草稿", "笔记", "学习笔记", "会话", "其他",
+}
+_GRAPH_NON_NOTE_EXTS: tuple[str, ...] = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico",
+    ".pdf", ".mp3", ".wav", ".m4a", ".ogg", ".mp4", ".webm", ".mov", ".zip", ".canvas",
+)
+
+
+def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) -> dict:
+    """为知识网导出补充多对多笔记绑定、网课关联、双轨掌握度归因、双链引用次序、同标签共现边，
+    以及三级拓扑所需的全部可见笔记节点（note_nodes）、笔记双链边（note_links）与未创建双链占位（unresolved_links）。"""
+    from ..vault import store as vault_store
+
+    kb_titles = {
+        str(r["t"]).strip().casefold()
+        for r in db.q("SELECT replace(title, '.md', '') AS t FROM documents UNION SELECT name AS t FROM knowledge_bases")
+        if r.get("t")
+    }
+    raw_notes = db.q("SELECT path, title, status, mastery, mtime, updated, frontmatter, tags, headings FROM notes ORDER BY mtime ASC, path ASC")
+    active_notes: list[dict] = []
+    note_by_path_ci: dict[str, dict] = {}
+    note_titles: dict[str, str] = {}
+    isolated_titles_ci: set[str] = set()
+    for r in raw_notes:
+        rel = str(r.get("path") or "")
+        if not rel:
             continue
-        is_idea = a["kind"] == "idea" or b["kind"] == "idea"
-        if not is_idea and _is_umbrella_or_container_pair(a, b):
+        if vault_store.is_isolated_path(rel):
+            stem_ci = rel.rsplit("/", 1)[-1].removesuffix(".md").strip().casefold()
+            title_ci = str(r.get("title") or "").strip().casefold()
+            if stem_ci:
+                isolated_titles_ci.add(stem_ci)
+            if title_ci:
+                isolated_titles_ci.add(title_ci)
             continue
-        cross = _are_subjects_truly_cross(a.get("subject"), b.get("subject"))
-        if not (is_idea or cross):
+        fm = config.loads(r.get("frontmatter"), {}) or {}
+        if fm.get("archived"):
             continue
-        pct = int(round(s * 100))
-        if is_idea:
-            idea, other = (a, b) if a["kind"] == "idea" else (b, a)
-            other_sub = f"（{other['subject']}）" if other.get("subject") else ""
-            reason = f"共通思想：{idea['name']} 在 {other['name']}{other_sub} 中有对应体现 · 关联度 {pct}%"
+        raw_tags = [str(x).strip().lstrip("#") for x in (config.loads(r.get("tags"), []) or []) if str(x).strip()]
+        raw_hs = [
+            str(h.get("text") or "").strip()
+            for h in (config.loads(r.get("headings"), []) or [])[:8]
+            if isinstance(h, dict) and str(h.get("text") or "").strip()
+        ]
+        item = {
+            "path": rel,
+            "title": str(r.get("title") or rel.rsplit("/", 1)[-1].removesuffix(".md")),
+            "status": str(fm.get("status") or r.get("status") or "learning"),
+            "mastery": float(r.get("mastery") or 0.0),
+            "mtime": float(r.get("mtime") or 0.0),
+            "updated": str(r.get("updated") or ""),
+            "fm_subject": str(fm.get("subject") or "").strip()[:60],
+            "tags": raw_tags,
+            "headings": raw_hs,
+        }
+        active_notes.append(item)
+        note_by_path_ci[rel.casefold()] = item
+        t_low = item["title"].strip().casefold()
+        if t_low and t_low not in note_titles:
+            note_titles[t_low] = rel
+
+    cn_by_cid: dict[str, list[dict]] = {}
+    for cn in db.q("SELECT concept_id, note_path, tag_name FROM concept_notes ORDER BY created DESC"):
+        p_raw = str(cn.get("note_path") or "").strip()
+        if not p_raw or vault_store.is_isolated_path(p_raw):
+            continue
+        nt_meta = note_by_path_ci.get(p_raw.casefold())
+        if not nt_meta:
+            continue
+        cid_s = str(cn["concept_id"])
+        cn_by_cid.setdefault(cid_s, []).append({
+            "path": nt_meta["path"],
+            "title": nt_meta["title"],
+            "mtime": nt_meta["mtime"],
+            "tag_name": cn.get("tag_name") or "",
+            "tags": nt_meta["tags"],
+        })
+
+    lessons_by_tag_ci: dict[str, list[dict]] = {}
+    for ml in db.q("SELECT id, title, tags_json, duration_sec, playback_sec, chapters_json, completed_chapters_json FROM media_lessons ORDER BY updated DESC"):
+        mtags = config.loads(ml.get("tags_json"), []) or []
+        if not mtags:
+            continue
+        chs = config.loads(ml.get("chapters_json"), []) or []
+        done_chs = config.loads(ml.get("completed_chapters_json"), []) or []
+        dur = float(ml.get("duration_sec") or 0)
+        psec = float(ml.get("playback_sec") or 0)
+        if chs:
+            prog_pct = min(100, round(100.0 * len([x for x in done_chs if isinstance(x, int) and 0 <= x < len(chs)]) / max(1, len(chs))))
+        elif dur > 0:
+            prog_pct = min(100, round(100.0 * psec / dur))
         else:
-            reason = f"{a['subject']} × {b['subject']} · 底层结构与思想可相互迁移印证 · 关联度 {pct}%"
-        cands.append({"a": a["id"], "b": b["id"], "reason": reason, "kind": "idea" if is_idea else "cross",
-                      "score": round(s, 4), "a_name": a["name"], "b_name": b["name"],
-                      "a_subject": a["subject"], "b_subject": b["subject"]})
-        if len(cands) >= limit:
+            prog_pct = 0
+        l_item = {"id": ml["id"], "title": ml["title"], "progress_pct": int(prog_pct)}
+        for tg in mtags:
+            tg_clean = str(tg or "").strip().lstrip("#")
+            if not tg_clean:
+                continue
+            leaf = tg_clean.rsplit("/", 1)[-1].strip().casefold()
+            for key_ci in {tg_clean.casefold(), leaf}:
+                if key_ci:
+                    arr = lessons_by_tag_ci.setdefault(key_ci, [])
+                    if not any(x["id"] == l_item["id"] for x in arr):
+                        arr.append(l_item)
+
+    nodes = list(data.get("nodes") or [])
+    links = list(data.get("links") or [])
+    raw_concept_meta = {c["id"]: c for c in list_concepts()}
+    attr_map = batch_mastery_attribution(nodes)
+    path_to_node_ids: dict[str, list[str]] = {}
+    for n in nodes:
+        meta_c = raw_concept_meta.get(n["id"]) or {}
+        if meta_c.get("note_path") is not None:
+            n.setdefault("note_path", meta_c.get("note_path"))
+        n.setdefault("source_origin", meta_c.get("source_origin") or "legacy")
+        if meta_c.get("created"):
+            n.setdefault("created", meta_c.get("created"))
+        if meta_c.get("updated"):
+            n.setdefault("updated", meta_c.get("updated"))
+        if n["id"] in attr_map:
+            n.update(attr_map[n["id"]])
+        n_low = str(n.get("name") or "").strip().casefold()
+        if n.get("note_path") and vault_store.is_isolated_path(str(n["note_path"])):
+            n["note_path"] = None
+        if n.get("note_path") and str(n["note_path"]).casefold() not in note_by_path_ci:
+            n["note_path"] = None
+
+        linked_list = list(cn_by_cid.get(n["id"]) or [])
+        if n.get("note_path"):
+            p_ci = str(n["note_path"]).casefold()
+            if p_ci in note_by_path_ci and not any(x["path"].casefold() == p_ci for x in linked_list):
+                nt_m = note_by_path_ci[p_ci]
+                linked_list.insert(0, {"path": nt_m["path"], "title": nt_m["title"], "mtime": nt_m["mtime"], "tag_name": n.get("name") or "", "tags": nt_m["tags"]})
+        elif linked_list:
+            n["note_path"] = linked_list[0]["path"]
+
+        n["linked_notes"] = linked_list
+        n["note_count"] = len(linked_list)
+        n["linked_lessons"] = list(lessons_by_tag_ci.get(n_low) or [])
+        if linked_list:
+            n["source_kind"] = "note"
+            n["note_mtime"] = max(x["mtime"] for x in linked_list)
+            merged_tags = list(dict.fromkeys(tg for x in linked_list for tg in (x.get("tags") or [])))
+            n["tags"] = merged_tags
+            p0_ci = linked_list[0]["path"].casefold()
+            if p0_ci in note_by_path_ci:
+                n["headings"] = note_by_path_ci[p0_ci]["headings"]
+            for ln_item in linked_list:
+                path_to_node_ids.setdefault(ln_item["path"].casefold(), []).append(n["id"])
+        elif n_low in note_titles:
+            n["note_path"] = note_titles[n_low]
+            n["source_kind"] = "note"
+            p_ci = str(n["note_path"]).casefold()
+            if p_ci in note_by_path_ci:
+                nt_m = note_by_path_ci[p_ci]
+                n["linked_notes"] = [{"path": nt_m["path"], "title": nt_m["title"], "mtime": nt_m["mtime"], "tag_name": n.get("name") or "", "tags": nt_m["tags"]}]
+                n["note_count"] = 1
+                n["note_mtime"] = nt_m["mtime"]
+                n["tags"] = nt_m["tags"]
+                n["headings"] = nt_m["headings"]
+                path_to_node_ids.setdefault(p_ci, []).append(n["id"])
+        elif n_low in kb_titles or str(n.get("source_origin") or "") == "kb_catalog":
+            n["source_kind"] = "kb"
+        else:
+            n["source_kind"] = None
+
+    if include_untagged_notes:
+        existing_ids = {n["id"] for n in nodes}
+        for nt in active_notes:
+            p_ci = nt["path"].casefold()
+            if p_ci in path_to_node_ids:
+                continue
+            nid = note_node_id(nt["path"])
+            if nid in existing_ids:
+                path_to_node_ids.setdefault(p_ci, []).append(nid)
+                continue
+            folder = nt["path"].rsplit("/", 1)[0] if "/" in nt["path"] else "我的笔记"
+            st = nt["status"] if nt["status"] in ("mastered", "learning", "review") else "learning"
+            mastery_val = nt["mastery"] if nt["mastery"] > 0 else (0.9 if st == "mastered" else 0.6 if st == "review" else 0.3)
+            nodes.append({
+                "id": nid,
+                "name": nt["title"],
+                "subject": folder,
+                "kind": "note",
+                "summary": f"笔记文件：{nt['path']}",
+                "aliases": [],
+                "status": st,
+                "mastery": mastery_val,
+                "importance": 0.65,
+                "note_path": nt["path"],
+                "note_mtime": nt["mtime"],
+                "tags": nt["tags"],
+                "headings": nt["headings"],
+                "linked_notes": [{"path": nt["path"], "title": nt["title"], "mtime": nt["mtime"], "tag_name": "", "tags": nt["tags"]}],
+                "note_count": 1,
+                "source_kind": "note",
+            })
+            existing_ids.add(nid)
+            path_to_node_ids.setdefault(p_ci, []).append(nid)
+
+    existing_pair_types: dict[tuple[str, str], dict] = {}
+    for l in links:
+        existing_pair_types[(l["src"], l["dst"])] = l
+    nl_rows = db.q(
+        "SELECT rowid AS ord, src, dst_path, target, anchor FROM note_links "
+        "WHERE dst_path IS NOT NULL AND dst_path != '' ORDER BY src ASC, rowid ASC"
+    )
+    per_src_order: dict[str, int] = {}
+    for row in nl_rows:
+        src_p = str(row.get("src") or "").casefold()
+        dst_p = str(row.get("dst_path") or "").casefold()
+        if not src_p or not dst_p or src_p == dst_p:
+            continue
+        src_ids = list(dict.fromkeys(path_to_node_ids.get(src_p) or []))
+        dst_ids = list(dict.fromkeys(path_to_node_ids.get(dst_p) or []))
+        if not src_ids or not dst_ids:
+            continue
+        dst_set = set(dst_ids)
+        src_set = set(src_ids)
+        src_only = [cid for cid in src_ids if cid not in dst_set]
+        dst_only = [cid for cid in dst_ids if cid not in src_set]
+        src_id = src_only[0] if src_only else src_ids[0]
+        dst_candidates = [cid for cid in (dst_only or dst_ids) if cid != src_id]
+        if not dst_candidates:
+            continue
+        dst_id = dst_candidates[0]
+        ord_idx = per_src_order.get(src_id, 0)
+        per_src_order[src_id] = ord_idx + 1
+        anchor_txt = str(row.get("anchor") or "").strip()
+        pair = (src_id, dst_id)
+        if pair in existing_pair_types:
+            existing_pair_types[pair]["has_note_link"] = True
+            existing_pair_types[pair].setdefault("order_idx", ord_idx)
+            if anchor_txt and not existing_pair_types[pair].get("anchor"):
+                existing_pair_types[pair]["anchor"] = anchor_txt
+            continue
+        target_disp = f"{row.get('target') or ''}{('#' + anchor_txt) if anchor_txt else ''}"
+        link_obj = {
+            "id": f"nlink_{src_id}_{dst_id}",
+            "src": src_id,
+            "dst": dst_id,
+            "type": "note_link",
+            "reason": f"笔记索引引用 [[{target_disp}]]",
+            "anchor": anchor_txt or None,
+            "confirmed": True,
+            "origin": "note",
+            "confidence": 1.0,
+            "order_idx": ord_idx,
+            "has_note_link": True,
+        }
+        links.append(link_obj)
+        existing_pair_types[pair] = link_obj
+
+    for nt in active_notes:
+        cids = list(dict.fromkeys(path_to_node_ids.get(nt["path"].casefold()) or []))
+        if len(cids) < 2 or len(cids) > 8:
+            continue
+        for i in range(len(cids)):
+            for j in range(i + 1, len(cids)):
+                a_id, b_id = cids[i], cids[j]
+                if (a_id, b_id) in existing_pair_types or (b_id, a_id) in existing_pair_types:
+                    continue
+                tlink = {
+                    "id": f"tlink_{a_id}_{b_id}",
+                    "src": a_id,
+                    "dst": b_id,
+                    "type": "relates",
+                    "reason": f"共现于笔记《{nt['title']}》",
+                    "tag": nt["title"],
+                    "confirmed": True,
+                    "origin": "tag_cooccur",
+                    "confidence": 0.84,
+                }
+                links.append(tlink)
+                existing_pair_types[(a_id, b_id)] = tlink
+
+    # 计算中间分支 Tag（part 父节点 / tag_group）的结构活跃性，避免多段层级标签中间节点被“隐藏未学”误杀
+    part_parents: dict[str, list[str]] = defaultdict(list)
+    part_has_children: set[str] = set()
+    for l in links:
+        if l.get("type") == "part" and l.get("src") and l.get("dst"):
+            part_parents[l["src"]].append(l["dst"])
+            part_has_children.add(l["dst"])
+    direct_active_cids: set[str] = {
+        n["id"]
+        for n in nodes
+        if n.get("kind") == "note"
+        or n.get("source_kind") == "note"
+        or bool(n.get("note_path"))
+        or int(n.get("note_count") or 0) > 0
+        or n.get("status") in ("learning", "review", "mastered")
+        or float(n.get("mastery") or 0.0) > 0.0
+    }
+    ancestor_of_active: set[str] = set()
+    bfs_q = deque(direct_active_cids)
+    while bfs_q:
+        cur = bfs_q.popleft()
+        for parent_id in part_parents.get(cur, ()):
+            if parent_id not in ancestor_of_active:
+                ancestor_of_active.add(parent_id)
+                bfs_q.append(parent_id)
+    concept_subject_by_id: dict[str, str] = {}
+    for n in nodes:
+        n["is_tag_branch"] = bool(str(n.get("source_origin") or "") == "tag_group" or n["id"] in part_has_children)
+        n["has_active_descendant"] = bool(n["id"] in ancestor_of_active)
+        if n.get("subject"):
+            concept_subject_by_id[n["id"]] = str(n["subject"])
+
+    # 构建三级拓扑与 Obsidian 笔记视图所需的全部可见笔记叶节点、笔记双链与未创建双链占位
+    note_nodes: list[dict] = []
+    note_subject_by_path_ci: dict[str, str] = {}
+    for nt in active_notes:
+        p_ci = nt["path"].casefold()
+        bound_cids = [
+            cid for cid in dict.fromkeys(path_to_node_ids.get(p_ci) or [])
+            if not str(cid).startswith("note_")
+        ]
+        folder = nt["path"].rsplit("/", 1)[0] if "/" in nt["path"] else ""
+        top_folder = nt["path"].split("/", 1)[0] if "/" in nt["path"] else ""
+        subj = nt["fm_subject"]
+        if not subj and bound_cids:
+            for cid in bound_cids:
+                cs = concept_subject_by_id.get(cid)
+                if cs and cs not in _GRAPH_NON_SUBJECT_FOLDERS:
+                    subj = cs
+                    break
+            if not subj:
+                subj = concept_subject_by_id.get(bound_cids[0], "")
+        if not subj and top_folder and top_folder not in _GRAPH_NON_SUBJECT_FOLDERS:
+            subj = top_folder
+        if not subj:
+            subj = "未分类"
+        note_subject_by_path_ci[p_ci] = subj
+        st = nt["status"] if nt["status"] in ("new", "learning", "review", "mastered") else "learning"
+        m_val = float(nt["mastery"] or 0.0)
+        note_nodes.append({
+            "id": note_node_id(nt["path"]),
+            "path": nt["path"],
+            "title": nt["title"],
+            "folder": folder,
+            "subject": subj,
+            "status": st,
+            "mastery": m_val,
+            "mtime": nt["mtime"],
+            "updated": nt["updated"],
+            "tags": nt["tags"],
+            "headings": nt["headings"],
+            "concept_ids": bound_cids,
+            "has_knowledge_tags": bool(bound_cids),
+        })
+
+    all_nl_rows = db.q(
+        "SELECT rowid AS ord, src, dst_path, target, kind, anchor, alias FROM note_links ORDER BY src ASC, rowid ASC"
+    )
+    note_link_edges: list[dict] = []
+    unresolved_by_id: dict[str, dict] = {}
+    seen_note_pairs: set[tuple[str, str]] = set()
+    per_note_ord: dict[str, int] = {}
+    for row in all_nl_rows:
+        src_p = str(row.get("src") or "").casefold()
+        if not src_p or src_p not in note_by_path_ci:
+            continue
+        src_nt = note_by_path_ci[src_p]
+        src_nid = note_node_id(src_nt["path"])
+        dst_p = str(row.get("dst_path") or "").casefold()
+        target_raw = str(row.get("target") or "").strip()
+        kind = str(row.get("kind") or "link").strip() or "link"
+        anchor_txt = str(row.get("anchor") or "").strip()
+        if dst_p:
+            if dst_p == src_p or dst_p not in note_by_path_ci:
+                continue
+            dst_nt = note_by_path_ci[dst_p]
+            dst_nid = note_node_id(dst_nt["path"])
+            pair = (src_nid, dst_nid)
+            if pair in seen_note_pairs:
+                continue
+            seen_note_pairs.add(pair)
+            ord_i = per_note_ord.get(src_nid, 0)
+            per_note_ord[src_nid] = ord_i + 1
+            note_link_edges.append({
+                "id": f"nnlink_{src_nid}_{dst_nid}",
+                "src": src_nid,
+                "dst": dst_nid,
+                "target": target_raw or dst_nt["title"],
+                "anchor": anchor_txt or None,
+                "kind": kind,
+                "unresolved": False,
+                "order_idx": ord_i,
+            })
+            continue
+
+        # 未创建双链虚线占位节点（严格排除附件嵌入、路径穿越与私密目录标题）
+        if kind == "embed" or not target_raw:
+            continue
+        if target_raw.casefold().endswith(_GRAPH_NON_NOTE_EXTS):
+            continue
+        clean_t = target_raw.replace("\\", "/").strip()
+        if (
+            clean_t.startswith((".", "/", "~"))
+            or any(seg in ("..", "") or seg.startswith(".") for seg in clean_t.split("/"))
+            or vault_store.is_isolated_path(clean_t)
+            or vault_store.is_isolated_path(clean_t + ".md")
+        ):
+            continue
+        disp_name = clean_t.rsplit("/", 1)[-1].removesuffix(".md").strip()
+        if not disp_name or len(disp_name) > 120 or disp_name.casefold() in isolated_titles_ci:
+            continue
+        folder_hint = clean_t.rsplit("/", 1)[0].strip() if "/" in clean_t else ""
+        top_hint = folder_hint.split("/", 1)[0] if folder_hint else ""
+        g_subj = (
+            top_hint
+            if (top_hint and top_hint not in _GRAPH_NON_SUBJECT_FOLDERS)
+            else note_subject_by_path_ci.get(src_p, "未分类")
+        )
+        gid = ghost_node_id(disp_name)
+        g_entry = unresolved_by_id.get(gid)
+        if g_entry is None:
+            g_entry = {
+                "id": gid,
+                "name": disp_name,
+                "target": clean_t,
+                "folder_hint": folder_hint,
+                "subject": g_subj,
+                "ref_count": 0,
+                "referenced_by": [],
+                "mtime": src_nt["mtime"],
+            }
+            unresolved_by_id[gid] = g_entry
+        if src_nid not in g_entry["referenced_by"]:
+            g_entry["referenced_by"].append(src_nid)
+            g_entry["ref_count"] = len(g_entry["referenced_by"])
+        if src_nt["mtime"] and (not g_entry["mtime"] or src_nt["mtime"] < g_entry["mtime"]):
+            g_entry["mtime"] = src_nt["mtime"]
+        pair = (src_nid, gid)
+        if pair not in seen_note_pairs:
+            seen_note_pairs.add(pair)
+            ord_i = per_note_ord.get(src_nid, 0)
+            per_note_ord[src_nid] = ord_i + 1
+            note_link_edges.append({
+                "id": f"nnlink_{src_nid}_{gid}",
+                "src": src_nid,
+                "dst": gid,
+                "target": target_raw,
+                "anchor": anchor_txt or None,
+                "kind": kind,
+                "unresolved": True,
+                "order_idx": ord_i,
+            })
+
+    data["nodes"] = nodes
+    data["links"] = links
+    data["note_nodes"] = note_nodes
+    data["note_links"] = note_link_edges
+    data["unresolved_links"] = sorted(
+        unresolved_by_id.values(),
+        key=lambda x: (-int(x.get("ref_count") or 0), str(x.get("name") or "")),
+    )
+    return data
+
+
+def confusable_pairs(limit: int = 6) -> dict:
+    """识别图谱中易混概念对（similar/contrast 连边或同学科低掌握度相近概念），供成对辨析复习。"""
+    concepts = [c for c in list_concepts() if c.get("kind") != "idea"]
+    by_id = {c["id"]: c for c in concepts}
+    links = list_links()
+    pairs: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for lk in links:
+        if lk.get("type") in ("similar", "contrast"):
+            a = by_id.get(lk["src"])
+            b = by_id.get(lk["dst"])
+            if not a or not b or a["id"] == b["id"]:
+                continue
+            key = tuple(sorted((a["id"], b["id"])))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            pairs.append({
+                "id": f"cp_{a['id'][:6]}_{b['id'][:6]}",
+                "a": a,
+                "b": b,
+                "edge_type": lk.get("type"),
+                "reason": lk.get("reason") or ("概念相似，容易混淆边界条件" if lk.get("type") == "similar" else "核心对比概念，适合成对辨析"),
+                "experimental": True,
+            })
+
+    by_subj: dict[str, list[dict]] = {}
+    for c in concepts:
+        by_subj.setdefault(c.get("subject") or "综合", []).append(c)
+    for subj, arr in by_subj.items():
+        if len(pairs) >= limit:
             break
-    return cands
+        arr.sort(key=lambda x: float(x.get("mastery") or 0))
+        for i in range(0, len(arr) - 1, 2):
+            if len(pairs) >= limit:
+                break
+            a, b = arr[i], arr[i + 1]
+            key = tuple(sorted((a["id"], b["id"])))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            pairs.append({
+                "id": f"cp_{a['id'][:6]}_{b['id'][:6]}",
+                "a": a,
+                "b": b,
+                "edge_type": "subject_pair",
+                "reason": f"同属「{subj}」且均待巩固，建议对比两者定义、适用前提与典型差异",
+                "experimental": True,
+            })
+
+    return {"experimental": True, "pairs": pairs[:limit]}
 
 
-def export_graph() -> dict:
-    """导出整个知识网（供前端可视化，保持经典 8 字段契约；扩展属性由 api/graph.py 补充）。"""
+def export_graph(*, enriched: bool = False, include_untagged_notes: bool = False) -> dict:
+    """导出整个知识网：默认返回经典 8 字段结构；enriched=True 返回完整富图谱视图（含多笔记/网课/双轨归因/双链与共现边）。"""
     nodes = []
     subj: dict[str, list[float]] = defaultdict(list)
     for c in list_concepts():
-        nodes.append({k: c.get(k) for k in ("id", "name", "subject", "kind", "status", "mastery",
-                                            "importance", "summary")})
-        subj[c["subject"] or "未分类"].append(c["mastery"])
+        raw_s = c.get("subject")
+        if c.get("kind") == "idea" and not raw_s:
+            norm_s = None
+        else:
+            norm_s = subjects.normalize_subject(raw_s, c.get("name") or "", note_path=str(c.get("note_path") or "")) or raw_s
+        node = {k: c.get(k) for k in ("id", "name", "subject", "kind", "status", "mastery",
+                                      "importance", "summary")}
+        node["subject"] = norm_s
+        nodes.append(node)
+        subj[norm_s or "未分类"].append(c["mastery"])
     links = [{k: l[k] for k in ("id", "src", "dst", "type", "confirmed", "reason")} for l in list_links()]
-    subjects = [{"name": s, "count": len(ms), "mastery": round(sum(ms) / len(ms), 3) if ms else 0.0}
-                for s, ms in sorted(subj.items(), key=lambda x: (-len(x[1]), x[0]))]
-    return {"nodes": nodes, "links": links, "subjects": subjects}
+    subjects_out = [{"name": s, "count": len(ms), "mastery": round(sum(ms) / len(ms), 3) if ms else 0.0}
+                    for s, ms in sorted(subj.items(), key=lambda x: (-len(x[1]), x[0]))]
+    data = {"nodes": nodes, "links": links, "subjects": subjects_out}
+    if enriched:
+        return _enrich_graph_export(data, include_untagged_notes=include_untagged_notes)
+    return data
 
 
 __all__ = [
-    "LINK_TYPES", "STATUSES", "LINK_LABELS", "TYPE_WEIGHTS",
+    "LINK_TYPES", "STATUSES", "LINK_LABELS", "TYPE_WEIGHTS", "BEHAVIOR_EVENT_TYPES",
     "get_concept", "find_concept", "list_concepts", "upsert_concept", "update_concept", "delete_concept",
-    "merge_concepts", "add_link", "confirm_link", "list_links", "invalidate_link", "neighbors", "ppr",
-    "subgraph", "serialize_compact", "learning_path", "zpd", "communities", "insights", "export_graph",
+    "merge_concepts", "add_link", "would_create_prereq_cycle", "confirm_link", "list_links", "invalidate_link",
+    "neighbors", "ppr", "subgraph", "serialize_compact", "learning_path", "zpd", "communities", "insights",
+    "export_graph", "confusable_pairs", "note_node_id", "ghost_node_id", "record_concept_event", "record_event_by_name",
+    "recompute_concept_mastery", "compute_mastery_requirements", "batch_mastery_attribution",
     "set_mastery", "ensure_embeddings", "recompute_importance", "get_link", "delete_link", "link_history",
     "bind_concept_note", "unbind_concept_note", "get_concept_notes", "get_note_concepts",
     "has_independent_learning_assets", "list_tag_registry",

@@ -1,7 +1,7 @@
 /* 工坊子模块：模型服务与按任务路由面板（第三方供应商 / 自定义接口 / 移动端直连 / 模型发现 / 路由分工） */
 import { api, isMobileUnconfigured, isLoopbackUrl } from './api.js?v=84';
 import { formatApiError, getUiLang } from './i18n.js?v=84';
-import { esc, toast, openModal, openPopover, enhanceSelects, pushOverlayLayer } from './ui.js?v=84';
+import { esc, toast, openModal, openPopover, enhanceSelects, pushOverlayLayer, composeControllerMethods } from './ui.js?v=84';
 import { DIRECT_PROVIDER_PRESETS, findDirectProviderPreset, listDirectModels, listDirectProviders, getDirectProvider, saveDirectProvider, deleteDirectProvider, makeProviderModelEntryId, inferModelContextWindow, fetchProviderAvailableModels, getActiveDirectModel, setActiveDirectModelId, testDirectModelConnection } from './mobile_direct_llm.js?v=84';
 import { syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
 
@@ -390,7 +390,7 @@ class _StudioModelsPanel {
     return `<span class="chip" data-health-badge="auth_invalid" style="border-color:var(--err);color:var(--err);background:color-mix(in srgb, var(--err) 12%, transparent)">△ ${esc(codeTxt)} 密钥失效</span>`;
    }
    if (h.ok === true) {
-    return `<span class="chip ok" data-health-badge="healthy">✓ 正常${h.latency_ms != null ? ` · ${h.latency_ms}ms` : ''}</span>`;
+    return `<span class="chip ok" data-health-badge="healthy">正常${h.latency_ms != null ? ` · ${h.latency_ms}ms` : ''}</span>`;
    }
    if (h.status === 'blocked_airgapped') {
     return `<span class="chip warn" data-health-badge="blocked_airgapped">纯断网已拦截</span>`;
@@ -409,7 +409,7 @@ class _StudioModelsPanel {
      }
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-     ${!isMobileUnconfigured() ? `<button type="button" class="btn sm" id="btnHealthCheckAllModels" title="并发探测全部已配置云端账号，精准识别 401/403 失效密钥（默认不唤醒本地 Ollama）">一键验活全部账号</button>` : ''}
+     ${!isMobileUnconfigured() ? `<button type="button" class="btn sm" id="btnHealthCheckAllModels" title="并发探测全部已配置云端账号，精准识别 401/403 失效密钥（默认不唤醒本地模型服务）">一键验活全部账号</button>` : ''}
      <button type="button" class="btn sm" id="btnOpenCustomApiModal">自定义接口${customProviders.length ? ` (${customProviders.length})` : ''}</button>
      <button type="button" class="btn sm primary" id="btnOpenThirdPartyModal">+ 接入主流平台</button>
     </div>
@@ -419,10 +419,10 @@ class _StudioModelsPanel {
     isDemoModeModels
      ? `<div class="card" id="kwModelsDemoBanner" style="margin-bottom:12px;padding:12px 14px;border-color:var(--warn);background:color-mix(in srgb, var(--warn) 8%, var(--bg-elev));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
          <div style="min-width:0;flex:1 1 240px">
-          <div style="font-size:13.5px;font-weight:600;color:var(--ink)">◇ 当前处于离线演示模式（未配置云端 API 密钥 · 全站零报错体验）</div>
-          <div class="tiny" style="margin-top:3px">推荐先接入阿里云百炼 Token Plan / 千问 / 智谱 Coding Plan 等包月套餐，或 DeepSeek / OpenAI / Claude 按量接口。</div>
+          <div style="font-size:13.5px;font-weight:600;color:var(--ink)">当前处于离线演示模式（未配置云端 API 密钥，可无报错体验）</div>
+          <div class="tiny" style="margin-top:3px">推荐先接入阿里云百炼 Token Plan、千问、智谱 Coding Plan 等包月套餐，或 DeepSeek、OpenAI、Claude 按量接口。</div>
          </div>
-         <button type="button" class="btn sm primary" id="btnDemoBannerConnect">+ 立即接入云端 / 套餐</button>
+         <button type="button" class="btn sm primary" id="btnDemoBannerConnect">+ 立即接入云端或套餐</button>
         </div>`
      : ''
    }
@@ -485,8 +485,8 @@ class _StudioModelsPanel {
          </div>
          <div class="row-between" style="gap:10px;padding-top:6px;border-top:1px solid var(--line)">
           <div style="min-width:0;flex:1">
-           <div style="font-size:13px;font-weight:600;color:var(--ink)">允许连接本机 / 局域网 Ollama 模型服务</div>
-           <div class="tiny" style="margin-top:2px">默认遵循 Fail-Closed 安全策略拦截回环与内网发现地址；且<strong>后台本地模型绝对禁用锁</strong>始终生效——未显式将任务路由到本地模型时，后台记忆/知识库/标题/推荐严禁私自唤醒本机 Ollama。</div>
+           <div style="font-size:13px;font-weight:600;color:var(--ink)">允许连接本机或局域网本地模型服务</div>
+           <div class="tiny" style="margin-top:2px">默认拦截未授权的本机与局域网模型端口（兼容 Ollama / LM Studio / llama.cpp / vLLM / SGLang 及自定义 OpenAI 兼容服务）；且<strong>后台任务不调用本地模型</strong>始终生效——未主动将任务路由到本地模型时，后台记忆、知识库、标题与推荐绝不私自唤醒任何本地推理服务。</div>
           </div>
           <label class="switch" title="允许本机与局域网模型服务访问">
            <input type="checkbox" id="chkAllowLanOllama" ${allowLanOllama ? 'checked' : ''}>
@@ -498,19 +498,19 @@ class _StudioModelsPanel {
         <div class="card" id="kwDualTrackBudgetCard" style="margin-bottom:12px;padding:13px 15px;display:grid;gap:12px">
          <div class="row-between" style="flex-wrap:wrap;gap:8px">
           <div>
-           <b style="font-size:14px">预算双轨闸门与可编辑参考价目表</b>
+           <b style="font-size:14px">每日预算上限与可编辑参考价目表</b>
            <div class="tiny" style="margin-top:2px">逻辑日 <b>${esc(budgetSt.logical_date || '')}</b> · 遵循全局切日时间 <b>${String(Number(budgetSt.rollover_hour ?? 0)).padStart(2, '0')}:00</b> 自动清零重算</div>
           </div>
-          <span class="chip ok" id="kwBgLocalLockChip">✓ 后台本地模型禁用锁：生效中</span>
+          <span class="chip ok" id="kwBgLocalLockChip">后台不调用本地模型：已开启</span>
          </div>
 
          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(250px, 1fr));gap:12px">
           <div id="kwBudgetTrackSub" style="padding:11px 12px;border-radius:11px;background:var(--bg-subtle);border:1px solid ${subSt.exceeded ? 'var(--err)' : 'var(--line)'};display:grid;gap:8px">
            <div class="row-between" style="gap:6px;flex-wrap:wrap">
-            <b style="font-size:13px">包月 / 套餐 / 免费配额轨</b>
-            <span class="chip ${subSt.exceeded ? 'warn' : 'ok'}" id="kwSubBudgetBadge">${subSt.exceeded ? '△ 已达配额上限（熔断）' : '✓ 配额正常'}</span>
+            <b style="font-size:13px">包月、套餐与免费配额轨</b>
+            <span class="chip ${subSt.exceeded ? 'warn' : 'ok'}" id="kwSubBudgetBadge">${subSt.exceeded ? '已达配额上限（已暂停）' : '配额正常'}</span>
            </div>
-           <div class="tiny">面向 Token Plan / Coding Plan 与免费模型，仅统计次数与 Token 进度，不展示虚构美元账单。</div>
+           <div class="tiny">面向 Token Plan、Coding Plan 与免费模型，仅统计次数与 Token 进度，不展示虚构美元账单。</div>
            <div>
             <div class="row-between tiny">
              <span>今日调用次数</span>
@@ -543,10 +543,10 @@ class _StudioModelsPanel {
 
           <div id="kwBudgetTrackPayg" style="padding:11px 12px;border-radius:11px;background:var(--bg-subtle);border:1px solid ${paygSt.exceeded ? 'var(--err)' : 'var(--line)'};display:grid;gap:8px">
            <div class="row-between" style="gap:6px;flex-wrap:wrap">
-            <b style="font-size:13px">按量计费参考红线轨 (USD)</b>
-            <span class="chip ${paygSt.exceeded ? 'warn' : 'ok'}" id="kwPaygBudgetBadge">${paygSt.exceeded ? '△ 已跨金额红线（熔断）' : '✓ 预算正常'}</span>
+            <b style="font-size:13px">按量计费参考预算轨 (USD)</b>
+            <span class="chip ${paygSt.exceeded ? 'warn' : 'ok'}" id="kwPaygBudgetBadge">${paygSt.exceeded ? '已达今日金额上限（已暂停）' : '预算正常'}</span>
            </div>
-           <div class="tiny">按下方可编辑参考单价汇总主对话与后台辅助（摘要 / 记忆 / 嵌入 / 重排）。</div>
+           <div class="tiny">按下方可编辑参考单价汇总主对话与后台辅助任务（摘要、记忆、嵌入与重排）。</div>
            <div>
             <div class="row-between tiny">
              <span>今日参考估算</span>
@@ -574,7 +574,7 @@ class _StudioModelsPanel {
 
          <details id="kwRefPriceDetails" style="border-top:1px solid var(--line);padding-top:8px">
           <summary class="tiny" style="cursor:pointer;font-weight:600;color:var(--ink)">可编辑参考价目表（USD / 1M Tokens · 点击展开自定义按量模型单价）</summary>
-          <div id="kwRefPriceTableWrap" style="margin-top:8px;display:grid;gap:6px;overflow-x:auto">
+          <div id="kwRefPriceTableWrap" data-edge-fade="x" style="margin-top:8px;display:grid;gap:6px;overflow-x:auto">
            <table class="kw-table" style="font-size:12px">
             <thead>
              <tr>
@@ -657,12 +657,12 @@ class _StudioModelsPanel {
                      prUsable ? `data-set-direct-default="${esc(entryId)}" data-direct-model-label="${esc(pm.id)}"` : `data-edit-direct-prov="${esc(pr.id)}" data-edit-direct-custom="${pr.isCustom ? '1' : '0'}"`
                     } title="${prUsable ? (isDef ? '当前手机直连默认模型' : '点击设为手机直连默认模型') : '请先点配置填入 API 密钥'}">
                      <span class="mono kw-break-anywhere">${esc(pm.id)}</span>
-                     <span class="kw-mpill-tag">${isDef ? '默认 ✓' : prUsable ? '设为默认' : '需填密钥'}</span>
+                     <span class="kw-mpill-tag">${isDef ? '当前默认' : prUsable ? '设为默认' : '需填密钥'}</span>
                     </button>`;
                    })
                    .join('')}
                  </div>`
-               : `<div class="tiny" style="color:var(--ink-3)">尚未勾选具体模型，点「查找模型」或「+ 新增 / 配置」即可添加。</div>`
+               : `<div class="tiny" style="color:var(--ink-3)">尚未勾选具体模型，点“查找模型”或“+ 新增与配置”即可添加。</div>`
              }
             </div>`;
            })
@@ -920,7 +920,7 @@ class _StudioModelsPanel {
     await api.put('/api/system/preferences', { privacy: patch });
     allowLanOllama = nextVal;
     if (!nextVal) allowLanServices = false;
-    toast(nextVal ? '已开启本机 / 局域网模型服务放行' : '已关闭局域网模型服务放行（恢复 Fail-Closed 拦截）', '✓');
+    toast(nextVal ? '已开启本机与局域网模型服务放行' : '已关闭局域网模型服务放行（恢复默认拦截）', '✓');
    } catch (err) {
     chk.checked = !nextVal;
     toast(err?.message || '更新局域网模型服务开关失败', '✕');
@@ -1305,7 +1305,7 @@ class _StudioModelsPanel {
       <div class="m-form-section">
        <div class="grid-2" style="gap:12px">
         <div class="m-field">
-         <label id="mKeyLabel">接口密钥 API Key（安全加密存储，${existing?.has_key || prefillGrp?.models?.some((x) => x.has_key) ? '留空自动复用已保存密钥' : '本机 Ollama 可留空'}）</label>
+         <label id="mKeyLabel">接口密钥 API Key（安全加密存储，${existing?.has_key || prefillGrp?.models?.some((x) => x.has_key) ? '留空自动复用已保存密钥' : '本机或免鉴权本地模型服务可留空'}）</label>
          <div style="display:flex;gap:6px">
           <input class="input mono" type="password" id="mKey" style="flex:1" placeholder="${existing?.has_key || prefillGrp?.models?.some((x) => x.has_key) ? '已保存同 API 密钥（留空自动复用，输入可覆盖）' : '粘贴你的 API Key'}">
           <button type="button" class="btn ghost" id="btnToggleKeyVis" style="height:38px;padding:0 10px" title="显示或隐藏输入的密钥">显/隐</button>
@@ -1354,9 +1354,15 @@ class _StudioModelsPanel {
      mRoot.querySelector('#btnToggleKeyVis')?.addEventListener('click', () => {
       if (keyInp) keyInp.type = keyInp.type === 'password' ? 'text' : 'password';
      });
+     const ctxInp = mRoot.querySelector('#mCtx');
+     let ctxManuallyEdited = false;
+     ctxInp?.addEventListener('input', () => {
+      ctxManuallyEdited = true;
+     });
      mRoot.querySelector('#mModel')?.addEventListener('input', (ev) => {
-      const ctxEl = mRoot.querySelector('#mCtx');
-      if (ctxEl && !existing) ctxEl.value = String(inferModelContextWindow(ev.target.value, 128000));
+      if (ctxInp && !existing && !ctxManuallyEdited) {
+       ctxInp.value = String(inferModelContextWindow(ev.target.value, 128000));
+      }
      });
      mRoot.querySelectorAll('#mExistingGroupGrid [data-gkey]').forEach((pill) => {
       pill.onclick = () => {
@@ -2011,7 +2017,7 @@ class _StudioModelsPanel {
           <b>${isMobView ? '常见大模型平台' : '第三方模型提供商'}</b>
           <span class="chip ${curMode === 'third_party' ? 'accent' : ''}">${DIRECT_PROVIDER_PRESETS.length} 家可选</span>
          </div>
-         <div class="tiny" style="margin-top:2px;text-align:left">千问 / 百炼 / DeepSeek / OpenAI / Claude / Gemini / 本地 Ollama</div>
+         <div class="tiny" style="margin-top:2px;text-align:left">千问 / 百炼 / DeepSeek / OpenAI / Claude / Gemini / 本地模型服务</div>
         </button>
         <button type="button" role="tab" aria-selected="${curMode === 'custom'}" class="kw-prov-mode-btn ${curMode === 'custom' ? 'is-active' : ''}" data-switch-prov-mode="custom">
          <div class="row-between" style="width:100%;gap:6px">
@@ -2064,11 +2070,14 @@ class _StudioModelsPanel {
             ${
              mIsLocal
               ? `<div class="kw-llm-field" style="padding:10px 12px;border-radius:12px;background:var(--bg-subtle)">
-                  <label class="kw-llm-lbl" for="tpLocalPort">${isMobView ? '本机端侧服务端口（SmolChat / llama.cpp / Ollama，免 API 密钥）' : '这台电脑本地模型服务端口（Ollama / llama.cpp / LM Studio，免 API 密钥）'}</label>
+                  <label class="kw-llm-lbl" for="tpLocalPort">${isMobView ? '本机端侧模型服务端口（兼容 llama.cpp / SmolChat / Ollama，免 API 密钥）' : '本机本地模型服务端口（兼容 Ollama / LM Studio / llama.cpp / vLLM / SGLang，免 API 密钥）'}</label>
                   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
                    <input class="input mono" type="number" id="tpLocalPort" min="1024" max="65535" value="${Number(rawSavedThird?.onDevicePort || mPreset.defaultPort || 8080)}" style="width:120px">
-                   <button type="button" class="chip" data-tp-port="8080" style="cursor:pointer">${isMobView ? 'llama.cpp / SmolChat 8080' : 'llama.cpp / 本地服务 8080'}</button>
                    <button type="button" class="chip" data-tp-port="11434" style="cursor:pointer">Ollama 11434</button>
+                   <button type="button" class="chip" data-tp-port="1234" style="cursor:pointer">LM Studio 1234</button>
+                   <button type="button" class="chip" data-tp-port="8080" style="cursor:pointer">${isMobView ? 'llama.cpp / SmolChat 8080' : 'llama.cpp 8080'}</button>
+                   <button type="button" class="chip" data-tp-port="8000" style="cursor:pointer">vLLM 8000</button>
+                   <button type="button" class="chip" data-tp-port="30000" style="cursor:pointer">SGLang 30000</button>
                   </div>
                  </div>`
               : `<div class="kw-llm-field">
@@ -2407,8 +2416,8 @@ class _StudioModelsPanel {
          const wTxt = (fetchRes?.error_code ? formatApiError(fetchRes, lang) : '') || fetchRes.warning || (isEn ? 'Could not discover models — check API key or endpoint' : '未能探测到可用模型，请核对密钥或接口地址');
          outEl.textContent = fetchRes.ok
           ? isEn
-            ? `✓ Connected — discovered ${fetchRes.models.length} model(s)`
-            : `✓ 密钥与接口连通正常，实时查找到 ${fetchRes.models.length} 个可用模型`
+            ? `Connected — discovered ${fetchRes.models.length} model(s)`
+            : `密钥与接口连通正常，实时查找到 ${fetchRes.models.length} 个可用模型`
           : wTxt;
         }
         return;
@@ -2431,8 +2440,8 @@ class _StudioModelsPanel {
           const srErr = (sr?.error_code ? formatApiError(sr, lang) : '') || sr.error || (isEn ? 'Check key, URL, or model ID' : '请检查密钥、地址或模型 ID');
           outEl.textContent = sr.ok
            ? isEn
-             ? `✓ ${probeMid} connected · ${sr.latency_ms} ms`
-             : `✓ ${probeMid} 连通正常 · 延迟 ${sr.latency_ms} ms`
+             ? `${probeMid} connected · ${sr.latency_ms} ms`
+             : `${probeMid} 连通正常 · 延迟 ${sr.latency_ms} ms`
            : isEn
              ? `Probe failed: ${srErr}`
              : `连接未通过：${srErr}`;
@@ -2457,7 +2466,7 @@ class _StudioModelsPanel {
        if (outEl) {
         outEl.style.color = res.ok ? 'var(--ok)' : 'var(--err)';
         outEl.textContent = res.ok
-         ? `✓ ${probeMid} 直连正常 · 首包延迟 ${res.latency_ms} ms`
+         ? `${probeMid} 直连正常 · 首包延迟 ${res.latency_ms} ms`
          : `连接未通过：${res.error || '请检查密钥、地址或模型 ID'}`;
        }
       };
@@ -2839,7 +2848,5 @@ class _StudioModelsPanel {
 }
 
 export function attachStudioModelsPanel(proto) {
- for (const key of Object.getOwnPropertyNames(_StudioModelsPanel.prototype)) {
-  if (key !== 'constructor') proto[key] = _StudioModelsPanel.prototype[key];
- }
+ composeControllerMethods(proto, _StudioModelsPanel, 'StudioModelsPanel');
 }

@@ -13,7 +13,7 @@ const LOCAL_PROJ_PREFIX = 'kw_local_project_cache_v2:';
 const TEACH_MODE_META = {
   co_build: {
     label: '边做边教',
-    desc: 'AI 先读项目源码，分小步修改代码并讲解每处设计原理与验证方式（每次改文件先出红绿差异卡审批，写盘自动留字节级撤回快照）',
+    desc: 'AI 先读项目源码，分小步修改代码并讲解每处设计原理与验证方式（每次改文件先出红绿差异卡审批，写盘自动留存修改前快照，支持一键撤回）',
   },
   explain_only: {
     label: '只看只教',
@@ -261,7 +261,7 @@ export async function openProjectWorkspaceModal({
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                   <span style="color:var(--accent);display:inline-flex">${ICONS.folder}</span>
                   <b style="font-size:14.5px">${proj ? esc(proj.name) : '本工程会话尚未绑定项目目录'}</b>
-                  <span class="chip">单会话物理隔离</span>
+                  <span class="chip">仅当前会话有效</span>
                   ${proj ? `<span class="chip accent">${esc(getTeachModeLabel(tmode))}</span>` : ''}
                   ${stack.map((s) => `<span class="chip">${esc(s)}</span>`).join('')}
                 </div>
@@ -270,10 +270,10 @@ export async function openProjectWorkspaceModal({
                     ? `${esc(proj.root_path)} · ${status.file_count ?? treeFiles.length} 个源码文件`
                     : isOfflineMob
                     ? '离线模式可先导入源码文件到本会话；连接本机后端后可直接绑定电脑上的真实项目目录。'
-                    : '此目录绑定仅对当前工程会话生效，绝不影响其他学习/刷题/精读会话。'
+                    : '此目录绑定仅对当前工程会话生效，绝不影响其他学习、刷题或精读会话。'
                 }</div>
                 <div class="tiny" style="margin-top:4px;color:var(--ink-3)">
-                  安全硬墙：.env / .env.* / secrets.json / *.pem / *.key / .git/** 永久只拒不读不改，不受审批档位影响。
+                  敏感文件保护：.env、.env.*、secrets.json、*.pem、*.key 与 .git/** 永久禁止读写，不受审批档位影响。
                 </div>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -384,7 +384,7 @@ export async function openProjectWorkspaceModal({
                             </div>
                            </div>
                            <pre class="kw-proj-code-pre"><code>${esc(previewFile.numbered || previewFile.content || '')}</code></pre>`
-                        : `<div class="tiny" style="padding:26px 12px;text-align:center;line-height:1.6">点击左侧任意源码文件即可预览带行号内容，或点击「@引用」将文件带入本会话输入框。</div>`
+                        : `<div class="tiny" style="padding:26px 12px;text-align:center;line-height:1.6">点击左侧任意源码文件即可预览带行号内容，或点击“@引用”将文件带入本会话输入框。</div>`
                     }
                   </div>
                  </div>`
@@ -459,7 +459,7 @@ export async function openProjectWorkspaceModal({
             }
             previewFile = null;
             await loadTree();
-            toast(`已导入到本会话「${projectName}」（${files.length} 个源码文件）`, '✓', 3200);
+            toast(`已导入到本会话“${projectName}”（${files.length} 个源码文件）`, '✓', 3200);
             await onChanged?.(status);
             render();
           } catch (e) {
@@ -504,7 +504,7 @@ export async function openProjectWorkspaceModal({
             } else {
               status = await api.put('/api/harness/project', { session_id: sessionId, teach_mode: nextMode });
             }
-            toast(`已切换为「${getTeachModeLabel(nextMode)}」模式`, '✓', 2000);
+            toast(`已切换为“${getTeachModeLabel(nextMode)}”模式`, '✓', 2000);
             await onChanged?.(status);
             render();
           } catch (e) {
@@ -661,7 +661,7 @@ export async function openProjectWorkspaceModal({
           const askFilePrompt =
             getUiLang() === 'en'
               ? `Please read project file \`${rel}\` along with its upstream/downstream call sites, and walk me through its core logic in Co-Build & Teach mode while highlighting potential risks or improvements.${extra}`
-              : `请先阅读项目文件 \`${rel}\`，结合它的上下游调用关系，用「边做边教」的方式带我梳理核心逻辑并指出可以优化或需要注意的地方。${extra}`;
+              : `请先阅读项目文件 \`${rel}\`，结合它的上下游调用关系，用“边做边教”的方式带我梳理核心逻辑并指出可以优化或需要注意的地方。${extra}`;
           onSendPrompt?.(askFilePrompt);
         });
       };

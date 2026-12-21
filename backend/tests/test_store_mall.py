@@ -268,9 +268,9 @@ def test_store_cross_pack_select_user_import_and_remote_indexes(client):
 def test_store_harness_search_tool_and_core_surface():
     import asyncio
 
-    # hybrid_bc 核心工具面仍严格保持 10 (< 12)，search_store_packs 作为冷门只读工具按需调用
+    # hybrid_bc 核心工具面仍严格保持 11 (< 12)，search_store_packs 作为冷门只读工具按需调用
     specs = protocol.build_protocol_tool_specs("hybrid_bc", mode="tutor")
-    assert len(specs) == 10
+    assert len(specs) == 11
     assert len(specs) < 12
     assert "search_store_packs" not in {s.name for s in specs}
 

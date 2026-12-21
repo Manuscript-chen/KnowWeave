@@ -893,10 +893,16 @@ namespace KnowWeaveInstaller
             }
 
             string envWarning = null;
-            if (cfg.SetupPythonEnv)
+            string bundledPy = Path.Combine(dir, @"runtime\python\python.exe");
+            if (File.Exists(bundledPy))
+            {
+                report(92, "已内置独立 Python 3.13 运行环境，跳过联网依赖配置…");
+            }
+            else if (cfg.SetupPythonEnv)
             {
                 string venvPy = Path.Combine(dir, @"backend\.venv\Scripts\python.exe");
-                string reqFile = Path.Combine(dir, @"backend\requirements.txt");
+                string reqRuntime = Path.Combine(dir, @"backend\requirements-runtime.txt");
+                string reqFile = File.Exists(reqRuntime) ? reqRuntime : Path.Combine(dir, @"backend\requirements.txt");
                 if (!File.Exists(venvPy))
                 {
                     string sysPy = FindSystemPython();
@@ -1129,6 +1135,268 @@ namespace KnowWeaveInstaller
         }
     }
 
+    internal static class NativeDpiAndChrome
+    {
+        private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWA_BORDER_COLOR = 34;
+        private const int DWMWA_CAPTION_COLOR = 35;
+        private const int DWMWA_TEXT_COLOR = 36;
+        private const int DWMWCP_ROUND = 2;
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("shcore.dll")]
+        private static extern int SetProcessDpiAwareness(int value);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForSystem();
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public static void EnablePerMonitorV2()
+        {
+            try
+            {
+                if (SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return;
+            }
+            catch { }
+            try
+            {
+                if (SetProcessDpiAwareness(2) == 0) return;
+            }
+            catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
+
+        public static float GetScale()
+        {
+            try
+            {
+                uint dpi = GetDpiForSystem();
+                if (dpi >= 96 && dpi <= 480) return dpi / 96f;
+            }
+            catch { }
+            try
+            {
+                using (var g = Graphics.FromHwnd(IntPtr.Zero))
+                {
+                    if (g.DpiX >= 96f && g.DpiX <= 480f) return g.DpiX / 96f;
+                }
+            }
+            catch { }
+            return 1f;
+        }
+
+        public static void ApplyWarmPaperTitleBar(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int round = DWMWCP_ROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
+                // COLORREF is 0x00BBGGRR: #FCF9F4 -> 0x00F4F9FC, #231D17 -> 0x00171D23, #CFC3AE -> 0x00AEC3CF
+                int captionCol = 0x00F4F9FC;
+                DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref captionCol, sizeof(int));
+                int textCol = 0x00171D23;
+                DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, ref textCol, sizeof(int));
+                int borderCol = 0x00AEC3CF;
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderCol, sizeof(int));
+            }
+            catch { }
+        }
+    }
+
+    internal sealed class KnowWeaveLogoBox : Control
+    {
+        public KnowWeaveLogoBox()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw,
+                true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            g.Clear(Parent != null ? Parent.BackColor : Color.FromArgb(252, 249, 244));
+
+            float pad = Math.Max(1.5f, Width * 0.04f);
+            float sz = Math.Min(Width, Height) - pad * 2f;
+            float rx = (Width - sz) / 2f;
+            float ry = (Height - sz) / 2f;
+            float rad = sz * 0.25f;
+
+            var rect = new RectangleF(rx, ry, sz, sz);
+            using (var path = new System.Drawing.Drawing2D.GraphicsPath())
+            {
+                float d = rad * 2f;
+                path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+                path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+                path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+                path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+
+                using (var fill = new SolidBrush(Color.FromArgb(18, 22, 38)))
+                using (var border = new Pen(Color.FromArgb(45, 53, 82), Math.Max(1.2f, sz * 0.032f)))
+                {
+                    g.FillPath(fill, path);
+                    g.DrawPath(border, path);
+                }
+            }
+
+            float cx = Width / 2f;
+            float cy = Height / 2f;
+            float orbR = sz * 0.305f;
+            using (var orbPen = new Pen(Color.FromArgb(244, 246, 251), Math.Max(1.4f, sz * 0.046f)))
+            {
+                var st = g.Save();
+                g.TranslateTransform(cx, cy);
+                for (int i = 0; i < 3; i++)
+                {
+                    g.DrawEllipse(orbPen, -orbR, -orbR * 0.44f, orbR * 2f, orbR * 0.88f);
+                    g.RotateTransform(60f);
+                }
+                g.Restore(st);
+            }
+            float coreR = sz * 0.092f;
+            using (var core = new SolidBrush(Color.FromArgb(91, 108, 242)))
+            {
+                g.FillEllipse(core, cx - coreR, cy - coreR, coreR * 2f, coreR * 2f);
+            }
+            float dotR = sz * 0.042f;
+            using (var dot = new SolidBrush(Color.FromArgb(248, 250, 255)))
+            {
+                g.FillEllipse(dot, cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
+            }
+        }
+    }
+
+    internal sealed class KnowWeaveProgressBar : Control
+    {
+        private int _value;
+        private bool _active;
+        private float _sweep;
+        private readonly System.Windows.Forms.Timer _timer;
+
+        public int Value
+        {
+            get { return _value; }
+            set
+            {
+                int v = Math.Max(0, Math.Min(100, value));
+                if (_value != v) { _value = v; Invalidate(); }
+            }
+        }
+
+        public bool Active
+        {
+            get { return _active; }
+            set
+            {
+                _active = value;
+                if (_active) _timer.Start();
+                else _timer.Stop();
+                Invalidate();
+            }
+        }
+
+        public KnowWeaveProgressBar()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw,
+                true);
+            Height = 10;
+            _timer = new System.Windows.Forms.Timer { Interval = 28 };
+            _timer.Tick += (s, e) =>
+            {
+                _sweep = (_sweep + 0.03f) % 1f;
+                Invalidate();
+            };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _timer != null)
+            {
+                _timer.Stop();
+                _timer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private static System.Drawing.Drawing2D.GraphicsPath Rounded(RectangleF r, float rad)
+        {
+            float d = Math.Min(rad * 2f, Math.Min(r.Width, r.Height));
+            var p = new System.Drawing.Drawing2D.GraphicsPath();
+            if (d <= 0.1f) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Color.FromArgb(246, 242, 233));
+
+            var rect = new RectangleF(0.5f, 1f, Math.Max(2f, Width - 1f), Math.Max(4f, Height - 2f));
+            float rad = rect.Height / 2f;
+            using (var trackPath = Rounded(rect, rad))
+            using (var trackFill = new SolidBrush(Color.FromArgb(234, 227, 214)))
+            using (var trackBorder = new Pen(Color.FromArgb(207, 195, 174), 1f))
+            {
+                g.FillPath(trackFill, trackPath);
+                if (_value > 0)
+                {
+                    float fillW = Math.Max(rect.Height, rect.Width * (_value / 100f));
+                    var fillRect = new RectangleF(rect.X, rect.Y, Math.Min(rect.Width, fillW), rect.Height);
+                    Color fillCol = _value >= 100 ? Color.FromArgb(31, 110, 84) : Color.FromArgb(154, 82, 30);
+                    var prevClip = g.Save();
+                    g.SetClip(trackPath);
+                    using (var fillPath = Rounded(fillRect, rad))
+                    using (var fillBrush = new SolidBrush(fillCol))
+                    {
+                        g.FillPath(fillBrush, fillPath);
+                    }
+                    if (_active && _value < 100 && fillRect.Width > 24f)
+                    {
+                        float sheenW = Math.Max(26f, fillRect.Width * 0.28f);
+                        float sheenX = fillRect.X - sheenW + (fillRect.Width + sheenW) * _sweep;
+                        var sheenRect = new RectangleF(sheenX, fillRect.Y, sheenW, fillRect.Height);
+                        using (var sheenBrush = new System.Drawing.Drawing2D.LinearGradientBrush(
+                            sheenRect,
+                            Color.FromArgb(0, 255, 253, 249),
+                            Color.FromArgb(72, 255, 253, 249),
+                            0f))
+                        {
+                            g.FillRectangle(sheenBrush, sheenRect);
+                        }
+                    }
+                    g.Restore(prevClip);
+                }
+                g.DrawPath(trackBorder, trackPath);
+            }
+        }
+    }
+
     internal sealed class SetupForm : Form
     {
         private readonly InstallConfig _cfg;
@@ -1137,7 +1405,8 @@ namespace KnowWeaveInstaller
         private readonly CheckBox _chkStartMenu;
         private readonly CheckBox _chkVenv;
         private readonly CheckBox _chkLaunch;
-        private readonly ProgressBar _bar;
+        private readonly KnowWeaveProgressBar _bar;
+        private readonly Label _pctLbl;
         private readonly Label _statusLbl;
         private readonly Button _btnInstall;
         private readonly Button _btnCancel;
@@ -1146,53 +1415,104 @@ namespace KnowWeaveInstaller
         public SetupForm(InstallConfig cfg)
         {
             _cfg = cfg;
+            float dpi = NativeDpiAndChrome.GetScale();
+            Func<int, int> S = (v) => (int)Math.Round(v * dpi);
+
+            AutoScaleMode = AutoScaleMode.None;
             Text = "知络 KnowWeave v" + InstallConfig.AppVersion + " 安装向导";
             Icon = InstallerCore.LoadEmbeddedIcon();
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(540, 388);
-            BackColor = Color.FromArgb(247, 245, 240);
-            ForeColor = Color.FromArgb(34, 32, 29);
+            ClientSize = new Size(S(584), S(448));
+            BackColor = Color.FromArgb(246, 242, 233);
+            ForeColor = Color.FromArgb(35, 29, 23);
             Font = new Font("Microsoft YaHei UI", 9.5f);
+            DoubleBuffered = true;
 
             var header = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 82,
-                BackColor = Color.FromArgb(255, 255, 255),
-                Padding = new Padding(20, 14, 20, 12)
+                Height = S(92),
+                BackColor = Color.FromArgb(252, 249, 244),
             };
-            var iconPic = new PictureBox
+            var logoBox = new KnowWeaveLogoBox
             {
-                Size = new Size(48, 48),
-                Location = new Point(20, 16),
-                SizeMode = PictureBoxSizeMode.Zoom,
-                Image = Icon.ToBitmap()
+                Location = new Point(S(24), S(20)),
+                Size = new Size(S(50), S(50)),
             };
             var titleLbl = new Label
             {
-                Text = "知络 KnowWeave  v" + InstallConfig.AppVersion,
-                Font = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold),
+                Text = "知络 KnowWeave",
+                Font = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(35, 29, 23),
+                BackColor = header.BackColor,
                 AutoSize = true,
-                Location = new Point(80, 16)
+                Location = new Point(S(86), S(18)),
+                UseCompatibleTextRendering = false
+            };
+            var titleSize = TextRenderer.MeasureText(titleLbl.Text, titleLbl.Font);
+            var verBadge = new Label
+            {
+                Text = "v" + InstallConfig.AppVersion,
+                Font = new Font("Consolas", 9f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(154, 82, 30),
+                BackColor = Color.FromArgb(242, 232, 219),
+                AutoSize = true,
+                Padding = new Padding(S(6), S(2), S(6), S(2)),
+                Location = new Point(S(86) + titleSize.Width + S(8), S(22))
             };
             var subLbl = new Label
             {
-                Text = "AI 嵌入式知识库 · Obsidian 风格笔记与自适应学习工作台",
-                ForeColor = Color.FromArgb(110, 106, 99),
+                Text = "AI 嵌入式知识库 · 笔记图谱与自适应学习工作台",
+                Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(109, 97, 83),
+                BackColor = header.BackColor,
                 AutoSize = true,
-                Location = new Point(80, 44)
+                Location = new Point(S(86), S(52))
             };
-            var line = new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = Color.FromArgb(228, 223, 214) };
-            header.Controls.AddRange(new Control[] { iconPic, titleLbl, subLbl, line });
+            var line = new Panel { Dock = DockStyle.Bottom, Height = Math.Max(1, S(1)), BackColor = Color.FromArgb(226, 218, 203) };
+            header.Controls.AddRange(new Control[] { logoBox, titleLbl, verBadge, subLbl, line });
             Controls.Add(header);
 
-            var body = new Panel { Location = new Point(22, 96), Size = new Size(496, 228) };
+            var body = new Panel
+            {
+                Location = new Point(S(26), S(108)),
+                Size = new Size(S(532), S(268)),
+                BackColor = BackColor
+            };
 
-            var dirLbl = new Label { Text = "安装位置：", AutoSize = true, Location = new Point(0, 4) };
-            _dirBox = new TextBox { Text = _cfg.InstallDir, Location = new Point(0, 26), Width = 408 };
-            var btnBrowse = new Button { Text = "浏览…", Location = new Point(416, 24), Width = 78, Height = 27 };
+            var dirLbl = new Label
+            {
+                Text = "安装位置",
+                Font = new Font("Microsoft YaHei UI", 9.25f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(60, 52, 43),
+                AutoSize = true,
+                Location = new Point(0, S(2))
+            };
+            _dirBox = new TextBox
+            {
+                Text = _cfg.InstallDir,
+                Location = new Point(0, S(28)),
+                Width = S(434),
+                BackColor = Color.FromArgb(252, 249, 244),
+                ForeColor = Color.FromArgb(35, 29, 23),
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            int browseH = Math.Max(S(28), _dirBox.PreferredHeight + S(2));
+            var btnBrowse = new Button
+            {
+                Text = "浏览…",
+                Location = new Point(S(444), S(27)),
+                Width = S(88),
+                Height = browseH,
+                BackColor = Color.FromArgb(252, 249, 244),
+                ForeColor = Color.FromArgb(35, 29, 23),
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
+            };
+            btnBrowse.FlatAppearance.BorderColor = Color.FromArgb(207, 195, 174);
+            btnBrowse.FlatAppearance.MouseOverBackColor = Color.FromArgb(237, 231, 218);
             btnBrowse.Click += (s, e) =>
             {
                 using (var dlg = new FolderBrowserDialog { SelectedPath = _dirBox.Text, Description = "选择知络 KnowWeave 安装目录" })
@@ -1207,35 +1527,76 @@ namespace KnowWeaveInstaller
                 }
             };
 
-            _chkDesktop = new CheckBox { Text = "创建桌面快捷方式（使用全新应用图标）", Checked = _cfg.CreateDesktopShortcut, AutoSize = true, Location = new Point(0, 68) };
-            _chkStartMenu = new CheckBox { Text = "添加到「开始」菜单", Checked = _cfg.CreateStartMenuShortcut, AutoSize = true, Location = new Point(0, 96) };
-            _chkVenv = new CheckBox { Text = "自动检测并配置本地 Python 运行环境（推荐）", Checked = _cfg.SetupPythonEnv, AutoSize = true, Location = new Point(0, 124) };
-            _chkLaunch = new CheckBox { Text = "安装完成后立即启动 知络 KnowWeave", Checked = _cfg.LaunchAfterInstall, AutoSize = true, Location = new Point(0, 152) };
+            _chkDesktop = new CheckBox { Text = "创建桌面快捷方式", Checked = _cfg.CreateDesktopShortcut, AutoSize = true, Location = new Point(0, S(72)) };
+            _chkStartMenu = new CheckBox { Text = "添加到「开始」菜单", Checked = _cfg.CreateStartMenuShortcut, AutoSize = true, Location = new Point(0, S(104)) };
+            _chkVenv = new CheckBox { Text = "自动检测并配置本地 Python 运行环境（推荐）", Checked = _cfg.SetupPythonEnv, AutoSize = true, Location = new Point(0, S(136)) };
+            _chkLaunch = new CheckBox { Text = "安装完成后立即启动 知络 KnowWeave", Checked = _cfg.LaunchAfterInstall, AutoSize = true, Location = new Point(0, S(168)) };
 
-            _bar = new ProgressBar { Location = new Point(0, 184), Width = 494, Height = 16, Minimum = 0, Maximum = 100 };
-            _statusLbl = new Label { Text = "点击「立即安装」开始部署知络桌面版。", ForeColor = Color.FromArgb(95, 92, 86), AutoSize = true, Location = new Point(0, 206) };
+            var progDivider = new Panel { Location = new Point(0, S(204)), Size = new Size(S(532), Math.Max(1, S(1))), BackColor = Color.FromArgb(226, 218, 203) };
+            _statusLbl = new Label
+            {
+                Text = "点击「立即安装」开始部署知络桌面版。",
+                ForeColor = Color.FromArgb(95, 84, 71),
+                Location = new Point(0, S(216)),
+                Size = new Size(S(460), S(24)),
+                AutoEllipsis = true
+            };
+            _pctLbl = new Label
+            {
+                Text = "0%",
+                Font = new Font("Consolas", 9.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(154, 82, 30),
+                TextAlign = ContentAlignment.MiddleRight,
+                Location = new Point(S(464), S(215)),
+                Size = new Size(S(68), S(24))
+            };
+            _bar = new KnowWeaveProgressBar { Location = new Point(0, S(246)), Width = S(532), Height = Math.Max(8, S(10)), Value = 0 };
 
-            body.Controls.AddRange(new Control[] { dirLbl, _dirBox, btnBrowse, _chkDesktop, _chkStartMenu, _chkVenv, _chkLaunch, _bar, _statusLbl });
+            body.Controls.AddRange(new Control[] { dirLbl, _dirBox, btnBrowse, _chkDesktop, _chkStartMenu, _chkVenv, _chkLaunch, progDivider, _statusLbl, _pctLbl, _bar });
             Controls.Add(body);
+
+            var footerLine = new Panel { Location = new Point(0, S(382)), Size = new Size(S(584), Math.Max(1, S(1))), BackColor = Color.FromArgb(226, 218, 203) };
+            Controls.Add(footerLine);
 
             _btnInstall = new Button
             {
                 Text = "立即安装",
-                Location = new Point(320, 340),
-                Width = 104,
-                Height = 32,
-                BackColor = Color.FromArgb(46, 92, 74),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat
+                Location = new Point(S(344), S(396)),
+                Width = S(118),
+                Height = S(36),
+                BackColor = Color.FromArgb(154, 82, 30),
+                ForeColor = Color.FromArgb(255, 253, 249),
+                Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
             };
             _btnInstall.FlatAppearance.BorderSize = 0;
+            _btnInstall.FlatAppearance.MouseOverBackColor = Color.FromArgb(130, 68, 24);
             _btnInstall.Click += OnInstallClick;
 
-            _btnCancel = new Button { Text = "取消", Location = new Point(432, 340), Width = 84, Height = 32 };
+            _btnCancel = new Button
+            {
+                Text = "取消",
+                Location = new Point(S(470), S(396)),
+                Width = S(88),
+                Height = S(36),
+                BackColor = Color.FromArgb(252, 249, 244),
+                ForeColor = Color.FromArgb(35, 29, 23),
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
+            };
+            _btnCancel.FlatAppearance.BorderColor = Color.FromArgb(207, 195, 174);
+            _btnCancel.FlatAppearance.MouseOverBackColor = Color.FromArgb(237, 231, 218);
             _btnCancel.Click += (s, e) => Close();
 
             Controls.Add(_btnInstall);
             Controls.Add(_btnCancel);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            NativeDpiAndChrome.ApplyWarmPaperTitleBar(Handle);
         }
 
         private async void OnInstallClick(object sender, EventArgs e)
@@ -1263,6 +1624,7 @@ namespace KnowWeaveInstaller
             _btnInstall.Enabled = false;
             _btnCancel.Enabled = false;
             _dirBox.Enabled = false;
+            _bar.Active = true;
 
             try
             {
@@ -1270,18 +1632,25 @@ namespace KnowWeaveInstaller
                 {
                     BeginInvoke((Action)(() =>
                     {
-                        _bar.Value = Math.Max(0, Math.Min(100, pct));
+                        int clamped = Math.Max(0, Math.Min(100, pct));
+                        _bar.Value = clamped;
+                        _pctLbl.Text = clamped + "%";
+                        if (clamped >= 100) _pctLbl.ForeColor = Color.FromArgb(31, 110, 84);
                         _statusLbl.Text = msg;
                     }));
                 }));
+                _bar.Active = false;
                 _finished = true;
                 _btnInstall.Text = "完成";
+                _btnInstall.BackColor = Color.FromArgb(31, 110, 84);
+                _btnInstall.FlatAppearance.MouseOverBackColor = Color.FromArgb(24, 92, 70);
                 _btnInstall.Enabled = true;
                 _btnCancel.Text = "关闭";
                 _btnCancel.Enabled = true;
             }
             catch (Exception ex)
             {
+                _bar.Active = false;
                 MessageBox.Show("安装过程中出现错误：\n" + ex.Message, "知络 KnowWeave 安装失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 _btnInstall.Enabled = true;
                 _btnCancel.Enabled = true;
@@ -1404,6 +1773,7 @@ namespace KnowWeaveInstaller
                 }
             }
 
+            NativeDpiAndChrome.EnablePerMonitorV2();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new SetupForm(cfg));

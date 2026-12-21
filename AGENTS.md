@@ -3,7 +3,7 @@
 ## Navigation Pointers
 
 - **Tickets & workflow**: single-file Git tickets live at `docs/tickets/issues/<NN>-<slug>.md` (index: `docs/tickets/README.md`). Follow `docs/agents/issue-tracker.md` for claim/resolve flow and `docs/agents/triage-labels.md` for canonical `**Status:**` roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`).
-- **Domain terms & ADRs**: check `GLOSSARY.md` and `docs/adr/0001–0008` when naming concepts or crossing module boundaries (see `docs/agents/domain.md`). `backend/SPEC.md` and `frontend/FRONTEND_SPEC.md` are archived legacy references; rely on `PRODUCT.md`, `DESIGN.md`, `GLOSSARY.md`, and `docs/adr/`.
+- **Domain terms & ADRs**: check `GLOSSARY.md` and `docs/adr/0001–0010` when naming concepts or crossing module boundaries (see `docs/agents/domain.md`). `backend/SPEC.md` and `frontend/FRONTEND_SPEC.md` are archived legacy references; rely on `PRODUCT.md`, `DESIGN.md`, `GLOSSARY.md`, and `docs/adr/`.
 - **Reviewing diffs**: apply judgement-call standards in `CODING_STANDARDS.md` (mechanical checks live in `scripts/preflight.py`).
 - **Editing UI or CSS**: follow visual tokens, `@layer` hierarchy, and desktop/mobile ergonomics in `DESIGN.md`.
 - **Verifying features live**: drive isolated desktop (`1440x900`) and mobile (`390x844`) sessions via `.agents/skills/verify-knowweave/SKILL.md` and `.agents/skills/verify-knowweave/features/README.md`.

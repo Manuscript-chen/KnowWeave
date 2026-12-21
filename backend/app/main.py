@@ -84,8 +84,6 @@ _LAN_SYNC_EXACT_PATHS = frozenset({
     "/api/sync/mdns/peers",
     "/api/sync/info",
     "/api/sync/pair",
-    "/api/sync/pair-status",
-    "/api/sync/pair/qr",
     "/api/sync/pair/exchange",
     "/api/sync/manifest",
     "/api/sync/lan-sync",
@@ -95,8 +93,6 @@ _LAN_SYNC_EXACT_PATHS = frozenset({
 })
 _LAN_SYNC_PREFIXES = (
     "/api/sync/account/",
-    "/api/sync/remote-",
-    "/api/sync/aead/",
 )
 _SENSITIVE_LOCAL_PREFIXES = (
     "/api/harness/code/check",
@@ -265,10 +261,10 @@ async def _guard_sensitive_local_origins(request, call_next):
 
     if not is_loopback_client:
         if is_paired_or_local:
-            from .api import sync as _sync_api
+            from .sync import auth as _sync_auth
             dev_tok = (headers.get("x-device-token") or "").strip()
             auth_hdr = (headers.get("authorization") or "").strip()
-            if not _sync_api._paired_device_from_headers(dev_tok, auth_hdr):
+            if not _sync_auth.paired_device_from_headers(dev_tok, auth_hdr):
                 return JSONResponse(status_code=403, content=error_payload("ERR_ACCOUNT_REGISTER_UNAUTHORIZED"))
         elif is_sensitive_local:
             return JSONResponse(status_code=403, content=error_payload("ERR_LOCAL_CLIENT_ONLY"))

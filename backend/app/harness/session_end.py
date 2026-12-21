@@ -8,55 +8,63 @@ import re
 from .. import config, db
 from ..providers.mock import register_mock
 from ..providers.registry import embed_texts, llm_for
-from ..util import cosine, from_blob, truncate_tokens
+from ..util import cosine, count_tokens, from_blob, truncate_tokens
 from . import assembler, context as ctxeng, expression, prompts, sessions
 
 log = logging.getLogger("kw.session_end")
 
-SUMMARY_PROMPT = f"""你是擅长用第一性原理整理深度学习笔记的导师。请把下面的学习对话（含学习者上传的资料与个人理解）整理成一篇**有因果骨架、有自己理解、日后一看就能重新推导全貌**的高质量 Markdown 学习笔记，并提取干净的知识脉络概念与复习卡。
-
-笔记风格：{{style_name}}
-结构要求：{{structure}}
-语气定位：{{tone}}
-本风格强制排布规范：{{instructions}}
-知识网已有概念双链词表（正文中出现相关概念时优先复用这里的精确名称写 `[[概念名]]`，避免造断链）：{{existing_concepts}}
+SUMMARY_SYSTEM_STATIC = f"""你是擅长用第一性原理整理深度学习笔记的导师。请把用户提供的学习对话（含学习者上传的资料与个人理解）严格按照文末指定的笔记风格整理成一篇**有因果骨架、有自己理解、日后一看就能重新推导全貌**的高质量 Markdown 学习笔记，并提取干净的知识脉络概念与复习卡。
 
 高质量深度笔记硬性标准（对标顶级个人知识库笔记）：
-1. **绝不写成干瘪的要点罗列**：不要只写几行“定义：… / 关键要点：…”，必须把「为什么会遇到这个问题 → 底层模型/核心机理是什么 → 每一步怎么自然推出来 → 为什么这样设计比其他方案好」的因果链条讲透。
+1. **绝不写成干瘪的要点罗列**：不要只写几行“定义……、关键要点……”，必须把“为什么会遇到这个问题 → 底层模型与核心机理是什么 → 每一步如何自然推出来 → 相比其他方案的边界取舍”的因果链条讲透。
 2. **多轮纠偏去伪存真 + 保留突破直觉**：
-   - 若对话中学习者早期有过误解或错解、后经讨论纠正，**绝不把早期错误当成正确结论写进正文**；应把最终准确机制写透在主干章节，把早期误区整理进「弯路/易混对比表」或 `> [!warning]` 纠偏提醒；
+   - 若对话中学习者早期有过误解或错解、后经讨论纠正，**绝不把早期错误当成正确结论写进正文**；应把最终准确机制写透在主干章节，把早期误区整理进“弯路与易混对比表”或 `> [!warning]` 纠偏提醒；
    - 若对话或附件里有学习者自己想通后的直觉、类比或标黄重点，必须在开篇用 `> [!abstract] 核心洞察` 提炼并与已有 `[[概念名]]` 双链衔接，写得像“学习者真正想通之后自己写下的思想结晶”。
-3. **跨学科自适应与算例/反例齐全**（依据本次对话实际学科展开）：
-   - 理工/数理/编程类：数学公式用标准 LaTeX（`$...$` / `$$...$$`），配 `> [!example]` 数值或代码算例；
-   - 法学/人文/社科/外语/艺术类：无需生硬塞数学公式，围绕构成要件、核心论点、典型案例/语境例句与边界例外展开；
+3. **跨学科自适应与算例、反例齐全**（依据本次对话实际学科展开）：
+   - 理工、数理与编程类：数学公式用标准 LaTeX（`$...$` 与 `$$...$$`），配 `> [!example]` 数值或代码算例；
+   - 法学、人文、社科、外语与艺术类：无需生硬塞数学公式，围绕构成要件、核心论点、典型案例或语境例句及边界例外展开；
    - 若对话含分步白板（`[白板图解：...]`），将其空间模型与比喻融入正文推导，**严禁**粘贴裸 `<svg>` 源码；
-   - 结尾用「完整逻辑链」和 `> [!success] 一句话` 精辟收束，自然嵌入已有 `[[双链]]` 与 2–4 个 `#标签`；
-   - 有实质内容时写透写实（通常 900–2500 字，除「一页纸速记」控制在 450–650 字外）；若对话只有寥寥数句寒暄，则如实精炼整理，绝不编造“学生原话”或虚假概念。
-4. **严格遵守当前所选风格**：当学习者切换风格重排（例如切到「康奈尔笔记」「原子卡片」「问答式」「教科书式」「一页纸速记」「深度推演」），正文的**版式结构必须发生实质性重构**，绝不能只改一句注释。
+   - 结尾用“完整逻辑链”和 `> [!success] 一句话` 精辟收束，自然嵌入已有 `[[双链]]` 与 2–4 个 `#标签`；
+   - 有实质内容时写透写实（通常 900–2500 字，除“一页纸速记”控制在 450–650 字外）；若对话只有寥寥数句寒暄，则如实精炼整理，绝不编造“学生原话”或虚假概念。
+4. **严格遵守当前所选风格**：当学习者切换风格重排（例如切到“康奈尔笔记”“原子卡片”“问答式”“教科书式”“一页纸速记”“深度推演”），正文的**版式结构必须发生实质性重构**，绝不能只改一句注释；若使用 Markdown 表格（如康奈尔双栏表），表格单元格内严禁出现原始换行符或独立成行的无序列表，多条要点统一用 `<br>` 分隔。
 5. **干净的标题与概念名（严禁把口语问句当概念）**：
    - `title` 必须是精炼的学科标题（如 `原码、反码与补码的来历`），绝不能用 `我现在想问你一些关于…` 之类的对话原句！
-   - `concepts[].name` 必须是 2–14 字的干净学科术语（如 `补码`、`模运算群`、`反码`、`原码`），绝不能出现「我」「想问」「一些关于」等口语问句片段。
-6. **人话与符号洁净**：不用审计/门禁/风险项/赋能/抓手/闭环对齐/颗粒度/心智负担等空话，不用彩色 Emoji、装饰 `【】` 或 `***`。
+   - `concepts[].name` 必须是 2–14 字的干净学科术语（如 `补码`、`模运算群`、`反码`、`原码`），绝不能出现“我”“想问”“一些关于”等口语问句片段；单科笔记严禁把外学科杂项概念混入概念列表与标签。
+6. **学术凝练表达与国标标点规范**：
+   - 正文讲究起承转合的逻辑连贯，相邻句子用清晰逻辑连接词衔接（由于、在此基础上、进而、然而、相比之下、因此），杜绝连续电报式碎句；优先用“梳理、厘清、剖析、界定、揭示、归因、核验”等精准动词替代“搞清楚、说一下、结合起来”等粗糙口语；
+   - 遵循正面直接立论，严禁反复套用“不是……而是……”“并非……而是……”“不仅是……更是……”等反差修辞；
+   - 简体中文正文统一全角标点与国标双弯引号“”（不用「」与『』），并列词一律用顿号“、”或“与、及、或”（严禁正文滥用斜杠“/”与中圆点“·”拼接并列词，量纲与专名除外），长并列分句用分号“；”，每段破折号“——”不超过 1 处；不用审计、门禁驳回、风险项、赋能、抓手、闭环对齐、颗粒度、心智负担等空话，不用彩色 Emoji、装饰 `【】` 或 `***`。
 {expression.SUMMARY_TONE_EXAMPLE}
 
-学习对话与资料：
-{{dialog}}
-
 请严格按以下 JSON 格式输出（注意 JSON 字符串内的反斜杠如 LaTeX 公式请正确转义为 `\\\\`）：
-{{{{"title": "精炼学科笔记标题", "subject": "学科（如 计算机组成 / 数理逻辑 / 算法与数据结构）", "folder": "建议文件夹（通常为学科名）", "body": "完整深度 Markdown 笔记正文",
- "concepts": [{{{{"name": "2-14字干净概念名", "subject": "学科", "summary": "一句话讲清本质与作用", "mastery": 0.0-1.0}}}}],
- "cards": [{{{{"front": "直击核心因果或边界条件的复习提问", "back": "简洁准确的推理式答案"}}}}],
+{{"title": "精炼学科笔记标题", "subject": "学科（单个主学科名，如 计算机组成原理 / 操作系统 / 高等数学）", "folder": "建议单层文件夹名（严禁包含斜杠/或逗号,；多学科交叉请填 综合笔记）", "body": "完整深度 Markdown 笔记正文",
+ "concepts": [{{"name": "2-14字干净概念名", "subject": "学科", "summary": "一句话讲清本质与作用", "mastery": 0.0-1.0}}],
+ "cards": [{{"front": "直击核心因果或边界条件的复习提问", "back": "简洁准确的推理式答案"}}],
  "parking": ["对话中提到但暂未展开的延伸话题"],
- "open_questions": ["学习者仍未完全打通的疑问"]}}}}"""
+ "open_questions": ["学习者仍未完全打通的疑问"]}}"""
 
-MARKDOWN_FALLBACK_PROMPT = """请将下面这段学习对话与附件，按「{style_name}」风格整理成一篇高质量深度 Markdown 学习笔记。
+SUMMARY_USER_TEMPLATE = """学习对话：
+{dialog}
+
+知识网已有概念双链词表（正文中出现相关概念时优先复用这里的精确名称写 `[[概念名]]`，避免造断链）：{existing_concepts}
+
+当前指定笔记风格与排布规范：
+笔记风格：{style_name}
+结构要求：{structure}
+语气定位：{tone}
+本风格强制排布规范：{instructions}"""
+
+# 兼容别名（保留供既有引用读取）
+SUMMARY_PROMPT = SUMMARY_SYSTEM_STATIC + "\n\n" + SUMMARY_USER_TEMPLATE
+
+MARKDOWN_FALLBACK_PROMPT = """请将下面这段学习对话与附件，按“{style_name}”风格整理成一篇高质量深度 Markdown 学习笔记。
 风格要求：{instructions}
 硬性要求：
 - 第一行输出：`TITLE: <精炼学科标题>`
 - 第二行输出：`SUBJECT: <学科名>`
 - 第三行输出：`CONCEPTS: <2-6个干净概念名，用中文顿号分隔>`
 - 第四行输出：`---`
-- 从第五行起直接输出完整的深度 Markdown 笔记正文（含 `> [!abstract] 核心洞察`、分章因果推导、LaTeX 公式 `$...$` / `$$...$$`、`> [!example]` 具体算例、对比表或严谨注记、`[[双链]]`、`#标签`、`> [!success] 一句话`）。不要包裹在 JSON 里。
+- 从第五行起直接输出完整的深度 Markdown 笔记正文（含 `> [!abstract] 核心洞察`、分章因果推导、LaTeX 公式 `$...$` 与 `$$...$$`、`> [!example]` 具体算例、对比表或严谨注记、`[[双链]]`、`#标签`、`> [!success] 一句话`；讲究逻辑衔接与正面立论，统一全角标点与双弯引号“”，不用斜杠或中圆点拼接并列词）。不要包裹在 JSON 里。
 
 学习对话与资料：
 {dialog}"""
@@ -90,35 +98,12 @@ def _is_valid_concept_name(name: str) -> bool:
 
 
 def _repair_and_parse_json(raw: str) -> dict | None:
-    """容错解析包含 LaTeX 反斜杠（如 \\frac / \\equiv / \\pmod）的模型 JSON 输出。"""
+    """容错解析包含 LaTeX 反斜杠（如 \\to / \\text / \\frac / \\equiv / \\pmod）的模型 JSON 输出。"""
     from ..util import parse_json
     if not raw or not raw.strip():
         return None
     parsed = parse_json(raw)
-    if isinstance(parsed, dict):
-        return parsed
-    # 修复 JSON 字符串里未双写转义的 LaTeX 单反斜杠（排除合法 JSON 转义 \" \\ \/ \b \f \n \r \t \uXXXX）
-    txt = raw.strip()
-    m = re.search(r"\{[\s\S]*\}", txt)
-    if not m:
-        return None
-    cand = m.group(0)
-    fixed = re.sub(r'(?<!\\)\\(?![\\"/bfnrtu])', r'\\\\', cand)
-    try:
-        obj = json.loads(fixed)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:  # noqa: BLE001
-        pass
-    # 再尝试仅修复明显 LaTeX 命令（含 \frac, \begin, \text, \right 等开头恰好命中 \f \b \t \r 的情况）
-    fixed2 = re.sub(r'(?<!\\)\\(frac|forall|begin|beta|binom|bmod|text|times|to|tau|theta|right|rightarrow|rho|nabla|neq|nu)', r'\\\\\1', fixed)
-    try:
-        obj = json.loads(fixed2)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:  # noqa: BLE001
-        pass
-    return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 _SB_FENCE_RE = re.compile(r"```stepboard[ \t]*\r?\n([\s\S]*?)```", re.I)
@@ -139,13 +124,304 @@ def _compact_stepboard_for_summary(text: str) -> str:
     return _SB_FENCE_RE.sub(_repl, text)
 
 
-def _build_dialog_with_attachments(msgs: list[dict]) -> str:
-    """组装对话与上传附件（脱水原始 SVG 并纳入学习者标黄重点），确保深度梳理精准聚焦。"""
+def _tail_truncate_tokens(text: str, max_tokens: int) -> str:
+    """从尾部向前保留最多 max_tokens 的最新文本，确保末尾核心讨论不被截丢。"""
+    s = str(text or "")
+    if max_tokens <= 0 or not s:
+        return ""
+    if count_tokens(s) <= max_tokens:
+        return s
+    lo, hi = 0, len(s)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if count_tokens(s[mid:]) <= max_tokens:
+            hi = mid
+        else:
+            lo = mid + 1
+    return "…" + s[hi:].lstrip()
+
+
+_MULTI_FOLDER_SEP_RE = re.compile(r"[/\\,，、;；|]+")
+_UNSAFE_FOLDER_CHAR_RE = re.compile(r'[<>:"|?*\x00-\x1f]+')
+_IDEA_PREFIX_RE = re.compile(r"^(?:想法|顿悟|疑问|易错|摘录|思维模型)\s*[·•：:\-]\s*")
+_GENERIC_NOTE_BUCKETS: frozenset[str] = frozenset({
+    "", "综合笔记", "学习笔记", "综合学习", "我的笔记", "未分类", "根目录", "学习梳理", "对话摘录",
+})
+
+
+def _strip_idea_prefix(text: str | None) -> str:
+    return _IDEA_PREFIX_RE.sub("", str(text or "").strip()).strip()
+
+
+def _infer_session_subject(text_hint: str, fallback_folder: str = "") -> str:
+    """结合学科规则推断真实学科；忽略泛化目录占位名。"""
+    from ..learn import daily_plan as _dp
+    inferred = _dp._infer_discipline(text_hint, "")
+    if inferred:
+        return inferred
+    fb = str(fallback_folder or "").strip()
+    if fb and fb not in _GENERIC_NOTE_BUCKETS:
+        fb_disc = _dp._infer_discipline(fb, "")
+        return fb_disc or fb
+    return ""
+
+
+def _sanitize_note_folder(raw_folder: str | None, fallback_subject: str = "") -> str:
+    """清洗笔记目录名中的斜杠与逗号，多学科交叉统一归入单层目录，绝不建出嵌套/混合怪异目录。"""
+    raw = str(raw_folder or "").strip().strip("/\\.,，、;； ")
+    fb = str(fallback_subject or "").strip().strip("/\\.,，、;； ")
+    if (not raw or raw in _GENERIC_NOTE_BUCKETS) and fb and fb not in _GENERIC_NOTE_BUCKETS:
+        raw = fb
+    if not raw:
+        return ""
+    has_list_sep = bool(re.search(r"[,，、;；]", raw))
+    segs: list[str] = []
+    for part in _MULTI_FOLDER_SEP_RE.split(raw):
+        cleaned = _UNSAFE_FOLDER_CHAR_RE.sub("", part).replace("..", "").strip(" .")
+        if cleaned and cleaned not in segs:
+            segs.append(cleaned)
+    if not segs:
+        return ""
+    if len(segs) >= 3 or (len(segs) >= 2 and has_list_sep):
+        if fb and fb not in _GENERIC_NOTE_BUCKETS and not re.search(r"[/\\,，、;；]", fb):
+            return fb[:32]
+        return "综合笔记"
+    # 单层目录：去除斜杠嵌套，仅保留首个干净主学科名
+    return segs[0][:32]
+
+
+_PLACEHOLDER_AUTO_TAGS: frozenset[str] = frozenset({
+    "标签", "tag", "tags", "知识点", "关键词", "示例", "待补充", "分类",
+})
+
+
+def _sanitize_tag_token(raw_tag: str) -> str:
+    """清洗单个自动标签：剥除想法前缀与前导 #、剔除占位词与未闭合括号碎片。"""
+    s = _strip_idea_prefix(str(raw_tag or "").strip().lstrip("#"))
+    if not s:
+        return ""
+    open_stack: list[int] = []
+    drop_indices: set[int] = set()
+    for idx, ch in enumerate(s):
+        if ch in ("(", "（"):
+            open_stack.append(idx)
+        elif ch in (")", "）"):
+            if open_stack:
+                open_stack.pop()
+            else:
+                drop_indices.add(idx)
+    if open_stack:
+        s = s[: open_stack[0]]
+    elif drop_indices:
+        s = "".join(ch for i, ch in enumerate(s) if i not in drop_indices)
+    # 若仅含外层平衡英文括号备注且整体超过 16 字符，保留干净核心术语；否则保持平衡
+    s = re.sub(r"\s+", " ", s).strip()
+    t = _clean_concept_name(s)
+    if not t or t.casefold() in _PLACEHOLDER_AUTO_TAGS:
+        return ""
+    if not _is_valid_concept_name(t):
+        return ""
+    return t
+
+
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
+_FENCE_LINE_RE = re.compile(r"^\s*(```|~~~)")
+_NON_TABLE_BLOCK_RE = re.compile(r"^\s*(?:#{1,6}\s|>|```|~~~|(?:---|\*\*\*|___)\s*$)")
+
+
+def _split_table_cells(row: str) -> list[str]:
+    """将一行 Markdown 表格按未转义的 `|` 切分为单元格列表。"""
+    s = row.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    cells: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n and s[i + 1] == "|":
+            cur.append("\\|")
+            i += 2
+            continue
+        if ch == "|":
+            cells.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _format_table_row(cells: list[str], col_count: int) -> str:
+    padded = list(cells)
+    if len(padded) < col_count:
+        padded.extend([""] * (col_count - len(padded)))
+    elif len(padded) > col_count and col_count > 0:
+        padded = padded[: col_count - 1] + [" \\| ".join(padded[col_count - 1 :])]
+    return "| " + " | ".join(c.strip() for c in padded) + " |"
+
+
+def _repair_markdown_tables(md: str) -> str:
+    """确定性修复康奈尔等 Markdown 表格中被模型硬换行/子列表打断的行，将其合并为同格 `<br>` 续行并齐列。"""
+    text = str(md or "")
+    if "|" not in text:
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    in_fence = False
+    fence_tok = ""
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        fm = _FENCE_LINE_RE.match(line)
+        if fm:
+            tok = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_tok = tok
+            elif tok == fence_tok:
+                in_fence = False
+                fence_tok = ""
+            out.append(line)
+            i += 1
+            continue
+        if in_fence:
+            out.append(line)
+            i += 1
+            continue
+
+        # 检测表头行 + 分隔行
+        if "|" in line and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1]):
+            header_cells = _split_table_cells(line)
+            sep_cells = _split_table_cells(lines[i + 1])
+            col_count = max(len(header_cells), len(sep_cells), 2)
+            out.append(_format_table_row(header_cells, col_count))
+            out.append("| " + " | ".join("---" for _ in range(col_count)) + " |")
+            i += 2
+
+            rows: list[list[str]] = []
+            row_open = False
+            while i < n:
+                cur = lines[i]
+                if _FENCE_LINE_RE.match(cur):
+                    break
+                stripped = cur.strip()
+                if not stripped:
+                    # 若当前行尚未补齐列且下一非空行是续行，则跳过误插空行并继续合并；否则正常结束表格
+                    if row_open and i + 1 < n and lines[i + 1].strip() and not _NON_TABLE_BLOCK_RE.match(lines[i + 1]):
+                        i += 1
+                        continue
+                    break
+                if _NON_TABLE_BLOCK_RE.match(cur):
+                    break
+
+                if stripped.startswith("|"):
+                    cells = _split_table_cells(cur)
+                    ends_pipe = stripped.endswith("|") and not stripped.endswith("\\|")
+                    rows.append(cells)
+                    row_open = (not ends_pipe) or (len(cells) < col_count)
+                    i += 1
+                    continue
+
+                # 不以 `|` 开头：若已有前一行，则视为被硬换行打断的单元格续行（常见于 `- 要点` / `1. 步骤`）
+                if rows:
+                    ends_pipe = stripped.endswith("|") and not stripped.endswith("\\|")
+                    cont = stripped[:-1].strip() if ends_pipe else stripped
+                    if cont:
+                        if rows[-1][-1]:
+                            rows[-1][-1] = f"{rows[-1][-1]}<br>{cont}"
+                        else:
+                            rows[-1][-1] = cont
+                    if ends_pipe and len(rows[-1]) >= col_count:
+                        row_open = False
+                    i += 1
+                    continue
+                break
+
+            for r_cells in rows:
+                out.append(_format_table_row(r_cells, col_count))
+            continue
+
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+def _extract_auto_tags(
+    concepts: list | None,
+    body: str = "",
+    existing_tags: list | None = None,
+    limit: int = 6,
+    *,
+    target_subject: str = "",
+    note_title: str = "",
+) -> list[str]:
+    """提取或自动回填本场核心概念作为笔记 frontmatter tags（剥离想法前缀、屏蔽占位废词、过滤外学科杂项并去重）。"""
+    from ..graph import subjects as _subj
+
+    canon_target = _subj.normalize_subject_label(target_subject) if target_subject else ""
+    title_low = str(note_title or "").casefold()
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _is_cross_subject_intruder(token: str) -> bool:
+        if not canon_target or not token:
+            return False
+        if token.casefold() in title_low:
+            return False
+        inferred = _subj.infer_subject_from_text(token)
+        if not inferred:
+            return False
+        return not _subj.are_subjects_same_track(canon_target, inferred)
+
+    def _push(raw_tag: str) -> None:
+        t = _sanitize_tag_token(raw_tag)
+        if not t or _is_cross_subject_intruder(t):
+            return
+        k = t.casefold()
+        if k not in seen and len(out) < limit:
+            seen.add(k)
+            out.append(t)
+
+    if isinstance(existing_tags, list):
+        for t in existing_tags:
+            _push(str(t or ""))
+    if out:
+        return out
+
+    if isinstance(concepts, list):
+        for c in concepts:
+            if isinstance(c, dict):
+                _push(str(c.get("name") or ""))
+            elif isinstance(c, str):
+                _push(c)
+
+    if len(out) < 2 and body:
+        for w in re.findall(r"\[\[([^\]]+)\]\]", body):
+            _push(w.split("|")[0].split("#")[0])
+        if len(out) < 2:
+            # 仅提取正文内非标题行的 #标签（跳过占位词与未闭合括号）
+            for m_tag in re.finditer(r"(?:^|[\s，。；、（(])#([\u4e00-\u9fffA-Za-z0-9_+-]{2,20})", body):
+                _push(m_tag.group(1))
+    return out[:limit]
+
+
+def _build_dialog_with_attachments(msgs: list[dict], max_tokens: int = 11000) -> str:
+    """组装对话与上传附件（脱水原始 SVG 并纳入学习者标黄重点）；超长时采用头尾均衡保留（前 35% 背景 + 保底后 55% 最新对话），绝不丢掉近期讨论。"""
+    head_budget = max(400, int(max_tokens * 0.35))
+    tail_budget = max(600, int(max_tokens * 0.55))
+    per_msg_cap = min(1400, max(240, tail_budget // 4))
+    per_att_cap = min(2800, max(400, tail_budget // 2))
     parts: list[str] = []
     for m in msgs:
         role_lbl = "我" if m["role"] == "user" else "导师"
         raw_c = _compact_stepboard_for_summary(str(m.get("content") or "").strip())
-        content = truncate_tokens(raw_c, 1400)
+        content = truncate_tokens(raw_c, per_msg_cap)
         block = f"{role_lbl}：{content}" if content else f"{role_lbl}：（发送了附件）"
         meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
         hls = [str(h.get("text") or "").strip() for h in (meta.get("highlights") or []) if isinstance(h, dict) and str(h.get("text") or "").strip()]
@@ -158,18 +434,69 @@ def _build_dialog_with_attachments(msgs: list[dict]) -> str:
             fname = str(a.get("filename") or "附件").strip()
             atxt = str(a.get("text") or "").strip()
             if atxt:
-                block += f"\n\n[学习者上传附件：{fname}]\n{truncate_tokens(atxt, 2800)}\n[/附件]"
+                block += f"\n\n[学习者上传附件：{fname}]\n{truncate_tokens(atxt, per_att_cap)}\n[/附件]"
         parts.append(block)
-    return truncate_tokens("\n\n".join(parts), 11000)
+    full_text = "\n\n".join(parts)
+    if count_tokens(full_text) <= max_tokens:
+        return full_text
+
+    # 1) 保底保留最后 55% 的最新对话（按消息完整度优先，确保步 12-14 等尾部核心讨论完整入笔记）
+    tail_parts: list[str] = []
+    tail_used = 0
+    tail_start_idx = len(parts)
+    for idx in range(len(parts) - 1, -1, -1):
+        p = parts[idx]
+        pt = count_tokens(p) + 2
+        if tail_used + pt <= tail_budget:
+            tail_parts.append(p)
+            tail_used += pt
+            tail_start_idx = idx
+        elif not tail_parts:
+            head_snip = truncate_tokens(p, min(180, tail_budget // 3))
+            tail_snip = _tail_truncate_tokens(p, max(120, tail_budget - min(200, tail_budget // 3)))
+            tail_parts.append(f"{head_snip}\n...\n{tail_snip}")
+            tail_used = tail_budget
+            tail_start_idx = idx
+            break
+        else:
+            break
+    tail_parts.reverse()
+
+    # 2) 保留前 35% 的开局背景与前期主线
+    head_parts: list[str] = []
+    head_used = 0
+    head_end_idx = 0
+    for idx in range(0, tail_start_idx):
+        p = parts[idx]
+        pt = count_tokens(p) + 2
+        if head_used + pt <= head_budget:
+            head_parts.append(p)
+            head_used += pt
+            head_end_idx = idx + 1
+        elif not head_parts:
+            head_parts.append(truncate_tokens(p, head_budget))
+            head_used = head_budget
+            head_end_idx = idx + 1
+            break
+        else:
+            break
+
+    omitted_cnt = max(0, tail_start_idx - head_end_idx)
+    if omitted_cnt == 0 and head_parts and tail_parts:
+        return "\n\n".join([*head_parts, *tail_parts])
+    if head_parts and tail_parts:
+        marker = f"\n\n[...中间省略 {omitted_cnt} 条过渡对话，已完整保留开局背景与最近 {len(tail_parts)} 条最新讨论...]\n\n"
+        return "\n\n".join(head_parts) + marker + "\n\n".join(tail_parts)
+    return "\n\n".join(tail_parts or head_parts)
 
 
 def _mock_summary(req) -> str:
-    from ..providers.mock import extract_mock_topic
+    from ..util import extract_topic
 
     text = req.messages[-1].content
-    dialog = text.split("对话：", 1)[-1]
+    dialog = text.split("对话：", 1)[-1].split("知识网已有概念双链词表：", 1)[0]
     users = re.findall(r"我：(.+)", dialog)
-    topic = extract_mock_topic(users[0] if users else "学习笔记", "学习笔记")
+    topic = extract_topic(users[0] if users else "学习笔记", "学习笔记")
     style = re.search(r"笔记风格：(.+)", text)
     low = f"{topic} {dialog[:400]}".lower()
     if re.search(r"傅里叶|fourier|微积分|导数|积分|矩阵|概率|数学", low):
@@ -280,43 +607,66 @@ async def _build_summary_payload(session_id: str, style_id: str | None = None) -
         from ..errors import DomainValueError
         raise DomainValueError("ERR_CHAT_SESSION_EMPTY", params={"session_id": session_id})
     dialog = _build_dialog_with_attachments(msgs)
+    from ..graph import subjects as _subj
     sess_subj = str(s.get("topic") or s.get("title") or "").strip()
     existing_vocab = "暂无"
     try:
+        canon_sess_subj = _subj.normalize_subject(sess_subj, f"{sess_subj} {dialog[:600]}")
+        dialog_low = dialog.casefold()
         rows_c = db.q(
-            "SELECT name FROM concepts WHERE COALESCE(kind,'concept')!='idea' ORDER BY mastery DESC, updated DESC LIMIT 24"
+            "SELECT name, subject, note_path FROM concepts "
+            "WHERE COALESCE(kind,'concept')!='idea' ORDER BY mastery DESC, updated DESC LIMIT 80"
         )
-        valid_cnames = [
-            _clean_concept_name(r.get("name") or "")
-            for r in rows_c
-            if _is_valid_concept_name(r.get("name") or "")
-        ]
+        valid_cnames: list[str] = []
+        for r in rows_c:
+            nm = _clean_concept_name(r.get("name") or "")
+            if not _is_valid_concept_name(nm):
+                continue
+            mentioned = len(nm) >= 2 and nm.casefold() in dialog_low
+            if canon_sess_subj and not mentioned:
+                c_subj = _subj.normalize_subject(
+                    r.get("subject"),
+                    nm,
+                    note_path=str(r.get("note_path") or ""),
+                )
+                if not c_subj or not _subj.are_subjects_same_track(canon_sess_subj, c_subj):
+                    continue
+            valid_cnames.append(nm)
         if valid_cnames:
             existing_vocab = "、".join(f"[[{nm}]]" for nm in list(dict.fromkeys(valid_cnames))[:18])
     except Exception:  # noqa: BLE001
         log.debug("Failed loading existing concept vocabulary for session summary", exc_info=True)
+    # 会话总结前先将本会话暂存的普通问答记忆缓冲合批抽取落库
+    try:
+        from . import hooks as _hooks
+        await _hooks.flush_pending_memory_buffer(session_id)
+    except Exception:  # noqa: BLE001
+        log.debug("Failed flushing pending memory buffer before session summary %s", session_id, exc_info=True)
+    # 静态规则上提至纯静态 system（跨会话 & 切风格 100% 字节稳定），user 严格按 dialog → existing_concepts → style 排序
+    summary_user_payload = SUMMARY_USER_TEMPLATE.format(
+        dialog=dialog,
+        existing_concepts=existing_vocab,
+        style_name=style.get("name"),
+        structure="、".join(style.get("structure", [])),
+        tone=style.get("tone", ""),
+        instructions=style.get("instructions", ""),
+    )
     assembled = assembler.build_scenario_prompt(
         "session_summary",
-        task_payload=SUMMARY_PROMPT.format(
-            style_name=style.get("name"), structure="、".join(style.get("structure", [])), tone=style.get("tone", ""),
-            instructions=style.get("instructions", ""), existing_concepts=existing_vocab, dialog=dialog),
+        task_payload=summary_user_payload,
         session_settings=s.get("settings") or {},
         include_learner=True,
         subject=sess_subj,
-        extra_instructions=(
-            f"当前指定笔记风格：{style.get('name')}（ID: {style.get('id')}）\n"
-            f"结构骨架：{' → '.join(style.get('structure', []))}\n"
-            f"风格要求：{style.get('instructions', '')}"
-        ),
     )
-    sys_full = f"{assembled.system_static}\n\n{assembled.system_dynamic}" if assembled.system_dynamic else assembled.system_static
+    summary_static_sys = f"{assembled.system_static}\n\n{SUMMARY_SYSTEM_STATIC}"
     sum_llm = llm_for("summarize")
     is_mock_model = str(sum_llm.model.get("provider") or "").lower() == "mock"
     data = None
     try:
         res = await sum_llm.complete(
             assembled.user_prompt,
-            system=sys_full,
+            system=summary_static_sys,
+            system_dynamic=assembled.system_dynamic,
             purpose="session_summary",
             session_id=session_id,
             temperature=0.35,
@@ -368,37 +718,74 @@ async def _build_summary_payload(session_id: str, style_id: str | None = None) -
             pass
 
     if not isinstance(data, dict) or not str(data.get("body") or "").strip():
-        data = {"title": s["title"], "subject": "", "folder": "", "body": dialog[:2400], "concepts": [], "cards": [], "parking": []}
+        fb_body = dialog if len(dialog) <= 2400 else (dialog[:900] + "\n\n...\n\n" + dialog[-1400:])
+        data = {"title": s["title"], "subject": "", "folder": "", "body": fb_body, "concepts": [], "cards": [], "parking": []}
 
-    # 零延迟清洗总结草稿中的审计腔/空话/符号噪声（保留公式与代码块）
+    # 零延迟清洗总结草稿中的审计腔/空话/符号噪声与潜在受损 LaTeX 控制字符（保留公式与代码块）
+    from ..util import repair_corrupted_latex_text
     topic_ctx = f"{s.get('title', '')} {dialog[:300]}"
-    raw_title = str(data.get("title") or s["title"]).strip()
+    raw_title = repair_corrupted_latex_text(str(data.get("title") or s["title"]).strip())
     if _BAD_CONCEPT_RE.search(raw_title) and len(raw_title) > 14:
         h1_m = re.search(r"(?m)^#\s+(.+)$", str(data.get("body") or ""))
         if h1_m and not _BAD_CONCEPT_RE.search(h1_m.group(1)):
             raw_title = h1_m.group(1).strip()
     data["title"], _ = expression.sanitize_learner_text(raw_title, topic_ctx)
-    data["body"], _ = expression.sanitize_learner_text(str(data.get("body") or ""), topic_ctx)
+    raw_body_fixed = repair_corrupted_latex_text(str(data.get("body") or ""))
+    data["body"], _ = expression.sanitize_learner_text(raw_body_fixed, topic_ctx)
+    data["body"] = _repair_markdown_tables(data["body"])
     if isinstance(data.get("cards"), list):
         for card in data["cards"]:
             if isinstance(card, dict):
                 if card.get("front"):
-                    card["front"], _ = expression.sanitize_learner_text(str(card["front"]), topic_ctx)
+                    card["front"], _ = expression.sanitize_learner_text(repair_corrupted_latex_text(str(card["front"])), topic_ctx)
                 if card.get("back"):
-                    card["back"], _ = expression.sanitize_learner_text(str(card["back"]), topic_ctx)
+                    card["back"], _ = expression.sanitize_learner_text(repair_corrupted_latex_text(str(card["back"])), topic_ctx)
+
+    raw_subj = str(data.get("subject") or "").strip()
+    pre_names = [
+        _clean_concept_name(_strip_idea_prefix(c.get("name") or ""))
+        for c in (data.get("concepts") if isinstance(data.get("concepts"), list) else [])
+        if isinstance(c, dict)
+    ]
+    if not raw_subj or raw_subj in _GENERIC_NOTE_BUCKETS:
+        hint_blob = f"{s.get('topic') or ''} {s.get('title') or ''} {data['title']} {' '.join(n for n in pre_names[:4] if n)}"
+        inferred_subj = _infer_session_subject(hint_blob, str(data.get("folder") or ""))
+        if inferred_subj:
+            raw_subj = inferred_subj
+            data["subject"] = raw_subj
+    canon_note_subj = _subj.normalize_subject(raw_subj, f"{data['title']} {s.get('topic') or ''}")
+    if canon_note_subj:
+        raw_subj = canon_note_subj
+        data["subject"] = raw_subj
+    title_low = str(data.get("title") or "").casefold()
 
     clean_concepts: list[dict] = []
     seen_cn: set[str] = set()
     for c in data.get("concepts", []) if isinstance(data.get("concepts"), list) else []:
         if not isinstance(c, dict):
             continue
-        cn = _clean_concept_name(c.get("name") or "")
+        cn = _clean_concept_name(_strip_idea_prefix(c.get("name") or ""))
         if not _is_valid_concept_name(cn) or cn.casefold() in seen_cn:
             continue
+        # 单科笔记总结严禁顺手把外学科杂项概念（如在操作系统笔记里混进 B+树）写入概念列表
+        if canon_note_subj and cn.casefold() not in title_low:
+            c_subj_norm = _subj.normalize_subject(c.get("subject"), cn)
+            if c_subj_norm and not _subj.are_subjects_same_track(canon_note_subj, c_subj_norm):
+                continue
         seen_cn.add(cn.casefold())
-        c_sum, _ = expression.sanitize_learner_text(str(c.get("summary") or ""), topic_ctx)
-        clean_concepts.append({**c, "name": cn, "summary": c_sum})
+        c_sum, _ = expression.sanitize_learner_text(repair_corrupted_latex_text(str(c.get("summary") or "")), topic_ctx)
+        c_final_subj = _subj.normalize_subject(c.get("subject"), cn) or raw_subj
+        clean_concepts.append({**c, "name": cn, "subject": c_final_subj, "summary": c_sum})
     data["concepts"] = clean_concepts
+
+    data["folder"] = _sanitize_note_folder(data.get("folder") or raw_subj, fallback_subject=raw_subj)
+    data["tags"] = _extract_auto_tags(
+        clean_concepts,
+        body=str(data.get("body") or ""),
+        existing_tags=data.get("tags") if isinstance(data.get("tags"), list) else None,
+        target_subject=canon_note_subj,
+        note_title=str(data.get("title") or ""),
+    )
 
     names = [c["name"] for c in clean_concepts]
     cands = await _candidate_concepts(names)
@@ -532,7 +919,7 @@ async def distill_session_handoff(
     llm = llm_for("summarize")
     is_mock = str(llm.model.get("provider") or "").lower() == "mock"
     if not is_mock and raw_total_chars > 360:
-        dialog = truncate_tokens(_build_dialog_with_attachments(msgs), 4800)
+        dialog = _build_dialog_with_attachments(msgs, max_tokens=4800)
         try:
             txt = await llm.text(
                 DISTILL_HANDOFF_PROMPT.format(dialog=dialog),
@@ -569,7 +956,7 @@ async def distill_session_handoff(
     }
 
 
-def _record_session_draft_ref(
+def record_session_draft_ref(
     session_id: str | None,
     draft_id: str,
     *,
@@ -608,6 +995,9 @@ def _record_session_draft_ref(
     sessions.update_session(session_id, {"meta": meta})
 
 
+_record_session_draft_ref = record_session_draft_ref
+
+
 def _insert_draft_row(session_id: str, payload: dict, *, source: str = "summary", message_id: str = "") -> dict:
     from ..learn import drafts as draft_store
 
@@ -642,43 +1032,87 @@ async def create_message_draft(
     folder: str = "",
     subject: str = "",
     style_id: str | None = None,
+    is_idea: bool = False,
 ) -> dict:
     """将对话中的单条解答送入草稿箱（而非绕过草稿箱直接落库），支持审阅与编辑知识脉络后再正式入库。"""
     from .seed import settings
+    from ..util import repair_corrupted_latex_text
 
     s = sessions.get_session(session_id)
     if not s:
         from ..errors import DomainNotFoundError
         raise DomainNotFoundError("ERR_CHAT_SESSION_NOT_FOUND", params={"session_id": session_id})
-    clean_body = str(body or "").strip()
+    clean_body = repair_corrupted_latex_text(str(body or "").strip())
     if not clean_body and message_id:
         m = sessions.get_message(message_id)
-        clean_body = str((m or {}).get("content") or "").strip()
+        clean_body = repair_corrupted_latex_text(str((m or {}).get("content") or "").strip())
     if not clean_body:
         from ..errors import DomainValueError
         raise DomainValueError("ERR_CHAT_DRAFT_BODY_EMPTY")
-    clean_title = str(title or s.get("title") or "对话摘录").strip()
+    clean_title = repair_corrupted_latex_text(str(title or s.get("title") or "对话摘录").strip())
     if _BAD_CONCEPT_RE.search(clean_title) and len(clean_title) > 14:
         h1_m = re.search(r"(?m)^#{1,3}\s+(.+)$", clean_body)
         if h1_m and not _BAD_CONCEPT_RE.search(h1_m.group(1)):
             clean_title = h1_m.group(1).strip()
     clean_title, _ = expression.sanitize_learner_text(clean_title, clean_body[:200])
     clean_body, _ = expression.sanitize_learner_text(clean_body, clean_title)
-    subj = str(subject or folder or "学习笔记").strip()
+
+    idea_flag = bool(is_idea or _IDEA_PREFIX_RE.match(clean_title))
+    req_folder = str(folder or "").strip()
+    req_subject = str(subject or "").strip()
+    sess_meta_subj = str(((s.get("meta") or {}).get("subject")) or "").strip()
+    hint_blob = f"{s.get('topic') or ''} {s.get('title') or ''} {clean_title} {clean_body[:260]}"
+    inferred_subj = _infer_session_subject(hint_blob, sess_meta_subj)
+
+    if req_subject and req_subject not in _GENERIC_NOTE_BUCKETS:
+        subj = req_subject
+    elif req_folder and req_folder not in _GENERIC_NOTE_BUCKETS:
+        subj = _infer_session_subject(req_folder, req_folder) or req_folder
+    elif inferred_subj:
+        subj = inferred_subj
+    else:
+        subj = "学习笔记"
+
+    eff_folder_raw = req_folder if (req_folder and req_folder not in _GENERIC_NOTE_BUCKETS) else subj
+    clean_folder = _sanitize_note_folder(eff_folder_raw, fallback_subject=subj) or "学习笔记"
+
     style = prompts.note_style(style_id or (s.get("settings") or {}).get("note_style") or settings().get("default_note_style"))
     style_short = str(style["id"]).removeprefix("style:")
-    # 尝试从标题/双链中提取候选概念并匹配已有图谱概念，便于草稿箱中继续编辑关联
-    wiki_terms = [_clean_concept_name(w.split("|")[0].split("#")[0]) for w in re.findall(r"\[\[([^\]]+)\]\]", clean_body)]
-    seed_names = [n for n in dict.fromkeys([_clean_concept_name(clean_title), *wiki_terms]) if _is_valid_concept_name(n)][:4]
+    # 剥离“想法 · ”等前缀后提取候选概念并按 casefold 去重，彻底杜绝 [想法 · X, X] 双重标签
+    stripped_title_concept = _clean_concept_name(_strip_idea_prefix(clean_title))
+    wiki_terms = [_clean_concept_name(_strip_idea_prefix(w.split("|")[0].split("#")[0])) for w in re.findall(r"\[\[([^\]]+)\]\]", clean_body)]
+    inline_hash_tags = [
+        _clean_concept_name(_strip_idea_prefix(m_t.group(1)))
+        for m_t in re.finditer(r"(?:^|[\s，。；、（(])#([\u4e00-\u9fffA-Za-z0-9_+-]{2,20})", clean_body)
+    ]
+    raw_candidates = ([*inline_hash_tags, *wiki_terms, stripped_title_concept] if idea_flag and inline_hash_tags else [stripped_title_concept, *wiki_terms, *inline_hash_tags])
+    seed_names: list[str] = []
+    seen_seed: set[str] = set()
+    for n in raw_candidates:
+        if not n or not _is_valid_concept_name(n):
+            continue
+        k = n.casefold()
+        if k not in seen_seed:
+            seen_seed.add(k)
+            seed_names.append(n)
+            if len(seed_names) >= (2 if idea_flag else 4):
+                break
     cands = await _candidate_concepts(seed_names, k=6) if seed_names else []
+    auto_tags = _extract_auto_tags(seed_names, body=clean_body, limit=2 if idea_flag else 6)
+    concept_kind = "idea" if idea_flag else "concept"
     payload = {
         "session_id": session_id,
         "title": clean_title or "对话摘录",
         "subject": subj,
-        "folder": str(folder or subj or "学习笔记").strip(),
+        "folder": clean_folder,
+        "tags": auto_tags,
+        "is_idea": idea_flag,
         "body": clean_body,
         "raw_source_body": clean_body,
-        "concepts": [{"name": cn, "subject": subj, "summary": f"来自对话摘录：{clean_title}", "mastery": 0.55} for cn in seed_names],
+        "concepts": [
+            {"name": cn, "subject": subj, "kind": concept_kind, "summary": f"来自对话摘录：{clean_title}", "mastery": 0.55}
+            for cn in seed_names
+        ],
         "cards": [],
         "parking": [],
         "open_questions": [],
@@ -737,7 +1171,7 @@ async def restyle_note_draft(did: str, style_id: str | None = None) -> dict:
     """原地切换单篇待审笔记草稿的体裁（deep_logic / outline 等），不生成重复草稿且不写入正式库。"""
     from ..learn import drafts as draft_store
 
-    d = get_draft(did)
+    d = draft_store.get_draft(did)
     if not d or d["status"] != "pending":
         from ..errors import DomainValueError
         raise DomainValueError("ERR_CHAT_DRAFT_NOT_PENDING", params={"draft_id": did})
@@ -793,6 +1227,7 @@ async def restyle_note_draft(did: str, style_id: str | None = None) -> dict:
                 new_body = ""
         if not new_body:
             new_body = _local_restyle_note(title, raw_src, target_style)
+        new_body = _repair_markdown_tables(new_body)
         next_payload = {
             **cur_p,
             "raw_source_body": raw_src,
@@ -820,111 +1255,79 @@ async def restyle_note_draft(did: str, style_id: str | None = None) -> dict:
     return updated
 
 
-def update_draft(did: str, edits: dict | None = None) -> dict:
-    """更新待确认草稿的标题、目录、正文与用户手动修改后的知识脉络关联（用于「先放草稿箱」持久化编辑）。"""
-    d = get_draft(did)
-    if not d or d["status"] != "pending":
-        from ..errors import DomainValueError
-        raise DomainValueError("ERR_CHAT_DRAFT_NOT_PENDING", params={"draft_id": did})
-    if d.get("kind") != "note":
-        from ..errors import DomainValueError
-        raise DomainValueError("ERR_CHAT_DRAFT_NOT_NOTE", params={"draft_id": did})
-    ed = edits or {}
-    p = {**d["payload"]}
-    for k in ("title", "body", "folder", "subject"):
-        if k in ed and ed[k] is not None:
-            if k == "body" and ed[k] != p.get("body"):
-                p["raw_source_body"] = ed[k]
-                p["body_edited_by_user"] = True
-            p[k] = ed[k]
-    if isinstance(ed.get("links"), list):
-        clean_links = []
-        for l in ed["links"]:
-            if not isinstance(l, dict):
-                continue
-            src = str(l.get("from") or "").strip()
-            dst = str(l.get("to") or "").strip()
-            if not src or not dst or src == dst:
-                continue
-            clean_links.append({
-                "from": src,
-                "to": dst,
-                "type": str(l.get("type") or "similar").strip(),
-                "reason": str(l.get("reason") or "").strip(),
-                "confidence": float(l.get("confidence", 0.85) or 0.85),
-                "origin": str(l.get("origin") or "user"),
-            })
-        p["links"] = clean_links
-    from ..learn import drafts as draft_store
-
-    draft_store.update_draft_row(did, title=str(p.get("title") or d.get("title") or "笔记草稿"), payload=p)
-    _record_session_draft_ref(
-        d.get("session_id"),
-        did,
-        title=str(p.get("title") or "笔记草稿"),
-        style_name=str(p.get("style_name") or ""),
-        status="pending",
-        source=str(p.get("source") or "summary"),
-        message_id=str(p.get("source_message_id") or ""),
-    )
-    return get_draft(did)
-
-
-def get_draft(did: str) -> dict | None:
-    from ..learn import drafts as draft_store
-
-    return draft_store.get_draft(did)
-
-
-def list_drafts(status: str | None = "pending", session_id: str | None = None) -> list[dict]:
-    from ..learn import drafts as draft_store
-
-    return draft_store.list_drafts(status, kind="note", session_id=session_id)
-
-
 async def accept_draft(did: str, edits: dict | None = None) -> dict:
-    """确认草稿：写笔记 → 更新知识网（支持用户自定义/修改关联、自动补建概念与掌握度）→ 复习卡片 → 停车场 → 记忆。"""
-    d = get_draft(did)
+    """确认笔记草稿：写笔记 → 经单一双轨事件入口更新知识网 → 复习卡片 → 停车场 → 记忆。"""
+    from ..learn import drafts as draft_store
+
+    d = draft_store.get_draft(did)
     if not d or d["status"] != "pending":
         from ..errors import DomainValueError
         raise DomainValueError("ERR_CHAT_DRAFT_NOT_PENDING", params={"draft_id": did})
     if d.get("kind") != "note":
         from ..errors import DomainValueError
         raise DomainValueError("ERR_CHAT_DRAFT_NOT_NOTE", params={"draft_id": did})
+    from ..util import repair_corrupted_latex_text
     ed = edits or {}
-    p = {**d["payload"], **{k: v for k, v in ed.items() if k in ("title", "body", "folder", "subject")}}
+    orig_payload = d["payload"] if isinstance(d.get("payload"), dict) else {}
+    orig_folder = str(orig_payload.get("folder") or "").strip()
+    orig_subject = str(orig_payload.get("subject") or "").strip()
+    p = {**orig_payload, **{k: v for k, v in ed.items() if k in ("title", "body", "folder", "subject", "tags")}}
+    # 若用户在草稿箱显式修改了目标 folder 且未单独指定新 subject，则同步修正 subject 与草稿内概念学科，避免跨科分裂
+    new_folder_ed = str(ed.get("folder") or "").strip() if "folder" in ed else ""
+    explicit_subj_ed = str(ed.get("subject") or "").strip() if "subject" in ed else ""
+    if new_folder_ed and new_folder_ed != orig_folder and (not explicit_subj_ed or explicit_subj_ed == orig_subject):
+        synced_subj = _infer_session_subject(new_folder_ed, new_folder_ed) or new_folder_ed
+        p["subject"] = synced_subj
+        if isinstance(p.get("concepts"), list):
+            synced_concepts: list[dict] = []
+            for c_item in p["concepts"]:
+                if isinstance(c_item, dict):
+                    c_sub = str(c_item.get("subject") or "").strip()
+                    if not c_sub or c_sub == orig_subject or c_sub == orig_folder:
+                        synced_concepts.append({**c_item, "subject": synced_subj})
+                    else:
+                        synced_concepts.append(c_item)
+                else:
+                    synced_concepts.append(c_item)
+            p["concepts"] = synced_concepts
+    p["title"] = repair_corrupted_latex_text(str(p.get("title") or "未命名笔记"))
+    p["body"] = _repair_markdown_tables(repair_corrupted_latex_text(str(p.get("body") or "")))
     # 优先采纳用户在弹窗中手动编辑/新增/删改后的 links 列表；否则兼容旧版 accepted_links 下标过滤
+    orig_links = [l for l in (orig_payload.get("links") or []) if isinstance(l, dict)]
     if isinstance(ed.get("links"), list):
-        links = []
-        for l in ed["links"]:
-            if not isinstance(l, dict):
-                continue
-            src = str(l.get("from") or "").strip()
-            dst = str(l.get("to") or "").strip()
-            if not src or not dst or src == dst:
-                continue
-            links.append({
-                "from": src,
-                "to": dst,
-                "type": str(l.get("type") or "similar").strip(),
-                "reason": str(l.get("reason") or "").strip(),
-                "confidence": float(l.get("confidence", 0.85) or 0.85),
-                "origin": str(l.get("origin") or "user"),
-            })
+        links = draft_store.sanitize_draft_links(ed["links"])
         p["links"] = links
     else:
         accepted = ed.get("accepted_links")
         links = p.get("links", [])
         if accepted is not None:
             links = [l for i, l in enumerate(links) if i in set(accepted)]
+    approved_pairs: set[tuple[str, str]] = set()
+    for l in links:
+        if isinstance(l, dict):
+            a_nm = str(l.get("from") or "").strip().casefold()
+            b_nm = str(l.get("to") or "").strip().casefold()
+            if a_nm and b_nm:
+                approved_pairs.add((a_nm, b_nm))
+                approved_pairs.add((b_nm, a_nm))
+    rejected_pairs: set[tuple[str, str]] = set()
+    for l in orig_links:
+        a_nm = str(l.get("from") or "").strip().casefold()
+        b_nm = str(l.get("to") or "").strip().casefold()
+        if a_nm and b_nm and (a_nm, b_nm) not in approved_pairs:
+            rejected_pairs.add((a_nm, b_nm))
+            rejected_pairs.add((b_nm, a_nm))
     result = {"note": None, "concepts": [], "links": [], "cards": 0}
-    main_mastery = max([float(c.get("mastery", 0.5) or 0.5) for c in p.get("concepts", []) if isinstance(c, dict)] or [0.5])
+    main_mastery = min(
+        0.72,
+        max([float(c.get("mastery", 0.5) or 0.5) for c in p.get("concepts", []) if isinstance(c, dict)] or [0.5]),
+    )
     from ..vault import store
     sid = d.get("session_id") or p.get("session_id") or ""
     src_type = str(d.get("source_type") or ("chat_message" if p.get("source") == "chat_message" else "chat_summary"))
     note_style_short = str(p.get("style_id") or str(p.get("style") or "deep_logic").removeprefix("style:"))
     fm: dict = {
-        "status": "mastered" if main_mastery >= 0.8 else "learning",
+        "status": "learning",
         "mastery": round(main_mastery, 2),
         "subject": p.get("subject") or "",
         "source": f"session-{sid}" if sid else (d.get("source_ref") or p.get("source") or "ai_draft"),
@@ -935,13 +1338,23 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
     }
     if p.get("source_message_id"):
         fm["source_message_id"] = str(p["source_message_id"])
-    draft_tags = [str(x).strip().lstrip("#") for x in (p.get("tags") or []) if str(x).strip()] if isinstance(p.get("tags"), list) else []
+    raw_draft_tags = [str(x).strip().lstrip("#") for x in (p.get("tags") or []) if str(x).strip()] if isinstance(p.get("tags"), list) else []
+    draft_tags = _extract_auto_tags(
+        p.get("concepts") if isinstance(p.get("concepts"), list) else [],
+        body=str(p.get("body") or ""),
+        existing_tags=raw_draft_tags,
+        target_subject=str(p.get("subject") or ""),
+        note_title=str(p.get("title") or ""),
+    )
     if draft_tags:
         fm["tags"] = draft_tags
+        p["tags"] = draft_tags
+    clean_folder = _sanitize_note_folder(p.get("folder") or p.get("subject") or "", fallback_subject=str(p.get("subject") or ""))
+    p["folder"] = clean_folder
     note = store.create_note(
         p.get("title") or "未命名笔记",
         p.get("body", ""),
-        p.get("folder") or p.get("subject") or "",
+        clean_folder,
         frontmatter=fm,
         origin="ai",
     )
@@ -962,7 +1375,11 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
     if draft_tags:
         try:
             from ..graph import auto_link
-            await auto_link.sync_note_to_graph(note["path"])
+            await auto_link.sync_note_to_graph(
+                note["path"],
+                defer_embed=True,
+                exclude_link_pairs=rejected_pairs or None,
+            )
         except Exception as exc:  # noqa: BLE001
             log.debug("Failed syncing approved tagged draft note %s to graph: %s", note["path"], exc)
     try:
@@ -973,8 +1390,15 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
                 continue
             row = await graph.upsert_concept(c["name"], c.get("subject") or p.get("subject"), c.get("summary"),
                                              note_path=note["path"] if i == 0 else None)
-            m = float(c.get("mastery", 0.5) or 0.5)
-            graph.set_mastery(row["id"], max(m, float(row.get("mastery") or 0)))
+            graph.record_concept_event(
+                row["id"],
+                "note_written",
+                {
+                    "note_path": note["path"],
+                    "source": "draft_commit",
+                    "draft_id": did,
+                },
+            )
             name2id[c["name"]] = row["id"]
             result["concepts"].append(row["name"])
         for cand in p.get("candidates", []):
@@ -1003,16 +1427,19 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
                     b = row_b["id"]
                 name2id[dst_name] = b
             if a and b and a != b:
+                ltype = str(l.get("type") or "similar").strip()
+                if ltype == "prereq" and graph.would_create_prereq_cycle(a, b):
+                    continue
                 graph.add_link(
                     a,
                     b,
-                    l.get("type", "similar"),
+                    ltype,
                     l.get("reason", ""),
                     confirmed=True,
                     origin=l.get("origin") or "ai",
                     confidence=float(l.get("confidence", 0.7) or 0.7),
                 )
-                result["links"].append(f"{src_name} -{l.get('type')}-> {dst_name}")
+                result["links"].append(f"{src_name} -{ltype}-> {dst_name}")
     except ImportError:
         pass
     try:
@@ -1064,9 +1491,3 @@ async def accept_draft(did: str, edits: dict | None = None) -> dict:
     if p.get("source") != "chat_message" and d.get("session_id"):
         sessions.update_session(d["session_id"], {"ended": 1})
     return result
-
-
-def reject_draft(did: str) -> None:
-    from ..learn import drafts as draft_store
-
-    draft_store.discard_draft(did)

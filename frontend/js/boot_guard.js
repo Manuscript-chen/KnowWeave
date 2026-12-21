@@ -473,7 +473,7 @@ export async function oneClickSelfHeal(app) {
   nativeStorageSet(CUSTOM_MODULES_PAUSED_KEY, '');
   _syncToastClearance(false);
   setSafeMode(false);
-  recordRuntimeEvent('info', '已完成一键安全自愈（外观与动效已复位，笔记/数据库/密钥完整保留）');
+  recordRuntimeEvent('info', '已完成一键安全自愈（外观与动效已复位，笔记、数据库与密钥完整保留）');
   toast(
     _isEn()
       ? 'Safe self-heal complete. Reloading in normal mode (notes, database & keys intact).'

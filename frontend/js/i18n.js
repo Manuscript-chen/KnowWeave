@@ -87,8 +87,13 @@ const DICTS = {
     'set.dark': '深色',
     'set.palette': '主题强调色',
     'set.font': '阅读字体',
-    'set.font_sans': '现代无衬线',
+    'set.font_sans': '现代黑体',
     'set.font_serif': '出版宋体',
+    'set.font_fangsong': '书卷仿宋',
+    'set.font_kaiti': '手写楷体',
+    'set.font_rounded': '圆润柔和',
+    'set.font_mono': '等宽极客',
+    'set.font_system': '系统原生',
     'set.in_use': '使用中',
     'set.btn_style': '按钮触感',
     'set.btn_style_hint': '微厚度哑光实体手感，按下即感下压反馈（遵循减少动态设置）',
@@ -125,14 +130,14 @@ const DICTS = {
     'learn.ai_gen': 'AI 出题',
     'learn.empty_sets': '暂无已导入题集',
     'learn.empty_arena': '从左侧选择题集，或在上方输入主题由 AI 即时出题',
-    'learn.empty_wrong': '当前没有未巩固的错题 ✓',
+    'learn.empty_wrong': '当前没有未巩固的错题',
     'learn.wrong_title': '错题复盘与变式练习（连对 3 次就过关）',
     'learn.wrong_hint': '讲解相关新概念时会自动穿插这些错题',
     'learn.topic_ph': '输入考察知识点或主题（如：环形缓冲区、Dijkstra 最短路、SQL 聚合）…',
     'store.title': '资料商城',
     'store.subtitle': '收录离线内置种子与开源在线题库讲义（覆盖高中、大学、考研、竞赛及语言词汇），一键下载导入并完整保留许可证与署名。',
     'store.pick_questions': '按需挑题',
-    'store.import_mine': '+ 导入我的题库/资料',
+    'store.import_mine': '+ 导入我的题库或资料',
     'store.remote_cfg': '远程目录',
     'store.tab_all': '全部',
     'store.tab_quiz': '题库',
@@ -249,6 +254,11 @@ const DICTS = {
     'set.font': 'Reading Font',
     'set.font_sans': 'Modern Sans',
     'set.font_serif': 'Editorial Serif',
+    'set.font_fangsong': 'Book FangSong',
+    'set.font_kaiti': 'Calligraphic Kai',
+    'set.font_rounded': 'Soft Rounded',
+    'set.font_mono': 'Monospace',
+    'set.font_system': 'System Native',
     'set.in_use': 'Active',
     'set.btn_style': 'Button Feel',
     'set.btn_style_hint': 'Matte micro-depth tactile feedback without glare (respects reduced motion)',
@@ -285,7 +295,7 @@ const DICTS = {
     'learn.ai_gen': 'Generate',
     'learn.empty_sets': 'No question sets yet',
     'learn.empty_arena': 'Select a set on the left or enter a topic above to generate questions',
-    'learn.empty_wrong': 'No unmastered mistakes right now ✓',
+    'learn.empty_wrong': 'No unmastered mistakes right now',
     'learn.wrong_title': 'Mistake Review & Variants (3 correct in a row to clear)',
     'learn.wrong_hint': 'Related mistakes are interleaved automatically during tutoring',
     'learn.topic_ph': 'Enter a topic or concept (e.g. Ring Buffer, Dijkstra, SQL Joins)…',
@@ -409,6 +419,11 @@ const DICTS = {
     'set.font': '本文フォント',
     'set.font_sans': 'モダンゴシック',
     'set.font_serif': '出版明朝',
+    'set.font_fangsong': '仿宋風',
+    'set.font_kaiti': '楷書体',
+    'set.font_rounded': '丸ゴシック',
+    'set.font_mono': '等幅フォント',
+    'set.font_system': 'システム標準',
     'set.in_use': '使用中',
     'set.btn_style': 'ボタンの質感',
     'set.btn_style_hint': '反射のない微厚ボタンと押下フィードバック（モーション軽減設定に準拠）',
@@ -445,7 +460,7 @@ const DICTS = {
     'learn.ai_gen': 'AI 出題',
     'learn.empty_sets': '問題集はまだありません',
     'learn.empty_arena': '左から問題集を選ぶか、上でテーマを入力して出題してください',
-    'learn.empty_wrong': '未定着の間違いはありません ✓',
+    'learn.empty_wrong': '未定着の間違いはありません',
     'learn.wrong_title': '間違い分析と類題演習（3回連続正解で定着）',
     'learn.wrong_hint': '関連する新概念の学習時に自動で出題されます',
     'learn.topic_ph': 'テーマや概念を入力（例：リングバッファ、ダイクストラ法、SQL結合）…',
@@ -658,6 +673,7 @@ export function translateUiSubtree(root = typeof document !== 'undefined' ? docu
  if (!root || typeof document === 'undefined') return;
  const targetEl = root === document ? document.body : root;
  if (!targetEl) return;
+ if (targetEl !== document.body && _isProtectedNode(targetEl, NO_I18N_ATTR_SELECTOR)) return;
 
  // 1. Translate/restore attributes (placeholder / title / aria-label / data-tip; includes <textarea> attrs!)
  const processElementAttrs = (el) => {
@@ -739,14 +755,20 @@ export function startI18nObserver() {
   if (lang === 'zh-CN') return;
   for (let i = 0; i < mutations.length; i++) {
    const m = mutations[i];
+   if (m.target?.nodeType === 1 && _isProtectedNode(m.target, NO_I18N_ATTR_SELECTOR)) continue;
    if (m.type === 'childList') {
     for (let j = 0; j < m.addedNodes.length; j++) {
      const nd = m.addedNodes[j];
-     if (nd.nodeType === 1) _i18nPendingRoots.add(nd);
-     else if (nd.nodeType === 3 && nd.parentElement) _i18nPendingRoots.add(nd.parentElement);
+     if (nd.nodeType === 1) {
+      if (!_isProtectedNode(nd, NO_I18N_ATTR_SELECTOR)) _i18nPendingRoots.add(nd);
+     } else if (nd.nodeType === 3 && nd.parentElement && !_isProtectedNode(nd.parentElement, NO_I18N_TEXT_SELECTOR)) {
+      _i18nPendingRoots.add(nd.parentElement);
+     }
     }
    } else if (m.type === 'characterData' && m.target?.parentElement) {
-    _i18nPendingRoots.add(m.target.parentElement);
+    if (!_isProtectedNode(m.target.parentElement, NO_I18N_TEXT_SELECTOR)) {
+     _i18nPendingRoots.add(m.target.parentElement);
+    }
    } else if (m.type === 'attributes' && m.target?.nodeType === 1) {
     _i18nPendingRoots.add(m.target);
    }

@@ -57,14 +57,16 @@ function getSafeAreaBottomPx() {
 }
 
 function loadDialState() {
-  // 手机端 App 与电脑桌面壳默认开启应用内圆盘导览球；普通 Web 浏览器默认收起为极小唤出点（Alt+S 或点击随时唤出）
-  const defaultVisible = isMobileViewport() || isNativeDesktopApp();
+  // 方案 2：手机端默认彻底关闭悬浮球（由左上角 ≡ 统一主导航抽屉承担导航，仅在设置开启 floating_ball 时启用）
+  // 电脑桌面壳保持默认可见；普通桌面浏览器默认收起为极小唤出点（Alt+S 随时唤出）
+  const mob = isMobileViewport();
+  const defaultVisible = mob ? false : isNativeDesktopApp();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { visible: defaultVisible, desktopPos: null, mobilePos: null, hasExplicitVisible: false };
     const parsed = JSON.parse(raw);
     const hasExplicitVisible = parsed.visible !== undefined;
-    const visible = hasExplicitVisible ? Boolean(parsed.visible) : defaultVisible;
+    const visible = mob ? false : (hasExplicitVisible ? Boolean(parsed.visible) : defaultVisible);
     const clampPos = (p) =>
       p && typeof p.rx === 'number' && typeof p.ry === 'number'
         ? { rx: Math.max(0.04, Math.min(0.96, p.rx)), ry: Math.max(0.05, Math.min(0.96, p.ry)) }
@@ -98,7 +100,8 @@ export class FloatingSpiroWidget {
     this.app = app;
     this.registry = registry || createDefaultSpiroRegistry();
     const saved = loadDialState();
-    this.visible = saved.visible;
+    this._mobileFloatingBallEnabled = Boolean(app?.interactionPrefs?.floating_ball);
+    this.visible = isMobileViewport() ? this._mobileFloatingBallEnabled : saved.visible;
     this._hasExplicitVisible = Boolean(saved.hasExplicitVisible);
     this._wasMobileVp = isMobileViewport();
     this.desktopPos = saved.desktopPos;
@@ -270,20 +273,21 @@ export class FloatingSpiroWidget {
     const { vw, vh } = getViewportSize();
     const safeBot = getSafeAreaBottomPx();
     if (vw <= 860) {
-      // 手机端静息态：44px 功能球水平居中紧贴底缘（离安全区约 8px），避免悬高挡住今日计划与知识网节点；展开时平滑上浮留出 360° 轮盘空间
-      const restYPage = Math.max(120, vh - 30 - safeBot);
+      // 手机端静息态：停靠右下低干扰避让区，避开底部居中提示条与对话输入舱工具栏；展开时平滑向内上浮留出 360° 轮盘空间
+      const restXRight = Math.min(vw - 28, Math.max(vw - 36, Math.round(vw * 0.89)));
+      const restYPage = Math.max(120, vh - 32 - safeBot);
       if (this._isOnMobileChatComposer()) {
         const compEl = document.querySelector('#homeChatLayer .composer-dock') || document.querySelector('#homeChatLayer .composer-box');
         const rect = compEl ? compEl.getBoundingClientRect() : null;
-        const dockTop = rect && rect.height > 20 && rect.top > 180 ? rect.top : vh - 118 - safeBot;
-        const chatY = Math.max(120, Math.min(restYPage, dockTop - 28));
+        const dockTop = rect && rect.height > 20 && rect.top > 180 ? rect.top : vh - 124 - safeBot;
+        const chatY = Math.max(120, Math.min(restYPage, dockTop - 36));
         return {
-          x: Math.round(vw * 0.5),
+          x: restXRight,
           y: Math.round(chatY),
         };
       }
       return {
-        x: Math.round(vw * 0.5),
+        x: restXRight,
         y: Math.round(restYPage),
       };
     }
@@ -531,9 +535,33 @@ export class FloatingSpiroWidget {
     this.setVisible(!this.visible);
   }
 
+  setFloatingBallPref(enabled) {
+    this._mobileFloatingBallEnabled = Boolean(enabled);
+    if (isMobileViewport()) {
+      this.visible = this._mobileFloatingBallEnabled;
+      if (!this.visible && ['expanded', 'unfolding'].includes(this.engine?.state)) {
+        this.engine.collapseToIdle();
+      }
+      this._applyVisibilityDOM(false);
+      if (this.visible) {
+        this._syncResponsiveParams();
+        this._updatePositions(true);
+      }
+    }
+  }
+
   _applyVisibilityDOM(animate = true) {
+    const mob = isMobileViewport();
+    const disabledOnMob = mob && !this._mobileFloatingBallEnabled && !this.visible;
     this.root.classList.toggle('is-hidden', !this.visible);
-    this.switchDock.classList.toggle('is-minimized', !this.visible);
+    if (this.cornerTrigger) this.cornerTrigger.classList.toggle('is-hidden', !this.visible);
+    if (this.coreHit) {
+      this.coreHit.tabIndex = this.visible ? 0 : -1;
+      if (this.visible) this.coreHit.removeAttribute('aria-hidden');
+      else this.coreHit.setAttribute('aria-hidden', 'true');
+    }
+    this.switchDock.classList.toggle('is-hidden', disabledOnMob);
+    this.switchDock.classList.toggle('is-minimized', !this.visible && !disabledOnMob);
     if (!animate) {
       this.root.style.transition = 'none';
       requestAnimationFrame(() => {
@@ -650,47 +678,67 @@ export class FloatingSpiroWidget {
       this.setVisible(true);
     });
 
+    this._abortCtl?.abort();
+    this._abortCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const sig = this._abortCtl?.signal;
+    const opt = sig ? { signal: sig } : undefined;
+    const passiveOpt = sig ? { passive: true, signal: sig } : { passive: true };
+
     // 今日计划进度由首页渲染时广播，功能球外圈细环顺时针填充
-    window.addEventListener('kw:plan-progress', (e) => this.setPlanProgress(e.detail));
+    window.addEventListener('kw:plan-progress', (e) => this.setPlanProgress(e.detail), opt);
     if (window.__kwPlanProgress) this.setPlanProgress(window.__kwPlanProgress);
     else this.setPlanProgress(null);
 
     // 手机端软键盘弹出或聚焦任意输入控件（含 API 密钥框）时自动隐身让位，避免挡住输入与粘贴
-    document.addEventListener('focusin', (e) => {
-      if (!isMobileViewport()) return;
-      const tag = e.target?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) {
-        this.root?.classList.add('is-typing-tuck');
-      }
-    });
-    document.addEventListener('focusout', () => {
-      setTimeout(() => {
-        const ae = document.activeElement;
-        const tag = ae?.tagName;
-        if (!ae || (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !ae.isContentEditable)) {
-          this.root?.classList.remove('is-typing-tuck');
-          this._updatePositions(false);
+    document.addEventListener(
+      'focusin',
+      (e) => {
+        if (!isMobileViewport()) return;
+        const tag = e.target?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) {
+          this.root?.classList.add('is-typing-tuck');
         }
-      }, 60);
-    });
+      },
+      opt
+    );
+    document.addEventListener(
+      'focusout',
+      () => {
+        if (this._focusOutTimer) clearTimeout(this._focusOutTimer);
+        this._focusOutTimer = setTimeout(() => {
+          this._focusOutTimer = 0;
+          const ae = document.activeElement;
+          const tag = ae?.tagName;
+          if (!ae || (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !ae.isContentEditable)) {
+            this.root?.classList.remove('is-typing-tuck');
+            this._updatePositions(false);
+          }
+        }, 60);
+      },
+      opt
+    );
 
     const onViewportChange = () => {
       const nowMob = isMobileViewport();
       if (nowMob !== this._wasMobileVp) {
         this._wasMobileVp = nowMob;
-        if (!this._hasExplicitVisible) {
-          this.visible = nowMob;
+        if (nowMob) {
+          this.visible = Boolean(this._mobileFloatingBallEnabled);
+          this._applyVisibilityDOM(false);
+        } else if (!this._hasExplicitVisible) {
+          this.visible = isNativeDesktopApp();
           this._applyVisibilityDOM(false);
         }
       }
       this._syncResponsiveParams();
       this._updatePositions(true);
     };
-    window.addEventListener('resize', onViewportChange, { passive: true });
-    window.visualViewport?.addEventListener?.('resize', onViewportChange, { passive: true });
+    window.addEventListener('resize', onViewportChange, passiveOpt);
+    window.visualViewport?.addEventListener?.('resize', onViewportChange, passiveOpt);
     try {
-      const mql = window.matchMedia('(max-width: 860px)');
-      mql.addEventListener?.('change', onViewportChange);
+      this._mql = window.matchMedia('(max-width: 860px)');
+      this._onViewportChange = onViewportChange;
+      this._mql.addEventListener?.('change', onViewportChange, opt);
     } catch {}
     if (typeof ResizeObserver !== 'undefined') {
       this._vpRo = new ResizeObserver(onViewportChange);
@@ -702,14 +750,18 @@ export class FloatingSpiroWidget {
       });
     }
 
-    window.addEventListener('keydown', (e) => {
-      if (e.altKey && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        this.toggleVisible();
-      } else if (e.key === 'Escape' && ['expanded', 'unfolding'].includes(this.engine.state)) {
-        this.engine.collapseToIdle();
-      }
-    });
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.altKey && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          this.toggleVisible();
+        } else if (e.key === 'Escape' && ['expanded', 'unfolding'].includes(this.engine.state)) {
+          this.engine.collapseToIdle();
+        }
+      },
+      opt
+    );
   }
 
   refreshLanguage() {
@@ -731,6 +783,23 @@ export class FloatingSpiroWidget {
   }
 
   destroy() {
+    this._abortCtl?.abort();
+    this._abortCtl = null;
+    if (this._focusOutTimer) {
+      clearTimeout(this._focusOutTimer);
+      this._focusOutTimer = 0;
+    }
+    if (this._mql && this._onViewportChange) {
+      try {
+        this._mql.removeEventListener?.('change', this._onViewportChange);
+      } catch {}
+      this._mql = null;
+      this._onViewportChange = null;
+    }
+    this._vpRo?.disconnect();
+    this._vpRo = null;
+    this._dockRo?.disconnect();
+    this._dockRo = null;
     this.engine.stop();
     this.root?.remove();
     this.switchDock?.remove();

@@ -396,11 +396,35 @@ def put_preferences(changes: Any = Body(...)):
         raise AppError("ERR_INVALID_REQUEST", status_code=422)
     cur = get_preferences()
     candidate: dict = {}
+    explicit_clear = False
+    raw_inc_prof = changes.get("profile")
+    has_profile_update = isinstance(raw_inc_prof, dict) and len(raw_inc_prof) > 0
     for section, defaults in DEFAULT_USER_PREFS.items():
         inc = changes.get(section)
         if inc is not None and not isinstance(inc, dict):
             raise AppError("ERR_INVALID_PARAM", status_code=422, params={"field": section})
-        candidate[section] = {**(cur.get(section) or defaults), **(inc or {})}
+        base_sec = dict(cur.get(section) or defaults)
+        if section == "profile" and isinstance(inc, dict):
+            inc_clean = dict(inc)
+            explicit_clear = bool(inc_clean.pop("explicit_clear", False))
+            if not explicit_clear:
+                # 非显式清空时，严禁前端陈旧空包抹除已保存学段/专业/方向或将 onboarded=True 回退为 False
+                for str_k in ("display_name", "stage", "grade", "major", "bio"):
+                    if str_k in inc_clean and not str(inc_clean[str_k] or "").strip() and str(base_sec.get(str_k) or "").strip():
+                        inc_clean.pop(str_k, None)
+                if (
+                    "learning_tracks" in inc_clean
+                    and isinstance(inc_clean["learning_tracks"], list)
+                    and len(inc_clean["learning_tracks"]) == 0
+                    and isinstance(base_sec.get("learning_tracks"), list)
+                    and len(base_sec["learning_tracks"]) > 0
+                ):
+                    inc_clean.pop("learning_tracks", None)
+                if base_sec.get("onboarded") is True and inc_clean.get("onboarded") is False:
+                    inc_clean["onboarded"] = True
+            candidate[section] = {**base_sec, **inc_clean}
+        else:
+            candidate[section] = {**base_sec, **(inc or {})}
     if "rollover_hour" in changes:
         candidate["sprint_config"] = {**candidate["sprint_config"], "rollover_hour": changes["rollover_hour"]}
     try:
@@ -408,6 +432,8 @@ def put_preferences(changes: Any = Body(...)):
     except ValidationError as exc:
         raise HTTPException(422, exc.errors()) from None
     out = validated.model_dump()
+    if isinstance(out.get("profile"), dict):
+        out["profile"].pop("explicit_clear", None)
     if changes.get("appearance_updated_at"):
         try:
             out["appearance_updated_at"] = int(changes["appearance_updated_at"])
@@ -422,7 +448,7 @@ def put_preferences(changes: Any = Body(...)):
             out["profile_updated_at"] = int(changes["profile_updated_at"])
         except (TypeError, ValueError):
             out["profile_updated_at"] = int(time.time() * 1000)
-    elif isinstance(changes.get("profile"), dict) and changes["profile"]:
+    elif has_profile_update:
         out["profile_updated_at"] = int(time.time() * 1000)
     elif cur.get("profile_updated_at"):
         out["profile_updated_at"] = int(cur["profile_updated_at"])
@@ -436,70 +462,44 @@ def put_preferences(changes: Any = Body(...)):
         ws["searxng_url"] = web_engine.sanitize_searxng_url(ws.get("searxng_url"))
         ws["fetch_compress"] = bool(ws.get("fetch_compress", True))
 
-    prof_daily_changed = isinstance(changes.get("profile"), dict) and "daily_minutes" in changes["profile"]
+    prof_daily_changed = has_profile_update and "daily_minutes" in raw_inc_prof
     sprint_daily_changed = isinstance(changes.get("sprint_config"), dict) and "daily_minutes" in changes["sprint_config"]
     if prof_daily_changed and not sprint_daily_changed:
         out["sprint_config"]["daily_minutes"] = int(out["profile"]["daily_minutes"])
     elif sprint_daily_changed and not prof_daily_changed:
         out["profile"]["daily_minutes"] = int(out["sprint_config"]["daily_minutes"])
 
-    invalidate_today_plan = False
+    from .. import preferences as prefs_mod
+
+    confirm_val = (
+        bool(changes["interaction"]["confirm_note_write"])
+        if isinstance(changes.get("interaction"), dict) and "confirm_note_write" in changes["interaction"]
+        else None
+    )
     with db.tx():
         db.set_setting("user_preferences", out)
-        if isinstance(changes.get("profile"), dict) or sprint_daily_changed:
-            try:
-                from ..learn import learner
-                learner.sync_from_preferences(out["profile"])
-            except Exception:  # noqa: BLE001
-                log.warning("Failed to sync learner profile from preferences", exc_info=True)
-        if prof_daily_changed or isinstance(changes.get("sprint_config"), dict) or "rollover_hour" in changes:
-            sprint_cur = db.get_setting("learn_sprint_config", {}) or {}
-            next_sprint = {**(sprint_cur if isinstance(sprint_cur, dict) else {}), **(out.get("sprint_config") or {})}
-            db.set_setting("learn_sprint_config", next_sprint)
-            invalidate_today_plan = True
-        # 同步界面语言到 harness 设置，确保所有对话与辅助场景默认遵循学习者界面语言
-        lang_val = (out.get("appearance") or {}).get("language")
-        if lang_val:
-            try:
-                hs_cur = db.get_setting("harness", {}) or {}
-                if hs_cur.get("language") != lang_val:
-                    db.set_setting("harness", {**hs_cur, "language": str(lang_val)})
-            except Exception:  # noqa: BLE001
-                log.warning("Failed to sync harness language from preferences", exc_info=True)
-        if "vault_path" in changes:
-            db.set_setting("vault_path", changes["vault_path"] or None)
-        if isinstance(changes.get("interaction"), dict) and "confirm_note_write" in changes["interaction"]:
-            try:
-                from ..harness import tools as _tools
-                want_ask = bool(changes["interaction"]["confirm_note_write"])
-                for tname in _tools._NOTE_WRITE_TOOLS:
-                    cur_row = db.q1("SELECT policy FROM tool_policies WHERE tool=?", (tname,))
-                    if cur_row and cur_row.get("policy") == "deny":
-                        continue
-                    _tools.set_policy(tname, "ask" if want_ask else "auto")
-            except Exception:  # noqa: BLE001
-                log.warning("Failed to sync tool_policies from confirm_note_write", exc_info=True)
+        invalidate_today_plan = prefs_mod.apply_preferences_tx_side_effects(
+            out,
+            sync_profile=(has_profile_update or sprint_daily_changed),
+            explicit_clear=explicit_clear,
+            sync_sprint_config=(prof_daily_changed or isinstance(changes.get("sprint_config"), dict) or "rollover_hour" in changes),
+            sync_language=(
+                isinstance(changes.get("appearance"), dict) and "language" in changes["appearance"]
+            ) or (has_profile_update and "language" in raw_inc_prof),
+            confirm_note_write=confirm_val,
+            allow_tool_policy_downgrade=True,
+            vault_path_set=("vault_path" in changes),
+            vault_path_value=changes.get("vault_path"),
+            source="put_preferences",
+        )
 
-    if invalidate_today_plan:
-        try:
-            from ..learn import planner
-            planner._invalidate_today_plan()
-        except Exception:  # noqa: BLE001
-            log.warning("Failed to invalidate today plan after preferences update", exc_info=True)
-    if isinstance(changes.get("web_search"), dict) or "tavily_api_key" in changes:
-        try:
-            from ..harness import web_engine
-            web_engine.clear_cache()
-            web_engine.reset_breakers()
-        except Exception:  # noqa: BLE001
-            log.warning("Failed to reset web_engine caches after preferences update", exc_info=True)
     if "tavily_api_key" in changes and changes["tavily_api_key"] is not None:
         registry.set_api_key("setting:tavily_api_key", changes["tavily_api_key"] or None)
-    try:
-        from ..harness import context as _ctx
-        _ctx.invalidate_all()
-    except Exception:  # noqa: BLE001
-        log.warning("Failed to invalidate context cache after preferences update", exc_info=True)
+    prefs_mod.run_post_preferences_invalidation(
+        invalidate_today_plan=invalidate_today_plan,
+        reset_web_engine=(isinstance(changes.get("web_search"), dict) or "tavily_api_key" in changes),
+        source="put_preferences",
+    )
     return get_preferences()
 
 
@@ -520,6 +520,7 @@ def skip_onboarding():
                 "learning_tracks": [],
                 "bio": "",
                 "onboarded": True,
+                "explicit_clear": True,
             }
         }
     )
@@ -533,7 +534,7 @@ def skip_onboarding():
         },
         _sync_prefs=False,
     )
-    planner._invalidate_today_plan()
+    planner.invalidate_today_plan()
     return get_preferences()
 
 
@@ -617,75 +618,76 @@ def export_config():
 def import_config(bundle: dict):
     from .. import config as cfg
     from ..harness import plugins, seed, tools
-    if isinstance(bundle.get("preferences"), dict):
-        put_preferences(bundle["preferences"])
-    if isinstance(bundle.get("harness_settings"), dict):
-        seed.update_settings(bundle["harness_settings"])
-    if isinstance(bundle.get("routes"), dict):
-        for task, mid in bundle["routes"].items():
-            try:
-                if task in registry.TASKS and registry.get_model(str(mid)):
-                    registry.set_route(task, str(mid))
-            except Exception:  # noqa: BLE001
-                pass
-    for p in bundle.get("personas") or []:
-        if isinstance(p, dict) and p.get("name"):
-            pid = str(p.get("id") or db.new_id())
-            raw_settings = p.get("settings") if "settings" in p else p.get("style")
-            settings_val = raw_settings if isinstance(raw_settings, str) else cfg.dumps(raw_settings if raw_settings is not None else {})
-            db.insert("personas", {
-                "id": pid,
-                "name": str(p.get("name") or "新角色"),
-                "description": str(p.get("description") or ""),
-                "system_prompt": str(p.get("system_prompt") or ""),
-                "settings": settings_val,
-                "builtin": 0,
-                "created": str(p.get("created") or db.now()),
-            }, replace=True)
-    for sk in bundle.get("skills") or []:
-        if isinstance(sk, dict) and sk.get("name"):
-            sid = str(sk.get("id") or db.new_id())
-            tools_val = sk.get("tools")
-            db.insert("skills", {
-                "id": sid,
-                "name": str(sk.get("name") or "新技能"),
-                "description": str(sk.get("description") or ""),
-                "instructions": str(sk.get("instructions") or ""),
-                "tools": cfg.dumps(tools_val or []) if not isinstance(tools_val, str) else tools_val,
-                "trigger": str(sk.get("trigger") or ""),
-                "enabled": 1 if sk.get("enabled", 1) else 0,
-                "builtin": 0,
-                "created": str(sk.get("created") or db.now()),
-                "last_used": sk.get("last_used"),
-                "use_count": int(sk.get("use_count") or 0),
-                "status": str(sk.get("status") or "active"),
-                "origin": str(sk.get("origin") or "user"),
-            }, replace=True)
-    for tpl in bundle.get("templates") or []:
-        if isinstance(tpl, dict) and tpl.get("name"):
-            tid = str(tpl.get("id") or db.new_id())
-            body_val = tpl.get("body")
-            kind_val = str(tpl.get("kind") or ("note_style" if tid.startswith("style:") else "prompt"))
-            db.insert("templates", {
-                "id": tid,
-                "kind": kind_val,
-                "name": str(tpl.get("name") or "新模板"),
-                "body": cfg.dumps(body_val) if not isinstance(body_val, str) else body_val,
-                "builtin": 0,
-                "created": str(tpl.get("created") or db.now()),
-            }, replace=True)
-    for ct in bundle.get("custom_tools") or []:
-        if isinstance(ct, dict) and ct.get("name"):
-            tools.save_custom_tool(ct)
-    for pl in bundle.get("plugins") or []:
-        if isinstance(pl, dict) and pl.get("id"):
-            plugins.save_plugin(pl)
-    for pid, st in (bundle.get("plugin_states") or {}).items():
-        if plugins.get_plugin(pid) and isinstance(st, dict):
-            plugins.save_plugin({"enabled": st.get("enabled", 1), "config": st.get("config", {})}, pid=pid)
-    for tname, pol in (bundle.get("tool_policies") or {}).items():
-        if pol in ("auto", "ask", "deny"):
-            tools.set_policy(tname, pol)
+    with db.tx():
+        if isinstance(bundle.get("preferences"), dict):
+            put_preferences(bundle["preferences"])
+        if isinstance(bundle.get("harness_settings"), dict):
+            seed.update_settings(bundle["harness_settings"])
+        if isinstance(bundle.get("routes"), dict):
+            for task, mid in bundle["routes"].items():
+                try:
+                    if task in registry.TASKS and registry.get_model(str(mid)):
+                        registry.set_route(task, str(mid))
+                except Exception:  # noqa: BLE001
+                    log.debug("Skipping invalid route %s -> %s during import_config", task, mid, exc_info=True)
+        for p in bundle.get("personas") or []:
+            if isinstance(p, dict) and p.get("name"):
+                pid = str(p.get("id") or db.new_id())
+                raw_settings = p.get("settings") if "settings" in p else p.get("style")
+                settings_val = raw_settings if isinstance(raw_settings, str) else cfg.dumps(raw_settings if raw_settings is not None else {})
+                db.insert("personas", {
+                    "id": pid,
+                    "name": str(p.get("name") or "新角色"),
+                    "description": str(p.get("description") or ""),
+                    "system_prompt": str(p.get("system_prompt") or ""),
+                    "settings": settings_val,
+                    "builtin": 0,
+                    "created": str(p.get("created") or db.now()),
+                }, replace=True)
+        for sk in bundle.get("skills") or []:
+            if isinstance(sk, dict) and sk.get("name"):
+                sid = str(sk.get("id") or db.new_id())
+                tools_val = sk.get("tools")
+                db.insert("skills", {
+                    "id": sid,
+                    "name": str(sk.get("name") or "新技能"),
+                    "description": str(sk.get("description") or ""),
+                    "instructions": str(sk.get("instructions") or ""),
+                    "tools": cfg.dumps(tools_val or []) if not isinstance(tools_val, str) else tools_val,
+                    "trigger": str(sk.get("trigger") or ""),
+                    "enabled": 1 if sk.get("enabled", 1) else 0,
+                    "builtin": 0,
+                    "created": str(sk.get("created") or db.now()),
+                    "last_used": sk.get("last_used"),
+                    "use_count": int(sk.get("use_count") or 0),
+                    "status": str(sk.get("status") or "active"),
+                    "origin": str(sk.get("origin") or "user"),
+                }, replace=True)
+        for tpl in bundle.get("templates") or []:
+            if isinstance(tpl, dict) and tpl.get("name"):
+                tid = str(tpl.get("id") or db.new_id())
+                body_val = tpl.get("body")
+                kind_val = str(tpl.get("kind") or ("note_style" if tid.startswith("style:") else "prompt"))
+                db.insert("templates", {
+                    "id": tid,
+                    "kind": kind_val,
+                    "name": str(tpl.get("name") or "新模板"),
+                    "body": cfg.dumps(body_val) if not isinstance(body_val, str) else body_val,
+                    "builtin": 0,
+                    "created": str(tpl.get("created") or db.now()),
+                }, replace=True)
+        for ct in bundle.get("custom_tools") or []:
+            if isinstance(ct, dict) and ct.get("name"):
+                tools.save_custom_tool(ct)
+        for pl in bundle.get("plugins") or []:
+            if isinstance(pl, dict) and pl.get("id"):
+                plugins.save_plugin(pl)
+        for pid, st in (bundle.get("plugin_states") or {}).items():
+            if plugins.get_plugin(pid) and isinstance(st, dict):
+                plugins.save_plugin({"enabled": st.get("enabled", 1), "config": st.get("config", {})}, pid=pid)
+        for tname, pol in (bundle.get("tool_policies") or {}).items():
+            if pol in ("auto", "ask", "deny"):
+                tools.set_policy(tname, pol)
     return {"ok": True}
 
 
@@ -766,6 +768,7 @@ def reset_user_data():
         dict.fromkeys((
             *tuple(getattr(cfg, "USER_DATA_SUBDIRS", ())),
             "media_uploads",
+            "visual_cache",
             "downloaded_kbs",
             "tool_outputs",
             "memories",
@@ -910,3 +913,55 @@ def export_crash_bundle_get(request: Request):
     """Voluntarily export a local-only, 5-class-sanitized `.zip` crash bundle via GET (loopback-only)."""
     _require_loopback_diagnostics(request)
     return _crash_bundle_response(None)
+
+
+class UpdateStageIn(BaseModel):
+    download_url: str = Field(min_length=8, max_length=2048)
+    sha256: str = Field(min_length=64, max_length=64)
+    version: str = Field(default="next", max_length=64)
+
+
+@router.get("/about")
+def system_about(request: Request):
+    """Return local app version, Python runtime mode, platform, and update capability metadata."""
+    _require_loopback_diagnostics(request)
+    import os
+    import platform as _plat
+    import sys as _sys
+    from .. import updater
+
+    app_root = updater.resolve_app_root()
+    dev_mode = updater.is_dev_checkout(app_root)
+    return {
+        "ok": True,
+        "version": config.APP_VERSION,
+        "is_prerelease": updater.is_prerelease(config.APP_VERSION),
+        "is_dev": dev_mode,
+        "can_install": updater.check_installation_writable(app_root),
+        "python_mode": os.environ.get("KW_PYTHON_MODE", "dev" if dev_mode else "system"),
+        "python_version": f"{_sys.version_info.major}.{_sys.version_info.minor}.{_sys.version_info.micro}",
+        "platform": f"{_plat.system()} {_plat.machine()}",
+        "github_repo": updater.get_github_repo(),
+        "release_url": f"https://github.com/{updater.get_github_repo()}/releases",
+        "signature_verification_enabled": bool(updater.get_updater_public_key()),
+    }
+
+
+@router.get("/update/check")
+async def check_system_update(request: Request, channel: str = "stable", force: bool = False):
+    """Check for application updates via net_guard + Ed25519 signature verification (loopback-only)."""
+    _require_loopback_diagnostics(request)
+    from .. import updater
+    return await updater.check_for_update(channel=channel, force=bool(force))
+
+
+@router.post("/update/stage")
+async def stage_system_update(body: UpdateStageIn, request: Request):
+    """Download & SHA-256 verify update package into data_dir/updates and prepare safe applier."""
+    _require_loopback_diagnostics(request)
+    from .. import updater
+    return await updater.stage_update_package(
+        download_url=body.download_url,
+        expected_sha256=body.sha256,
+        version=body.version,
+    )

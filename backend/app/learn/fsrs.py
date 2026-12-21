@@ -15,15 +15,19 @@
 """
 from __future__ import annotations
 
+import logging
 import math
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
 
-from .. import accel, db
+from .. import accel, config, db
 from ..errors import DomainValueError
 from . import NotFound
+
+log = logging.getLogger("kw.learn.fsrs")
 
 # ---------------------------------------------------------------- 参数
 W: tuple[float, ...] = (0.4872, 1.4003, 3.7145, 13.8206, 5.1618, 1.2298, 0.8975, 0.031, 1.6474,
@@ -230,8 +234,122 @@ def review(card_id: str, rating: int, now: datetime | None = None) -> dict:
     return out
 
 
+def recompute_card_from_logs(card_id: str, newly_inserted: int = 0) -> dict | None:
+    """按完整 review_logs 时间序确定性重算/推进 FSRS 复习卡状态，保证跨端离线交错复习后完全收敛。"""
+    card = get_card(card_id)
+    if not card or newly_inserted <= 0:
+        return card
+    raw_logs = db.q(
+        "SELECT id, rating, created FROM review_logs WHERE card_id=? ORDER BY created ASC, id ASC",
+        (card_id,),
+    )
+    if not raw_logs:
+        return card
+
+    parsed_logs: list[tuple[datetime, str, int]] = []
+    for r in raw_logs:
+        try:
+            rating = int(r.get("rating") or 0)
+        except (TypeError, ValueError):
+            continue
+        if rating not in RATINGS:
+            continue
+        raw_ts = r.get("created")
+        dt = _parse(str(raw_ts).replace("Z", "+00:00") if raw_ts else None) or datetime.now(timezone.utc)
+        parsed_logs.append((dt, str(r["id"]), rating))
+    if not parsed_logs:
+        return card
+    parsed_logs.sort(key=lambda x: (x[0], x[1]))
+
+    prev_reps = int(card.get("reps") or 0)
+    if len(parsed_logs) >= prev_reps:
+        sim: dict[str, Any] = {
+            "state": "new",
+            "stability": 0.0,
+            "difficulty": 0.0,
+            "last_review": None,
+            "reps": 0,
+            "lapses": 0,
+            "due": card.get("created") or db.now(),
+        }
+        for dt, _lid, rating in parsed_logs:
+            res = _schedule(sim, dt)[rating]
+            sim["lapses"] = int(sim["lapses"]) + (1 if rating == 1 and sim["state"] == "review" else 0)
+            sim["reps"] = int(sim["reps"]) + 1
+            sim["stability"] = res["stability"]
+            sim["difficulty"] = res["difficulty"]
+            sim["due"] = res["due"]
+            sim["state"] = res["state"]
+            sim["last_review"] = _iso(dt)
+    else:
+        # 兼容历史仅同步卡片快照而缺失早期 review_logs 的场景：累加 reps 并推进晚于 prev_last 的记录
+        sim = dict(card)
+        raw_last = card.get("last_review")
+        prev_last = _parse(str(raw_last).replace("Z", "+00:00") if raw_last else None)
+        sim["reps"] = prev_reps + newly_inserted
+        for dt, _lid, rating in parsed_logs:
+            if prev_last is not None and dt <= prev_last:
+                continue
+            res = _schedule(sim, dt)[rating]
+            sim["lapses"] = int(sim.get("lapses") or 0) + (1 if rating == 1 and sim.get("state") == "review" else 0)
+            sim["stability"] = res["stability"]
+            sim["difficulty"] = res["difficulty"]
+            sim["due"] = res["due"]
+            sim["state"] = res["state"]
+            sim["last_review"] = _iso(dt)
+
+    db.update(
+        "review_cards",
+        "id",
+        card_id,
+        {
+            "stability": sim["stability"],
+            "difficulty": sim["difficulty"],
+            "due": sim["due"],
+            "state": sim["state"],
+            "last_review": sim["last_review"],
+            "reps": sim["reps"],
+            "lapses": sim["lapses"],
+        },
+    )
+    return get_card(card_id)
+
+
+_BARE_CHOICE_BACK_RE = re.compile(r"^(?:[A-La-l](?:\s*[,、/]\s*[A-La-l])*|[0-9])$")
+
+
+def _heal_question_card_back(card: dict[str, Any]) -> dict[str, Any]:
+    """读时自愈旧库中背面仅存单字母（如 'A'）的错题复习卡：关联 questions 表补齐完整选项正文与简明解析并回写。"""
+    if card.get("kind") != "question" or not card.get("ref_id"):
+        return card
+    raw_back = str(card.get("back") or "").strip()
+    if raw_back and not _BARE_CHOICE_BACK_RE.match(raw_back):
+        return card
+    try:
+        qrow = db.q1(
+            "SELECT id, options, answer, explanation FROM questions WHERE id=?",
+            (str(card["ref_id"]),),
+        )
+        if not qrow:
+            return card
+        opts = config.loads(qrow.get("options"), []) or []
+        ans = str(qrow.get("answer") or raw_back or "").strip()
+        exp = str(qrow.get("explanation") or "").strip()
+        from . import exercises as _ex
+        new_back = _ex._build_question_card_back(
+            {"options": opts, "answer": ans, "explanation": exp},
+        )
+        if new_back and new_back != raw_back:
+            card["back"] = new_back
+            if card.get("id"):
+                db.update("review_cards", "id", card["id"], {"back": new_back})
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Failed healing question card back for %s: %s", card.get("id"), exc)
+    return card
+
+
 def due_cards(now: datetime | None = None, kind: str | None = None, limit: int = 50) -> list[dict]:
-    """到期卡片（due ≤ now），按到期时间升序；附带 retrievability。"""
+    """到期卡片（due ≤ now），按到期时间升序；附带 retrievability 并自动自愈单字母错题卡背面。"""
     t = _utc(now)
     limit = max(1, min(int(limit), 1000))
     sql = "SELECT * FROM review_cards WHERE due <= ?"
@@ -254,8 +372,37 @@ def due_cards(now: datetime | None = None, kind: str | None = None, limit: int =
         ret_arr = accel.fsrs_retrievability_batch(el, st)
         for r, rv in zip(rows, ret_arr):
             r["retrievability"] = round(float(rv), 4)
+            _heal_question_card_back(r)
     return rows
 
 
+def list_today_due_cards(
+    date_str: str | None = None,
+    *,
+    exclude_active_wrong: bool = True,
+    kind: str | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    """全站统一的今日到期记忆卡口径（逻辑自然日截止 + 默认排除未毕业错题本重复卡），供首页、护航区与练习页共用。"""
+    day_str = str(date_str or "").strip()[:10] or config.logical_today().isoformat()
+    _, end_utc = config.logical_day_bounds_utc(day_str)
+    cutoff = end_utc - timedelta(seconds=1)
+    lim = max(1, min(int(limit), 1000))
+    fetch_lim = min(1000, max(lim * 2, 100)) if exclude_active_wrong else lim
+    rows = due_cards(now=cutoff, kind=kind, limit=fetch_lim)
+    if not exclude_active_wrong or not rows:
+        return rows[:lim]
+    wrong_card_ids: set[str] = set()
+    try:
+        for wr in db.q("SELECT card_id FROM wrong_book WHERE graduated=0 AND card_id IS NOT NULL"):
+            if wr.get("card_id"):
+                wrong_card_ids.add(str(wr["card_id"]))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("list_today_due_cards failed loading wrong_card_ids: %s", exc)
+    filtered = [c for c in rows if str(c.get("id") or "") not in wrong_card_ids]
+    return filtered[:lim]
+
+
 __all__ = ["W", "DECAY", "FACTOR", "DEFAULT_RETENTION", "forgetting_curve", "next_interval", "new_card", "review",
-           "due_cards", "retrievability", "get_card", "find_card", "delete_card", "preview"]
+           "recompute_card_from_logs", "due_cards", "list_today_due_cards", "retrievability", "get_card", "find_card",
+           "delete_card", "preview"]

@@ -63,7 +63,7 @@ def test_zero_peripheral_runtime_create_table_contract():
                 # Only ephemeral :memory: SQL sandbox seed tables (students/courses/scores) are allowed
                 if all(t in txt for t in ("students", "courses", "scores")) or fn == "_run_sql_sandbox":
                     continue
-            if rel == "api/sync.py" and fn in ("_remote_db_pull", "_remote_db_push"):
+            if rel == "sync/cloud_db.py" and fn in ("remote_db_pull", "remote_db_push"):
                 continue
             violations.append(f"{rel}:{getattr(node, 'lineno', '?')} in {fn}(): {txt.strip().splitlines()[0][:80]}")
 

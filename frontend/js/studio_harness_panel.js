@@ -1,7 +1,7 @@
 /* 工坊子模块：Harness 扩展与知识库面板（插件 / 工具试运行 / 技能 / 人格 / 模板 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG） */
 import { api, isMobileUnconfigured } from './api.js?v=84';
 import { formatApiError, getUiLang, t } from './i18n.js?v=84';
-import { esc, toast, openModal, enhanceSelects } from './ui.js?v=84';
+import { esc, toast, openModal, enhanceSelects, composeControllerMethods, renderLoadingInlineHTML } from './ui.js?v=84';
 import { renderMarkdown } from './markdown.js?v=84';
 import { MEM_PLAIN_LABELS } from './chat_view.js?v=84';
 import { loadLocalLearnRules, saveLocalLearnRules, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
@@ -443,8 +443,8 @@ class _StudioHarnessPanel {
      out.style.display = 'block';
      out.style.color = res.ok ? 'var(--ok)' : 'var(--warn)';
      out.textContent = res.ok
-      ? `✓ ${res.notice}`
-      : `△ ${res.notice}${(res.issues || []).length ? `（${res.issues.join('；')}）` : ''}`;
+      ? `${res.notice}`
+      : `${res.notice}${(res.issues || []).length ? `（${res.issues.join('；')}）` : ''}`;
     }
    };
    host.querySelector('#btnPropCancel').onclick = () => { host.innerHTML = ''; };
@@ -964,7 +964,7 @@ class _StudioHarnessPanel {
         const res = await api.post(`/api/harness/tools/${t.name}/run`, { args });
         const rawOut = res.output || '';
         const formatted = rawOut.includes('$$') || rawOut.includes('\n') ? rawOut : `$$${rawOut.replace(/≈/g, '\\approx ')}$$`;
-        outEl.innerHTML = `<div class="tiny mono" style="margin-bottom:6px">${res.ok ? '✓ 成功' : '✕ 异常'} · ${res.latency_ms} ms</div>` + renderMarkdown(formatted);
+        outEl.innerHTML = `<div class="tiny mono" style="margin-bottom:6px">${res.ok ? '运行成功' : '运行异常'} · ${res.latency_ms} ms</div>` + renderMarkdown(formatted);
        } catch (err) {
         outEl.textContent = `错误: ${err.message}`;
        }
@@ -1623,22 +1623,22 @@ class _StudioHarnessPanel {
   const fmtUsd = (n) => `$${Number(n || 0).toFixed(4)}`;
   box.innerHTML = `
    <div class="tiny">费用预算防护与对话护栏</div>
-   <h2 style="margin:4px 0 18px">每日预算熔断与上下文护栏</h2>
+   <h2 style="margin:4px 0 18px">每日预算上限与上下文边界</h2>
 
    <div class="card" style="display:grid;gap:12px;margin-bottom:14px">
     <div class="row-between" style="flex-wrap:wrap;gap:8px">
-     <b>模型费用可见性与每日预算熔断</b>
-     <span class="chip ${today.bg_throttled ? 'warn' : 'ok'}">${today.bg_throttled ? '已触发今日后台熔断' : '预算正常'}</span>
+     <b>模型费用统计与每日预算上限</b>
+     <span class="chip ${today.bg_throttled ? 'warn' : 'ok'}">${today.bg_throttled ? '今日后台已达上限（已暂停）' : '预算正常'}</span>
     </div>
     <div class="tiny" style="line-height:1.65">
-     今日估算花费：<b>${esc(fmtUsd(today.today_cost))}</b>（累计 ${esc(fmtUsd(usage?.total?.cost))}） · 今日主对话 <b>${today.today_chat_calls || 0}</b> 次 · 后台辅助调用（命名/总结/抽取/核查）<b>${today.today_aux_calls || 0}</b> 次
+     今日估算花费：<b>${esc(fmtUsd(today.today_cost))}</b>（累计 ${esc(fmtUsd(usage?.total?.cost))}） · 今日主对话 <b>${today.today_chat_calls || 0}</b> 次 · 后台辅助调用（命名、总结、抽取与核查）<b>${today.today_aux_calls || 0}</b> 次
     </div>
     <div class="grid-2">
      <div class="row-between"><span class="tiny">每日费用上限 (USD，0=不限)</span><input class="input mono" type="number" step="0.1" min="0" id="hsDailyUsd" value="${Number(hs.daily_usd_limit || 0)}" style="width:110px"></div>
      <div class="row-between"><span class="tiny">每日后台辅助调用上限 (0=不限)</span><input class="input mono" type="number" min="0" id="hsDailyCalls" value="${Number(hs.daily_call_limit || 0)}" style="width:110px"></div>
     </div>
-    <label class="switch"><input type="checkbox" id="hsAuxPaid" ${hs.aux_use_paid_model !== false ? 'checked' : ''}><span class="track"></span><span>允许后台辅助任务（自动命名 / 总结 / 概念抽取 / 核查）借用付费主模型</span></label>
-    <div><button type="button" class="btn primary" id="btnSaveHs">保存预算与护栏设置</button></div>
+    <label class="switch"><input type="checkbox" id="hsAuxPaid" ${hs.aux_use_paid_model !== false ? 'checked' : ''}><span class="track"></span><span>允许后台辅助任务（自动命名、总结、概念抽取与核查）借用付费主模型</span></label>
+    <div><button type="button" class="btn primary" id="btnSaveHs">保存预算与边界设置</button></div>
    </div>
 
    <details class="kw-set-fold kw-dev-lab-fold" id="kwHarnessDevLabFold">
@@ -1655,7 +1655,7 @@ class _StudioHarnessPanel {
       </div>
 
       <div class="card" style="display:grid;gap:12px">
-       <b>最近发展区（防讲偏/防过深）与错题穿插</b>
+       <b>最近发展区（防讲偏与防过深）与错题穿插</b>
        <div class="row-between"><span class="tiny">最大拓展关系跳数</span><input class="input mono" type="number" id="extHops" value="${ext.hops ?? 1}" style="width:90px"></div>
        <div class="row-between"><span class="tiny">每次支线上限</span><input class="input mono" type="number" id="extBranches" value="${ext.branches ?? 2}" style="width:90px"></div>
        <div class="row-between"><span class="tiny">单次新术语上限</span><input class="input mono" type="number" id="extTerms" value="${ext.new_terms ?? 3}" style="width:90px"></div>
@@ -1682,7 +1682,7 @@ class _StudioHarnessPanel {
      new_terms: Number(box.querySelector('#extTerms').value),
     },
    });
-   toast('上下文预算、费用熔断与最近发展区边界已更新', '✓');
+   toast('上下文预算、每日上限与拓展边界已更新', '✓');
   };
  }
 
@@ -1727,7 +1727,7 @@ class _StudioHarnessPanel {
 
     <div class="card" style="margin-bottom:14px">
      <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
-      <b>当前记忆条目与手动修正（V6 物理隔离空间）</b>
+      <b>当前记忆条目与手动修正（V6 独立存储空间）</b>
       <span class="chip ok">共 ${v6Items.length} 条</span>
      </div>
      <div style="display:flex;gap:6px;margin-bottom:10px">
@@ -1949,13 +1949,24 @@ class _StudioHarnessPanel {
    api.get('/api/kb').catch(() => []),
    isOfflineMob ? Promise.resolve([]) : api.get('/api/kb/catalog').catch(() => []),
   ]);
-  const kbs = Array.isArray(kbsRaw) ? kbsRaw : [];
+  const kbsRawList = Array.isArray(kbsRaw) ? kbsRaw : [];
+  const officialNames = new Set((catalogList || []).map((c) => String(c.name || '').trim().toLowerCase()).filter(Boolean));
+  const officialIds = new Set((catalogList || []).map((c) => String(c.kb_id || c.catalog_id || '').trim()).filter(Boolean));
+  const isOfficialKb = (k) =>
+   Boolean(k?.is_official || k?.catalog_id) ||
+   officialIds.has(String(k?.id || '').trim()) ||
+   officialNames.has(String(k?.name || '').trim().toLowerCase());
+  const kbs = [...kbsRawList].sort((a, b) => {
+   const offDiff = (isOfficialKb(a) ? 1 : 0) - (isOfficialKb(b) ? 1 : 0);
+   if (offDiff !== 0) return offDiff;
+   return String(b?.updated || b?.created || '').localeCompare(String(a?.updated || a?.created || ''));
+  });
   const uninstalledCount = (catalogList || []).filter((c) => !c.installed).length;
 
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:14px;flex-wrap:wrap;gap:10px">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-     <b style="font-size:15.5px">参考资料库</b>
+     <b style="font-size:15.5px">我的参考资料库</b>
      <span class="tiny mono">${kbs.length} 个库</span>
      ${isOfflineMob ? '<span class="chip">手机离线可用</span>' : ''}
     </div>
@@ -1970,12 +1981,57 @@ class _StudioHarnessPanel {
    </div>
 
    ${
+    kbs.length
+     ? `<div class="grid-2" style="margin-bottom:16px">
+       ${kbs
+        .map((k) => {
+         const isFocused = Boolean(this.focusKbId && String(k.id) === String(this.focusKbId));
+         const offKb = isOfficialKb(k);
+         return `<div class="card ${isFocused ? 'is-focused-kb' : ''}" data-kb-card="${esc(k.id)}" style="${isFocused ? 'border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)' : ''}">
+         <div class="row-between" style="gap:8px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
+           <b style="font-size:14.5px">${esc(k.name)}</b>
+           ${offKb ? '<span class="chip">官方库</span>' : '<span class="chip ok">个人库</span>'}
+           ${isFocused ? '<span class="chip accent">当前定位</span>' : ''}
+          </div>
+          <span class="chip accent mono">${k.doc_count ?? 0} 篇文档 · ${k.chunk_count ?? 0} 切块</span>
+         </div>
+         <div class="tiny" style="margin:6px 0 12px;line-height:1.6">${esc(String(k.description || '自定义参考资料知识库').replace(/「([^」]+)」/g, '“$1”').replace(/[【】「」『』〔〕]/g, ''))}</div>
+         <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn sm ${isFocused ? 'primary' : ''}" data-view-kb-docs="${esc(k.id)}" data-kb-name="${esc(k.name)}">查看资料列表</button>
+          <label class="btn sm" style="cursor:pointer">
+           ${isOfflineMob ? '导入 MD/TXT' : '上传 PDF/DOCX/MD'}
+           <input type="file" data-upload-kb="${esc(k.id)}" data-kb-name="${esc(k.name)}" ${isOfflineMob ? 'accept=".md,.markdown,.txt,.json,.csv,.py,.c,.cpp,.h,.js,.ts"' : ''} style="display:none">
+          </label>
+          <button type="button" class="btn sm" data-paste-kb="${esc(k.id)}" data-kb-name="${esc(k.name)}">粘贴文本入库</button>
+          <button type="button" class="btn sm ghost" data-jump-kb-graph="${esc(k.name)}">在脉络中查看</button>
+          <button type="button" class="btn sm ghost danger" data-del-kb="${esc(k.id)}">删除</button>
+         </div>
+         <div class="kw-kb-inline-docs" data-kb-inline-docs="${esc(k.id)}" style="display:none;margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)"></div>
+        </div>`;
+        })
+        .join('')}
+      </div>`
+     : `<div class="card" style="margin-bottom:16px;padding:18px 20px;display:grid;gap:10px">
+        <b>当前尚未创建个人资料库</b>
+        <div class="tiny" style="line-height:1.65">可上传课程讲义 / PDF 教材建立专属参考资料库，或在下方安装官方精选学科库立即开始使用。</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+         <button type="button" class="btn primary" id="btnEmptyNewKB">新建资料库</button>
+         <button type="button" class="btn" id="btnEmptyBuildFromNotes">从笔记库一键建库 →</button>
+        </div>
+       </div>`
+   }
+
+   ${
     (catalogList || []).length
-     ? `<div class="card" style="margin-bottom:16px">
-       <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;gap:6px">
-        <b>官方精选学科库</b>
-        <span class="tiny">安装后自动连入知识脉络</span>
-       </div>
+     ? `<details class="card kw-kb-official-fold"${uninstalledCount > 0 ? ' open' : ''}>
+       <summary>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+         <b>官方精选学科库</b>
+         <span class="chip ${uninstalledCount === 0 ? 'ok' : ''}">${uninstalledCount === 0 ? `已全部安装 (${catalogList.length})` : `可安装 ${uninstalledCount} / ${catalogList.length}`}</span>
+        </div>
+        <span class="tiny">${uninstalledCount === 0 ? '点击展开查看官方库目录' : '安装后自动连入知识脉络'}</span>
+       </summary>
        <div class="grid-2" style="gap:10px">
         ${catalogList
          .map(
@@ -1999,53 +2055,13 @@ class _StudioHarnessPanel {
          )
          .join('')}
        </div>
-      </div>`
+      </details>`
      : ''
-   }
-
-   ${
-    kbs.length
-     ? `<div class="grid-2" style="margin-bottom:16px">
-       ${kbs
-        .map((k) => {
-         const isFocused = Boolean(this.focusKbId && String(k.id) === String(this.focusKbId));
-         return `<div class="card ${isFocused ? 'is-focused-kb' : ''}" data-kb-card="${esc(k.id)}" style="${isFocused ? 'border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)' : ''}">
-         <div class="row-between" style="gap:8px">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
-           <b style="font-size:14.5px">${esc(k.name)}</b>
-           ${isFocused ? '<span class="chip accent">当前定位</span>' : ''}
-          </div>
-          <span class="chip accent mono">${k.doc_count ?? 0} 篇文档 · ${k.chunk_count ?? 0} 切块</span>
-         </div>
-         <div class="tiny" style="margin:6px 0 12px;line-height:1.6">${esc(String(k.description || '自定义参考资料知识库').replace(/「([^」]+)」/g, '“$1”').replace(/[【】「」『』〔〕]/g, ''))}</div>
-         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn sm ${isFocused ? 'primary' : ''}" data-view-kb-docs="${esc(k.id)}" data-kb-name="${esc(k.name)}">查看资料列表</button>
-          <label class="btn sm" style="cursor:pointer">
-           ${isOfflineMob ? '导入 MD/TXT' : '上传 PDF/DOCX/MD'}
-           <input type="file" data-upload-kb="${esc(k.id)}" data-kb-name="${esc(k.name)}" ${isOfflineMob ? 'accept=".md,.markdown,.txt,.json,.csv,.py,.c,.cpp,.h,.js,.ts"' : ''} style="display:none">
-          </label>
-          <button type="button" class="btn sm" data-paste-kb="${esc(k.id)}" data-kb-name="${esc(k.name)}">粘贴文本入库</button>
-          <button type="button" class="btn sm ghost" data-jump-kb-graph="${esc(k.name)}">在脉络中查看</button>
-          <button type="button" class="btn sm ghost danger" data-del-kb="${esc(k.id)}">删除</button>
-         </div>
-         <div class="kw-kb-inline-docs" data-kb-inline-docs="${esc(k.id)}" style="display:none;margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)"></div>
-        </div>`;
-        })
-        .join('')}
-      </div>`
-     : `<div class="card" style="margin-bottom:16px;padding:18px 20px;display:grid;gap:10px">
-        <b>当前尚未创建自定义知识库</b>
-        <div class="tiny" style="line-height:1.65">可点击上方 一键安装全部精选知识库 立即获得四大基础学科参考库，也可上传课程讲义/PDF 教材建立专属资料库。</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-         <button type="button" class="btn primary" id="btnEmptyNewKB">新建资料库</button>
-         <button type="button" class="btn" id="btnEmptyBuildFromNotes">从笔记库一键建库 →</button>
-        </div>
-       </div>`
    }
 
    <div class="card">
     <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-     <b>混合检索即时测试（BM25 全文 + 向量余弦 RRF 融合）</b>
+     <b>资料库检索即时测试</b>
      <div style="display:flex;gap:5px;flex-wrap:wrap">
       ${['STM32 NVIC 抢占优先级与 BSRR', '建立时间与保持时间约束公式', 'Dijkstra 最短路适用条件', '傅里叶级数正交投影', 'SQL 最左前缀复合索引'].map(
        (sample) => `<button type="button" class="chip" style="cursor:pointer" data-kb-sample-q="${esc(sample)}">${esc(sample)}</button>`
@@ -2092,7 +2108,7 @@ class _StudioHarnessPanel {
     toast('已从电脑同步最新参考资料库到手机', '✓', 2800);
     await this.renderKB(box);
    } catch (err) {
-    toast(err?.message || '尚未配对电脑或未在同一 Wi-Fi，可先到「同步」页配对', '△', 4000);
+    toast(err?.message || '尚未配对电脑或未在同一 Wi-Fi，可先到“同步”页配对', '△', 4000);
     btn.disabled = false;
     btn.textContent = '从电脑同步资料';
    }
@@ -2219,7 +2235,7 @@ class _StudioHarnessPanel {
     const inlineHost = targetCard.querySelector('[data-kb-inline-docs]');
     if (inlineHost) {
      inlineHost.style.display = 'block';
-     inlineHost.innerHTML = `<div class="tiny">正在载入该库已导入资料…</div>`;
+     inlineHost.innerHTML = renderLoadingInlineHTML('正在载入该库已导入资料…');
      api
       .get(`/api/kb/${encodeURIComponent(targetId)}/documents`)
       .then((docs) => {
@@ -2406,7 +2422,7 @@ class _StudioHarnessPanel {
         }
         await this.app.chat.refreshMeta();
         close();
-        toast(isMobileUnconfigured() ? '资料已保存到手机离线库' : '资料已切块嵌入', '✓');
+        toast(isMobileUnconfigured() ? '资料已保存到手机离线库' : '资料已解析并建立索引', '✓');
         await this.renderKB(box);
        } catch (err) {
         toast(err?.message || '保存资料失败', '✕');
@@ -2473,7 +2489,5 @@ class _StudioHarnessPanel {
 }
 
 export function attachStudioHarnessPanel(proto) {
- for (const key of Object.getOwnPropertyNames(_StudioHarnessPanel.prototype)) {
-  if (key !== 'constructor') proto[key] = _StudioHarnessPanel.prototype[key];
- }
+ composeControllerMethods(proto, _StudioHarnessPanel, 'StudioHarnessPanel');
 }

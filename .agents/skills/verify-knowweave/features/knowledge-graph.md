@@ -4,12 +4,13 @@ The `知识网` view visualizes concepts and typed relationships in `脉络树`,
 
 ## Sub-features
 
-- `graph-load` mounts `#graphCanvas` and displays the seeded node count in `#graphNodeCountLbl`.
+- `graph-load` mounts `#graphCanvas` and displays the seeded node count and active tier (`三级` / `到分支` / `纯笔记`) in `#graphNodeCountLbl`.
+- `graph-three-tier-topology` projects `L1 学科总节点` → `L2 分支 Tag / 原子概念` → `L3 具体笔记叶节点 / 待创建双链` (auto-expanding all 3 tiers when notes `<= 120`, collapsing to branches on large vaults with click-to-expand, and including untagged notes by default with `#gShowUntaggedChk` / `#gShowUnresolvedChk` / `#gTierSeg` toggles).
 - `graph-layouts` switches between `脉络树` (`tree`), `关联图` (`force`), and `列表` (`list`) modes.
-- `graph-display-toggles` opens `#graphDisplayPanel` and toggles `显示未学规划节点` (`#gShowUnlearnedChk`), or clicks `#btnGraphToggleUnlearned` on `#graphMasteryStrip` for one-click expand/collapse.
+- `graph-display-toggles` opens `#graphDisplayPanel` (4 collapsible `<details>` groups: `层级与筛选`, `分组着色`, `显示与回放`, `物理引擎（关联图）`) supporting `#gTierSeg`, `#gSubjectFilterSelect`, `1/2/3` hops + `#gScopeDirSeg` (`both/in/out`), `#gShowUnlearnedChk`, `#btnAddColorGroup`, `#btnGraphTimelapse`, and force sliders (`#gForceCenter`, `#gForceRepel`, `#gForceLink`, `#gForceDist`).
 - `graph-add-concept` creates a new concept via `#btnAddConcept` modal, persists it in `/api/graph`, and triggers `#graphAchievementBadge` + canvas pulse feedback (respecting `prefers-reduced-motion`).
 - `graph-manual-mastery` opens `#graphDrawer` on any node to adjust mastery via `#btnMarkConceptMastered` ("标为学会"), `#graphMasterySlider` (`0..100%`), or status buttons (`[data-set-node-st]`), persisting `user_manual_mastery` via `record_concept_event()` and displaying dual-track attribution & wrong-debt decay reasons in `#graphMasteryAttribution`.
-- `graph-search` filters concepts through `#gQuickSearchInp`.
+- `graph-search` filters nodes through `#gQuickSearchInp` with Obsidian-style query syntax (`#tag`, `tag:`, `path:`, `subject:`, `is:`, `-exclude`) and `#btnGraphClearSearch`.
 
 ## How to get to it (user POV)
 

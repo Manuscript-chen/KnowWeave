@@ -54,36 +54,9 @@ def _last_user(req: ChatRequest) -> str:
 
 
 def extract_mock_topic(user: str, fallback: str = "当前知识点") -> str:
-    """从用户输入里剥离指令客套话，提取干净的核心课题名（绝不把整句请求塞进大纲或题目）。"""
-    raw = (user or "").strip()
-    if not raw:
-        return fallback
-    first_line = raw.splitlines()[0].strip()
-    # 剥离末尾引导从句（如「，从我已经掌握的前置概念出发，带我循序渐进理解。」）
-    s = re.split(
-        r"[，,。；;]\s*(?:从我已经掌握|从已掌握|从基础|带我|帮我|请用|用通俗|循序渐进|先别给答案|别直接|结合|给出|并出|再出|最后)",
-        first_line,
-        maxsplit=1,
-    )[0].strip()
-    # 剥离常见中文/英文提问前缀
-    s = re.sub(
-        r"^(?:请帮我|帮我|请|带我学一下|带我学|讲讲|讲一下|什么是|介绍一下|解释一下|我想学|我要学|教我|学习|复习|补短板[：:\s]*|"
-        r"explain|teach me|what is|introduce)\s*",
-        "",
-        s,
-        flags=re.I,
-    ).strip("？?。！!：:「」\"' ")
-    # 剥离尾缀问句词
-    s = re.sub(r"(?:的核心思想|的直观含义|是什么|怎么理解|怎么学|有哪些|的基础知识)?[？?。！!]*$", "", s).strip()
-    if not s:
-        s = first_line[:36].strip("？?。！! ")
-    if len(s) > 48:
-        cut = s[:48]
-        # 英文按词边界收尾，避免截断半个单词（如 "algorithm sim"）
-        if re.search(r"[A-Za-z]$", cut) and " " in cut:
-            cut = cut.rsplit(" ", 1)[0]
-        s = cut.strip(" ,;:.-")
-    return s or fallback
+    """兼容别名：统一委托 app.util.extract_topic 提取干净课题名。"""
+    from ..util import extract_topic
+    return extract_topic(user, fallback)
 
 
 def _default_reply(req: ChatRequest) -> tuple[str, list[ToolCall]]:

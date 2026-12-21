@@ -24,7 +24,9 @@ export class MathematicalShaderCanvas {
   this.dark = 0;
   this.ink = [0.14, 0.11, 0.09];
   this.accent = [0.60, 0.32, 0.12];
-  this.pointer = [innerWidth * 0.62, innerHeight * 0.48];
+  this.viewW = typeof innerWidth !== 'undefined' ? innerWidth : 1280;
+  this.viewH = typeof innerHeight !== 'undefined' ? innerHeight : 800;
+  this.pointer = [this.viewW * 0.56, this.viewH * 0.48];
   this.targetPointer = [...this.pointer];
   this.followStrength = 0;
   this.pointerInside = false;
@@ -99,12 +101,23 @@ export class MathematicalShaderCanvas {
   if (!this._eventsBound) {
    this._eventsBound = true;
    addEventListener('resize', () => this.resize());
+   if (typeof ResizeObserver === 'function' && this.canvas?.parentElement) {
+    this._ro = new ResizeObserver(() => this.resize());
+    this._ro.observe(this.canvas.parentElement);
+   }
    const trackPoint = (clientX, clientY, boost = 0) => {
     if (typeof clientX !== 'number' || typeof clientY !== 'number') return;
     if (innerWidth <= 860 && this._effectiveMotion() < 3) return;
     clearTimeout(this._mobPulseRelease);
-    const nx = clientX;
-    const ny = innerHeight - clientY;
+    const rect = this._getBounds();
+    const insideHost =
+     clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom;
+    if (!insideHost && boost <= 0) {
+     this.pointerInside = false;
+     return;
+    }
+    const nx = Math.max(0, Math.min(rect.width, clientX - rect.left));
+    const ny = Math.max(0, Math.min(rect.height, rect.bottom - clientY));
     if (innerWidth <= 860 && boost >= 0.9 && this.followStrength < 0.08) {
      this.pointer[0] = nx;
      this.pointer[1] = ny;
@@ -179,17 +192,37 @@ export class MathematicalShaderCanvas {
   return sh;
  }
 
+ _getBounds() {
+  const host = this.canvas?.parentElement || this.canvas;
+  if (host && typeof host.getBoundingClientRect === 'function') {
+   const r = host.getBoundingClientRect();
+   if (r.width > 1 && r.height > 1) {
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+   }
+  }
+  const w = Math.max(1, typeof innerWidth !== 'undefined' ? innerWidth : 1280);
+  const h = Math.max(1, typeof innerHeight !== 'undefined' ? innerHeight : 800);
+  return { left: 0, top: 0, right: w, bottom: h, width: w, height: h };
+ }
+
  resize() {
   if (!this.gl) return;
+  const rect = this._getBounds();
   const isMob = innerWidth <= 860;
   const cap = isMob ? 0.85 : 1.2;
   const dpr = Math.min(devicePixelRatio || 1, cap);
-  this.canvas.width = Math.max(1, Math.round(innerWidth * dpr));
-  this.canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+  const nextW = Math.max(1, Math.round(rect.width * dpr));
+  const nextH = Math.max(1, Math.round(rect.height * dpr));
+  this.viewW = rect.width;
+  this.viewH = rect.height;
   this.dpr = dpr;
+  if (this.canvas.width !== nextW || this.canvas.height !== nextH) {
+   this.canvas.width = nextW;
+   this.canvas.height = nextH;
+  }
   this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
   if (this.motion < 3) {
-   this.pointer = [innerWidth * 0.62, innerHeight * 0.48];
+   this.pointer = [rect.width * 0.56, rect.height * 0.48];
   }
   this.renderOnce();
  }
@@ -211,7 +244,10 @@ export class MathematicalShaderCanvas {
  }
 
  pulseFocus(clientX, clientY) {
-  this.targetPointer = [clientX, innerHeight - clientY];
+  const rect = this._getBounds();
+  const nx = Math.max(0, Math.min(rect.width, clientX - rect.left));
+  const ny = Math.max(0, Math.min(rect.height, rect.bottom - clientY));
+  this.targetPointer = [nx, ny];
   if (this._effectiveMotion() >= 3) {
    this.pointerInside = true;
    this.pulse = Math.max(this.pulse, 0.78);
@@ -280,7 +316,7 @@ export class MathematicalShaderCanvas {
   if (!this.gl || this.contextLost || document.hidden) return;
   const focus = this._isFocusMode();
   const safe = this._isSafeMode();
-  if (this.canvas) this.canvas.style.opacity = focus || safe ? '0' : '1';
+  if (this.canvas) this.canvas.style.opacity = focus || safe ? '0' : '';
   if (focus || safe || MOTIF_MAP[this.motif] === -1) {
    this.gl.clearColor(0, 0, 0, 0);
    this.gl.clear(this.gl.COLOR_BUFFER_BIT);
@@ -330,8 +366,10 @@ export class MathematicalShaderCanvas {
       }
      } else {
       const sec = (now - this.t0) * 0.001 * timeScale;
-      this.pointer[0] = innerWidth * (0.58 + 0.11 * Math.sin(sec * 0.42));
-      this.pointer[1] = innerHeight * (0.48 + 0.10 * Math.cos(sec * 0.34));
+      const bw = this.viewW || this._getBounds().width;
+      const bh = this.viewH || this._getBounds().height;
+      this.pointer[0] = bw * (0.54 + 0.12 * Math.sin(sec * 0.42));
+      this.pointer[1] = bh * (0.48 + 0.10 * Math.cos(sec * 0.34));
       this.followStrength += ((effNow > 0 ? 0.28 : 0.0) - this.followStrength) * 0.1;
       this.pulse *= 0.88;
      }
@@ -341,7 +379,9 @@ export class MathematicalShaderCanvas {
    };
    this.raf = requestAnimationFrame(tick);
   } else {
-   this.pointer = [innerWidth * 0.62, innerHeight * 0.48];
+   const bw = this.viewW || this._getBounds().width;
+   const bh = this.viewH || this._getBounds().height;
+   this.pointer = [bw * 0.56, bh * 0.48];
    this.renderOnce();
   }
  }

@@ -194,3 +194,8 @@ class DomainFileNotFoundError(DomainOSError, FileNotFoundError):
 
     _default_code: str = "ERR_FILE_NOT_FOUND"
     _default_status: int = 404
+
+
+# Structured error code constants for profile summary dialogue updates
+ERR_LEARN_SUMMARY_INPUT_EMPTY = "ERR_LEARN_SUMMARY_INPUT_EMPTY"
+ERR_LEARN_SUMMARY_INPUT_TOO_LONG = "ERR_LEARN_SUMMARY_INPUT_TOO_LONG"

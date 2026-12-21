@@ -1,7 +1,8 @@
 /* 对话工作台子模块：右侧透视栏 / 逻辑链图谱 / 代码练习台 IDE / 教学参数调校弹窗 */
 import { api } from './api.js?v=84';
 import { getPendingSyncConflicts } from './sync_manager.js?v=84';
-import { MATH_META, esc, toast, openModal } from './ui.js?v=84';
+import { MATH_META, esc, toast, openModal, composeControllerMethods } from './ui.js?v=84';
+import { ICONS } from './icons.js?v=84';
 import { renderMarkdown, renderInlineMath } from './markdown.js?v=84';
 import { mountVSCodeIDE, guessLangFromPath } from './code_ide.js?v=84';
 import { DEFAULT_CODE_EXERCISES, loadQuestionBankCodeExercises, detectCodePracticeNeed } from './code_practice_deck.js?v=84';
@@ -89,6 +90,7 @@ class _ChatInspectorPanel {
   this.inspectorOpen = true;
   this.inspectorTab = 'code';
   this.inspectorMobileCollapsed = false;
+  this.inspectorMobileHeightVh = Math.max(76, this.inspectorMobileHeightVh || 76);
   this.ensureBankCodeExercisesMerged();
   this.render();
  }
@@ -441,18 +443,18 @@ class _ChatInspectorPanel {
      <button type="button" class="btn sm ghost" id="btnFullMobSheet" style="height:24px;min-height:24px;padding:0 8px;font-size:12px;${
       this.inspectorMobileCollapsed ? 'display:none' : ''
      }">${isFullMob ? '还原' : '全屏'}</button>
-     <button type="button" class="icon-btn" id="btnCloseInsp" title="关闭面板" aria-label="关闭面板" style="width:28px;height:28px">✕</button>
+     <button type="button" class="icon-btn" id="btnCloseInsp" title="关闭面板" aria-label="关闭面板" style="width:28px;height:28px">${ICONS.close}</button>
     </div>
    </div>
-   <div class="insp-tabs insp-clean-bar">
+   <div class="insp-tabs insp-clean-bar" data-edge-fade="x">
     <span class="insp-clean-title">${esc(panelLabel)}</span>
     <span class="tiny hide-on-mobile" style="margin-left:6px">${this.inspectorTab === 'code' ? '边看题边写代码，直接用本机环境试跑' : '点卡片看推导细节、查资料，或顺着节点开新分支'}</span>
     <button type="button" class="icon-btn hide-on-mobile" id="btnToggleWideInsp" title="${
      this.inspectorWide ? '收窄侧栏' : '展宽侧栏'
     }" aria-label="${this.inspectorWide ? '收窄侧栏' : '展宽侧栏'}" style="margin-left:auto;width:26px;height:26px;font-size:12px">${this.inspectorWide ? '⇥' : '⇤'}</button>
-    <button type="button" class="icon-btn hide-on-mobile" id="btnCloseInspDesktop" title="收起侧栏" aria-label="收起侧栏" style="width:26px;height:26px">✕</button>
+    <button type="button" class="icon-btn hide-on-mobile" id="btnCloseInspDesktop" title="收起侧栏" aria-label="收起侧栏" style="width:26px;height:26px">${ICONS.close}</button>
    </div>
-   <div class="insp-body ${this.inspectorTab === 'logic' ? 'is-canvas-mode' : ''} ${this.inspectorTab === 'code' ? 'is-code-mode' : ''}">${body}</div>
+   <div class="insp-body ${this.inspectorTab === 'logic' ? 'is-canvas-mode' : ''} ${this.inspectorTab === 'code' ? 'is-code-mode' : ''}" ${this.inspectorTab === 'logic' || this.inspectorTab === 'code' ? '' : 'data-edge-fade="y"'}>${body}</div>
   `;
  }
 
@@ -522,7 +524,12 @@ class _ChatInspectorPanel {
  refreshInspector() {
   const el = document.getElementById('chatInspector');
   if (!el) return;
+  const prevScroll = el.querySelector('.insp-body')?.scrollTop || 0;
   el.innerHTML = this.renderInspectorHTML(this.focusedSessionId());
+  if (prevScroll > 0) {
+   const nextBody = el.querySelector('.insp-body');
+   if (nextBody) nextBody.scrollTop = prevScroll;
+  }
   this.bindInspectorEvents();
  }
 
@@ -530,8 +537,15 @@ class _ChatInspectorPanel {
   const el = document.getElementById('chatInspector');
   if (!el) return;
   const closeInsp = () => {
-   if (this.inspectorTab === 'code' && this._autoCodeTriggeredBy) {
-    this._autoCodeDismissedIds.add(this._autoCodeTriggeredBy);
+   const curSid = this.focusedSessionId();
+   if (!this._inspManualClosedSids) this._inspManualClosedSids = new Set();
+   if (curSid) this._inspManualClosedSids.add(curSid);
+   if (this.inspectorTab === 'code') {
+    if (this._autoCodeTriggeredBy) {
+     this._autoCodeDismissedIds.add(this._autoCodeTriggeredBy);
+    }
+    this.inspectorTab = 'logic';
+    this._codeWsManualClosed = true;
    }
    this.inspectorOpen = false;
    this.inspectorMobileCollapsed = false;
@@ -829,9 +843,9 @@ class _ChatInspectorPanel {
    const wsFiles = st?.workspaceFiles?.workspace_files || [];
    const attFiles = st?.workspaceFiles?.session_attachments || [];
    const curFile = st?.activeCodeFile || {
-    path: 'algorithms/graph_bfs.py',
+    path: 'practice/scratch.py',
     language: 'python',
-    content: '# 在此编写练习代码，AI 导师可直接读取并协助调试\ndef solve(nums):\n    return sorted(nums)\n\nprint(solve([5, 2, 8, 1]))\n',
+    content: '# 在此自由编写练习代码，完成后可点击「请 AI 审阅辅导」直接发送源码与运行输出\n\ndef main():\n    print("ready")\n\nif __name__ == "__main__":\n    main()\n',
     stdin: '',
     lastResult: null,
    };
@@ -879,7 +893,13 @@ class _ChatInspectorPanel {
      }
     },
     onLanguageChange: (langId) => {
-     if (st?.activeCodeFile) st.activeCodeFile.language = langId;
+     if (st?.activeCodeFile) {
+      st.activeCodeFile.language = langId;
+      if (/^practice\/scratch\.[a-z0-9]+$/i.test(String(st.activeCodeFile.path || ''))) {
+       const extMap = { python: 'py', cpp: 'cpp', c: 'c', javascript: 'js', typescript: 'ts', java: 'java', sql: 'sql', go: 'go', rust: 'rs' };
+       st.activeCodeFile.path = `practice/scratch.${extMap[langId] || 'txt'}`;
+      }
+     }
     },
     onRunComplete: (res) => {
      if (st) {
@@ -942,17 +962,38 @@ class _ChatInspectorPanel {
       toast(e?.message || '保存失败', '✕');
      }
     },
-    onAskAi: async ({ path, language, code, lastResult }) => {
+    onAskAi: async ({ path, language, code, stdin = '', lastResult }) => {
      if (!sid) return;
-     const targetPath = path || curFile.path || 'practice/snippet.py';
-     await api.put('/api/harness/workspace/file', { path: targetPath, content: code }).catch(() => {});
-     const runNote = lastResult
-      ? `（沙箱运行结果：${lastResult.ok ? '运行通过' : `报错：${(lastResult.stderr || '').slice(0, 240)}`}）`
-      : '';
-     await this.sendMessage(
-      sid,
-      `请读取我在练习工作区中的代码文件 \`${targetPath}\`（${String(language || 'python').toUpperCase()}）${runNote}，帮我检查代码逻辑、复杂度与边界条件，并用沙箱验证后指导我如何改进。`
-     );
+     const langKey = String(language || 'python').trim().toLowerCase() || 'python';
+     const extMap = { python: 'py', cpp: 'cpp', c: 'c', javascript: 'js', typescript: 'ts', java: 'java', sql: 'sql', go: 'go', rust: 'rs' };
+     const defaultPath = `practice/scratch.${extMap[langKey] || 'py'}`;
+     const targetPath = path || curFile.path || defaultPath;
+     const rawCode = String(code || '');
+     await api.put('/api/harness/workspace/file', { path: targetPath, content: rawCode }).catch(() => {});
+     const trimmedCode =
+      rawCode.length > 4000
+       ? `${rawCode.slice(0, 4000)}\n// …（代码较长，已截断前 4000 字符）`
+       : rawCode;
+     const parts = [
+      `以下是我在代码练习器中刚编写并运行的代码与运行结果（语言：${langKey.toUpperCase()}，文件标识：\`${targetPath}\`），请直接审阅代码逻辑、复杂度与边界条件并指导改进，无需再调用项目读文件工具：`,
+      `\`\`\`${langKey}\n${trimmedCode}\n\`\`\``,
+     ];
+     const stdinStr = String(stdin || '').trim();
+     if (stdinStr) {
+      parts.push(`标准输入（stdin）：\n\`\`\`\n${stdinStr.slice(0, 400)}\n\`\`\``);
+     }
+     if (lastResult) {
+      const statusTxt = lastResult.ok ? '运行通过' : '运行未通过';
+      const outLines = [];
+      if (lastResult.stdout) outLines.push(`标准输出：\n\`\`\`\n${String(lastResult.stdout).slice(0, 600)}\n\`\`\``);
+      if (lastResult.stderr) outLines.push(`报错信息：\n\`\`\`\n${String(lastResult.stderr).slice(0, 400)}\n\`\`\``);
+      parts.push(
+       `沙箱运行结果（${statusTxt}${lastResult.stage ? ` · ${lastResult.stage}` : ''}）：${
+        outLines.length ? `\n${outLines.join('\n')}` : '（无输出）'
+       }`
+      );
+     }
+     await this.sendMessage(sid, parts.join('\n\n'));
     },
    });
   }
@@ -1028,10 +1069,10 @@ class _ChatInspectorPanel {
      </div>
 
      <div>
-      <div style="font-weight:600;font-size:13px;margin-bottom:6px">4. 长期学习记忆策略（日常默认 V6 独立隔离空间）</div>
+      <div style="font-weight:600;font-size:13px;margin-bottom:6px">4. 长期学习记忆策略（日常默认 V6 独立存储空间）</div>
       ${(() => {
        const dailyStrats = (this.meta.strategies || []).filter((m) => m.id === 'v6' || m.role === 'plugin' || m.builtin === false);
-       const list = dailyStrats.length ? dailyStrats : [{ id: 'v6', name: 'V6 · 混合式', description: '日常唯一生效的 V6 混合记忆（独立物理隔离空间）' }];
+       const list = dailyStrats.length ? dailyStrats : [{ id: 'v6', name: 'V6 · 混合式', description: '日常默认生效的 V6 混合记忆（独立存储空间）' }];
        const effMem = list.some((m) => m.id === curMem) ? curMem : 'v6';
        return `<select class="input" id="tuneMemSel">
         ${list
@@ -1041,7 +1082,7 @@ class _ChatInspectorPanel {
          })
          .join('')}
        </select>
-       <div class="tiny" style="margin-top:5px;color:var(--ink-3)">日常对话统一采用物理隔离的 V6 混合记忆（独立存储，零混入笔记库）。</div>`;
+       <div class="tiny" style="margin-top:5px;color:var(--ink-3)">日常对话默认使用独立存储的 V6 混合记忆，不会混入个人笔记库。</div>`;
       })()}
       ${
        st.messages.length
@@ -1119,6 +1160,23 @@ class _ChatInspectorPanel {
       return;
      }
 
+     if (String(sid || '').startsWith('local-')) {
+      s.persona_id = pickedPersona;
+      s.memory_strategy = nextMem;
+      s.settings = nextSettings;
+      if (this._draftSession && this._draftSession.id === sid) {
+       Object.assign(this._draftSession, {
+        persona_id: pickedPersona,
+        memory_strategy: nextMem,
+        settings: nextSettings,
+       });
+      }
+      close();
+      toast('已应用到当前待发送会话（发出第一句时自动生效）', '✓', 3200);
+      this.render();
+      return;
+     }
+
      const u = await api.put(`/api/chat/sessions/${sid}`, {
       persona_id: pickedPersona,
       memory_strategy: nextMem,
@@ -1160,7 +1218,5 @@ class _ChatInspectorPanel {
 }
 
 export function attachChatInspectorPanel(proto) {
- for (const key of Object.getOwnPropertyNames(_ChatInspectorPanel.prototype)) {
-  if (key !== 'constructor') proto[key] = _ChatInspectorPanel.prototype[key];
- }
+ composeControllerMethods(proto, _ChatInspectorPanel, 'ChatInspectorPanel');
 }

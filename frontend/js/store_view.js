@@ -6,7 +6,8 @@
  */
 import { api, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { t, translateUiString } from './i18n.js?v=84';
-import { esc, safeHttpUrl, toast, openModal, enhanceSelects } from './ui.js?v=84';
+import { esc, safeHttpUrl, toast, flashButtonConfirm, openModal, enhanceSelects, renderLoadingCardHTML, renderLoadingInlineHTML, renderTransferBarHTML, renderSpinnerHTML, renderMobTopbarHTML } from './ui.js?v=84';
+import { isReducedMotion } from './motion.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { renderMarkdown, renderInlineMath } from './markdown.js?v=84';
 
@@ -179,10 +180,14 @@ export class StoreController {
    }
    @media (max-width: 860px) {
      .kw-mini-store-host .kw-mini-store-panel {
-       width: auto;
-       max-width: none;
-       left: 10px;
-       right: 10px;
+       width: 100%;
+       max-width: 100%;
+       left: 0;
+       right: 0;
+       bottom: 0;
+       top: auto;
+       max-height: 82dvh;
+       border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
      }
      .kw-mini-store-panel .kw-mini-store-head {
        padding: 4px 10px 7px;
@@ -318,10 +323,16 @@ export class StoreController {
     : this.returnView === 'daily'
     ? '← 返回首页'
     : '← 返回题库练习';
+  const activeCnt = this._activeFilterCount();
   return `
+   ${renderMobTopbarHTML({
+    title: '资料商城',
+    rightHTML: `<button type="button" class="icon-btn kw-mob-circle-btn ${activeCnt || this._mobFilterOpen ? 'on' : ''}" id="btnStoreMobTopFilter" title="筛选资料" aria-label="筛选资料">${ICONS.filter}</button>`,
+    extraClass: 'kw-store-mob-topbar',
+   })}
    <div class="kw-page-topbar">
-    <div class="kw-page-topbar-left">
-     <span class="kw-page-title">${esc(t('learn.title'))}</span>
+    <div class="kw-page-topbar-left" data-edge-fade="x">
+     <span class="kw-page-title hide-on-mobile">${esc(t('learn.title'))}</span>
      <div class="kw-underline-tabs" id="storeLearnTabSeg" role="tablist">
       <button type="button" class="kw-utab" data-lt="practice">${esc(t('learn.tab_sets'))}${setsCnt ? ` <span class="kw-utab-cnt">${setsCnt}</span>` : ''}</button>
       <button type="button" class="kw-utab" data-lt="overview">${esc(t('learn.tab_plan'))}${cardsCnt ? ` <span class="kw-utab-cnt">${cardsCnt}</span>` : ''}</button>
@@ -330,7 +341,7 @@ export class StoreController {
       <button type="button" class="kw-utab on" data-lt="store">${esc(t('learn.tab_store'))}</button>
      </div>
     </div>
-    <div class="kw-page-topbar-right">
+    <div class="kw-page-topbar-right hide-on-mobile">
      <button type="button" class="btn sm ghost" id="btnStoreBackOrigin">${esc(backLabel)}</button>
     </div>
    </div>
@@ -344,6 +355,10 @@ export class StoreController {
    const targetTab = b.dataset.lt;
    if (this.app.learn) this.app.learn.tab = targetTab;
    this.app.switchView('learn', targetTab, e);
+  });
+  this.root.querySelector('#btnStoreMobTopFilter')?.addEventListener('click', () => {
+   this._mobFilterOpen = !this._mobFilterOpen;
+   this.render();
   });
   this.root.querySelector('#btnStoreBackOrigin')?.addEventListener('click', (e) => {
    if (this.returnView === 'notes') {
@@ -449,11 +464,18 @@ export class StoreController {
    }
    ${
     pendingUp.length
-     ? `<div class="card" style="padding:10px 14px;margin-bottom:10px;border-color:var(--accent);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-         <div style="font-size:12.5px;line-height:1.5">
-          检测到 <b>${pendingUp.length}</b> 个旧版长篇合集资料包待按小节安全拆卡（保留代码围栏、SPDX 署名及已有概念与复习关联）。
+     ? `<div class="kw-upgrade-banner" id="storeUpgradeBanner">
+         <div class="kw-upgrade-banner-row">
+          <div class="kw-upgrade-banner-copy">
+           <span class="kw-upgrade-banner-icon" aria-hidden="true">${ICONS.refresh || ICONS.navLearn || ''}</span>
+           <div>
+            <div>检测到 <b>${pendingUp.length}</b> 个旧版长篇合集资料包待按小节安全拆卡</div>
+            <div class="tiny" style="margin-top:2px">自动保留代码围栏、SPDX 署名及已有概念与复习关联。</div>
+           </div>
+          </div>
+          <button type="button" class="btn sm primary" id="btnUpgradeLegacySplit">安全拆卡升级</button>
          </div>
-         <button type="button" class="btn sm primary" id="btnUpgradeLegacySplit">安全拆卡升级</button>
+         <div class="hidden" id="storeUpgradeProgHost"></div>
         </div>`
      : ''
    }
@@ -472,7 +494,12 @@ export class StoreController {
   if (!btn) return;
   btn.onclick = async () => {
    btn.disabled = true;
-   btn.textContent = '正在安全拆卡…';
+   btn.innerHTML = `${renderSpinnerHTML('sm', '正在安全拆卡')}<span>正在安全拆卡…</span>`;
+   const progHost = this.root?.querySelector('#storeUpgradeProgHost');
+   if (progHost) {
+    progHost.classList.remove('hidden');
+    progHost.innerHTML = renderTransferBarHTML({ label: '正在安全拆卡并迁移学习记录…', detail: '保留原有进度与双链' });
+   }
    try {
     const res = await api.post('/api/store/packs/upgrade-split', {});
     this._upgradeStatus = { pending_upgrades: [], upgraded_packs: res?.upgraded_packs || [] };
@@ -481,6 +508,10 @@ export class StoreController {
    } catch (err) {
     btn.disabled = false;
     btn.textContent = '安全拆卡升级';
+    if (progHost) {
+     progHost.classList.add('hidden');
+     progHost.innerHTML = '';
+    }
     toast(err?.message || '拆卡升级失败', '✕');
    }
   };
@@ -516,7 +547,7 @@ export class StoreController {
         </div>`
      : `<div class="card" style="padding:36px 20px;text-align:center;display:grid;gap:10px">
          <div style="font-size:14.5px;font-weight:600">当前筛选条件下没有匹配的资源包</div>
-         <div class="tiny">可以重置筛选看看更多学科，或者点上方 + 导入我的题库/资料 直接导入本地文件。</div>
+         <div class="tiny">可以重置筛选看看更多学科，或者点上方 + 导入我的题库或资料 直接导入本地文件。</div>
          ${hasAnyFilter ? `<div><button type="button" class="btn sm primary" id="btnEmptyResetStore">查看全部开放资源</button></div>` : ''}
         </div>`
    }
@@ -547,19 +578,26 @@ export class StoreController {
  render() {
   if (!this.root) return;
   this._ensureScopedStyles();
+  const prevScrollTop = this._lastRenderedStoreTab === this.tab ? this.root.querySelector('.scroll-page')?.scrollTop || 0 : 0;
+  this._lastRenderedStoreTab = this.tab;
   const d = this.data;
   const isMob = this._isMob();
 
   if (!d) {
-   this.root.innerHTML = `<div class="scroll-page kw-learn-page">${this._buildUnifiedTopbarHTML()}<div class="page-wrap"><div class="card" style="padding:36px;text-align:center">正在加载资料商城目录…</div></div></div>`;
+   this.root.innerHTML = `${this._buildUnifiedTopbarHTML()}<div class="scroll-page kw-learn-page" data-edge-fade="y"><div class="page-wrap">${renderLoadingCardHTML({
+    title: '正在加载资料商城目录…',
+    detail: '正在读取本地离线题包与开放目录索引',
+    showRail: true,
+    showSkeleton: true,
+   })}</div></div>`;
    this._bindTopbarNavEvents();
    return;
   }
 
   if (d.offlineMobile) {
    this.root.innerHTML = `
-    <div class="scroll-page kw-learn-page">
-     ${this._buildUnifiedTopbarHTML()}
+    ${this._buildUnifiedTopbarHTML()}
+    <div class="scroll-page kw-learn-page" data-edge-fade="y">
      <div class="page-wrap">
       <div class="card" style="padding:28px 20px;text-align:center;display:grid;gap:12px">
        <h2 style="margin:0">${esc(t('store.title'))}</h2>
@@ -594,7 +632,14 @@ export class StoreController {
     : null;
 
   const renderFilterControls = () => `
-   <div class="kw-store-filters ${this._mobFilterOpen ? 'is-mob-open' : ''}" id="storeFiltersPanel">
+   <div class="kw-store-filters ${this._mobFilterOpen ? 'is-open is-mob-open' : ''}" id="storeFiltersPanel">
+    <div class="kw-store-filters-hd">
+     <b>高级筛选</b>
+     <div style="display:flex;gap:6px;align-items:center">
+      ${activeCnt ? `<button type="button" class="btn sm ghost" id="btnStoreClearFilters">清空筛选</button>` : ''}
+      <button type="button" class="icon-btn kw-mob-circle-btn" id="btnCloseStoreFilter" aria-label="关闭筛选">${ICONS.close}</button>
+     </div>
+    </div>
     <div class="kw-store-filter-row">
      <span class="kw-sf-lbl">学段</span>
      <div class="kw-sf-chips" data-sf-group="stage">
@@ -672,8 +717,8 @@ export class StoreController {
    </div>`;
 
   this.root.innerHTML = `
-   <div class="scroll-page kw-learn-page">
-    ${this._buildUnifiedTopbarHTML()}
+   ${this._buildUnifiedTopbarHTML()}
+   <div class="scroll-page kw-learn-page" data-edge-fade="y">
     <div class="page-wrap kw-store-wrap">
      <div class="kw-store-head">
       <div style="min-width:0;flex:1 1 280px">
@@ -686,6 +731,11 @@ export class StoreController {
        </div>
       </div>
       <div class="kw-store-head-acts">
+       ${
+        (d.items || []).some((p) => !p.installed && p.kind !== 'link-only' && p.delivery !== 'link-only' && (p.recommended || p.offline_ready))
+         ? `<button type="button" class="btn sm" id="btnInstallRecommendedPack" title="一键安装推荐离线种子包（最多 3 个）">推荐包一键装配</button>`
+         : ''
+       }
        <button type="button" class="btn sm ghost" id="btnOpenMiniStore" title="打开紧凑悬浮小窗快速浏览与下载">紧凑小窗</button>
        <button type="button" class="btn sm" id="btnOpenPublicExtract" title="从免登录公开教育网页或公开 PDF 合法抽题送入草稿箱">公开网页/PDF 抽题</button>
        <button type="button" class="btn sm" id="btnOpenSelectPicker" title="跨包按学科、难度、题型挑题合成一份题库">${esc(t('store.pick_questions'))}</button>
@@ -697,7 +747,7 @@ export class StoreController {
      <div id="storeBannersHost">${this._buildBannersHTML(d)}</div>
 
      <div class="kw-store-toolbar">
-      <div class="seg kw-store-tabs" id="storeTabSeg">
+      <div class="seg kw-store-tabs" id="storeTabSeg" data-edge-fade="x">
        <button type="button" data-st="all" class="${this.tab === 'all' ? 'on' : ''}">${esc(t('store.tab_all'))}</button>
        <button type="button" data-st="quiz" class="${this.tab === 'quiz' ? 'on' : ''}">${esc(t('store.tab_quiz'))}</button>
        <button type="button" data-st="code-practice" class="${this.tab === 'code-practice' ? 'on' : ''}">${esc(t('store.tab_code'))}</button>
@@ -708,7 +758,7 @@ export class StoreController {
 
       <div class="kw-store-search-bar">
        <input class="input" id="storeSearchInp" value="${esc(this.filters.q)}" placeholder="${esc(t('store.search_ph'))}" autocomplete="off">
-       <button type="button" class="btn sm kw-store-mob-filter-btn ${activeCnt || this._mobFilterOpen ? 'primary' : ''}" id="btnToggleMobFilter">筛选${activeCnt ? ` (${activeCnt})` : ''}</button>
+       <button type="button" class="btn sm kw-store-filter-toggle-btn ${activeCnt || this._mobFilterOpen ? 'on' : ''}" id="btnToggleMobFilter">${ICONS.filter}<span>筛选${activeCnt ? ` (${activeCnt})` : ''}</span></button>
        <div class="kw-store-sort-desktop hide-on-mobile">
         <select class="input" id="sfSort">
          <option value="recommended" ${this.filters.sort === 'recommended' ? 'selected' : ''}>${esc(t('store.sort_rec'))}</option>
@@ -730,6 +780,10 @@ export class StoreController {
 
   enhanceSelects(this.root);
   this.bindEvents();
+  if (prevScrollTop > 0) {
+   const nextScroller = this.root.querySelector('.scroll-page');
+   if (nextScroller) nextScroller.scrollTop = prevScrollTop;
+  }
   if (focusSnap) {
    const nextInp = this.root.querySelector('#storeSearchInp');
    if (nextInp) {
@@ -771,9 +825,10 @@ export class StoreController {
     <div class="kw-sc-badges">
      <span class="chip ${KIND_TONES[it.kind] || ''}">${esc(KIND_LABELS[it.kind] || it.kind)}</span>
      ${it.recommended ? `<span class="chip accent">推荐</span>` : ''}
-     ${hasValidInstall ? `<span class="chip ok">已下载 ✓</span>` : isEmptyInstall ? `<span class="chip warn">空记录待重导</span>` : ''}
+     ${hasValidInstall ? `<span class="chip ok">已下载</span>` : isEmptyInstall ? `<span class="chip warn">空记录待重导</span>` : ''}
      <span class="chip">${esc(ORIGIN_LABELS[it.origin] || it.origin)}</span>
      ${it.offline_ready ? `<span class="chip" title="随软件预置在本地，断网也可立即导入">离线可用</span>` : !isLink ? `<span class="chip" title="点击后从开放源站实时拉取">联网拉取</span>` : ''}
+     ${it.sha256 ? `<span class="chip mono" title="已启用 SHA-256 完整性校验">SHA-256</span>` : ''}
     </div>
    </div>
 
@@ -790,6 +845,14 @@ export class StoreController {
     <span class="mono">${esc(countTxt)}${sizeTxt ? ` · ${esc(sizeTxt)}` : ''} · ${esc(LANG_LABELS[it.language] || it.language || '中文')}</span>
     <span class="kw-sc-lic" title="${esc(`${translateUiString(it.license || '')}${it.attribution ? ` · ${translateUiString(it.attribution)}` : ''}`)}">${esc(translateUiString(licShort))}${it.attribution ? ` · ${esc(translateUiString(String(it.attribution)).slice(0, 32))}` : ''}</span>
    </div>
+   ${
+    busy
+     ? renderTransferBarHTML({
+        label: hasValidInstall ? '正在同步更新资源包…' : '正在下载并写入本地库…',
+        detail: sizeTxt || countTxt,
+       })
+     : ''
+   }
 
    <div class="kw-sc-acts">
     <button type="button" class="btn sm ghost" data-open-detail="${esc(it.id)}">${esc(t('btn.details'))}</button>
@@ -804,10 +867,10 @@ export class StoreController {
            : `<button type="button" class="btn sm ghost" disabled>${esc(t('btn.visit_site'))}</button>`;
          })()
        : hasValidInstall
-       ? `<button type="button" class="btn sm" data-jump-target="${esc(it.id)}" data-target-type="${esc(it.installed_info?.target_type || (isQuiz ? 'question_set' : 'kb'))}" data-target-id="${esc(it.installed_info?.target_id || '')}">${esc(t('btn.use_now'))}</button>
-          <button type="button" class="btn sm ghost" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? '同步中…' : esc(t('btn.sync_pack'))}</button>
+       ? `<button type="button" class="btn sm kw-store-act-slot" data-jump-target="${esc(it.id)}" data-target-type="${esc(it.installed_info?.target_type || (isQuiz ? 'question_set' : 'kb'))}" data-target-id="${esc(it.installed_info?.target_id || '')}">${esc(t('btn.use_now'))}</button>
+          <button type="button" class="btn sm ghost kw-store-act-slot" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? `${renderSpinnerHTML('sm', '同步中')}<span>同步中…</span>` : esc(t('btn.sync_pack'))}</button>
           <button type="button" class="btn sm ghost danger" data-remove-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${esc(t('btn.remove'))}</button>`
-       : `<button type="button" class="btn sm primary" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? '下载导入中…' : isEmptyInstall ? '重新下载导入' : isQuiz ? esc(t('btn.download_quiz')) : esc(t('btn.download_kb'))}</button>
+       : `<button type="button" class="btn sm primary kw-store-act-slot" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? `${renderSpinnerHTML('sm', '下载导入中')}<span>下载导入中…</span>` : isEmptyInstall ? '重新下载导入' : isQuiz ? esc(t('btn.download_quiz')) : esc(t('btn.download_kb'))}</button>
           ${isEmptyInstall ? `<button type="button" class="btn sm ghost danger" data-remove-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>清理</button>` : ''}`
      }
     </div>
@@ -894,9 +957,7 @@ export class StoreController {
   const host = this._miniHost;
   if (!host || !host.classList.contains('is-open')) return;
   this._unbindMiniGlobalListeners();
-  const reduced =
-   document.documentElement.dataset.motion === '0' ||
-   Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  const reduced = isReducedMotion();
   host.classList.add('is-closing');
   clearTimeout(this._miniCloseTimer);
   this._miniCloseTimer = setTimeout(() => {
@@ -1010,7 +1071,7 @@ export class StoreController {
  _statusMarkHTML(state = 'pending', label = '') {
   if (state === 'running') {
    return `<span class="kw-sm is-running" title="${esc(label || '下载导入中')}" aria-label="${esc(label || '下载导入中')}">
-    <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+    <svg class="kw-sm-svg" viewBox="0 0 18 18" fill="none" aria-hidden="true">
      <circle class="kw-sm-track" cx="9" cy="9" r="6.75" stroke-width="1.35"></circle>
      <circle class="kw-sm-arc" cx="9" cy="9" r="6.75" stroke-width="1.4" stroke-linecap="round" pathLength="100"></circle>
     </svg>
@@ -1219,7 +1280,7 @@ export class StoreController {
     </div>
 
     <div class="kw-mini-store-toolbar">
-     <div class="seg kw-store-tabs" id="miniStoreTabSeg" role="tablist">
+     <div class="seg kw-store-tabs" id="miniStoreTabSeg" role="tablist" data-edge-fade="x">
       <button type="button" data-mst="all" class="${this.tab === 'all' ? 'on' : ''}">${esc(tabLbls.all)}</button>
       <button type="button" data-mst="quiz" class="${this.tab === 'quiz' ? 'on' : ''}">${esc(tabLbls.quiz)}</button>
       <button type="button" data-mst="code-practice" class="${this.tab === 'code-practice' ? 'on' : ''}">${esc(tabLbls['code-practice'])}</button>
@@ -1231,20 +1292,20 @@ export class StoreController {
       <input class="input" id="miniStoreSearchInp" value="${esc(this.filters.q)}" placeholder="搜全学段题库、文献参考箱或讲义…" autocomplete="off">
       ${this.filters.q || this.filters.subject || this.filters.stage ? `<button type="button" class="btn sm ghost" id="btnMiniStoreReset">重置</button>` : ''}
      </div>
-     <div class="kw-sf-chips kw-mini-stage-chips hidden" id="miniStoreStageChips"></div>
+     <div class="kw-sf-chips kw-mini-stage-chips hidden" id="miniStoreStageChips" data-edge-fade="x"></div>
      ${
       subjects.length
-       ? `<div class="kw-sf-chips kw-mini-subj-chips" id="miniStoreSubjChips">
+       ? `<div class="kw-sf-chips kw-mini-subj-chips" id="miniStoreSubjChips" data-edge-fade="x">
           <button type="button" class="kw-sf-chip ${!this.filters.subject ? 'on' : ''}" data-ms-subj="">全部学科</button>
           ${subjects.map((sb) => `<button type="button" class="kw-sf-chip ${this.filters.subject === sb ? 'on' : ''}" data-ms-subj="${esc(sb)}">${esc(sb)}</button>`).join('')}
          </div>`
-       : `<div class="kw-sf-chips kw-mini-subj-chips hidden" id="miniStoreSubjChips"></div>`
+       : `<div class="kw-sf-chips kw-mini-subj-chips hidden" id="miniStoreSubjChips" data-edge-fade="x"></div>`
      }
     </div>
 
     <div class="kw-ms-scroll-wrap">
-     <div class="kw-mini-store-body" id="miniStoreResultsHost">
-      ${this.data ? this._buildMiniListHTML(d) : `<div class="kw-ms-empty">正在加载资料目录…</div>`}
+     <div class="kw-mini-store-body" id="miniStoreResultsHost" data-edge-fade="y">
+      ${this.data ? this._buildMiniListHTML(d) : `<div class="kw-ms-empty">${renderLoadingInlineHTML('正在加载资料目录…')}</div>`}
      </div>
     </div>
    </aside>
@@ -1320,8 +1381,7 @@ export class StoreController {
    if ((d.items || []).length) this._miniHasEntered = true;
    this._bindMiniRowEvents(resultsHost);
 
-   const motion = Number(document.documentElement.dataset.motion ?? 2);
-   const reduced = motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+   const reduced = isReducedMotion();
    if (!wasFirst && !reduced && prevTops.size > 0) {
     const rows = resultsHost.querySelectorAll('.kw-ms-row[data-pack-id]');
     let newCount = 0;
@@ -1515,6 +1575,15 @@ export class StoreController {
    this._mobFilterOpen = !this._mobFilterOpen;
    this.render();
   });
+  this.root.querySelector('#btnCloseStoreFilter')?.addEventListener('click', () => {
+   this._mobFilterOpen = false;
+   this.render();
+  });
+  this.root.querySelector('#btnStoreClearFilters')?.addEventListener('click', () => {
+   this.filters = { ...this.filters, stage: '', subject: '', difficulty: '', qtype: '', language: '', origin: '', license: '' };
+   this._mobFilterOpen = false;
+   this.loadCatalog();
+  });
 
   this.root.querySelectorAll('[data-sf-k]').forEach((btn) => {
    btn.onclick = () => {
@@ -1544,6 +1613,9 @@ export class StoreController {
 
   this.root.querySelector('#btnResetStoreFilters')?.addEventListener('click', () => this._resetStoreFilters());
 
+  this.root.querySelector('#btnInstallRecommendedPack')?.addEventListener('click', (e) => {
+   this.handleInstallRecommendedPacks(e.currentTarget);
+  });
   this.root.querySelector('#btnOpenMiniStore')?.addEventListener('click', (e) => {
    this.openMiniWindow({ initialTab: this.tab || 'all', anchorEl: e.currentTarget });
   });
@@ -1554,6 +1626,48 @@ export class StoreController {
   this._bindUpgradeBannerEvents();
 
   this._bindResultCardEvents(this.root.querySelector('#storeResultsHost') || this.root);
+ }
+
+ async handleInstallRecommendedPacks(btn) {
+  const candidates = (this.data?.items || [])
+   .filter((p) => !p.installed && p.kind !== 'link-only' && p.delivery !== 'link-only' && (p.recommended || p.offline_ready))
+   .sort((a, b) => Number(Boolean(b.recommended)) - Number(Boolean(a.recommended)) || Number(Boolean(b.offline_ready)) - Number(Boolean(a.offline_ready)))
+   .slice(0, 3);
+  if (!candidates.length) {
+   toast('推荐资源包均已装配完成', '✓', 2600);
+   return;
+  }
+  if (btn) {
+   const w = btn.getBoundingClientRect().width;
+   if (w > 0) btn.style.minWidth = `${Math.ceil(w)}px`;
+   btn.disabled = true;
+  }
+  let okCount = 0;
+  try {
+   for (let i = 0; i < candidates.length; i += 1) {
+    const pack = candidates[i];
+    if (btn) btn.textContent = `装配中 ${i + 1}/${candidates.length}…`;
+    if (this.busyPackIds.has(pack.id)) continue;
+    this.busyPackIds.add(pack.id);
+    try {
+     await api.post(`/api/store/packs/${encodeURIComponent(pack.id)}/install`, {});
+     okCount += 1;
+    } catch {
+     // Continue remaining packs even if one fails.
+    } finally {
+     this.busyPackIds.delete(pack.id);
+    }
+   }
+   if (okCount > 0) {
+    if (btn) flashButtonConfirm(btn, `已装配 ${okCount} 个`, { durationMs: 1800 });
+    toast(`已一键装配 ${okCount} 个推荐资源包，前往刷题或资料库即可使用`, '✓', 4000);
+    await this.app.chat?.refreshMeta?.().catch(() => {});
+   } else {
+    toast('推荐包装配未成功，请稍后单独重试', '△', 3600);
+   }
+  } finally {
+   await this.loadCatalog({ preserveShell: false });
+  }
  }
 
  async handleInstallPack(packId, onDone = null) {
@@ -1724,9 +1838,18 @@ export class StoreController {
      const btn = mRoot.querySelector('#btnDetInstall');
      if (btn) {
       btn.disabled = true;
-      btn.textContent = '下载导入中…';
+      btn.innerHTML = `${renderSpinnerHTML('sm', '下载导入中')}<span>下载导入中…</span>`;
+     }
+     const bodyWrap = mRoot.querySelector('.modal-body');
+     let progEl = null;
+     if (bodyWrap) {
+      progEl = document.createElement('div');
+      progEl.style.marginTop = '10px';
+      progEl.innerHTML = renderTransferBarHTML({ label: '正在下载并写入本地库…', detail: fmtSize(detail.size_bytes) || '' });
+      bodyWrap.appendChild(progEl);
      }
      await this.handleInstallPack(packId, () => close());
+     if (progEl?.isConnected) progEl.remove();
     });
     mRoot.querySelector('#btnDetRemove')?.addEventListener('click', () => {
      close();
@@ -2081,7 +2204,7 @@ export class StoreController {
    bodyHTML: `
     <div style="display:grid;gap:12px">
      <div class="tiny" style="padding:9px 11px;border-radius:10px;background:var(--bg-subtle);line-height:1.6">
-      仅支持免登录公开教育网页与公开许可试卷/练习册 PDF，严禁绕过登录、验证码或付费墙；所有抽取题目 100% 先暂存至「练习 → 草稿箱」，经你核对确认后再进入正式题库。
+      仅支持免登录公开教育网页与公开许可试卷、练习册 PDF，严禁绕过登录、验证码或付费墙；所有抽取题目都会先暂存至“练习 → 草稿箱”，经你核对确认后再进入正式题库。
      </div>
      <div class="seg" id="extModeSeg">
       <button type="button" data-extm="web" class="on">免登录公开网页</button>
@@ -2190,7 +2313,7 @@ export class StoreController {
       resBox.innerHTML = `
        <div style="padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--ok);display:grid;gap:7px">
         <div style="color:var(--ok);font-weight:600">已暂存 ${n} 条待审核草稿（正式题库写入 0 条）</div>
-        <div class="tiny">来源：${esc(res?.title || res?.source_ref || '')} · 请前往「练习 → 草稿箱」核对题干与答案后确认入库。</div>
+        <div class="tiny">来源：${esc(res?.title || res?.source_ref || '')} · 请前往“练习 → 草稿箱”核对题干与答案后确认入库。</div>
         <div><button type="button" class="btn sm primary" id="btnExtGoDrafts">前往草稿箱核对确认 →</button></div>
        </div>`;
       resBox.querySelector('#btnExtGoDrafts')?.addEventListener('click', () => {
@@ -2220,7 +2343,7 @@ export class StoreController {
    bodyHTML: `
     <div style="display:grid;gap:12px" id="kwPackTranslateModalBody">
      <div class="tiny" style="padding:8px 10px;border-radius:10px;background:var(--bg-subtle);line-height:1.55">
-      支持默认跟随界面偏好语言，或任意自定义目标语言（如法语、德语、西班牙语、pt-BR、Esperanto 等）。仅缓存真实在线模型译文，绝不缓存离线/异常回退；单次未缓存超过 5 项时将先弹出预估额度确认并接入预算双轨闸门。
+      支持默认跟随界面偏好语言，或任意自定义目标语言（如法语、德语、西班牙语、pt-BR、Esperanto 等）。仅缓存真实在线模型译文，绝不缓存离线或异常回退；单次未缓存超过 5 项时将先弹出预估额度确认并受每日预算上限保护。
      </div>
      <div class="grid-2" style="gap:10px">
       <div class="m-field">
@@ -2273,7 +2396,7 @@ export class StoreController {
       ? `按量计费轨 · 预估参考费用 ~$${Number(est.estimated_cost_usd || 0).toFixed(4)} USD`
       : `配额/免费/演示轨（${esc(est.billing_mode || 'quota')}，无虚拟美元账单）`;
      const blockHtml = est.budget_blocked
-      ? `<div style="color:var(--err);margin-top:4px;font-weight:600">预算双轨闸门已熔断：${esc(est.budget_reason || '已触达今日配额上限')}</div>`
+      ? `<div style="color:var(--err);margin-top:4px;font-weight:600">已达每日预算上限（已暂停）：${esc(est.budget_reason || '已触达今日配额上限')}</div>`
       : '';
      estBox.innerHTML = `
       <div class="card" style="padding:9px 11px;background:var(--bg-subtle);line-height:1.55">
@@ -2395,7 +2518,7 @@ export class StoreController {
       const est = await api.post(`/api/store/packs/${encodeURIComponent(packId)}/translate/estimate`, args);
       renderEstimateSummary(est);
       if (est.budget_blocked && est.uncached_count > 0) {
-       toast(est.budget_reason || '已触发预算双轨闸门熔断', '✕', 3800);
+       toast(est.budget_reason || '已达每日预算上限，本次翻译已暂停', '✕', 3800);
        return;
       }
       if (est.needs_confirmation) {

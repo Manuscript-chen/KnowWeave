@@ -8,12 +8,14 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import os
 import posixpath
 import re
+import secrets
 import sqlite3
 import stat
 import sys
@@ -32,7 +34,8 @@ log = logging.getLogger("kw.vault")
 __all__ = [
     "INBOX", "MEMORIES", "NoteNotFoundError", "vault_root", "decode_markdown_bytes", "on_startup", "scan", "sync_index",
     "read_note", "write_note", "create_note", "update_frontmatter", "append_to_note",
-    "delete_note", "rename_note", "list_notes", "tree", "private_folders",
+    "delete_note", "rename_note", "list_notes", "tree", "list_folders", "create_folder",
+    "rename_folder", "delete_folder", "private_folders",
     "is_private_path", "is_conflict_path", "is_isolated_path",
     "resolve_link", "backlinks", "unlinked_mentions", "outlinks", "search", "semantic_search", "hybrid_search",
     "list_canvases", "read_canvas", "write_canvas", "sanitize_filename",
@@ -461,12 +464,78 @@ def _index_file(rel: str, *, origin: str | None = None, data: bytes | None = Non
     return {"new": old is None, "aliases_changed": old is None or old["aliases"] != aliases_json}
 
 
+def _sync_note_path_refs_in_tx(path_map: dict[str, str]) -> None:
+    """在事务内同步 review_cards.ref_id 与 settings.embed_backfill_queue 中的笔记路径引用，杜绝改名/移回根目录后残留旧路径。"""
+    if not path_map:
+        return
+    clean_map = {str(k): str(v) for k, v in path_map.items() if k and v and k != v}
+    if not clean_map:
+        return
+    for old_p, new_p in clean_map.items():
+        db.exec("UPDATE review_cards SET ref_id=? WHERE ref_id=?", (new_p, old_p))
+    raw_q = db.get_setting("embed_backfill_queue")
+    if isinstance(raw_q, dict):
+        notes_q = raw_q.get("notes")
+        if isinstance(notes_q, list) and notes_q:
+            changed = False
+            next_notes: list[str] = []
+            for item in notes_q:
+                ps = str(item or "").strip()
+                if not ps:
+                    continue
+                mapped = clean_map.get(ps)
+                if mapped:
+                    changed = True
+                    next_notes.append(mapped)
+                else:
+                    next_notes.append(ps)
+            if changed:
+                db.set_setting(
+                    "embed_backfill_queue",
+                    {**raw_q, "notes": list(dict.fromkeys(next_notes))},
+                )
+    elif isinstance(raw_q, list) and raw_q:
+        changed = False
+        next_list: list[str] = []
+        for item in raw_q:
+            ps = str(item or "").strip()
+            if not ps:
+                continue
+            mapped = clean_map.get(ps)
+            if mapped:
+                changed = True
+                next_list.append(mapped)
+            else:
+                next_list.append(ps)
+        if changed:
+            db.set_setting("embed_backfill_queue", list(dict.fromkeys(next_list)))
+
+
+def _remove_notes_from_backfill_queue(removed_paths: list[str]) -> None:
+    """笔记删除或移入回收站时，从 settings.embed_backfill_queue 清理失效旧路径。"""
+    dead = {str(p or "").strip() for p in removed_paths if str(p or "").strip()}
+    if not dead:
+        return
+    raw_q = db.get_setting("embed_backfill_queue")
+    if isinstance(raw_q, dict):
+        notes_q = raw_q.get("notes")
+        if isinstance(notes_q, list) and notes_q:
+            filtered = [str(x).strip() for x in notes_q if str(x or "").strip() and str(x).strip() not in dead]
+            if len(filtered) != len(notes_q):
+                db.set_setting("embed_backfill_queue", {**raw_q, "notes": list(dict.fromkeys(filtered))})
+    elif isinstance(raw_q, list) and raw_q:
+        filtered = [str(x).strip() for x in raw_q if str(x or "").strip() and str(x).strip() not in dead]
+        if len(filtered) != len(raw_q):
+            db.set_setting("embed_backfill_queue", list(dict.fromkeys(filtered)))
+
+
 def _remove_index(rel: str) -> None:
     with db.tx():
         db.exec("DELETE FROM notes WHERE path=?", (rel,))
         db.exec("DELETE FROM note_links WHERE src=?", (rel,))
         db.exec("DELETE FROM notes_fts WHERE path=?", (rel,))
         db.exec("DELETE FROM note_embeddings WHERE path=?", (rel,))
+        _remove_notes_from_backfill_queue([rel])
 
 
 def _purge_search_index(rel: str) -> None:
@@ -640,6 +709,24 @@ def _exists_ci(rel: str) -> bool:
     return db.q1("SELECT 1 AS x FROM notes WHERE lower(path)=lower(?)", (rel,)) is not None
 
 
+def _normalize_note_fm_subject(fm: dict, *, title_hint: str = "", note_path: str = "") -> dict:
+    """将笔记 frontmatter.subject 中的别名或杂牌容器（如外语学习/考研冲刺）收拢为标准规范学科名。"""
+    if not isinstance(fm, dict):
+        return fm
+    raw_s = fm.get("subject")
+    if not isinstance(raw_s, str) or not raw_s.strip():
+        return fm
+    try:
+        from ..graph import subjects as _subj
+        norm = _subj.normalize_subject(raw_s, title_hint, note_path=note_path)
+        if norm and norm != raw_s.strip():
+            fm = dict(fm)
+            fm["subject"] = norm
+    except Exception:  # noqa: BLE001
+        log.debug("Failed normalizing note frontmatter subject %r", raw_s, exc_info=True)
+    return fm
+
+
 def create_note(title: str, body: str = "", folder: str = "", frontmatter: dict | None = None,
                 origin: str = "user") -> dict:
     """新建笔记：文件名由标题去非法字符得到，重名自动加序号（``名称 1.md``）。
@@ -662,6 +749,7 @@ def create_note(title: str, body: str = "", folder: str = "", frontmatter: dict 
     while _exists_ci(rel):
         rel = f"{base} {n}{NOTE_EXT}"
         n += 1
+    fm = _normalize_note_fm_subject(fm, title_hint=title or name, note_path=rel)
     return write_note(rel, P.render_note(fm, body or ""), origin=origin or "user")
 
 
@@ -678,6 +766,8 @@ def update_frontmatter(path: str, changes: dict) -> dict:
             fm.pop(k, None)
         else:
             fm[str(k)] = v
+    if "subject" in changes and fm.get("subject"):
+        fm = _normalize_note_fm_subject(fm, title_hint=str(note.get("title") or ""), note_path=note["path"])
     return write_note(note["path"], frontmatter=fm, body=note["body"], origin=note["origin"])
 
 
@@ -782,12 +872,13 @@ def rename_note(old: str, new: str) -> dict:
     _notify_self_write(new_rel, moved_bytes)
     os.replace(src_full, dst_full)
     _notify_self_write(new_rel, moved_bytes)
-    db.exec("DELETE FROM note_embeddings WHERE path=?", (new_rel,))
-    db.exec("UPDATE note_embeddings SET path=? WHERE path=?", (new_rel, old_rel))
     with db.tx():
+        db.exec("DELETE FROM note_embeddings WHERE path=?", (new_rel,))
+        db.exec("UPDATE note_embeddings SET path=? WHERE path=?", (new_rel, old_rel))
         db.exec("DELETE FROM notes WHERE path=?", (old_rel,))
         db.exec("DELETE FROM note_links WHERE src=?", (old_rel,))
         db.exec("DELETE FROM notes_fts WHERE path=?", (old_rel,))
+        _sync_note_path_refs_in_tx({old_rel: new_rel})
     _index_file(new_rel, origin=old_origin)
 
     after = _Resolver.load()
@@ -935,6 +1026,401 @@ def create_folder(folder: str) -> dict:
         raise DomainValueError("ERR_VAULT_FILE_EXISTS", status_code=409, params={"path": rel})
     full.mkdir(parents=True, exist_ok=True)
     return {"folder": rel, "folders": list_folders()}
+
+
+def _is_protected_private_folder(rel: str) -> bool:
+    """判断文件夹是否属于受保护的私密目录（含精确命中、子目录、内含或作为配置私密目录祖先）。"""
+    if is_private_path(rel):
+        return True
+    clean = str(rel or "").strip().replace("\\", "/").strip("/").lower()
+    if not clean:
+        return False
+    parts = [p for p in clean.split("/") if p]
+    for pf in private_folders():
+        pnorm = pf.replace("\\", "/").strip("/").lower()
+        if not pnorm:
+            continue
+        if clean == pnorm or clean.startswith(pnorm + "/") or pnorm.startswith(clean + "/") or pnorm in parts:
+            return True
+    return False
+
+
+def _validate_mutable_folder(folder: str, *, must_exist: bool = True) -> tuple[str, Path]:
+    """校验可写文件夹路径并拦截根目录、隐藏目录、内部工作目录、私密目录与符号链接/越界逃逸。"""
+    if folder is None or not isinstance(folder, str):
+        raise DomainValueError("ERR_VAULT_PATH_NOT_STRING")
+    raw = folder.strip()
+    if raw in ("", "/", ".", "根目录"):
+        raise DomainValueError("ERR_VAULT_PATH_EMPTY")
+    rel = _norm_rel(raw)
+    if _is_internal_path(rel):
+        raise DomainValueError("ERR_FORBIDDEN", status_code=403, params={"target": rel})
+    if _is_protected_private_folder(rel):
+        raise DomainValueError("ERR_PRIVATE_VAULT_ISOLATED", status_code=403, params={"path": rel})
+
+    root = vault_root()
+    cur = root
+    segs = rel.split("/")
+    for idx, seg in enumerate(segs):
+        cur = cur / seg
+        if cur.exists() or cur.is_symlink():
+            if _is_symlink_or_reparse(cur) or not _is_safe_vault_entry(cur, root):
+                raise DomainValueError("ERR_VAULT_PATH_ESCAPE", params={"path": rel})
+            if not must_exist and idx < len(segs) - 1 and not cur.is_dir():
+                raise DomainValueError("ERR_VAULT_TARGET_EXISTS", status_code=409, params={"path": rel})
+
+    full = root / rel
+    if must_exist:
+        if not full.exists():
+            raise NoteNotFoundError("ERR_VAULT_FOLDER_NOT_FOUND", params={"path": rel})
+        if not full.is_dir():
+            raise DomainValueError("ERR_VAULT_NOT_A_FOLDER", params={"path": rel})
+        if _CASE_INSENSITIVE_FS:
+            try:
+                resolved_full = full.resolve(strict=True)
+                if resolved_full != root and resolved_full.is_relative_to(root):
+                    rel = resolved_full.relative_to(root).as_posix()
+                    full = root / rel
+            except OSError:
+                log.debug("Failed to resolve canonical folder casing for %s", rel, exc_info=True)
+    return rel, full
+
+
+def _rewrite_canvases_for_folder(
+    path_map: dict[str, str],
+    *,
+    old_prefix: str | None = None,
+    new_prefix: str | None = None,
+) -> None:
+    """同步更新全库 .canvas 中指向已移动/重命名笔记或附件的 file 节点路径。"""
+    if not path_map and not (old_prefix and new_prefix):
+        return
+    lower_map = {k.lower(): v for k, v in path_map.items()}
+    old_pref_low = (old_prefix.lower() + "/") if old_prefix else ""
+    for c_rel in list_canvases():
+        try:
+            data = read_canvas(c_rel)
+        except (NoteNotFoundError, DomainValueError, OSError) as exc:
+            log.warning("Skipping canvas %s during folder path rewrite: %s", c_rel, exc)
+            continue
+        changed = False
+        for node in data.get("nodes") or []:
+            if not isinstance(node, dict) or node.get("type") != "file":
+                continue
+            raw_f = node.get("file")
+            if not isinstance(raw_f, str) or not raw_f.strip():
+                continue
+            f_norm = raw_f.replace("\\", "/").lstrip("/")
+            new_f = path_map.get(f_norm)
+            if new_f is None and _CASE_INSENSITIVE_FS:
+                new_f = lower_map.get(f_norm.lower())
+            if new_f is None and old_pref_low and new_prefix and f_norm.lower().startswith(old_pref_low):
+                new_f = new_prefix + f_norm[len(old_prefix):]
+            if new_f and new_f != raw_f:
+                node["file"] = new_f
+                changed = True
+        if changed:
+            try:
+                write_canvas(c_rel, data)
+            except (DomainValueError, OSError) as exc:
+                log.warning("Failed to rewrite canvas %s after folder mutation: %s", c_rel, exc)
+
+
+def _remove_empty_dir_tree(target_dir: Path, *, rel: str, note_count: int, item_count: int) -> None:
+    """自底向上清理空目录树（若残留受保护隐藏文件或非空项则拒删并抛 409）。"""
+    for dirpath, _, filenames in os.walk(target_dir, topdown=False, followlinks=False):
+        cur_p = Path(dirpath)
+        for fn in filenames:
+            if fn.startswith(".kw-") and fn.endswith(".tmp"):
+                try:
+                    (cur_p / fn).unlink()
+                except OSError:
+                    log.debug("Failed to remove leftover temp file %s", cur_p / fn, exc_info=True)
+        try:
+            cur_p.rmdir()
+        except OSError:
+            raise DomainValueError(
+                "ERR_VAULT_FOLDER_NOT_EMPTY",
+                status_code=409,
+                params={"path": rel, "note_count": note_count, "item_count": max(item_count, 1)},
+            ) from None
+
+
+def rename_folder(old_folder: str, new_folder: str) -> dict:
+    """原子重命名/移动笔记文件夹，并全链路同步 6 张 SQLite 表、双链引用与 .canvas 节点。"""
+    old_rel, src_dir = _validate_mutable_folder(old_folder, must_exist=True)
+    new_rel, dst_dir = _validate_mutable_folder(new_folder, must_exist=False)
+    if new_rel == old_rel:
+        return {
+            "old_folder": old_rel,
+            "new_folder": new_rel,
+            "moved_count": 0,
+            "path_map": {},
+            "folders": list_folders(),
+        }
+    if new_rel.lower().startswith(old_rel.lower() + "/"):
+        raise DomainValueError("ERR_VAULT_FOLDER_CYCLE", status_code=400, params={"old": old_rel, "new": new_rel})
+
+    case_only = new_rel.lower() == old_rel.lower()
+    if (dst_dir.exists() or dst_dir.is_symlink()) and not case_only:
+        raise DomainValueError("ERR_VAULT_TARGET_EXISTS", status_code=409, params={"path": new_rel})
+
+    scan()
+    root = vault_root()
+    path_map: dict[str, str] = {}
+    old_origins: dict[str, str | None] = {}
+    moved_bytes_map: dict[str, bytes | None] = {}
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        cur_dir = Path(dirpath)
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            if d.startswith("."):
+                continue
+            dp = cur_dir / d
+            if _is_symlink_or_reparse(dp) or not _is_safe_vault_entry(dp, root):
+                log.warning("Skipping symlink/reparse directory inside folder rename: %s", dp)
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for fn in sorted(filenames):
+            if fn.startswith(".") or not fn.lower().endswith(NOTE_EXT):
+                continue
+            fp = cur_dir / fn
+            if not _is_safe_vault_entry(fp, root):
+                continue
+            old_p = fp.relative_to(root).as_posix()
+            new_p = new_rel + old_p[len(old_rel):]
+            path_map[old_p] = new_p
+            row = db.q1("SELECT origin FROM notes WHERE path=?", (old_p,))
+            old_origins[old_p] = row.get("origin") if row else None
+            try:
+                moved_bytes_map[old_p] = fp.read_bytes()
+            except OSError:
+                moved_bytes_map[old_p] = None
+
+    plans: dict[str, tuple[str, list[tuple[dict, str]]]] = {}
+    if path_map:
+        before = _Resolver.load()
+        old_keys = list(path_map.keys())
+        ref_srcs: set[str] = set()
+        chunk_sz = 200
+        for idx in range(0, len(old_keys), chunk_sz):
+            batch = old_keys[idx : idx + chunk_sz]
+            ph = ",".join("?" for _ in batch)
+            for r in db.q(f"SELECT DISTINCT src FROM note_links WHERE dst_path IN ({ph})", batch):
+                if r.get("src"):
+                    ref_srcs.add(str(r["src"]))
+        for src in sorted(ref_srcs):
+            try:
+                text = _read_text(_abs(src))
+            except OSError as exc:
+                log.warning("rename_folder failed to read referencing note %s: %s", src, exc)
+                continue
+            span_items: list[tuple[dict, str]] = []
+            for s in P.iter_link_spans(text):
+                resolved, hit_kind = before.resolve(s["target"], src)
+                if resolved in path_map and hit_kind in ("path", "name"):
+                    span_items.append((s, resolved))
+            if span_items:
+                plans[src] = (text, span_items)
+
+    for old_p in path_map:
+        _notify_self_delete(old_p)
+
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    if case_only:
+        tmp_dir = src_dir.parent / f".kw-ren-{secrets.token_hex(6)}"
+        while tmp_dir.exists() or tmp_dir.is_symlink():
+            tmp_dir = src_dir.parent / f".kw-ren-{secrets.token_hex(6)}"
+        os.replace(src_dir, tmp_dir)
+        try:
+            os.replace(tmp_dir, dst_dir)
+        except BaseException:
+            try:
+                os.replace(tmp_dir, src_dir)
+            except OSError:
+                log.warning("Failed rolling back temporary folder rename %s -> %s", tmp_dir, src_dir, exc_info=True)
+            raise
+    else:
+        os.replace(src_dir, dst_dir)
+
+    for old_p, new_p in path_map.items():
+        data_b = moved_bytes_map.get(old_p)
+        _notify_self_write(new_p, data_b if data_b is not None else b"")
+
+    if path_map:
+        from ..graph.auto_link import reconcile_note_rename
+        with db.tx():
+            for old_p, new_p in path_map.items():
+                db.exec("DELETE FROM note_embeddings WHERE path=?", (new_p,))
+                db.exec("UPDATE note_embeddings SET path=? WHERE path=?", (new_p, old_p))
+                db.exec("DELETE FROM notes WHERE path=?", (old_p,))
+                db.exec("DELETE FROM note_links WHERE src=?", (old_p,))
+                db.exec("DELETE FROM notes_fts WHERE path=?", (old_p,))
+                _index_file(new_p, origin=old_origins.get(old_p), data=moved_bytes_map.get(old_p))
+                reconcile_note_rename(old_p, new_p)
+            _sync_note_path_refs_in_tx(path_map)
+
+        after = _Resolver.load()
+        for src, (text, span_items) in plans.items():
+            cur = path_map.get(src, src)
+            new_text = text
+            for s, resolved_old in sorted(span_items, key=lambda x: -x[0]["target_start"]):
+                repl = _new_link_target(s["target"], path_map[resolved_old], after, cur)
+                new_text = new_text[:s["target_start"]] + repl + new_text[s["target_end"]:]
+            if new_text != text:
+                rewritten = new_text.encode("utf-8")
+                _notify_self_write(cur, rewritten)
+                _atomic_write(_abs(cur), rewritten)
+                _notify_self_write(cur, rewritten)
+                _index_file(cur, data=rewritten)
+
+    _rewrite_canvases_for_folder(path_map, old_prefix=old_rel, new_prefix=new_rel)
+    _relink()
+    _invalidate_ctx_cache()
+    return {
+        "old_folder": old_rel,
+        "new_folder": new_rel,
+        "moved_count": len(path_map),
+        "path_map": path_map,
+        "folders": list_folders(),
+    }
+
+
+def delete_folder(folder: str, *, mode: str = "empty_only") -> dict:
+    """安全删除文件夹（支持 empty_only / move_to_root / trash 三种模式）。"""
+    clean_mode = str(mode or "empty_only").strip().lower()
+    if clean_mode not in ("empty_only", "move_to_root", "trash"):
+        raise DomainValueError("ERR_INVALID_REQUEST", status_code=400, params={"mode": clean_mode})
+
+    rel, src_dir = _validate_mutable_folder(folder, must_exist=True)
+    root = vault_root()
+    md_notes: list[str] = []
+    other_files: list[tuple[str, Path]] = []
+    has_unexpected_hidden = False
+    has_symlink_child = False
+
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        cur_dir = Path(dirpath)
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            dp = cur_dir / d
+            if d.startswith("."):
+                has_unexpected_hidden = True
+                continue
+            if _is_symlink_or_reparse(dp) or not _is_safe_vault_entry(dp, root):
+                has_symlink_child = True
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for fn in sorted(filenames):
+            fp = cur_dir / fn
+            if fn.startswith("."):
+                if not (fn.startswith(".kw-") and fn.endswith(".tmp")):
+                    has_unexpected_hidden = True
+                continue
+            if _is_symlink_or_reparse(fp) or not _is_safe_vault_entry(fp, root):
+                has_symlink_child = True
+                continue
+            rel_f = fp.relative_to(root).as_posix()
+            if fn.lower().endswith(NOTE_EXT):
+                md_notes.append(rel_f)
+            else:
+                other_files.append((rel_f, fp))
+
+    if has_symlink_child:
+        raise DomainValueError("ERR_VAULT_PATH_ESCAPE", status_code=400, params={"path": rel})
+
+    note_count = len(md_notes)
+    item_count = note_count + len(other_files)
+    if (item_count > 0 or has_unexpected_hidden) and clean_mode == "empty_only":
+        raise DomainValueError(
+            "ERR_VAULT_FOLDER_NOT_EMPTY",
+            status_code=409,
+            params={"path": rel, "note_count": note_count, "item_count": max(item_count, 1)},
+        )
+
+    path_map: dict[str, str] = {}
+    trash_paths: list[str] = []
+    affected_count = 0
+
+    if clean_mode == "empty_only":
+        _remove_empty_dir_tree(src_dir, rel=rel, note_count=note_count, item_count=item_count)
+        _invalidate_ctx_cache()
+    elif clean_mode == "move_to_root":
+        scan()
+        for old_p in sorted(md_notes):
+            moved = move_note_to_folder(old_p, "")
+            path_map[old_p] = moved["path"]
+            affected_count += 1
+        for old_other_rel, fp in sorted(other_files, key=lambda x: x[0]):
+            base = fp.name
+            stem_part, ext_part = os.path.splitext(base)
+            cand_rel = base
+            idx = 2
+            while _abs(cand_rel).exists():
+                cand_rel = f"{stem_part}-{idx}{ext_part}"
+                idx += 1
+            os.replace(fp, _abs(cand_rel))
+            path_map[old_other_rel] = cand_rel
+            affected_count += 1
+        if path_map:
+            with db.tx():
+                _sync_note_path_refs_in_tx(path_map)
+            _rewrite_canvases_for_folder(path_map)
+        _remove_empty_dir_tree(src_dir, rel=rel, note_count=note_count, item_count=item_count)
+        _relink()
+        _invalidate_ctx_cache()
+    else:  # trash
+        scan()
+        troot = root / TRASH_DIR
+        troot.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d%H%M%S")
+
+        def _move_to_trash(orig_rel: str, src_fp: Path) -> str:
+            dst = troot / orig_rel
+            if dst.exists():
+                stem_part, ext_part = os.path.splitext(orig_rel)
+                cand = f"{stem_part} {stamp}{ext_part}"
+                dst = troot / cand
+                seq = 1
+                while dst.exists():
+                    ts_num = int(stamp) + seq
+                    cand = f"{stem_part} {ts_num:014d}{ext_part}"
+                    dst = troot / cand
+                    seq += 1
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src_fp, dst)
+            return dst.relative_to(troot).as_posix()
+
+        for old_p in sorted(md_notes):
+            _notify_self_delete(old_p)
+            trel = _move_to_trash(old_p, _abs(old_p))
+            _notify_self_delete(old_p)
+            trash_paths.append(trel)
+            _remove_index(old_p)
+            try:
+                from ..graph.auto_link import reconcile_note_removal
+                reconcile_note_removal(old_p)
+            except Exception:  # noqa: BLE001
+                log.warning("Failed to reconcile graph concepts after trashing note %s", old_p, exc_info=True)
+            affected_count += 1
+        for old_other_rel, fp in sorted(other_files, key=lambda x: x[0]):
+            trel = _move_to_trash(old_other_rel, fp)
+            trash_paths.append(trel)
+            affected_count += 1
+        _remove_empty_dir_tree(src_dir, rel=rel, note_count=note_count, item_count=item_count)
+        _relink()
+        _invalidate_ctx_cache()
+
+    return {
+        "deleted_folder": rel,
+        "mode": clean_mode,
+        "affected_count": affected_count,
+        "path_map": path_map,
+        "trash_paths": trash_paths,
+        "folders": list_folders(),
+    }
 
 
 def move_note_to_folder(path: str, target_folder: str = "") -> dict:
@@ -1510,8 +1996,13 @@ def _enqueue_note_backfill(paths: list[str]) -> None:
         log.debug("Failed to enqueue note embedding backfill for %d paths", len(paths), exc_info=True)
 
 
+_SEMANTIC_QUERY_EMBED_TIMEOUT_S = 2.5
+
+
 async def semantic_search(query: str, k: int = 10, *, include_private: bool = False) -> list[dict]:
-    """语义搜索：仅在配置了真实嵌入模型时补算并写入 note_embeddings；否则零伪向量写入并平滑走本地关键词检索。"""
+    """语义搜索（非阻塞硬超时保护）：
+    - 单次查询向量强加 2.5s 硬超时，超时或无真实嵌入模型时立即无感退回本地关键词检索；
+    - 严禁在搜索请求内同步全库批量补算过期笔记向量，过期笔记一律异步写入待补算队列，仅对已缓存向量打分。"""
     query = (query or "").strip()
     if not query or k <= 0:
         return []
@@ -1536,16 +2027,19 @@ async def semantic_search(query: str, k: int = 10, *, include_private: bool = Fa
     llm = llm_for("embed")
     prov = str((llm.model or {}).get("provider") or "").strip().lower() if llm is not None else "mock"
     if llm is None or llm.id == "mock" or prov == "mock":
-        missing = [p for p, h in hashes.items() if p not in embs or embs[p]["hash"] != h]
-        _enqueue_note_backfill(missing)
         return _keyword_fallback_search(query, k=k, include_private=include_private)
 
     try:
-        raw_q = await llm.embed([query])
+        raw_q = await asyncio.wait_for(llm.embed([query]), timeout=_SEMANTIC_QUERY_EMBED_TIMEOUT_S)
         if not raw_q:
             raise DomainRuntimeError("ERR_VAULT_EMBED_EMPTY", detail="empty query embedding")
         import numpy as np
         qv = np.asarray(raw_q[0], dtype=np.float32)
+    except asyncio.TimeoutError:
+        log.warning("笔记查询嵌入超时（>%.1fs），立即退回本地关键词检索", _SEMANTIC_QUERY_EMBED_TIMEOUT_S)
+        missing = [p for p, h in hashes.items() if p not in embs or embs[p]["hash"] != h]
+        _enqueue_note_backfill(missing)
+        return _keyword_fallback_search(query, k=k, include_private=include_private)
     except Exception as e:  # noqa: BLE001
         log.warning("笔记查询嵌入失败（%s），零伪向量写入并退回本地关键词检索", e)
         missing = [p for p, h in hashes.items() if p not in embs or embs[p]["hash"] != h]
@@ -1562,25 +2056,8 @@ async def semantic_search(query: str, k: int = 10, *, include_private: bool = Fa
             stale.append(p)
         else:
             vecs[p] = v
-    embed_failed: list[str] = []
-    for i in range(0, len(stale), _EMBED_BATCH):
-        batch = [p for p in stale[i:i + _EMBED_BATCH] if p in docs]
-        if not batch:
-            continue
-        try:
-            out = await llm.embed([_embed_text(docs[p]["title"], docs[p]["body"]) for p in batch])
-            if not out or len(out) != len(batch):
-                raise DomainRuntimeError("ERR_VAULT_EMBED_MISMATCH", detail="embedding batch length mismatch")
-            for p, v in zip(batch, out):
-                arr = np.asarray(v, dtype=np.float32)
-                db.insert("note_embeddings", {"path": p, "hash": hashes[p], "embedding": to_blob(arr)}, replace=True)
-                if len(arr) == dim:
-                    vecs[p] = arr
-        except Exception as e:  # noqa: BLE001
-            log.warning("笔记批量嵌入失败（%s），跳过写入并加入待补算队列", e)
-            embed_failed.extend(batch)
-    if embed_failed:
-        _enqueue_note_backfill(embed_failed)
+    if stale:
+        _enqueue_note_backfill(stale)
     if not vecs:
         return _keyword_fallback_search(query, k=k, include_private=include_private)
 

@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light" data-motion="2" data-skin="atelier" data-palette="amber">
+<html lang="zh-CN" data-theme="light" data-motion="2" data-bg-motion="2" data-ui-motion="1" data-skin="atelier" data-palette="amber">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#F6F2E9">
+  <meta name="theme-color" content="#EFE9DC">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>知络 KnowWeave · 学习工作台</title>
@@ -25,9 +25,9 @@
       try {
         var root = document.documentElement;
         var skinBgMap = {
-          classic: { light: '#F9F9F6', dark: '#12141B' },
-          pure: { light: '#FAFAFA', dark: '#0B0C0F' },
-          atelier: { light: '#F6F2E9', dark: '#15120F' }
+          classic: { light: '#F1F1EC', dark: '#0E1016' },
+          pure: { light: '#F3F4F6', dark: '#08090C' },
+          atelier: { light: '#EFE9DC', dark: '#110F0C' }
         };
         var raw = (window.KnowWeaveNative && window.KnowWeaveNative.getItem && window.KnowWeaveNative.getItem('kw_local_prefs_v1')) || localStorage.getItem('kw_local_prefs_v1');
         var p = raw ? JSON.parse(raw) : null;
@@ -49,7 +49,23 @@
         root.dataset.skin = effSkin;
         if (ap.guide_style) root.dataset.guideStyle = ap.guide_style;
         if (ap.button_style) root.dataset.btnStyle = ap.button_style;
-        if (ap.font_body) root.dataset.font = ap.font_body;
+        var validFonts = { sans: 1, serif: 1, fangsong: 1, kaiti: 1, rounded: 1, mono: 1, system: 1 };
+        if (ap.font_body && validFonts[ap.font_body]) root.dataset.font = ap.font_body;
+        if (ap.font_size !== undefined && ap.font_size !== null) {
+          var fsNum = Math.max(12, Math.min(22, Math.round(Number(ap.font_size) || 15)));
+          root.style.setProperty('--font-size-body', fsNum + 'px');
+          root.style.setProperty('--fs-base', fsNum + 'px');
+          root.style.setProperty('--font-scale', (fsNum / 15).toFixed(4));
+          root.dataset.fontSize = String(fsNum);
+        }
+        if (ap.math_scale !== undefined && ap.math_scale !== null) {
+          var msNum = Math.max(0.85, Math.min(1.4, Math.round((Number(ap.math_scale) || 1.04) * 100) / 100));
+          root.style.setProperty('--math-scale', String(msNum));
+          root.dataset.mathScale = String(msNum);
+        }
+        if (ap.density === 'compact' || ap.density === 'comfortable' || ap.density === 'spacious') {
+          root.dataset.density = ap.density;
+        }
         var urlLang = '';
         try { urlLang = new URLSearchParams(window.location.search).get('lang') || ''; } catch (e2) {}
         var savedLang = '';
@@ -62,7 +78,7 @@
           root.dataset.lang = nl;
         }
         var effTheme = root.dataset.theme === 'dark' ? 'dark' : 'light';
-        var effBg = (skinBgMap[effSkin] && skinBgMap[effSkin][effTheme]) || (effTheme === 'dark' ? '#15120F' : '#F6F2E9');
+        var effBg = (skinBgMap[effSkin] && skinBgMap[effSkin][effTheme]) || (effTheme === 'dark' ? '#110F0C' : '#EFE9DC');
         var mt2 = document.querySelector('meta[name="theme-color"]');
         if (mt2) mt2.content = effBg;
         if (window.KnowWeaveNative && typeof window.KnowWeaveNative.setSystemBars === 'function') {
@@ -89,7 +105,21 @@
           var lum = 0.2126 * lin(cr) + 0.7152 * lin(cg) + 0.0722 * lin(cb);
           root.style.setProperty('--accent-ink', lum > 0.179 ? '#0B0E17' : '#FFFFFF');
         }
-        if (ap.motion !== undefined) root.dataset.motion = String(ap.motion);
+        var isInitMob = (window.innerWidth || 1280) <= 860;
+        var initMotif = ap.canvas_motif || 'inversion_grid';
+        var initBgMotion = ap.motion !== undefined ? String(ap.motion) : (isInitMob ? '0' : '2');
+        root.dataset.bgMotif = initMotif;
+        root.dataset.bgMotion = initBgMotion;
+        root.dataset.uiMotion = '1';
+        root.dataset.motion = isInitMob ? initBgMotion : '2';
+        var interInit = (p && p.interaction) || {};
+        root.dataset.animViewMorph = interInit.anim_view_morph === false ? '0' : '1';
+        root.dataset.animSidebar = interInit.anim_sidebar_slide === false ? '0' : '1';
+        root.dataset.animExpressive = interInit.anim_ui_expressive === false ? '0' : '1';
+        if (window.__KW_DESKTOP_SHELL__ && window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+          root.classList.add('is-desktop-shell');
+          window.chrome.webview.postMessage({ type: 'kw_window', action: 'use_integrated_titlebar' });
+        }
         try {
           var bgRaw = localStorage.getItem('kw_web_boot_guard_v1');
           var bg = bgRaw ? JSON.parse(bgRaw) : null;
@@ -100,6 +130,8 @@
           if (willSafe) {
             root.dataset.safeMode = '1';
             root.dataset.motion = '0';
+            root.dataset.uiMotion = '0';
+            root.dataset.bgMotion = '0';
             root.dataset.pluginsPaused = '1';
           }
         } catch (e5) {}
@@ -123,13 +155,38 @@
   <script defer src="/assets/vendor/katex/katex.min.js"></script>
 </head>
 <body>
-  <canvas id="shaderBg" aria-hidden="true"></canvas>
-
+  <div class="kw-boot-veil" id="kwBootVeil" role="status" aria-live="polite" aria-label="知络正在载入">
+    <div class="kw-boot-mark" aria-hidden="true">
+      <svg class="kw-boot-ring" viewBox="0 0 60 60" fill="none">
+        <circle class="kw-spinner-track" cx="30" cy="30" r="27" stroke-width="1.6"></circle>
+        <circle class="kw-spinner-arc" cx="30" cy="30" r="27" stroke-width="1.8" stroke-linecap="round" pathLength="100"></circle>
+      </svg>
+      <svg width="34" height="34" viewBox="0 0 28 28" fill="none">
+        <rect x="1.5" y="1.5" width="25" height="25" rx="7" fill="#121626" stroke="#2D3552" stroke-width="1.4"/>
+        <g transform="translate(14,14)" stroke="#F4F6FB" stroke-linecap="round" stroke-linejoin="round">
+          <ellipse rx="8.4" ry="3.7" stroke-width="1.9"/>
+          <ellipse rx="8.4" ry="3.7" transform="rotate(60)" stroke-width="1.9" stroke-opacity="0.9"/>
+          <ellipse rx="8.4" ry="3.7" transform="rotate(120)" stroke-width="1.9" stroke-opacity="0.9"/>
+          <circle r="2.6" fill="#5B6CF2" stroke="none"/>
+          <circle r="1.2" fill="#F8FAFF" stroke="none"/>
+        </g>
+      </svg>
+    </div>
+    <div class="kw-boot-title">知络 KnowWeave</div>
+    <div class="kw-boot-sub">正在载入工作台…</div>
+    <div class="kw-boot-rail"><div class="kw-progress-track is-sm is-indeterminate"><div class="kw-progress-fill"></div></div></div>
+  </div>
+  <script>
+    setTimeout(function () {
+      var v = document.getElementById('kwBootVeil');
+      if (v && v.dataset.dismissed !== '1') { v.classList.add('is-done', 'hidden'); }
+    }, 3200);
+  </script>
   <div class="shell" id="shell" data-active-view="chat">
     <div class="sb-backdrop" id="sbBackdrop"></div>
-    <!-- ==================== 1. 桌面统一分组侧栏（248px 展开 / 56px 收起，状态持久化）& 手机会话抽屉 ==================== -->
-    <aside class="sidebar" id="sidebar">
-      <div class="sb-top">
+    <!-- ==================== 0. 桌面统一无横杠融合顶栏（品牌 + 正中搜索舱 + 主题与窗口控件） ==================== -->
+    <header class="kw-titlebar hide-on-mobile" id="kwTitleBar">
+      <div class="kw-tb-left">
         <button type="button" class="brand kw-sb-brand-btn" id="btnRailBrand" title="知络 KnowWeave" data-tip="知络 · 今日">
           <svg class="kw-brand-ico" viewBox="0 0 28 28" fill="none" aria-hidden="true">
             <rect x="1.5" y="1.5" width="25" height="25" rx="7" fill="#121626" stroke="#2D3552" stroke-width="1.4"/>
@@ -143,9 +200,65 @@
           </svg>
           <span class="brand-text" data-i18n="app.brand">知络</span>
         </button>
-        <button type="button" class="icon-btn" id="btnCollapseSb" title="收起或展开侧栏 (Ctrl+B)" data-i18n-title="nav.collapse_tip" data-tip="展开 / 收起侧栏" aria-label="收起或展开侧栏">
+        <button type="button" class="icon-btn kw-tb-icon-btn" id="btnCollapseSb" title="收起或展开侧栏 (Ctrl+B)" data-i18n-title="nav.collapse_tip" data-tip="展开 / 收起侧栏" aria-label="收起或展开侧栏">
           <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="14" height="12" rx="2"/><line x1="7" y1="3" x2="7" y2="15"/></svg>
         </button>
+      </div>
+      <div class="kw-tb-center">
+        <button type="button" class="kw-tb-search" id="kwTopSearchTrigger" title="搜索笔记、对话、命令或快捷键 (Ctrl+K)" aria-label="打开快捷命令与全局搜索">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.8"/><path d="M10.8 10.8L14 14"/></svg>
+          <span class="kw-tb-search-ph">跳转、搜索或执行操作</span>
+          <kbd class="kw-kbd kw-tb-search-kbd">Ctrl+K</kbd>
+        </button>
+      </div>
+      <div class="kw-tb-right">
+        <button type="button" class="icon-btn kw-tb-icon-btn" id="btnSkinQuick" title="切换皮肤（纸墨 / 素白 / 书卷）" data-i18n-title="nav.skin_tip" data-tip="切换皮肤" aria-label="切换皮肤">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.8"/><circle cx="9" cy="9" r="2"/></svg>
+        </button>
+        <button type="button" class="icon-btn kw-tb-icon-btn" id="btnThemeInvert" title="浅色 / 深色" data-i18n-title="nav.theme_tip" data-tip="切换浅色 / 深色" aria-label="切换浅色或深色">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="9" cy="9" r="6.4"/><path d="M9 2.6a6.4 6.4 0 0 1 0 12.8z" fill="currentColor"/></svg>
+        </button>
+        <button type="button" class="icon-btn kw-tb-icon-btn" id="btnTopStatusMenu" title="服务连接与同步状态" data-tip="服务连接与同步状态" aria-label="服务连接与同步状态">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5h3l1.6-4.2 2.8 6.8 1.6-2.6H15"/></svg>
+          <span class="kw-tb-status-dot" id="kwTopStatusDot" aria-hidden="true"></span>
+        </button>
+        <div class="kw-win-controls" id="kwWinControls" aria-label="窗口控制">
+          <button type="button" class="kw-win-btn" id="btnWinMin" title="最小化" aria-label="最小化">
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.15" aria-hidden="true"><line x1="1" y1="5" x2="9" y2="5"/></svg>
+          </button>
+          <button type="button" class="kw-win-btn" id="btnWinMax" title="最大化或还原" aria-label="最大化或还原">
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.15" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" rx="0.6"/></svg>
+          </button>
+          <button type="button" class="kw-win-btn is-close" id="btnWinClose" title="关闭窗口" aria-label="关闭窗口">
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M2 2l6 6M8 2l-6 6"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+    <!-- ==================== 1. 桌面统一分组侧栏（248px 展开 / 68px 收起，状态持久化）& 手机会话抽屉 ==================== -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sb-top mobile-bar" id="sbMobTop">
+        <div class="brand">
+          <svg class="kw-brand-ico" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="25" height="25" rx="7" fill="#121626" stroke="#2D3552" stroke-width="1.4"/>
+            <g transform="translate(14,14)" stroke="#F4F6FB" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse rx="8.4" ry="3.7" stroke-width="1.9"/>
+              <ellipse rx="8.4" ry="3.7" transform="rotate(60)" stroke-width="1.9" stroke-opacity="0.9"/>
+              <ellipse rx="8.4" ry="3.7" transform="rotate(120)" stroke-width="1.9" stroke-opacity="0.9"/>
+              <circle r="2.6" fill="#5B6CF2" stroke="none"/>
+              <circle r="1.25" fill="#F8FAFF" stroke="none"/>
+            </g>
+          </svg>
+          <span class="brand-text" data-i18n="app.brand">知络</span>
+        </div>
+        <div class="sb-mob-top-acts">
+          <button type="button" class="icon-btn kw-mob-circle-btn" id="btnMobSidebarSearch" title="全局搜索" aria-label="全局搜索">
+            <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5"/><path d="M12 12l3.4 3.4"/></svg>
+          </button>
+          <button type="button" class="icon-btn kw-mob-circle-btn" id="btnCloseMobSidebar" title="关闭导航菜单" aria-label="关闭导航菜单">
+            <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4.5 4.5l9 9M13.5 4.5l-9 9"/></svg>
+          </button>
+        </div>
       </div>
 
       <!-- 桌面与手机统一七项一级目的地：今日 → 对话 → 笔记 → 知识网 → 练习 → 网课 → 设置 -->
@@ -169,6 +282,7 @@
         <button type="button" class="nav-btn" data-view="learn" title="练习" data-i18n-title="nav.learn" data-tip="练习">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path class="nav-shape" d="M10 2.9L16.8 6.7 10 10.5 3.2 6.7 10 2.9Z"/><path d="M3.2 10.1L10 13.9l6.8-3.8" stroke-opacity="0.82"/><path d="M3.2 13.3L10 17.1l6.8-3.8" stroke-opacity="0.62"/></svg>
           <span data-i18n="nav.learn">练习</span>
+          <span class="kw-nav-badge hidden" id="navLearnDueBadge"></span>
         </button>
         <button type="button" class="nav-btn" data-view="media" title="网课" data-i18n-title="nav.media" data-tip="网课伴学">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect class="nav-shape" x="2.8" y="4.2" width="14.4" height="11.6" rx="2.4"/><polygon points="8.4,7.4 13.4,10 8.4,12.6" fill="currentColor" fill-opacity="0.22"/></svg>
@@ -180,7 +294,7 @@
         </button>
       </nav>
 
-      <div class="kw-sb-divider hide-on-mobile"></div>
+      <div class="kw-sb-divider"></div>
 
       <div class="sb-new">
         <div class="new-chat-group">
@@ -198,22 +312,19 @@
       <div class="sb-search">
         <div class="search-box">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.8"/><path d="M10.8 10.8L14 14"/></svg>
-          <input id="sessionSearch" placeholder="搜历史对话，或按 Ctrl+K" data-i18n-placeholder="nav.search_ph" autocomplete="off">
+          <input id="sessionSearch" placeholder="筛选历史对话…" autocomplete="off">
         </div>
       </div>
 
-      <div class="sb-sessions" id="sessionList"></div>
+      <div class="sb-sessions" id="sessionList" data-edge-fade="y"></div>
 
-      <!-- 统一底栏：个人档案 + 浅/深切换 + 皮肤快切 -->
+      <!-- 统一底栏：个人档案（皮肤与深浅色快切已整合至桌面顶栏右上角；移动端保留深浅快切） -->
       <div class="sb-foot kw-unified-sb-foot">
         <button type="button" class="user-pill" id="btnUserPrefs" title="个人资料与外观" data-i18n-title="nav.profile_tip" data-tip="个人资料与外观" style="flex:1;min-width:0">
           <div class="user-avatar" id="userAvatarSym"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="6.2" r="2.8"/><path d="M4.2 14.4c.9-2.2 2.7-3.3 4.8-3.3s3.9 1.1 4.8 3.3"/></svg></div>
           <span id="userDisplayName" data-i18n="nav.learner" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">学习者</span>
         </button>
-        <button type="button" class="icon-btn" id="btnSkinQuick" title="切换皮肤（纸墨 / 素白 / 书卷）" data-i18n-title="nav.skin_tip" data-tip="切换皮肤" aria-label="切换皮肤">
-          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.8"/><circle cx="9" cy="9" r="2"/></svg>
-        </button>
-        <button type="button" class="icon-btn" id="btnThemeInvert" title="浅色 / 深色" data-i18n-title="nav.theme_tip" data-tip="切换浅色 / 深色" aria-label="切换浅色或深色">
+        <button type="button" class="icon-btn mobile-bar" id="btnMobThemeInvert" title="浅色 / 深色" aria-label="切换浅色或深色">
           <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="9" cy="9" r="6.4"/><path d="M9 2.6a6.4 6.4 0 0 1 0 12.8z" fill="currentColor"/></svg>
         </button>
       </div>
@@ -221,6 +332,7 @@
 
     <!-- ==================== 主舞台 ==================== -->
     <main class="stage" id="mainStage">
+      <canvas id="shaderBg" aria-hidden="true"></canvas>
       <!-- 1. 主界面（每日推荐 ⇄ 对话工作台一体化可互相转化） -->
       <section class="view active" id="view-chat"></section>
 

@@ -14,30 +14,31 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# L0 系统级极简约束（注入 prompts.build_static，精简 Token 开销同时守住表达底线）
-SYSTEM_EXPRESSION_RULES = """## 表达语言与版面约束
-- 像头脑清楚、耐心的老师用自然连贯短段讲透道理；仅并列步骤用列表，小标题用“这一步做什么”“哪里容易错”这类直白说法，忌套话开场收尾（如“综上所述/让我们一起探索”）及机械加粗排比。
-- 禁用审计/工单/空话腔（如审计、合规审计、安全审计、代码审计、日志审计、门禁驳回、风险项、赋能、抓手、闭环对齐、颗粒度、心智负担，专业课点名除外）；禁止用伪专业恐吓当题干；禁用彩色 Emoji、装饰 `【】`、成串 `***`、`···`、装饰箭头及裸 HTML；数学公式统一用 KaTeX `$...$` / `$$...$$`。
+# L0 系统级极简约束（注入 prompts.build_static，融合逻辑衔接、正面立论与国标标点规范，控制 Token 开销）
+SYSTEM_EXPRESSION_RULES = """## 表达语言与版面约束（逻辑衔接与标点规范）
+- 逻辑连贯：像头脑清楚、耐心的老师用自然短段推进推导，相邻句子必须有清晰逻辑指向（如因为、由于、在此基础上、进而、然而、相比之下、因此），禁止连续三句以上无衔接的电报式碎句；仅真正并列的步骤或要素才用列表，小标题用“这一步做什么”“哪里容易错”这类直白说法，忌套话开场收尾（如“综上所述”“让我们一起探索”）。
+- 正面立论：直接讲清对象定义、核心机制与成立前提，严禁反复套用“不是……而是……”“并非……而是……”“不仅是……更是……”等空洞反差修辞（确需对比时改用“区别于 A 侧重……，B 通过……”或“相比之下”，仅在直接纠正学习者具体笔误时例外）。
+- 标点与洁净：中文正文一律使用全角标点与国标双弯引号“”（禁用日式直角引号，非专有词少加引号）；正文并列词一律用顿号“、”或“与、及、或”，严禁滥用斜杠“/”与中圆点“·”拼接并列词（量纲如 m/s、固定名如 C/C++ 及译名如阿兰·图灵除外）；含内部逗号的长分句用分号“；”，杜绝一逗到底；每段破折号“——”不超过 1 处，禁止括号套括号。禁用审计、门禁驳回、风险项、赋能、抓手、闭环对齐、颗粒度、心智负担等空话腔（专业课点名除外）、彩色 Emoji、装饰【】、成串 *** 及裸 HTML；公式统一用 KaTeX `$...$` 与 `$$...$$`。
 - 事实边界：绝不编造未检索到的笔记内容、逻辑链节点或教材出处。"""
 
 # 任务/技能级极短坏→好对照例（仅在对应技能或出题/总结提示中按需加载，不塞全局 system）
 TUTOR_TONE_EXAMPLE = (
     "表达对照：\n"
-    "- 坏例子：「综上所述，今天让我们一起探索图的最短路径，赋能你的算法思维，以下是三个核心闭环：1. **定义：**…（直接把全套算法背完）」\n"
-    "- 好例子：「先别急着背算法。如果地图上每条路的长度都一样，你以前怎么找从起点到终点的最少步数？先说说你的想法，我们再看边有了不同权重后会卡在哪一步。」"
+    "- 坏例子：“综上所述，今天让我们一起探索图的最短路径，赋能你的算法思维，以下是三个核心闭环：1. **定义：**…（直接把全套算法背完）”\n"
+    "- 好例子：“先别急着背算法。如果地图上每条路的长度都一样，你以前怎么找从起点到终点的最少步数？先说说你的想法，在此基础上我们再看边有了不同权重后会卡在哪一步。”"
 )
 
 QUIZ_TONE_EXAMPLE = (
     "出题与错题解析对照：\n"
-    "- 坏例子：「【安全审计题】某系统遭遇红队渗透触发门禁驳回，请排查风险项 R1/R2 并完成闭环对齐。」\n"
-    "- 好例子：「给一张带权有向图，若把其中一条已松弛边的权值改成负数，Dijkstra 算法哪一步会得出错误距离？试着举一个 3 个顶点的反例说明。」\n"
-    "错题解析直接写“你错在哪一步、为什么会错、下次怎么避开”，禁止工单编号（如风险项 R1/R2）和恐吓包装。"
+    "- 坏例子：“【安全审计题】某系统遭遇红队渗透触发门禁驳回，请排查风险项 R1/R2 并完成闭环对齐。”\n"
+    "- 好例子：“给一张带权有向图，若把其中一条已松弛边的权值改成负数，Dijkstra 算法哪一步会得出错误距离？试着举一个 3 个顶点的反例说明。”\n"
+    "错题解析直接写“你错在哪一步、为什么会错、下次怎么避开”，禁止工单编号（如风险项 R1、R2）和恐吓包装。"
 )
 
 SUMMARY_TONE_EXAMPLE = (
     "总结入库对照：\n"
-    "- 坏例子：「本轮学习形成认知闭环，建议以错题审计为抓手，降低心智负担、细化知识颗粒度。」\n"
-    "- 好例子：「这一轮你已经理清了贪心选择在非负权图里为什么成立；下一步重点补两处容易出错的地方：负权边为什么会破坏已确定点的最短距离，以及优先队列里旧距离条目怎么跳过。」"
+    "- 坏例子：“本轮学习形成认知闭环，建议以错题审计为抓手，降低心智负担、细化知识颗粒度。”\n"
+    "- 好例子：“这一轮你已经厘清了贪心选择在非负权图里为什么成立；在此基础上，下一步重点补两处容易出错的边界：负权边为什么会破坏已确定点的最短距离，以及优先队列里旧距离条目如何跳过。”"
 )
 
 # 按语境可豁免的审计/网安类词规则
@@ -87,11 +88,17 @@ _SYMBOL_CLEAN_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
 # 仅在纯中文语境下清理装饰性方头括号【】（含日文假名时不改动）
 _ZH_BRACKET_PAT = re.compile(r"【([^】\n]{1,24})】")
 
-# 仅作抽检提示（不强行替换以免损伤正常语境）的 AI 套话指纹
+# 仅作抽检提示（不强行替换以免损伤正常语境）的 AI 套话与逻辑标点指纹
 _CLICHE_LINT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"让我们一起(?:探索|深入|走进)"), "清嗓子开场"),
-    (re.compile(r"(?:综上所述|总而言之|毋庸置疑|显而易见的是)"), "套话过渡/总结"),
+    (re.compile(r"(?:综上所述|总而言之|毋庸置疑|显而易见的是)"), "套话过渡或总结"),
 ]
+_FALSE_CONTRAST_RE = re.compile(
+    r"(?:(?:不是|并非|并不是)[^。！？\n]{1,36}而是|(?:不仅|不只是)[^。！？\n]{1,36}更是)"
+)
+_ZH_CORNER_QUOTE_RE = re.compile(r"[「」『』]")
+_ZH_SLASH_CHAIN_RE = re.compile(r"[\u4e00-\u9fff]{2,8}/[\u4e00-\u9fff]{2,8}/[\u4e00-\u9fff]{2,8}")
+_EM_DASH_RE = re.compile(r"——")
 
 # 保护围栏代码块（同时保护 ```...``` 与 ~~~...~~~）、行内代码、独立与行内 LaTeX 公式不被任何正文规则改动
 _PROTECT_RE = re.compile(
@@ -126,6 +133,7 @@ def lint_expression(text: str, user_text: str = "") -> dict[str, Any]:
     cats: set[str] = set()
 
     is_japanese = bool(re.search(r"[\u3040-\u30ff]", text))
+    false_contrast_hits: list[str] = []
 
     def _scan_segment(seg: str) -> str:
         if not allow_audit:
@@ -150,6 +158,19 @@ def lint_expression(text: str, user_text: str = "") -> dict[str, Any]:
             for m in _ZH_BRACKET_PAT.finditer(seg):
                 issues.append({"category": "symbol_noise", "match": m.group(0).strip() or m.group(0)})
                 cats.add("symbol_noise")
+            if _ZH_CORNER_QUOTE_RE.search(seg):
+                issues.append({"category": "style_hint", "match": "直角引号「」"})
+                cats.add("style_hint")
+            for m in _ZH_SLASH_CHAIN_RE.finditer(seg):
+                issues.append({"category": "style_hint", "match": f"斜杠并列:{m.group(0)}"})
+                cats.add("style_hint")
+            for para in re.split(r"\n\s*\n", seg):
+                if len(_EM_DASH_RE.findall(para)) >= 2:
+                    issues.append({"category": "style_hint", "match": "单段破折号超1处"})
+                    cats.add("style_hint")
+                    break
+        for m in _FALSE_CONTRAST_RE.finditer(seg):
+            false_contrast_hits.append(m.group(0))
         for pat, label in _CLICHE_LINT_PATTERNS:
             for m in pat.finditer(seg):
                 issues.append({"category": "ai_cliche", "match": f"{label}:{m.group(0)}"})
@@ -157,8 +178,12 @@ def lint_expression(text: str, user_text: str = "") -> dict[str, Any]:
         return seg
 
     _apply_outside_protected(text, _scan_segment)
-    # 严重违规：审计腔 / 工单腔 / 空话 / 符号噪声 / 恐吓题干
-    hard_cats = cats - {"ai_cliche"}
+    # 教学纠错允许偶发 1 次直接澄清，出现 >= 2 次才记为高频反差模板套话
+    if len(false_contrast_hits) >= 2:
+        cats.add("ai_cliche")
+        issues.append({"category": "ai_cliche", "match": f"高频反差模板({len(false_contrast_hits)}次):{false_contrast_hits[0][:24]}"})
+    # 严重违规：审计腔 / 工单腔 / 空话 / 符号噪声 / 恐吓题干（软提示 ai_cliche / style_hint 不强行拦截）
+    hard_cats = cats - {"ai_cliche", "style_hint"}
     return {"ok": len(hard_cats) == 0, "issues": issues[:20], "categories": sorted(cats)}
 
 

@@ -43,9 +43,11 @@ class ContextResult:
     seeds: list[str] = field(default_factory=list)
     learner_static: str = ""
     frozen_memory_static: str = ""
+    mounted_kbs_static: str = ""
     frozen_prefix: dict | None = None
     delta_dynamic: str | None = None
     delta_saved_tokens: int = 0
+    delivered_sigs: dict | None = None
 
 
 # ------------------------------------------------------------------ 模拟输出
@@ -227,14 +229,19 @@ def _compute_learner_delta(frozen_txt: str, live_txt: str) -> str:
     if not live_txt or live_txt.strip() == (frozen_txt or "").strip():
         return ""
     frozen_lines = {ln.strip() for ln in (frozen_txt or "").splitlines() if ln.strip()}
+    live_lines = [ln.strip() for ln in (live_txt or "").splitlines() if ln.strip()]
     changed: list[str] = []
-    for ln in live_txt.splitlines():
-        s = ln.strip()
-        if not s or s in frozen_lines:
+    for s in live_lines:
+        if s in frozen_lines:
             continue
-        if s.startswith(("#当前", "#目标", "#自定义讲解习惯", "#用户自定义讲解要求", "#方法", "#学生")):
+        if s.startswith(("#当前", "#目标", "#讲解习惯", "#模式裁决", "#自定义讲解习惯", "#用户自定义讲解要求", "#方法", "#学生")):
             changed.append(s)
-    return "\n".join(changed[:3])
+    # 若冻结前缀中曾注入 #讲解习惯，而学习者中途关闭/忘掉了该学科全部习惯，则显式发出清空增量通知模型不再沿用
+    had_frozen_habits = any(fl.startswith("#讲解习惯") for fl in frozen_lines)
+    has_live_habits = any(ll.startswith("#讲解习惯") for ll in live_lines)
+    if had_frozen_habits and not has_live_habits and not any(c.startswith(("#讲解习惯", "#模式裁决")) for c in changed):
+        changed.append("#讲解习惯 已关闭此前习惯，不再沿用被忘掉的规则")
+    return "\n".join(changed[:4])
 
 
 def _build_prereq_recency_cue(
@@ -319,7 +326,9 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     sid = session["id"]
     t_all = time.perf_counter()
     sess_cfg = session.get("settings") or {}
-    eff_win = int(sess_cfg.get("context_window") or model_window or 128000)
+    model_max_win = max(4096, int(model_window or 128000))
+    req_win = int(sess_cfg.get("context_window") or 0)
+    eff_win = max(4096, min(req_win, model_max_win) if req_win > 0 else model_max_win)
     raw_budget = int(sess_cfg.get("context_budget") or hs.get("context_budget", 16000))
     total = max(2048, int(min(raw_budget, eff_win * 0.72)))
     slots = _slots(total, hs)
@@ -353,6 +362,20 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     deep_reading = bool(mode == "reading" or sess_cfg.get("deep_reading") or hs.get("deep_reading"))
     enable_ai_filter = bool(deep_reading or hs.get("ai_filter", False))
     enable_ai_compress = bool(deep_reading or hs.get("ai_compress", False))
+    is_incognito = bool((session.get("meta") or {}).get("incognito"))
+    ts_prefs = _cfg.get_teaching_style_prefs()
+    mem_enabled = (not is_incognito) and bool(ts_prefs.get("reference_saved_memories", True))
+    user_memory_md = ""
+    user_memory_md_sig = ""
+    if mem_enabled:
+        try:
+            from ..learn import profile_summary as _profile_summary
+
+            user_memory_md = _profile_summary.read_user_memory_md(max_chars=1800, only_if_user_edited=True)
+            if user_memory_md:
+                user_memory_md_sig = hashlib.sha1(user_memory_md.encode("utf-8", "ignore")).hexdigest()[:12]
+        except Exception:  # noqa: BLE001
+            log.debug("Failed reading user MEMORY.md in context.build", exc_info=True)
     cache_scope = (
         mode,
         tuple(sorted(kb_ids)),
@@ -367,6 +390,9 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         total,
         bool(_cfg.is_private_vault_enabled()),
         _priv_folders_key,
+        is_incognito,
+        mem_enabled,
+        user_memory_md_sig,
     )
 
     cached = _CACHE.get(sid) if use_cache else None
@@ -400,9 +426,11 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             list(base_res.seeds),
             learner_static=base_res.learner_static,
             frozen_memory_static=base_res.frozen_memory_static,
+            mounted_kbs_static=base_res.mounted_kbs_static,
             frozen_prefix=None,
             delta_dynamic=base_res.delta_dynamic,
             delta_saved_tokens=base_res.delta_saved_tokens,
+            delivered_sigs=base_res.delivered_sigs,
         )
 
     stages = []
@@ -664,17 +692,20 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     protected: list[dict] = []
     learner_txt = ""
     resolved_subject: str | None = None
-    try:
-        from ..learn import learner
-        resolved_subject = _clean_graph_subject_name(seeds[0].get("subject")) if seeds else None
-        if not resolved_subject:
-            cand_topic = re.sub(r"^(?:学习|补短板|巩固|复习|跨科)\s*[·：:]\s*", "", str(session.get("topic") or session.get("title") or "")).strip()
-            if cand_topic and not re.match(r"^(?:新对话|学习会话|导师会话|费曼会话|出题会话|精读会话|AI\s*对话|对话)$", cand_topic, re.I):
-                resolved_subject = _clean_graph_subject_name(cand_topic) or cand_topic[:24]
-        learner_txt = learner.teaching_instruction(resolved_subject, task_kind="teach", mode=mode, lang=lang_code)
-        protected.append({"title": f"学习者画像（{resolved_subject or '通用'} · {mode}）", "kind": "learner"})
-    except Exception:  # noqa: BLE001
-        pass
+    applied_habits: list[dict[str, Any]] = []
+    if not is_incognito:
+        try:
+            from ..learn import learner
+            resolved_subject = _clean_graph_subject_name(seeds[0].get("subject")) if seeds else None
+            if not resolved_subject:
+                cand_topic = re.sub(r"^(?:学习|补短板|巩固|复习|跨科)\s*[·：:]\s*", "", str(session.get("topic") or session.get("title") or "")).strip()
+                if cand_topic and not re.match(r"^(?:新对话|学习会话|导师会话|费曼会话|出题会话|精读会话|AI\s*对话|对话|临时无痕对话)$", cand_topic, re.I):
+                    resolved_subject = _clean_graph_subject_name(cand_topic) or cand_topic[:24]
+            learner_txt = learner.teaching_instruction(resolved_subject, task_kind="teach", mode=mode, lang=lang_code)
+            applied_habits = learner.select_active_habits(resolved_subject, mode=mode, task_kind="teach")
+            protected.append({"title": f"学习者画像（{resolved_subject or '通用'} · {mode}）", "kind": "learner"})
+        except Exception:  # noqa: BLE001
+            log.debug("Failed building learner instruction/habits in context", exc_info=True)
     graph_txt, zpd_names = "", []
     seed_ids = [s["id"] for s in seeds]
     if seed_ids:
@@ -715,9 +746,9 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             pass
     wrong_txt = ""
     raw_wrong = int(hs.get("interleave_wrong", 2))
-    # 冲突裁决：feynman / reading 模式严禁错题穿插打断思路
+    # 冲突裁决：feynman / reading / 无痕模式严禁错题穿插打断思路或泄漏历史记录
     n_wrong = raw_wrong if mode == "tutor" else min(1, raw_wrong) if mode in ("chat", "quiz") else 0
-    if n_wrong and seed_ids:
+    if n_wrong and seed_ids and not is_incognito:
         try:
             from ..learn import exercises
             picks = exercises.pick_interleave(seed_ids, k=n_wrong)
@@ -728,79 +759,128 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         except Exception:  # noqa: BLE001
             pass
 
-    # ---------- 记忆 + 会话级冻结前缀快照（Hermes Frozen Snapshot + Delta 增量）
+    # ---------- 记忆 + 会话级冻结前缀快照（Hermes Frozen Snapshot v2 + Delta 增量）
+    kb_dir_lines = [
+        f"- {km['name']}" + (f"：{km['description'][:48]}" if km.get("description") else "")
+        for km in mounted_kbs_meta[:6]
+    ]
+    mounted_kbs_block = ("<mounted_kbs>\n" + "\n".join(kb_dir_lines) + "\n</mounted_kbs>") if kb_dir_lines else ""
+    mounted_kb_ids = [str(km["id"]) for km in mounted_kbs_meta[:6]]
+
     mem_txt, mem_tools, mem_items = "", [], []
     mem_fallback = None
     mem_sid = (session.get("memory_strategy") or hs.get("default_memory", "v6")).lower()
     existing_fp = (session.get("meta") or {}).get("frozen_prefix")
     fp_reused = (
         isinstance(existing_fp, dict)
-        and existing_fp.get("version") == 1
+        and existing_fp.get("version") in (1, 2)
         and str(existing_fp.get("strategy") or "").lower() == mem_sid
+        and str(existing_fp.get("lang_code") or lang_code) == lang_code
         and not existing_fp.get("stale")
     )
     new_fp: dict | None = None
     frozen_learner_txt = ""
     frozen_mem_txt = ""
+    frozen_mounted_kbs_block = ""
+    mounted_kbs_delta_block = ""
     frozen_ids: set[str] = set()
     learner_delta = ""
-    try:
-        from ..memory import strategies
-        strat = strategies.get_strategy(mem_sid)
+    if not mem_enabled:
         if fp_reused:
-            frozen_learner_txt = str(existing_fp.get("learner") or "")
-            frozen_mem_txt = str(existing_fp.get("core_memory") or "")
-            frozen_ids = {str(x) for x in (existing_fp.get("frozen_ids") or []) if x}
-            learner_delta = _compute_learner_delta(frozen_learner_txt, learner_txt)
+            frozen_learner_txt = "" if is_incognito else str(existing_fp.get("learner") or "")
+            learner_delta = "" if is_incognito else _compute_learner_delta(frozen_learner_txt, learner_txt)
+            frozen_mounted_kbs_block = str(existing_fp.get("mounted_kbs_block") or "")
+            frozen_kb_ids = [str(x) for x in (existing_fp.get("mounted_kb_ids") or []) if x]
+            if mounted_kb_ids != frozen_kb_ids:
+                if kb_dir_lines:
+                    mounted_kbs_delta_block = "<mounted_kbs_delta>\n" + "\n".join(kb_dir_lines) + "\n</mounted_kbs_delta>"
+                elif frozen_kb_ids:
+                    mounted_kbs_delta_block = "<mounted_kbs_delta>已取消挂载参考库</mounted_kbs_delta>"
         else:
-            frozen_learner_txt = truncate_tokens(learner_txt, slots["learner"]) if learner_txt else ""
-            max_fp_chars = int(hs.get("frozen_memory_chars", 1800) or 1800)
-            try:
-                frozen_mem_txt, frozen_id_list = strat.frozen_snapshot(max_chars=max_fp_chars)
-            except Exception:  # noqa: BLE001
-                frozen_mem_txt, frozen_id_list = "", []
-            frozen_ids = {str(x) for x in frozen_id_list if x}
+            frozen_learner_txt = "" if is_incognito else (truncate_tokens(learner_txt, slots["learner"]) if learner_txt else "")
+            frozen_mounted_kbs_block = mounted_kbs_block
             init_subj = resolved_subject or (_clean_graph_subject_name(seeds[0].get("subject")) if seeds else "")
             new_fp = {
-                "version": 1,
+                "version": 2,
                 "strategy": mem_sid,
+                "lang_code": lang_code,
                 "subject": init_subj or "",
                 "learner": frozen_learner_txt,
-                "core_memory": frozen_mem_txt,
-                "frozen_ids": list(frozen_id_list),
+                "core_memory": "",
+                "frozen_ids": [],
+                "mounted_kbs_block": mounted_kbs_block,
+                "mounted_kb_ids": mounted_kb_ids,
                 "created": db.now(),
             }
-
-        # V6 已在 context.py 单独拥有 <learner>/<knowledge_graph>/<wrong_questions> 槽位，避免在 <memory> 内重复拼接；
-        # 同时通过 exclude_ids 跳过已冻结在静态前缀中的核心记忆条目，避免重复全价计费。
-        if mem_sid == "v6" and hasattr(strat, "retrieve_memory_only"):
-            pack = await strat.retrieve_memory_only(query, budget=slots["memory"], session_id=sid, exclude_ids=frozen_ids)
-        else:
-            pack = await strat.retrieve(query, budget=slots["memory"], session_id=sid)
-            if frozen_ids and pack.items and all(str(it.get("id") or "") in frozen_ids for it in pack.items):
-                # 检索命中的所有条目已完整存在于静态冻结前缀中，免去尾部动态重复注入
-                pack.text = ""
-                pack.tokens = 0
-        mem_txt, mem_tools, mem_items = pack.text, list(pack.tools or []), pack.items
-    except Exception as e:  # noqa: BLE001
-        if not frozen_learner_txt and learner_txt:
-            frozen_learner_txt = truncate_tokens(learner_txt, slots["learner"])
-        # 实验室基线策略异常时严禁跨读日常 V6 造成交叉污染，仅降级到隔离的 v0
-        fb_sid = "v0"
+    else:
         try:
             from ..memory import strategies
-            pack = await strategies.get_strategy(fb_sid).retrieve(query, budget=slots["memory"], session_id=sid)
+            strat = strategies.get_strategy(mem_sid)
+            if fp_reused:
+                frozen_learner_txt = str(existing_fp.get("learner") or "")
+                frozen_mem_txt = str(existing_fp.get("core_memory") or "")
+                frozen_ids = {str(x) for x in (existing_fp.get("frozen_ids") or []) if x}
+                learner_delta = _compute_learner_delta(frozen_learner_txt, learner_txt)
+                frozen_mounted_kbs_block = str(existing_fp.get("mounted_kbs_block") or "")
+                frozen_kb_ids = [str(x) for x in (existing_fp.get("mounted_kb_ids") or []) if x]
+                if mounted_kb_ids != frozen_kb_ids:
+                    if kb_dir_lines:
+                        mounted_kbs_delta_block = "<mounted_kbs_delta>\n" + "\n".join(kb_dir_lines) + "\n</mounted_kbs_delta>"
+                    elif frozen_kb_ids:
+                        mounted_kbs_delta_block = "<mounted_kbs_delta>已取消挂载参考库</mounted_kbs_delta>"
+            else:
+                frozen_learner_txt = truncate_tokens(learner_txt, slots["learner"]) if learner_txt else ""
+                max_fp_chars = int(hs.get("frozen_memory_chars", 1800) or 1800)
+                try:
+                    frozen_mem_txt, frozen_id_list = strat.frozen_snapshot(max_chars=max_fp_chars)
+                except Exception:  # noqa: BLE001
+                    frozen_mem_txt, frozen_id_list = "", []
+                frozen_ids = {str(x) for x in frozen_id_list if x}
+                frozen_mounted_kbs_block = mounted_kbs_block
+                init_subj = resolved_subject or (_clean_graph_subject_name(seeds[0].get("subject")) if seeds else "")
+                new_fp = {
+                    "version": 2,
+                    "strategy": mem_sid,
+                    "lang_code": lang_code,
+                    "subject": init_subj or "",
+                    "learner": frozen_learner_txt,
+                    "core_memory": frozen_mem_txt,
+                    "frozen_ids": list(frozen_id_list),
+                    "mounted_kbs_block": mounted_kbs_block,
+                    "mounted_kb_ids": mounted_kb_ids,
+                    "created": db.now(),
+                }
+
+            # V6 已在 context.py 单独拥有 <learner>/<knowledge_graph>/<wrong_questions> 槽位，避免在 <memory> 内重复拼接；
+            # 同时通过 exclude_ids 跳过已冻结在静态前缀中的核心记忆条目，避免重复全价计费。
+            if mem_sid == "v6" and hasattr(strat, "retrieve_memory_only"):
+                pack = await strat.retrieve_memory_only(query, budget=slots["memory"], session_id=sid, exclude_ids=frozen_ids)
+            else:
+                pack = await strat.retrieve(query, budget=slots["memory"], session_id=sid)
+                if frozen_ids and pack.items and all(str(it.get("id") or "") in frozen_ids for it in pack.items):
+                    # 检索命中的所有条目已完整存在于静态冻结前缀中，免去尾部动态重复注入
+                    pack.text = ""
+                    pack.tokens = 0
             mem_txt, mem_tools, mem_items = pack.text, list(pack.tools or []), pack.items
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            if not frozen_learner_txt and learner_txt:
+                frozen_learner_txt = truncate_tokens(learner_txt, slots["learner"])
+            # 实验室基线策略异常时严禁跨读日常 V6 造成交叉污染，仅降级到隔离的 v0
             fb_sid = "v0"
-        mem_fallback = {
-            "from": mem_sid,
-            "to": fb_sid,
-            "error_type": type(e).__name__,
-            "notice_code": "ERR_MEM_FALLBACK_RETRIEVE",
-            "params": {"from": mem_sid.upper(), "to": fb_sid.upper(), "error_type": type(e).__name__},
-            "reason": "ERR_MEM_FALLBACK_RETRIEVE",
-        }
+            try:
+                from ..memory import strategies
+                pack = await strategies.get_strategy(fb_sid).retrieve(query, budget=slots["memory"], session_id=sid)
+                mem_txt, mem_tools, mem_items = pack.text, list(pack.tools or []), pack.items
+            except Exception:  # noqa: BLE001
+                fb_sid = "v0"
+            mem_fallback = {
+                "from": mem_sid,
+                "to": fb_sid,
+                "error_type": type(e).__name__,
+                "notice_code": "ERR_MEM_FALLBACK_RETRIEVE",
+                "params": {"from": mem_sid.upper(), "to": fb_sid.upper(), "error_type": type(e).__name__},
+                "reason": "ERR_MEM_FALLBACK_RETRIEVE",
+            }
 
     # ---------- ⑥ 预算分配与组装
     sources: list[dict] = []
@@ -848,6 +928,7 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     # 2) 会话内画像变化（<learner_delta>）与本轮新增/话题相关动态上下文留作尾部增量块，同主题追问时自动做增量瘦身。
     learner_static = f"<learner>\n{truncate_tokens(frozen_learner_txt, slots['learner'])}\n</learner>" if frozen_learner_txt else ""
     frozen_memory_static = f"<frozen_memory>\n{frozen_mem_txt}\n</frozen_memory>" if frozen_mem_txt else ""
+    mounted_kbs_static = frozen_mounted_kbs_block
 
     # 结构化短状态注入（仅含状态与缺失条件，绝不塞全文）
     concept_state_lines: list[str] = []
@@ -865,10 +946,22 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     full_parts: list[str] = []
     if learner_delta:
         full_parts.append(f"<learner_delta>\n{truncate_tokens(learner_delta, 120)}\n</learner_delta>")
-    if mem_txt:
-        full_parts.append(f"<memory>\n{truncate_tokens(mem_txt, slots['memory'])}\n</memory>")
-    if concept_state_lines:
-        full_parts.append("<concept_state>\n" + "\n".join(concept_state_lines) + "\n</concept_state>")
+    user_md_block = ""
+    if user_memory_md:
+        if lang_code == "en":
+            umd_hdr = "Highest-priority learner-maintained study memory archive (MEMORY.md; takes precedence over auto-captured memories):"
+        elif lang_code == "ja":
+            umd_hdr = "最優先・学習者自身が編集した学習記憶アーカイブ（MEMORY.md・自動抽出記憶より優先）："
+        else:
+            umd_hdr = "最高优先级：学习者亲手维护的学习记忆档案（MEMORY.md，若与自动捕获记忆冲突请以本档案为准）："
+        user_md_block = f"<user_memory_archive>\n{umd_hdr}\n{user_memory_md}\n</user_memory_archive>"
+        full_parts.append(user_md_block)
+    mem_block = f"<memory>\n{truncate_tokens(mem_txt, slots['memory'])}\n</memory>" if mem_txt else ""
+    if mem_block:
+        full_parts.append(mem_block)
+    cs_block = ("<concept_state>\n" + "\n".join(concept_state_lines) + "\n</concept_state>") if concept_state_lines else ""
+    if cs_block:
+        full_parts.append(cs_block)
     g_block = ""
     if graph_txt or zpd_names:
         g = truncate_tokens(graph_txt, slots["graph"])
@@ -891,14 +984,9 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         if dedup_more:
             more_block = "<more_titles>（可用 search_notes / search_kb / read_note 取回）" + "；".join(dedup_more) + "</more_titles>"
             full_parts.append(more_block)
+    if mounted_kbs_delta_block:
+        full_parts.append(mounted_kbs_delta_block)
     src_block = ("<sources>\n" + "\n".join(ev_lines) + "\n</sources>") if ev_lines else ""
-    if mounted_kbs_meta:
-        kb_dir_lines = [
-            f"- {km['name']}" + (f"：{km['description'][:48]}" if km.get("description") else "")
-            for km in mounted_kbs_meta[:6]
-        ]
-        kb_dir_block = "<mounted_kbs>\n" + "\n".join(kb_dir_lines) + "\n</mounted_kbs>"
-        full_parts.append(kb_dir_block)
     if src_block:
         full_parts.append(src_block)
     prereq_cue = _build_prereq_recency_cue(
@@ -911,16 +999,23 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     if prereq_cue:
         full_parts.append(prereq_cue)
 
-    # 构造同主题追问时的增量瘦身版本（省略前轮已投喂且未变化的图谱/摘要/错题，将重复长证据压缩为 1 行索引）
+    # 构造同主题追问时的增量瘦身版本（省略前轮已投喂且未变化的记忆/概念状态/图谱/摘要/错题/前置提示，将重复长证据压缩为 1 行索引）
     compact_src_block = ""
     if sources:
         compact_lines = [f"[{s['n']}] {s['title']}（前轮已提供，如需原文细节请调 read_note/search_kb）" for s in sources]
         compact_src_block = "<sources>\n" + "\n".join(compact_lines) + "\n</sources>"
 
-    prev_deliv = _DELIVERED.get(sid)
+    prev_deliv = _DELIVERED.get(sid) or (session.get("meta") or {}).get("delivered_sigs")
+    if not isinstance(prev_deliv, dict):
+        prev_deliv = None
+    user_md_sig = hashlib.sha1(user_md_block.encode("utf-8", "ignore")).hexdigest()[:12] if user_md_block else ""
+    mem_sig = hashlib.sha1(mem_block.encode("utf-8", "ignore")).hexdigest()[:12] if mem_block else ""
+    cs_sig = hashlib.sha1(cs_block.encode("utf-8", "ignore")).hexdigest()[:12] if cs_block else ""
     graph_sig = hashlib.sha1(g_block.encode("utf-8", "ignore")).hexdigest()[:12] if g_block else ""
     sum_sig = hashlib.sha1(sum_block.encode("utf-8", "ignore")).hexdigest()[:12] if sum_block else ""
     wrong_sig = hashlib.sha1(wrong_block.encode("utf-8", "ignore")).hexdigest()[:12] if wrong_block else ""
+    mkb_sig = hashlib.sha1(mounted_kbs_delta_block.encode("utf-8", "ignore")).hexdigest()[:12] if mounted_kbs_delta_block else ""
+    seed_sig = hashlib.sha1("|".join(sorted(seed_ids)).encode("utf-8", "ignore")).hexdigest()[:12] if seed_ids else ""
     src_refs = [str(s["ref"]) for s in sources]
 
     can_delta = (
@@ -933,19 +1028,42 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     delta_parts: list[str] = []
     if learner_delta:
         delta_parts.append(f"<learner_delta>\n{truncate_tokens(learner_delta, 120)}\n</learner_delta>")
-    if mem_txt:
-        delta_parts.append(f"<memory>\n{truncate_tokens(mem_txt, slots['memory'])}\n</memory>")
-    if concept_state_lines:
-        delta_parts.append("<concept_state>\n" + "\n".join(concept_state_lines) + "\n</concept_state>")
 
-    slim_parts_for_cache: list[str] = list(delta_parts)
+    # 缓存同主题追问瘦身版（仅保留 learner_delta + 1 行 <sources> 索引，不再重复发送前轮已投喂的 memory/concept_state/prereq_check）
+    slim_parts_for_cache: list[str] = []
+    if learner_delta:
+        slim_parts_for_cache.append(f"<learner_delta>\n{truncate_tokens(learner_delta, 120)}\n</learner_delta>")
     if compact_src_block and count_tokens(compact_src_block) < count_tokens(src_block):
         slim_parts_for_cache.append(compact_src_block)
     elif src_block:
         slim_parts_for_cache.append(src_block)
 
     delta_applied = False
+    prereq_emitted_this_turn = False
     if can_delta:
+        if user_md_block:
+            if user_md_sig != prev_deliv.get("user_md_sig"):
+                delta_parts.append(user_md_block)
+            else:
+                delta_applied = True
+        elif prev_deliv.get("user_md_sig"):
+            clear_note = (
+                "<user_memory_archive>Learner cleared, reset, or paused custom MEMORY.md; do not rely on earlier custom archive entries.</user_memory_archive>"
+                if lang_code == "en"
+                else "<user_memory_archive>学习者已清空、重置或暂停自定义 MEMORY.md，不再沿用此前手动档案内容。</user_memory_archive>"
+            )
+            delta_parts.append(clear_note)
+            delta_applied = True
+        if mem_block:
+            if mem_sig != prev_deliv.get("mem_sig"):
+                delta_parts.append(mem_block)
+            else:
+                delta_applied = True
+        if cs_block:
+            if cs_sig != prev_deliv.get("concept_state_sig"):
+                delta_parts.append(cs_block)
+            else:
+                delta_applied = True
         if g_block and graph_sig != prev_deliv.get("graph_sig"):
             delta_parts.append(g_block)
         elif g_block:
@@ -958,6 +1076,11 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             delta_parts.append(wrong_block)
         elif wrong_block:
             delta_applied = True
+        if mounted_kbs_delta_block:
+            if mkb_sig != prev_deliv.get("mounted_kbs_sig"):
+                delta_parts.append(mounted_kbs_delta_block)
+            else:
+                delta_applied = True
         if src_block:
             if src_refs and src_refs == prev_deliv.get("source_refs") and compact_src_block and count_tokens(compact_src_block) < count_tokens(src_block):
                 delta_parts.append(compact_src_block)
@@ -966,8 +1089,17 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
                 delta_parts.append(src_block)
         if more_block and not delta_applied:
             delta_parts.append(more_block)
-    if prereq_cue:
-        delta_parts.append(prereq_cue)
+        if prereq_cue:
+            prev_prereq = bool(prev_deliv.get("prereq_cue_emitted"))
+            seed_changed = bool(seed_sig and seed_sig != prev_deliv.get("seed_sig"))
+            if (not prev_prereq) or seed_changed:
+                delta_parts.append(prereq_cue)
+                prereq_emitted_this_turn = True
+            else:
+                delta_applied = True
+    else:
+        if prereq_cue:
+            prereq_emitted_this_turn = True
 
     from .prompts import resolve_reply_language
     lang_code, _ = resolve_reply_language(session_settings=session.get("settings") or {}, hs=hs)
@@ -986,13 +1118,22 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     delta_saved_tokens = max(0, full_dyn_tokens - eff_dyn_tokens) if delta_applied else 0
     cache_slim_saved = max(0, full_dyn_tokens - count_tokens(slim_dynamic_cache))
 
-    _DELIVERED[sid] = {
-        "qvec": qvec,
+    deliv_sigs_persist = {
+        "user_md_sig": user_md_sig,
+        "mem_sig": mem_sig,
+        "concept_state_sig": cs_sig,
         "graph_sig": graph_sig,
         "sum_sig": sum_sig,
         "wrong_sig": wrong_sig,
+        "mounted_kbs_sig": mkb_sig,
+        "seed_sig": seed_sig,
+        "prereq_cue_emitted": bool(prereq_emitted_this_turn or (prev_deliv and prev_deliv.get("prereq_cue_emitted") and prev_deliv.get("compacted_upto") == cur_compacted)),
         "source_refs": src_refs,
         "compacted_upto": cur_compacted,
+    }
+    _DELIVERED[sid] = {
+        "qvec": qvec,
+        **deliv_sigs_persist,
         "ts": time.time(),
     }
     if len(_DELIVERED) > 64:
@@ -1014,6 +1155,8 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         "dropped": [{"id": c["id"], "title": c["title"], "type": c["type"]} for c in dropped],
         "protected": protected,
         "memory": {"strategy": session.get("memory_strategy") or hs.get("default_memory"), "items": mem_items[:12]},
+        "resolved_subject": resolved_subject or "",
+        "applied_habits": applied_habits,
         "frozen_prefix": {
             "active": bool(frozen_learner_txt or frozen_mem_txt),
             "reused": fp_reused,
@@ -1022,8 +1165,10 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             "learner_delta": bool(learner_delta),
         },
         "memory_fallback": mem_fallback,
+        "memory_disabled": not mem_enabled,
+        "incognito": is_incognito,
         "tokens": tok, "slots": slots, "seeds": [s["name"] for s in seeds], "zpd": zpd_names,
-        "used_learning_bg": bool(frozen_learner_txt or frozen_mem_txt or mem_txt or concept_state_lines or wrong_txt),
+        "used_learning_bg": bool(frozen_learner_txt or frozen_mem_txt or user_md_block or mem_txt or concept_state_lines or wrong_txt),
         "ms": int((time.perf_counter() - t_all) * 1000),
     }
     res = ContextResult(
@@ -1036,9 +1181,11 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         seed_ids,
         learner_static=learner_static,
         frozen_memory_static=frozen_memory_static,
+        mounted_kbs_static=mounted_kbs_static,
         frozen_prefix=new_fp,
         delta_dynamic=slim_dynamic_cache if cache_slim_saved > 0 else None,
         delta_saved_tokens=cache_slim_saved,
+        delivered_sigs=deliv_sigs_persist,
     )
     _CACHE[sid] = {"qvec": qvec, "result": res, "ts": time.time(), "scope": cache_scope, "compacted_upto": cur_compacted}
     # 限制本地上下文缓存条目上限（LRU 清理），防止长运行内存无限增长

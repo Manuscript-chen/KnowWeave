@@ -13,316 +13,43 @@ import {
  recordLocalCardReviewForSync,
  recordLocalPlanCompletionForSync,
 } from './sync_manager.js?v=84';
-import { esc, toast, openModal, openServerConfigModal, stripThinkingText, renderStatusMark } from './ui.js?v=84';
+import { esc, toast, openModal, openPopover, openServerConfigModal, stripThinkingText, renderStatusMark } from './ui.js?v=84';
 import { renderMarkdown, renderInlineMath, truncateMathSafe } from './markdown.js?v=84';
 import { getOriginFromEvent } from './transitions.js?v=84';
 import { openGoalPlannerModal, openOnboardingModal, syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { buildUnifiedTodayRecs, saveTodayClaim, recordConceptBehaviorEvent, cleanSubjectLabel, cleanReasonText } from './today_rec_store.js?v=84';
 import { mountEmptyStarfield } from './starfield_empty.js?v=84';
-
-const BLOCK_SYM = {
- new: ICONS.shapeNew,
- review: ICONS.shapeReview,
- wrong: ICONS.alert,
- practice: ICONS.shapeLearning,
-};
-
-const BLOCK_COLOR = {
- new: 'var(--accent)',
- review: 'var(--warn)',
- wrong: 'var(--err)',
- practice: 'var(--ink-2)',
-};
-
-function cleanBracketNoise(str) {
-  return String(str || '').replace(/[「」『』]/g, '').trim();
-}
-
-function cleanPackBoilerplate(str) {
- return String(str || '')
-  .replace(/本地内置讲义合集[：:][^·×\n]*/g, '跨科核心讲义')
-  .replace(/[（(]\s*\d+\s*[篇题节章]\s*[)）]/g, '')
-  .replace(/\s{2,}/g, ' ')
-  .trim();
-}
-
-function distillConceptShort(raw, maxLen = 10) {
- let s = cleanPackBoilerplate(cleanBracketNoise(raw || ''))
-  .replace(/\s*[（(][^）)]*[)）]/g, '')
-  .trim();
- if (!s) return '核心概念';
- if (/[：:]/.test(s)) {
-  const parts = s.split(/[：:]/).map((x) => x.trim()).filter(Boolean);
-  if (parts.length >= 2) s = parts[1];
- }
- if (s.length > maxLen && /[、，]/.test(s)) {
-  const segs = s.split(/[、，]/).map((x) => x.trim()).filter(Boolean);
-  s = segs[0].length >= 4 ? segs[0] : segs.slice(0, 2).join('·');
- }
- if (s.length > maxLen && /与/.test(s)) {
-  const segs = s.split('与').map((x) => x.trim()).filter(Boolean);
-  if (segs[0] && segs[0].length >= 5) s = segs[0];
- }
- s = s.replace(/[与和及、·\s]+$/g, '').trim();
- if (s.length > maxLen) {
-  const cut = s.slice(0, maxLen - 1).replace(/[与和及、·\s]+$/g, '');
-  return `${cut}…`;
- }
- return s || '核心概念';
-}
-
-function inferTrueDiscipline(rawName, rawSubject = '') {
- const nameOnly = String(rawName || '');
- const rules = [
-  [/傅里叶|微积分|极限|导数|积分|级数|泰勒|拉普拉斯|微分方程|线性代数|特征值|矩阵|正交|概率|贝叶斯/, '高等工程数学'],
-  [/线性规划|\bLP\b|\bMIP\b|整数规划|最优化|数学建模|网络优化|网络流|蒙特卡洛|层次分析|预测模型/, '运筹与建模'],
-  [/STM32|GPIO|EXTI|NVIC|SPI|I2C|UART|DMA|寄存器|volatile|嵌入式|外设|中断优先级/, '嵌入式系统'],
-  [/卡诺图|布尔代数|德摩根|触发器|锁存器|状态机|\bFSM\b|Moore|Mealy|组合逻辑|时序约束|建立时间|竞争.?冒险|格雷码|Gray|数字电路/, '数字逻辑电路'],
-  [/\bTCP\b|\bUDP\b|\bHTTP\b|\bIP\b|拥塞控制|可靠传输|滑动窗口|三次握手|路由协议|OSPF|计算机网络/, '计算机网络'],
-  [/B\+?\s*树|复合索引|最左前缀|\bSQL\b|MVCC|WAL|事务\s*ACID|崩溃恢复|数据库/, '数据库系统'],
-  [/虚拟内存|多级页表|缺页|Belady|进程调度|互斥同步|死锁|信号量|操作系统/, '操作系统'],
-  [/Dijkstra|迪杰斯特拉|Kruskal|Prim|AOV|拓扑排序|最短路|\bBFS\b|\bDFS\b|图的遍历|图的存储|邻接表|邻接矩阵|二叉树|红黑树|二分查找|动态规划|贪心|分治/, '算法与图论'],
-  [/离散数学|二元关系|命题逻辑|谓词|群论|等价关系|偏序|布尔格/, '离散数学'],
-  [/vptr|vtable|虚函数|运行时多态|封装|继承|SOLID|面向对象|RAII|智能指针|asyncio|协程|生成器|装饰器|指针内存|可变默认参数/, '编程语言机理'],
-  [/日语|英语|英文|法语|德语|西班牙语|韩语|外语|假名|五段动词|一段动词|て形|助词|时态|虚拟语气|从句|词汇|语法|雅思|托福|JLPT|N[1-5]\b|英文写作/, '外语学习'],
-  [/物理|力学|电磁|麦克斯韦|热力学|光学|量子|相对论|牛顿|拉格朗日|哈密顿/, '物理'],
-  [/有机化学|无机化学|物理化学|化学反应|分子轨道|电化学|化学键|酸碱平衡/, '化学'],
-  [/生物学|细胞|基因|DNA|RNA|蛋白质|代谢|免疫|神经科学|解剖|生理/, '生物与医学'],
-  [/经济学|宏观经济|微观经济|供需|边际效用|博弈论|金融|会计|资产定价|货币政策/, '经管与金融'],
- ];
- // 优先仅按概念名本身判定真实学科，绝不被合集包名（如「数据库、OS与网络」）串扰
- for (const [re, label] of rules) {
-  if (re.test(nameOnly)) return label;
- }
- const cleanSub = cleanPackBoilerplate(cleanBracketNoise(rawSubject || ''));
- if (!/[、，,/]/.test(cleanSub)) {
-  for (const [re, label] of rules) {
-   if (re.test(cleanSub)) return label;
-  }
- }
- let cleaned = cleanSubjectLabel(cleanSub);
- if (/[：:]/.test(cleaned)) cleaned = cleaned.split(/[：:]/)[0].trim();
- if (/[、，,/与]/.test(cleaned)) {
-  const first = cleaned.split(/[、，,/与]/).map((x) => x.trim()).find((x) => x.length >= 2);
-  if (first) cleaned = first;
- }
- if (!cleaned || /讲义|合集|知识库|会话文件/.test(cleaned)) return '跨科关联';
- return cleaned.length > 6 ? cleaned.slice(0, 6) : cleaned;
-}
-
-function areSameTopicOrDiscipline(fullA, fullB, domA, domB) {
- if (domA && domB && domA === domB && domA !== '跨科关联') return true;
- const norm = (s) => String(s || '').toLowerCase().replace(/[\s：:、，,（）()·\-_]/g, '');
- const a = norm(fullA);
- const b = norm(fullB);
- if (!a || !b) return true;
- if (a === b || (a.length >= 4 && b.includes(a)) || (b.length >= 4 && a.includes(b))) return true;
- const grams = (str) => {
-  const set = new Set();
-  for (let i = 0; i < str.length - 1; i++) set.add(str.slice(i, i + 2));
-  return set;
- };
- const ga = grams(a);
- const gb = grams(b);
- if (!ga.size || !gb.size) return false;
- let inter = 0;
- for (const g of ga) if (gb.has(g)) inter++;
- const jaccard = inter / (ga.size + gb.size - inter);
- return jaccard >= 0.42;
-}
-
-function extractDomainFromName(raw, fallback = '关联学科') {
- return inferTrueDiscipline(raw, fallback);
-}
-
-function formatCleanInsight(ins) {
- let rawTitle = cleanPackBoilerplate(cleanBracketNoise(ins?.title || '')).replace(/^新关联[：:]\s*/, '');
- const rawSides = rawTitle.split(/\s*↔\s*/).map((x) => x.trim()).filter(Boolean);
- const sideA = rawSides[0] || '';
- const sideB = rawSides[1] || '';
- const shortA = distillConceptShort(sideA, 12);
- let shortB = distillConceptShort(sideB, 12);
- if (shortA && shortB && shortA === shortB && sideB) {
-  shortB = sideB.length > 12 ? `${sideB.slice(0, 11)}…` : sideB;
- }
- const cleanPairTitle = sideA && sideB ? `${shortA} ↔ ${shortB}` : rawTitle || '跨学科概念关联';
-
- let rawDetail = cleanPackBoilerplate(cleanBracketNoise(ins?.detail || ''));
- let scorePct = null;
- const pctMatch = rawDetail.match(/(?:关联度|相似度)\s*([0-9.]+)\s*(%)?/);
- if (pctMatch) {
-  const num = Number(pctMatch[1]);
-  scorePct = pctMatch[2] === '%' || num > 1 ? Math.round(num) : Math.round(num * 100);
- }
- const oldMatch = rawDetail.match(/（([^（）]{2,18})）与.+?（([^（）]{2,18})）语义相近（相似度\s*([0-9.]+)）/);
- if (oldMatch) {
-  scorePct = Math.round(Number(oldMatch[3] || 0.78) * 100);
-  rawDetail = `${cleanPackBoilerplate(oldMatch[1])} × ${cleanPackBoilerplate(oldMatch[2])} · 底层模型与推导结构可相互迁移印证`;
- } else {
-  rawDetail = rawDetail
-   .replace(/·?\s*关联度\s*\d+%/g, '')
-   .replace(/\s*·\s*·\s*/g, ' · ')
-   .trim();
- }
- return {
-  title: cleanPairTitle,
-  fullA: sideA || shortA,
-  fullB: sideB || shortB,
-  shortA,
-  shortB,
-  scorePct,
-  detail: rawDetail,
- };
-}
-
-/** SVG 文本不能自动换行：把概念名按「：」取主名后均衡折行，避免留孤字与底部百分比重叠。 */
-function svgNameLines(name, perLine = 8, maxLines = 2) {
- const main = String(name || '').split(/[：:]/)[0].trim() || String(name || '').trim();
- const chars = Array.from(main);
- if (chars.length <= perLine + 1) return [main];
- if (maxLines === 2 && chars.length <= perLine * 2) {
-  const splitAt = Math.ceil(chars.length / 2);
-  return [chars.slice(0, splitAt).join(''), chars.slice(splitAt).join('')];
- }
- const lines = [];
- for (let i = 0; i < chars.length && lines.length < maxLines; i += perLine) lines.push(chars.slice(i, i + perLine).join(''));
- if (chars.length > perLine * maxLines) lines[maxLines - 1] = `${lines[maxLines - 1].slice(0, -1)}…`;
- return lines;
-}
-function svgNameTspans(name, x, perLine = 8) {
- return svgNameLines(name, perLine)
-  .map((ln, i) => `<tspan x="${x}" dy="${i ? '1.25em' : '0'}">${esc(ln)}</tspan>`)
-  .join('');
-}
-/**
- * Line & Inversion（线与反演）学习路径精密几何徽章（中心位于 (cx, cy)，外环半径 14.5）
- * - 外圈轨道 + 四方位罗盘微刻度 + 顺时针真实掌握度进度弧
- * - 内部数学几何基元按状态/分区严格区分：
- *   anchor（今日锚点）= 双环星芒准星；red（红区前置）= 警醒内接三角+中心核；
- *   yellow（黄区待稳）= 双层同心菱晶；green/mastered（已稳闭环）= 完整光环+反演圆心对勾；
- *   learning（在学演进）= 内接圆角方阵+核心点；new（未开始）= 虚线环+空心正三角。
- */
-function renderPathMedallionSVG(cx, cy, { status = 'new', mastery = 0, zone = '' } = {}) {
- const m = Math.max(0, Math.min(1, Number(mastery || 0)));
- const isMastered = zone === 'green' || status === 'mastered';
- const isRed = zone === 'red';
- const isYellow = zone === 'yellow';
- const isAnchor = zone === 'anchor';
- const isLearning = !isMastered && !isRed && !isYellow && !isAnchor && status === 'learning';
-
- const col = isRed
-  ? 'var(--err)'
-  : isYellow
-  ? 'var(--warn)'
-  : isMastered
-  ? 'var(--ok)'
-  : isAnchor || isLearning
-  ? 'var(--accent)'
-  : 'var(--ink-3)';
-
- const rOuter = 14.5;
- const circ = 2 * Math.PI * rOuter;
- const arcLen = isMastered ? circ : Math.max(m > 0 ? circ * 0.08 : 0, circ * m);
- const dashOff = (circ - arcLen).toFixed(2);
- const softBg = isRed
-  ? 'color-mix(in srgb, var(--err) 10%, var(--bg-elev))'
-  : isYellow
-  ? 'color-mix(in srgb, var(--warn) 10%, var(--bg-elev))'
-  : isMastered
-  ? 'color-mix(in srgb, var(--ok) 11%, var(--bg-elev))'
-  : isAnchor
-  ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-elev))'
-  : 'var(--bg-elev)';
-
- let coreSVG = '';
- if (isAnchor) {
-  // 今日当前锚点：反演罗盘八芒星 + 内环
-  coreSVG = `
-   <circle cx="0" cy="0" r="8.6" fill="none" stroke="${col}" stroke-width="1" opacity="0.48"/>
-   <polygon points="0,-7.2 2.1,-2.1 7.2,0 2.1,2.1 0,7.2 -2.1,2.1 -7.2,0 -2.1,-2.1" fill="${col}" opacity="0.18" stroke="${col}" stroke-width="1.25" stroke-linejoin="round"/>
-   <circle cx="0" cy="0" r="2.2" fill="${col}"/>
-  `;
- } else if (isRed) {
-  // 红区薄弱前置：精密内接正三角 + 中心警示核点
-  coreSVG = `
-   <polygon points="0,-7.4 6.8,5 -6.8,5" fill="${col}" fill-opacity="0.12" stroke="${col}" stroke-width="1.35" stroke-linejoin="round"/>
-   <line x1="0" y1="-3.1" x2="0" y2="0.8" stroke="${col}" stroke-width="1.45" stroke-linecap="round"/>
-   <circle cx="0" cy="3.1" r="1.05" fill="${col}"/>
-  `;
- } else if (isYellow) {
-  // 黄区待巩固前置：双层反演菱晶
-  coreSVG = `
-   <polygon points="0,-7.6 7.6,0 0,7.6 -7.6,0" fill="${col}" fill-opacity="0.11" stroke="${col}" stroke-width="1.3" stroke-linejoin="round"/>
-   <polygon points="0,-3.4 3.4,0 0,3.4 -3.4,0" fill="none" stroke="${col}" stroke-width="1.15" stroke-linejoin="round"/>
-  `;
- } else if (isMastered) {
-  // 绿区 / 已掌握：闭合双环 + 极简对勾
-  coreSVG = `
-   <circle cx="0" cy="0" r="8.4" fill="${col}" fill-opacity="0.14" stroke="${col}" stroke-width="1.2"/>
-   <path d="M -3.8 0.3 L -1.1 3.1 L 4.1 -2.8" fill="none" stroke="${col}" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
-  `;
- } else if (isLearning) {
-  // 在学演进：内接圆角方阵 + 中心核点
-  coreSVG = `
-   <rect x="-6.1" y="-6.1" width="12.2" height="12.2" rx="2.4" fill="${col}" fill-opacity="0.10" stroke="${col}" stroke-width="1.3"/>
-   <circle cx="0" cy="0" r="2.1" fill="${col}"/>
-  `;
- } else {
-  // 未开始：空心极简正三角
-  coreSVG = `
-   <polygon points="0,-6.6 6,4.6 -6,4.6" fill="none" stroke="${col}" stroke-width="1.25" stroke-linejoin="round" opacity="0.85"/>
-   <circle cx="0" cy="1.1" r="1.1" fill="${col}" opacity="0.55"/>
-  `;
- }
-
- const isDashedTrack = !isMastered && !isAnchor && m === 0;
- return `
-  <g transform="translate(${cx}, ${cy})">
-   <g class="kw-path-medallion">
-    ${isAnchor ? `<circle cx="0" cy="0" r="18.2" fill="none" stroke="${col}" stroke-width="0.9" stroke-dasharray="2.5 3.5" opacity="0.45"/>` : ''}
-    <circle cx="0" cy="0" r="${rOuter}" fill="${softBg}" stroke="var(--line-2)" stroke-width="1" ${isDashedTrack ? 'stroke-dasharray="2.5 2.5"' : ''}/>
-    <g stroke="var(--ink-3)" stroke-width="0.9" opacity="0.42" stroke-linecap="round">
-     <line x1="0" y1="-16.4" x2="0" y2="-14.7"/>
-     <line x1="0" y1="14.7" x2="0" y2="16.4"/>
-     <line x1="-16.4" y1="0" x2="-14.7" y2="0"/>
-     <line x1="14.7" y1="0" x2="16.4" y2="0"/>
-    </g>
-    ${
-     arcLen > 0
-      ? `<circle cx="0" cy="0" r="${rOuter}" fill="none" stroke="${col}" stroke-width="2" stroke-linecap="round"
-         stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOff}" transform="rotate(-90)"/>`
-      : ''
-    }
-    ${coreSVG}
-   </g>
-  </g>
- `;
-}
-
-function statusShapeSVG(status) {
- if (status === 'mastered') return '<circle cx="12" cy="12" r="7.6"/>';
- if (status === 'review') return '<polygon points="12,3.2 20.8,12 12,20.8 3.2,12"/>';
- if (status === 'learning') return '<rect x="5.2" y="5.2" width="13.6" height="13.6" rx="2.4"/>';
- return '<polygon points="12,3.2 20.6,18.2 3.4,18.2"/>';
-}
-
-function statusColor(status) {
- if (status === 'mastered') return 'var(--ok)';
- if (status === 'review') return 'var(--warn)';
- if (status === 'learning') return 'var(--accent)';
- return 'var(--ink-3)';
-}
-
-function daysUntil(dateStr) {
- if (!dateStr) return null;
- const m = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
- if (!m) return null;
- const now = new Date();
- const targetUtc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
- const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
- return Math.max(0, Math.round((targetUtc - todayUtc) / 86400000));
-}
+import {
+ HOME_LAYOUT_MODULES,
+ HOME_LAYOUT_PRESETS,
+ HOME_LAYOUT_SIZE_MAP,
+ cloneDefaultHomeLayout,
+ getHomeLayoutFlatBounds,
+ getHomeLayoutPreset,
+ moveHomeLayoutItemFlat,
+ reorderHomeLayoutItem,
+ setHomeLayoutSize,
+ splitHomeLayout,
+ toggleHomeLayoutItem,
+} from './home_layout.js?v=84';
+import {
+  BLOCK_SYM,
+  BLOCK_COLOR,
+  cleanBracketNoise,
+  cleanPackBoilerplate,
+  distillConceptShort,
+  inferTrueDiscipline,
+  areSameTopicOrDiscipline,
+  extractDomainFromName,
+  formatCleanInsight,
+  svgNameLines,
+  svgNameTspans,
+  renderPathMedallionSVG,
+  statusShapeSVG,
+  statusColor,
+  daysUntil,
+} from './daily_home_helpers.js?v=84';
 
 export class DailyHomeController {
  constructor(chatCtrl) {
@@ -339,23 +66,75 @@ export class DailyHomeController {
   this._planDrawerOpen = false;
   this._dirty = false;
   this._insightIdx = 0;
+  this._expandFullPath = false;
+  this._liveRefreshTimer = 0;
+  this._lastLiveUpdateSource = '';
+  this._lastLiveUpdateAt = 0;
+  this._editLayoutMode = false;
+  this._draggingBentoId = '';
   if (typeof window !== 'undefined' && !window.__kwDailyDirtyBound) {
    window.__kwDailyDirtyBound = true;
-   window.addEventListener('kw:daily-dirty', () => {
+   const markDirtyAndMaybeRefresh = (source = '') => {
     this._dirty = true;
     this._calDayCache = {};
     this._calMonthCache = {};
+    if (source) {
+     this._lastLiveUpdateSource = source;
+     this._lastLiveUpdateAt = Date.now();
+    }
+    const isDailyVisible =
+     this.app?.currentView === 'chat' &&
+     this.chat?.homeMode === 'daily';
+    const dailyEl = document.getElementById('homeDailyLayer');
+    if (isDailyVisible && dailyEl?.isConnected) {
+     clearTimeout(this._liveRefreshTimer);
+     this._liveRefreshTimer = setTimeout(async () => {
+      this._dirty = false;
+      await this.load(true).catch(() => {});
+      const liveEl = document.getElementById('homeDailyLayer');
+      if (this.app?.currentView === 'chat' && this.chat?.homeMode === 'daily' && liveEl?.isConnected) {
+       this.renderInto(liveEl);
+      }
+     }, 400);
+    }
+   };
+   window.addEventListener('kw:daily-dirty', () => markDirtyAndMaybeRefresh('dirty'));
+   window.addEventListener('kw:learning-updated', (ev) => markDirtyAndMaybeRefresh(ev?.detail?.source || 'activity'));
+   window.addEventListener('kw:home-layout-changed', () => {
+    const dailyEl = document.getElementById('homeDailyLayer');
+    if (this.data && dailyEl?.isConnected) {
+     this.renderInto(dailyEl);
+    }
+   });
+   window.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || !this._editLayoutMode) return;
+    const modalRoot = document.getElementById('modalRoot');
+    if (modalRoot && !modalRoot.classList.contains('hidden')) return;
+    const isDailyVisible = this.app?.currentView === 'chat' && this.chat?.homeMode === 'daily';
+    if (!isDailyVisible) return;
+    ev.preventDefault();
+    this.setEditLayoutMode(false);
    });
   }
  }
 
- _monthStrForOffset(offset = 0, now = new Date()) {
-  const d = new Date(now.getFullYear(), now.getMonth() + Number(offset || 0), 1);
+ setEditLayoutMode(on, container = document.getElementById('homeDailyLayer')) {
+  this._editLayoutMode = Boolean(on);
+  this._draggingBentoId = '';
+  if (this.data && container?.isConnected) {
+   this.renderInto(container);
+  }
+ }
+
+ _monthStrForOffset(offset = 0, now = this._logicalTodayDate || new Date()) {
+  const base = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const d = new Date(base.getFullYear(), base.getMonth() + Number(offset || 0), 1);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
  }
 
  async load(force = false) {
   if (this.loading && !force) return;
+  const mySeq = (this._loadSeq = (this._loadSeq || 0) + 1);
   this.loading = true;
   try {
    const curMonth = this._monthStrForOffset(this._calMonthOffset || 0);
@@ -377,6 +156,7 @@ export class DailyHomeController {
     api.get('/api/learn/learning-paths?limit=16'),
    ]);
 
+   if (mySeq !== this._loadSeq) return;
    const allFailed = results.every((r) => r.status === 'rejected');
    if (allFailed) {
     this.offline = true;
@@ -431,15 +211,20 @@ export class DailyHomeController {
       }
     : { tracks: [], total_tracks: 0, recent_sessions: [], active_id: '', active_path: null };
 
-   // 若用户刚手动切换过某条在学路径且该节点仍在候选中，则保留选中并拉取其最新路径
+   // 若用户刚手动切换过某条在学路径且该节点仍在候选中，则保留选中并拉取其最新路径（保留同主题合并分支）
+   const selectedTrack = this._selectedPathId
+    ? learningPaths.tracks.find((tr) => tr.id === this._selectedPathId)
+    : null;
    if (
-    this._selectedPathId &&
-    learningPaths.tracks.some((tr) => tr.id === this._selectedPathId) &&
+    selectedTrack &&
     this._selectedPathId !== learningPaths.active_id &&
     !this.offline
    ) {
     try {
-     const customDetail = await api.get(`/api/learn/learning-paths/${encodeURIComponent(this._selectedPathId)}`);
+     const incIds = Array.isArray(selectedTrack.merged_ids) ? selectedTrack.merged_ids.filter(Boolean) : [];
+     const customDetail = incIds.length
+      ? await api.get(`/api/learn/learning-paths/${encodeURIComponent(this._selectedPathId)}?include=${encodeURIComponent(incIds.join(','))}`)
+      : await api.get(`/api/learn/learning-paths/${encodeURIComponent(this._selectedPathId)}`);
      if (customDetail) {
       learningPaths.active_id = this._selectedPathId;
       learningPaths.active_path = customDetail;
@@ -460,6 +245,7 @@ export class DailyHomeController {
     } catch {}
    }
 
+   if (mySeq !== this._loadSeq) return;
    this.data = {
     plan,
     cards,
@@ -484,7 +270,9 @@ export class DailyHomeController {
    }
    if (this.cardIdx >= cards.length) this.cardIdx = 0;
   } finally {
-   this.loading = false;
+   if (mySeq === this._loadSeq) {
+    this.loading = false;
+   }
   }
  }
 
@@ -571,8 +359,10 @@ export class DailyHomeController {
   }
   const learning = realConcepts.filter((c) => c.status === 'learning');
   if (learning.length) return learning[0];
-  const latestGoal = goals?.length ? goals[goals.length - 1] : null;
-  const goalConceptName = latestGoal?.concepts?.[0];
+  const primaryGoal = goals?.length
+   ? (goals.find((g) => g.is_primary || g.pinned || g.starred) || goals[0])
+   : null;
+  const goalConceptName = primaryGoal?.concepts?.[0];
   if (goalConceptName) {
    const hit = findReal(goalConceptName);
    if (hit) return hit;
@@ -645,15 +435,27 @@ export class DailyHomeController {
 
   const lang = getUiLang();
   const tx = (zh, en, ja) => (lang === 'en' ? en : lang === 'ja' ? ja : zh);
-  const now = new Date();
-  const wk = '日一二三四五六'[now.getDay()];
+  const hostNow = new Date();
+  const localIsoFallback = `${hostNow.getFullYear()}-${String(hostNow.getMonth() + 1).padStart(2, '0')}-${String(hostNow.getDate()).padStart(2, '0')}`;
+  const todayIsoKey = plan.date || report?.until || localIsoFallback;
+  const isoDateMatch = String(todayIsoKey || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const logicalDate = isoDateMatch
+   ? new Date(Number(isoDateMatch[1]), Number(isoDateMatch[2]) - 1, Number(isoDateMatch[3]))
+   : hostNow;
+  this._logicalTodayDate = logicalDate;
+  const wk = '日一二三四五六'[logicalDate.getDay()];
   const dateHeaderLine =
    lang === 'en'
-    ? new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', weekday: 'short' }).format(now)
+    ? new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', weekday: 'short' }).format(logicalDate)
     : lang === 'ja'
-    ? `${now.getMonth() + 1}月${now.getDate()}日（${wk}）`
-    : `${now.getMonth() + 1} 月 ${now.getDate()} 日 · 周${wk}`;
-  const hr = now.getHours();
+    ? `${logicalDate.getMonth() + 1}月${logicalDate.getDate()}日（${wk}）`
+    : `${logicalDate.getMonth() + 1} 月 ${logicalDate.getDate()} 日 · 周${wk}`;
+  const logicalHrMatch = String(plan.logical_now_iso || '').match(/T(\d{2}):/);
+  const hr = logicalHrMatch
+   ? Number(logicalHrMatch[1])
+   : plan.logical_now_iso && !Number.isNaN(new Date(plan.logical_now_iso).getTime())
+   ? new Date(plan.logical_now_iso).getHours()
+   : hostNow.getHours();
   const greetWord =
    hr < 6
     ? tx('夜深了', 'Good late evening', '遅くまでお疲れさまです')
@@ -662,7 +464,10 @@ export class DailyHomeController {
     : hr < 18
     ? tx('下午好', 'Good afternoon', 'こんにちは')
     : tx('晚上好', 'Good evening', 'こんばんは');
-  const rawName = document.getElementById('userDisplayName')?.textContent?.trim() || '';
+  const rawName =
+   String(this.app?.userDisplayName || '').trim() ||
+   document.getElementById('userDisplayName')?.textContent?.trim() ||
+   '';
   const defaultLearnerNames = new Set(['学习者', 'Learner', '学習者']);
   const greetTitle =
    rawName && !defaultLearnerNames.has(rawName)
@@ -674,7 +479,11 @@ export class DailyHomeController {
     : greetWord;
 
   const activeGoals = (goals || []).filter((g) => g.active);
-  const goal = activeGoals[activeGoals.length - 1] || goals[goals.length - 1] || null;
+  const goalPool = activeGoals.length ? activeGoals : (goals || []);
+  const goal =
+   goalPool.find((g) => g.is_primary || g.pinned || g.starred) ||
+   goalPool[0] ||
+   null;
   const remDays =
    goal && goal.days_remaining !== undefined && goal.days_remaining !== null
     ? Number(goal.days_remaining)
@@ -685,11 +494,9 @@ export class DailyHomeController {
   const progPct = Math.round(progRatio * 100);
   const planInProg = Number(plan.progress?.in_progress || 0);
   const planDone = Number(plan.progress?.done || 0);
-  const localIsoFallback = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  const todayIsoKey = plan.date || report?.until || localIsoFallback;
   const reportTodayRow = (report?.daily || []).find((r) => r?.date === todayIsoKey) || null;
   const todayReviewsCnt = Number(plan.today_reviews ?? plan.progress?.today_reviews ?? reportTodayRow?.reviews ?? 0);
-  const distinctCardsCount = new Set((cards || []).map((c) => c?.id).filter(Boolean)).size || cards.length;
+  const distinctCardsCount = new Set((cards || []).slice(this.cardIdx).map((c) => c?.id).filter(Boolean)).size;
   const planPinned = Boolean(plan.pinned);
   const mainlineInfo = plan.mainline || null;
   try {
@@ -709,7 +516,10 @@ export class DailyHomeController {
 
   const hero = this._pickHeroConcept(plan, concepts, activeGoals.length ? activeGoals : goals);
   const heroTitlePrelim = hero?.name || '';
-  const activeSessionsList = (this.chat.sessions || []).filter((s) => !s.archived && !s.ended);
+  const activeSessionsList = (this.chat.sessions || [])
+   .filter((s) => !s.archived)
+   .slice()
+   .sort((a, b) => String(b.updated || b.created || '').localeCompare(String(a.updated || a.created || '')));
   const genericSessReEarly = /^(?:新对话|学习会话|导师会话|费曼会话|出题会话|精读会话|对照推演会话|AI\s*对话|对话)$/i;
   const meaningfulSessions = activeSessionsList.filter(
    (s) => Number(s.message_count || 0) > 0 || (s.title && !genericSessReEarly.test(String(s.title).trim()))
@@ -791,13 +601,6 @@ export class DailyHomeController {
    priNew?.reason ||
    '从已掌握的前置概念出发，结合个人记忆与图解循序展开。'
   );
-  const heroChainNodes = (() => {
-   const src = (pathConcepts && pathConcepts.length >= 2 ? pathConcepts : (concepts || []).filter((c) => c.kind !== 'idea')).slice(0, 8);
-   if (!src.length) return [];
-   const idx = src.findIndex((c) => c.name === heroTitle || (hero?.id && c.id === hero.id));
-   if (idx > 0) return src.slice(Math.max(0, idx - 1), idx + 2);
-   return src.slice(0, 3);
-  })();
   const realConcepts = (concepts || []).filter((c) => c.kind !== 'idea');
   const mSum = plan.mastery_summary || {};
   const masteredConceptCnt = mSum.mastered ?? realConcepts.filter((c) => c.status === 'mastered').length;
@@ -842,47 +645,41 @@ export class DailyHomeController {
   ].slice(0, 3);
 
   const isMob = isNativeMobileShell() || (typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860);
+  const prevScrollTop = container.querySelector('.scroll-page')?.scrollTop || 0;
   container.innerHTML = `
    <div class="daily-topbar">
-    <button type="button" class="icon-btn mobile-bar" id="btnDailyMobileSb" title="打开对话列表" aria-label="打开对话列表">
-     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
+    <button type="button" class="icon-btn mobile-bar kw-mob-menu-btn kw-mob-circle-btn" id="btnDailyMobileSb" data-open-mob-nav="1" title="打开导航菜单" aria-label="打开导航菜单">
+     ${ICONS.menu}
     </button>
     <button type="button" class="icon-btn kw-expand-sb-btn hide-on-mobile" id="btnDailyExpandSb" title="展开对话侧栏 (Ctrl+B)" aria-label="展开对话侧栏">
      ${ICONS.sidebarToggle}
     </button>
     <div class="daily-crumb">
-     <span class="daily-sun-ico" style="color:var(--accent);display:inline-grid;place-items:center">
+     <span class="daily-sun-ico hide-on-mobile" style="color:var(--accent);display:inline-grid;place-items:center">
       <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"><circle cx="9" cy="9" r="3.2"/><path d="M9 1.8v2.1M9 14.1v2.1M1.8 9h2.1M14.1 9h2.1M3.9 3.9l1.5 1.5M12.6 12.6l1.5 1.5M14.1 3.9l-1.5 1.5M5.4 12.6l-1.5 1.5"/></svg>
      </span>
      <span>今日</span>
      <span class="tiny hide-on-mobile">学习总览</span>
     </div>
-    ${
-     showServerBtn
-      ? `<button type="button" class="btn sm ghost kw-top-conn-btn" id="btnServerCfg" title="${isMob ? '连接电脑或配手机模型' : '连接手机与本机服务'}">
-         <span class="kw-conn-dot" style="background:${!this.offline || hasDirectLlm ? 'var(--ok)' : 'var(--warn)'}"></span>
-         <span class="hide-on-mobile">${!this.offline ? '本机服务' : hasDirectLlm ? '直连已就绪' : '配置模型'}</span>
-         <span class="mobile-only-inline">${!this.offline ? '已连电脑' : hasDirectLlm ? '手机直连' : '去配模型'}</span>
-        </button>`
-      : ''
-    }
-    <div style="flex:1"></div>
+    <div style="flex:1" class="hide-on-mobile"></div>
     <button type="button" class="btn sm kw-conflict-badge" data-global-conflict-badge="1" id="btnDailyConflicts" style="${conflictCnt ? '' : 'display:none'}" title="有待确认的同步冲突">${ICONS.alert}<span>${conflictCnt} 组冲突</span></button>
-    <button type="button" class="btn sm ghost hide-on-mobile" id="btnTopEduIdentity" title="${esc(`${this.app.userEduLabel || '设置学习背景'}${trackCnt ? ` · ${trackCnt} 项跨科任务` : ''}（点击修改）`)}">
-     <span>${esc(this.app.userEduLabel || '设置学习背景')}${esc(tracksExtra)}</span>
-    </button>
-    <button type="button" class="btn sm ghost" id="btnSprintCfg" title="设置每日切日时间（0–12 点）与考前冲刺缓冲">
-     <span>切日 ${String(Number(tq.sprint_config?.rollover_hour ?? 0)).padStart(2, '0')}:00</span>
-    </button>
-    <button type="button" class="btn sm ghost" id="btnTopGoalPlanner" title="制定学习目标或管理手头任务">
+    <div class="hidden" aria-hidden="true">
+     ${showServerBtn ? `<button type="button" id="btnServerCfg" tabindex="-1"></button>` : ''}
+     <button type="button" id="btnTopEduIdentity" tabindex="-1">${esc(this.app.userEduLabel || '设置学习背景')}${esc(tracksExtra)}</button>
+     <button type="button" id="btnSprintCfg" tabindex="-1">切日 ${String(Number(tq.sprint_config?.rollover_hour ?? 0)).padStart(2, '0')}:00</button>
+    </div>
+    <button type="button" class="btn sm ghost hide-on-mobile" id="btnTopGoalPlanner" title="制定学习目标或管理手头任务">
      <span>${activeGoals.length ? `${esc(t('home.goals'))} (${activeGoals.length})` : esc(t('home.set_goal'))}</span>
     </button>
-    <button type="button" class="btn sm" id="btnSwitchToChat" title="切到 AI 对话界面">
+    <button type="button" class="btn sm hide-on-mobile" id="btnSwitchToChat" title="切到 AI 对话界面">
      <span>${esc(t('home.enter_chat'))}</span>
+    </button>
+    <button type="button" class="icon-btn kw-mob-circle-btn" id="btnDailyTopMore" title="更多今日选项" aria-label="更多今日选项">
+     ${ICONS.more}
     </button>
    </div>
 
-   <div class="scroll-page daily-scroll">
+   <div class="scroll-page daily-scroll" data-edge-fade="y">
     <div class="page-wrap daily-wrap">
      ${
       ((this.offline && !hasDirectLlm) || forcePreviewBanner) && !hideOfflineBanner
@@ -928,7 +725,7 @@ export class DailyHomeController {
            <button type="button" class="btn sm primary" id="btnDailyQuickSend">${esc(t('home.ask_now'))}</button>
           </div>
           <div class="daily-empty-actions">
-           ${tutorIsDemo ? `<button type="button" class="btn sm primary" id="btnEmptySetupCloudModel">${esc(tx('接入云端 / 套餐模型 →', 'Connect Cloud / Plan Model →', 'クラウド・月額モデルを設定 →'))}</button>` : ''}
+           ${tutorIsDemo ? `<button type="button" class="btn sm" id="btnEmptySetupCloudModel">${esc(tx('接入云端 / 套餐模型 →', 'Connect Cloud / Plan Model →', 'クラウド・月額モデルを設定 →'))}</button>` : ''}
            <button type="button" class="btn sm" id="btnEmptyGoChat">${esc(t('home.enter_chat'))}</button>
            <button type="button" class="btn sm" id="btnEmptyGoStore">${esc(t('home.open_store'))}</button>
            <button type="button" class="btn sm ghost" id="btnHeroSetGoal">◎ ${esc(t('home.set_goal'))}</button>
@@ -945,7 +742,11 @@ export class DailyHomeController {
        <div class="tiny mono daily-date-line">${esc(dateHeaderLine)}</div>
        <h1 class="daily-greet-title">${esc(greetTitle)}</h1>
       </div>
-      <div class="daily-goal-box" id="dailyGoalRingBtn" role="button" tabindex="0" title="点这里制定或修改学习目标" style="cursor:pointer">
+      <div class="daily-head-right">
+       <button type="button" class="btn sm ${this._editLayoutMode ? 'primary is-editing' : 'ghost'} daily-layout-btn hide-on-mobile" id="btnToggleDailyEditLayout" title="${this._editLayoutMode ? '完成今日首页布局编辑 (Esc)' : '在今日首页原地拖拽拼接模块与切换规格尺寸'}" aria-label="${this._editLayoutMode ? '完成编辑' : '编辑布局'}" aria-pressed="${this._editLayoutMode ? 'true' : 'false'}">
+        ${this._editLayoutMode ? ICONS.check : ICONS.pluginVault}<span>${this._editLayoutMode ? '完成编辑' : '编辑布局'}</span>
+       </button>
+       <div class="daily-goal-box" id="dailyGoalRingBtn" role="button" tabindex="0" title="点这里制定或修改学习目标" style="cursor:pointer">
        <svg class="daily-goal-ring-svg" viewBox="0 0 80 80" width="70" height="70" aria-label="今日完成度">
         <circle cx="40" cy="40" r="34" fill="none" stroke="var(--line)" stroke-width="1"/>
         <circle cx="40" cy="40" r="28" fill="none" stroke="var(--line)" stroke-width="2"/>
@@ -955,7 +756,7 @@ export class DailyHomeController {
         <text id="dailyGoalRingPct" x="40" y="46" text-anchor="middle" font-size="18" font-weight="600" fill="var(--ink)" class="mono kw-num">${progPct}%</text>
        </svg>
        <div class="daily-goal-meta">
-        <div class="tiny daily-goal-sub" title="${goal ? esc(goal.title) : ''}">${goal ? esc(goal.title) : tx('尚未设定目标', 'No goal set', '目標未設定')}</div>
+        <div class="tiny daily-goal-sub" title="${esc(activeGoals.length > 1 ? activeGoals.map((g) => g.title).join(' / ') : goal?.title || '')}">${goal ? esc(goal.title) : tx('尚未设定目标', 'No goal set', '目標未設定')}</div>
         <div class="daily-goal-main">
          ${
           goal
@@ -972,13 +773,14 @@ export class DailyHomeController {
         }<span style="color:${paceLabel.color}">${paceLabel.text}</span></div>
        </div>
       </div>
+      </div>
      </header>
 
-     ${this._renderAdaptiveCalibrationStrip(adaptive)}
-
-     <div class="daily-grid daily-row-top">
-      <!-- 第一排：左 今日主卡（span-7） + 右 今日计划（span-5） -->
-      <article class="card corner daily-hero span-7">
+     ${(() => {
+      const moduleHtmlMap = {
+       calibration: this._renderAdaptiveCalibrationStrip(adaptive),
+       review_guard: this._renderReviewGuardSection(plan, cards, wrong, prereqDiag),
+       hero: `<article class="card corner daily-hero" id="dailyHero">
        <div class="daily-hero-inner">
         <div class="daily-hero-content" style="min-width:0">
          ${
@@ -988,7 +790,7 @@ export class DailyHomeController {
              <span class="daily-hero-kicker">
               <span>${recBundle.hasReviewBeforeNew ? tx('今日主线 · 先复习再学新', "Today's Focus · Review First", '今日のメイン · 復習してから新学習') : tx('今日主线', "Today's Focus", '今日のメイン')}</span>
              </span>
-             ${planPinned ? `<span class="kw-meta-tag is-warn" id="dailyHeroPinnedTag" title="今日主线已锁定：跨科探索仅记录学习时长与概念事件">主线已锁定</span>` : mainlineInfo?.source === 'activity' ? `<span class="kw-meta-tag is-ok" id="dailyHeroLiveTag" title="${esc(mainlineInfo.switched_from ? `已由「${mainlineInfo.switched_from}」实时切换` : '随当前学习实时切换')}">实时主线</span>` : ''}
+             ${planPinned ? `<span class="kw-meta-tag is-warn" id="dailyHeroPinnedTag" title="今日主线已锁定：跨科探索仅记录学习时长与概念事件">主线已锁定</span>` : mainlineInfo?.source === 'activity' ? `<span class="kw-meta-tag is-ok" id="dailyHeroLiveTag" title="${esc(mainlineInfo.switched_from ? `已由“${mainlineInfo.switched_from}”实时切换` : '随当前学习实时切换')}">实时主线</span>` : ''}
              ${heroSubjClean ? `<span class="kw-meta-tag">${esc(heroSubjClean)}</span>` : ''}
              ${Number(plan.today_minutes || 0) > 0 ? `<span class="kw-meta-tag kw-num" title="今日累计真实学习时长（含对话、做题与复习）">今日已学 ${Number(plan.today_minutes || 0)} 分钟</span>` : ''}
              ${todayReviewsCnt > 0 ? `<span class="kw-meta-tag kw-num" id="dailyHeroReviewsBadge" data-today-reviews="${todayReviewsCnt}" title="今日已完成记忆卡复习次数">今日已复习 ${todayReviewsCnt} 次</span>` : ''}
@@ -1001,7 +803,7 @@ export class DailyHomeController {
              recBundle.hasReviewBeforeNew && priRev
               ? `<div class="daily-review-hint-bar ${priRev.kind === 'wrong' ? 'is-wrong' : 'is-review'}">
                   <span class="kw-meta-tag ${priRev.kind === 'wrong' ? 'is-err' : 'is-warn'}">${priRev.kind === 'wrong' ? '错题复习' : '到期复习'}</span>
-                  <span class="daily-review-hint-txt">${renderInlineMath(priRev.title)}</span>
+                  <span class="daily-review-hint-txt" data-edge-fade="x">${renderInlineMath(priRev.title)}</span>
                  </div>`
               : ''
             }
@@ -1060,200 +862,56 @@ export class DailyHomeController {
         </div>
        </div>
 
-       ${
-        (hero || priNew) && heroChainNodes.length
-         ? `<div class="kw-hero-chain">
-             <div class="kw-hero-chain-hd">
-              <span class="tiny">当前知识脉络定位（各节点掌握度）</span>
-              <button type="button" class="kw-text-link tiny" id="btnHeroOpenGraph">图谱全局 (${totalConceptCnt}) →</button>
-             </div>
-             <div class="kw-hero-chain-track">
-              ${heroChainNodes
-               .map((cn, cIdx) => {
-                const isCur = cn.name === heroTitle || (hero?.id && cn.id === hero.id);
-                const pct = Math.round(Number(cn.mastery || 0) * 100);
-                return `${cIdx > 0 ? '<span class="kw-chain-sep" aria-hidden="true">→</span>' : ''}
-                 <button type="button" class="kw-chain-node ${isCur ? 'is-current' : ''}" data-path-concept="${esc(cn.name)}" title="点击围绕 ${esc(cn.name)} 展开学习">
-                  <span class="kw-chain-name">${esc(cn.name)}</span>
-                  <span class="kw-chain-pct mono">${pct}%</span>
-                 </button>`;
-               })
-               .join('')}
-             </div>
-            </div>`
-         : ''
-       }
-
        <div class="daily-hero-bottom">
         <div class="daily-quick-ask">
          <input class="input" id="dailyQuickInput" placeholder="${esc(tx(`直接问 ${tutorTitle} 任何问题…`, `Ask ${tutorTitle} anything…`, `${tutorTitle}に何でも質問…`))}" enterkeyhint="send" autocomplete="off">
          <button type="button" class="btn sm" id="btnDailyQuickSend">提问 →</button>
         </div>
        </div>
-      </article>
-
-      <!-- 2. 今日计划（span-5，与左侧主卡并排构成首屏第一排 7+5 紧凑骨架） -->
-      <article class="card daily-expandable span-5" id="dailyPlanCard">
-       <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-        <div style="cursor:pointer" data-expand-card="plan" title="点击放大查看今日完整计划与多目标详情">
-         <b>${esc(t('home.today_plan'))} (${planHeaderMinutes} ${esc(t('unit.min'))})</b>
-         <div class="tiny">勾选完成 · 点击直接进入</div>
-        </div>
-        <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
-         <button type="button" class="btn sm ${planPinned ? 'primary' : 'ghost'}" id="btnDailyPinMainline" data-pinned="${planPinned ? '1' : '0'}" aria-pressed="${planPinned ? 'true' : 'false'}" title="${planPinned ? '已锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写剩余计划块（点击解锁）' : '锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写当日剩余计划块'}">
-          <span style="display:inline-flex;align-items:center;gap:4px">${planPinned ? ICONS.pinFilled : ICONS.pin}<span>${planPinned ? '已锁主线' : '锁主线'}</span></span>
-         </button>
-         <button type="button" class="btn sm ghost" id="btnDailyAiPlan" title="让 AI 结合多任务目标与题库智能编排">AI 编排</button>
-         <button type="button" class="btn sm ghost" data-expand-card="plan">放大</button>
-        </div>
-       </div>
-       <div class="daily-plan-list">
-        ${
-         (plan.blocks || []).length
-          ? (plan.blocks || [])
-            .slice(0, 5)
-            .map(
-             (b, idx) => `<div class="daily-plan-row kw-num-row ${b.done ? 'done' : ''} ${b.kind === 'prereq' ? 'is-prereq-block' : ''}" data-plan-row-idx="${idx}">
-              <label class="daily-plan-check">
-               <span class="kw-num-idx kw-num">${String(idx + 1).padStart(2, '0')}</span>
-               <span class="kw-spring-check">
-                <input type="checkbox" data-daily-plan-idx="${idx}" ${b.done ? 'checked' : ''}>
-                <span class="kw-spring-box" aria-hidden="true">
-                 <span class="kw-spring-fill"></span>
-                 <svg class="kw-spring-tick" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4l2.8 2.8 5.6-6"/></svg>
-                </span>
-               </span>
-               <span class="daily-plan-txt">
-                <span class="daily-plan-title">
-                 ${b.kind === 'prereq' ? '<span class="kw-meta-tag is-err" style="margin-right:4px">前置补漏</span>' : ''}
-                 ${renderInlineMath(b.title)}
-                </span>
-                <span class="tiny daily-plan-detail" style="display:block">${renderInlineMath(cleanReasonText(b.detail || ''))}</span>
-               </span>
-              </label>
-              <div style="display:flex;align-items:center;gap:6px;flex:none">
-               <span class="mono tiny kw-num">${b.minutes}′</span>
-               <button type="button" class="btn sm ghost" data-plan-go="${idx}" data-kind="${esc(
-              b.kind
-             )}" data-title="${esc(b.title)}" data-ref="${esc(b.refs?.[0] || '')}">去完成</button>
-              </div>
-             </div>`
-            )
-            .join('')
-          : `<div style="padding:18px 8px;text-align:center">
-             <div class="muted" style="font-size:13px;margin-bottom:8px">今天还没有排具体任务</div>
-             <button type="button" class="btn sm" id="btnEmptyPlanGoal">+ 制定目标生成计划</button>
-            </div>`
-        }
-       </div>
-       ${
-        Array.isArray(plan.actual_explore) && plan.actual_explore.length
-         ? `<div class="kw-plan-explore-strip">
-             <span class="tiny" style="flex:none;color:var(--ink-2)">今日实学：</span>
-             <div class="kw-plan-explore-items">
-              ${plan.actual_explore
-               .slice(0, 3)
-               .map(
-                (ex) => `<button type="button" class="kw-plan-explore-chip" data-explore-sid="${esc(ex.session_id || '')}" data-explore-topic="${esc(ex.topic || '')}" title="点击回到该对话继续学习">
-                 <span>${esc(ex.topic || '自由学习')}</span>
-                 <span class="mono tiny">${Number(ex.minutes || 1)}′</span>
-                </button>`
-               )
-               .join('')}
-             </div>
-            </div>`
-         : ''
-       }
-       ${(() => {
-        const drw = plan.drawer || { rollover: [], parking: [], total: 0 };
-        const roll = Array.isArray(drw.rollover) ? drw.rollover : [];
-        const park = Array.isArray(drw.parking) ? drw.parking : [];
-        const drwTotal = roll.length + park.length;
-        if (!drwTotal) return '';
-        const open = Boolean(this._planDrawerOpen);
-        return `<div class="kw-plan-drawer ${open ? 'is-open' : ''}">
-          <button type="button" class="kw-plan-drawer-toggle" id="btnTogglePlanDrawer" aria-expanded="${open}">
-           <span>顺延与稍后查 (${drwTotal})</span>
-           <span class="tiny">${roll.length ? `顺延 ${roll.length}` : ''}${roll.length && park.length ? ' · ' : ''}${park.length ? `稍后查 ${park.length}` : ''}</span>
-           <svg class="kw-fold-chev ${open ? 'is-open' : ''}" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg>
-          </button>
-          ${
-           open
-            ? `<div class="kw-plan-drawer-list">
-                ${roll
-                 .map(
-                  (r) => `<div class="kw-plan-drawer-row">
-                   <span class="kw-meta-tag is-warn">顺延</span>
-                   <span class="kw-plan-drawer-title">${renderInlineMath(r.title || '')}</span>
-                   <button type="button" class="btn sm ghost" data-drawer-promote="${esc(r.id || r.title)}">提上今日</button>
-                   <button type="button" class="btn sm ghost" data-drawer-dismiss="${esc(r.title || '')}" title="清除此顺延项">×</button>
-                  </div>`
-                 )
-                 .join('')}
-                ${park
-                 .map(
-                  (p) => `<div class="kw-plan-drawer-row">
-                   <span class="kw-meta-tag">稍后查</span>
-                   <span class="kw-plan-drawer-title">${renderInlineMath(p.name || '')}</span>
-                   <button type="button" class="btn sm ghost" data-drawer-promote="${esc(p.id || p.name)}">提上今日</button>
-                   <button type="button" class="btn sm ghost" data-drawer-park-done="${esc(p.id)}" title="标记已完成">✓</button>
-                  </div>`
-                 )
-                 .join('')}
-               </div>`
-            : ''
-          }
-         </div>`;
-       })()}
-      </article>
-     </div>
-
-     <!-- 中下排采用独立双列 Masonry（7fr 左列 + 5fr 右列，互不拉伸，彻底消除卡片留白） -->
-     <div class="daily-bento-cols">
-      <div class="daily-bento-col is-left">
-       <!-- 左列 1：不限长可切换学习路径 · 按在学知识点定制与前置体检 -->
-       <article class="card daily-expandable" id="dailyLearningPathCard">
+      </article>`,
+       learning_path: `<article class="card daily-expandable" id="dailyLearningPathCard">
         <div class="row-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px">
-         <div style="cursor:pointer" data-expand-card="path" title="点击展开完整学习路径与前置节点">
+         <div style="cursor:pointer" data-expand-card="path" title="点击展开完整学习路径详情">
           <b>${esc(t('home.learning_path'))}</b>
           <span class="tiny" id="dailyPathAnchorLbl" style="margin-left:6px">${(() => {
            const lp = d.learningPaths || {};
            const ap = lp.active_path;
            const activeTr = (lp.tracks || []).find((tr) => tr.id === lp.active_id);
-           const ancName = ap?.anchor?.name || prereqDiag?.anchor?.name || '';
+           const dispName = activeTr?.label || ap?.anchor?.name || prereqDiag?.anchor?.name || '';
            const len = ap?.length || pathConcepts.length || 0;
-           if (!ancName) return '按你的聊天与在学内容提炼原子路径';
+           if (!dispName) return '按你的聊天与在学内容自动更新';
            const srcCue =
             activeTr?.source_tag === 'chat'
-             ? ' · 源自对话'
+             ? ' · 随对话更新'
              : activeTr?.source_tag === 'note'
              ? ' · 关联笔记'
              : '';
-           return `当前：${esc(ancName)}${len > 1 ? ` · 共 ${len} 步` : ' · 独立在学'}${srcCue}`;
+           return `${esc(dispName)}${len > 1 ? ` · ${len} 步` : ''}${srcCue}`;
           })()}</span>
+          ${
+           this._lastLiveUpdateSource === 'chat_turn' && Date.now() - (this._lastLiveUpdateAt || 0) < 15000
+            ? `<span class="chip ok" id="dailyPathLiveBadge" style="margin-left:6px">已按刚才对话更新</span>`
+            : ''
+          }
          </div>
          <div style="display:flex;gap:4px;flex-wrap:wrap">
+          <button type="button" class="btn sm ${d.learningPaths?.active_path?.anchor?.is_coarse ? '' : 'ghost'}" id="btnCustomizeCurPath" title="结合具体聊天内容与在学记录定制、拆细或让 AI 自动更新路径">${
+           d.learningPaths?.active_path?.anchor?.is_coarse ? '拆细 / 定制' : '定制 / 按聊更新'
+          }</button>
           ${
-           d.learningPaths?.active_path?.anchor?.is_coarse
-            ? `<button type="button" class="btn sm" id="btnDecomposeCurPath" title="把宽泛的章节大类拆细为 15–25 分钟可验证的具体小知识点链">拆细为小知识点</button>`
+           d.learningPaths?.active_id
+            ? `<button type="button" class="btn sm ghost" id="btnDismissCurPath" title="从今日学习路径移除此条路径（保留笔记与图谱）">移除路径</button>`
             : ''
           }
-          ${
-           (d.learningPaths?.recent_sessions || []).length
-            ? `<button type="button" class="btn sm ghost" id="btnCustomizeFromChat" title="直接结合最近具体聊天内容与在学笔记，提炼 3–5 步原子知识点路径">按聊天定制</button>`
-            : ''
-          }
-          <button type="button" class="btn sm ghost" id="btnCustomizeCurPath" title="围绕当前在学知识点或对话内容定制原子学习路径">定制路径</button>
-          <button type="button" class="btn sm ghost" id="btnAiDiagnoseGaps">AI 梳理短板</button>
-          <button type="button" class="btn sm ghost" data-expand-card="path">放大</button>
           <button type="button" class="btn sm ghost" id="btnDailyToGraph">${esc(t('home.go_graph'))}</button>
          </div>
         </div>
         ${(() => {
          const tracks = d.learningPaths?.tracks || [];
          const activeId = d.learningPaths?.active_id || '';
-         if (!tracks.length) return '';
-         const maxDefault = 6;
+         // 只有 1 条已合并路径时隐藏切换栏，保持画面彻底干净
+         if (tracks.length <= 1) return '';
+         const maxDefault = 5;
          let visibleTracks = tracks;
          let hiddenCount = 0;
          if (!this._showAllPathTracks && tracks.length > maxDefault) {
@@ -1270,17 +928,19 @@ export class DailyHomeController {
           if (tr.source_tag === 'goal') return '当前目标起点';
           return '近期在学';
          };
-         return `<div class="kw-path-track-bar" id="dailyPathTrackBar" role="tablist" aria-label="切换在学知识点路径">
+         return `<div class="kw-path-track-bar" id="dailyPathTrackBar" data-edge-fade="x" role="tablist" aria-label="切换在学知识点路径">
            ${visibleTracks
             .map((tr) => {
              const isOn = tr.id === activeId;
              const pct = Math.round(Number(tr.mastery || 0) * 100);
+             const tabTitle = tr.label || tr.name;
+             const metaBadge = tr.merged_count > 1 || tr.path_length > 1 ? `${tr.path_length}步` : `${pct}%`;
              const tip = `${tr.full_name || tr.name} · ${srcLabel(tr)} · 掌握 ${pct}%${
-              tr.is_coarse ? ' · 偏宽泛，可拆细为小知识点' : tr.path_length > 1 ? ` · ${tr.path_length} 步路径` : ' · 点击可定制路径'
+              tr.merged_count > 1 ? ` · 已合并 ${tr.merged_count} 条同主题分支` : ''
              }`;
              return `<button type="button" role="tab" aria-selected="${isOn ? 'true' : 'false'}" class="kw-path-track-btn ${isOn ? 'is-active' : ''}" data-select-path="${esc(tr.id)}" title="${esc(tip)}">
-               <span class="kw-pt-name">${esc(tr.name)}</span>
-               <span class="mono tiny kw-num">${pct}%</span>
+               <span class="kw-pt-name">${esc(tabTitle)}</span>
+               <span class="mono tiny kw-num">${esc(metaBadge)}</span>
               </button>`;
             })
             .join('')}
@@ -1297,75 +957,39 @@ export class DailyHomeController {
          ${this._renderPathSVG(pathConcepts, gaps, concepts, plan, prereqDiag, d.learningPaths?.active_path || null, d.learningPaths?.recent_sessions || [])}
         </div>
         ${(() => {
+         // 底部只保留最多 1 行轻量行动提示（不重复堆砌已在上方图里画出的前置节点与后续列表）
          const ap = d.learningPaths?.active_path || null;
          const curDiag = ap?.diagnostics || prereqDiag;
          const coarseNodes = (ap?.nodes || []).filter((n) => n.is_coarse);
          const coarseTarget = ap?.anchor?.is_coarse ? ap.anchor : coarseNodes[0] || null;
-         const coarseHTML = coarseTarget
-          ? `<div class="kw-gap-pill-row">
-            <span class="tiny" style="flex:none">「${esc(coarseTarget.name)}」粒度偏宽泛（整章/大类），建议拆细为具体小知识点链：</span>
-            <button type="button" class="btn sm" data-decompose-anchor="${esc(coarseTarget.id)}" data-decompose-topic="${esc(coarseTarget.full_name || coarseTarget.name)}">拆细「${esc(coarseTarget.name)}」→</button>
-           </div>`
-          : '';
-         const diagList = [
-          ...((curDiag?.red_nodes || []).map((n) => ({ ...n, zone: 'red' }))),
-          ...((curDiag?.yellow_nodes || []).map((n) => ({ ...n, zone: 'yellow' }))),
-         ].slice(0, 6);
-         const nextSteps = (ap?.next_steps || []).slice(0, 3);
-         const relatedLessons = (ap?.related_lessons || []).slice(0, 3);
-         const diagHTML = diagList.length
-          ? `<div class="kw-gap-pill-row">
-            <span class="tiny" style="flex:none">前置体检：</span>
-            ${diagList
-             .map(
-              (nd) => `<span class="kw-prereq-chip is-zone-${nd.zone}">
-               <button type="button" class="kw-prereq-chip-main" data-gap-tutor="${esc(nd.full_name || nd.name)}" title="${esc(`${nd.full_name || nd.name}（${nd.reason}）点击立即补齐`)}">
-                <span>${esc(nd.name)}</span>
-                <span class="mono tiny">${Math.round(Number(nd.mastery || 0) * 100)}%</span>
-               </button>
-               <button type="button" class="kw-prereq-chip-add" data-insert-prereq="${esc(nd.id || nd.name)}" data-insert-anchor="${esc(curDiag?.anchor?.name || '')}" title="一键插入今日计划首位">+计划</button>
-              </span>`
-             )
-             .join('')}
-           </div>`
-          : '';
-         const nextHTML = nextSteps.length
-          ? `<div class="kw-gap-pill-row">
-            <span class="tiny" style="flex:none">后续解锁：</span>
-            ${nextSteps
-             .map(
-              (ns) => `<button type="button" class="kw-gap-pill" data-select-path="${esc(ns.id)}" title="${esc(ns.reason || ns.full_name)}">
-               <span class="kw-gap-pill-txt">${esc(ns.name)} →</span>
-              </button>`
-             )
-             .join('')}
-           </div>`
-          : '';
-         const lessonHTML = relatedLessons.length
-          ? `<div class="kw-gap-pill-row">
-            <span class="tiny" style="flex:none">关联网课：</span>
-            ${relatedLessons
-             .map(
-              (ml) => `<button type="button" class="kw-gap-pill" data-open-media-lesson="${esc(ml.id)}" title="${esc(ml.title)}">
-               <span class="kw-gap-pill-txt">${esc(ml.title)}${ml.progress_pct ? ` · ${ml.progress_pct}%` : ''} →</span>
-              </button>`
-             )
-             .join('')}
-           </div>`
-          : '';
-         if (coarseHTML || diagHTML || nextHTML || lessonHTML) return coarseHTML + diagHTML + nextHTML + lessonHTML;
-         if (ap && ap.length <= 1 && ap.anchor?.name) {
-          return `<div class="kw-gap-pill-row">
-            <span class="tiny" style="flex:none">「${esc(ap.anchor.name)}」暂无前置连边，可按你的掌握度定制专属原子学习路径：</span>
-            <button type="button" class="btn sm" data-customize-anchor="${esc(ap.anchor.id)}" data-customize-topic="${esc(ap.anchor.full_name || ap.anchor.name)}">定制「${esc(ap.anchor.name)}」路径 →</button>
-           </div>`;
+         const topRed = (curDiag?.red_nodes || [])[0] || null;
+         const topLesson = (ap?.related_lessons || [])[0] || null;
+         const bits = [];
+         if (coarseTarget) {
+          bits.push(`<span class="tiny">“${esc(coarseTarget.name)}”偏宽泛</span>
+           <button type="button" class="btn sm" data-decompose-anchor="${esc(coarseTarget.id)}" data-decompose-topic="${esc(coarseTarget.full_name || coarseTarget.name)}">拆细为小知识点 →</button>`);
+         } else if (topRed) {
+          bits.push(`<span class="tiny">建议先补：</span>
+           <span class="kw-prereq-chip is-zone-red">
+            <button type="button" class="kw-prereq-chip-main" data-gap-tutor="${esc(topRed.full_name || topRed.name)}" title="${esc(`${topRed.full_name || topRed.name}（${topRed.reason}）点击立即补齐`)}">
+             <span>${esc(topRed.name)}</span>
+             <span class="mono tiny">${Math.round(Number(topRed.mastery || 0) * 100)}%</span>
+            </button>
+            <button type="button" class="kw-prereq-chip-add" data-insert-prereq="${esc(topRed.id || topRed.name)}" data-insert-anchor="${esc(curDiag?.anchor?.name || '')}" title="一键插入今日计划首位">+计划</button>
+           </span>`);
+         } else if (ap && ap.length <= 1 && ap.anchor?.name) {
+          bits.push(`<span class="tiny">暂未连前置</span>
+           <button type="button" class="btn sm ghost" data-customize-anchor="${esc(ap.anchor.id)}" data-customize-topic="${esc(ap.anchor.full_name || ap.anchor.name)}">按聊天或主题补充前置 →</button>`);
          }
-         return '';
+         if (topLesson) {
+          bits.push(`<button type="button" class="kw-gap-pill" data-open-media-lesson="${esc(topLesson.id)}" title="${esc(topLesson.title)}">
+            <span class="kw-gap-pill-txt">网课 · ${esc(topLesson.title)}${topLesson.progress_pct ? ` ${topLesson.progress_pct}%` : ''} →</span>
+           </button>`);
+         }
+         return bits.length ? `<div class="kw-gap-pill-row">${bits.join('')}</div>` : '';
         })()}
-       </article>
-
-       <!-- 左列 2：延伸切入专题（纵向 1 跳优先，不足 4 项自动无缝补满 2×2 不留空洞） -->
-       <article class="card" id="dailyUnifiedRecsCard" style="padding:11px 13px">
+       </article>`,
+       extensions: `<article class="card" id="dailyUnifiedRecsCard" style="padding:11px 13px">
         <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
          <div style="min-width:0;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
           <b style="font-size:13.5px">${esc(t('home.ext_topics'))}</b>
@@ -1420,20 +1044,131 @@ export class DailyHomeController {
            .join('');
          })()}
         </div>
-       </article>
-      </div>
-
-      <div class="daily-bento-col is-right">
-       <!-- 右列 1：跨学科观察（无交集时紧凑收起，不占空洞） -->
-       <article class="card daily-expandable" id="dailyInsightCard">
+       </article>`,
+       plan: `<article class="card daily-expandable" id="dailyPlanCard">
+        <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
+         <div style="cursor:pointer" data-expand-card="plan" title="点击放大查看今日完整计划与多目标详情">
+          <b>${esc(t('home.today_plan'))} (${planHeaderMinutes} ${esc(t('unit.min'))})</b>
+          <div class="tiny">勾选完成 · 点击直接进入</div>
+         </div>
+         <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+          <button type="button" class="btn sm ${planPinned ? 'on' : 'ghost'}" id="btnDailyPinMainline" data-pinned="${planPinned ? '1' : '0'}" aria-pressed="${planPinned ? 'true' : 'false'}" title="${planPinned ? '已锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写剩余计划块（点击解锁）' : '锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写当日剩余计划块'}">
+           <span style="display:inline-flex;align-items:center;gap:4px">${planPinned ? ICONS.pinFilled : ICONS.pin}<span>${planPinned ? '已锁主线' : '锁主线'}</span></span>
+          </button>
+          <button type="button" class="btn sm ghost" id="btnDailyAiPlan" title="让 AI 结合多任务目标与题库智能编排">AI 编排</button>
+          <button type="button" class="btn sm ghost" data-expand-card="plan">放大</button>
+         </div>
+        </div>
+        <div class="daily-plan-list">
+         ${
+          (plan.blocks || []).length
+           ? (plan.blocks || [])
+             .slice(0, 5)
+             .map(
+              (b, idx) => `<div class="daily-plan-row kw-num-row ${b.done ? 'done' : ''} ${b.kind === 'prereq' ? 'is-prereq-block' : ''}" data-plan-row-idx="${idx}">
+               <label class="daily-plan-check">
+                <span class="kw-num-idx kw-num">${String(idx + 1).padStart(2, '0')}</span>
+                <span class="kw-spring-check">
+                 <input type="checkbox" data-daily-plan-idx="${idx}" ${b.done ? 'checked' : ''}>
+                 <span class="kw-spring-box" aria-hidden="true">
+                  <span class="kw-spring-fill"></span>
+                  <svg class="kw-spring-tick" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4l2.8 2.8 5.6-6"/></svg>
+                 </span>
+                </span>
+                <span class="daily-plan-txt">
+                 <span class="daily-plan-title">
+                  ${b.kind === 'prereq' ? '<span class="kw-meta-tag is-err" style="margin-right:4px">前置补漏</span>' : ''}
+                  ${renderInlineMath(
+                   b.kind === 'prereq'
+                    ? String(b.title || '').replace(/^(?:前置补漏[：:\s]*)+/, '').trim() || b.title
+                    : String(b.title || '').replace(/^(?:前置补漏[：:\s]*){2,}/, '前置补漏：')
+                  )}
+                 </span>
+                 <span class="tiny daily-plan-detail" style="display:block">${renderInlineMath(cleanReasonText(b.detail || ''))}</span>
+                </span>
+               </label>
+               <div style="display:flex;align-items:center;gap:6px;flex:none">
+                <span class="mono tiny kw-num">${b.minutes}′</span>
+                <button type="button" class="btn sm ghost" data-plan-go="${idx}" data-kind="${esc(
+               b.kind
+              )}" data-title="${esc(b.title)}" data-ref="${esc(b.refs?.[0] || '')}">去完成</button>
+               </div>
+              </div>`
+             )
+             .join('')
+           : `<div style="padding:18px 8px;text-align:center">
+              <div class="muted" style="font-size:13px;margin-bottom:8px">今天还没有排具体任务</div>
+              <button type="button" class="btn sm" id="btnEmptyPlanGoal">+ 制定目标生成计划</button>
+             </div>`
+         }
+        </div>
+        ${
+         Array.isArray(plan.actual_explore) && plan.actual_explore.length
+          ? `<div class="kw-plan-explore-strip">
+              <span class="tiny" style="flex:none;color:var(--ink-2)">今日实学：</span>
+              <div class="kw-plan-explore-items">
+               ${plan.actual_explore
+                .slice(0, 3)
+                .map(
+                 (ex) => `<button type="button" class="kw-plan-explore-chip" data-explore-sid="${esc(ex.session_id || '')}" data-explore-topic="${esc(ex.topic || '')}" title="点击回到该对话继续学习">
+                  <span>${esc(ex.topic || '自由学习')}</span>
+                  <span class="mono tiny">${Number(ex.minutes || 1)}′</span>
+                 </button>`
+                )
+                .join('')}
+              </div>
+             </div>`
+          : ''
+        }
+        ${(() => {
+         const drw = plan.drawer || { rollover: [], parking: [], total: 0 };
+         const roll = Array.isArray(drw.rollover) ? drw.rollover : [];
+         const park = Array.isArray(drw.parking) ? drw.parking : [];
+         const drwTotal = roll.length + park.length;
+         if (!drwTotal) return '';
+         const open = Boolean(this._planDrawerOpen);
+         return `<div class="kw-plan-drawer ${open ? 'is-open' : ''}">
+           <button type="button" class="kw-plan-drawer-toggle" id="btnTogglePlanDrawer" aria-expanded="${open}">
+            <span>顺延与稍后查 (${drwTotal})</span>
+            <span class="tiny">${roll.length ? `顺延 ${roll.length}` : ''}${roll.length && park.length ? ' · ' : ''}${park.length ? `稍后查 ${park.length}` : ''}</span>
+            <svg class="kw-fold-chev ${open ? 'is-open' : ''}" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg>
+           </button>
+           ${
+            open
+             ? `<div class="kw-plan-drawer-list">
+                 ${roll
+                  .map(
+                   (r) => `<div class="kw-plan-drawer-row">
+                    <span class="kw-meta-tag is-warn">顺延</span>
+                    <span class="kw-plan-drawer-title">${renderInlineMath(r.title || '')}</span>
+                    <button type="button" class="btn sm ghost" data-drawer-promote="${esc(r.id || r.title)}">提上今日</button>
+                    <button type="button" class="btn sm ghost" data-drawer-dismiss="${esc(r.title || '')}" title="清除此顺延项">×</button>
+                   </div>`
+                  )
+                  .join('')}
+                 ${park
+                  .map(
+                   (p) => `<div class="kw-plan-drawer-row">
+                    <span class="kw-meta-tag">稍后查</span>
+                    <span class="kw-plan-drawer-title">${renderInlineMath(p.name || '')}</span>
+                    <button type="button" class="btn sm ghost" data-drawer-promote="${esc(p.id || p.name)}">提上今日</button>
+                    <button type="button" class="btn sm ghost" data-drawer-park-done="${esc(p.id)}" title="标记已完成">完成</button>
+                   </div>`
+                  )
+                  .join('')}
+                </div>`
+             : ''
+           }
+          </div>`;
+        })()}
+       </article>`,
+       cross_insight: `<article class="card daily-expandable" id="dailyInsightCard">
         ${this._renderInsightCardInnerHTML(insights, insightRecs, [], concepts, crossInsights)}
-       </article>
-
-       <!-- 右列 2：今日复习 + 可点击时光日历（下方原地展开账单，绝不拉伸左列） -->
-       <article class="card daily-expandable" id="dailyFlashCard">
+       </article>`,
+       flashcards: `<article class="card daily-expandable" id="dailyFlashCard">
         <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <b>${curCard ? `${esc(t('home.flashcards'))} (${this.cardIdx + 1}/${cards.length})` : wrong.length ? `${esc(t('home.mistakes'))} (${wrong.length})` : esc(t('home.rhythm'))}</b>
+          <b>${curCard ? `${esc(t('home.flashcards'))} (${Math.min(this.cardIdx + 1, cards.length)}/${cards.length}${curCard._requeued ? ' · 重练' : ''})` : wrong.length ? `${esc(t('home.mistakes'))} (${wrong.length})` : esc(t('home.rhythm'))}</b>
           <span class="kw-meta-tag kw-num" id="dailyTodayReviewsBadge" data-today-reviews="${todayReviewsCnt}" title="今日已完成的记忆卡复习次数">今日已复习 ${todayReviewsCnt} 次</span>
          </div>
          <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
@@ -1461,11 +1196,12 @@ export class DailyHomeController {
             <div class="flash-mirror"></div>
            </div>
           </div>
-          <div style="display:flex;justify-content:center;gap:5px;margin-top:6px;flex-wrap:wrap">
+          <div style="display:flex;justify-content:center;gap:5px;margin-top:6px;flex-wrap:wrap;align-items:center">
            <button type="button" class="btn sm" data-daily-rate="1">没想起来</button>
            <button type="button" class="btn sm" data-daily-rate="2">有点吃力</button>
-           <button type="button" class="btn sm primary" data-daily-rate="3">记住了</button>
+           <button type="button" class="btn sm on" data-daily-rate="3">记住了</button>
            <button type="button" class="btn sm" data-daily-rate="4">很熟练</button>
+           <button type="button" class="btn sm ghost" data-card-tutor="1" data-card-front="${esc(curCard.front || '')}" data-card-back="${esc(curCard.back || '')}" title="结合这张记忆卡让 AI 用追问与反例带你彻底吃透">AI 带练 →</button>
           </div>
          `
           : wrong.length
@@ -1508,42 +1244,184 @@ export class DailyHomeController {
           <button type="button" class="kw-text-link tiny" data-expand-card="report">7天周报 (${displayReportMinutes}′) →</button>
          </div>
          <div data-mcal-mount="inline">
-          ${this._renderMonthCalendar(this._calMonthOffset || 0, new Date(), calMonth, this._calSelectedDate)}
+          ${this._renderMonthCalendar(this._calMonthOffset || 0, this._logicalTodayDate || new Date(), calMonth, this._calSelectedDate)}
          </div>
          <div id="dailyCalLedgerMount" class="kw-cal-ledger-host">
           ${this._calSelectedDate && this._calDayCache[this._calSelectedDate] ? this._renderDayLedgerHTML(this._calDayCache[this._calSelectedDate]) : ''}
          </div>
         </div>
-       </article>
-      </div>
-     </div>`
+       </article>`,
+      };
+      const { layout: curLayout, visible, hidden, visibleCount } = splitHomeLayout(this.app?.homeLayout);
+      const isEditing = Boolean(this._editLayoutMode);
+      const moduleMetaById = new Map(HOME_LAYOUT_MODULES.map((m) => [m.id, m]));
+      const gripSvg =
+       '<svg viewBox="0 0 12 16" width="11" height="14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="3.5" r="1.2"/><circle cx="8.5" cy="3.5" r="1.2"/><circle cx="3.5" cy="8" r="1.2"/><circle cx="8.5" cy="8" r="1.2"/><circle cx="3.5" cy="12.5" r="1.2"/><circle cx="8.5" cy="12.5" r="1.2"/></svg>';
+
+      const editBarHtml = isEditing
+       ? `<div class="daily-bento-editbar" id="dailyBentoEditBar" role="toolbar" aria-label="今日首页布局编辑栏">
+           <div class="daily-bento-editbar-left">
+            <span class="daily-bento-editbar-tag">${ICONS.pluginVault}<span>积木布局编辑</span></span>
+            <div class="seg daily-bento-preset-seg" role="group" aria-label="首页布局预设">
+             ${HOME_LAYOUT_PRESETS.map((prItem) => {
+              const on = curLayout.preset === prItem.id;
+              return `<button type="button" data-bento-preset="${esc(prItem.id)}" class="${on ? 'on' : ''}" title="${esc(prItem.desc)}">${esc(prItem.label)}</button>`;
+             }).join('')}
+            </div>
+            <span class="tiny daily-bento-editbar-hint">拖拽卡片换位 · 点击规格即时磁吸拼合</span>
+           </div>
+           <div class="daily-bento-editbar-right">
+            <button type="button" class="btn sm ghost" id="btnDailyBentoReset">恢复默认</button>
+            <button type="button" class="btn sm ghost" data-open-home-layout="1" title="在设置中管理首页布局">设置</button>
+            <button type="button" class="btn sm primary" id="btnDailyBentoDone">${ICONS.check}<span>完成</span></button>
+           </div>
+          </div>`
+       : '';
+
+      const renderBentoTile = (it, idx) => {
+       const bodyHtml = moduleHtmlMap[it.id] || '';
+       if (!bodyHtml) return '';
+       const meta = moduleMetaById.get(it.id) || { shortLabel: it.id, label: it.id, allowedSizes: [it.size] };
+       const bounds = isEditing ? getHomeLayoutFlatBounds(curLayout, it.id, { visibleOnly: true }) : null;
+       const sizeCtrlHtml = isEditing
+        ? meta.allowedSizes.length > 1
+          ? `<div class="seg daily-bento-size-seg" role="group" aria-label="切换卡片规格">
+              ${meta.allowedSizes
+               .map((szId) => {
+                const szMeta = HOME_LAYOUT_SIZE_MAP[szId] || { label: szId, hint: '' };
+                return `<button type="button" data-bento-size-id="${esc(it.id)}" data-bento-size="${esc(szId)}" class="${it.size === szId ? 'on' : ''}" title="${esc(szMeta.hint)}">${esc(szMeta.label)}</button>`;
+               })
+               .join('')}
+             </div>`
+          : `<span class="tiny daily-bento-size-fixed">${esc(HOME_LAYOUT_SIZE_MAP[it.size]?.label || it.size)}</span>`
+        : '';
+       const ctrlBarHtml = isEditing
+        ? `<div class="daily-bento-ctrl">
+            <div class="daily-bento-ctrl-id" title="按住拖拽调整拼图顺序">
+             <span class="daily-bento-grip">${gripSvg}</span>
+             <span class="daily-bento-ctrl-name">${esc(meta.shortLabel)}</span>
+            </div>
+            <div class="daily-bento-ctrl-acts">
+             <div class="daily-bento-step-btns">
+              <button type="button" class="btn sm ghost" data-bento-move="${esc(it.id)}" data-bento-dir="-1" ${bounds?.canMovePrev ? '' : 'disabled'} title="向前移一位" aria-label="向前移一位">←</button>
+              <button type="button" class="btn sm ghost" data-bento-move="${esc(it.id)}" data-bento-dir="1" ${bounds?.canMoveNext ? '' : 'disabled'} title="向后移一位" aria-label="向后移一位">→</button>
+             </div>
+             ${sizeCtrlHtml}
+             <button type="button" class="btn sm ghost daily-bento-hide-btn" data-bento-hide="${esc(it.id)}" title="隐藏此模块" aria-label="隐藏此模块">${ICONS.close}</button>
+            </div>
+           </div>`
+        : '';
+       return `<div class="daily-bento-tile is-size-${esc(it.size)}" data-bento-id="${esc(it.id)}" data-bento-size="${esc(it.size)}" style="order:${idx}"${isEditing ? ' draggable="true"' : ''}>
+         ${ctrlBarHtml}
+         <div class="daily-bento-body">${bodyHtml}</div>
+        </div>`;
+      };
+
+      const renderSegmentedBands = () => {
+       const bands = [];
+       let curColBand = null;
+       const flushColBand = () => {
+        if (!curColBand) return;
+        const mainHtml = curColBand.main.join('');
+        const sideHtml = curColBand.side.join('');
+        if (mainHtml || sideHtml) {
+         const isSingle = !(mainHtml && sideHtml);
+         bands.push(
+          `<div class="daily-bento-band-cols${isSingle ? ' is-single-col' : ''}">
+            ${mainHtml ? `<div class="daily-bento-col-main">${mainHtml}</div>` : ''}
+            ${sideHtml ? `<div class="daily-bento-col-side">${sideHtml}</div>` : ''}
+           </div>`
+         );
+        }
+        curColBand = null;
+       };
+
+       visible.forEach((it, idx) => {
+        const tileHtml = renderBentoTile(it, idx);
+        if (!tileHtml) return;
+        if (it.size === 'wide') {
+         flushColBand();
+         bands.push(`<div class="daily-bento-band-wide">${tileHtml}</div>`);
+        } else {
+         if (!curColBand) curColBand = { main: [], side: [] };
+         if (it.size === 'standard') curColBand.main.push(tileHtml);
+         else curColBand.side.push(tileHtml);
+        }
+       });
+       flushColBand();
+       return bands.join('');
+      };
+
+      const boardInnerHtml =
+       visibleCount === 0
+        ? `<div class="card daily-layout-empty" id="dailyLayoutEmptyCard">
+            <b>当前已隐藏所有首页模块</b>
+            <div class="tiny" style="color:var(--ink-2)">你可以一键恢复默认均衡拼图，或从下方小组件库点选添加需要的首页模块。</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px">
+             <button type="button" class="btn sm primary" id="btnDailyRestoreLayout">恢复默认布局</button>
+             ${isEditing ? '' : '<button type="button" class="btn sm" id="btnDailyEmptyStartEdit">打开小组件库</button>'}
+             <button type="button" class="btn sm ghost" data-open-home-layout="1">去设置调整 →</button>
+            </div>
+           </div>`
+        : `<div class="daily-bento-board${isEditing ? ' is-bento-editing' : ''}" id="dailyBentoBoard">
+            ${renderSegmentedBands()}
+           </div>`;
+
+      const trayHtml = isEditing
+       ? `<div class="daily-bento-tray" id="dailyBentoTray">
+           <div class="daily-bento-tray-hd">
+            <b>可添加的小组件库</b>
+            <span class="tiny">${
+             hidden.length
+              ? `点击即可拼回画布（已隐藏 ${hidden.length} 个）`
+              : '全部 8 个首页模块均已在画布中展示，可点击卡片右上角 × 暂时收起'
+            }</span>
+           </div>
+           ${
+            hidden.length
+             ? `<div class="daily-bento-tray-list">
+                 ${hidden
+                  .map((it) => {
+                   const meta = moduleMetaById.get(it.id) || { label: it.id, desc: '' };
+                   const szMeta = HOME_LAYOUT_SIZE_MAP[it.size] || { label: it.size };
+                   return `<button type="button" class="daily-bento-tray-pill" data-bento-show="${esc(it.id)}" title="${esc(meta.desc)}">
+                     <span class="daily-bento-tray-plus">${ICONS.plus}</span>
+                     <span>${esc(meta.label)}</span>
+                     <span class="tiny daily-bento-tray-sz">${esc(szMeta.label)}</span>
+                    </button>`;
+                  })
+                  .join('')}
+                </div>`
+             : ''
+           }
+          </div>`
+       : '';
+
+      return `${editBarHtml}${boardInnerHtml}${trayHtml}`;
+     })()}`
      }
     </div>
    </div>
   `;
 
   this.bindEvents(container);
+  if (prevScrollTop > 0) {
+   const nextScroller = container.querySelector('.scroll-page');
+   if (nextScroller) nextScroller.scrollTop = prevScrollTop;
+  }
  }
 
  _renderAdaptiveCalibrationStrip(adaptive) {
-  const chips = (adaptive?.calibration_chips || []).slice(0, 5);
   const stratName = adaptive?.active_strategy?.name || '例子先行+类比';
   const stageLbl = adaptive?.stage_label || '纯净中立模式';
   const rulesCnt = Number(adaptive?.prefs_summary?.rules_count || 0);
   return `
-   <section class="kw-adapt-ribbon" id="dailyAdaptiveBar" data-stage-key="${esc(adaptive?.stage_key || 'neutral')}">
-    <div class="kw-adapt-ribbon-meta">
+   <section class="kw-adapt-link-bar" id="dailyAdaptiveBar" data-stage-key="${esc(adaptive?.stage_key || 'neutral')}">
+    <button type="button" class="kw-adapt-link-main" id="btnAdaptOpenCustomize" title="前往「自定义知络」调整讲解风格与节奏">
      <span class="kw-meta-tag">${esc(stageLbl)}</span>
-     <span class="tiny kw-adapt-status" title="${esc(adaptive?.tone_badge || '')}">当前策略：${esc(stratName)}${rulesCnt ? ` · ${rulesCnt} 条习惯` : ''}</span>
-    </div>
-    <div class="kw-adapt-chips" role="group" aria-label="一键调节 AI 讲解习惯">
-     ${chips
-      .map(
-       (c) => `<button type="button" class="kw-adapt-chip ${c.active ? 'is-active' : ''}" data-cal-chip="${esc(c.id)}" title="${esc(c.desc || c.label)}">${esc(c.label)}</button>`
-      )
-      .join('')}
-     <button type="button" class="btn sm kw-adapt-ai-btn" id="btnDailyAiCalibrate" title="让 AI 结合你的学段、近期信号与错题自动定制讲解习惯">AI 自适应校准</button>
-    </div>
+     <span class="kw-adapt-link-txt">当前节奏：${esc(stratName)}${rulesCnt ? ` · ${rulesCnt} 条习惯` : ''}</span>
+     <span class="kw-adapt-link-go">调整学习偏好 ›</span>
+    </button>
    </section>
   `;
  }
@@ -1805,12 +1683,12 @@ export class DailyHomeController {
     if (!iso) return;
     if (this._calSelectedDate === iso) {
      this._calSelectedDate = null;
-     mountEl.innerHTML = this._renderMonthCalendar(getOffset(), new Date(), null, null);
+     mountEl.innerHTML = this._renderMonthCalendar(getOffset(), this._logicalTodayDate || new Date(), null, null);
      if (ledgerHost) ledgerHost.innerHTML = '';
      return;
     }
     this._calSelectedDate = iso;
-    mountEl.innerHTML = this._renderMonthCalendar(getOffset(), new Date(), null, iso);
+    mountEl.innerHTML = this._renderMonthCalendar(getOffset(), this._logicalTodayDate || new Date(), null, iso);
     if (ledgerHost) {
      if (this._calDayCache[iso]) {
       ledgerHost.innerHTML = this._renderDayLedgerHTML(this._calDayCache[iso]);
@@ -1841,7 +1719,7 @@ export class DailyHomeController {
      if (fetched?.month) this._calMonthCache[fetched.month] = fetched;
     } catch {}
    }
-   mountEl.innerHTML = this._renderMonthCalendar(next, new Date(), this._calMonthCache[mKey] || null, this._calSelectedDate);
+   mountEl.innerHTML = this._renderMonthCalendar(next, this._logicalTodayDate || new Date(), this._calMonthCache[mKey] || null, this._calSelectedDate);
   };
  }
 
@@ -2189,6 +2067,132 @@ export class DailyHomeController {
   `;
  }
 
+ _renderReviewGuardSection(plan = {}, cards = [], wrong = [], prereqDiag = null) {
+  let rg = plan?.review_guard && typeof plan.review_guard === 'object' ? plan.review_guard : null;
+  if (!rg) {
+   const dueCards = Array.isArray(cards) ? cards : [];
+   const activeWrong = Array.isArray(wrong) ? wrong : [];
+   const weakPrereqs = [
+    ...(Array.isArray(prereqDiag?.red_nodes) ? prereqDiag.red_nodes : []),
+    ...(Array.isArray(prereqDiag?.yellow_nodes) ? prereqDiag.yellow_nodes : []),
+   ];
+   const items = [];
+   if (dueCards.length) {
+    const firstFront = String(dueCards[0]?.front || '到期记忆卡').replace(/[#*_`>\[\]]+/g, '').trim().slice(0, 34);
+    items.push({
+     kind: 'card',
+     id: String(dueCards[0]?.id || ''),
+     title: firstFront || '到期记忆卡复习',
+     subject: String(dueCards[0]?.subject || ''),
+     reason: `共 ${dueCards.length} 张记忆卡到期，先刷稳防遗忘`,
+     action_label: '立即刷卡 →',
+     ref: 'overview',
+    });
+   }
+   if (activeWrong.length) {
+    const firstStem = String(activeWrong[0]?.question?.stem || activeWrong[0]?.stem || '待销账错题').replace(/[#*_`>\[\]]+/g, '').trim().slice(0, 34);
+    items.push({
+     kind: 'wrong',
+     id: String(activeWrong[0]?.question_id || ''),
+     title: firstStem || '未过关错题重做',
+     subject: String(activeWrong[0]?.question?.concept || ''),
+     reason: `${activeWrong[0]?.cause || '待巩固错题'} · 共 ${activeWrong.length} 道待销账`,
+     action_label: '去重做 →',
+     ref: String(activeWrong[0]?.question_id || ''),
+    });
+   }
+   if (weakPrereqs.length) {
+    const wp = weakPrereqs[0];
+    items.push({
+     kind: 'prereq',
+     id: String(wp.id || wp.name || ''),
+     title: String(wp.full_name || wp.name || '薄弱前置'),
+     subject: String(wp.subject || ''),
+     reason: wp.reason || `掌握度 ${Math.round(Number(wp.mastery || 0) * 100)}%，补稳再推主线更顺`,
+     action_label: '补稳前置 →',
+     ref: String(wp.full_name || wp.name || ''),
+    });
+   }
+   const total = dueCards.length + activeWrong.length + weakPrereqs.length;
+   const estMin = Math.min(35, Math.max(5, Math.round(dueCards.length * 1.5 + activeWrong.length * 3 + weakPrereqs.length * 5)));
+   rg = {
+    pace_status: total > 0 ? 'need_review' : 'clear',
+    summary: total > 0 ? `先花约 ${estMin} 分钟把这 ${Math.min(items.length, 4)} 项复习稳住，再学今日新内容节奏更顺` : '',
+    estimated_minutes: estMin,
+    counts: {
+     due_cards: dueCards.length,
+     active_wrong: activeWrong.length,
+     weak_prereqs: weakPrereqs.length,
+     due_notes: 0,
+     total,
+    },
+    priority_items: items,
+   };
+  }
+  const counts = rg.counts || {};
+  const totalCnt = Number(counts.total ?? (Number(counts.due_cards || 0) + Number(counts.active_wrong || 0) + Number(counts.weak_prereqs || 0) + Number(counts.due_notes || 0)));
+  const items = Array.isArray(rg.priority_items) ? rg.priority_items.slice(0, 4) : [];
+
+  if (totalCnt <= 0 || rg.pace_status === 'clear') {
+   return `<section class="card daily-review-guard is-clear" id="dailyReviewGuardCard" aria-label="今日复习护航">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+     <span class="chip ok">今日复习已清零</span>
+     <span class="tiny" style="color:var(--ink-2)">当前学习节奏稳健，可以专心推进今日新内容</span>
+    </div>
+   </section>`;
+  }
+
+  const kindMeta = {
+   card: { label: '到期记忆卡', cls: 'warn', defaultAct: '立即刷卡 →' },
+   wrong: { label: '待销错题', cls: 'err', defaultAct: '去重做 →' },
+   prereq: { label: '薄弱前置', cls: 'warn', defaultAct: '补稳前置 →' },
+   note: { label: '到期复盘笔记', cls: 'accent', defaultAct: '打开复盘 →' },
+  };
+  const countPills = [];
+  if (Number(counts.due_cards || 0) > 0) countPills.push(`<span class="chip warn kw-num">记忆卡 ${counts.due_cards}</span>`);
+  if (Number(counts.active_wrong || 0) > 0) countPills.push(`<span class="chip err kw-num">错题 ${counts.active_wrong}</span>`);
+  if (Number(counts.weak_prereqs || 0) > 0) countPills.push(`<span class="chip kw-num">弱前置 ${counts.weak_prereqs}</span>`);
+  if (Number(counts.due_notes || 0) > 0) countPills.push(`<span class="chip accent kw-num">复盘笔记 ${counts.due_notes}</span>`);
+  const estMin = Math.max(3, Number(rg.estimated_minutes || 10));
+
+  return `<section class="card daily-review-guard" id="dailyReviewGuardCard" aria-label="当前必复习与节奏护航">
+   <div class="daily-rg-head">
+    <div class="daily-rg-title-wrap">
+     <div class="daily-rg-title-line">
+      <b style="font-size:14.5px">当前必复习 · 稳节奏</b>
+      <span class="chip accent mono kw-num">约 ${estMin} 分钟</span>
+     </div>
+     <div class="tiny" style="color:var(--ink-2)">${esc(rg.summary || `先花约 ${estMin} 分钟稳住待复习项，再推进今日新内容更顺畅`)}</div>
+    </div>
+    <div class="daily-rg-counts">${countPills.join('')}</div>
+   </div>
+   ${
+    items.length
+     ? `<div class="daily-rg-grid">
+         ${items
+          .map((it) => {
+           const km = kindMeta[it.kind] || { label: '待复习', cls: '', defaultAct: '前往 →' };
+           const cleanTitle = String(it.title || km.label).trim();
+           const cleanReason = cleanReasonText(it.reason || '');
+           return `<div class="daily-rg-item">
+             <div class="daily-rg-item-main">
+              <div class="daily-rg-item-top">
+               <span class="chip ${km.cls}">${esc(km.label)}</span>
+               ${it.subject ? `<span class="tiny" style="color:var(--ink-3)">${esc(cleanSubjectLabel(it.subject))}</span>` : ''}
+              </div>
+              <div class="daily-rg-item-title" title="${esc(cleanTitle)}">${renderInlineMath(cleanTitle)}</div>
+              ${cleanReason ? `<div class="daily-rg-item-reason" title="${esc(cleanReason)}">${renderInlineMath(cleanReason)}</div>` : ''}
+             </div>
+             <button type="button" class="btn sm" data-rg-kind="${esc(it.kind || '')}" data-rg-ref="${esc(it.ref || '')}" data-rg-id="${esc(it.id || '')}" data-rg-title="${esc(cleanTitle)}" style="flex:none;white-space:nowrap">${esc(it.action_label || km.defaultAct)}</button>
+            </div>`;
+          })
+          .join('')}
+        </div>`
+     : ''
+   }
+  </section>`;
+ }
+
  _renderPathSVG(pathConcepts, gaps, allConcepts, plan = {}, prereqDiag = null, activePathDetail = null, recentSessions = []) {
   const realMap = new Map();
   for (const c of allConcepts || []) {
@@ -2267,7 +2271,78 @@ export class DailyHomeController {
    return `<div class="tiny" style="padding:22px 0">开始具体提问、或为笔记添加 #Tag 后，这里会按你的实际聊天与在学进度展示精简的原子知识点路径。</div>`;
   }
 
-  // 动态宽度：节点多时不压扁截断，自动平滑横向滚动；边严格按真实 DAG 连边绘制（分叉前置用弧线直连真实下游，绝不画假相邻箭头）
+  // 若存在真实下游「后续解锁」且未在当前节点列表内，直接并入路径末尾作为虚线预览节点（不再单开一行重复显示）
+  const nextStepCand = Array.isArray(activePathDetail?.next_steps) ? activePathDetail.next_steps[0] : null;
+  const existingIds = new Set(items.map((it) => String(it.id || '')));
+  let appendedNextEdge = null;
+  if (nextStepCand && nextStepCand.id && !existingIds.has(String(nextStepCand.id))) {
+   const anchorIdx = items.findIndex((it) => it.zone === 'anchor');
+   const fromIdx = anchorIdx >= 0 ? anchorIdx : items.length - 1;
+   items = [
+    ...items,
+    {
+     id: String(nextStepCand.id),
+     name: nextStepCand.name || nextStepCand.full_name || '',
+     fullName: nextStepCand.full_name || nextStepCand.name || '',
+     status: nextStepCand.status || 'new',
+     mastery: Number(nextStepCand.mastery || 0),
+     zone: 'next',
+     reason: nextStepCand.reason || '完成当前节点后可自然解锁',
+     isNextPreview: true,
+    },
+   ];
+   appendedNextEdge = { iu: fromIdx, iv: items.length - 1, reason: nextStepCand.reason || '后续解锁', dashed: true };
+  }
+
+  // 聚焦 5～7 步核心窗口：优先采用后端 focus_window，未提供时本地截取围绕当前焦点的 6 步核心节点
+  const totalNodeCount = items.length;
+  let collapsedMastered = 0;
+  let isWindowed = false;
+  if (!this._expandFullPath && totalNodeCount > 7) {
+   const fw = activePathDetail?.focus_window;
+   let visibleSet = null;
+   if (fw && Array.isArray(fw.visible_ids) && fw.visible_ids.length) {
+    visibleSet = new Set(fw.visible_ids.map((x) => String(x)));
+    const nextPrev = items.find((it) => it.isNextPreview);
+    if (nextPrev && visibleSet.size < 7) visibleSet.add(String(nextPrev.id));
+    collapsedMastered = Number(fw.collapsed_mastered || 0);
+   } else {
+    const anchorIdx = items.findIndex((it) => it.zone === 'anchor');
+    const center = anchorIdx >= 0 ? anchorIdx : Math.max(0, items.length - 2);
+    const chosen = new Set([String(items[center].id)]);
+    const urgentBefore = items
+     .slice(0, center)
+     .filter((it) => it.zone === 'red' || it.zone === 'yellow' || it.status === 'review')
+     .slice(-2);
+    urgentBefore.forEach((it) => chosen.add(String(it.id)));
+    for (let i = center - 1; i >= 0 && chosen.size < 4; i--) chosen.add(String(items[i].id));
+    for (let i = center + 1; i < items.length && chosen.size < 6; i++) chosen.add(String(items[i].id));
+    for (let i = center - 1; i >= 0 && chosen.size < 6; i--) chosen.add(String(items[i].id));
+    visibleSet = chosen;
+    collapsedMastered = items.filter((it) => !visibleSet.has(String(it.id)) && (it.status === 'mastered' || it.zone === 'green')).length;
+   }
+   const nextItems = items.filter((it) => visibleSet.has(String(it.id)));
+   if (nextItems.length >= 2 && nextItems.length < totalNodeCount) {
+    items = nextItems;
+    isWindowed = true;
+    // 重新校正 appendedNextEdge 下标
+    if (appendedNextEdge) {
+     const nextPrevIdx = items.findIndex((it) => it.isNextPreview);
+     const anchIdxNow = items.findIndex((it) => it.zone === 'anchor');
+     if (nextPrevIdx > 0) {
+      appendedNextEdge = {
+       ...appendedNextEdge,
+       iu: anchIdxNow >= 0 && anchIdxNow < nextPrevIdx ? anchIdxNow : nextPrevIdx - 1,
+       iv: nextPrevIdx,
+      };
+     } else {
+      appendedNextEdge = null;
+     }
+    }
+   }
+  }
+
+  // 动态宽度：节点多时不压扁截断，自动平滑横向滚动；边严格按真实 DAG 连边绘制（绝不画假相邻箭头）
   const step = items.length === 1 ? 260 : 136;
   const w = Math.max(items.length === 1 ? 280 : 520, items.length * step);
   const idxById = new Map(items.map((it, idx) => [String(it.id || ''), idx]));
@@ -2282,28 +2357,30 @@ export class DailyHomeController {
     const ek = `${iu}->${iv}`;
     if (seenEdge.has(ek)) continue;
     seenEdge.add(ek);
-    realEdgePairs.push({ iu, iv, reason: e.reason || '' });
+    realEdgePairs.push({ iu, iv, reason: e.reason || '', dashed: false });
    }
   } else if (hasRealEdges) {
-   for (let i = 1; i < items.length; i++) realEdgePairs.push({ iu: i - 1, iv: i, reason: '' });
+   for (let i = 1; i < items.length; i++) realEdgePairs.push({ iu: i - 1, iv: i, reason: '', dashed: false });
   }
+  if (appendedNextEdge) realEdgePairs.push(appendedNextEdge);
+
   const hasSkipArcs = realEdgePairs.some((p) => p.iv > p.iu + 1);
   const cy = hasSkipArcs ? 38 : 27;
   const svgH = hasSkipArcs ? 118 : 106;
   const edgeSVG = realEdgePairs
-   .map(({ iu, iv, reason }) => {
+   .map(({ iu, iv, reason, dashed }) => {
     const x1 = step * (iu + 0.5) + 21;
     const x2 = step * (iv + 0.5) - 21;
     if (x2 <= x1 + 6) return '';
     const prevDone = items[iu]?.zone === 'green' || items[iu]?.status === 'mastered';
-    const edgeCol = prevDone ? 'var(--ok)' : 'var(--line-2)';
+    const edgeCol = dashed ? 'var(--line-2)' : prevDone ? 'var(--ok)' : 'var(--line-2)';
     const titleTag = reason ? `<title>${esc(reason)}</title>` : '';
     if (iv === iu + 1) {
      const mx = ((x1 + x2) / 2).toFixed(1);
      return `
       <g>${titleTag}
-       <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="${edgeCol}" stroke-width="1" opacity="0.55"/>
-       <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="3 6" opacity="0.52" class="daily-flow-line"/>
+       <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="${edgeCol}" stroke-width="1" ${dashed ? 'stroke-dasharray="3 3" opacity="0.65"' : 'opacity="0.55"'}/>
+       ${dashed ? '' : `<line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="3 6" opacity="0.52" class="daily-flow-line"/>`}
        <polygon points="${Number(mx) - 2.4},${cy - 2.4} ${Number(mx) + 2.4},${cy} ${Number(mx) - 2.4},${cy + 2.4}" fill="var(--bg-elev)" stroke="var(--ink-3)" stroke-width="1.15" stroke-linejoin="round"/>
       </g>`;
     }
@@ -2321,10 +2398,37 @@ export class DailyHomeController {
    })
    .join('');
 
+  // 合并展示同主题未连边分支时，在无边跨越的边界处画一条极轻的虚线分隔，明确表达“同主题并列、非假前置”
+  const dividerSVG = items.length > 1
+   ? items
+      .slice(1)
+      .map((_, k) => {
+       const splitIdx = k + 1;
+       const crossed = realEdgePairs.some((p) => p.iu < splitIdx && p.iv >= splitIdx);
+       if (crossed) return '';
+       const dx = (step * splitIdx).toFixed(1);
+       return `<line x1="${dx}" y1="${cy - 14}" x2="${dx}" y2="${cy + 14}" stroke="var(--line)" stroke-width="1" stroke-dasharray="2 3" opacity="0.7"/>`;
+      })
+      .join('')
+   : '';
+
+  const windowBarHTML =
+   totalNodeCount > 7
+    ? `<div class="kw-path-window-bar">
+        <div class="kw-path-window-left">
+         ${isWindowed && collapsedMastered > 0 ? `<span class="chip ok kw-num">✓ 已稳 ${collapsedMastered} 步</span>` : ''}
+         <span class="tiny kw-num">${isWindowed ? `聚焦核心 ${items.length} / 共 ${totalNodeCount} 步` : `已展开全部 ${totalNodeCount} 步`}</span>
+        </div>
+        <button type="button" class="kw-text-link tiny" id="btnToggleFullPath">${this._expandFullPath ? '收起为聚焦窗口' : `展开全部 ${totalNodeCount} 步`}</button>
+       </div>`
+    : '';
+
   return `
-   <div class="kw-path-scroll-wrap">
+   ${windowBarHTML}
+   <div class="kw-path-scroll-wrap" data-edge-fade="x">
     <svg viewBox="0 0 ${w} ${svgH}" class="daily-path-svg" style="width:${items.length > 4 ? `${w}px` : '100%'};min-width:${items.length > 4 ? `${w}px` : '0'};max-width:${items.length > 4 ? 'none' : '100%'};height:${svgH}px;display:block">
      ${edgeSVG}
+     ${dividerSVG}
      ${items
       .map((c, i) => {
        const cx = items.length === 1 ? w * 0.5 : step * (i + 0.5);
@@ -2332,16 +2436,19 @@ export class DailyHomeController {
        const rawN = String(c.name || '');
        const perLine = items.length > 3 ? 8 : 10;
        const linesCount = svgNameLines(rawN, perLine).length;
-       const zoneLbl = c.zone === 'red' ? '前置红区' : c.zone === 'yellow' ? '前置待稳' : c.zone === 'anchor' ? '当前学习' : c.status === 'mastered' ? '已稳' : '掌握';
-       const pctCol = c.zone === 'red' ? 'var(--err)' : c.zone === 'yellow' ? 'var(--warn)' : c.zone === 'anchor' ? 'var(--accent)' : c.status === 'mastered' ? 'var(--ok)' : 'var(--ink-3)';
+       const zoneLbl = c.isNextPreview ? '下一步' : c.zone === 'red' ? '前置红区' : c.zone === 'yellow' ? '前置待稳' : c.zone === 'anchor' ? '当前学习' : c.status === 'mastered' ? '已稳' : '掌握';
+       const pctCol = c.isNextPreview ? 'var(--ink-3)' : c.zone === 'red' ? 'var(--err)' : c.zone === 'yellow' ? 'var(--warn)' : c.zone === 'anchor' ? 'var(--accent)' : c.status === 'mastered' ? 'var(--ok)' : 'var(--ink-3)';
        const nameY = cy + 34;
        const pctY = linesCount > 1 ? cy + 70 : cy + 53;
+       const nodeAttr = c.isNextPreview
+        ? `data-select-path="${esc(c.id)}" opacity="0.82"`
+        : `data-path-concept="${esc(c.fullName || c.name)}"`;
        return `
-        <g class="daily-path-node" data-path-concept="${esc(c.fullName || c.name)}" style="cursor:pointer">
-         <title>${esc(c.fullName || c.name)} · 掌握度 ${mPct}%${c.reason ? `（${c.reason}）` : ''}（点击开始学习）</title>
+        <g class="daily-path-node" ${nodeAttr} style="cursor:pointer">
+         <title>${esc(c.fullName || c.name)} · 掌握度 ${mPct}%${c.reason ? `（${c.reason}）` : ''}${c.isNextPreview ? '（点击切换至该后续路径）' : '（点击开始学习）'}</title>
          ${renderPathMedallionSVG(cx, cy, c)}
          <text y="${nameY}" text-anchor="middle" font-size="12" font-weight="${c.zone === 'anchor' ? '600' : '500'}" fill="var(--ink)">${svgNameTspans(rawN, cx, perLine)}</text>
-         <text x="${cx}" y="${pctY}" text-anchor="middle" font-size="11" fill="${pctCol}" class="kw-num">${zoneLbl} ${mPct}%</text>
+         <text x="${cx}" y="${pctY}" text-anchor="middle" font-size="11" fill="${pctCol}" class="kw-num">${c.isNextPreview ? '下一步 →' : `${zoneLbl} ${mPct}%`}</text>
         </g>
        `;
       })
@@ -2422,6 +2529,93 @@ export class DailyHomeController {
    openOnboardingModal(this.app, refreshAll);
   });
 
+  container.querySelector('#btnDailyTopMore')?.addEventListener('click', (ev) => {
+   const rh = String(Number(this.data?.todayQueue?.sprint_config?.rollover_hour ?? 0)).padStart(2, '0');
+   const cCnt = getPendingSyncConflicts().length;
+   const trackCnt = (this.app.userTracks || []).length;
+   const lang = getUiLang();
+   const tracksExtra = trackCnt
+    ? lang === 'en'
+      ? ` · ${trackCnt} tracks`
+      : lang === 'ja'
+        ? ` · ${trackCnt} テーマ`
+        : ` · ${trackCnt} 专题`
+    : '';
+   const hasDirectLlm = hasConfiguredDirectModel();
+   const items = [
+    {
+     value: 'chat',
+     icon: ICONS.modeChat,
+     label: '进入 AI 对话',
+     sub: '直接开始新对话或继续最近讨论',
+    },
+    {
+     value: 'goals',
+     icon: ICONS.modeTutor,
+     label: '制定或管理学习目标',
+     sub: '调整主攻方向、考试倒计时与每日时长',
+    },
+    {
+     value: 'home_layout',
+     icon: ICONS.pluginVault,
+     label: '自定义首页模块',
+     sub: '调整卡片显隐、顺序与布局预设',
+    },
+    {
+     value: 'calibrate',
+     icon: ICONS.sparkles,
+     label: 'AI 自适应校准习惯',
+     sub: '按近期表现与错题自动调整讲解节奏',
+    },
+    {
+     value: 'edu',
+     icon: ICONS.persona,
+     label: '学习背景与主攻方向',
+     sub: `${translateUiString(this.app.userEduLabel || '设置学习背景')}${tracksExtra}`,
+    },
+    {
+     value: 'rollover',
+     icon: ICONS.memory,
+     label: `每日切日时间 · 切日 ${rh}:00`,
+     sub: '设置每日换日时刻（0–12 点）与考前冲刺缓冲',
+    },
+   ];
+   if (container.querySelector('#btnServerCfg')) {
+    items.push({
+     value: 'server',
+     icon: ICONS.modelLocal,
+     label: !this.offline ? '本机服务与多端连接' : hasDirectLlm ? '手机直连已就绪' : '配置模型或连接电脑',
+     sub: '查看连接状态、切换后端地址或局域网同步',
+    });
+   }
+   if (cCnt > 0) {
+    items.push({
+     value: 'conflicts',
+     icon: ICONS.alert,
+     label: `待确认同步冲突 (${cCnt})`,
+     sub: '逐项确认跨设备冲突副本',
+    });
+   }
+   openPopover(
+    ev.currentTarget,
+    items,
+    '',
+    (val) => {
+     if (val === 'chat') container.querySelector('#btnSwitchToChat')?.click();
+     else if (val === 'goals') container.querySelector('#btnTopGoalPlanner')?.click();
+     else if (val === 'home_layout') {
+      if (typeof this.app?.openStudioOverlay === 'function') this.app.openStudioOverlay('set_home');
+      else this.app?.switchView?.('studio', 'set_home');
+     } else if (val === 'calibrate') this._openAiCalibrationModal(this.data?.adaptive || {}, refreshAll);
+     else if (val === 'edu') container.querySelector('#btnTopEduIdentity')?.click();
+     else if (val === 'rollover') container.querySelector('#btnSprintCfg')?.click();
+     else if (val === 'server') container.querySelector('#btnServerCfg')?.click();
+     else if (val === 'conflicts') container.querySelector('#btnDailyConflicts')?.click();
+    },
+    { headerTitle: '今日偏好与快捷操作', width: 288 }
+   );
+  });
+
   // 自适应起步卡片：点击直接按该学段推荐的切入模式开课
   container.querySelectorAll('[data-adaptive-starter]').forEach((btn) => {
    btn.onclick = async (e) => {
@@ -2432,31 +2626,12 @@ export class DailyHomeController {
    };
   });
 
-  // 一键习惯校准芯片：点击立即写入偏好、策略老虎机并刷新今日页
-  container.querySelectorAll('[data-cal-chip]').forEach((btn) => {
-   btn.onclick = async () => {
-    const kind = btn.dataset.calChip;
-    if (!kind) return;
-    btn.disabled = true;
-    try {
-     const res = await api.post('/api/learn/adapt/calibrate', { feedback_kind: kind, use_ai: false });
-     toast(res.summary || '已校准讲解习惯，下轮对话立即生效', '✓');
-     await refreshAll();
-    } catch (err) {
-     btn.disabled = false;
-     toast(err.message || '校准失败', '△');
-    }
-   };
+  // 一行轻巧入口直达「自定义知络 · 个性与讲解风格」
+  container.querySelector('#btnAdaptOpenCustomize')?.addEventListener('click', () => {
+   if (this.app.openStudioOverlay) this.app.openStudioOverlay('custom_style');
+   else this.app.switchView('studio', 'custom_style');
   });
 
-  // AI 自适应校准弹窗
-  container.querySelector('#btnDailyAiCalibrate')?.addEventListener('click', () => {
-   this._openAiCalibrationModal(this.data?.adaptive || {}, refreshAll);
-  });
-
-  container.querySelector('#btnDailyMobileSb')?.addEventListener('click', () => {
-   document.getElementById('sidebar')?.classList.toggle('mobile-open');
-  });
   container.querySelector('#btnDailyExpandSb')?.addEventListener('click', () => {
    document.getElementById('shell')?.classList.toggle('collapsed');
   });
@@ -2765,18 +2940,160 @@ export class DailyHomeController {
    }
   });
 
-  container.querySelector('#btnAiDiagnoseGaps')?.addEventListener('click', async () => {
-   toast('AI 正在梳理前置短板并补充学习路径节点…', '✓');
-   try {
-    const res = await api.post('/api/learn/ai-arrange', { kind: 'gaps' });
-    await refreshAll();
-    toast(res.advice || '已更新补短板学习路径', '✓', 4200);
-   } catch (e) {
-    toast(e.message || '梳理路径失败', '✕');
-   }
+  // 今日首页原地 Bento 积木网格编辑 / 设置直达 / 恢复默认布局
+  container.querySelector('#btnToggleDailyEditLayout')?.addEventListener('click', (ev) => {
+   ev.stopPropagation();
+   this.setEditLayoutMode(!this._editLayoutMode, container);
+  });
+  container.querySelector('#btnDailyBentoDone')?.addEventListener('click', () => {
+   this.setEditLayoutMode(false, container);
+  });
+  container.querySelector('#btnDailyEmptyStartEdit')?.addEventListener('click', () => {
+   this.setEditLayoutMode(true, container);
+  });
+  const resetBentoLayout = (ev) => {
+   ev?.stopPropagation?.();
+   this.app?.applyHomeLayout?.(cloneDefaultHomeLayout(), { persist: true });
+   toast('已恢复默认均衡拼图布局', '✓');
+  };
+  container.querySelector('#btnDailyBentoReset')?.addEventListener('click', resetBentoLayout);
+  container.querySelector('#btnDailyRestoreLayout')?.addEventListener('click', resetBentoLayout);
+  container.querySelectorAll('[data-open-home-layout]').forEach((btn) => {
+   btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    this._editLayoutMode = false;
+    this.app?.switchView?.('studio', { tab: 'prefs', focusSection: 'home-layout' }, ev);
+   });
   });
 
-  // 切换不同在学知识点的专属学习路径（带单调 _pathSwitchSeq 防并发乱序）
+  if (this._editLayoutMode) {
+   container.querySelectorAll('[data-bento-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+     const pid = btn.dataset.bentoPreset || 'balanced';
+     const found = HOME_LAYOUT_PRESETS.find((x) => x.id === pid);
+     this.app?.applyHomeLayout?.(getHomeLayoutPreset(pid), { persist: true });
+     toast(`已切换为「${found?.label || pid}」布局`, '✓', 1600);
+    });
+   });
+   container.querySelectorAll('[data-bento-size-id]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+     ev.stopPropagation();
+     const id = btn.dataset.bentoSizeId;
+     const sz = btn.dataset.bentoSize;
+     if (!id || !sz) return;
+     this.app?.applyHomeLayout?.(setHomeLayoutSize(this.app.homeLayout, id, sz), { persist: true });
+    });
+   });
+   container.querySelectorAll('[data-bento-move]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+     ev.stopPropagation();
+     const id = btn.dataset.bentoMove;
+     const dir = Number(btn.dataset.bentoDir || -1);
+     if (!id) return;
+     this.app?.applyHomeLayout?.(
+      moveHomeLayoutItemFlat(this.app.homeLayout, id, dir, { visibleOnly: true }),
+      { persist: true }
+     );
+    });
+   });
+   container.querySelectorAll('[data-bento-hide]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+     ev.stopPropagation();
+     const id = btn.dataset.bentoHide;
+     if (!id) return;
+     this.app?.applyHomeLayout?.(toggleHomeLayoutItem(this.app.homeLayout, id, false), { persist: true });
+    });
+   });
+   container.querySelectorAll('[data-bento-show]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+     ev.stopPropagation();
+     const id = btn.dataset.bentoShow;
+     if (!id) return;
+     this.app?.applyHomeLayout?.(
+      toggleHomeLayoutItem(this.app.homeLayout, id, true, { moveToEnd: true }),
+      { persist: true }
+     );
+    });
+   });
+
+   const tiles = container.querySelectorAll('.daily-bento-tile[draggable="true"]');
+   tiles.forEach((tile) => {
+    const tileId = tile.dataset.bentoId || '';
+    tile.addEventListener('dragstart', (ev) => {
+     if (ev.target && ev.target.closest?.('button')) {
+      ev.preventDefault();
+      return;
+     }
+     this._draggingBentoId = tileId;
+     if (ev.dataTransfer) {
+      ev.dataTransfer.effectAllowed = 'move';
+      ev.dataTransfer.setData('text/plain', tileId);
+     }
+     requestAnimationFrame(() => tile.classList.add('is-dragging'));
+    });
+    tile.addEventListener('dragover', (ev) => {
+     if (!this._draggingBentoId || this._draggingBentoId === tileId) return;
+     ev.preventDefault();
+     if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+     tile.classList.add('is-drop-target');
+    });
+    tile.addEventListener('dragleave', (ev) => {
+     if (ev.relatedTarget && tile.contains(ev.relatedTarget)) return;
+     tile.classList.remove('is-drop-target');
+    });
+    tile.addEventListener('drop', (ev) => {
+     ev.preventDefault();
+     tile.classList.remove('is-drop-target');
+     const srcId = this._draggingBentoId || ev.dataTransfer?.getData('text/plain') || '';
+     this._draggingBentoId = '';
+     if (!srcId || srcId === tileId) return;
+     this.app?.applyHomeLayout?.(reorderHomeLayoutItem(this.app.homeLayout, srcId, tileId), { persist: true });
+    });
+    tile.addEventListener('dragend', () => {
+     this._draggingBentoId = '';
+     container.querySelectorAll('.daily-bento-tile.is-dragging, .daily-bento-tile.is-drop-target').forEach((el) => {
+      el.classList.remove('is-dragging', 'is-drop-target');
+     });
+    });
+   });
+  }
+
+  // 今日复习护航卡一键直达动作（记忆卡 / 错题本 / 薄弱前置巩固 / 到期复盘笔记）
+  container.querySelectorAll('[data-rg-kind]').forEach((btn) => {
+   btn.addEventListener('click', async (ev) => {
+    ev.stopPropagation();
+    const kind = btn.dataset.rgKind || '';
+    const ref = btn.dataset.rgRef || '';
+    const title = btn.dataset.rgTitle || '';
+    if (kind === 'card') {
+     if (this.app?.learn) this.app.learn.tab = 'overview';
+     await this.app?.switchView?.('learn', null, ev);
+    } else if (kind === 'wrong') {
+     if (this.app?.learn) this.app.learn.tab = 'wrong';
+     await this.app?.switchView?.('learn', null, ev);
+    } else if (kind === 'note') {
+     if (ref) await this.app?.openNoteByPath?.(ref);
+     else await this.app?.switchView?.('notes', null, ev);
+    } else if (kind === 'prereq') {
+     const targetName = ref || title || '前置概念';
+     await this.chat?.startPrereqBoostSession?.({
+      missing: targetName,
+      currentTopic: this.data?.learningPaths?.active_path?.anchor?.name || '',
+      reason: '首页复习护航建议优先补稳该薄弱前置',
+      returnSid: this.chat?.activeSid || '',
+     });
+    }
+   });
+  });
+
+  // 聚焦窗口 ↔ 展开全部路径切换
+  container.querySelector('#btnToggleFullPath')?.addEventListener('click', (ev) => {
+   ev.stopPropagation();
+   this._expandFullPath = !this._expandFullPath;
+   this.renderInto(container);
+  });
+
+  // 切换不同在学知识点的合并学习路径（带单调 _pathSwitchSeq 防并发乱序）
   container.querySelectorAll('[data-select-path]').forEach((btn) => {
    btn.addEventListener('click', async (ev) => {
     ev.stopPropagation();
@@ -2784,8 +3101,13 @@ export class DailyHomeController {
     if (!cid || this.offline) return;
     const seq = (this._pathSwitchSeq = (this._pathSwitchSeq || 0) + 1);
     this._selectedPathId = cid;
+    this._expandFullPath = false;
     try {
-     const detail = await api.get(`/api/learn/learning-paths/${encodeURIComponent(cid)}`);
+     const tr = (this.data?.learningPaths?.tracks || []).find((x) => x.id === cid);
+     const incIds = Array.isArray(tr?.merged_ids) ? tr.merged_ids.filter(Boolean) : [];
+     const detail = incIds.length
+      ? await api.get(`/api/learn/learning-paths/${encodeURIComponent(cid)}?include=${encodeURIComponent(incIds.join(','))}`)
+      : await api.get(`/api/learn/learning-paths/${encodeURIComponent(cid)}`);
      if (seq !== this._pathSwitchSeq || !container.isConnected) return;
      if (this.data) {
       this.data.learningPaths = {
@@ -2810,28 +3132,30 @@ export class DailyHomeController {
    this.renderInto(container);
   });
 
-  // 按当前在学知识点或具体聊天内容定制原子学习路径（或拆细宽泛章节节点）
+  // 移除当前选中的学习路径（持久化隐藏，不删除笔记与知识图谱）
+  container.querySelector('#btnDismissCurPath')?.addEventListener('click', (ev) => {
+   ev.stopPropagation();
+   const lp = this.data?.learningPaths || {};
+   const cid = lp.active_id || lp.active_path?.anchor?.id || '';
+   if (!cid || this.offline) return;
+   const activeTr = (lp.tracks || []).find((tr) => tr.id === cid);
+   const label = activeTr?.label || lp.active_path?.anchor?.name || '此学习路径';
+   const incIds = Array.isArray(activeTr?.merged_ids) ? activeTr.merged_ids.filter(Boolean) : [];
+   this._confirmDismissLearningPath({ cid, label, incIds, container });
+  });
+
+  // 统一入口：结合当前在学与具体聊天内容定制、拆细或 AI 自动更新路径
   const openCustomize = (conceptId, topicName, mode = 'auto', sessionId = '') => {
    this._openCustomizePathModal({ conceptId, topicName, mode, sessionId, onSaved: refreshAll });
   };
-  container.querySelector('#btnDecomposeCurPath')?.addEventListener('click', (ev) => {
-   ev.stopPropagation();
-   const ap = this.data?.learningPaths?.active_path;
-   openCustomize(ap?.anchor?.id || '', ap?.anchor?.full_name || ap?.anchor?.name || '', 'decompose');
-  });
-  container.querySelector('#btnCustomizeFromChat')?.addEventListener('click', (ev) => {
-   ev.stopPropagation();
-   const lp = this.data?.learningPaths || {};
-   const activeTr = (lp.tracks || []).find((tr) => tr.id === lp.active_id);
-   const latestSid = activeTr?.session_id || lp.recent_sessions?.[0]?.id || '';
-   openCustomize('', '', 'auto', latestSid);
-  });
   container.querySelector('#btnCustomizeCurPath')?.addEventListener('click', (ev) => {
    ev.stopPropagation();
    const lp = this.data?.learningPaths || {};
    const ap = lp.active_path;
    const activeTr = (lp.tracks || []).find((tr) => tr.id === lp.active_id);
-   openCustomize(ap?.anchor?.id || '', ap?.anchor?.full_name || ap?.anchor?.name || '', 'auto', activeTr?.session_id || '');
+   const mode = ap?.anchor?.is_coarse ? 'decompose' : 'auto';
+   const sid = activeTr?.session_id || (!ap?.anchor?.id ? lp.recent_sessions?.[0]?.id || '' : '');
+   openCustomize(ap?.anchor?.id || '', ap?.anchor?.full_name || ap?.anchor?.name || '', mode, sid);
   });
   container.querySelectorAll('[data-customize-session]').forEach((btn) => {
    btn.addEventListener('click', (ev) => {
@@ -3099,10 +3423,15 @@ export class DailyHomeController {
     const origin = getOriginFromEvent(e);
     if (kind === 'prereq') {
      const concept = title.replace(/^前置补漏[：:\s]*/, '').trim() || '前置概念';
-     this.chat.createNewSession('tutor', `帮我用 5–10 分钟快速补齐前置基础「${concept}」，讲清核心定义和最易错条件，再出一道小题确认我过关。`, `补短板 · ${concept}`, origin, { topic: concept, reuseExisting: true });
+     this.chat.createNewSession('tutor', `帮我用 5–10 分钟快速补齐前置基础“${concept}”，讲清核心定义和最易错条件，再出一道小题确认我过关。`, `补短板 · ${concept}`, origin, { topic: concept, reuseExisting: true });
     } else if (kind === 'new') {
-     const concept = title.replace(/^(?:学习新概念：|起步导学：)/, '').trim() || '当前概念';
-     this.chat.createNewSession('tutor', `讲讲${concept}，从我已经掌握的前置概念出发。`, `学习 · ${concept}`, origin, { topic: concept, reuseExisting: true });
+     const isCons = /^复述与巩固[：:\s]/.test(title);
+     const concept = title.replace(/^(?:学习新概念：|复述与巩固：|起步导学：)/, '').trim() || '当前概念';
+     if (isCons) {
+      this.chat.createNewSession('feynman', `我想用费曼复述巩固“${concept}”，先由我用自己的话讲一遍，你再帮我找漏洞并出 1–2 道自测小题。`, `巩固 · ${concept}`, origin, { topic: concept, reuseExisting: true });
+     } else {
+      this.chat.createNewSession('tutor', `讲讲${concept}，从我已经掌握的前置概念出发。`, `学习 · ${concept}`, origin, { topic: concept, reuseExisting: true });
+     }
     } else if (kind === 'review') {
      if (this.data?.cards?.length && !this._insightsOpen) {
       this._insightsOpen = true;
@@ -3204,11 +3533,17 @@ export class DailyHomeController {
     this.chat.createNewSession('tutor', `请带我一步步分析并攻克这道错题：${stem}`, '错题带练', getOriginFromEvent(e));
    };
   });
+  container.querySelectorAll('[data-card-tutor]').forEach((btn) => {
+   btn.onclick = (e) => {
+    const front = (btn.dataset.cardFront || '').trim();
+    const back = (btn.dataset.cardBack || '').trim();
+    const brief = front.replace(/\s+/g, ' ').slice(0, 18) || '到期记忆卡';
+    const prompt = `这张记忆卡我还没完全吃透，请用追问和直观反例带我理顺：\n- 问题：${front}\n${back ? `- 参考要点：${back.slice(0, 260)}` : ''}`;
+    this.chat.createNewSession('tutor', prompt, `闪卡带练 · ${brief}`, getOriginFromEvent(e));
+   };
+  });
 
   container.querySelector('#btnDailyToGraph')?.addEventListener('click', (e) => {
-   this.app.switchView('graph', null, getOriginFromEvent(e));
-  });
-  container.querySelector('#btnHeroOpenGraph')?.addEventListener('click', (e) => {
    this.app.switchView('graph', null, getOriginFromEvent(e));
   });
   container.querySelectorAll('[data-path-concept], [data-gap-tutor]').forEach((el) => {
@@ -3348,7 +3683,7 @@ export class DailyHomeController {
        <div class="report-cal-trend-grid">
         <div>
          <div class="kw-mcal-mount is-modal-cal" data-mcal-mount="modal">
-          ${this._renderMonthCalendar(this._calMonthOffset || 0, new Date(), d.calMonth || null, this._calSelectedDate)}
+          ${this._renderMonthCalendar(this._calMonthOffset || 0, this._logicalTodayDate || new Date(), d.calMonth || null, this._calSelectedDate)}
          </div>
          <div id="modalCalLedgerMount" class="kw-cal-ledger-host">
           ${this._calSelectedDate && this._calDayCache[this._calSelectedDate] ? this._renderDayLedgerHTML(this._calDayCache[this._calSelectedDate]) : ''}
@@ -3386,7 +3721,7 @@ export class DailyHomeController {
         modalCalOff = v;
         this._calMonthOffset = v;
         container?.querySelectorAll('[data-mcal-mount="inline"]').forEach((el) => {
-         el.innerHTML = this._renderMonthCalendar(v, new Date(), null, this._calSelectedDate);
+         el.innerHTML = this._renderMonthCalendar(v, this._logicalTodayDate || new Date(), null, this._calSelectedDate);
         });
        },
        mRoot.querySelector('#modalCalLedgerMount')
@@ -3446,7 +3781,11 @@ export class DailyHomeController {
            .map(
             (b, idx) => `<div class="card" style="padding:12px 14px;display:flex;justify-content:space-between;align-items:center;gap:12px">
              <div>
-              <div style="font-weight:600;font-size:14.5px;${b.done ? 'text-decoration:line-through;color:var(--ink-3)' : ''}">${renderInlineMath(b.title)}</div>
+              <div style="font-weight:600;font-size:14.5px;${b.done ? 'text-decoration:line-through;color:var(--ink-3)' : ''}">${b.kind === 'prereq' ? '<span class="kw-meta-tag is-err" style="margin-right:5px">前置补漏</span>' : ''}${renderInlineMath(
+               b.kind === 'prereq'
+                ? String(b.title || '').replace(/^(?:前置补漏[：:\s]*)+/, '').trim() || b.title
+                : String(b.title || '').replace(/^(?:前置补漏[：:\s]*){2,}/, '前置补漏：')
+              )}</div>
               <div class="tiny" style="margin-top:4px;line-height:1.55">${renderInlineMath(b.detail || '')}</div>
              </div>
              <div style="display:flex;align-items:center;gap:8px;flex:none">
@@ -3617,6 +3956,11 @@ export class DailyHomeController {
        <span class="tiny">共 ${nodes.length} 步 · 点击图中或下方任意知识点即可进入 ${esc(tutorTitle)} 分步讲解</span>
        <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button type="button" class="btn sm" id="btnModalCustomizePath">定制此知识点路径</button>
+        ${
+         activePathDetail?.anchor?.id
+          ? `<button type="button" class="btn sm ghost" id="btnModalDismissPath">移除路径</button>`
+          : ''
+        }
         <button type="button" class="btn sm primary" id="btnModalAiPath">让 AI 诊断并补齐前置节点</button>
        </div>
       </div>
@@ -3635,7 +3979,7 @@ export class DailyHomeController {
             </div>`
            )
            .join('')
-         : `<div class="tiny">暂无路径节点，点击上方「定制此知识点路径」即可自由生成专属路径。</div>`
+         : `<div class="tiny">暂无路径节点，点击上方“定制此知识点路径”即可自由生成专属路径。</div>`
        }
       </div>
      </div>
@@ -3646,6 +3990,16 @@ export class DailyHomeController {
     `,
     onMount: (mRoot, close) => {
      mRoot.querySelector('#btnClosePathModal').onclick = close;
+     mRoot.querySelector('#btnModalDismissPath')?.addEventListener('click', () => {
+      const lp = this.data?.learningPaths || {};
+      const cid = lp.active_id || activePathDetail?.anchor?.id || '';
+      if (!cid) return;
+      const activeTr = (lp.tracks || []).find((tr) => tr.id === cid);
+      const label = activeTr?.label || activePathDetail?.anchor?.name || '此学习路径';
+      const incIds = Array.isArray(activeTr?.merged_ids) ? activeTr.merged_ids.filter(Boolean) : [];
+      close();
+      this._confirmDismissLearningPath({ cid, label, incIds, container });
+     });
      mRoot.querySelector('#btnModalCustomizePath')?.addEventListener('click', () => {
       close();
       this._openCustomizePathModal({
@@ -3661,9 +4015,17 @@ export class DailyHomeController {
       close();
       this.app.switchView('graph');
      };
-     mRoot.querySelector('#btnModalAiPath').onclick = () => {
+     mRoot.querySelector('#btnModalAiPath').onclick = async () => {
       close();
-      container.querySelector('#btnAiDiagnoseGaps')?.click();
+      toast('AI 正在结合近期聊天与薄弱点自动更新原子路径…', '✓');
+      try {
+       const res = await api.post('/api/learn/ai-arrange', { kind: 'gaps' });
+       await this.load(true);
+       this.renderInto(container);
+       toast(res.advice || '已结合近期聊天更新原子路径', '✓', 4200);
+      } catch (e) {
+       toast(e?.message || 'AI 更新路径失败', '✕');
+      }
      };
      mRoot.querySelectorAll('[data-modal-node-tutor]').forEach((b) => {
       b.onclick = () => {
@@ -3680,6 +4042,50 @@ export class DailyHomeController {
   this._openInsightDetailModal(d, openModalFlip);
  }
 
+ _confirmDismissLearningPath({ cid, label, incIds = [], container }) {
+  openModal({
+   title: '移除学习路径',
+   width: 440,
+   bodyHTML: `<div style="display:grid;gap:8px;line-height:1.6">
+    <div>确定要从今日学习路径中移除“<b>${esc(label)}</b>”吗？</div>
+    <div class="tiny">移除后该路径将不再反复出现在今日总览中；你已保存的笔记与知识图谱节点不会被删除，之后随时可以通过“定制或按聊更新”重新加入。</div>
+   </div>`,
+   footHTML: `
+    <button type="button" class="btn" id="btnCancelDismissPath">取消</button>
+    <button type="button" class="btn primary" id="btnConfirmDismissPath">确认移除</button>
+   `,
+   onMount: (mRoot, close) => {
+    mRoot.querySelector('#btnCancelDismissPath').onclick = close;
+    mRoot.querySelector('#btnConfirmDismissPath').onclick = async () => {
+     const btn = mRoot.querySelector('#btnConfirmDismissPath');
+     if (btn) btn.disabled = true;
+     try {
+      const qs = incIds.length ? `?include=${encodeURIComponent(incIds.join(','))}` : '';
+      const res = await api.del(`/api/learn/learning-paths/${encodeURIComponent(cid)}${qs}`);
+      if (this.data && res && Array.isArray(res.tracks)) {
+       this.data.learningPaths = {
+        tracks: res.tracks,
+        total_tracks: res.total_tracks ?? res.tracks.length,
+        recent_sessions: res.recent_sessions || this.data.learningPaths?.recent_sessions || [],
+        active_id: res.active_id || '',
+        active_path: res.active_path || null,
+       };
+       this._selectedPathId = res.active_id || '';
+       this.data.pathConcepts = res.active_path?.nodes || [];
+       if (res.active_path?.diagnostics) this.data.prereqDiag = res.active_path.diagnostics;
+      }
+      close();
+      this.renderInto(container);
+      toast(`已移除学习路径“${label}”`, '✓');
+     } catch (e) {
+      if (btn) btn.disabled = false;
+      toast(e?.message || '移除学习路径失败', '✕');
+     }
+    };
+   },
+  });
+ }
+
  _openCustomizePathModal({ conceptId = '', topicName = '', mode = 'auto', sessionId = '', onSaved = null } = {}) {
   const recentSessions = Array.isArray(this.data?.learningPaths?.recent_sessions)
    ? this.data.learningPaths.recent_sessions
@@ -3688,7 +4094,9 @@ export class DailyHomeController {
   let resolvedSubject = '';
   let activeMode = mode === 'decompose' ? 'decompose' : mode === 'prereq' ? 'prereq' : 'auto';
   let activeSessionId = String(sessionId || '');
-  let topicAutoFilled = !String(topicName || '').trim();
+  const initialTopicNorm = String(topicName || '').trim().toLowerCase();
+  let boundConceptId = String(conceptId || '').trim();
+  let topicAutoFilled = !initialTopicNorm;
   let canReplaceCoarse = false;
   let replaceCoarse = true;
   openModal({
@@ -3747,6 +4155,7 @@ export class DailyHomeController {
     </div>
    `,
    footHTML: `
+    <button type="button" class="btn ghost" id="btnCustAiGapSync" style="margin-right:auto" title="直接让 AI 结合最近聊天内容与错题自动补齐/更新原子路径">AI 按近期对话自动更新</button>
     <button type="button" class="btn" id="btnCustPathCancel">取消</button>
     <button type="button" class="btn primary" id="btnCustPathSave">确认保存路径</button>
    `,
@@ -3761,8 +4170,27 @@ export class DailyHomeController {
     const replaceChk = mRoot.querySelector('#kwCustReplaceCoarseChk');
     const hintEl = mRoot.querySelector('#kwCustPathHint');
 
+    const unbindOldFocusConcept = () => {
+     if (!boundConceptId) return;
+     boundConceptId = '';
+     canReplaceCoarse = false;
+     replaceCoarse = false;
+     resolvedSubject = '';
+     syncModeUi();
+    };
+    const resolveEffectiveConceptId = (curTopic) => {
+     if (!boundConceptId) return '';
+     const normCur = String(curTopic || '').trim().toLowerCase();
+     if (normCur && normCur !== initialTopicNorm) return '';
+     return boundConceptId;
+    };
+
     topicInp?.addEventListener('input', () => {
-     topicAutoFilled = !String(topicInp.value || '').trim();
+     const curVal = String(topicInp.value || '').trim();
+     topicAutoFilled = !curVal;
+     if (boundConceptId && curVal.toLowerCase() !== initialTopicNorm) {
+      unbindOldFocusConcept();
+     }
     });
 
     const syncModeUi = () => {
@@ -3775,7 +4203,7 @@ export class DailyHomeController {
     const renderSteps = () => {
      syncModeUi();
      if (!draftSteps.length) {
-      stepsBox.innerHTML = `<div class="tiny" style="padding:10px;border:1px dashed var(--line);border-radius:var(--radius-sm)">点击「生成原子路径预览」或手动追加具体小知识点。</div>`;
+      stepsBox.innerHTML = `<div class="tiny" style="padding:10px;border:1px dashed var(--line);border-radius:var(--radius-sm)">点击“生成原子路径预览”或手动追加具体小知识点。</div>`;
       return;
      }
      stepsBox.innerHTML = draftSteps
@@ -3838,8 +4266,9 @@ export class DailyHomeController {
      }
      stepsBox.innerHTML = `<div class="tiny" style="padding:10px">正在结合具体聊天记录、在学笔记与已有原子 #Tag 提炼路径…</div>`;
      try {
+      const effectiveConceptId = resolveEffectiveConceptId(tVal);
       const res = await api.post('/api/learn/learning-paths/customize', {
-       concept_id: conceptId || undefined,
+       concept_id: effectiveConceptId || undefined,
        session_id: activeSessionId || undefined,
        topic: tVal,
        goal_note: String(noteInp.value || '').trim(),
@@ -3876,7 +4305,10 @@ export class DailyHomeController {
 
     sessionSel?.addEventListener('change', () => {
      activeSessionId = String(sessionSel.value || '');
-     if (activeSessionId && topicAutoFilled) topicInp.value = '';
+     if (activeSessionId) {
+      unbindOldFocusConcept();
+      if (topicAutoFilled) topicInp.value = '';
+     }
      if (activeSessionId || String(topicInp.value || '').trim()) runPreview();
     });
     modeSeg?.querySelectorAll('[data-cust-mode]').forEach((b) => {
@@ -3902,6 +4334,22 @@ export class DailyHomeController {
      newStepInp.value = '';
      renderSteps();
     };
+    mRoot.querySelector('#btnCustAiGapSync')?.addEventListener('click', async (ev) => {
+     const b = ev.currentTarget;
+     b.disabled = true;
+     b.textContent = 'AI 更新中…';
+     try {
+      const focusTopic = String(topicInp.value || '').trim();
+      const res = await api.post('/api/learn/ai-arrange', { kind: 'gaps', focus: focusTopic });
+      close();
+      toast(res.advice || '已结合近期聊天内容自动更新路径', '✓', 4200);
+      if (onSaved) await onSaved();
+     } catch (e) {
+      b.disabled = false;
+      b.textContent = 'AI 按近期对话自动更新';
+      toast(e?.message || 'AI 更新失败', '✕');
+     }
+    });
     mRoot.querySelector('#btnCustPathCancel').onclick = close;
     mRoot.querySelector('#btnCustPathSave').onclick = async () => {
      const cleanSteps = draftSteps.filter((s) => String(s?.name || '').trim());
@@ -3911,23 +4359,32 @@ export class DailyHomeController {
       return;
      }
      try {
+      const effectiveConceptId = resolveEffectiveConceptId(tVal);
       const res = await api.post('/api/learn/learning-paths/customize', {
-       concept_id: conceptId || undefined,
+       concept_id: effectiveConceptId || undefined,
        session_id: activeSessionId || undefined,
        topic: tVal,
        goal_note: String(noteInp.value || '').trim(),
        mode: activeMode,
-       replace_coarse: replaceCoarse,
+       replace_coarse: Boolean(effectiveConceptId && replaceCoarse),
        preview_only: false,
        approved_steps: cleanSteps.length ? cleanSteps : undefined,
       });
       if (res?.anchor_id) this._selectedPathId = res.anchor_id;
       close();
       const savedTopic = res?.topic || tVal;
+      const savedCount =
+       res?.saved_steps_count ??
+       res?.steps_saved ??
+       (Array.isArray(res?.path) && res.path.length ? res.path.length : cleanSteps.length);
+      const detailParts = [];
+      if (Number(res?.created_count || 0) > 0) detailParts.push(`新增 ${Number(res.created_count)}`);
+      if (Number(res?.reused_count || 0) > 0) detailParts.push(`复用 ${Number(res.reused_count)}`);
+      const detailSuffix = detailParts.length ? ` · ${detailParts.join('、')}` : '';
       toast(
        res?.replaced_coarse_id
-        ? `已将「${savedTopic}」拆细为 ${res?.path?.length || cleanSteps.length} 个原子知识点并替换旧占位`
-        : `已保存「${savedTopic}」原子学习路径（${res?.path?.length || cleanSteps.length} 步）`,
+        ? `已将“${savedTopic}”拆细为 ${savedCount} 个原子知识点并替换旧占位${detailSuffix}`
+        : `已保存“${savedTopic}”原子学习路径（${savedCount} 步${detailSuffix}）`,
        '✓'
       );
       if (onSaved) await onSaved();

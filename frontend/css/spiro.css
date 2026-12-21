@@ -15,18 +15,26 @@
   transition: opacity 0.25s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.spiro-float-root.is-hidden {
+.spiro-float-root.is-hidden,
+.spiro-float-root.is-dimmed,
+.spiro-corner-trigger.is-hidden,
+#kwSpiroSwitchDock.is-hidden {
   display: none;
   opacity: 0;
   visibility: hidden;
+  pointer-events: none;
 }
 
 .spiro-float-root.is-hidden,
+.spiro-float-root.is-dimmed,
 .spiro-float-root.is-hidden .spiro-core-hit,
 .spiro-float-root.is-hidden .spiro-dial-item,
 .spiro-float-root.is-hidden .spiro-dismiss-layer,
-.spiro-float-root.is-hidden * {
+.spiro-float-root.is-hidden *,
+.spiro-float-root.is-dimmed *,
+#kwSpiroSwitchDock.is-hidden * {
   pointer-events: none;
+  visibility: hidden;
 }
 
 .spiro-float-root.is-typing-tuck:not([data-spiro-state="expanded"]):not([data-spiro-state="unfolding"]) {
@@ -113,8 +121,10 @@
   cursor: grabbing;
 }
 
-.spiro-core-hit:hover {
-  transform: translate(-50%, -50%) scale(1.07);
+@media (hover: hover) and (pointer: fine) {
+  .spiro-core-hit:hover {
+    transform: translate(-50%, -50%) scale(1.07);
+  }
 }
 
 /* 功能球内容（仅手机端显示）：外圈今日进度细环 + 中心当前页符号 / 展开时变为关闭符号 */
@@ -233,10 +243,12 @@
     background-color var(--dur-micro, 120ms) ease;
 }
 
-/* 悬停只换颜色，不移动按钮本身 */
-.spiro-dial-item:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+/* 悬停只换颜色，不移动按钮本身（仅精细指针设备，防止触屏粘连） */
+@media (hover: hover) and (pointer: fine) {
+  .spiro-dial-item:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
 }
 
 .spiro-dial-item.active {
@@ -305,10 +317,12 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
   box-shadow: var(--shadow-sm);
   transition: border-color 0.18s ease, color 0.18s ease, transform 0.14s ease;
 }
-.spiro-reopen-dot:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-  transform: scale(1.06);
+@media (hover: hover) and (pointer: fine) {
+  .spiro-reopen-dot:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    transform: scale(1.06);
+  }
 }
 .spiro-reopen-ico {
   display: inline-grid;
@@ -554,6 +568,7 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
   body:has(#view-chat.active #homeChatLayer.active .inspector.open.is-mobile-sheet:not(.is-collapsed-bar)) .spiro-float-root,
   body:has(#view-chat.active #homeChatLayer.active .inspector.open.is-mobile-sheet:not(.is-collapsed-bar)) .spiro-switch-dock {
     opacity: 0;
+    visibility: hidden;
     pointer-events: none;
   }
 }

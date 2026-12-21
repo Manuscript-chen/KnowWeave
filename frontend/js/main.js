@@ -1,8 +1,12 @@
 /* 知络 KnowWeave · 主入口控制器：视图路由（几何伸缩形变转场）、主题圆反演切换、全局命令面板与快捷键 */
-import { api, apiUrl, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { api, apiUrl, cacheSet, isMobileUnconfigured, isNativeMobileShell, mergeUserPreferencesLww } from './api.js?v=84';
 import { applyStaticI18n, getUiLang, normalizeUiLang, setUiLang, t, translateUiString } from './i18n.js?v=84';
 import { nativeStorageGet, nativeStorageSet, hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
-import { UI_SKINS, MATH_META, renderAvatarEmblemHTML, symToIconHTML, esc, toast, pickContrastInkForHex, openPopover, closePopover, openModal, openServerConfigModal, pushOverlayLayer, closeAllModals, closeTopOverlay } from './ui.js?v=84';
+import { UI_SKINS, MATH_META, renderAvatarEmblemHTML, symToIconHTML, esc, toast, flashButtonConfirm, initSmartTruncTooltips, initGlobalEdgeFades, pickContrastInkForHex, openPopover, closePopover, openModal, openServerConfigModal, pushOverlayLayer, closeAllModals, closeTopOverlay, dismissBootVeil } from './ui.js?v=84';
+import { initMotionSystem, isReducedMotion, overlayExitMs, scaledMs } from './motion.js?v=84';
+import { readableAccentColor } from './oklch.js?v=84';
+import { getRecentItems, matchCommandQuery, openShortcutsModal, pruneRecentNoteItems, recordRecentItem, renderKbdHTML } from './shortcuts.js?v=84';
+import { scheduleStartupUpdateCheck } from './updater.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import {
  autoDiscoverAndSyncLan,
@@ -39,21 +43,30 @@ import { StudioController } from './studio_view.js?v=84';
 import { runMorphTransition, getOriginFromEvent } from './transitions.js?v=84';
 import { FloatingSpiroWidget } from './spiro_floating.js?v=84';
 import { openOnboardingModal, openGoalPlannerModal, syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
+import { normalizeHomeLayout } from './home_layout.js?v=84';
+
+const VALID_READING_FONTS = new Set(['sans', 'serif', 'fangsong', 'kaiti', 'rounded', 'mono', 'system']);
 
 class KnowWeaveApp {
  constructor() {
   this.currentView = 'chat';
   this._viewLru = ['chat'];
   this.themePreference = 'light';
+  this.homeLayout = normalizeHomeLayout(null);
   this.interactionPrefs = {
    send_on_enter: true,
    slash_autocomplete: true,
    auto_open_inspector: true,
    confirm_note_write: true,
    sound_cue: false,
+   anim_view_morph: true,
+   anim_sidebar_slide: true,
+   anim_ui_expressive: true,
+   floating_ball: false,
   };
   this.shader = new MathematicalShaderCanvas(document.getElementById('shaderBg'));
   this.chat = new ChatController(this);
+  this.daily = this.chat.daily;
   this.notes = new NotesController(this);
   this.graph = new GraphController(this);
   this.learn = new LearnController(this);
@@ -71,12 +84,21 @@ class KnowWeaveApp {
   };
  }
 
+ async refreshDaily(force = true) {
+  return this.daily?.load?.(force);
+ }
+
  async boot() {
+  initMotionSystem();
+  initSmartTruncTooltips();
+  initGlobalEdgeFades();
   const bootState = initBootGuard();
   setUiLang(getUiLang());
   applyStaticI18n(document);
   if (window.innerWidth <= 860) {
    document.getElementById('shell')?.classList.remove('collapsed');
+   document.documentElement.dataset.bgMotion = '0';
+   document.documentElement.dataset.uiMotion = isSafeModeActive() ? '0' : '1';
    document.documentElement.dataset.motion = '0';
   }
   const safeSyncPromise = bootState.safeMode
@@ -114,17 +136,7 @@ class KnowWeaveApp {
      const srvTs = Number(srvPrefs?.appearance_updated_at || 0);
      // 保护手机端本地已修改的主题色与外观，本地更新不旧于服务端时优先保留并反向同步（服务端触发重置后强制采用服务端默认）
      const keepLocalAppear = Boolean(!didServerReset && prefs?.appearance && localAppearTs > 0 && localAppearTs >= srvTs);
-     const mergedPrefs = keepLocalAppear
-      ? {
-         ...srvPrefs,
-         appearance: { ...(srvPrefs.appearance || {}), ...(prefs.appearance || {}) },
-         interaction: { ...(srvPrefs.interaction || {}), ...(prefs.interaction || {}) },
-         appearance_updated_at: localAppearTs,
-        }
-      : {
-         ...srvPrefs,
-         appearance_updated_at: srvTs || localAppearTs || Date.now(),
-        };
+     const mergedPrefs = mergeUserPreferencesLww(prefs, srvPrefs, { forceRemote: didServerReset });
      prefs = mergedPrefs;
      nativeStorageSet('kw_local_prefs_v1', JSON.stringify(mergedPrefs));
      cacheSet('/api/system/preferences', mergedPrefs);
@@ -145,35 +157,11 @@ class KnowWeaveApp {
    try {
     const syncedPrefs = await api.get('/api/system/preferences');
     if (syncedPrefs && typeof syncedPrefs === 'object') {
-     const locProfTs = Number(prefs?.profile_updated_at || 0);
-     const synProfTs = Number(syncedPrefs?.profile_updated_at || 0);
-     const locHasIdentity = Boolean(prefs?.profile?.major || prefs?.profile?.stage || prefs?.profile?.display_name);
-     const synHasIdentity = Boolean(syncedPrefs?.profile?.major || syncedPrefs?.profile?.stage || syncedPrefs?.profile?.display_name);
-     const synApTs = Number(syncedPrefs?.appearance_updated_at || 0);
-     if (!prefs || (!locHasIdentity && synHasIdentity) || synProfTs > locProfTs || synApTs > localAppearTs) {
-      const mergedOffline = {
-       ...(prefs || {}),
-       ...syncedPrefs,
-       profile:
-        locHasIdentity && locProfTs > synProfTs
-         ? { ...(syncedPrefs.profile || {}), ...(prefs?.profile || {}) }
-         : { ...(prefs?.profile || {}), ...(syncedPrefs.profile || {}) },
-       appearance:
-        localAppearTs > synApTs && prefs?.appearance
-         ? { ...(syncedPrefs.appearance || {}), ...(prefs.appearance || {}) }
-         : { ...(prefs?.appearance || {}), ...(syncedPrefs.appearance || {}) },
-       interaction:
-        localAppearTs > synApTs && prefs?.interaction
-         ? { ...(syncedPrefs.interaction || {}), ...(prefs.interaction || {}) }
-         : { ...(prefs?.interaction || {}), ...(syncedPrefs.interaction || {}) },
-       profile_updated_at: Math.max(locProfTs, synProfTs) || Date.now(),
-       appearance_updated_at: Math.max(localAppearTs, synApTs) || Date.now(),
-      };
-      prefs = mergedOffline;
-      nativeStorageSet('kw_local_prefs_v1', JSON.stringify(mergedOffline));
-      cacheSet('/api/system/preferences', mergedOffline);
-      this.applyUserPreferences(mergedOffline, { persist: false });
-     }
+     const mergedOffline = mergeUserPreferencesLww(prefs, syncedPrefs);
+     prefs = mergedOffline;
+     nativeStorageSet('kw_local_prefs_v1', JSON.stringify(mergedOffline));
+     cacheSet('/api/system/preferences', mergedOffline);
+     this.applyUserPreferences(mergedOffline, { persist: false });
     }
    } catch {}
   }
@@ -192,10 +180,13 @@ class KnowWeaveApp {
    const explicitGs = localStorage.getItem('kw_guide_style_explicit_v2');
    const initGs = explicitGs || 'circle';
    this.spiroWidget.setGuideStyle(initGs);
+   this.spiroWidget.setFloatingBallPref(Boolean(this.interactionPrefs?.floating_ball));
   } catch (err) {
    console.warn('spiroWidget init skipped', err);
   }
   this.syncNavShape();
+  this._refreshNavDueBadge?.();
+  window.addEventListener('kw:learning-updated', () => this._refreshNavDueBadge?.());
   mountSafeModeBanner(this);
   requestPersistentStorageAndWarn(this).catch(() => {});
 
@@ -207,8 +198,9 @@ class KnowWeaveApp {
      if (!this.shader._configured) {
       const apInit = prefs?.appearance || {};
       const motifInit = apInit.canvas_motif || 'inversion_grid';
-      const effMotionInit = this._resolveEffectiveMotion(apInit, (window.innerWidth || 1280) <= 860);
-      document.documentElement.dataset.motion = String(effMotionInit);
+      const isMobShader = (window.innerWidth || 1280) <= 860;
+      const effMotionInit = this._resolveEffectiveMotion(apInit, isMobShader);
+      this._applyMotionDatasets(motifInit, effMotionInit, isMobShader);
       this.shader.configure({
        motif: motifInit,
        motion: effMotionInit,
@@ -218,16 +210,21 @@ class KnowWeaveApp {
     })
     .catch(() => {});
   } else {
-   document.documentElement.dataset.motion = '0';
+   this._applyMotionDatasets('none', 0, (window.innerWidth || 1280) <= 860);
    this.shader.configure({ motif: 'none', motion: 0 });
   }
 
   window.addEventListener('kw:conflicts-changed', () => {
    this.chat?.syncConflictBadge?.();
+   this._syncTopStatusIndicator?.();
+  });
+  window.addEventListener('kw:notes-changed', () => {
+   this._cmdNotesCache = null;
   });
   if (getPendingSyncConflicts().length > 0) {
    this.chat?.syncConflictBadge?.();
   }
+  this._syncTopStatusIndicator?.();
 
   // 监听局域网或账号/云端同步完成事件，实时刷新学段专业设置、对话列表与内容、学习计划与知识图谱
   window.addEventListener('kw:bundle-synced', async (ev) => {
@@ -239,13 +236,7 @@ class KnowWeaveApp {
       const raw = nativeStorageGet('kw_local_prefs_v1');
       if (raw) curLocal = JSON.parse(raw) || {};
      } catch {}
-     const mergedLive = {
-      ...curLocal,
-      ...incomingPrefs,
-      profile: { ...(curLocal.profile || {}), ...(incomingPrefs.profile || {}) },
-      appearance: { ...(curLocal.appearance || {}), ...(incomingPrefs.appearance || {}) },
-      interaction: { ...(curLocal.interaction || {}), ...(incomingPrefs.interaction || {}) },
-     };
+     const mergedLive = mergeUserPreferencesLww(curLocal, incomingPrefs);
      nativeStorageSet('kw_local_prefs_v1', JSON.stringify(mergedLive));
      cacheSet('/api/system/preferences', mergedLive);
      this.applyUserPreferences(mergedLive, { persist: false });
@@ -262,7 +253,7 @@ class KnowWeaveApp {
    await Promise.allSettled([
     this.chat.refreshMeta(),
     this.chat.refreshSessions(),
-    this.chat.daily.load(true),
+    this.refreshDaily(true),
    ]);
    if (this.chat?.activeSid) {
     await this.chat.ensureLoaded(this.chat.activeSid, { force: true }).catch(() => {});
@@ -320,15 +311,18 @@ class KnowWeaveApp {
   }
 
   this.syncHostChrome();
+  this._initDesktopTitleBar();
+  dismissBootVeil();
   // 交互就绪握手完成：清除 bootPending（若处于安全模式则保留 safeMode 直到用户显式恢复）
   markBootReady();
   scheduleBootStabilityClear(4000);
+  scheduleStartupUpdateCheck();
 
   if (prefs && prefs.profile && prefs.profile.onboarded === false) {
    openOnboardingModal(this, async () => {
     await this.chat.refreshMeta().catch(() => {});
     await this.chat.refreshSessions().catch(() => {});
-    await this.chat.daily.load(true);
+    await this.refreshDaily(true);
     this.chat.render();
    });
   }
@@ -394,26 +388,40 @@ class KnowWeaveApp {
   return {};
  }
 
- _queuePreferencesSave(nextPrefs, { delayMs = 240 } = {}) {
-  nativeStorageSet('kw_local_prefs_v1', JSON.stringify(nextPrefs));
-  cacheSet('/api/system/preferences', nextPrefs);
+ _queuePreferencesSave(nextLocalPrefs, serverPatch = null, { delayMs = 240 } = {}) {
+  nativeStorageSet('kw_local_prefs_v1', JSON.stringify(nextLocalPrefs));
+  cacheSet('/api/system/preferences', nextLocalPrefs);
+  this.userPrefs = nextLocalPrefs;
+  const patchBody = serverPatch && typeof serverPatch === 'object' ? serverPatch : {};
   if (!isMobileUnconfigured()) {
-   this._pendingAppearancePrefs = nextPrefs;
+   const prevPending = this._pendingAppearancePrefs && typeof this._pendingAppearancePrefs === 'object' ? this._pendingAppearancePrefs : {};
+   const mergedPending = { ...prevPending, ...patchBody };
+   // 增量补丁通道绝不向服务端回写 profile，彻底杜绝换皮肤/改交互覆盖个人档案
+   delete mergedPending.profile;
+   this._pendingAppearancePrefs = mergedPending;
    clearTimeout(this._saveApTimer);
-   this._saveApTimer = setTimeout(() => {
+   const dispatchPut = () => {
     const payload = this._pendingAppearancePrefs;
-    this._pendingAppearancePrefs = null;
-    if (payload) {
-     api.put('/api/system/preferences', payload).catch(() => {});
-    }
-   }, delayMs);
+    if (!payload || !Object.keys(payload).length) return;
+    api.put('/api/system/preferences', payload)
+     .then(() => {
+      if (this._pendingAppearancePrefs === payload) this._pendingAppearancePrefs = null;
+     })
+     .catch(() => {});
+   };
+   if (delayMs <= 0) {
+    dispatchPut();
+   } else {
+    this._saveApTimer = setTimeout(dispatchPut, delayMs);
+   }
   } else {
    saveLocalUserPreferencesForSync({
-    appearance: nextPrefs.appearance,
-    interaction: nextPrefs.interaction,
+    ...(patchBody.appearance ? { appearance: patchBody.appearance } : {}),
+    ...(patchBody.interaction ? { interaction: patchBody.interaction } : {}),
+    ...(patchBody.teaching_style ? { teaching_style: patchBody.teaching_style } : {}),
    }).catch(() => {});
   }
-  return nextPrefs;
+  return nextLocalPrefs;
  }
 
  persistAppearancePatch(patch = {}, { delayMs = 240 } = {}) {
@@ -426,13 +434,17 @@ class KnowWeaveApp {
    ...(cur.appearance || {}),
    ...patch,
   };
-  const nextPrefs = {
+  const updatedAt = Date.now();
+  const nextLocalPrefs = {
    ...cur,
    appearance: nextAppearance,
-   interaction: { ...this.interactionPrefs, ...(cur.interaction || {}) },
-   appearance_updated_at: Date.now(),
+   appearance_updated_at: updatedAt,
   };
-  return this._queuePreferencesSave(nextPrefs, { delayMs });
+  const serverPatch = {
+   appearance: nextAppearance,
+   appearance_updated_at: updatedAt,
+  };
+  return this._queuePreferencesSave(nextLocalPrefs, serverPatch, { delayMs });
  }
 
  persistInteractionPatch(patch = {}, { delayMs = 150 } = {}) {
@@ -443,13 +455,54 @@ class KnowWeaveApp {
    ...patch,
   };
   this.applyInteractionPreferences(nextInteraction);
-  const nextPrefs = {
+  const nextLocalPrefs = {
    ...cur,
-   appearance: { ...(cur.appearance || {}) },
    interaction: nextInteraction,
-   appearance_updated_at: Date.now(),
   };
-  return this._queuePreferencesSave(nextPrefs, { delayMs });
+  const serverPatch = {
+   interaction: nextInteraction,
+  };
+  return this._queuePreferencesSave(nextLocalPrefs, serverPatch, { delayMs });
+ }
+
+ normalizeTeachingStylePrefs(raw = {}) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const validBase = ['guided', 'direct', 'rigorous', 'encouraging'];
+  const validTier = ['less', 'default', 'more'];
+  const validDensity = ['minimal', 'auto', 'rich'];
+  const visTier = validTier.includes(r.visual_examples) ? r.visual_examples : 'default';
+  const inferredDensity = visTier === 'less' ? 'minimal' : visTier === 'more' ? 'rich' : 'auto';
+  return {
+   base_style: validBase.includes(r.base_style) ? r.base_style : 'guided',
+   warmth: validTier.includes(r.warmth) ? r.warmth : 'default',
+   guidance: validTier.includes(r.guidance) ? r.guidance : 'default',
+   structure: validTier.includes(r.structure) ? r.structure : 'default',
+   visual_examples: visTier,
+   visual_density: validDensity.includes(r.visual_density) ? r.visual_density : inferredDensity,
+   stepboard_enabled: r.stepboard_enabled !== false,
+   figure_cards_enabled: r.figure_cards_enabled !== false,
+   custom_instructions: String(r.custom_instructions || '').trim().slice(0, 4000),
+   reference_saved_memories: r.reference_saved_memories !== false,
+   reference_chat_history: r.reference_chat_history !== false,
+  };
+ }
+
+ persistTeachingStylePatch(patch = {}, { delayMs = 240 } = {}) {
+  const cur = this._readLocalPrefsObject();
+  const nextStyle = this.normalizeTeachingStylePrefs({
+   ...(this.teachingStylePrefs || {}),
+   ...(cur.teaching_style || {}),
+   ...patch,
+  });
+  this.teachingStylePrefs = nextStyle;
+  const nextLocalPrefs = {
+   ...cur,
+   teaching_style: nextStyle,
+  };
+  const serverPatch = {
+   teaching_style: nextStyle,
+  };
+  return this._queuePreferencesSave(nextLocalPrefs, serverPatch, { delayMs });
  }
 
  applyInteractionPreferences(inter = {}) {
@@ -459,6 +512,10 @@ class KnowWeaveApp {
    auto_open_inspector: inter.auto_open_inspector !== false,
    confirm_note_write: inter.confirm_note_write !== false,
    sound_cue: Boolean(inter.sound_cue),
+   anim_view_morph: inter.anim_view_morph !== false,
+   anim_sidebar_slide: inter.anim_sidebar_slide !== false,
+   anim_ui_expressive: inter.anim_ui_expressive !== false,
+   floating_ball: Boolean(inter.floating_ball),
   };
   this.interactionPrefs = next;
   const root = document.documentElement;
@@ -466,6 +523,11 @@ class KnowWeaveApp {
   root.dataset.slashAutocomplete = next.slash_autocomplete ? '1' : '0';
   root.dataset.autoOpenInspector = next.auto_open_inspector ? '1' : '0';
   root.dataset.soundCue = next.sound_cue ? '1' : '0';
+  root.dataset.animViewMorph = next.anim_view_morph ? '1' : '0';
+  root.dataset.animSidebar = next.anim_sidebar_slide ? '1' : '0';
+  root.dataset.animExpressive = next.anim_ui_expressive ? '1' : '0';
+  root.dataset.floatingBall = next.floating_ball ? '1' : '0';
+  this.spiroWidget?.setFloatingBallPref?.(Boolean(next.floating_ball));
   this.chat?.onInteractionPrefsChanged?.(next);
   return next;
  }
@@ -476,6 +538,7 @@ class KnowWeaveApp {
   const root = document.documentElement;
   root.style.setProperty('--font-size-body', `${n}px`);
   root.style.setProperty('--fs-base', `${n}px`);
+  root.style.setProperty('--font-scale', (n / 15).toFixed(4));
   root.dataset.fontSize = String(n);
   if (persist) {
    this.persistAppearancePatch({ font_size: n });
@@ -503,6 +566,38 @@ class KnowWeaveApp {
    this.persistAppearancePatch({ density: valid });
   }
   return valid;
+ }
+
+ applyHomeLayout(nextLayout, { persist = true } = {}) {
+  const normalized = normalizeHomeLayout(nextLayout);
+  this.homeLayout = normalized;
+  if (persist) {
+   this.persistAppearancePatch({ home_layout: normalized }, { delayMs: 0 });
+  }
+  window.dispatchEvent(new CustomEvent('kw:home-layout-changed', { detail: normalized }));
+  return normalized;
+ }
+
+ async openDailyLayoutEditor(originEvOrEl = null) {
+  if (this.daily) this.daily._editLayoutMode = true;
+  await this.switchView('chat', { homeMode: 'daily' }, originEvOrEl, { fast: true });
+  const dailyEl = document.getElementById('homeDailyLayer');
+  if (this.daily && dailyEl?.isConnected) {
+   if (!this.daily.data) await this.daily.load(true).catch(() => {});
+   this.daily.setEditLayoutMode?.(true, dailyEl);
+  }
+ }
+
+ _applyMotionDatasets(motif, effBgMotion, isMob) {
+  const root = document.documentElement;
+  const safe = isSafeModeActive();
+  const cleanMotif = motif || 'inversion_grid';
+  const cleanBg = safe ? 0 : Math.max(0, Math.min(3, Number(effBgMotion) || 0));
+  root.dataset.bgMotif = cleanMotif;
+  root.dataset.bgMotion = String(cleanBg);
+  root.dataset.uiMotion = safe ? '0' : '1';
+  // 桌面端绝不让纯色背景或关闭背景纹理流动把界面动效 data-motion 归零；移动端保留首启零耗电契约，界面微交互由 data-ui-motion 独立驱动
+  root.dataset.motion = safe ? '0' : (isMob ? String(cleanBg) : '2');
  }
 
  _resolveEffectiveMotion(ap = {}, isMob = false) {
@@ -564,13 +659,26 @@ class KnowWeaveApp {
 
  applyUserPreferences(prefs, { persist = false } = {}) {
   if (!prefs) return;
+  this.userPrefs = prefs;
   const p = prefs.profile || {};
   const ap = prefs.appearance || {};
   const symEl = document.getElementById('userAvatarSym');
   const nameEl = document.getElementById('userDisplayName');
   if (symEl) symEl.innerHTML = renderAvatarEmblemHTML(p.symbol || '◇', p.avatar_image || '');
   const eduTag = [p.grade, p.major].filter(Boolean).join(' · ');
-  if (nameEl) nameEl.textContent = p.display_name || eduTag || '学习者';
+  const customDisplayName = String(p.display_name || '').trim() || eduTag || '';
+  this.userDisplayName = customDisplayName;
+  if (nameEl) {
+   if (customDisplayName) {
+    nameEl.removeAttribute('data-i18n');
+    nameEl.dataset.noI18n = '1';
+    nameEl.textContent = customDisplayName;
+   } else {
+    nameEl.setAttribute('data-i18n', 'nav.learner');
+    delete nameEl.dataset.noI18n;
+    nameEl.textContent = t('nav.learner') || '学习者';
+   }
+  }
   this.tutorName = (p.tutor_name || '').trim() || 'AI 导师';
   this.userTracks = Array.isArray(p.learning_tracks) ? p.learning_tracks : [];
   this.userEduLabel = [p.stage, p.grade, p.major].filter(Boolean).join(' · ');
@@ -588,13 +696,20 @@ class KnowWeaveApp {
   const explicitGs = localStorage.getItem('kw_guide_style_explicit_v2');
   this.applyGuideStyle(explicitGs || ap.guide_style || 'circle', { persist: false });
   this.applyButtonStyle(ap.button_style || 'tactile', { persist: false });
-  const effFont = ap.font_body || 'sans';
+  const rawFont = String(ap.font_body || 'sans');
+  const effFont = VALID_READING_FONTS.has(rawFont) ? rawFont : 'sans';
   document.body.dataset.font = effFont;
   document.documentElement.dataset.font = effFont;
   this.applyFontSize(ap.font_size ?? 15, { persist: false });
   this.applyMathScale(ap.math_scale ?? 1.04, { persist: false });
   this.applyDensity(ap.density || 'comfortable', { persist: false });
+  const prevLayoutSig = JSON.stringify(this.homeLayout || null);
+  this.homeLayout = normalizeHomeLayout(ap.home_layout);
+  if (JSON.stringify(this.homeLayout) !== prevLayoutSig) {
+   window.dispatchEvent(new CustomEvent('kw:home-layout-changed', { detail: this.homeLayout }));
+  }
   this.applyInteractionPreferences(prefs.interaction || {});
+  this.teachingStylePrefs = this.normalizeTeachingStylePrefs(prefs.teaching_style || {});
   const urlLangOverride = (() => {
    try { return new URLSearchParams(window.location.search).get('lang') || ''; } catch { return ''; }
   })();
@@ -605,7 +720,7 @@ class KnowWeaveApp {
   const isMobInit = (window.innerWidth || 1280) <= 860;
   const curMotif = ap.canvas_motif || 'inversion_grid';
   const normMotion = this._resolveEffectiveMotion(ap, isMobInit);
-  document.documentElement.dataset.motion = String(normMotion);
+  this._applyMotionDatasets(curMotif, normMotion, isMobInit);
   this.shader.configure({
    motif: curMotif,
    motion: normMotion,
@@ -658,7 +773,7 @@ class KnowWeaveApp {
      } else if (v === 'learn') this.learn?.render?.();
      else if (v === 'store') this.store?.render?.();
      else if (v === 'chat') {
-      if (this.chat?.homeMode === 'daily') this.chat?.daily?.render?.();
+      if (this.chat?.homeMode === 'daily') this.daily?.render?.();
       else this.chat?.render?.();
      } else if (v === 'notes') this.notes?.render?.();
      else if (v === 'media') this.media?.render?.();
@@ -693,7 +808,7 @@ class KnowWeaveApp {
   };
 
   if (persist) {
-   this.persistAppearancePatch({ ui_skin: valid });
+   this.persistAppearancePatch({ ui_skin: valid }, { delayMs: 0 });
   }
 
   const motion = Number(root.dataset.motion ?? 2);
@@ -778,11 +893,15 @@ class KnowWeaveApp {
   root.dataset.palette = p;
   if (p === 'custom' && customAccent && /^#[0-9a-fA-F]{3,8}$/.test(customAccent.trim())) {
    const hex = customAccent.trim();
+   const surfaceHex = getComputedStyle(root).getPropertyValue('--bg-elev').trim() || (root.dataset.theme === 'dark' ? '#1E1C19' : '#FBF8F1');
+   const safeAccentText = readableAccentColor(hex, surfaceHex, 4.55);
    root.style.setProperty('--accent', hex);
+   root.style.setProperty('--accent-text', safeAccentText);
    root.style.setProperty('--accent-soft', `color-mix(in srgb, ${hex} 16%, transparent)`);
    root.style.setProperty('--accent-ink', pickContrastInkForHex(hex));
   } else {
    root.style.removeProperty('--accent');
+   root.style.removeProperty('--accent-text');
    root.style.removeProperty('--accent-soft');
    root.style.removeProperty('--accent-ink');
   }
@@ -790,7 +909,7 @@ class KnowWeaveApp {
   this.spiroWidget?.sync?.();
   this.syncHostChrome();
   if (persist) {
-   this.persistAppearancePatch({ palette: p, custom_accent: customAccent || '' });
+   this.persistAppearancePatch({ palette: p, custom_accent: customAccent || '' }, { delayMs: 0 });
   }
  }
 
@@ -806,7 +925,7 @@ class KnowWeaveApp {
   this.themePreference = pref;
   root.dataset.themePref = pref;
   if (persist) {
-   this.persistAppearancePatch({ theme: pref });
+   this.persistAppearancePatch({ theme: pref }, { delayMs: 0 });
   }
   const resolved = this._resolveEffectiveTheme(pref);
   this._applyResolvedTheme(resolved, clientX, clientY, { interactive });
@@ -857,6 +976,35 @@ class KnowWeaveApp {
   }
  }
 
+ _initDesktopTitleBar() {
+  if (this._desktopTitleBarReady) return;
+  this._desktopTitleBarReady = true;
+  const isDeskShell = Boolean(window.__KW_DESKTOP_SHELL__ && window.chrome?.webview?.postMessage);
+  if (!isDeskShell) return;
+  document.documentElement.classList.add('is-desktop-shell');
+  const sendWin = (action) => {
+   try {
+    window.chrome.webview.postMessage({ type: 'kw_window', action });
+   } catch {}
+  };
+  sendWin('use_integrated_titlebar');
+  const bar = document.getElementById('kwTitleBar');
+  if (bar) {
+   bar.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target instanceof Element && e.target.closest('button, a, input, [role="button"]')) return;
+    if (e.detail >= 2) {
+     sendWin('maximize');
+     return;
+    }
+    sendWin('drag');
+   });
+  }
+  document.getElementById('btnWinMin')?.addEventListener('click', () => sendWin('minimize'));
+  document.getElementById('btnWinMax')?.addEventListener('click', () => sendWin('maximize'));
+  document.getElementById('btnWinClose')?.addEventListener('click', () => sendWin('close'));
+ }
+
  syncHostChrome() {
   try {
    const root = document.documentElement;
@@ -873,7 +1021,7 @@ class KnowWeaveApp {
     }
     return fallback;
    };
-   const rawBg = toHex(cs.getPropertyValue('--bg'), theme === 'dark' ? '#15120F' : '#F6F2E9');
+   const rawBg = toHex(cs.getPropertyValue('--shell-bg') || cs.getPropertyValue('--bg'), theme === 'dark' ? '#110F0C' : '#EFE9DC');
    const rawInk = toHex(cs.getPropertyValue('--ink-2') || cs.getPropertyValue('--ink'), theme === 'dark' ? '#C2B6A6' : '#5F5447');
    const rawLine = toHex(cs.getPropertyValue('--line'), theme === 'dark' ? '#2B251F' : '#E2DACB');
    const metaTheme = document.querySelector('meta[name="theme-color"]');
@@ -912,7 +1060,38 @@ class KnowWeaveApp {
     b.classList.toggle('active', v === targetView || (v === 'learn' && targetView === 'store'));
    }
   });
+  this._syncSidebarNavIndicator();
   this.petalOrb?.sync?.();
+ }
+
+ _syncSidebarNavIndicator() {
+  const nav = document.getElementById('mainNav');
+  if (!nav) return;
+  let ind = nav.querySelector('.kw-sb-nav-indicator');
+  if (!ind) {
+   ind = document.createElement('div');
+   ind.className = 'kw-sb-nav-indicator';
+   ind.setAttribute('aria-hidden', 'true');
+   nav.prepend(ind);
+   nav.classList.add('has-indicator');
+  }
+  const activeBtn = nav.querySelector('.nav-btn.active');
+  const activeView = activeBtn?.dataset?.view || '';
+  const isStudio = activeView === 'studio';
+  const prevWasStudio = this._prevNavGroupStudio === true;
+  this._prevNavGroupStudio = isStudio;
+
+  if (!activeBtn || isStudio || (window.innerWidth || 1280) <= 860) {
+   ind.classList.add('is-cross-group');
+   ind.classList.remove('is-visible');
+   return;
+  }
+  const top = activeBtn.offsetTop;
+  const h = activeBtn.offsetHeight || 34;
+  ind.classList.toggle('is-cross-group', prevWasStudio || isReducedMotion());
+  ind.style.height = `${h}px`;
+  ind.style.transform = `translateY(${top}px)`;
+  ind.classList.add('is-visible');
  }
 
  _mountStudioOverlayLayer(studioEl, prevFocus = null) {
@@ -956,16 +1135,68 @@ class KnowWeaveApp {
   });
   this.syncNavShape();
   try {
-   if (back === 'chat') this.chat?.render?.();
-   else if (back === 'learn') this.learn?.render?.();
-   else if (back === 'notes') this.notes?.render?.();
-   else if (back === 'media') this.media?.render?.();
-   else if (back === 'store') this.store?.render?.();
+   const reloadAndRenderDaily = () => {
+    if (!this.daily?.load) return;
+    Promise.resolve(this.daily.load(true))
+     .then(() => {
+      const dailyEl = document.getElementById('homeDailyLayer');
+      if (this.chat?.homeMode === 'daily' && dailyEl?.isConnected) {
+       this.daily.renderInto(dailyEl);
+      }
+     })
+     .catch(() => {});
+   };
+   if (back === 'daily') {
+    reloadAndRenderDaily();
+   } else if (back === 'chat') {
+    if (this.chat?.homeMode === 'daily') {
+     reloadAndRenderDaily();
+    } else {
+     if (this.daily?._dirty) reloadAndRenderDaily();
+     this.chat?.render?.();
+    }
+   } else if (back === 'learn') {
+    this.learn?.render?.();
+   } else if (back === 'notes') {
+    this.notes?.render?.();
+   } else if (back === 'media') {
+    this.media?.render?.();
+   } else if (back === 'store') {
+    this.store?.render?.();
+   }
   } catch {}
  }
 
+ _refreshNavDueBadge() {
+  clearTimeout(this._navDueTimer);
+  this._navDueTimer = setTimeout(async () => {
+   const badge = document.getElementById('navLearnDueBadge');
+   if (!badge || isMobileUnconfigured()) return;
+   try {
+    const due = await api.get('/api/learn/cards/due?limit=20');
+    const n = Array.isArray(due) ? due.length : 0;
+    if (n > 0) {
+     badge.textContent = n > 99 ? '99+' : String(n);
+     badge.classList.remove('hidden');
+    } else {
+     badge.textContent = '';
+     badge.classList.add('hidden');
+    }
+   } catch {}
+  }, 260);
+ }
+
+ openMobileNavDrawer() {
+  const sb = document.getElementById('sidebar');
+  const bd = document.getElementById('sbBackdrop');
+  if (!sb) return;
+  closePopover();
+  sb.classList.add('mobile-open', 'mob-open');
+  bd?.classList.add('show');
+ }
+
  closeAllMobileDrawers() {
-  document.getElementById('sidebar')?.classList.remove('mobile-open');
+  document.getElementById('sidebar')?.classList.remove('mobile-open', 'mob-open');
   document.getElementById('sbBackdrop')?.classList.remove('show');
   document.querySelectorAll('.vault-tree.mobile-open, .vault-backlinks.mobile-open').forEach((el) => {
    el.classList.remove('mobile-open');
@@ -1060,11 +1291,48 @@ class KnowWeaveApp {
    return;
   }
 
-  // 若从桌面端设置悬浮窗切往其它一级视图，先收起设置悬浮层
+  // 若从桌面端设置悬浮窗切往其它一级视图，先收起设置悬浮层；若目标正是底层已打开的同一视图则直接平稳回到该视图，不触发自转场
   const studioEl = document.getElementById('view-studio');
-  if (!isMob && studioEl?.classList.contains('is-modal-overlay') && view !== 'studio') {
+  const prevWasStudioOverlay = Boolean(!isMob && this.currentView === 'studio' && studioEl?.classList.contains('is-modal-overlay') && view !== 'studio');
+  const studioUnderlyingView = prevWasStudioOverlay ? (this._studioReturnView || 'chat') : null;
+  if (prevWasStudioOverlay) {
    studioEl.classList.remove('active', 'is-modal-overlay');
    this._unmountStudioOverlayLayer({ restore: false });
+  }
+
+  if (prevWasStudioOverlay && view === studioUnderlyingView) {
+   this.currentView = view;
+   const shellEl = document.getElementById('shell');
+   if (shellEl) shellEl.dataset.activeView = view;
+   this.syncNavShape(view, view === 'chat' ? (explicitHomeMode || this.chat.homeMode) : this.chat?.homeMode);
+   if (view === 'chat') {
+    if (explicitHomeMode && explicitHomeMode !== this.chat.homeMode) {
+     await this.chat.setHomeMode(explicitHomeMode, originEvOrEl, {
+      skipAnim: Boolean(fast),
+      refreshDaily: explicitHomeMode === 'daily',
+     });
+     this.syncNavShape();
+     return;
+    }
+    if (this.chat.homeMode === 'daily' && this.daily?._dirty) {
+     this.daily._dirty = false;
+     await Promise.resolve(this.daily.load(true)).catch(() => {});
+     const dailyEl = document.getElementById('homeDailyLayer');
+     if (this.chat.homeMode === 'daily' && dailyEl?.isConnected) {
+      this.daily.renderInto(dailyEl);
+     }
+    }
+   } else if (view === 'notes' && param) {
+    await this.notes.show(param);
+   } else if (view === 'graph' && param) {
+    await this.graph.show(param);
+   } else if (view === 'media' && param) {
+    await this.media.show(param);
+   } else if (view === 'store' && param) {
+    await this.store.show(param);
+   }
+   this.shader?._syncLoop?.();
+   return;
   }
 
   if (this.currentView === view) {
@@ -1103,15 +1371,20 @@ class KnowWeaveApp {
   const prevView = this.currentView === 'studio' ? (this._studioReturnView || 'chat') : this.currentView;
   const outgoingEl = document.getElementById(`view-${prevView}`);
   const incomingEl = document.getElementById(`view-${view}`);
+  const leavingGraph = prevView === 'graph' && view !== 'graph';
+  const deferGraphHide = Boolean(!fast && !isMob && leavingGraph);
   let afterSwapLoad = null;
 
   const commitView = () => {
    if (switchSeq !== this._switchSeq) return;
-   if (prevView === 'graph' && view !== 'graph') {
+   if (leavingGraph && !deferGraphHide) {
     this.graph.hide();
    }
    if (prevView === 'media' && view !== 'media') {
     this.media.hide();
+   }
+   if (prevView === 'notes' && view !== 'notes') {
+    this.notes?.hide?.();
    }
    this.currentView = view;
    const shellEl = document.getElementById('shell');
@@ -1123,6 +1396,9 @@ class KnowWeaveApp {
     sec.classList.toggle('active', isActive);
     if (!isActive) sec.style.removeProperty('clip-path');
    });
+   if (leavingGraph) {
+    this.shader?._syncLoop?.();
+   }
 
    if (view === 'notes') afterSwapLoad = this.notes.show(param);
    else if (view === 'graph') afterSwapLoad = this.graph.show(param);
@@ -1131,8 +1407,8 @@ class KnowWeaveApp {
    else if (view === 'media') afterSwapLoad = this.media.show(param);
    else if (view === 'studio') afterSwapLoad = this.studio.show(param);
    else if (view === 'chat') {
-    if (this.chat.homeMode === 'daily' && (explicitHomeMode === 'daily' || !this.chat.daily.data)) {
-     afterSwapLoad = this.chat.daily.load().then(() => this.chat.render());
+    if (this.chat.homeMode === 'daily' && (explicitHomeMode === 'daily' || !this.daily?.data)) {
+     afterSwapLoad = this.refreshDaily(false).then(() => this.chat.render());
     } else {
      this.chat.render();
     }
@@ -1164,6 +1440,10 @@ class KnowWeaveApp {
   });
   if (outgoingEl) outgoingEl.style.removeProperty('clip-path');
   if (incomingEl) incomingEl.style.removeProperty('clip-path');
+  if (deferGraphHide && this.currentView !== 'graph') {
+   this.graph.hide();
+   this.shader?._syncLoop?.();
+  }
   if (afterSwapLoad) await afterSwapLoad;
  }
 
@@ -1176,6 +1456,10 @@ class KnowWeaveApp {
  }
 
  async openNoteByPath(path) {
+  if (typeof path === 'string' && path.trim()) {
+   const stem = path.split('/').pop().replace(/\.md$/i, '');
+   recordRecentItem({ kind: 'note', id: path, title: stem || path, sub: path, view: 'notes', param: path });
+  }
   await this.switchView('notes', path);
  }
 
@@ -1190,6 +1474,8 @@ class KnowWeaveApp {
    const evicted = this._viewLru.pop();
    if (!evicted || evicted === 'chat' || evicted === this.currentView) continue;
    if (evicted === 'graph') this.graph?.hide?.();
+   else if (evicted === 'media') this.media?.hide?.();
+   else if (evicted === 'notes') this.notes?.hide?.();
    const sec = document.getElementById(`view-${evicted}`);
    if (sec && !sec.classList.contains('active')) {
     sec.innerHTML = '';
@@ -1202,9 +1488,17 @@ class KnowWeaveApp {
    const isMob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
    const sInpEl = document.getElementById('sessionSearch');
    if (sInpEl) {
-    const phKey = isMob ? 'nav.search_mob_ph' : 'nav.search_ph';
-    sInpEl.setAttribute('data-i18n-placeholder', phKey);
-    sInpEl.placeholder = t(phKey);
+    if (isMob) {
+     sInpEl.setAttribute('data-i18n-placeholder', 'nav.search_mob_ph');
+     sInpEl.placeholder = t('nav.search_mob_ph');
+    } else {
+     sInpEl.removeAttribute('data-i18n-placeholder');
+     sInpEl.placeholder = translateUiString('筛选历史对话…');
+    }
+   }
+   const topSearchPh = document.querySelector('#kwTopSearchTrigger .kw-tb-search-ph');
+   if (topSearchPh) {
+    topSearchPh.textContent = translateUiString('跳转、搜索或执行操作');
    }
    const colBtn = document.getElementById('btnCollapseSb');
    if (colBtn) colBtn.title = t('nav.collapse_tip');
@@ -1228,15 +1522,108 @@ class KnowWeaveApp {
    }
   } catch {}
 
-  document.getElementById('btnCollapseSb')?.addEventListener('click', () => {
-   if (window.innerWidth <= 860) {
+  this._toggleSidebarCollapsed = () => {
+   if ((window.innerWidth || 1280) <= 860) {
     document.getElementById('sidebar')?.classList.remove('mobile-open');
     return;
    }
    const sh = document.getElementById('shell');
    if (!sh) return;
-   const collapsed = sh.classList.toggle('collapsed');
-   try { localStorage.setItem('kw_sb_collapsed_v1', collapsed ? '1' : '0'); } catch {}
+   clearTimeout(this._sbCollapseTimer);
+   const willCollapse = !sh.classList.contains('collapsed');
+   const animate = document.documentElement.dataset.animSidebar !== '0' && !isReducedMotion();
+   if (willCollapse && animate) {
+    sh.classList.add('is-sb-collapsing');
+    this._sbCollapseTimer = setTimeout(() => {
+     sh.classList.add('collapsed');
+     sh.classList.remove('is-sb-collapsing');
+     try { localStorage.setItem('kw_sb_collapsed_v1', '1'); } catch {}
+     requestAnimationFrame(() => this._syncSidebarNavIndicator());
+    }, scaledMs(110));
+   } else if (!willCollapse && animate) {
+    sh.classList.add('is-sb-collapsing');
+    sh.classList.remove('collapsed');
+    try { localStorage.setItem('kw_sb_collapsed_v1', '0'); } catch {}
+    requestAnimationFrame(() => {
+     requestAnimationFrame(() => {
+      sh.classList.remove('is-sb-collapsing');
+      this._syncSidebarNavIndicator();
+     });
+    });
+   } else {
+    sh.classList.remove('is-sb-collapsing');
+    const collapsed = sh.classList.toggle('collapsed');
+    try { localStorage.setItem('kw_sb_collapsed_v1', collapsed ? '1' : '0'); } catch {}
+    requestAnimationFrame(() => this._syncSidebarNavIndicator());
+   }
+  };
+
+  this._syncTopStatusIndicator = () => {
+   const dot = document.getElementById('kwTopStatusDot');
+   if (!dot) return;
+   const conflicts = getPendingSyncConflicts().length;
+   const uncfg = isMobileUnconfigured();
+   dot.classList.toggle('is-warn', conflicts > 0 || uncfg);
+   dot.classList.remove('is-err');
+   const btn = document.getElementById('btnTopStatusMenu');
+   if (btn) {
+    btn.title = conflicts > 0
+     ? translateUiString(`待确认同步冲突 (${conflicts})`)
+     : translateUiString('服务连接与同步状态');
+   }
+  };
+
+  document.getElementById('btnCollapseSb')?.addEventListener('click', () => {
+   this._toggleSidebarCollapsed();
+  });
+
+  document.getElementById('btnTopStatusMenu')?.addEventListener('click', (e) => {
+   const conflicts = getPendingSyncConflicts().length;
+   const items = [
+    {
+     value: 'server',
+     icon: ICONS.modelLocal,
+     label: '服务连接与局域网同步',
+     sub: isMobileUnconfigured()
+      ? '当前为本地离线模式，可连接电脑或自托管服务'
+      : '查看本机后端地址或切换服务器',
+    },
+    {
+     value: 'models',
+     icon: ICONS.model,
+     label: '模型与本地模型服务',
+     sub: '管理云端 API 与本地 OpenAI 兼容模型',
+    },
+    {
+     value: 'sync',
+     icon: conflicts > 0 ? ICONS.alert : ICONS.branch,
+     label: conflicts > 0 ? `待确认同步冲突 (${conflicts})` : '多端同步与备份',
+     sub: conflicts > 0 ? '有需要手动确认的跨设备冲突条目' : '局域网同步、导入导出与数据快照',
+    },
+    {
+     value: 'prefs',
+     icon: ICONS.tune,
+     label: '外观与偏好设置',
+     sub: '皮肤、字体、界面动效与学习偏好',
+    },
+   ];
+   openPopover(
+    e.currentTarget,
+    items,
+    '',
+    (val) => {
+     if (val === 'server') {
+      openServerConfigModal({ onSaved: () => location.reload() });
+     } else if (val === 'models') {
+      this.switchView('studio', 'models');
+     } else if (val === 'sync') {
+      this.switchView('studio', 'sync');
+     } else if (val === 'prefs') {
+      this.switchView('studio', 'prefs');
+     }
+    },
+    { headerTitle: '服务连接与同步状态', width: 292 }
+   );
   });
 
   let lastWasMob = (window.innerWidth || 1280) <= 860;
@@ -1254,13 +1641,15 @@ class KnowWeaveApp {
     } catch {}
    }
    syncMobileDrawerCopy();
+   requestAnimationFrame(() => this._syncSidebarNavIndicator());
    if (nowMob !== lastWasMob) {
     lastWasMob = nowMob;
     this.closeAllMobileDrawers();
     const locAp = this._readLocalPrefsObject()?.appearance || {};
+    const curMotif = locAp.canvas_motif || this.shader.motif || 'inversion_grid';
     const nextEffMo = this._resolveEffectiveMotion(locAp, nowMob);
-    document.documentElement.dataset.motion = String(nextEffMo);
-    this.shader?.configure?.({ motif: locAp.canvas_motif || this.shader.motif || 'inversion_grid', motion: nextEffMo });
+    this._applyMotionDatasets(curMotif, nextEffMo, nowMob);
+    this.shader?.configure?.({ motif: curMotif, motion: nextEffMo });
     clearTimeout(bpResizeTimer);
     bpResizeTimer = setTimeout(() => {
      const studioEl = document.getElementById('view-studio');
@@ -1292,17 +1681,51 @@ class KnowWeaveApp {
   window.addEventListener('resize', handleViewportChange, { passive: true });
   window.matchMedia?.('(max-width: 860px)')?.addEventListener?.('change', handleViewportChange);
   window.addEventListener('pagehide', () => this.flushPendingAppearancePatch());
+  document.addEventListener('visibilitychange', () => {
+   if (document.visibilityState === 'hidden') this.flushPendingAppearancePatch();
+  });
 
   document.getElementById('sbBackdrop')?.addEventListener('click', () => {
    this.closeAllMobileDrawers();
   });
+  document.getElementById('btnCloseMobSidebar')?.addEventListener('click', () => {
+   this.closeAllMobileDrawers();
+  });
+  document.getElementById('btnMobSidebarSearch')?.addEventListener('click', () => {
+   this.closeAllMobileDrawers();
+   this.openCommandPalette();
+  });
+  if (!this._mobNavDelegated) {
+   this._mobNavDelegated = true;
+   document.addEventListener('click', (e) => {
+    const trigger = e.target?.closest?.('[data-open-mob-nav]');
+    if (!trigger) return;
+    e.preventDefault();
+    e.stopPropagation();
+    this.openMobileNavDrawer();
+   });
+  }
 
   document.getElementById('btnNewChat')?.addEventListener('click', (e) => {
    this.chat.createNewSession('chat', '', '', getOriginFromEvent(e));
   });
   document.getElementById('btnNewModeMenu')?.addEventListener('click', (e) => {
    const origin = getOriginFromEvent(e);
-   openPopover(e.currentTarget, MATH_META.modes, 'chat', (modeVal) => {
+   const modeItems = [
+    ...MATH_META.modes,
+    {
+     value: 'incognito',
+     sym: '⊘',
+     icon: ICONS.incognito,
+     label: '临时无痕对话',
+     sub: '不参考也不写入个人记忆、历史记录与知识网',
+    },
+   ];
+   openPopover(e.currentTarget, modeItems, 'chat', (modeVal) => {
+    if (modeVal === 'incognito') {
+     this.chat.createNewSession('chat', '', '', origin, { incognito: true });
+     return;
+    }
     this.chat.createNewSession(modeVal, '', '', origin);
    });
   });
@@ -1336,6 +1759,10 @@ class KnowWeaveApp {
    this.applyTheme(next, e.clientX, e.clientY, { persist: true });
   };
   document.getElementById('btnThemeInvert')?.addEventListener('click', handleThemeFlip);
+  document.getElementById('btnMobThemeInvert')?.addEventListener('click', handleThemeFlip);
+  document.getElementById('kwTopSearchTrigger')?.addEventListener('click', () => {
+   this.openCommandPalette();
+  });
 
   // 点击桌面端设置居中大面板外部遮罩自动关闭
   document.getElementById('view-studio')?.addEventListener('pointerdown', (e) => {
@@ -1344,25 +1771,33 @@ class KnowWeaveApp {
    }
   });
 
-  // 全局快捷键：Ctrl+K 命令面板、Ctrl+B 折叠侧栏、Ctrl+\ 双栏会话、Esc 关闭移动侧栏（弹窗与设置层由 ui.js 统一 LIFO 栈处理）
+  // 全局快捷键：Ctrl+K 命令面板、Ctrl+/ 快捷键速查、Ctrl+1..7 直达 7 大一级导航、Ctrl+B 折叠侧栏、Ctrl+\ 双栏会话、Esc 关闭移动侧栏
+  const NAV_DIGIT_MAP = {
+   '1': 'daily',
+   '2': 'chat',
+   '3': 'notes',
+   '4': 'graph',
+   '5': 'learn',
+   '6': 'media',
+   '7': 'studio',
+  };
   addEventListener('keydown', (e) => {
    if (e.key === 'Escape') {
     const sb = document.getElementById('sidebar');
-    if (sb?.classList.contains('mobile-open')) {
+    if (sb?.classList.contains('mobile-open') || sb?.classList.contains('mob-open')) {
      e.preventDefault();
      this.closeAllMobileDrawers();
      return;
     }
    }
-   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+   const mod = e.ctrlKey || e.metaKey;
+   if (!mod) return;
+   const keyLow = String(e.key || '').toLowerCase();
+   if (keyLow === 'b' && !e.shiftKey && !e.altKey) {
     e.preventDefault();
     if ((window.innerWidth || 1280) <= 860) return;
-    const sh = document.getElementById('shell');
-    if (sh) {
-     const collapsed = sh.classList.toggle('collapsed');
-     try { localStorage.setItem('kw_sb_collapsed_v1', collapsed ? '1' : '0'); } catch {}
-    }
-   } else if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
+    this._toggleSidebarCollapsed();
+   } else if (e.key === '\\' && !e.altKey) {
     e.preventDefault();
     if ((window.innerWidth || 1280) <= 860) return;
     if (this.chat.splitSid) {
@@ -1371,9 +1806,18 @@ class KnowWeaveApp {
     } else {
      this.chat.openInSplit(this.chat.activeSid);
     }
-   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+   } else if (keyLow === 'k' && !e.altKey) {
     e.preventDefault();
     this.openCommandPalette();
+   } else if ((e.key === '/' || e.code === 'Slash') && !e.altKey) {
+    e.preventDefault();
+    openShortcutsModal();
+   } else if (!e.shiftKey && !e.altKey && NAV_DIGIT_MAP[e.key]) {
+    e.preventDefault();
+    const dest = NAV_DIGIT_MAP[e.key];
+    const navBtnEl = document.querySelector(`#mainNav .nav-btn[data-view="${dest}"]`);
+    const fastOnly = document.documentElement.dataset.animViewMorph === '0';
+    this.switchView(dest, null, navBtnEl, { fast: fastOnly });
    }
   });
  }
@@ -1392,8 +1836,8 @@ class KnowWeaveApp {
     return true;
    }
    const sb = document.getElementById('sidebar');
-   if (sb?.classList.contains('mobile-open')) {
-    sb.classList.remove('mobile-open');
+   if (sb?.classList.contains('mobile-open') || sb?.classList.contains('mob-open')) {
+    this.closeAllMobileDrawers();
     return true;
    }
    if (this.spiroWidget && ['expanded', 'unfolding'].includes(this.spiroWidget.engine?.state)) {
@@ -1428,101 +1872,315 @@ class KnowWeaveApp {
  }
 
  openCommandPalette() {
+  if (typeof this._cmdPaletteClose === 'function') {
+   const closeExisting = this._cmdPaletteClose;
+   this._cmdPaletteClose = null;
+   closeExisting({ reason: 'toggle' });
+   return;
+  }
+
   const isMob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
-  const actions = [
+  const curView = this.currentView === 'chat' && this.chat?.homeMode === 'daily' ? 'daily' : this.currentView;
+  const triggerEl = !isMob ? document.getElementById('kwTopSearchTrigger') : null;
+  const studioOverlayOpen = Boolean(document.getElementById('view-studio')?.classList.contains('is-modal-overlay'));
+  const rawRect = triggerEl && !studioOverlayOpen ? triggerEl.getBoundingClientRect() : null;
+  const isAnchored = Boolean(rawRect && rawRect.width >= 80 && rawRect.height >= 20 && rawRect.bottom > 0);
+  const pillW = isAnchored ? Math.round(rawRect.width) : 340;
+  const pillH = isAnchored ? Math.round(rawRect.height) : 32;
+  const anchorTop = isAnchored ? Math.max(4, Math.round(rawRect.top)) : 56;
+  const targetW = Math.min(580, Math.max(pillW, Math.round((window.innerWidth || 1280) * 0.92)));
+  const expressive = !isReducedMotion() && document.documentElement.dataset.animExpressive !== '0';
+
+  // 1) 最近访问（动态构建，待 /api/notes/list 校验后自动清洗已删/移目录僵尸路径）
+  const buildRecentActions = (liveNotePathSet = null) => {
+   const out = [];
+   const seenRecent = new Set();
+   const rawRecents = liveNotePathSet ? pruneRecentNoteItems({ livePaths: liveNotePathSet }) : getRecentItems();
+   for (const item of rawRecents.slice(0, 4)) {
+    const k = `${item.kind}:${item.id}`;
+    if (seenRecent.has(k)) continue;
+    seenRecent.add(k);
+    out.push({
+     group: '最近访问',
+     sym: item.kind === 'note' ? '□' : '◇',
+     label: item.title,
+     sub: item.sub || (item.kind === 'note' ? '最近笔记' : '最近对话'),
+     keywords: ['recent', 'zuijin', 'zj', item.title, item.sub || ''],
+     run: () => (item.kind === 'note' ? this.openNoteByPath(item.param || item.id) : this.switchView(item.view, item.param, null, { fast: true })),
+    });
+   }
+   const chatSessions = Array.isArray(this.chat?.sessions) ? this.chat.sessions.slice(0, 3) : [];
+   for (const s of chatSessions) {
+    if (!s?.id || seenRecent.has(`chat:${s.id}`) || out.length >= 5) continue;
+    seenRecent.add(`chat:${s.id}`);
+    out.push({
+     group: '最近访问',
+     sym: '◇',
+     label: s.title || '未命名对话',
+     sub: '最近对话',
+     keywords: ['chat', 'session', 'duihua', 'dh', s.title || ''],
+     run: async () => {
+      this.chat.homeMode = 'chat';
+      if (this.currentView !== 'chat') await this.switchView('chat', null, null, { fast: true });
+      await this.chat.selectSession?.(s.id);
+     },
+    });
+   }
+   return out;
+  };
+  let recentActions = buildRecentActions(null);
+
+  // 全量会话搜索候选（输入关键词时检索全部对话，不再局限于最近 3 条）
+  const allSessionActions = (Array.isArray(this.chat?.sessions) ? this.chat.sessions : [])
+   .filter((s) => s?.id && !s.archived)
+   .map((s) => ({
+    group: '对话',
+    sym: '◇',
+    label: s.title || '未命名对话',
+    sub: s.topic ? `对话 · ${s.topic}` : '对话会话',
+    keywords: ['chat', 'session', 'duihua', 'dh', s.title || '', s.topic || '', s.meta?.subject || ''],
+    run: async () => {
+     this.chat.homeMode = 'chat';
+     if (this.currentView !== 'chat') await this.switchView('chat', null, null, { fast: true });
+     await this.chat.selectSession?.(s.id);
+    },
+   }));
+
+  const mapNoteToAction = (n, groupName = '笔记') => {
+   const p = String(n?.path || '').trim();
+   const cleanTitle = String(n?.title || p.split('/').pop()?.replace(/\.md$/i, '') || '未命名笔记').trim();
+   const tagsArr = Array.isArray(n?.tags) ? n.tags : [];
+   const subj = String(n?.subject || '').trim();
+   return {
+    group: groupName,
+    sym: '□',
+    notePath: p,
+    label: cleanTitle,
+    sub: p || (subj ? `笔记 · ${subj}` : '笔记'),
+    keywords: ['note', 'vault', 'biji', 'bj', cleanTitle, p, subj, ...tagsArr],
+    run: () => this.openNoteByPath(p),
+   };
+  };
+  let allNoteActions = Array.isArray(this._cmdNotesCache?.items)
+   ? this._cmdNotesCache.items.map((n) => mapNoteToAction(n, '笔记'))
+   : [];
+  let ftsNoteActions = [];
+
+  // 2) 当前页面上下文动作
+  const contextActions = [];
+  if (curView === 'chat' || curView === 'daily') {
+   contextActions.push(
+    {
+     group: '当前页面',
+     sym: '◈',
+     label: this.chat.homeMode === 'daily' ? '切到对话' : '回到今日',
+     keys: this.chat.homeMode === 'daily' ? 'Mod+2' : 'Mod+1',
+     keywords: ['today', 'chat', 'jinri', 'jr', 'duihua', 'dh'],
+     run: () => this.chat.setHomeMode(this.chat.homeMode === 'daily' ? 'chat' : 'daily'),
+    },
+    { group: '当前页面', sym: '◇', label: isMob ? '新开一轮随便聊' : '新开自由问答', keywords: ['new', 'chat', 'xinkai', 'xk', 'wenda'], run: () => this.chat.createNewSession('chat') },
+    { group: '当前页面', sym: '△', label: isMob ? '让 AI 一步步带着学' : '新开一步步带学对话', keywords: ['tutor', 'daixue', 'dx'], run: () => this.chat.createNewSession('tutor') },
+    { group: '当前页面', sym: '⇄', label: isMob ? '用费曼法考考自己' : '新开费曼复述自测', keywords: ['feynman', 'feiman', 'fm'], run: () => this.chat.createNewSession('feynman') },
+    ...(!isMob ? [{ group: '当前页面', sym: '⫿', label: '左右双栏并排看对话', keys: 'Mod+\\', keywords: ['split', 'shuanglan', 'sl'], run: () => this.chat.openInSplit(this.chat.activeSid) }] : []),
+    { group: '当前页面', sym: '⑂', label: isMob ? '顺着刚才换个思路聊' : '从当前对话分出一条新思路', keywords: ['fork', 'fenzhi', 'fz'], run: () => this.chat.forkSession(this.chat.activeSid) }
+   );
+  } else if (curView === 'notes') {
+   contextActions.push(
+    { group: '当前页面', sym: '□', label: '在知识网查看当前笔记关联', keys: 'Mod+4', keywords: ['graph', 'zhishiwang', 'zsw'], run: () => this.switchView('graph') },
+    { group: '当前页面', sym: '↓', label: '打开资料商城（开放题库与讲义下载）', keywords: ['store', 'ziliao', 'zl', 'shangcheng'], run: () => this.switchView('store', { tab: 'docs' }) }
+   );
+  } else if (curView === 'learn' || curView === 'store') {
+   contextActions.push(
+    { group: '当前页面', sym: '↓', label: '打开资料商城（开放题库与讲义下载）', keywords: ['store', 'ziliao', 'zl', 'shangcheng'], run: () => this.switchView('store', { tab: 'all' }) }
+   );
+  }
+
+  // 3) 全局跳转、设置与外观
+  const globalActions = [
+   { group: '跳转与常用', sym: '◈', label: '前往今日', keys: 'Mod+1', keywords: ['today', 'daily', 'jinri', 'jr'], run: () => this.switchView('daily') },
+   { group: '跳转与常用', sym: '◇', label: '前往对话', keys: 'Mod+2', keywords: ['chat', 'duihua', 'dh'], run: () => this.switchView('chat') },
+   { group: '跳转与常用', sym: '□', label: '打开笔记', keys: 'Mod+3', keywords: ['notes', 'vault', 'biji', 'bj'], run: () => this.switchView('notes') },
+   { group: '跳转与常用', sym: '○', label: '打开知识网', keys: 'Mod+4', keywords: ['graph', 'zhishiwang', 'zsw', 'tupu'], run: () => this.switchView('graph') },
+   { group: '跳转与常用', sym: '△', label: '打开练习', keys: 'Mod+5', keywords: ['learn', 'practice', 'lianxi', 'lx', 'shuati'], run: () => this.switchView('learn') },
+   { group: '跳转与常用', sym: '▶', label: '打开网课字幕与听记', keys: 'Mod+6', keywords: ['media', 'course', 'wangke', 'wk'], run: () => this.switchView('media') },
+   { group: '跳转与常用', sym: '↓', label: '打开资料商城（开放题库与讲义下载）', keywords: ['store', 'pack', 'ziliao', 'zl', 'shangcheng'], run: () => this.switchView('store', { tab: 'all' }) },
+   ...(!isMob ? [{ group: '跳转与常用', sym: '?', label: '查看全部快捷键速查表', keys: 'Mod+/', keywords: ['shortcut', 'help', 'kuaijiejian', 'kjj'], run: () => openShortcutsModal() }] : []),
    ...(this.spiroWidget
     ? [
        {
+        group: '工作台与工具',
         sym: '○',
         label: isMob ? '展开或收起底部圆环导航' : '展开或收起右下角圆盘导航',
+        keywords: ['spiro', 'ball', 'yuanpan', 'yp'],
         run: () => {
          if (!this.spiroWidget.visible) this.spiroWidget.setVisible(true);
          this.spiroWidget.engine.triggerPrimaryInteract();
         },
        },
        {
+        group: '工作台与工具',
         sym: '◌',
-        label: isMob ? '显示或收起底部圆环' : '显示或隐藏右下角圆盘 (Alt+S)',
+        label: isMob ? '显示或收起底部圆环' : '显示或隐藏右下角圆盘',
+        keys: isMob ? '' : 'Alt+S',
+        keywords: ['spiro', 'hide', 'yuanpan', 'yp'],
         run: () => this.spiroWidget.toggleVisible(),
        },
       ]
     : []),
+   { group: '工作台与工具', sym: '⇄', label: isMob ? '连接电脑同步资料' : '连接手机与双向同步', keywords: ['sync', 'mobile', 'tongbu', 'tb'], run: () => this.switchView('studio', 'sync') },
+   { group: '工作台与工具', sym: '⊕', label: '设置 · 扩展能力', keywords: ['plugin', 'chajian', 'cj', 'kuozhan'], run: () => this.switchView('studio', 'plugins') },
+   { group: '工作台与工具', sym: '∇', label: '设置 · 工具与代码环境', keywords: ['tools', 'gongju', 'gj'], run: () => this.switchView('studio', 'tools') },
+   { group: '工作台与工具', sym: '∮', label: '设置 · 学习技能', keywords: ['skills', 'jineng', 'jn'], run: () => this.switchView('studio', 'skills') },
+   { group: '工作台与工具', sym: '⧖', label: '设置 · 长期记忆（V6）', keywords: ['memory', 'jiyi', 'jy', 'v6'], run: () => this.switchView('studio', 'memlab') },
+   { group: '工作台与工具', sym: '◎', label: '设置 · 运行状态、更新与诊断', keywords: ['about', 'update', 'diag', 'guanyu', 'gy', 'gengxin', 'gx', 'zhenduan'], run: () => this.switchView('studio', 'stack') },
    {
-    sym: '⊕',
-    label: isMob ? '手机安全修复与诊断' : '界面异常修复与诊断',
-    run: () => openRepairModeModal(this),
-   },
-   {
-    sym: '↺',
-    label: '恢复默认状态（登出清空 · 保留 API 与 Token Plan）',
-    run: () => this.studio?.openResetToDefaultModal?.(),
-   },
-   {
-    sym: '⇄',
-    label: isMob ? '连接电脑同步资料' : '连接手机与双向同步',
-    run: () => this.switchView('studio', 'sync'),
-   },
-   {
+    group: '工作台与工具',
     sym: '◇',
     label: isMob ? '改学段、年级和专业' : '修改学段、年级与在学方向',
+    keywords: ['profile', 'stage', 'xueduan', 'xd', 'zhuanye'],
     run: () =>
      openOnboardingModal(this, async () => {
-      await this.chat.daily.load(true);
+      await this.refreshDaily(true);
       if (this.currentView === 'chat') this.chat.render();
      }),
    },
    {
+    group: '工作台与工具',
     sym: '◎',
     label: isMob ? '定个学习目标，让 AI 帮你拆步骤' : '管理学习目标，让 AI 帮你拆解步骤',
+    keywords: ['goal', 'plan', 'mubiao', 'mb', 'jihua'],
     run: () =>
      openGoalPlannerModal(this, async () => {
-      await this.chat.daily.load(true);
+      await this.refreshDaily(true);
       if (this.currentView === 'chat') this.chat.render();
       else if (this.currentView === 'learn') await this.learn.show();
      }),
    },
-   {
-    sym: '◈',
-    label: this.chat.homeMode === 'daily' ? '切到对话' : '回到今日',
-    run: () => this.chat.setHomeMode(this.chat.homeMode === 'daily' ? 'chat' : 'daily'),
-   },
-   { sym: '◇', label: isMob ? '新开一轮随便聊' : '新开自由问答', run: () => this.chat.createNewSession('chat') },
-   { sym: '△', label: isMob ? '让 AI 一步步带着学' : '新开一步步带学对话', run: () => this.chat.createNewSession('tutor') },
-   { sym: '⇄', label: isMob ? '用费曼法考考自己' : '新开费曼复述自测', run: () => this.chat.createNewSession('feynman') },
-   ...(!isMob ? [{ sym: '⫿', label: '左右双栏并排看对话 (Ctrl+\\)', run: () => this.chat.openInSplit(this.chat.activeSid) }] : []),
-   { sym: '⑂', label: isMob ? '顺着刚才换个思路聊' : '从当前对话分出一条新思路', run: () => this.chat.forkSession(this.chat.activeSid) },
-   { sym: '□', label: '打开笔记', run: () => this.switchView('notes') },
-   { sym: '○', label: '打开知识网', run: () => this.switchView('graph') },
-   { sym: '△', label: '打开练习', run: () => this.switchView('learn') },
-   { sym: '↓', label: '打开资料商城（开放题库与讲义下载）', run: () => this.switchView('store', { tab: 'all' }) },
-   { sym: '▶', label: '打开网课字幕与听记', run: () => this.switchView('media') },
-   { sym: '⊕', label: '设置 · 扩展能力', run: () => this.switchView('studio', 'plugins') },
-   { sym: '∇', label: '设置 · 工具与代码环境', run: () => this.switchView('studio', 'tools') },
-   { sym: '∮', label: '设置 · 学习技能', run: () => this.switchView('studio', 'skills') },
-   { sym: '⧖', label: '设置 · 长期记忆（V6）', run: () => this.switchView('studio', 'memlab') },
-   { sym: '◎', label: isMob ? '连接电脑或配手机模型' : '连接手机与本机服务', run: () => openServerConfigModal(() => this.chat.daily.load(true)) },
-   { sym: '◐', label: isMob ? '换深色或浅色外观' : '切换浅色或深色界面', run: () => document.getElementById('btnThemeInvert')?.click() },
+   { group: '工作台与工具', sym: '◎', label: isMob ? '连接电脑或配手机模型' : '连接手机与本机服务', keywords: ['server', 'fuwu', 'fw'], run: () => openServerConfigModal(() => this.refreshDaily(true)) },
+   { group: '工作台与工具', sym: '⊕', label: isMob ? '手机安全修复与诊断' : '界面异常修复与诊断', keywords: ['repair', 'safe', 'xiufu', 'xf', 'zhenduan'], run: () => openRepairModeModal(this) },
+   { group: '工作台与工具', sym: '↺', label: '恢复默认状态（登出清空 · 保留 API 与 Token Plan）', keywords: ['reset', 'chongzhi', 'cz'], run: () => this.studio?.openResetToDefaultModal?.() },
+   { group: '外观与主题', sym: '◐', label: isMob ? '换深色或浅色外观' : '切换浅色或深色界面', keywords: ['theme', 'dark', 'light', 'zhuti', 'zt', 'shense', 'qianse'], run: () => document.getElementById('btnThemeInvert')?.click() },
    ...UI_SKINS.map((sk) => ({
+    group: '外观与主题',
     icon: sk.icon,
     label: `切换外观风格：${sk.label}（${sk.badge}）`,
+    keywords: ['skin', 'pifu', 'pf', sk.id, sk.label],
     run: () => {
      this.applySkin(sk.id, { persist: true, interactive: true });
      toast(`已切换风格：${sk.label}`, sk.icon, 2000);
     },
    })),
   ];
+
+  const staticActions = [...contextActions, ...globalActions];
+  let renderedActions = [];
+  const phText = translateUiString(isMob ? '搜你想去的地方…' : '搜索命令、笔记、对话或拼音首字母…');
+
+  if (isAnchored && triggerEl) {
+   triggerEl.classList.add('is-palette-open');
+  }
+
+  let paletteBoxEl = null;
+  let paletteBodyEl = null;
+
   openModal({
-   title: isMob ? '快捷入口' : '快捷操作 (Ctrl+K)',
-   width: 520,
+   title: isMob ? '快捷入口' : '快捷命令',
+   ariaLabel: isMob ? '快捷入口' : '快捷命令',
+   hideHeader: true,
+   width: targetW,
+   backdropClass: `is-cmd-palette${isAnchored ? ' is-anchored' : ' is-fallback'}`,
+   boxClass: `is-cmd-palette${isAnchored ? ' is-anchored' : ' is-fallback'}`,
    bodyHTML: `
-    <input class="input" id="cmdPalFilter" placeholder="${isMob ? '搜你想去的地方…' : '搜你想做的操作，回车立即执行…'}" style="margin-bottom:10px">
-    <div id="cmdPalList" style="display:grid;gap:4px"></div>
+    <div class="kw-cmd-search-bar${isAnchored ? ' is-anchored' : ''}" id="cmdPalSearchBar">
+     <svg class="kw-cmd-search-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.8"/><path d="M10.8 10.8L14 14"/></svg>
+     <input class="kw-cmd-input" id="cmdPalFilter" autocomplete="off" spellcheck="false" placeholder="${esc(phText)}">
+     <button type="button" class="kw-cmd-clear-btn hidden" id="cmdPalClearBtn" title="${esc(translateUiString('清空搜索'))}" aria-label="${esc(translateUiString('清空搜索'))}">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+     </button>
+     <button type="button" class="kw-cmd-esc-btn${isMob ? ' is-mob-cancel' : ''}" id="cmdPalEscBtn" title="${esc(translateUiString(isMob ? '取消' : '关闭 (Esc)'))}" aria-label="${esc(translateUiString(isMob ? '取消' : '关闭 (Esc)'))}">
+      ${isMob ? `<span class="kw-cmd-cancel-txt">${esc(translateUiString('取消'))}</span>` : '<kbd class="kw-kbd kw-cmd-esc-kbd">Esc</kbd>'}
+     </button>
+    </div>
+    <div class="kw-cmd-body" id="cmdPalBody">
+     <div id="cmdPalList" class="kw-cmd-list" role="listbox"></div>
+     <div class="kw-cmd-foot hide-on-mobile" aria-hidden="true">
+      <div class="kw-cmd-foot-hints">
+       <span class="kw-cmd-foot-hint"><kbd class="kw-kbd">↑</kbd><kbd class="kw-kbd">↓</kbd><span>${esc(translateUiString('切换项'))}</span></span>
+       <span class="kw-cmd-foot-hint"><kbd class="kw-kbd">↵</kbd><span>${esc(translateUiString('执行'))}</span></span>
+      </div>
+      <span class="kw-cmd-foot-count kw-num" id="cmdPalCount"></span>
+     </div>
+    </div>
    `,
+   onBeforeClose: ({ host, box, reason }) => {
+    this._cmdPaletteClose = null;
+    if (!isAnchored || !expressive || reason === 'execute' || !box) {
+     return overlayExitMs();
+    }
+    host?.classList.add('is-fold-closing');
+    const curRect = box.getBoundingClientRect();
+    const livePill = triggerEl ? triggerEl.getBoundingClientRect() : null;
+    const toW = livePill && livePill.width >= 80 ? Math.round(livePill.width) : pillW;
+    const toH = livePill && livePill.height >= 20 ? Math.round(livePill.height) : pillH;
+    const closeDur = scaledMs(160);
+    box.style.width = `${Math.round(curRect.width)}px`;
+    box.style.height = `${Math.round(curRect.height)}px`;
+    box.animate(
+     [
+      {
+       width: `${Math.round(curRect.width)}px`,
+       height: `${Math.round(curRect.height)}px`,
+       boxShadow: 'var(--shadow-pop)',
+      },
+      {
+       width: `${toW}px`,
+       height: `${toH}px`,
+       boxShadow: 'var(--shadow-sm)',
+      },
+     ],
+     {
+      duration: closeDur,
+      easing: 'cubic-bezier(0.2, 0, 0, 1)',
+      fill: 'forwards',
+     }
+    );
+    paletteBodyEl?.animate(
+     [
+      { opacity: 1, transform: 'translateY(0)' },
+      { opacity: 0, transform: 'translateY(-4px)' },
+     ],
+     {
+      duration: scaledMs(85),
+      easing: 'cubic-bezier(0.2, 0, 0, 1)',
+      fill: 'forwards',
+     }
+    );
+    return closeDur;
+   },
+   onClose: () => {
+    this._cmdPaletteClose = null;
+    triggerEl?.classList.remove('is-palette-open');
+   },
    onMount: (mRoot, close) => {
+    this._cmdPaletteClose = close;
+    mRoot.style.setProperty('--cp-anchor-top', `${anchorTop}px`);
+    mRoot.style.setProperty('--cp-pill-w', `${pillW}px`);
+    mRoot.style.setProperty('--cp-pill-h', `${pillH}px`);
+    mRoot.style.setProperty('--cp-panel-w', `${targetW}px`);
+
+    paletteBoxEl = mRoot.querySelector('.modal-box');
+    paletteBodyEl = mRoot.querySelector('#cmdPalBody');
+    const searchBar = mRoot.querySelector('#cmdPalSearchBar');
     const listEl = mRoot.querySelector('#cmdPalList');
     const inp = mRoot.querySelector('#cmdPalFilter');
+    const clearBtn = mRoot.querySelector('#cmdPalClearBtn');
+    const escBtn = mRoot.querySelector('#cmdPalEscBtn');
+    const countEl = mRoot.querySelector('#cmdPalCount');
     let activeIdx = 0;
-    const syncActive = () => {
+    let lastPtrX = -1;
+    let lastPtrY = -1;
+
+    const syncActive = (scroll = true) => {
      const items = Array.from(listEl.querySelectorAll('[data-cidx]'));
      if (!items.length) {
       activeIdx = -1;
@@ -1533,51 +2191,195 @@ class KnowWeaveApp {
       const isAct = idx === activeIdx;
       el.classList.toggle('active', isAct);
       el.setAttribute('aria-selected', isAct ? 'true' : 'false');
-      if (isAct) el.scrollIntoView?.({ block: 'nearest' });
+      if (isAct && scroll) el.scrollIntoView?.({ block: 'nearest' });
      });
      return items;
     };
+
+    let ftsTimer = 0;
+    let ftsSeq = 0;
+    let paletteAlive = true;
+
     const draw = (q = '') => {
-     const qLow = q.trim().toLowerCase();
-     const filtered = actions.filter((a) => {
-      if (!qLow) return true;
-      const tr = translateUiString(a.label);
-      return a.label.toLowerCase().includes(qLow) || tr.toLowerCase().includes(qLow);
-     });
-     listEl.innerHTML = filtered
-      .map(
-       (a) => `<button type="button" class="pop-item" role="option" data-cidx="${actions.indexOf(a)}">
-       <span class="p-sym">${symToIconHTML(a.icon || a.sym)}</span><span class="p-main">${esc(translateUiString(a.label))}</span>
-      </button>`
-      )
-      .join('');
-     activeIdx = filtered.length ? 0 : -1;
-     const items = syncActive();
-     items.forEach((b, idx) => {
-      b.onmouseenter = () => {
-       activeIdx = idx;
-       syncActive();
-      };
-      b.onclick = () => {
-       close();
-       actions[Number(b.dataset.cidx)]?.run();
-      };
-     });
+     const trimmed = String(q || '').trim();
+     searchBar?.classList.toggle('has-query', trimmed.length > 0);
+     clearBtn?.classList.toggle('hidden', trimmed.length === 0);
+     let filtered = [];
+     if (!trimmed) {
+      filtered = [...recentActions, ...staticActions];
+     } else {
+      const matchedNotes = allNoteActions.filter((a) => matchCommandQuery(a, q)).slice(0, 12);
+      const seenNotePaths = new Set(matchedNotes.map((a) => a.notePath));
+      const matchedFts = ftsNoteActions.filter((a) => a.notePath && !seenNotePaths.has(a.notePath)).slice(0, 8);
+      const matchedSess = allSessionActions.filter((a) => matchCommandQuery(a, q)).slice(0, 8);
+      const matchedStatic = staticActions.filter((a) => matchCommandQuery(a, q));
+      filtered = [...matchedNotes, ...matchedFts, ...matchedSess, ...matchedStatic];
+     }
+     renderedActions = filtered;
+     if (countEl) {
+      countEl.textContent = getUiLang() === 'en' ? `${filtered.length} items` : `${filtered.length} 项`;
+     }
+     if (!filtered.length) {
+      listEl.innerHTML = `<div class="tiny" style="padding:18px 8px;text-align:center">${esc(translateUiString('没有匹配的命令或记录'))}</div>`;
+      activeIdx = -1;
+      return;
+     }
+     let lastGrp = '';
+     const htmlParts = [];
+     for (let cidx = 0; cidx < filtered.length; cidx++) {
+      const a = filtered[cidx];
+      const grp = a.group || '';
+      if (grp && grp !== lastGrp) {
+       lastGrp = grp;
+       htmlParts.push(`<div class="kw-cmd-group-hd">${esc(translateUiString(grp))}</div>`);
+      }
+      htmlParts.push(`<button type="button" class="pop-item kw-cmd-row" role="option" data-cidx="${cidx}">
+       <span class="p-sym">${symToIconHTML(a.icon || a.sym)}</span>
+       <span class="p-main">
+        <div class="p-title-row"><span class="kw-trunc-auto">${esc(a.notePath || a.group === '对话' ? a.label : translateUiString(a.label))}</span></div>
+        ${a.sub ? `<div class="p-sub">${esc(a.notePath ? a.sub : translateUiString(a.sub))}</div>` : ''}
+       </span>
+       ${a.keys ? `<span class="kw-cmd-kbd">${renderKbdHTML(a.keys)}</span>` : ''}
+      </button>`);
+     }
+     listEl.innerHTML = htmlParts.join('');
+     activeIdx = 0;
+     syncActive(false);
     };
+
+    // 打开面板即静默拉取最新实时笔记列表，自动清洗失效 LRU 僵尸路径，确保新建/移目录笔记秒级可搜
+    if (!isMobileUnconfigured()) {
+     const cacheFresh = this._cmdNotesCache && Date.now() - this._cmdNotesCache.ts < 12000;
+     const applyNotesList = (notesList) => {
+      if (!paletteAlive || !Array.isArray(notesList)) return;
+      const activeNotes = notesList.filter((n) => n && n.path && !n.archived);
+      const liveSet = new Set(activeNotes.map((n) => n.path));
+      recentActions = buildRecentActions(liveSet);
+      allNoteActions = activeNotes.map((n) => mapNoteToAction(n, '笔记'));
+      draw(inp.value);
+     };
+     if (cacheFresh) {
+      applyNotesList(this._cmdNotesCache.items);
+     } else {
+      api.get('/api/notes/list')
+       .then((list) => {
+        if (Array.isArray(list)) {
+         this._cmdNotesCache = { ts: Date.now(), items: list };
+         applyNotesList(list);
+        }
+       })
+       .catch(() => {});
+     }
+    }
+
+    // 键盘与指针零冲突：仅监听 mousemove 且坐标位移 >= 2px 时更新高亮，避免键盘滚动时静止光标反抢焦点
+    listEl.addEventListener('mousemove', (ev) => {
+     if (Math.hypot(ev.clientX - lastPtrX, ev.clientY - lastPtrY) < 2) return;
+     lastPtrX = ev.clientX;
+     lastPtrY = ev.clientY;
+     const btn = ev.target instanceof Element ? ev.target.closest('[data-cidx]') : null;
+     if (!btn) return;
+     const items = Array.from(listEl.querySelectorAll('[data-cidx]'));
+     const idx = items.indexOf(btn);
+     if (idx >= 0 && idx !== activeIdx) {
+      activeIdx = idx;
+      syncActive(false);
+     }
+    });
+
+    listEl.addEventListener('click', (ev) => {
+     const btn = ev.target instanceof Element ? ev.target.closest('[data-cidx]') : null;
+     if (!btn) return;
+     const action = renderedActions[Number(btn.dataset.cidx)];
+     paletteAlive = false;
+     clearTimeout(ftsTimer);
+     close({ reason: 'execute' });
+     action?.run();
+    });
+
+    clearBtn?.addEventListener('click', () => {
+     inp.value = '';
+     ftsNoteActions = [];
+     draw('');
+     inp.focus();
+    });
+    escBtn?.addEventListener('click', () => {
+     paletteAlive = false;
+     clearTimeout(ftsTimer);
+     close({ reason: 'button' });
+    });
+
     draw();
+
+    // 桌面顶栏搜索舱原位舒展动效：从 #kwTopSearchTrigger 精确尺寸对称扩宽并向下展开，零文字拉伸、边框阴影全程锐利
+    if (isAnchored && expressive && paletteBoxEl) {
+     const targetRect = paletteBoxEl.getBoundingClientRect();
+     const targetH = Math.max(pillH + 64, Math.round(targetRect.height));
+     const openDur = scaledMs(260);
+     paletteBoxEl.animate(
+      [
+       {
+        width: `${pillW}px`,
+        height: `${pillH}px`,
+        boxShadow: 'var(--shadow-sm)',
+       },
+       {
+        width: `${targetW}px`,
+        height: `${targetH}px`,
+        boxShadow: 'var(--shadow-pop)',
+       },
+      ],
+      {
+       duration: openDur,
+       easing: 'cubic-bezier(0.2, 1.01, 0.32, 1)',
+      }
+     );
+     paletteBodyEl?.animate(
+      [
+       { opacity: 0, transform: 'translateY(-6px)' },
+       { opacity: 1, transform: 'translateY(0)' },
+      ],
+      {
+       duration: scaledMs(200),
+       delay: scaledMs(40),
+       easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+       fill: 'backwards',
+      }
+     );
+    }
+
     inp.focus();
-    inp.oninput = () => draw(inp.value);
+    inp.oninput = () => {
+     const qNow = inp.value;
+     ftsNoteActions = [];
+     draw(qNow);
+     clearTimeout(ftsTimer);
+     const trimmed = String(qNow || '').trim();
+     if (!trimmed || isMobileUnconfigured()) return;
+     const mySeq = ++ftsSeq;
+     ftsTimer = setTimeout(async () => {
+      try {
+       const res = await api.get(`/api/notes/search?q=${encodeURIComponent(trimmed)}&mode=fts&limit=8`);
+       if (!paletteAlive || mySeq !== ftsSeq || String(inp.value || '').trim() !== trimmed) return;
+       const hits = Array.isArray(res?.results) ? res.results : [];
+       ftsNoteActions = hits
+        .filter((r) => r?.path)
+        .map((r) => mapNoteToAction(r, '笔记全文命中'));
+       draw(inp.value);
+      } catch {}
+     }, 150);
+    };
     inp.addEventListener('keydown', (e) => {
      const items = Array.from(listEl.querySelectorAll('[data-cidx]'));
      if (!items.length) return;
      if (e.key === 'ArrowDown') {
       e.preventDefault();
       activeIdx = activeIdx < 0 ? 0 : activeIdx + 1;
-      syncActive();
+      syncActive(true);
      } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       activeIdx = activeIdx < 0 ? items.length - 1 : activeIdx - 1;
-      syncActive();
+      syncActive(true);
      } else if (e.key === 'Enter') {
       e.preventDefault();
       const target = items[activeIdx >= 0 ? activeIdx : 0];
@@ -1596,6 +2398,7 @@ window.addEventListener('unhandledrejection', (ev) => {
 });
 app.boot().catch((err) => {
  console.error('[KnowWeave] boot recovered:', err);
+ dismissBootVeil();
  recordBootFailure(err);
  try {
   app.bindGlobalShell();

@@ -8,6 +8,9 @@
 
 import { getApiBase, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { getUiLang } from './i18n.js?v=84';
+import { nativeSafeFetch, nativeStorageGet, nativeStorageSet, streamHttpLines } from './native_bridge.js?v=84';
+
+export { nativeSafeFetch, nativeStorageGet, nativeStorageSet };
 
 const DIRECT_MODELS_KEY = 'kw_direct_models_v1';
 const DIRECT_PROVIDERS_KEY = 'kw_direct_providers_v2';
@@ -31,16 +34,30 @@ function sanitizeProviderError(raw) {
 }
 
 export function inferModelContextWindow(modelId, fallback = 128000) {
-  const m = String(modelId || '').toLowerCase();
-  if (!m) return Number(fallback) || 128000;
+  const m = String(modelId || '').toLowerCase().trim();
+  if (!m) return Math.max(4096, Number(fallback) || 128000);
+  if (m === 'mock' || m.startsWith('mock-')) return 32000;
   const mMatch = m.match(/(?:^|[-_/:])(\d{1,2})m(?=$|[-_/:])/);
-  if (mMatch) return Math.min(2000000, Number(mMatch[1]) * 1000000);
-  const kMatch = m.match(/(?:^|[-_/:])(\d{2,4})k(?=$|[-_/:])/);
+  if (mMatch) return Math.min(2000000, Math.max(1000000, Number(mMatch[1]) * 1000000));
+  const kMatch = m.match(/(?:^|[-_/:])(\d{1,4})k(?=$|[-_/:])/);
   if (kMatch) return Math.max(4096, Number(kMatch[1]) * 1000);
-  if (/gemini|claude/.test(m)) return 200000;
-  if (/deepseek/.test(m)) return 64000;
-  if (/(?:^|[-_/:])(?:0\.5b|1\.5b|1\.7b|2b|3b)|gguf/.test(m)) return 16000;
-  return Number(fallback) || 128000;
+  if (m.includes('gemini-1.5-pro')) return 2000000;
+  if (m.includes('gemini')) return 1000000;
+  if (m.includes('claude')) return 200000;
+  if (m.includes('gpt-4.1')) return 1000000;
+  if (/(?:^|[-_/:])gpt-5/.test(m)) return 400000;
+  if (/(?:^|[-_/:])o[134](?:$|[-_/:])/.test(m)) return 200000;
+  if (m.includes('gpt-4o') || m.includes('gpt-4-turbo')) return 128000;
+  if (m.includes('gpt-3.5')) return 16000;
+  if (/(?:^|[-_/:])gpt-4(?:$|[-_/:])/.test(m)) return 8192;
+  if (m.includes('qwen-long') || m.includes('glm-4-long') || m.includes('minimax-m1') || m.includes('minimax-01')) return 1000000;
+  if (m.includes('kimi-k2') || m.includes('qwen3-coder') || m.includes('qwen3-max') || m.includes('grok-4') || m.includes('doubao-seed')) return 256000;
+  if (/(?:^|[-_/:])glm-5(?:$|[-_/:.])/.test(m) || m.includes('minimax')) return 200000;
+  if (m.includes('deepseek')) return 64000;
+  if (/llama[-_]?3(?:\.0)?(?:$|[-_/:])/.test(m)) return 8192;
+  if (/(?:^|[-_/:])(?:0\.5b|1\.5b|1\.7b|2b|3b)(?:$|[-_/:])|gguf/.test(m)) return 16000;
+  if (/(?:^|[-_/:])(?:4b|7b|8b|9b)(?:$|[-_/:])/.test(m) && !/gpt|claude|gemini/.test(m)) return 32000;
+  return Math.max(4096, Number(fallback) || 128000);
 }
 
 // 内部构建手机本机回环端点（界面与日志绝不明文打印数字回环地址）
@@ -318,7 +335,7 @@ export const DIRECT_PROVIDER_PRESETS = [
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     probeDesc: 'GET /models?key=…',
     planHint: 'Google AI Studio Key 原生流式协议，实时筛选支持对话生成的模型',
-    contextWindow: 200000,
+    contextWindow: 1000000,
     needsKey: true,
     isOnDevice: false,
     isLocal: false,
@@ -440,16 +457,16 @@ export const DIRECT_PROVIDER_PRESETS = [
   {
     id: 'ondevice_gguf',
     region: 'local',
-    label: _isMobEnv ? '手机本机 Ollama / 端侧 GGUF' : '这台电脑的 Ollama / 本地离线模型',
+    label: _isMobEnv ? '手机本机端侧模型服务（GGUF / llama.cpp / Ollama）' : '本机本地模型服务（Ollama / LM Studio / llama.cpp / vLLM / SGLang）',
     protocol: 'openai',
     provider: 'openai',
-    consoleUrl: 'https://ollama.com/',
-    docsUrl: 'https://github.com/shubham0204/SmolChat-Android',
+    consoleUrl: '',
+    docsUrl: 'https://github.com/ggml-org/llama.cpp',
     baseUrl: '__ondevice_port__:8080',
     probeDesc: '本机 GET /v1/models 或 /api/tags',
     planHint: _isMobEnv
-      ? '不用填密钥，手机断网也能问；模型名直接从手机本机服务拉取，不暴露任何数字地址'
-      : '不用填密钥，电脑断网也能问；模型名直接从这台电脑本机服务端口拉取',
+      ? '不用填密钥，手机断网也能问；兼容 OpenAI /api/tags 本地推理端口，模型名直接从本机拉取'
+      : '不用填密钥，电脑断网也能问；兼容任意 OpenAI 协议本机推理服务（Ollama / LM Studio / llama.cpp / vLLM / SGLang）',
     contextWindow: 16000,
     needsKey: false,
     isOnDevice: true,
@@ -459,33 +476,7 @@ export const DIRECT_PROVIDER_PRESETS = [
   },
 ];
 
-/* ==================== 原生持久化 KV 与密钥保险箱 ==================== */
-export function nativeStorageSet(key, strVal) {
-  try {
-    if (strVal === null || strVal === undefined) localStorage.removeItem(key);
-    else localStorage.setItem(key, String(strVal));
-  } catch {}
-  try {
-    window.KnowWeaveNative?.setItem?.(key, strVal === null || strVal === undefined ? '' : String(strVal));
-  } catch {}
-}
-
-export function nativeStorageGet(key) {
-  try {
-    const nVal = window.KnowWeaveNative?.getItem?.(key);
-    if (nVal && String(nVal).trim()) {
-      try {
-        if (!localStorage.getItem(key)) localStorage.setItem(key, nVal);
-      } catch {}
-      return String(nVal);
-    }
-  } catch {}
-  try {
-    return localStorage.getItem(key) || '';
-  } catch {
-    return '';
-  }
-}
+/* ==================== 原生持久化密钥保险箱（KV/流式桥接已下沉至 native_bridge.js） ==================== */
 
 export function saveModelSecretKey(modelId, apiKey) {
   if (!modelId) return false;
@@ -850,7 +841,28 @@ async function fetchJsonTextViaBridge({ url, headers = {}, timeoutMs = 12000 }) 
   }
 }
 
-function extractModelIdsFromPayload(json, isGemini = false) {
+function extractUpstreamContextWindow(m) {
+  if (!m || typeof m !== 'object') return 0;
+  const cands = [
+    m.context_length,
+    m.context_window,
+    m.contextWindow,
+    m.max_context_length,
+    m.max_model_len,
+    m.max_input_tokens,
+    m.inputTokenLimit,
+    m.input_token_limit,
+    m.top_provider?.context_length,
+    m.architecture?.context_length,
+  ];
+  for (const raw of cands) {
+    const v = Number(raw);
+    if (Number.isFinite(v) && v >= 2048 && v <= 10000000) return Math.round(v);
+  }
+  return 0;
+}
+
+function extractModelEntriesFromPayload(json, isGemini = false) {
   let arr = [];
   if (Array.isArray(json)) {
     arr = json;
@@ -869,7 +881,8 @@ function extractModelIdsFromPayload(json, isGemini = false) {
     .map((m) => {
       const raw = typeof m === 'string' ? m : m?.id || m?.model || m?.model_id || m?.name || '';
       const clean = String(raw || '').trim();
-      return isGemini || clean.startsWith('models/gemini') ? clean.replace(/^models\//, '') : clean;
+      const id = isGemini || clean.startsWith('models/gemini') ? clean.replace(/^models\//, '') : clean;
+      return id ? { id, upstreamCtx: typeof m === 'object' ? extractUpstreamContextWindow(m) : 0 } : null;
     })
     .filter(Boolean);
 }
@@ -960,7 +973,7 @@ export async function fetchProviderAvailableModels({
   }
 
   try {
-    let ids = [];
+    let entries = [];
     if (resolvedProto === 'anthropic') {
       const txt = await fetchJsonTextViaBridge({
         url: `${resolvedBase.replace(/\/v1$/i, '')}/v1/models`,
@@ -970,13 +983,13 @@ export async function fetchProviderAvailableModels({
           'anthropic-version': '2023-06-01',
         },
       });
-      ids = extractModelIdsFromPayload(JSON.parse(txt || '{}'), false);
+      entries = extractModelEntriesFromPayload(JSON.parse(txt || '{}'), false);
     } else if (resolvedProto === 'gemini' && !/\/openai$/i.test(resolvedBase)) {
       const txt = await fetchJsonTextViaBridge({
         url: `${resolvedBase.replace(/\/models$/i, '')}/models?key=${encodeURIComponent(resolvedKey)}`,
         headers: { Accept: 'application/json' },
       });
-      ids = extractModelIdsFromPayload(JSON.parse(txt || '{}'), true);
+      entries = extractModelEntriesFromPayload(JSON.parse(txt || '{}'), true);
     } else {
       const hdrs = { Accept: 'application/json' };
       if (resolvedKey) {
@@ -994,27 +1007,33 @@ export async function fetchProviderAvailableModels({
       for (const u of candidateUrls) {
         try {
           const txt = await fetchJsonTextViaBridge({ url: u, headers: hdrs });
-          const parsed = extractModelIdsFromPayload(JSON.parse(txt || '{}'), false);
+          const parsed = extractModelEntriesFromPayload(JSON.parse(txt || '{}'), false);
           if (parsed.length) {
-            ids = parsed;
+            entries = parsed;
             break;
           }
         } catch (subErr) {
           lastInnerErr = subErr;
         }
       }
-      if (!ids.length && resolvedLoc) {
+      if (!entries.length && resolvedLoc) {
         // 兼容 Ollama 原生 /api/tags
         const ollamaBase = buildOnDevicePortUrl(onDevicePort || 11434, '');
         const txt2 = await fetchJsonTextViaBridge({ url: `${ollamaBase}/api/tags`, headers: { Accept: 'application/json' } });
-        ids = extractModelIdsFromPayload(JSON.parse(txt2 || '{}'), false);
-      } else if (!ids.length && lastInnerErr) {
+        entries = extractModelEntriesFromPayload(JSON.parse(txt2 || '{}'), false);
+      } else if (!entries.length && lastInnerErr) {
         throw lastInnerErr;
       }
     }
 
-    const uniq = Array.from(new Set(ids.map((x) => String(x).trim()).filter(Boolean)));
-    if (!uniq.length) {
+    const uniqMap = new Map();
+    for (const item of entries) {
+      const id = String(item?.id || '').trim();
+      if (id && !uniqMap.has(id)) {
+        uniqMap.set(id, item.upstreamCtx || 0);
+      }
+    }
+    if (!uniqMap.size) {
       return {
         ok: false,
         models: [],
@@ -1023,9 +1042,9 @@ export async function fetchProviderAvailableModels({
     }
     return {
       ok: true,
-      models: uniq.map((id) => ({
+      models: Array.from(uniqMap.entries()).map(([id, upstreamCtx]) => ({
         id,
-        contextWindow: inferModelContextWindow(id, preset?.contextWindow || 128000),
+        contextWindow: upstreamCtx || inferModelContextWindow(id, preset?.contextWindow || 128000),
       })),
       warning: '',
     };
@@ -1137,14 +1156,7 @@ function resolveActualEndpointUrl(modelEntry) {
   return rawBase.replace(/\/+$/, '');
 }
 
-/* ==================== 原生桥接 / Web Fetch 统一流式行读取器 ==================== */
-const _nativeCallbacks = new Map();
-if (typeof window !== 'undefined') {
-  window.__kwOnNativeStream = (reqId, kind, payload) => {
-    const cb = _nativeCallbacks.get(reqId);
-    if (cb) cb(kind, payload);
-  };
-}
+/* ==================== 原生密钥保险箱（Fail-Closed AndroidKeyStore 守卫） ==================== */
 
 export function nativeSecretSet(key, val) {
   const clean = String(val || '').trim();
@@ -1189,160 +1201,6 @@ export function nativeSecretGet(key) {
   }
 }
 
-export async function nativeSafeFetch({ url, method = 'GET', headers = {}, body = '', timeoutMs = 20000 } = {}) {
-  const hasNative = typeof window !== 'undefined' && Boolean(window.KnowWeaveNative?.startStream);
-  if (hasNative) {
-    const reqId = `nsync_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let status = 200;
-      const lines = [];
-      const timer = timeoutMs
-        ? setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            _nativeCallbacks.delete(reqId);
-            try {
-              window.KnowWeaveNative.cancelStream(reqId);
-            } catch {}
-            const err = new Error('网络请求超时');
-            err.name = 'AbortError';
-            reject(err);
-          }, timeoutMs)
-        : null;
-      const finish = (fn, arg) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        _nativeCallbacks.delete(reqId);
-        fn(arg);
-      };
-      _nativeCallbacks.set(reqId, (kind, payload) => {
-        if (kind === 'open') {
-          status = Number(payload) || 200;
-        } else if (kind === 'line') {
-          lines.push(String(payload ?? ''));
-        } else if (kind === 'done') {
-          finish(resolve, { ok: status >= 200 && status < 300, status, text: lines.join('\n') });
-        } else if (kind === 'http_error') {
-          const idx = String(payload).indexOf(':');
-          const code = idx > 0 ? Number(payload.slice(0, idx)) || 500 : 500;
-          const detail = idx > 0 ? payload.slice(idx + 1) : String(payload || '');
-          finish(resolve, { ok: false, status: code, text: detail });
-        } else if (kind === 'error') {
-          finish(reject, new Error(String(payload || '网络连接失败')));
-        }
-      });
-      window.KnowWeaveNative.startStream(reqId, url, method, JSON.stringify(headers || {}), String(body || ''));
-    });
-  }
-  const ctrl = new AbortController();
-  const timer = timeoutMs ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
-  try {
-    const res = await fetch(url, {
-      method,
-      headers,
-      body: method === 'GET' || method === 'HEAD' ? undefined : body,
-      signal: ctrl.signal,
-    });
-    const text = await res.text().catch(() => '');
-    return { ok: res.ok, status: res.status, text };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-async function streamHttpLines({ url, method = 'POST', headers = {}, body = '', signal, onLine }) {
-  const hasNative = typeof window !== 'undefined' && Boolean(window.KnowWeaveNative?.startStream);
-  if (hasNative) {
-    const reqId = `nreq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    return new Promise((resolve, reject) => {
-      let aborted = false;
-      const cleanup = () => {
-        _nativeCallbacks.delete(reqId);
-        signal?.removeEventListener?.('abort', onAbort);
-      };
-      const onAbort = () => {
-        aborted = true;
-        cleanup();
-        try {
-          window.KnowWeaveNative.cancelStream(reqId);
-        } catch {}
-        const err = new Error('已停止生成');
-        err.name = 'AbortError';
-        reject(err);
-      };
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
-      signal?.addEventListener?.('abort', onAbort, { once: true });
-
-      _nativeCallbacks.set(reqId, (kind, payload) => {
-        if (aborted) return;
-        if (kind === 'line') {
-          onLine?.(payload);
-        } else if (kind === 'done') {
-          cleanup();
-          resolve();
-        } else if (kind === 'http_error') {
-          cleanup();
-          const idx = String(payload).indexOf(':');
-          const code = idx > 0 ? payload.slice(0, idx) : 'HTTP';
-          const detail = idx > 0 ? payload.slice(idx + 1) : payload;
-          let msg = `模型接口返回异常 (${code})`;
-          try {
-            const j = JSON.parse(detail);
-            msg = j?.error?.message || j?.message || j?.detail || msg;
-          } catch {
-            if (detail) msg = `${msg}：${String(detail).slice(0, 140)}`;
-          }
-          reject(new Error(msg));
-        } else if (kind === 'error') {
-          cleanup();
-          reject(new Error(payload || '连接模型服务失败，请检查网络或配置'));
-        }
-      });
-
-      window.KnowWeaveNative.startStream(reqId, url, method, JSON.stringify(headers), body);
-    });
-  }
-
-  // Web / 桌面浏览器回退标准 Fetch ReadableStream
-  const res = await fetch(url, {
-    method,
-    headers,
-    body: method === 'GET' ? undefined : body,
-    signal,
-  });
-  if (!res.ok) {
-    const errTxt = await res.text().catch(() => '');
-    let msg = `模型接口异常 (HTTP ${res.status})`;
-    try {
-      const j = JSON.parse(errTxt);
-      msg = j?.error?.message || j?.message || msg;
-    } catch {
-      if (errTxt) msg = `${msg}：${errTxt.slice(0, 140)}`;
-    }
-    throw new Error(msg);
-  }
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = '';
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let nl;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const ln = buf.slice(0, nl).replace(/\r$/, '');
-      buf = buf.slice(nl + 1);
-      onLine?.(ln);
-    }
-  }
-  if (buf.trim()) onLine?.(buf.replace(/\r$/, ''));
-}
-
 /* ==================== 手机本地笔记/资料库检索与多规则教学提示词组装 ==================== */
 export function loadLocalLearnRules() {
   try {
@@ -1357,6 +1215,81 @@ export function loadLocalLearnRules() {
     { id: 'r2', subject: 'global', category: '表达形式', text: '复杂逻辑配合清晰步骤拆解或可运行代码示例，减少空洞铺垫', enabled: true, origin: 'preset', pinned: false, evidence: '' },
     { id: 'r3', subject: 'global', category: '随堂检验', text: '讲完关键概念后追问一个易错边界条件帮助巩固', enabled: true, origin: 'preset', pinned: false, evidence: '' },
   ];
+}
+
+const _DIRECT_HABIT_FAMILIES = [
+  [/嵌入式|stm32|单片机|mcu|硬件|数字逻辑|数字电路|模拟电路|模电|数电|verilog|fpga|gpio|dma|nvic|寄存器|电路/i, 'embedded_hw'],
+  [/数学|高数|微积分|线代|线性代数|概率|数理统计|统计学|实变|泛函|抽象代数|群论|拓扑|微分方程|复变|离散数学|数值分析|运筹|建模|傅里叶|泰勒/i, 'math'],
+  [/计算机|算法|数据结构|操作系统|组成原理|计网|计算机网络|数据库|sql|编译|python|java|rust|c\+\+|c语言|指针|软件|机器学习|密码学|并发|系统底层|编程/i, 'cs'],
+  [/物理|力学|电磁|热力学|光学|量子|相对论/i, 'physics'],
+  [/自动控制|控制原理|pid|信号与系统|通信原理/i, 'control_signal'],
+  [/英语|英文|雅思|托福|四六级|考研英语/i, 'english'],
+  [/日语|日文|jlpt/i, 'japanese'],
+  [/语文|文学|古文|现代文|中文写作/i, 'chinese_lit'],
+  [/历史|政治|哲学/i, 'history_pol_phil'],
+  [/化学|有机化学|无机化学|物理化学/i, 'chemistry'],
+  [/生物|分子生物|细胞|遗传|医学|生理/i, 'biology_med'],
+  [/经济|宏观|微观|金融|衍生品|会计|财务|管理学/i, 'econ_finance'],
+  [/法学|民法|刑法|宪法|法考/i, 'law'],
+  [/心理|认知偏差|认知心理/i, 'psychology'],
+  [/音乐|乐理|和声|美术|艺术/i, 'music_art'],
+];
+
+function _normHabitSubject(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /^(?:global|_global|all|通用|通用底线|全部|全局|默认)$/i.test(s)) return 'global';
+  return s.replace(/(?:知识库|教材与讲义库|教材库|扩展库|专项教材库)$/, '').trim() || 'global';
+}
+
+function _habitSubjectFamily(subj) {
+  const s = _normHabitSubject(subj);
+  if (s === 'global') return 'global';
+  for (const [pat, fam] of _DIRECT_HABIT_FAMILIES) {
+    if (pat.test(s)) return fam;
+  }
+  return s.toLowerCase();
+}
+
+function _habitSubjectMatches(ruleSubj, querySubj) {
+  const rs = _normHabitSubject(ruleSubj);
+  if (rs === 'global') return true;
+  if (!querySubj) return false;
+  const qs = _normHabitSubject(querySubj);
+  if (qs === 'global') return false;
+  const rl = rs.toLowerCase();
+  const ql = qs.toLowerCase();
+  if (rl === ql || rl.includes(ql) || ql.includes(rl)) return true;
+  return _habitSubjectFamily(rs) === _habitSubjectFamily(qs);
+}
+
+/** 按当前会话学科与 L1 模式过滤讲解习惯（与后端 learner._select_active_habits 同口径，杜绝跨科串味）。 */
+export function filterLocalLearnRulesForSession(rules, session = null) {
+  const mode = String(session?.mode || 'chat').trim().toLowerCase();
+  if (mode === 'feynman') return [];
+  const rawTopic = String(session?.topic || session?.title || '')
+    .replace(/^(?:学习|补短板|巩固|复习|跨科)\s*[·：:]\s*/, '')
+    .trim();
+  const querySubj = /^(?:新对话|学习会话|导师会话|费曼会话|出题会话|精读会话|AI\s*对话|对话)$/i.test(rawTopic)
+    ? ''
+    : rawTopic;
+  const enabled = (Array.isArray(rules) ? rules : []).filter((r) => r && r.enabled !== false && String(r.text || '').trim());
+  const subjRules = [];
+  const globRules = [];
+  for (const r of enabled) {
+    const rs = _normHabitSubject(r.subject);
+    const cat = String(r.category || '');
+    const txt = String(r.text || '');
+    if (mode === 'quiz' && !/随堂检验|巩固|互动检验|错因|测验/i.test(cat)) continue;
+    if (mode === 'reading' && (cat === '代码规范' || /生活类比|生活例子|直观例子|比喻|写代码|代码示例|最小可运行|苏格拉底|追问/i.test(txt))) {
+      continue;
+    }
+    if (rs === 'global') globRules.push({ ...r, subject: 'global' });
+    else if (querySubj && _habitSubjectMatches(rs, querySubj)) subjRules.push({ ...r, subject: rs });
+  }
+  const byPrio = (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+  subjRules.sort(byPrio);
+  globRules.sort(byPrio);
+  return [...subjRules.slice(0, 3), ...globRules.slice(0, 2)].slice(0, 5);
 }
 
 export function saveLocalLearnRules(rules) {
@@ -1393,11 +1326,15 @@ function retrieveLocalStudyContext(query, kbIds = []) {
     }
   }
 
-  let bundle = null;
-  try {
-    const raw = localStorage.getItem('kw_sync_bundle_v1') || localStorage.getItem('kw_synced_bundle_v1');
-    if (raw) bundle = JSON.parse(raw);
-  } catch {}
+  let bundle = (typeof window !== 'undefined' && window.__KW_SYNC_BUNDLE__ && typeof window.__KW_SYNC_BUNDLE__ === 'object')
+    ? window.__KW_SYNC_BUNDLE__
+    : null;
+  if (!bundle) {
+    try {
+      const raw = localStorage.getItem('kw_sync_bundle_v1') || localStorage.getItem('kw_synced_bundle_v1');
+      if (raw) bundle = JSON.parse(raw);
+    } catch {}
+  }
   if (!bundle) return { snippets: [], sources: [] };
 
   const kindNote = uiLang === 'en' ? 'Note' : uiLang === 'ja' ? 'ノート' : '笔记';
@@ -1542,7 +1479,7 @@ export const DIRECT_BUILTIN_SKILLS = [
     name_ja: '論理整理・ノート化',
     description: '梳理本轮因果主线、薄弱点与 Markdown 提纲',
     enabled: 1,
-    instructions: '按「核心因果主线 / 哪里容易错 / 下一步补什么」的清晰结构输出可复盘提纲，直白精炼、不堆空话。',
+    instructions: '按“核心因果主线、哪里容易错、下一步补什么”的清晰结构输出可复盘提纲，直白精炼、不堆空话。',
     instructions_en: 'Output a crisp reviewable Markdown outline structured into: Core Causal Chain, Common Pitfalls, and Next Steps. Keep it concrete and free of filler.',
     instructions_ja: '「中核となる因果の流れ / つまずきやすい点 / 次に補うべき点」の3構成で、復習しやすい簡潔な Markdown アウトラインを出力してください。',
   },
@@ -1604,7 +1541,7 @@ function extractDirectVisualContinuity(historyMessages = [], uiLang = getUiLang(
 function buildDirectPromptParts({ session, tutorName = 'AI 导师', rules = [], ragSnippets = [], logicChain = null, effort = 'medium', activeSkills = [], visualContinuity = [] }) {
   const uiLang = getUiLang();
   const mode = session?.mode || 'chat';
-  const activeRules = (rules || []).filter((r) => r && r.enabled !== false && String(r.text || '').trim());
+  const activeRules = filterLocalLearnRulesForSession(rules, session);
   const activeNodes = logicChain?.nodes?.filter((n) => n.stage !== 'session_branch').slice(-5) || [];
   const convSummary = String(session?.summary || session?.meta?.carried_summary || '').trim().slice(0, 1200);
   const dynamicParts = [];
@@ -1681,7 +1618,7 @@ function buildDirectPromptParts({ session, tutorName = 'AI 导师', rules = [], 
         ? '\nVerify edge cases and counterexamples carefully before stating final conclusions.'
         : '';
     const staticSystem = `You are the learner's dedicated AI tutor in KnowWeave. Always respond in natural English unless the learner explicitly asks for another language.
-Formatting: write clean prose with standard LaTeX ($...$ inline, $$...$$ block) and use code fences only for real code or interactive blocks.
+Formatting: write logical, cohesive prose with clear causal transitions; state conclusions directly rather than overusing "not X, but Y" contrast templates; use standard LaTeX ($...$ inline, $$...$$ block) and code fences only for real code or interactive blocks.
 Prerequisite gap card: when you detect a missing prerequisite blocking understanding, append one \`\`\`prereq single-line JSON block {"missing":"concept","current_topic":"topic","reason":"brief reason","estimated_min":5,"prompt":"focused opening prompt"} to offer a one-click consolidation session.
 Mode: ${modeMapEn[mode] || modeMapEn.chat}${rulesBlock}${effortHint}${summaryBlock}`;
     return { staticSystem, dynamicContext };
@@ -1734,8 +1671,10 @@ Mode: ${modeMapEn[mode] || modeMapEn.chat}${rulesBlock}${effortHint}${summaryBlo
 
   const staticSystem = `你是知络（KnowWeave）中的专属 ${tutorName}。
 表达语言与版面约束：
-- 像头脑清楚、耐心的老师用自然连贯短段讲透道理；仅并列步骤用列表，小标题用“这一步做什么”“哪里容易错”这类直白说法，忌套话开场收尾（如“综上所述/让我们一起探索”）。
-- 禁用审计/工单/空话腔（如审计、合规审计、安全审计、代码审计、日志审计、门禁驳回、风险项、赋能、抓手、闭环对齐、颗粒度、心智负担，专业课点名除外）；禁止用伪专业恐吓当题干；禁用彩色 Emoji、装饰 【】、成串 ***、···、装饰箭头及裸 HTML；数学公式统一用 KaTeX 行内 $...$ 或独立 $$...$$，仅对程序源码或交互块使用代码围栏。
+- 像头脑清楚、耐心的老师用自然连贯短段讲透道理；段内善用“因此、由此可见、然而、相比之下、进而”等逻辑衔接词，绝不连续三句以上电报式短碎句；仅并列步骤用列表，小标题用“这一步做什么”“哪里容易错”这类直白说法，忌套话开场收尾（如“综上所述”“让我们一起探索”）。
+- 优先正面直接陈述结论与依据，减少机械套用“不是……而是……”“并非……而是……”“不仅是……更是……”等修辞模板（仅在纠正学习者具体误解时可偶尔使用一次）；避免以反问句或排比口号推进论述。
+- 严格遵守 GB/T 15834 中文标点规范：中文语境一律使用全角中文标点与弯引号“”，严禁使用日式直角引号；并列项改用顿号“、”或“与、及、或”，严禁用斜杠“/”或间隔号“·”拼接中文并列词（计量单位如 m/s、固定术语如 C/C++ 及外文音译人名如阿兰·图灵除外）；含逗号的长并列分句间用分号“；”，每段破折号“——”最多一处，禁止括号套括号。
+- 禁用审计、工单与空话腔（如审计、合规审计、安全审计、代码审计、日志审计、门禁驳回、风险项、赋能、抓手、闭环对齐、颗粒度、心智负担，专业课点名除外）；禁止用伪专业恐吓当题干；禁用彩色 Emoji、装饰 【】、成串 ***、···、装饰箭头及裸 HTML；数学公式统一用 KaTeX 行内 $...$ 或独立 $$...$$，仅对程序源码或交互块使用代码围栏。
 - 事实边界：绝不编造未检索到的笔记内容、逻辑链节点或教材出处。
 前置巩固建议：若发现学习者因某个前置概念薄弱而卡壳，在先安抚并简要提示后，在回复末尾附加单个 \`\`\`prereq 单行 JSON 块 {"missing":"前置概念名","current_topic":"当前主题","reason":"1句说明为何先补它","estimated_min":5,"prompt":"开新会话先巩固该前置的简明开场提示"}，由前端渲染开新会话先巩固前置按钮。
 当前模式要求：${modePromptMap[mode] || modePromptMap.chat}${rulesBlock}${effortHint}${summaryBlock}`;
@@ -2006,6 +1945,7 @@ export async function streamDirectChatTurn({
 
   const rag = retrieveLocalStudyContext(userContent, session?.kb_ids || []);
   const rules = loadLocalLearnRules();
+  const appliedHabits = filterLocalLearnRulesForSession(rules, session);
   const activeSkills = resolveDirectActiveSkills(skills, userContent);
   const visualActive = activeSkills.some((s) => s.id === 'visual');
   if (activeSkills.length) {
@@ -2031,6 +1971,7 @@ export async function streamDirectChatTurn({
     report: {
       ms: Math.max(1, Math.round(performance.now() - t0)),
       cached: true,
+      applied_habits: appliedHabits,
       used_tokens: Math.ceil(sysPrompt.length * 0.6),
       stages: [
         {
@@ -2059,8 +2000,10 @@ export async function streamDirectChatTurn({
     },
   });
 
-  // 组装上下文历史（按会话窗口预算裁剪）
-  const winLimit = Math.max(8192, Number(session?.settings?.context_window || modelEntry.context_window || 64000));
+  // 组装上下文历史（按会话窗口预算裁剪，严格钳制在当前模型原生上下文上限内）
+  const modelMaxWin = Math.max(4096, Number(modelEntry.context_window || 64000));
+  const rawSessWin = Number(session?.settings?.context_window || 0);
+  const winLimit = Math.max(4096, rawSessWin > 0 ? Math.min(rawSessWin, modelMaxWin) : modelMaxWin);
   const charBudget = Math.floor(winLimit * 1.15);
   const cleanHist = [];
   let usedChars = 0;
@@ -2389,6 +2332,7 @@ export async function streamDirectChatTurn({
   return {
     assistantContent: combinedAssistant,
     cleanAnswer: fullAnswer,
+    thinking: reasoningBuf.trim(),
     sources: rag.sources,
     usage: usagePayload,
   };

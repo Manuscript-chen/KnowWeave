@@ -69,7 +69,7 @@ def test_hybrid_bc_tool_surface_and_skills_no_false_visual(client):
 
     specs = protocol.build_protocol_tool_specs("hybrid_bc", mode="tutor")
     assert len(specs) < 12
-    assert len(specs) == 10
+    assert len(specs) == 11
     for sp in specs:
         assert sp.parameters.get("additionalProperties") is False
 
@@ -114,3 +114,96 @@ def test_agent_presets_and_shortest_path_socratic_self_test(client):
     assert lint["ok"], f"最短路径引导回复触发表达违规: {lint}"
     assert "？" in reply or "?" in reply, "引导式教学应先提问而不是直接给完答案"
     assert "审计" not in reply and "风险项" not in reply and "赋能" not in reply
+
+
+def test_logic_punctuation_soft_lint_and_prompt_hygiene(client):
+    """验证逻辑衔接/国标标点软检测（不误伤单次纠错、日文与代码）及中文系统提示零直角引号与清晰记忆路由。"""
+    from app.harness import session_end
+
+    # 1) 高频“不是……而是……”(>=2次) 触发 ai_cliche 软提示，单次教学纠错放行
+    single_fix = "这里你把变量看反了：该函数并非奇函数，而是偶函数，因此积分区间对称时结果翻倍。"
+    assert "ai_cliche" not in expression.lint_expression(single_fix)["categories"]
+
+    repeated_contrast = (
+        "接口不是普通类，而是行为契约。多态并非语法糖，而是动态分派机制。"
+        "设计模式不仅是模板，更是解耦思想。"
+    )
+    r_rep = expression.lint_expression(repeated_contrast)
+    assert r_rep["ok"] is True
+    assert "ai_cliche" in r_rep["categories"]
+
+    # 2) 纯中文直角引号、三词斜杠拼接、单段双破折号触发 style_hint（ok 仍为 True），日文/代码/量纲不误伤
+    bad_punct = "我们讨论「面向对象」的封装/继承/多态——核心在于解耦——这能提升扩展性。"
+    r_bad = expression.lint_expression(bad_punct)
+    assert r_bad["ok"] is True
+    assert "style_hint" in r_bad["categories"]
+    matches = " ".join(i["match"] for i in r_bad["issues"])
+    assert "直角引号" in matches and "斜杠并列" in matches and "单段破折号" in matches
+
+    clean_zh = "我们讨论“面向对象”的封装、继承与多态——核心在于解耦。在 C/C++ 中，速度单位为 m/s，例如 `foo/bar/baz`。"
+    r_clean = expression.lint_expression(clean_zh)
+    assert r_clean["ok"] is True and not r_clean["categories"]
+
+    ja_sample = "日本語の解説では「多態性」を重視します。"
+    assert "style_hint" not in expression.lint_expression(ja_sample)["categories"]
+
+    # 3) 中文静态系统提示词无直角引号污染，明确写出长期记忆“何时主动写入与更新”及学术动词
+    hs = seed.settings()
+    for mode in ("chat", "tutor", "feynman", "quiz", "reading"):
+        st = prompts.build_static(prompts.get_persona("professor"), mode, hs, [], protocol_mode="hybrid_bc")
+        assert "「" not in st and "」" not in st, f"ZH static prompt ({mode}) still contains corner quotes"
+        assert "何时主动写入与更新" in st and "何时严禁写入" in st
+        assert "界定" in st and "剖析" in st
+    assert "厘清" in session_end.SUMMARY_PROMPT and "核验" in session_end.SUMMARY_PROMPT
+
+
+def test_v6_memory_blocks_meta_junk_and_prevents_review_nesting(client):
+    """验证 V6 长期记忆过滤功能试探/泛泛出题/短追问噪音、正常更新真实目标，且合并回顾永不套娃或写空占位。"""
+    import asyncio
+    from app.memory import strategies
+    from app.memory.base import LearningEvent
+
+    v6 = strategies.get_strategy("v6")
+    v6.clear()
+
+    # 1) 功能试探、短追问填充词与内置泛泛出题按钮指令 -> 0 三元组、0 情节记录
+    junk_inputs = [
+        "现在呢？",
+        "继续",
+        "请问你能看到我的桌面吗？",
+        "请问你能搜索到哪些内容？",
+        "请结合我最近正在学习的方向和薄弱点，一次出一道核心概念复习题考考我，等我作答后再给解析。",
+        "帮我出几道复习题考考我",
+    ]
+    for txt in junk_inputs:
+        asyncio.run(v6.ingest(LearningEvent("message", role="user", content=txt)))
+    assert v6.inspect() == [], f"Junk/meta queries polluted V6 memory: {v6.inspect()}"
+
+    # 2) 真实长期目标与状态更新 -> 正常写入、覆盖旧目标并留存有效情节
+    asyncio.run(v6.ingest(LearningEvent("message", role="user", content="我的目标是准备考研数学一，目前卡在傅里叶级数。")))
+    asyncio.run(v6.ingest(LearningEvent("message", role="user", content="我今年决定改考考研数学二了，傅里叶级数已经彻底掌握了。")))
+    items = v6.inspect()
+    active_triples = [r["content"] for r in items if r["kind"] == "triple" and not r.get("valid_to")]
+    expired_triples = [r["content"] for r in items if str(r["kind"]).startswith("triple") and r.get("valid_to")]
+    assert any("考研数学二" in c for c in active_triples), f"Updated goal missing: {active_triples}"
+    assert any("傅里叶级数" in c and "掌握" in c for c in active_triples), f"Mastery update missing: {active_triples}"
+    assert any("考研数学一" in c for c in expired_triples), f"Stale goal not expired: {expired_triples}"
+
+    # 3) _distill_older_entries 剥离重复“阶段学习回顾：”套娃、剔除夹杂噪声，纯噪声返回空串
+    nested_inputs = [
+        "阶段学习回顾：阶段学习回顾：请结合我最近正在学习的方向和薄弱点，一次出一道核心概念复习题考考我，等我作答后再给解析。；阶段学习回顾：我在学图论，不太懂 Dijkstra 算法为什么不能直接用在带负权边的图上。；请问你能搜索到哪些内容？",
+        "阶段学习回顾：暂无具体学习细节",
+    ]
+    distilled = asyncio.run(strategies._distill_older_entries(nested_inputs, prefix="阶段学习回顾"))
+    assert distilled.startswith("阶段学习回顾：")
+    assert distilled.count("阶段学习回顾：") == 1, f"Nested prefix survived: {distilled}"
+    assert "Dijkstra" in distilled
+    assert "请问你能搜索到哪些内容" not in distilled
+    assert "一次出一道核心概念复习题" not in distilled
+
+    all_junk_distilled = asyncio.run(strategies._distill_older_entries([
+        "阶段学习回顾：现在呢？",
+        "请问你能看到我的桌面吗？",
+        "阶段学习回顾：暂无具体学习细节",
+    ]))
+    assert all_junk_distilled == "", f"All-junk distillation should return empty string, got: {all_junk_distilled}"

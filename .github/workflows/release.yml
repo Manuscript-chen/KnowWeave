@@ -1,0 +1,237 @@
+name: Release KnowWeave
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.0 or v0.5.0-beta.1); defaults to v<version.json>"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  PYTHONUTF8: "1"
+  NO_PROXY: "127.0.0.1,localhost"
+  PYTHON_KEYRING_BACKEND: "keyring.backends.fail.Keyring"
+
+jobs:
+  prepare:
+    name: Resolve Version & Tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            VER=$(python3 -c 'import json; print(json.load(open("version.json"))["version"])')
+            TAG="v${VER}"
+          fi
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  gate:
+    name: Four-Layer Preflight Gate
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install dependencies & Playwright Chromium
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -r backend/requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m playwright install chromium
+      - name: Prepare WebView2 SDK binaries
+        shell: pwsh
+        run: pwsh -File backend/native/build_desktop.ps1 -DownloadOnly
+      - name: Sync derived mobile web bundle
+        shell: pwsh
+        run: node mobile/scripts/sync_web.mjs
+      - name: Verify version SSOT & run full four-layer preflight
+        shell: pwsh
+        run: |
+          python scripts/sync_version.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/preflight.py --check-only
+
+  build-windows:
+    name: Build Windows x86_64 (Inno Setup .exe + Portable .zip)
+    needs: [prepare, gate]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            backend/native/webview2
+            .cache/embedded-python
+          key: kw-win-deps-${{ hashFiles('backend/requirements-runtime.txt', 'scripts/build_embedded_python.ps1', 'backend/native/build_desktop.ps1') }}
+          restore-keys: |
+            kw-win-deps-
+      - name: Build Windows desktop shell, embedded Python 3.13 runtime, Setup .exe & Portable .zip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -File backend/native/build_installer.ps1 -Version $env:VERSION -BundlePython
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/KnowWeave-Setup-*.exe
+            dist/KnowWeave-*-windows-x86_64-portable.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android APK (minSdk 23+)
+    needs: [prepare, gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+      - name: Sync web bundle & Capacitor Android
+        run: |
+          cd mobile
+          npm ci
+          npm run sync:web
+          npx cap sync android
+      - name: Run Android native unit tests
+        working-directory: mobile/android
+        run: ./gradlew testDebugUnitTest
+      - name: Build Android APK (Release if keystore configured, else Debug)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          KW_ANDROID_KEYSTORE_B64: ${{ secrets.KW_ANDROID_KEYSTORE_B64 }}
+          KW_ANDROID_KEYSTORE_PASS: ${{ secrets.KW_ANDROID_KEYSTORE_PASS }}
+          KW_ANDROID_KEY_ALIAS: ${{ secrets.KW_ANDROID_KEY_ALIAS }}
+          KW_ANDROID_KEY_PASS: ${{ secrets.KW_ANDROID_KEY_PASS }}
+        run: |
+          mkdir -p dist
+          if [[ -n "${KW_ANDROID_KEYSTORE_B64}" && -n "${KW_ANDROID_KEYSTORE_PASS}" && -n "${KW_ANDROID_KEY_ALIAS}" && -n "${KW_ANDROID_KEY_PASS}" ]]; then
+            echo "$KW_ANDROID_KEYSTORE_B64" | base64 --decode > mobile/android/release.keystore
+            cat > mobile/android/keystore.properties <<EOF
+          storeFile=release.keystore
+          storePassword=${KW_ANDROID_KEYSTORE_PASS}
+          keyAlias=${KW_ANDROID_KEY_ALIAS}
+          keyPassword=${KW_ANDROID_KEY_PASS}
+          EOF
+            (cd mobile/android && ./gradlew assembleRelease)
+            cp mobile/android/app/build/outputs/apk/release/app-release.apk "dist/KnowWeave-${VERSION}-android.apk"
+            rm -f mobile/android/release.keystore mobile/android/keystore.properties
+          else
+            echo "::notice::Android release keystore secrets not configured; publishing unsigned debug APK for preview testing."
+            (cd mobile/android && ./gradlew assembleDebug)
+            cp mobile/android/app/build/outputs/apk/debug/app-debug.apk "dist/KnowWeave-${VERSION}-android-debug.apk"
+          fi
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish Draft GitHub Release
+    needs: [prepare, build-windows, build-android]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install cryptography for manifest signing
+        run: python -m pip install cryptography
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python3 scripts/extract_changelog.py "$VERSION" --changelog CHANGELOG.md --output release-notes.md
+          if [[ -s release-notes.md ]]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Generate signed latest.json update manifest
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          KW_UPDATER_PRIVATE_KEY: ${{ secrets.KW_UPDATER_PRIVATE_KEY }}
+        run: |
+          PLAT_ARGS=()
+          WIN_ZIP=$(ls dist/KnowWeave-*-windows-x86_64-portable.zip 2>/dev/null | head -n 1 || true)
+          WIN_EXE=$(ls dist/KnowWeave-Setup-*-win64.exe 2>/dev/null | head -n 1 || true)
+          AND_APK=$(ls dist/KnowWeave-*-android*.apk 2>/dev/null | head -n 1 || true)
+          [[ -n "$WIN_ZIP" ]] && PLAT_ARGS+=(--platform "windows-x86_64=$WIN_ZIP")
+          [[ -n "$WIN_EXE" ]] && PLAT_ARGS+=(--platform "windows-setup=$WIN_EXE")
+          [[ -n "$AND_APK" ]] && PLAT_ARGS+=(--platform "android-apk=$AND_APK")
+          python3 scripts/sign_update_manifest.py \
+            --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --notes release-notes.md \
+            --out dist \
+            "${PLAT_ARGS[@]}"
+      - name: Generate SHA256SUMS.txt & size summary
+        working-directory: dist
+        run: |
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "知络 KnowWeave ${{ needs.prepare.outputs.tag }}"
+          draft: true
+          prerelease: ${{ needs.prepare.outputs.prerelease }}
+          body_path: ${{ steps.notes.outputs.found == 'true' && 'release-notes.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.found != 'true' }}
+          files: dist/*

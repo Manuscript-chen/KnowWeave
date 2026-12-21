@@ -1,7 +1,23 @@
 /* 工坊与设置中心：用户与数学美学设置 / 插件 / 工具与沙箱 / 技能 / 人格 / 模板与命令 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG / 模型路由 / 多语言异构内核 */
-import { api, getApiBase, cacheSet, isNativeMobileShell, isMobileUnconfigured, isLoopbackUrl } from './api.js?v=84';
+import { api, getApiBase, cacheSet, isNativeMobileShell, isMobileUnconfigured, isLoopbackUrl, mergeUserPreferencesLww } from './api.js?v=84';
 import { LANG_OPTIONS, getUiLang, t } from './i18n.js?v=84';
-import { UI_SKINS, ACCENT_PALETTES, COLOR_MOOD_PRESETS, CHEV_SVG, esc, toast, playSoundCue, openModal, openHsvColorPickerModal, openPopover, GEOMETRIC_EMBLEMS, renderAvatarEmblemHTML, enhanceSelects, attachFluidSegSlider } from './ui.js?v=84';
+import { UI_SKINS, ACCENT_PALETTES, COLOR_MOOD_PRESETS, CHEV_SVG, esc, toast, flashButtonConfirm, playSoundCue, openModal, openHsvColorPickerModal, openPopover, pushOverlayLayer, GEOMETRIC_EMBLEMS, renderAvatarEmblemHTML, renderMobTopbarHTML, enhanceSelects, attachFluidSegSlider, syncRangeTrack, renderLoadingCardHTML } from './ui.js?v=84';
+import { isReducedMotion, isSystemReducedMotion } from './motion.js?v=84';
+import { mountBrandIntro, renderLayeredBrandSVG } from './brand_emblem.js?v=84';
+import { openShortcutsModal, renderShortcutsListHTML } from './shortcuts.js?v=84';
+import {
+ buildDiagnosticSummaryText,
+ checkForUpdates,
+ fetchAboutInfo,
+ formatRuntimeModeBadge,
+ getActiveUpdateChannel,
+ getCachedUpdateInfo,
+ readUpdaterPrefs,
+ renderChangelogNotesHTML,
+ resolveSafeReleaseHref,
+ setPreviewUpdateChannel,
+ stageDesktopUpdate,
+} from './updater.js?v=84';
 import { openOnboardingModal, validatePositiveIntMinutes } from './onboarding_goals.js?v=84';
 import { getSyncStatus, autoDiscoverAndSyncLan, getPendingSyncConflicts, saveLocalUserPreferencesForSync } from './sync_manager.js?v=84';
 import {
@@ -14,35 +30,128 @@ import {
 } from './boot_guard.js?v=84';
 import { getActiveDirectModel, hasDirectModels, loadLocalLearnRules, saveLocalLearnRules, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
 import { GUIDE_STYLES } from './spiro_engine.js?v=84';
+import {
+ HOME_LAYOUT_MODULES,
+ HOME_LAYOUT_PRESETS,
+ HOME_LAYOUT_SIZE_MAP,
+ cloneDefaultHomeLayout,
+ getHomeLayoutFlatBounds,
+ getHomeLayoutPreset,
+ moveHomeLayoutItemFlat,
+ normalizeHomeLayout,
+ setHomeLayoutSize,
+ splitHomeLayout,
+ toggleHomeLayoutItem,
+} from './home_layout.js?v=84';
 import { ICONS } from './icons.js?v=84';
+import { renderMarkdown } from './markdown.js?v=84';
 import { attachStudioSyncPanel } from './studio_sync_panel.js?v=84';
 import { attachStudioHarnessPanel } from './studio_harness_panel.js?v=84';
 import { attachStudioModelsPanel } from './studio_models_panel.js?v=84';
 
+const READING_FONT_PRESETS = [
+ { id: 'sans', label: '现代黑体', label_en: 'Modern Sans', label_ja: 'モダンゴシック', tag: '默认 · 清爽通用', tag_en: 'Default · Crisp', sample: '知络微积 · Aa 123', sample_en: 'KnowWeave · Aa 123', cssVar: 'var(--font-sans)' },
+ { id: 'serif', label: '出版宋体', label_en: 'Editorial Serif', label_ja: '明朝体', tag: '长文深度阅读', tag_en: 'Deep Reading', sample: '知络微积 · Aa 123', sample_en: 'Editorial · Aa 123', cssVar: 'var(--font-serif)' },
+ { id: 'fangsong', label: '书卷仿宋', label_en: 'Book FangSong', label_ja: '仿宋風', tag: '温润考据笔记', tag_en: 'Scholarly Notes', sample: '知络微积 · Aa 123', sample_en: 'Scholarly · Aa 123', cssVar: 'var(--font-fangsong)' },
+ { id: 'kaiti', label: '手写楷体', label_en: 'Calligraphic Kai', label_ja: '楷書体', tag: '文科诗意批注', tag_en: 'Poetic Margin', sample: '知络微积 · Aa 123', sample_en: 'Calligraphy · Aa 123', cssVar: 'var(--font-kaiti)' },
+ { id: 'rounded', label: '圆润柔和', label_en: 'Soft Rounded', label_ja: '丸ゴシック', tag: '轻快护眼笔记', tag_en: 'Gentle & Soft', sample: '知络微积 · Aa 123', sample_en: 'Soft Notes · Aa 123', cssVar: 'var(--font-rounded)' },
+ { id: 'mono', label: '等宽极客', label_en: 'Monospace', label_ja: '等幅フォント', tag: '代码与数学推导', tag_en: 'Code & Proofs', sample: 'f(x)=x² · 0123', sample_en: 'f(x)=x² · 0123', cssVar: 'var(--font-mono-reading)' },
+ { id: 'system', label: '系统原生', label_en: 'System Native', label_ja: 'システム標準', tag: '贴合系统观感', tag_en: 'Native OS Feel', sample: '知络微积 · Aa 123', sample_en: 'Native UI · Aa 123', cssVar: 'var(--font-system)' },
+];
+
+function renderReadingFontPickerHTML(curFont, gridId, { isEnLang = false, isJaLang = false } = {}) {
+ const activeId = READING_FONT_PRESETS.some((f) => f.id === curFont) ? curFont : 'sans';
+ const previewTitle = isEnLang
+  ? 'KnowWeave Reading Preview · Ch. 3 State Space & Transforms'
+  : '知络阅读排版预览 · 第 3 章 状态空间与变换';
+ const previewBody = isEnLang
+  ? 'With distinct eigenvalues, a linear operator diagonalizes cleanly — weaving intuition and rigor into lasting understanding.'
+  : '当特征值互异时，线性算子可在特征基下对角化；结合直觉与严谨推导，把零散知识织成脉络。';
+ const cards = READING_FONT_PRESETS.map((fp) => {
+  const on = fp.id === activeId;
+  const lbl = isEnLang ? fp.label_en : isJaLang ? fp.label_ja : fp.label;
+  const sub = isEnLang ? fp.tag_en : fp.tag;
+  const smp = isEnLang ? fp.sample_en : fp.sample;
+  return `<button type="button" class="kw-font-cmp-card ${on ? 'on' : ''}" data-font-pick="${esc(fp.id)}" aria-pressed="${on ? 'true' : 'false'}">
+   <div class="kw-font-preset-meta">
+    <span class="kw-font-cmp-name">${esc(lbl)}</span>
+    <span class="kw-font-cmp-tag">${on ? esc(t('set.in_use')) : ''}</span>
+   </div>
+   <div class="kw-font-preset-sample" style="font-family:${fp.cssVar}">${esc(smp)}</div>
+   <div class="kw-font-preset-style-lbl">${esc(sub)}</div>
+  </button>`;
+ }).join('');
+ return `
+  <div class="kw-font-live-preview" aria-live="polite">
+   <div class="kw-font-live-preview-title">${esc(previewTitle)}</div>
+   <div class="kw-font-live-preview-body">${esc(previewBody)}</div>
+  </div>
+  <div class="kw-font-preset-grid" id="${esc(gridId)}">${cards}</div>
+ `;
+}
+
+function resolveAccentPreviewHex(palId, customHex = '', themeHint = '') {
+ const cleanCustom = /^#[0-9a-fA-F]{6}$/.test(String(customHex || '').trim())
+  ? String(customHex).trim().toUpperCase()
+  : '';
+ if (palId === 'custom' && cleanCustom) return cleanCustom;
+ const pal = ACCENT_PALETTES.find((p) => p.id === palId) || ACCENT_PALETTES[0];
+ const effTheme =
+  themeHint === 'dark' || themeHint === 'light'
+   ? themeHint
+   : typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'dark'
+   ? 'dark'
+   : 'light';
+ return String((effTheme === 'dark' ? pal?.dark : pal?.light) || cleanCustom || '#9A521E').toUpperCase();
+}
+
 const SECTIONS = [
- { group: '个人与外观', id: 'prefs', tone: 'indigo', icon: ICONS.persona, label: '外观与通用', hint: '界面风格与个人资料' },
- { group: '个人与外观', id: 'models', tone: 'emerald', icon: ICONS.model, label: '模型服务', hint: '接口密钥与任务分工' },
- { group: '学习与偏好', id: 'habits', tone: 'indigo', icon: ICONS.modeTutor, label: '讲解习惯', hint: '切入顺序与追问方式' },
+ { group: '自定义知络', id: 'custom_style', tone: 'indigo', icon: ICONS.sparkles, label: '个性与讲解风格', hint: '风格语气、4 维特征、自定义指令与学科习惯' },
+ { group: '自定义知络', id: 'custom_profile', tone: 'violet', icon: ICONS.memory, label: '我的记忆档案', hint: '可阅读与直接编辑的 MEMORY.md 学习记忆档案' },
+ { group: '自定义知络', id: 'custom_visuals', tone: 'emerald', icon: ICONS.image, label: '图解与事例配图', hint: '图解丰富度、分步白板与真实事例图卡' },
+ { group: '自定义知络', id: 'custom_skills', tone: 'cyan', icon: ICONS.skill, label: '技能与扩展', hint: '已启用教学技能与学习扩展包' },
+ { group: '外观与布局', id: 'prefs', tone: 'indigo', icon: ICONS.persona, label: '外观与通用', hint: '明暗主题、字号密度与常用交互' },
+ { group: '外观与布局', id: 'set_theme', tone: 'indigo', icon: ICONS.themeInvert, label: '皮肤与主题', hint: '纸墨/素白/书卷、深浅色与强调色' },
+ { group: '外观与布局', id: 'set_font', tone: 'slate', icon: ICONS.navNotes, label: '阅读字体与字号', hint: '7 套离线字体预设与字号公式比例' },
+ { group: '外观与布局', id: 'set_bg', tone: 'cyan', icon: ICONS.skinClassic, label: '背景纹理与动效', hint: '几何底纹与页面微交互动效' },
+ { group: '外观与布局', id: 'set_feel', tone: 'emerald', icon: ICONS.tune, label: '按钮手感与界面密度', hint: '按键触感、留白密度与悬浮快捷球' },
+ { group: '外观与布局', id: 'set_home', tone: 'amber', icon: ICONS.navHome, label: '今日首页模块', hint: '12 列拼图预设与模块显隐顺序' },
+ { group: '外观与布局', id: 'set_lang', tone: 'indigo', icon: ICONS.persona, label: '界面语言与个人资料', hint: '界面语言、昵称头像与每日学习目标' },
+ { group: '模型与资料', id: 'models', tone: 'emerald', icon: ICONS.model, label: '模型服务', hint: '接口密钥与任务分工' },
+ { group: '学习与偏好', id: 'habits', tone: 'indigo', icon: ICONS.modeTutor, label: '讲解习惯', hint: '分学科切入顺序与追问方式' },
  { group: '学习与偏好', id: 'personas', tone: 'indigo', icon: ICONS.modeChat, label: '导师角色', hint: '导师人格设定' },
  { group: '学习与偏好', id: 'templates', tone: 'rose', icon: ICONS.navNotes, label: '笔记与指令', hint: '整理风格与常用指令' },
  { group: '学习与偏好', id: 'context', tone: 'amber', icon: ICONS.strict, label: '上下文护栏', hint: '对话预算与资料核对' },
  { group: '学习与资料', id: 'kb', tone: 'amber', icon: ICONS.kb, label: '参考资料库', hint: '关键词检索与讲义管理' },
- { group: '学习与资料', id: 'memlab', tone: 'violet', icon: ICONS.memory, label: '长期记忆（V6）', hint: '独立记忆空间与学习轨迹' },
+ { group: '学习与资料', id: 'memlab', tone: 'violet', icon: ICONS.memory, label: '原始记忆管理', hint: '查看与管理长期记忆条目' },
+ { group: '数据与连接', id: 'set_privacy', tone: 'amber', icon: ICONS.strict, label: '隐私与离线模式', hint: '私密隔离、纯断网与联网检索源' },
  { group: '进阶扩展', id: 'plugins', tone: 'violet', icon: ICONS.skill, label: '学习插件', hint: '逻辑链画布与扩展包' },
  { group: '进阶扩展', id: 'skills', tone: 'emerald', icon: ICONS.modeTutor, label: '自动技能', hint: '按语境自动挂载技能' },
  { group: '进阶扩展', id: 'tools', tone: 'cyan', icon: ICONS.tune, label: '工具权限', hint: '工具策略与试运行' },
  { group: '进阶扩展', id: 'hooks', tone: 'rose', icon: ICONS.modeFeynman, label: '自动化触发', hint: '对话事件自动联动' },
  { group: '同步与状态', id: 'sync', tone: 'cyan', icon: ICONS.branch, label: '连接手机与同步', hint: '配对手机设备与双向同步' },
  { group: '同步与状态', id: 'stack', tone: 'slate', icon: ICONS.navGraph, label: '运行状态与诊断', hint: '内核状态与追踪日志' },
+ { group: '系统与关于', id: 'shortcuts', tone: 'slate', icon: ICONS.keyboard, label: '快捷键', hint: '全局导航与编辑器快捷键' },
+ { group: '系统与关于', id: 'about', tone: 'indigo', icon: ICONS.info, label: '关于知络', hint: '版本、更新检查与开源许可' },
 ];
 
 const STUDIO_NAV_GROUPS = [
- { id: 'g_prefs', icon: ICONS.persona, label: '外观与通用', tabs: ['prefs'] },
+ { id: 'g_customize', icon: ICONS.sparkles, label: '自定义知络', tabs: ['custom_style', 'custom_profile', 'custom_visuals', 'custom_skills'], hero: true },
+ { id: 'g_prefs', icon: ICONS.persona, label: '外观与通用', tabs: ['prefs', 'set_theme', 'set_font', 'set_bg', 'set_feel', 'set_home', 'set_lang', 'set_privacy'] },
  { id: 'g_models', icon: ICONS.model, label: '模型服务', tabs: ['models'] },
  { id: 'g_teach', icon: ICONS.modeTutor, label: 'AI 教学偏好', tabs: ['habits', 'personas', 'templates', 'context'] },
  { id: 'g_data', icon: ICONS.kb, label: '资料与记忆', tabs: ['kb', 'memlab'] },
  { id: 'g_ext', icon: ICONS.skill, label: '扩展能力', tabs: ['plugins', 'skills', 'tools', 'hooks'] },
  { id: 'g_sys', icon: ICONS.branch, label: '同步与状态', tabs: ['sync', 'stack'] },
+ { id: 'g_shortcuts', icon: ICONS.keyboard, label: '快捷键', tabs: ['shortcuts'], separated: true },
+ { id: 'g_about', icon: ICONS.info, label: '关于', tabs: ['about'] },
+];
+
+const CUSTOMIZE_TABS = [
+ { id: 'custom_style', label: '个性风格' },
+ { id: 'custom_profile', label: '记忆档案' },
+ { id: 'custom_visuals', label: '图解配图' },
+ { id: 'custom_skills', label: '技能扩展' },
 ];
 
 function isTouchInteractionEnv() {
@@ -549,16 +658,20 @@ export class StudioController {
  async show(tab = null) {
   const isMob = typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860;
   if (tab && typeof tab === 'object') {
-   this.activeTab = tab.tab || 'kb';
+   this._pendingFocusSection = String(tab.focusSection || '').trim();
+   this.activeTab = this._pendingFocusSection === 'home-layout' ? 'set_home' : (tab.tab || 'kb');
    this.focusKbId = String(tab.targetId || tab.target_id || tab.kbId || '').trim();
    this.mobileIndexOpen = false;
   } else if (tab) {
    this.activeTab = tab;
    this.focusKbId = '';
+   this._pendingFocusSection = '';
    this.mobileIndexOpen = false;
   } else if (isMob) {
+   this._pendingFocusSection = '';
    this.mobileIndexOpen = true;
   } else {
+   this._pendingFocusSection = '';
    this.mobileIndexOpen = false;
   }
   this.renderShell();
@@ -590,19 +703,32 @@ export class StudioController {
   if (!sec) return '';
   if (this._isMobileTarget()) {
    const mobLabels = {
-    prefs: '我的资料与外观',
-    models: '手机模型设置',
-    sync: '连接电脑与同步',
-    kb: '手机里的参考资料',
-    memlab: '记住我的学习习惯',
-    templates: '笔记模板与常用指令',
-    personas: 'AI 怎么跟我说话',
-    skills: 'AI 自动小技能',
-    plugins: '好用的学习扩展',
-    tools: '小工具权限',
-    context: '聊天长度与资料核对',
-    hooks: '自动小动作',
-    stack: '手机运行状态',
+    custom_style: '个性与讲解风格',
+    custom_profile: '我的记忆档案',
+    custom_visuals: '图解与事例配图',
+    custom_skills: '技能与扩展',
+    prefs: '外观与通用',
+    set_theme: '皮肤与主题',
+    set_font: '阅读字体与字号',
+    set_bg: '背景纹理与动效',
+    set_feel: '按钮手感与界面密度',
+    set_home: '今日首页模块',
+    set_lang: '界面语言与个人资料',
+    set_privacy: '隐私与离线模式',
+    models: '模型服务与路由',
+    sync: '连接电脑与双向同步',
+    kb: '参考资料库',
+    memlab: '原始记忆条目管理',
+    templates: '笔记体裁与常用指令',
+    personas: '导师角色',
+    skills: '自动技能',
+    plugins: '学习扩展包',
+    tools: '工具权限',
+    context: '上下文护栏',
+    hooks: '自动化触发',
+    stack: '运行状态与诊断',
+    shortcuts: '快捷键速查',
+    about: '关于知络',
    };
    return mobLabels[sec.id] || sec.label || '';
   }
@@ -614,423 +740,173 @@ export class StudioController {
 
  _getSectionRightSummary(secId) {
   const isMob = this._isMobileTarget();
-  if (secId === 'prefs') {
-   return document.documentElement.dataset.theme === 'dark' ? '柔和深色' : '浅色纸感';
-  }
-  if (secId === 'models') {
-   const dm = getActiveDirectModel();
-   if (dm) return dm.name;
-   return isMob ? '填密钥直连或本机离线' : SECTIONS.find((x) => x.id === 'models')?.hint || '';
-  }
-  if (secId === 'sync') {
-   const st = getSyncStatus();
-   const isOff = isMobileUnconfigured();
-   const connectedLan = getApiBase() && !isLoopbackUrl(getApiBase()) ? getApiBase() : st.lanUrl && !isLoopbackUrl(st.lanUrl) ? st.lanUrl : '';
-   if (st.status === 'error') return isMob ? '没连上电脑' : '连接失败';
-   if (st.status === 'syncing') return isMob ? '正在连电脑…' : '连接中…';
-   if (isMob) {
-    if (!isOff) return '实时连电脑中';
-    if (st.mode === 'cloud_db' && st.status === 'synced') return '云端按需同步';
-    if (connectedLan && st.status === 'synced') return '按需同步已配对';
-    if (connectedLan) return '待按需同步';
-    if (hasDirectModels()) return '手机独立用';
-    return '未配对';
-   }
-   if (this._lastPairedPhoneCount > 0 || st.status === 'synced') return '已配对手机';
-   return '等待手机配对';
-  }
-  if (isMob) {
-   const mobHints = {
-    kb: '同步或导入的教材讲义',
-    memlab: '看 AI 记住了什么',
-    templates: '整理笔记与快捷口令',
-    personas: '换老师或同伴语气',
-    skills: '讲代码公式时自动帮忙',
-    plugins: '学习包与逻辑图',
-    tools: '哪些工具可以直接用',
-    context: '每次带多少资料聊',
-    hooks: '聊完自动触发的动作',
-    stack: '手机连接与调用记录',
-   };
-   if (mobHints[secId]) return mobHints[secId];
-  }
-  return SECTIONS.find((x) => x.id === secId)?.hint || '';
- }
-
- renderMobileIndexHTML() {
-  const userName = document.getElementById('userDisplayName')?.textContent || '学习者';
-  const avatarHTML = document.getElementById('userAvatarSym')?.innerHTML || '◇';
-  const eduLine = this.app?.userEduLabel || '点此设置学段、专业方向与昵称头像';
-  const isOff = isMobileUnconfigured();
-  const bgState = getBootGuardState();
-  const conflictCnt = getPendingSyncConflicts().length;
-
   let localPrefs = {};
   try {
    localPrefs = JSON.parse(nativeStorageGet('kw_local_prefs_v1') || '{}') || {};
   } catch {}
   const ap = localPrefs.appearance || {};
-  const inter = { ...(this.app?.interactionPrefs || {}), ...(localPrefs.interaction || {}) };
-  const curThemePref = document.documentElement.dataset.themePref || this.app?.themePreference || (ap.theme === 'auto' ? 'system' : ap.theme) || 'light';
-  const curTheme = document.documentElement.dataset.theme || (curThemePref === 'dark' ? 'dark' : 'light');
-  const rawSk = document.documentElement.dataset.skin || ap.ui_skin || 'atelier';
-  const curSk = UI_SKINS.some((x) => x.id === rawSk) ? rawSk : 'atelier';
-  const curPal = document.documentElement.dataset.palette || ap.palette || 'amber';
-  const curFont = document.body.dataset.font || ap.font_body || 'sans';
-  const curFontSize = Math.max(13, Math.min(18, Number(document.documentElement.dataset.fontSize || ap.font_size || 15)));
-  const curMathScale = Math.max(0.85, Math.min(1.35, Number(document.documentElement.dataset.mathScale || ap.math_scale || 1.04)));
-  const curDensity = ['compact', 'comfortable', 'spacious'].includes(document.documentElement.dataset.density || ap.density)
-   ? (document.documentElement.dataset.density || ap.density)
-   : 'comfortable';
-  const curSendOnEnter = inter.send_on_enter !== false;
-  const curSlashAuto = inter.slash_autocomplete !== false;
-  const curAutoInsp = inter.auto_open_inspector !== false;
-  const curSoundCue = Boolean(inter.sound_cue);
-  const curLang = getUiLang();
-  const isEnLang = curLang === 'en';
-  const isJaLang = curLang === 'ja';
-  const activeMobMoodId =
-   COLOR_MOOD_PRESETS.find((m) => m.theme === curTheme && m.skin === curSk && m.palette === curPal)?.id || '';
-  const curBtnStyle = document.documentElement.dataset.btnStyle || ap.button_style || 'tactile';
-  const curMotif = this.app?.shader?.motif || ap.canvas_motif || 'inversion_grid';
-  const curMotion = normalizeBgMotion(curMotif, ap.mobile_motion !== undefined && ap.mobile_motion !== null ? ap.mobile_motion : 0, true);
-  const bgStatus = describeBgMotionStatus(curMotif, curMotion, true);
-  const curGs = document.documentElement.dataset.guideStyle || ap.guide_style || 'circle';
+  const pr = localPrefs.privacy || {};
+  if (secId === 'set_theme' || secId === 'prefs') {
+   const sk = UI_SKINS.find((x) => x.id === (document.documentElement.dataset.skin || ap.ui_skin || 'atelier'));
+   const thLbl = document.documentElement.dataset.theme === 'dark' ? '深色' : '浅色';
+   return `${sk?.label || '书卷'} · ${thLbl}`;
+  }
+  if (secId === 'set_font') {
+   const fId = document.body.dataset.font || ap.font_body || 'sans';
+   const fp = READING_FONT_PRESETS.find((x) => x.id === fId) || READING_FONT_PRESETS[0];
+   const fs = Number(document.documentElement.dataset.fontSize || ap.font_size || 15);
+   return `${fp.label} · ${fs}px`;
+  }
+  if (secId === 'set_bg') {
+   const motif = this.app?.shader?.motif || ap.canvas_motif || 'inversion_grid';
+   const mObj = BG_MOTIF_OPTIONS.find((x) => x.id === motif) || BG_MOTIF_OPTIONS[1];
+   return mObj.label;
+  }
+  if (secId === 'set_feel') {
+   const bs = BTN_STYLE_OPTIONS.find((x) => x.id === (document.documentElement.dataset.btnStyle || ap.button_style || 'tactile'));
+   const denMap = { compact: '紧凑', comfortable: '舒适', spacious: '宽松' };
+   const den = denMap[document.documentElement.dataset.density || ap.density || 'comfortable'] || '舒适';
+   return `${bs?.label || '实体微厚'} · ${den}`;
+  }
+  if (secId === 'set_home') {
+   const hl = normalizeHomeLayout(this.app?.homeLayout || ap.home_layout);
+   const { visibleCount } = splitHomeLayout(hl);
+   return `已开 ${visibleCount}/${HOME_LAYOUT_MODULES.length}`;
+  }
+  if (secId === 'set_lang') {
+   const lo = LANG_OPTIONS.find((x) => x.id === getUiLang());
+   return lo?.label || '简体中文';
+  }
+  if (secId === 'set_privacy') {
+   return (pr.airgapped_offline ?? pr.local_only) ? '纯断网' : '正常联网';
+  }
+  if (secId === 'models') {
+   const dm = getActiveDirectModel();
+   if (dm) return dm.name;
+   return isMob ? '密钥与任务路由' : SECTIONS.find((x) => x.id === 'models')?.hint || '';
+  }
+  if (secId === 'sync') {
+   const st = getSyncStatus();
+   const isOff = isMobileUnconfigured();
+   const connectedLan = getApiBase() && !isLoopbackUrl(getApiBase()) ? getApiBase() : st.lanUrl && !isLoopbackUrl(st.lanUrl) ? st.lanUrl : '';
+   if (st.status === 'error') return isMob ? '未连通' : '连接失败';
+   if (st.status === 'syncing') return '同步中…';
+   if (isMob) {
+    if (!isOff) return '已连电脑';
+    if (st.mode === 'cloud_db' && st.status === 'synced') return '云端同步';
+    if (connectedLan && st.status === 'synced') return '已配对';
+    if (connectedLan) return '待同步';
+    if (hasDirectModels()) return '独立使用';
+    return '未配对';
+   }
+   if (this._lastPairedPhoneCount > 0 || st.status === 'synced') return '已配对手机';
+   return '等待手机配对';
+  }
+  if (secId === 'about') return 'v0.4.0';
+  return '';
+ }
 
-  const aiSecIds = ['models', 'habits', 'personas', 'kb', 'memlab', 'templates', 'context'];
-  const sysSecIds = ['sync', 'plugins', 'skills', 'tools', 'hooks', 'stack'];
-  const curMobTab = ['appearance', 'ai', 'system'].includes(this.mobileGroupTab) ? this.mobileGroupTab : 'appearance';
-  const renderNavRow = (sid) => {
-   const s = SECTIONS.find((x) => x.id === sid);
+ renderMobileIndexHTML() {
+  const isEnLang = getUiLang() === 'en';
+  const conflictCnt = getPendingSyncConflicts().length;
+  const groups = [
+   {
+    title: '外观与布局',
+    rows: [
+     { id: 'set_theme', kw: '皮肤 主题 浅色 深色 跟随系统 强调色 颜色 纸墨 素白 书卷 theme skin dark light color palette' },
+     { id: 'set_font', kw: '阅读 字体 字号 公式 缩放 宋体 仿宋 楷体 黑体 font size math scale typography' },
+     { id: 'set_bg', kw: '背景 纹理 动效 动画 圆反演 螺线 纯色 background motif motion animation' },
+     { id: 'set_feel', kw: '按钮 手感 密度 悬浮球 快捷球 圆盘 回车 发送 提示音 button density floating ball spiro enter sound' },
+     { id: 'set_home', kw: '今日 首页 模块 布局 拼图 拖拽 bento home layout' },
+     { id: 'set_lang', kw: '语言 中文 英文 个人资料 昵称 头像 每日 目标 切日 language profile nickname avatar daily rollover' },
+    ],
+   },
+   {
+    title: '模型与资料',
+    rows: [
+     { id: 'models', kw: '模型 密钥 api key ollama lm studio 路由 本地 local model provider' },
+     { id: 'kb', kw: '参考资料库 教材 pdf 讲义 向量 知识库 library rag kb' },
+     { id: 'templates', kw: '笔记 体裁 模板 常用指令 快捷命令 note template slash command' },
+     { id: 'personas', kw: '导师 角色 人格 语气 persona tutor' },
+    ],
+   },
+   {
+    title: '数据与连接',
+    rows: [
+     { id: 'sync', kw: '连接 电脑 手机 同步 扫码 局域网 云端 冲突 sync lan pair cloud' },
+     { id: 'set_privacy', kw: '隐私 离线 断网 私密目录 联网 搜索 searxng tavily privacy offline airgapped web search' },
+     { id: 'memlab', kw: '原始 记忆 长期记忆 管理 条目 memory raw entries' },
+    ],
+   },
+   {
+    title: '系统与高级',
+    rows: [
+     { id: 'tools', kw: '高级 工具 权限 沙箱 tools sandbox permission' },
+     { id: 'hooks', kw: '高级 自动化 触发 钩子 hooks automation' },
+     { id: 'context', kw: '高级 上下文 护栏 预算 资料核对 context budget' },
+     { id: 'stack', kw: '高级 运行 状态 诊断 日志 崩溃 导出 diagnostics logs status' },
+     { id: 'shortcuts', kw: '快捷键 键盘 shortcuts keyboard' },
+     { id: 'about', kw: '关于 版本 更新 开源 许可 about version update license' },
+    ],
+   },
+  ];
+
+  const renderRow = (item) => {
+   const s = SECTIONS.find((x) => x.id === item.id);
    if (!s) return '';
    const lbl = this._getSectionLabel(s);
-   return `
-    <button type="button" class="st-idx-row" data-open-st-tab="${esc(s.id)}" data-st-search="${esc(`${lbl} ${s.label} ${s.hint} ${s.group}`).toLowerCase()}">
-     <span class="st-idx-ico tone-${esc(s.tone || 'indigo')}">${s.icon || ''}</span>
-     <span class="st-idx-lbl">${esc(lbl)}</span>
-     <span class="st-idx-val">${esc(this._getSectionRightSummary(s.id))}</span>
-     <span class="st-idx-chev" aria-hidden="true">${ICONS.chevRight}</span>
+   const val = this._getSectionRightSummary(s.id);
+   const searchBag = `${lbl} ${s.label || ''} ${s.hint || ''} ${item.kw || ''}`.toLowerCase();
+   return `<button type="button" class="kw-cg-row" data-open-st-tab="${esc(s.id)}" data-st-search="${esc(searchBag)}">
+     <span class="kw-cg-row-ico" aria-hidden="true">${s.icon || ''}</span>
+     <span class="kw-cg-row-lbl">${esc(lbl)}</span>
+     ${val ? `<span class="kw-cg-row-val">${esc(val)}</span>` : ''}
+     <span class="kw-cg-row-chev" aria-hidden="true">${ICONS.chevRight}</span>
     </button>`;
   };
 
-  return `
-   <div class="st-mob-index-page kw-mob-settings-v2">
-    <header class="st-mob-topbar">
-     <button type="button" class="icon-btn" id="btnStIdxSidebar" title="打开对话列表" aria-label="打开侧栏">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
-     </button>
-     <b class="st-mob-top-title">${esc(t('set.title'))}</b>
-     <div style="flex:1"></div>
-     ${
-      conflictCnt
-       ? `<button type="button" class="btn sm kw-conflict-badge" data-open-st-tab="sync">${conflictCnt} 处冲突</button>`
-       : ''
-     }
-     <button type="button" class="btn sm ghost" data-open-st-tab="${isOff && !hasDirectModels() ? 'models' : 'sync'}" title="连接电脑与模型状态">
-      <span class="kw-live-dot ${!isOff || hasDirectModels() ? 'is-ok' : 'is-warn'}" aria-hidden="true"></span>
-      <span>${!isOff ? '已连电脑' : hasDirectModels() ? '手机直连' : '配模型'}</span>
-     </button>
-     <button type="button" class="btn sm primary" id="btnStIdxExitChat" title="返回工作区">${esc(t('btn.done'))}</button>
-    </header>
+  const rightHTML = `${
+   conflictCnt
+    ? `<button type="button" class="btn sm kw-conflict-badge" data-open-st-tab="sync">${conflictCnt}</button>`
+    : ''
+  }<button type="button" class="icon-btn kw-mob-circle-btn" id="btnStIdxExitChat" title="${esc(t('btn.done'))}" aria-label="${esc(t('btn.done'))}">${ICONS.check}</button>`;
 
-    <div class="kw-mob-st-tabbar" id="mobSettingsTabBar" role="tablist" aria-label="设置分组">
-     <button type="button" role="tab" aria-selected="${curMobTab === 'appearance'}" data-mob-st-tab="appearance" class="kw-mob-st-tab ${curMobTab === 'appearance' ? 'on' : ''}">${esc(t('set.tab_appearance'))}</button>
-     <button type="button" role="tab" aria-selected="${curMobTab === 'ai'}" data-mob-st-tab="ai" class="kw-mob-st-tab ${curMobTab === 'ai' ? 'on' : ''}">${esc(t('set.tab_ai'))}</button>
-     <button type="button" role="tab" aria-selected="${curMobTab === 'system'}" data-mob-st-tab="system" class="kw-mob-st-tab ${curMobTab === 'system' ? 'on' : ''}">${esc(t('set.tab_system'))}</button>
+  return `
+   <div class="st-mob-index-page kw-cg-settings-home">
+    ${renderMobTopbarHTML({ title: t('set.title'), rightHTML })}
+    <div class="st-mob-index-scroll kw-cg-settings-scroll" id="mobSettingsScroll" data-edge-fade="y">
+     <button type="button" class="kw-cg-hero-card" id="btnMobCustomizeHero" data-open-st-tab="custom_style" data-st-search="自定义知络 个性 讲解风格 语气 温度 引导 标题 列表 自定义指令 学习画像 记忆摘要 询问 更新 图解 事例配图 白板 技能 扩展 customize personality profile memory visuals skills">
+      <span class="kw-cg-hero-ico" aria-hidden="true">${ICONS.sparkles}</span>
+      <span class="kw-cg-hero-body">
+       <b class="kw-cg-hero-title">自定义知络</b>
+       <span class="kw-cg-hero-sub">个性风格、记忆档案、图解与技能</span>
+      </span>
+      <span class="kw-cg-row-chev" aria-hidden="true">${ICONS.chevRight}</span>
+     </button>
+
+     ${groups
+      .map(
+       (grp) => `<section class="kw-cg-list-group" data-st-group>
+         <div class="kw-cg-group-title">${esc(grp.title)}</div>
+         <div class="kw-cg-list-card">
+          ${grp.rows.map(renderRow).join('')}
+         </div>
+        </section>`
+      )
+      .join('')}
+
+     <div class="kw-cg-empty-search hidden" id="mobSettingsSearchEmpty">没有找到匹配的设置项</div>
+
+     <div class="kw-cg-home-foot">
+      <button type="button" class="btn sm ghost" id="btnStIdxRepair">${ICONS.tune}<span>${esc(t('set.repair'))}</span></button>
+      <button type="button" class="btn sm ghost danger" id="btnStIdxResetDefault">恢复默认状态</button>
+     </div>
     </div>
 
-    <div class="st-mob-index-scroll">
-     <!-- 分组 1：外观手感（首屏高频 4 项 + 紧邻折叠 4 项，每项均真实可点、即时生效） -->
-     <div class="kw-mob-tab-pane ${curMobTab === 'appearance' ? 'is-active' : ''}" data-mob-pane="appearance">
-      <section class="kw-mob-set-card">
-       <div class="kw-mob-card-head">
-        <div>
-         <b class="kw-mob-card-title">${isEnLang ? 'Display & Interaction Preferences' : '常用外观与交互手感'}</b>
-         <div class="kw-mob-card-sub">${isEnLang ? 'Top 4 daily controls live here; 4 fine controls tucked below' : '首屏高频 4 项即时生效，其余 4 项收于下方折叠栏'}</div>
-        </div>
-       </div>
-       <div class="kw-prefs-primary-4" id="mobPrefsPrimary4" data-prefs-tier="primary-4">
-        <div class="kw-set-row">
-         <div class="kw-set-meta">
-          <span class="kw-set-lbl">${isEnLang ? 'Appearance Mode' : '明暗模式'}</span>
-          <span class="tiny">${isEnLang ? 'Tracks OS light/dark theme live' : '支持跟随操作系统深浅色自动切换'}</span>
-         </div>
-         <div class="seg" id="mobThemeSeg">
-          <button type="button" data-v="light" class="${curThemePref === 'light' ? 'on' : ''}">${esc(t('set.light'))}</button>
-          <button type="button" data-v="dark" class="${curThemePref === 'dark' ? 'on' : ''}">${esc(t('set.dark'))}</button>
-          <button type="button" data-v="system" class="${curThemePref === 'system' ? 'on' : ''}">${isEnLang ? 'System' : isJaLang ? 'システム' : '跟随系统'}</button>
-         </div>
-        </div>
-        <div class="kw-set-row">
-         <div class="kw-set-meta">
-          <span class="kw-set-lbl">${isEnLang ? 'Global Font Size' : '全局字号'}</span>
-          <span class="tiny">${isEnLang ? 'Scales reading typography independently of math formulas' : '与数学公式大小彼此独立缩放'}</span>
-         </div>
-         <div class="kw-range-ctrl">
-          <button type="button" class="kw-step-btn" id="mobFontSizeDec" aria-label="${isEnLang ? 'Decrease font size' : '减小字号'}">−</button>
-          <input type="range" class="kw-range-slider" id="mobFontSizeRange" min="13" max="18" step="1" value="${curFontSize}" aria-label="${isEnLang ? 'Global Font Size' : '全局字号'}">
-          <button type="button" class="kw-step-btn" id="mobFontSizeInc" aria-label="${isEnLang ? 'Increase font size' : '增大字号'}">+</button>
-          <span class="mono kw-range-val" id="mobFontSizeVal">${curFontSize}px</span>
-         </div>
-        </div>
-        <div class="kw-set-row">
-         <div class="kw-set-meta">
-          <span class="kw-set-lbl">${isEnLang ? 'Interface Density' : '界面密度'}</span>
-          <span class="tiny">${isEnLang ? 'Adjusts spacing across cards, nav, and messages' : '调节卡片、导航与消息留白松紧'}</span>
-         </div>
-         <div class="seg" id="mobDensitySeg">
-          <button type="button" data-v="compact" class="${curDensity === 'compact' ? 'on' : ''}">${isEnLang ? 'Compact' : '紧凑'}</button>
-          <button type="button" data-v="comfortable" class="${curDensity === 'comfortable' ? 'on' : ''}">${isEnLang ? 'Standard' : '标准'}</button>
-          <button type="button" data-v="spacious" class="${curDensity === 'spacious' ? 'on' : ''}">${isEnLang ? 'Spacious' : '宽松'}</button>
-         </div>
-        </div>
-        <div class="kw-set-row">
-         <div class="kw-set-meta">
-          <span class="kw-set-lbl">${isEnLang ? 'Send on Enter' : '回车发送'}</span>
-          <span class="tiny">${isEnLang ? 'IME guarded; when off, Enter adds newline and Ctrl/Cmd+Enter sends' : '输入法选词按回车绝不误发；关闭后 Enter 换行、Ctrl+Enter 发送'}</span>
-         </div>
-         <label class="switch"><input type="checkbox" id="mobSendOnEnter" ${curSendOnEnter ? 'checked' : ''}><span class="track"></span></label>
-        </div>
-       </div>
-       <details class="kw-set-fold kw-prefs-more-4" id="mobPrefsMore4" data-prefs-tier="more-4">
-        <summary>${isEnLang ? 'More Fine Display & Interaction Controls (4)' : '更多精细显示与交互手感（4 项）'}</summary>
-        <div class="kw-set-fold-body">
-         <div class="kw-set-row">
-          <div class="kw-set-meta">
-           <span class="kw-set-lbl">${isEnLang ? 'Math Formula Scale' : '公式单独大小'}</span>
-           <span class="tiny">${isEnLang ? 'Scales KaTeX formulas independently of body text' : '独立缩放 KaTeX 数学公式，不影响正文字号'}</span>
-          </div>
-          <div class="kw-range-ctrl">
-           <button type="button" class="kw-step-btn" id="mobMathScaleDec" aria-label="${isEnLang ? 'Decrease formula scale' : '缩小公式'}">−</button>
-           <input type="range" class="kw-range-slider" id="mobMathScaleRange" min="0.85" max="1.35" step="0.01" value="${curMathScale.toFixed(2)}" aria-label="${isEnLang ? 'Math Formula Scale' : '公式单独大小'}">
-           <button type="button" class="kw-step-btn" id="mobMathScaleInc" aria-label="${isEnLang ? 'Increase formula scale' : '放大公式'}">+</button>
-           <span class="mono kw-range-val" id="mobMathScaleVal">${Math.round(curMathScale * 100)}%</span>
-          </div>
-         </div>
-         <div class="kw-set-row">
-          <div class="kw-set-meta">
-           <span class="kw-set-lbl">${isEnLang ? 'Slash Command Autocomplete (/)' : '/ 快捷命令自动补全'}</span>
-           <span class="tiny">${isEnLang ? 'Shows slash command suggestions when typing / in chat input' : '在对话输入框键入 / 时弹出快捷指令列表'}</span>
-          </div>
-          <label class="switch"><input type="checkbox" id="mobSlashAutocomplete" ${curSlashAuto ? 'checked' : ''}><span class="track"></span></label>
-         </div>
-         <div class="kw-set-row">
-          <div class="kw-set-meta">
-           <span class="kw-set-lbl">${isEnLang ? 'Auto-Open Inspector Panel' : '自动弹出参考/图解栏'}</span>
-           <span class="tiny">${isEnLang ? 'Auto-expands inspector on Stepboards, sources, or logic chains' : '回答含分步白板、引用来源或逻辑链时自动展开透视栏'}</span>
-          </div>
-          <label class="switch"><input type="checkbox" id="mobAutoOpenInspector" ${curAutoInsp ? 'checked' : ''}><span class="track"></span></label>
-         </div>
-         <div class="kw-set-row">
-          <div class="kw-set-meta">
-           <span class="kw-set-lbl">${isEnLang ? 'Subtle Sound Cues' : '微操作提示音'}</span>
-           <span class="tiny">${isEnLang ? 'Local zero-dependency soft chime (off by default)' : '本地零依赖轻柔提示音，默认关闭'}</span>
-          </div>
-          <label class="switch"><input type="checkbox" id="mobSoundCue" ${curSoundCue ? 'checked' : ''}><span class="track"></span></label>
-         </div>
-        </div>
-       </details>
-      </section>
-
-      <section class="kw-mob-set-card">
-       <div class="kw-mob-card-head">
-        <div>
-         <b class="kw-mob-card-title">${isEnLang ? 'Skin & Accent Color' : '纸感皮肤与强调色'}</b>
-         <div class="kw-mob-card-sub">${isEnLang ? 'Switch surface material or tap custom HSV color picker' : '切换界面质感，或点击右侧按钮打开大触控 HSV 调色盘'}</div>
-        </div>
-       </div>
-       <div class="kw-skin-picker-grid is-mob-grid" id="mobSkinGrid">
-        ${UI_SKINS.map(
-         (sk) => `<button type="button" class="kw-skin-tile ${curSk === sk.id ? 'on' : ''}" data-skin="${esc(sk.id)}">
-          <div class="kw-skin-tile-head">
-           <span class="kw-skin-tile-title"><span>${esc(sk.label)}</span></span>
-           <span class="kw-skin-swatches" aria-hidden="true">${(sk.colors || []).map((c) => `<i style="background:${esc(c)}"></i>`).join('')}</span>
-          </div>
-          <div class="kw-skin-tile-sub">${esc(sk.badge)}</div>
-         </button>`
-        ).join('')}
-       </div>
-       <div class="kw-mob-pal-row">
-        <span class="kw-mob-inline-lbl">${isEnLang ? 'Accent' : '强调色'}</span>
-        <div class="kw-swatch-strip" id="mobPaletteGrid">
-         ${ACCENT_PALETTES.map((pal) => {
-          const pLbl = isEnLang ? pal.label_en : isJaLang ? pal.label_ja : pal.label;
-          return `<button type="button" class="palette-swatch-btn is-dot-only ${curPal === pal.id ? 'on' : ''}" data-pal="${pal.id}" title="${esc(pLbl)}" aria-label="${esc(pLbl)}">
-           <span class="palette-dot" style="--dot-light:${esc(pal.light)};--dot-dark:${esc(pal.dark)}"></span>
-          </button>`;
-         }).join('')}
-         <button type="button" class="kw-color-trigger-btn is-mob-touch ${curPal === 'custom' ? 'on' : ''}" id="mobCustomColorBtn" title="${isEnLang ? 'Custom Accent Color' : '自定义强调色'}" aria-label="${isEnLang ? 'Custom Accent Color' : '自定义强调色'}">
-          <span class="kw-color-trigger-dot" id="mobCustomColorDot" style="background:${esc(ap.custom_accent || '#9A521E')}"></span>
-          <span class="mono" id="mobCustomColorHex">${esc((ap.custom_accent || '#9A521E').toUpperCase())}</span>
-         </button>
-        </div>
-       </div>
-      </section>
-
-      <section class="kw-mob-set-card">
-       <div class="kw-mob-card-head">
-        <div>
-         <b class="kw-mob-card-title">${esc(t('set.language'))}</b>
-         <div class="kw-mob-card-sub">${esc(t('set.language_hint'))}</div>
-        </div>
-       </div>
-       <div class="seg" id="mobLangSeg" style="width:100%">
-        ${LANG_OPTIONS.map((lo) => `<button type="button" data-lang="${esc(lo.id)}" class="${curLang === lo.id ? 'on' : ''}" style="flex:1">${esc(lo.label)}</button>`).join('')}
-       </div>
-      </section>
-
-      <section class="kw-mob-set-card">
-       <div class="kw-mob-card-head">
-        <div>
-         <b class="kw-mob-card-title">${esc(t('set.mood_presets'))}</b>
-         <div class="kw-mob-card-sub">${esc(t('set.mood_presets_hint'))}</div>
-        </div>
-       </div>
-       <div class="kw-mood-grid is-mob" id="mobMoodGrid">
-        ${COLOR_MOOD_PRESETS.map((mp) => {
-         const mLbl = isEnLang ? mp.label_en : isJaLang ? mp.label_ja : mp.label;
-         const mSub = isEnLang ? mp.sub_en : isJaLang ? mp.sub_ja : mp.sub;
-         return `<button type="button" class="kw-mood-card ${mp.id === activeMobMoodId ? 'on' : ''}" data-mood-id="${esc(mp.id)}" aria-pressed="${mp.id === activeMobMoodId ? 'true' : 'false'}">
-          <span class="kw-mood-bar" aria-hidden="true">${mp.swatches.map((c) => `<i style="background:${esc(c)}"></i>`).join('')}</span>
-          <span class="kw-mood-meta">
-           <span class="kw-mood-name">${esc(mLbl)}</span>
-           <span class="kw-mood-sub">${esc(mSub)}</span>
-          </span>
-         </button>`;
-        }).join('')}
-       </div>
-      </section>
-
-      <section class="kw-mob-set-card">
-       <div class="kw-mob-card-head">
-        <div>
-         <b class="kw-mob-card-title">阅读字体</b>
-        </div>
-       </div>
-       <div class="kw-font-compare-grid is-compact-font" id="mobFontGrid">
-        <button type="button" class="kw-font-cmp-card is-sans ${curFont !== 'serif' ? 'on' : ''}" data-font-pick="sans">
-         <div class="kw-font-cmp-head">
-          <span class="kw-font-cmp-name">现代无衬线</span>
-          <span class="kw-font-cmp-tag">${curFont !== 'serif' ? '使用中' : ''}</span>
-         </div>
-        </button>
-        <button type="button" class="kw-font-cmp-card is-serif ${curFont === 'serif' ? 'on' : ''}" data-font-pick="serif">
-         <div class="kw-font-cmp-head">
-          <span class="kw-font-cmp-name">出版宋体</span>
-          <span class="kw-font-cmp-tag">${curFont === 'serif' ? '使用中' : ''}</span>
-         </div>
-        </button>
-       </div>
-      </section>
-
-      <section class="kw-mob-set-card">
-       <div class="kw-mob-card-head">
-        <div>
-         <b class="kw-mob-card-title">按钮触感</b>
-         <div class="kw-mob-card-sub">直接按压下方选项感受手感并应用至全站</div>
-        </div>
-       </div>
-       <div class="kw-btn-style-cards" id="mobBtnStyleGrid">
-        ${BTN_STYLE_OPTIONS.map(
-         (opt) => `<button type="button" class="kw-btn-style-card is-style-${opt.id} ${curBtnStyle === opt.id ? 'on' : ''}" data-btn-style="${opt.id}">
-          <span class="kw-btn-style-name">${esc(opt.label)}</span>
-          <span class="kw-btn-style-desc">${esc(opt.sub)}</span>
-         </button>`
-        ).join('')}
-       </div>
-      </section>
-
-      <section class="kw-mob-set-card">
-       <div class="kw-mob-card-head">
-        <div>
-         <b class="kw-mob-card-title">背景纹理与动效</b>
-         <div class="kw-mob-card-sub">圆反演网格支持跟随触控，其余纹理支持静止或轻柔微动</div>
-        </div>
-       </div>
-       <div class="kw-bg-live-card">
-        <canvas class="kw-bg-live-canvas" id="mobBgLiveCanvas"></canvas>
-        <div class="kw-bg-live-overlay">
-         <span class="kw-bg-live-caption" id="mobBgStatusBadge">${esc(bgStatus.text)}</span>
-        </div>
-       </div>
-       <div class="kw-motif-tile-grid is-mob" id="mobMotifGrid">
-        ${BG_MOTIF_OPTIONS.map(
-         (m) => `<button type="button" class="kw-motif-tile ${curMotif === m.id ? 'on' : ''}" data-motif="${m.id}">
-          ${m.svg}
-          <span class="kw-motif-name">${esc(m.label)}</span>
-         </button>`
-        ).join('')}
-       </div>
-       <div class="kw-mob-pal-row" style="justify-content:space-between">
-        <span class="kw-mob-inline-lbl">背景动效</span>
-        <div id="mobMotionHost">${renderBgMotionControlsHTML(curMotif, curMotion, true, 'mobMotionSeg')}</div>
-       </div>
-      </section>
-
-      <section class="kw-mob-set-card">
-       <div class="kw-mob-card-head">
-        <div>
-         <b class="kw-mob-card-title">应用内圆盘导览球图标</b>
-         <div class="kw-mob-card-sub">底部圆形功能球的线稿样式（仅在知络应用内显示）</div>
-        </div>
-       </div>
-       <div class="guide-style-grid" id="mobGuideStyleSeg">
-        ${GUIDE_STYLES.map(
-         (gs) => `<button type="button" class="guide-style-tile ${curGs === gs.id ? 'on' : ''}" data-v="${esc(gs.id)}">
-          ${gs.svg || ''}
-          <span>${esc(gs.label)}</span>
-         </button>`
-        ).join('')}
-       </div>
-      </section>
-     </div>
-
-     <!-- 分组 2：模型与学习（一屏直达核心学习配置） -->
-     <div class="kw-mob-tab-pane ${curMobTab === 'ai' ? 'is-active' : ''}" data-mob-pane="ai">
-      <button type="button" class="st-idx-profile-card" data-open-st-tab="prefs">
-       <span class="user-avatar st-idx-avatar">${avatarHTML}</span>
-       <div class="st-idx-profile-meta">
-        <div class="st-idx-profile-name">${esc(userName)}</div>
-        <div class="st-idx-profile-sub">${esc(eduLine)}</div>
-       </div>
-       <span class="st-idx-chev" aria-hidden="true">${ICONS.chevRight}</span>
-      </button>
-
-      <div class="st-idx-group">
-       <div class="st-idx-group-hd">模型与 AI 教学</div>
-       <div class="st-idx-card">
-        ${aiSecIds.map(renderNavRow).join('')}
-       </div>
-      </div>
-     </div>
-
-     <!-- 分组 3：同步与系统 -->
-     <div class="kw-mob-tab-pane ${curMobTab === 'system' ? 'is-active' : ''}" data-mob-pane="system">
-      <div class="st-idx-group">
-       <div class="st-idx-group-hd">连接电脑与安全诊断</div>
-       <div class="st-idx-card">
-        ${renderNavRow('sync')}
-        <button type="button" class="st-idx-row" id="btnStIdxRepair">
-         <span class="st-idx-ico tone-amber">${ICONS.strict || ''}</span>
-         <span class="st-idx-lbl">手机安全修复与诊断</span>
-         <span class="st-idx-val">${bgState.safeMode ? '安全模式中' : '运行正常'}</span>
-         <span class="st-idx-chev" aria-hidden="true">${ICONS.chevRight}</span>
-        </button>
-        <button type="button" class="st-idx-row" id="btnStIdxResetDefault">
-         <span class="st-idx-ico tone-rose">${ICONS.reset || ICONS.trash || ''}</span>
-         <span class="st-idx-lbl">恢复默认状态（保留 API）</span>
-         <span class="st-idx-val">登出并重置</span>
-         <span class="st-idx-chev" aria-hidden="true">${ICONS.chevRight}</span>
-        </button>
-       </div>
-      </div>
-
-      <div class="st-idx-group">
-       <div class="st-idx-group-hd">进阶扩展与运行日志</div>
-       <div class="st-idx-card">
-        ${sysSecIds.filter((x) => x !== 'sync').map(renderNavRow).join('')}
-       </div>
-      </div>
+    <div class="kw-cg-search-dock">
+     <div class="kw-cg-search-pill">
+      <span class="kw-cg-search-ico" aria-hidden="true">${ICONS.search}</span>
+      <input type="search" id="mobSettingsSearch" class="kw-cg-search-input" autocomplete="off" placeholder="${isEnLang ? 'Search settings…' : '搜索设置'}" aria-label="${isEnLang ? 'Search settings' : '搜索设置'}">
      </div>
     </div>
    </div>
@@ -1042,258 +918,39 @@ export class StudioController {
   if (isMob && this.mobileIndexOpen) {
    this._cleanupMobBgPreview?.();
    this.root.innerHTML = this.renderMobileIndexHTML();
-   this.root.querySelector('#btnStIdxSidebar')?.addEventListener('click', () => {
-    document.getElementById('sidebar')?.classList.toggle('mobile-open');
-   });
    this.root.querySelector('#btnStIdxRepair')?.addEventListener('click', () => openRepairModeModal(this.app));
    this.root.querySelector('#btnStIdxResetDefault')?.addEventListener('click', () => this.openResetToDefaultModal());
 
-   this.root.querySelector('#mobSettingsTabBar')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-mob-st-tab]');
-    if (!btn) return;
-    const nextTab = btn.dataset.mobStTab;
-    this.mobileGroupTab = nextTab;
-    this.root.querySelectorAll('#mobSettingsTabBar .kw-mob-st-tab').forEach((b) => {
-     const on = b === btn;
-     b.classList.toggle('on', on);
-     b.setAttribute('aria-selected', String(on));
-    });
-    this.root.querySelectorAll('.kw-mob-tab-pane').forEach((p) => {
-     p.classList.toggle('is-active', p.dataset.mobPane === nextTab);
-    });
-    const sc = this.root.querySelector('.st-mob-index-scroll');
-    if (sc) sc.scrollTop = 0;
-   });
-
-   let mobMotif = this.app?.shader?.motif || 'inversion_grid';
-   let mobMotion = normalizeBgMotion(
-    mobMotif,
-    (() => {
-     try {
-      const p = JSON.parse(nativeStorageGet('kw_local_prefs_v1') || '{}');
-      return p?.appearance?.mobile_motion ?? 0;
-     } catch {
-      return 0;
-     }
-    })(),
-    true
-   );
-
-   const syncMobBgStatusUI = () => {
-    const badge = this.root.querySelector('#mobBgStatusBadge');
-    if (!badge) return;
-    const st = describeBgMotionStatus(mobMotif, mobMotion, true);
-    badge.textContent = st.text;
-   };
-
-   const bindMobMotionButtons = () => {
-    this.root.querySelector('#mobMotionSeg')?.addEventListener('click', (e) => {
-     const b = e.target.closest('button[data-v]');
-     if (!b) return;
-     mobMotion = normalizeBgMotion(mobMotif, Number(b.dataset.v), true);
-     this.root.querySelectorAll('#mobMotionSeg button').forEach((x) => x.classList.toggle('on', x === b));
-     document.documentElement.dataset.motion = String(mobMotion);
-     this.app.shader?.configure({ motif: mobMotif, motion: mobMotion });
-     this.app.persistAppearancePatch?.({ canvas_motif: mobMotif, mobile_motion: mobMotion });
-     if (mobMotion >= 3) {
-      this.app.shader?.pulseFocus(e.clientX || innerWidth * 0.5, e.clientY || innerHeight * 0.45);
-     }
-     this._cleanupMobBgPreview?.wake?.();
-     syncMobBgStatusUI();
-    });
-   };
-   bindMobMotionButtons();
-
-   this._cleanupMobBgPreview = mountBgLivePreviewCanvas(this.root.querySelector('#mobBgLiveCanvas'), () => ({
-    motif: mobMotif,
-    motion: mobMotion,
-    isMob: true,
-   }));
-
-   this.root.querySelector('#mobLangSeg')?.addEventListener('click', (e) => {
-    const b = e.target.closest('button[data-lang]');
-    if (!b) return;
-    this.app.applyLanguage?.(b.dataset.lang, { persist: true, rerender: true });
-   });
-   const syncMobMoodHighlight = () => {
-    const th = document.documentElement.dataset.theme || 'light';
-    const sk = document.documentElement.dataset.skin || 'atelier';
-    const pl = document.documentElement.dataset.palette || 'amber';
-    const hit = COLOR_MOOD_PRESETS.find((m) => m.theme === th && m.skin === sk && m.palette === pl)?.id || '';
-    this.root.querySelectorAll('#mobMoodGrid .kw-mood-card').forEach((c) => {
-     const on = c.dataset.moodId === hit;
-     c.classList.toggle('on', on);
-     c.setAttribute('aria-pressed', on ? 'true' : 'false');
-    });
-   };
-   this.root.querySelector('#mobMoodGrid')?.addEventListener('click', (e) => {
-    const card = e.target.closest('[data-mood-id]');
-    if (!card) return;
-    const mp = COLOR_MOOD_PRESETS.find((m) => m.id === card.dataset.moodId);
-    if (!mp) return;
-    this.app.applySkin(mp.skin, { persist: false });
-    this.app.applyTheme(mp.theme, e.clientX, e.clientY, { persist: false });
-    this.app.applyPalette(mp.palette, '', { persist: false });
-    this.app.persistAppearancePatch?.({ theme: mp.theme, ui_skin: mp.skin, palette: mp.palette, custom_accent: '' });
-    this.root.querySelectorAll('#mobThemeSeg button').forEach((x) => x.classList.toggle('on', x.dataset.v === mp.theme));
-    this.root.querySelectorAll('#mobSkinGrid .kw-skin-tile').forEach((x) => x.classList.toggle('on', x.dataset.skin === mp.skin));
-    this.root.querySelectorAll('#mobPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.toggle('on', x.dataset.pal === mp.palette));
-    this.root.querySelector('#mobCustomColorBtn')?.classList.remove('on');
-    syncMobMoodHighlight();
-   });
-   this.root.querySelector('#mobThemeSeg')?.addEventListener('click', (e) => {
-    const b = e.target.closest('button[data-v]');
-    if (!b) return;
-    this.root.querySelectorAll('#mobThemeSeg button').forEach((x) => x.classList.toggle('on', x === b));
-    this.app.applyTheme(b.dataset.v, e.clientX, e.clientY);
-    syncMobMoodHighlight();
-   });
-   const mobFontRange = this.root.querySelector('#mobFontSizeRange');
-   const mobFontVal = this.root.querySelector('#mobFontSizeVal');
-   const setMobFontSize = (nextVal) => {
-    const clamped = Math.max(13, Math.min(18, Math.round(Number(nextVal) || 15)));
-    if (mobFontRange) mobFontRange.value = String(clamped);
-    if (mobFontVal) mobFontVal.textContent = `${clamped}px`;
-    this.app.applyFontSize?.(clamped, { persist: true });
-   };
-   mobFontRange?.addEventListener('input', () => setMobFontSize(mobFontRange.value));
-   mobFontRange?.addEventListener('change', () => setMobFontSize(mobFontRange.value));
-   this.root.querySelector('#mobFontSizeDec')?.addEventListener('click', () => setMobFontSize((Number(mobFontRange?.value) || 15) - 1));
-   this.root.querySelector('#mobFontSizeInc')?.addEventListener('click', () => setMobFontSize((Number(mobFontRange?.value) || 15) + 1));
-
-   this.root.querySelector('#mobDensitySeg')?.addEventListener('click', (e) => {
-    const b = e.target.closest('button[data-v]');
-    if (!b) return;
-    this.root.querySelectorAll('#mobDensitySeg button').forEach((x) => x.classList.toggle('on', x === b));
-    this.app.applyDensity?.(b.dataset.v, { persist: true });
-   });
-   this.root.querySelector('#mobSendOnEnter')?.addEventListener('change', (e) => {
-    this.app.persistInteractionPatch?.({ send_on_enter: Boolean(e.target.checked) });
-   });
-
-   const mobMathRange = this.root.querySelector('#mobMathScaleRange');
-   const mobMathVal = this.root.querySelector('#mobMathScaleVal');
-   const setMobMathScale = (nextVal) => {
-    const clamped = Math.max(0.85, Math.min(1.35, Math.round((Number(nextVal) || 1.04) * 100) / 100));
-    if (mobMathRange) mobMathRange.value = clamped.toFixed(2);
-    if (mobMathVal) mobMathVal.textContent = `${Math.round(clamped * 100)}%`;
-    this.app.applyMathScale?.(clamped, { persist: true });
-   };
-   mobMathRange?.addEventListener('input', () => setMobMathScale(mobMathRange.value));
-   mobMathRange?.addEventListener('change', () => setMobMathScale(mobMathRange.value));
-   this.root.querySelector('#mobMathScaleDec')?.addEventListener('click', () => setMobMathScale((Number(mobMathRange?.value) || 1.04) - 0.05));
-   this.root.querySelector('#mobMathScaleInc')?.addEventListener('click', () => setMobMathScale((Number(mobMathRange?.value) || 1.04) + 0.05));
-
-   this.root.querySelector('#mobSlashAutocomplete')?.addEventListener('change', (e) => {
-    this.app.persistInteractionPatch?.({ slash_autocomplete: Boolean(e.target.checked) });
-   });
-   this.root.querySelector('#mobAutoOpenInspector')?.addEventListener('change', (e) => {
-    this.app.persistInteractionPatch?.({ auto_open_inspector: Boolean(e.target.checked) });
-   });
-   this.root.querySelector('#mobSoundCue')?.addEventListener('change', (e) => {
-    const enabled = Boolean(e.target.checked);
-    this.app.persistInteractionPatch?.({ sound_cue: enabled });
-    if (enabled) playSoundCue('toggle');
-   });
-   this.root.querySelector('#mobSkinGrid')?.addEventListener('click', (e) => {
-    const tile = e.target.closest('[data-skin]');
-    if (!tile) return;
-    this.root.querySelectorAll('#mobSkinGrid .kw-skin-tile').forEach((x) => x.classList.toggle('on', x === tile));
-    this.app.applySkin(tile.dataset.skin, { persist: true, interactive: true, clientX: e.clientX, clientY: e.clientY });
-    syncMobMoodHighlight();
-   });
-   this.root.querySelector('#mobPaletteGrid')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-pal]');
-    if (!btn) return;
-    this.root.querySelectorAll('#mobPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.toggle('on', x === btn));
-    this.root.querySelector('#mobCustomColorBtn')?.classList.remove('on');
-    this.app.applyPalette(btn.dataset.pal);
-    syncMobMoodHighlight();
-   });
-   this.root.querySelector('#mobCustomColorBtn')?.addEventListener('click', () => {
-    const prevPal = document.documentElement.dataset.palette || 'amber';
-    const prevCustom = (() => {
-     try {
-      const p = JSON.parse(nativeStorageGet('kw_local_prefs_v1') || '{}');
-      return p?.appearance?.custom_accent || '';
-     } catch {
-      return '';
-     }
-    })();
-    const initHex = /^#[0-9a-fA-F]{6}$/.test(prevCustom) ? prevCustom : '#9A521E';
-    openHsvColorPickerModal({
-     initialHex: initHex,
-     onLiveChange: (hex) => {
-      this.app.applyPalette('custom', hex, { persist: false });
-     },
-     onConfirm: (hex) => {
-      const clean = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex.toUpperCase() : '#9A521E';
-      const dot = this.root.querySelector('#mobCustomColorDot');
-      if (dot) dot.style.background = clean;
-      const hexLbl = this.root.querySelector('#mobCustomColorHex');
-      if (hexLbl) hexLbl.textContent = clean;
-      this.root.querySelectorAll('#mobPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.remove('on'));
-      this.root.querySelector('#mobCustomColorBtn')?.classList.add('on');
-      this.app.applyPalette('custom', clean, { persist: true });
-      syncMobMoodHighlight();
-     },
-     onCancel: () => {
-      this.app.applyPalette(prevPal, prevCustom, { persist: false });
-     },
-    });
-   });
-   this.root.querySelector('#mobFontGrid')?.addEventListener('click', (e) => {
-    const card = e.target.closest('[data-font-pick]');
-    if (!card) return;
-    const fv = card.dataset.fontPick;
-    document.body.dataset.font = fv;
-    document.documentElement.dataset.font = fv;
-    this.app.persistAppearancePatch?.({ font_body: fv });
-    this.root.querySelectorAll('#mobFontGrid .kw-font-cmp-card').forEach((c) => {
-     const on = c === card;
-     c.classList.toggle('on', on);
-     const tag = c.querySelector('.kw-font-cmp-tag');
-     if (tag) tag.textContent = on ? '使用中' : '点此切换';
-    });
-    toast(fv === 'serif' ? '已切换为出版宋体' : '已切换为现代无衬线', '✓', 1400);
-   });
-   this.root.querySelector('#mobBtnStyleGrid')?.addEventListener('click', (e) => {
-    const card = e.target.closest('[data-btn-style]');
-    if (!card) return;
-    const bs = card.dataset.btnStyle;
-    this.root.querySelectorAll('#mobBtnStyleGrid .kw-btn-style-card').forEach((x) => x.classList.toggle('on', x === card));
-    this.app.applyButtonStyle?.(bs, { persist: true });
-    const label = BTN_STYLE_OPTIONS.find((x) => x.id === bs)?.label || bs;
-    toast(`按钮手感已换为 ${label}`, '✓', 1400);
-   });
-   this.root.querySelector('#mobMotifGrid')?.addEventListener('click', (e) => {
-    const tile = e.target.closest('[data-motif]');
-    if (!tile) return;
-    mobMotif = tile.dataset.motif;
-    mobMotion = normalizeBgMotion(mobMotif, mobMotion, true);
-    this.root.querySelectorAll('#mobMotifGrid .kw-motif-tile').forEach((x) => x.classList.toggle('on', x === tile));
-    const host = this.root.querySelector('#mobMotionHost');
-    if (host) {
-     host.innerHTML = renderBgMotionControlsHTML(mobMotif, mobMotion, true, 'mobMotionSeg');
-     bindMobMotionButtons();
+   const searchInp = this.root.querySelector('#mobSettingsSearch');
+   const emptyEl = this.root.querySelector('#mobSettingsSearchEmpty');
+   const heroCard = this.root.querySelector('#btnMobCustomizeHero');
+   searchInp?.addEventListener('input', () => {
+    const q = String(searchInp.value || '').trim().toLowerCase();
+    let visibleCnt = 0;
+    if (heroCard) {
+     const heroHit = !q || (heroCard.dataset.stSearch || '').includes(q);
+     heroCard.classList.toggle('hidden', !heroHit);
+     if (heroHit) visibleCnt += 1;
     }
-    document.documentElement.dataset.motion = String(mobMotion);
-    this.app.shader?.configure({ motif: mobMotif, motion: mobMotion });
-    this.app.persistAppearancePatch?.({ canvas_motif: mobMotif, mobile_motion: mobMotion });
-    this._cleanupMobBgPreview?.wake?.();
-    syncMobBgStatusUI();
-   });
-   this.root.querySelector('#mobGuideStyleSeg')?.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-v]');
-    if (!b) return;
-    this.root.querySelectorAll('#mobGuideStyleSeg .guide-style-tile').forEach((x) => x.classList.toggle('on', x === b));
-    this.app.applyGuideStyle?.(b.dataset.v);
+    this.root.querySelectorAll('[data-st-group]').forEach((grp) => {
+     let grpVis = 0;
+     grp.querySelectorAll('[data-open-st-tab]').forEach((row) => {
+      const hit = !q || (row.dataset.stSearch || '').includes(q);
+      row.classList.toggle('hidden', !hit);
+      if (hit) {
+       grpVis += 1;
+       visibleCnt += 1;
+      }
+     });
+     grp.classList.toggle('hidden', grpVis === 0);
+    });
+    emptyEl?.classList.toggle('hidden', visibleCnt > 0);
    });
 
    this.root.querySelectorAll('[data-open-st-tab]').forEach((btn) => {
     btn.addEventListener('click', async () => {
      this._cleanupMobBgPreview?.();
-     this.activeTab = btn.dataset.openStTab || 'prefs';
+     this.activeTab = btn.dataset.openStTab || 'custom_style';
      this.mobileIndexOpen = false;
      this.renderShell();
      await this.loadTab(this.activeTab);
@@ -1316,12 +973,15 @@ export class StudioController {
     g_ext: 'set.grp_ext',
     g_sys: 'set.grp_sys',
    };
+   if (g.id === 'g_customize') return getUiLang() === 'en' ? 'Customize KnowWeave' : '自定义知络';
+   if (g.id === 'g_shortcuts') return getUiLang() === 'en' ? 'Shortcuts' : '快捷键';
+   if (g.id === 'g_about') return getUiLang() === 'en' ? 'About' : '关于';
    return keyMap[g.id] ? t(keyMap[g.id]) : g.label;
   };
 
   const navHTML = STUDIO_NAV_GROUPS.map((g) => {
    const isAct = g.id === curGrp.id;
-   return `<button type="button" class="studio-tab ${isAct ? 'active' : ''}" data-st-grp-id="${g.id}" data-st-tab="${g.tabs[0]}">
+   return `${g.separated ? '<div class="kw-studio-nav-sep" aria-hidden="true"></div>' : ''}<button type="button" class="studio-tab ${g.hero ? 'is-hero-nav' : ''} ${isAct ? 'active' : ''}" data-st-grp-id="${g.id}" data-st-tab="${g.tabs[0]}">
     <span class="sym" style="display:inline-grid;place-items:center">${g.icon || ''}</span>
     <span class="studio-tab-txt">${esc(grpLabel(g))}</span>
    </button>`;
@@ -1329,54 +989,85 @@ export class StudioController {
 
   const buildSubTabsHTML = (grp, activeTid) => {
    if (!grp || grp.tabs.length <= 1) return '';
-   return `<div class="kw-studio-subtabs" id="studioSubTabs">
+   return `<div class="kw-studio-subtabs" id="studioSubTabs" data-edge-fade="x">
     ${grp.tabs
      .map((tid) => {
       const sObj = SECTIONS.find((x) => x.id === tid);
-      return `<button type="button" class="kw-subtab-btn ${tid === activeTid ? 'on' : ''}" data-st-subtab="${esc(tid)}">${esc(this._getSectionLabel(sObj) || tid)}</button>`;
+      return `<button type="button" class="kw-subtab-btn ${tid === activeTid ? 'on active' : ''}" data-st-subtab="${esc(tid)}">${esc(this._getSectionLabel(sObj) || tid)}</button>`;
      })
      .join('')}
    </div>`;
   };
 
+  const isCustomizeTab = CUSTOMIZE_TABS.some((c) => c.id === this.activeTab);
+  const buildMobCustomSwitcher = (activeTid) => {
+   if (!CUSTOMIZE_TABS.some((c) => c.id === activeTid)) return '';
+   return `<div class="kw-mob-custom-tabs mobile-bar" id="mobCustomizeSubBar" role="tablist" aria-label="自定义知络分区" data-edge-fade="x">
+    ${CUSTOMIZE_TABS.map(
+     (ct) => `<button type="button" role="tab" aria-selected="${ct.id === activeTid}" class="kw-mob-custom-pill ${ct.id === activeTid ? 'on' : ''}" data-mob-custom-tab="${esc(ct.id)}">${esc(ct.label)}</button>`
+    ).join('')}
+   </div>`;
+  };
+
   this.root.innerHTML = `
-   <div class="studio-layout">
-    <nav class="studio-nav hide-on-mobile" id="studioNavBar">
-     <div class="studio-nav-brand">
-      <b>${esc(t('set.title'))}</b>
+   <div class="studio-layout ${isMob ? 'kw-st-slide-in' : ''}">
+    <nav class="studio-nav hide-on-mobile" id="studioNavBar" aria-label="${esc(t('set.title'))}">
+     <div class="kw-studio-nav-list" id="studioNavList">
+      <div class="kw-st-nav-indicator" id="studioNavIndicator" aria-hidden="true"></div>
+      ${navHTML}
      </div>
-     <div class="kw-studio-nav-list">${navHTML}</div>
-     <div style="padding:10px 4px 6px;margin-top:auto">
+     <div class="kw-studio-nav-foot">
       <button type="button" class="btn sm ghost" id="btnStDeskRepair" style="width:100%;justify-content:flex-start">${ICONS.tune}<span>${esc(t('set.repair'))}</span></button>
      </div>
     </nav>
-    <div class="studio-main" id="studioMainScroll">
-     <header class="st-mob-subbar mobile-bar" id="studioMobileSubbar">
-      <button type="button" class="st-mob-back-btn" id="btnStudioMobBack">
-       <span aria-hidden="true">←</span><span>${esc(t('set.title'))}</span>
+    <div class="studio-main" id="studioMainScroll" data-edge-fade="y">
+     <header class="st-mob-subbar kw-cg-subbar mobile-bar" id="studioMobileSubbar">
+      <button type="button" class="icon-btn kw-mob-circle-btn" id="btnStudioMobBack" title="${esc(t('set.title'))}" aria-label="返回设置">
+       ${ICONS.arrowLeft}
       </button>
-      <b class="st-mob-sub-title" id="studioMobSubTitle">${esc(curSecLabel)}</b>
-      <div style="display:flex;align-items:center;gap:4px;flex:none">
-       <button type="button" class="btn sm ghost" id="btnStudioMobQuickJump" title="快速切换设置项">
-        <span>分区</span>${CHEV_SVG}
-       </button>
-       <button type="button" class="btn sm primary" id="btnStudioMobExitChat" title="返回对话工作台">${esc(t('nav.chat'))}</button>
+      <div class="kw-cg-subbar-mid">
+       <b class="st-mob-sub-title" id="studioMobSubTitle">${esc(curSecLabel)}</b>
+       <span class="kw-cg-subbar-status hidden" id="studioMobSubStatus"></span>
+      </div>
+      <div class="kw-cg-subbar-right" id="studioMobSubRight">
+       <button type="button" class="icon-btn kw-mob-circle-btn" id="btnStudioMobExitChat" title="${esc(t('btn.done'))}" aria-label="${esc(t('btn.done'))}">${ICONS.check}</button>
       </div>
      </header>
-     <div class="studio-desk-crumb hide-on-mobile" id="studioDeskCrumb">
-      <b class="kw-studio-head-title">${esc(grpLabel(curGrp))}</b>
+     <div id="mobCustomizeSubHost">${isCustomizeTab ? buildMobCustomSwitcher(this.activeTab) : ''}</div>
+     <div class="studio-desk-crumb hide-on-mobile ${curGrp.tabs.length <= 1 ? 'is-minimal' : ''}" id="studioDeskCrumb">
+      ${curGrp.tabs.length > 1 ? `<div id="studioSubTabsHost" class="kw-studio-subtabs-inline">${buildSubTabsHTML(curGrp, this.activeTab)}</div>` : `<span class="kw-studio-head-title is-quiet">${curGrp.id === 'g_about' ? '' : esc(grpLabel(curGrp))}</span><div id="studioSubTabsHost" class="hidden"></div>`}
       <button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)" aria-label="关闭设置 (Esc)">${ICONS.close}</button>
      </div>
-     <div id="studioSubTabsHost" class="hide-on-mobile">${buildSubTabsHTML(curGrp, this.activeTab)}</div>
-     <div class="studio-inner" id="studioContent">加载中…</div>
+     <div class="studio-inner" id="studioContent">${renderLoadingCardHTML({ title: '正在载入设置中心…', detail: '正在读取本地偏好与服务状态', showRail: true })}</div>
     </div>
    </div>
   `;
+
+  const syncStudioIndicator = (animate = true) => {
+   const ind = this.root.querySelector('#studioNavIndicator');
+   const actBtn = this.root.querySelector('#studioNavBar .studio-tab.active');
+   if (!ind || !actBtn) return;
+   if (!animate || isReducedMotion()) ind.classList.add('is-instant');
+   else ind.classList.remove('is-instant');
+   ind.style.height = `${actBtn.offsetHeight || 36}px`;
+   ind.style.transform = `translateY(${actBtn.offsetTop || 0}px)`;
+   ind.classList.add('is-visible');
+   if (!animate) {
+    requestAnimationFrame(() => ind.classList.remove('is-instant'));
+   }
+  };
+  requestAnimationFrame(() => syncStudioIndicator(false));
 
   const bindSubTabClicks = () => {
    this.root.querySelectorAll('#studioSubTabsHost [data-st-subtab]').forEach((sb) => {
     sb.onclick = async () => {
      syncNavSelection(sb.dataset.stSubtab);
+     await this.loadTab(this.activeTab);
+    };
+   });
+   this.root.querySelectorAll('#mobCustomizeSubHost [data-mob-custom-tab]').forEach((mb) => {
+    mb.onclick = async () => {
+     syncNavSelection(mb.dataset.mobCustomTab);
      await this.loadTab(this.activeTab);
     };
    });
@@ -1390,17 +1081,28 @@ export class StudioController {
    this.root.querySelectorAll('#studioNavBar [data-st-grp-id]').forEach((x) => {
     x.classList.toggle('active', x.dataset.stGrpId === grp.id);
    });
+   syncStudioIndicator(true);
    const subTitle = this.root.querySelector('#studioMobSubTitle');
    if (subTitle) subTitle.textContent = secLbl;
+   const subSt = this.root.querySelector('#studioMobSubStatus');
+   if (subSt) {
+    subSt.textContent = '';
+    subSt.classList.add('hidden');
+   }
+   const mobCustHost = this.root.querySelector('#mobCustomizeSubHost');
+   if (mobCustHost) {
+    mobCustHost.innerHTML = buildMobCustomSwitcher(tabId);
+   }
    const deskCrumb = this.root.querySelector('#studioDeskCrumb');
    if (deskCrumb) {
-    deskCrumb.innerHTML = `<b class="kw-studio-head-title">${esc(grpLabel(grp))}</b><button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)" aria-label="关闭设置 (Esc)">${ICONS.close}</button>`;
+    deskCrumb.classList.toggle('is-minimal', grp.tabs.length <= 1);
+    deskCrumb.innerHTML = `${
+     grp.tabs.length > 1
+      ? `<div id="studioSubTabsHost" class="kw-studio-subtabs-inline">${buildSubTabsHTML(grp, tabId)}</div>`
+      : `<span class="kw-studio-head-title is-quiet">${grp.id === 'g_about' ? '' : esc(grpLabel(grp))}</span><div id="studioSubTabsHost" class="hidden"></div>`
+    }<button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)" aria-label="关闭设置 (Esc)">${ICONS.close}</button>`;
    }
-   const subHost = this.root.querySelector('#studioSubTabsHost');
-   if (subHost) {
-    subHost.innerHTML = buildSubTabsHTML(grp, tabId);
-    bindSubTabClicks();
-   }
+   bindSubTabClicks();
    const mainSc = this.root.querySelector('#studioMainScroll');
    if (mainSc) mainSc.scrollTop = 0;
   };
@@ -1445,17 +1147,34 @@ export class StudioController {
   const seq = (this._loadTabSeq = (this._loadTabSeq || 0) + 1);
   const box = this.root.querySelector('#studioContent');
   if (!box) return;
+  const existingStage = box.querySelector('.studio-tab-stage');
+  const isSameTab = this._lastLoadedTab === tab && Boolean(existingStage);
+  const scrollerEl = this.root.querySelector('.studio-scroll') || box;
+  const prevScrollTop = isSameTab ? scrollerEl.scrollTop || 0 : 0;
   const tabSec = SECTIONS.find((s) => s.id === tab);
-  const stageBox = document.createElement('div');
-  stageBox.className = 'studio-tab-stage';
-  stageBox.innerHTML = `<div class="card" style="padding:22px;text-align:center"><span class="tiny">${
-   this._isMobileTarget()
-    ? `正在打开 ${esc(this._getSectionLabel(tabSec) || tab)}…`
-    : `正在打开 ${esc(this._getSectionLabel(tabSec) || tab)}…`
-  }</span></div>`;
-  box.replaceChildren(stageBox);
+  // 同分区刷新直接复用已挂载的 stageBox（零骨架闪屏且保证 isConnected=true）；跨分区切换先挂载新 stageBox
+  let stageBox;
+  if (isSameTab && existingStage) {
+   stageBox = existingStage;
+  } else {
+   stageBox = document.createElement('div');
+   stageBox.className = 'studio-tab-stage';
+   stageBox.innerHTML = renderLoadingCardHTML({
+    title: `正在打开 ${this._getSectionLabel(tabSec) || tab}…`,
+    detail: '正在读取当前分区设置…',
+    showRail: true,
+   });
+   box.replaceChildren(stageBox);
+  }
   try {
-   if (tab === 'prefs') await this.renderPrefs(stageBox);
+   if (tab === 'custom_style') await this.renderCustomStyle(stageBox);
+   else if (tab === 'custom_profile') await this.renderCustomProfile(stageBox);
+   else if (tab === 'custom_visuals') await this.renderCustomVisuals(stageBox);
+   else if (tab === 'custom_skills') await this.renderCustomSkills(stageBox);
+   else if (tab === 'prefs') await this.renderPrefs(stageBox, 'all');
+   else if (['set_theme', 'set_font', 'set_bg', 'set_feel', 'set_home', 'set_lang', 'set_privacy'].includes(tab)) {
+    await this.renderPrefs(stageBox, tab);
+   }
    else if (tab === 'habits') await this.renderHabits(stageBox);
    else if (tab === 'sync') await this.renderSync(stageBox);
    else if (tab === 'plugins') await this.renderPlugins(stageBox);
@@ -1469,8 +1188,21 @@ export class StudioController {
    else if (tab === 'kb') await this.renderKB(stageBox);
    else if (tab === 'models') await this.renderModels(stageBox);
    else if (tab === 'stack') await this.renderStack(stageBox);
+   else if (tab === 'shortcuts') await this.renderShortcuts(stageBox);
+   else if (tab === 'about') await this.renderAbout(stageBox);
    if (seq !== this._loadTabSeq || !stageBox.isConnected) return;
+   this._lastLoadedTab = tab;
    enhanceSelects(stageBox);
+   if (tab === 'prefs' && this._pendingFocusSection === 'home-layout') {
+    this._pendingFocusSection = '';
+    requestAnimationFrame(() => {
+     const targetEl = stageBox.querySelector('#kwHomeLayoutSettings');
+     targetEl?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    });
+   } else if (prevScrollTop > 0) {
+    const nextScroller = this.root.querySelector('.studio-scroll') || box;
+    if (nextScroller) nextScroller.scrollTop = prevScrollTop;
+   }
 
    // 手机端未连接电脑且非纯本机配置页时，展示无内网地址暴露的简洁互联引导条
    const localReadyTab = tab === 'sync' || tab === 'prefs' || tab === 'kb' || (tab === 'models' && hasDirectModels());
@@ -1535,8 +1267,953 @@ export class StudioController {
   }
  }
 
- /* ==================== 1. 外观与通用（单列自动保存表单） ==================== */
- async renderPrefs(box) {
+ /* ==================== 0. 自定义知络 4 大分区（个性风格 / 学习画像 / 图解配图 / 技能扩展） ==================== */
+ _readNormalizedTeachingStyle(prefsObj = null) {
+  let localPrefs = {};
+  try {
+   localPrefs = JSON.parse(nativeStorageGet('kw_local_prefs_v1') || '{}') || {};
+  } catch {}
+  const src = {
+   ...(this.app?.teachingStylePrefs || {}),
+   ...(localPrefs.teaching_style || {}),
+   ...(prefsObj?.teaching_style || {}),
+  };
+  return this.app?.normalizeTeachingStylePrefs ? this.app.normalizeTeachingStylePrefs(src) : src;
+ }
+
+ async renderCustomStyle(box) {
+  const [srvPrefs, profile, subjRes] = await Promise.all([
+   api.get('/api/system/preferences').catch(() => null),
+   api.get('/api/learn/profile').catch(() => ({ name: '学习者', prefs: {} })),
+   api.get('/api/learn/habits/subjects').catch(() => ({ subjects: [] })),
+  ]);
+  const ts = this._readNormalizedTeachingStyle(srvPrefs);
+  const baseOptions = [
+   { id: 'guided', label: '温和引导' },
+   { id: 'direct', label: '直奔重点' },
+   { id: 'rigorous', label: '严谨学术' },
+   { id: 'encouraging', label: '耐心鼓励' },
+  ];
+  const triRows = [
+   { id: 'warmth', label: '语气温度' },
+   { id: 'guidance', label: '引导深度' },
+   { id: 'structure', label: '标题和列表' },
+   { id: 'visual_examples', label: '事例图与类比' },
+  ];
+  const quickExamples = [
+   { label: '推导不跳步', text: '公式推导和逻辑证明请写出每一步依据，不要跳过中间代数变形。' },
+   { label: '先举生活例子', text: '讲新概念前先用具体直观的生活或工程例子建立直觉，再引出正式定义。' },
+   { label: '讲完出 1 道辨析题', text: '每讲完一个核心考点后，出一道针对高频混淆点的辨析小题，等我作答后再揭晓解析。' },
+  ];
+  const lp = profile?.prefs || {};
+  const normSubj = (s) => {
+   const v = String(s || '').trim();
+   return !v || v === 'global' || v === '_global' || v === '通用' || v === '通用底线' ? 'global' : v;
+  };
+  const subjLabel = (s) => (normSubj(s) === 'global' ? '通用底线' : normSubj(s));
+  let habitRules = !isMobileUnconfigured() && Array.isArray(lp.rules) && lp.rules.length
+   ? saveLocalLearnRules(lp.rules)
+   : loadLocalLearnRules();
+  habitRules = habitRules.map((r) => ({ ...r, subject: normSubj(r.subject), pinned: Boolean(r.pinned), origin: r.origin || 'manual' }));
+  const enabledHabitsCnt = habitRules.filter((r) => r.enabled !== false && String(r.text || '').trim()).length;
+
+  const renderTriTrack = (dimId, curVal) => {
+   const idx = curVal === 'less' ? 0 : curVal === 'more' ? 2 : 1;
+   return `<div class="kw-tri-seg" data-ts-tri="${esc(dimId)}" data-val="${esc(curVal)}" data-idx="${idx}" role="radiogroup" aria-label="${esc(triRows.find((r) => r.id === dimId)?.label || dimId)}">
+    <button type="button" class="kw-tri-stop ${idx === 0 ? 'on' : ''}" data-v="less" role="radio" aria-checked="${idx === 0}">更少</button>
+    <button type="button" class="kw-tri-stop ${idx === 1 ? 'on' : ''}" data-v="default" role="radio" aria-checked="${idx === 1}">默认</button>
+    <button type="button" class="kw-tri-stop ${idx === 2 ? 'on' : ''}" data-v="more" role="radio" aria-checked="${idx === 2}">更多</button>
+   </div>`;
+  };
+
+  box.innerHTML = `
+   <div class="kw-cg-stack">
+    <div class="kw-cg-card">
+     <div class="kw-cg-ctrl-row is-select-row">
+      <label class="kw-cg-ctrl-lbl" for="tsBaseStyleSelect">风格和语气</label>
+      <div class="kw-cg-ctrl-right">
+       <select class="input kw-cg-inline-select" id="tsBaseStyleSelect" aria-label="风格和语气">
+        ${baseOptions.map((o) => `<option value="${esc(o.id)}" ${ts.base_style === o.id ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+       </select>
+      </div>
+     </div>
+     ${triRows
+      .map(
+       (row) => `<div class="kw-cg-ctrl-row is-tri-row">
+         <span class="kw-cg-ctrl-lbl">${esc(row.label)}</span>
+         <div class="kw-cg-ctrl-right">
+          ${renderTriTrack(row.id, ts[row.id] || 'default')}
+         </div>
+        </div>`
+      )
+      .join('')}
+    </div>
+
+    <section class="kw-cg-section">
+     <div class="kw-cg-sec-hd">
+      <label class="kw-cg-sec-lbl" for="tsCustomInstructions">自定义指令</label>
+      <span class="tiny mono kw-num" id="tsCustomCharCount">${ts.custom_instructions.length} / 4000</span>
+     </div>
+     <textarea class="textarea kw-cg-custom-ta" id="tsCustomInstructions" rows="4" maxlength="4000" placeholder="补充你希望知络在讲解与辅导时一直记住的要求…">${esc(ts.custom_instructions)}</textarea>
+     <div class="kw-ts-examples">
+      ${quickExamples.map((ex, i) => `<button type="button" class="btn sm ghost kw-ts-ex-pill" data-ts-ex="${i}">+ ${esc(ex.label)}</button>`).join('')}
+     </div>
+    </section>
+
+    <details class="kw-set-fold kw-custom-habits-fold" id="kwCustomHabitsFold">
+     <summary>
+      <span>分学科讲解习惯</span>
+      <span class="tiny" id="csHabitSummaryMeta" style="margin-left:auto">已启用 ${enabledHabitsCnt} 条 · 点击管理</span>
+     </summary>
+     <div class="kw-set-fold-body">
+      <div class="kw-cs-habit-tabs" id="csHabitTabs"></div>
+      <div class="kw-cs-habit-list" id="csHabitList"></div>
+      <div class="kw-cs-habit-add">
+       <input class="input" id="csHabitNewSubj" style="width:108px;flex:none" placeholder="学科(选填)" list="csHabitSubjList">
+       <datalist id="csHabitSubjList">${Array.from(new Set([...(Array.isArray(subjRes?.subjects) ? subjRes.subjects : []), ...habitRules.map((r) => r.subject).filter((s) => s !== 'global')])).map((s) => `<option value="${esc(s)}">`).join('')}</datalist>
+       <input class="input" id="csHabitNewText" style="flex:1 1 160px;min-width:0" placeholder="新增一条该学科的讲解习惯…">
+       <button type="button" class="btn sm primary" id="btnCsAddHabit">添加</button>
+      </div>
+     </div>
+    </details>
+   </div>
+  `;
+
+  const saveStyle = (patch, { delayMs = 120, toastMsg = '' } = {}) => {
+   this.app?.persistTeachingStylePatch?.(patch, { delayMs });
+   if (toastMsg) toast(toastMsg, '✓', 1500);
+  };
+
+  box.querySelector('#tsBaseStyleSelect')?.addEventListener('change', (e) => {
+   saveStyle({ base_style: e.target.value || 'guided' }, { delayMs: 80 });
+  });
+
+  box.querySelectorAll('.kw-tri-seg[data-ts-tri]').forEach((seg) => {
+   const dim = seg.dataset.tsTri;
+   seg.querySelectorAll('.kw-tri-stop').forEach((btn, idx) => {
+    btn.addEventListener('click', () => {
+     const val = btn.dataset.v || 'default';
+     seg.dataset.val = val;
+     seg.dataset.idx = String(idx);
+     seg.querySelectorAll('.kw-tri-stop').forEach((x, xi) => {
+      x.classList.toggle('on', xi === idx);
+      x.setAttribute('aria-checked', String(xi === idx));
+     });
+     const patch = { [dim]: val };
+     if (dim === 'visual_examples') {
+      patch.visual_density = val === 'less' ? 'minimal' : val === 'more' ? 'rich' : 'auto';
+     }
+     saveStyle(patch, { delayMs: 100 });
+    });
+   });
+  });
+
+  const taEl = box.querySelector('#tsCustomInstructions');
+  const cntEl = box.querySelector('#tsCustomCharCount');
+  let customTimer = 0;
+  const syncCnt = () => {
+   const txt = String(taEl?.value || '').slice(0, 4000);
+   if (cntEl) cntEl.textContent = `${txt.length} / 4000`;
+   return txt;
+  };
+  taEl?.addEventListener('input', () => {
+   const txt = syncCnt();
+   clearTimeout(customTimer);
+   customTimer = setTimeout(() => saveStyle({ custom_instructions: txt.trim() }, { delayMs: 0 }), 480);
+  });
+  taEl?.addEventListener('blur', () => {
+   clearTimeout(customTimer);
+   saveStyle({ custom_instructions: syncCnt().trim() }, { delayMs: 0 });
+  });
+  box.querySelectorAll('[data-ts-ex]').forEach((btn) => {
+   btn.addEventListener('click', () => {
+    const ex = quickExamples[Number(btn.dataset.tsEx)];
+    if (!ex || !taEl) return;
+    const cur = taEl.value.trim();
+    const next = cur && !cur.includes(ex.text) ? `${cur}\n${ex.text}`.slice(0, 4000) : ex.text;
+    taEl.value = next;
+    syncCnt();
+    saveStyle({ custom_instructions: next.trim() }, { delayMs: 0, toastMsg: '已填入示例教学指令' });
+   });
+  });
+
+  // 折叠分学科讲解习惯：只展示有数据的学科 + 通用底线，使用自适应多行 textarea
+  let activeSubj = 'all';
+  const persistCustomHabits = async () => {
+   habitRules = saveLocalLearnRules(habitRules);
+   const enList = habitRules.filter((r) => r.enabled !== false && String(r.text || '').trim());
+   const metaEl = box.querySelector('#csHabitSummaryMeta');
+   if (metaEl) metaEl.textContent = `已启用 ${enList.length} 条 · 点击管理`;
+   const mergedNote = enList.map((r, i) => `${i + 1}. ${r.category || '习惯'}：${r.text}`).join('；');
+   const payload = {
+    name: profile?.name || '学习者',
+    prefs: {
+     ...(lp || {}),
+     order: 'custom',
+     way: 'custom',
+     form: 'custom',
+     custom_note: mergedNote,
+     rules: habitRules,
+    },
+   };
+   cacheSet('/api/learn/profile', { ...profile, ...payload });
+   if (!isMobileUnconfigured()) {
+    await api.put('/api/learn/profile', payload).catch(() => {});
+   }
+  };
+  const autoGrowTa = (el) => {
+   if (!el) return;
+   el.style.height = 'auto';
+   el.style.height = `${Math.max(44, el.scrollHeight)}px`;
+  };
+  const renderNestedHabits = () => {
+   const nonEmptySubjs = Array.from(new Set(habitRules.map((r) => normSubj(r.subject)))).filter((s) => s !== 'global');
+   const subjTabs = ['all', 'global', ...nonEmptySubjs];
+   if (!subjTabs.includes(activeSubj)) activeSubj = 'all';
+   const tabsEl = box.querySelector('#csHabitTabs');
+   if (tabsEl) {
+    tabsEl.innerHTML = subjTabs
+     .map((s) => {
+      const cnt = s === 'all' ? habitRules.length : habitRules.filter((r) => normSubj(r.subject) === s).length;
+      if (s !== 'all' && s !== 'global' && cnt === 0) return '';
+      return `<button type="button" class="kw-habit-subj-tab ${activeSubj === s ? 'is-active' : ''}" data-cs-subj="${esc(s)}">${esc(s === 'all' ? '全部' : subjLabel(s))} <span class="mono">${cnt}</span></button>`;
+     })
+     .join('');
+    tabsEl.querySelectorAll('[data-cs-subj]').forEach((b) => {
+     b.onclick = () => {
+      activeSubj = b.dataset.csSubj || 'all';
+      renderNestedHabits();
+     };
+    });
+   }
+   const listEl = box.querySelector('#csHabitList');
+   if (!listEl) return;
+   const rows = habitRules
+    .map((r, idx) => ({ r, idx }))
+    .filter(({ r }) => activeSubj === 'all' || normSubj(r.subject) === activeSubj);
+   if (!rows.length) {
+    listEl.innerHTML = `<div class="tiny" style="padding:10px 4px;color:var(--ink-3)">暂无对应习惯，可在下方直接添加一条专属要求。</div>`;
+    return;
+   }
+   listEl.innerHTML = rows
+    .map(
+     ({ r, idx }) => `<div class="kw-cs-habit-row ${r.enabled === false ? 'is-off' : ''}">
+       <div class="kw-cs-habit-row-hd">
+        <span class="chip">${esc(subjLabel(r.subject))}</span>
+        <div class="kw-cs-habit-row-acts">
+         <label class="switch" title="启用或暂停"><input type="checkbox" data-cs-en="${idx}" ${r.enabled !== false ? 'checked' : ''}><span class="track"></span></label>
+         <button type="button" class="icon-btn sm danger" data-cs-del="${idx}" title="删除" aria-label="删除">${ICONS.close}</button>
+        </div>
+       </div>
+       <textarea class="textarea kw-habit-ta" rows="2" data-cs-txt="${idx}" placeholder="输入具体讲解习惯…">${esc(r.text || '')}</textarea>
+      </div>`
+    )
+    .join('');
+   listEl.querySelectorAll('.kw-habit-ta').forEach((ta) => {
+    autoGrowTa(ta);
+    let tmr = 0;
+    ta.addEventListener('input', () => {
+     autoGrowTa(ta);
+     const i = Number(ta.dataset.csTxt);
+     if (habitRules[i]) habitRules[i].text = ta.value;
+     clearTimeout(tmr);
+     tmr = setTimeout(() => persistCustomHabits(), 450);
+    });
+    ta.addEventListener('blur', () => {
+     clearTimeout(tmr);
+     const i = Number(ta.dataset.csTxt);
+     if (habitRules[i]) habitRules[i].text = ta.value.trim();
+     persistCustomHabits();
+    });
+   });
+   listEl.querySelectorAll('[data-cs-en]').forEach((cb) => {
+    cb.onchange = () => {
+     const i = Number(cb.dataset.csEn);
+     if (habitRules[i]) {
+      habitRules[i].enabled = cb.checked;
+      renderNestedHabits();
+      persistCustomHabits();
+     }
+    };
+   });
+   listEl.querySelectorAll('[data-cs-del]').forEach((btn) => {
+    btn.onclick = () => {
+     const i = Number(btn.dataset.csDel);
+     habitRules.splice(i, 1);
+     renderNestedHabits();
+     persistCustomHabits();
+    };
+   });
+  };
+  renderNestedHabits();
+  box.querySelector('#btnCsAddHabit')?.addEventListener('click', () => {
+   const sInp = box.querySelector('#csHabitNewSubj');
+   const tInp = box.querySelector('#csHabitNewText');
+   const txt = String(tInp?.value || '').trim();
+   if (!txt) {
+    toast('请输入一条讲解习惯', '△', 1800);
+    return;
+   }
+   const sVal = normSubj(sInp?.value || (activeSubj === 'all' ? 'global' : activeSubj));
+   habitRules.push({ id: `h_${Date.now()}`, subject: sVal, category: '专属习惯', text: txt, enabled: true, origin: 'manual', pinned: false });
+   if (tInp) tInp.value = '';
+   renderNestedHabits();
+   persistCustomHabits();
+   toast('已添加分学科讲解习惯', '✓', 1600);
+  });
+ }
+
+ async renderCustomProfile(box) {
+  const curLang = getUiLang();
+  const ts = this._readNormalizedTeachingStyle();
+  const fmtUpdated = (iso) => {
+   if (!iso) return '刚刚更新';
+   const diffMs = Date.now() - Date.parse(iso);
+   if (!Number.isFinite(diffMs) || diffMs < 90000) return '刚刚更新';
+   const mins = Math.round(diffMs / 60000);
+   if (mins < 60) return `${mins} 分钟前更新`;
+   const hrs = Math.round(mins / 60);
+   if (hrs < 24) return `${hrs} 小时前更新`;
+   return `${Math.round(hrs / 24)} 天前更新`;
+  };
+
+  let summaryData = null;
+  let memViewMode = 'read'; // read | edit
+  const fetchSummary = async (refresh = false) => {
+   if (isMobileUnconfigured()) {
+    return {
+     ok: true,
+     mode: 'offline',
+     file_name: 'MEMORY.md',
+     is_user_edited: false,
+     markdown: '',
+     updated_at: new Date().toISOString(),
+     memory_enabled: ts.reference_saved_memories !== false,
+     chat_history_enabled: ts.reference_chat_history !== false,
+     is_empty: true,
+     sections: {},
+     weak_concepts: [],
+    };
+   }
+   return api
+    .get(`/api/learn/profile-summary?refresh=${refresh ? 'true' : 'false'}&lang=${encodeURIComponent(curLang)}`)
+    .catch(() => null);
+  };
+  summaryData = await fetchSummary(false);
+
+  const SECTION_DEFS = [
+   { key: 'overview', title: '总览' },
+   { key: 'study_style', title: '学习方式与节奏' },
+   { key: 'current_focus', title: '当前科目与目标' },
+   { key: 'explanation_prefs', title: '讲解与写作偏好' },
+   { key: 'weak_spots', title: '最近薄弱与关注点' },
+  ];
+
+  const resolveMarkdownText = (data) => {
+   const directMd = String(data?.markdown || '').trim();
+   if (directMd) return directMd;
+   const secs = data?.sections || {};
+   const blocks = [];
+   for (const def of SECTION_DEFS) {
+    const body = String(secs[def.key] || '').trim();
+    if (!body) continue;
+    const lines = body
+     .split(/[。\n]+/)
+     .map((s) => s.trim())
+     .filter(Boolean);
+    if (lines.length > 1) {
+     blocks.push(`## ${def.title}\n\n${lines.map((l) => `- ${l}`).join('\n')}`);
+    } else {
+     blocks.push(`## ${def.title}\n\n${body}`);
+    }
+   }
+   if (blocks.length) return blocks.join('\n\n');
+   return [
+    '## 当前科目与目标',
+    '- 在这里记录你当前主攻的科目、考试日期与每日学习时长。',
+    '',
+    '## 讲解与写作偏好',
+    '- 例如：先举生活或工程例子再推公式；每一步推导不要跳过。',
+    '',
+    '## 最近薄弱与关注点',
+    '- 记录你容易混淆的知识点，AI 辅导时会自动优先照顾。',
+   ].join('\n');
+  };
+
+  const formatStatusLine = (data) => {
+   const fname = String(data?.file_name || 'MEMORY.md');
+   if (data?.is_user_edited) return `${fname} · 已由你亲自编辑`;
+   return `${fname} · ${fmtUpdated(data?.updated_at)}`;
+  };
+
+  const renderReadHTML = (data) => {
+   if (!data) {
+    return `<div class="kw-profile-empty">暂时未能读取到记忆档案，请检查本地服务连接后点击刷新重试。</div>`;
+   }
+   const weakList = Array.isArray(data.weak_concepts) ? data.weak_concepts : [];
+   const memBanner =
+    data.memory_enabled === false
+     ? `<div class="kw-profile-mem-note">已暂停参考长期记忆，可在右上角更多菜单中随时重新开启。</div>`
+     : '';
+   const mdText = String(data.markdown || '').trim();
+   if (data.is_empty && !mdText && !data.is_user_edited) {
+    return `${memBanner}<div class="kw-profile-empty">
+     <b>随着你的对话和练习，这里会自动沉淀成一份懂你的记忆档案</b>
+     <p>你也可以点右上角“编辑 .md”亲手写下学习目标与习惯，或在下方直接一句话让 AI 帮你更新。</p>
+    </div>`;
+   }
+   const rawMdForRead = resolveMarkdownText(data).replace(/^\s*#\s+(?:我的学习记忆档案|我的记忆档案|My Study Memory Archive|My Memory Archive)\s*\n+/i, '');
+   const renderedMd = renderMarkdown(rawMdForRead);
+   const weakInlineHTML = weakList.length
+    ? `<div class="kw-memory-weak-bar">
+        <span class="kw-memory-weak-lbl">近期关注：</span>
+        <div class="kw-memory-weak-links">
+         ${weakList
+          .slice(0, 5)
+          .map(
+           (wc) => `<button type="button" class="kw-memory-weak-link" data-profile-weak="${esc(wc.name || '')}" title="围绕该知识点开始针对性巩固">${esc(wc.name || '')} →</button>`
+          )
+          .join('')}
+        </div>
+       </div>`
+    : '';
+   return `${memBanner}<div class="prose kw-memory-md-prose">${renderedMd}</div>${weakInlineHTML}`;
+  };
+
+  const renderEditHTML = (data) => {
+   const mdVal = resolveMarkdownText(data);
+   return `<div class="kw-memory-editor-wrap">
+    <textarea class="textarea kw-memory-md-editor" id="kwMemoryMdEditor" spellcheck="false" aria-label="编辑 MEMORY.md 源码">${esc(mdVal)}</textarea>
+    <div class="kw-memory-editor-foot">
+     <div class="kw-memory-editor-foot-left">
+      <button type="button" class="btn sm ghost" id="btnResetMemoryMd">重置为自动汇总</button>
+     </div>
+     <div class="kw-memory-editor-foot-right">
+      <button type="button" class="btn sm" id="btnCancelMemoryMd">取消</button>
+      <button type="button" class="btn sm primary" id="btnSaveMemoryMd">保存 MEMORY.md</button>
+     </div>
+    </div>
+   </div>`;
+  };
+
+  const syncHeaderStatus = (data) => {
+   const statusTxt = formatStatusLine(data);
+   const localSt = box.querySelector('#kwProfileStatusTxt');
+   if (localSt) localSt.textContent = statusTxt;
+   const mobSt = this.root.querySelector('#studioMobSubStatus');
+   if (mobSt && this.activeTab === 'custom_profile') {
+    mobSt.textContent = statusTxt;
+    mobSt.classList.remove('hidden');
+   }
+  };
+
+  box.innerHTML = `
+   <div class="kw-profile-page">
+    <div class="kw-profile-head">
+     <div class="kw-profile-head-meta">
+      <h2 class="kw-profile-title">我的记忆档案</h2>
+      <span class="tiny mono kw-profile-status" id="kwProfileStatusTxt">${esc(formatStatusLine(summaryData))}</span>
+      <p class="kw-profile-hint">聊天中自动记住的碎片和你的目标习惯会汇总在这里；你亲手改过的内容优先级最高，AI 不会覆盖。</p>
+     </div>
+     <div class="kw-profile-head-acts">
+      <div class="seg kw-memory-mode-seg" id="kwMemoryModeSeg" role="tablist" aria-label="记忆档案视图切换">
+       <button type="button" role="tab" aria-selected="true" class="on" data-mem-mode="read">阅读</button>
+       <button type="button" role="tab" aria-selected="false" data-mem-mode="edit">编辑 .md</button>
+      </div>
+      <button type="button" class="icon-btn kw-mob-circle-btn" id="btnProfileRefresh" title="重新汇总记忆档案" aria-label="重新汇总记忆档案">${ICONS.refresh}</button>
+      <button type="button" class="icon-btn kw-mob-circle-btn" id="btnProfileMore" title="记忆开关与原始记忆管理" aria-label="记忆开关与原始记忆管理">${ICONS.moreVert}</button>
+     </div>
+    </div>
+
+    <div class="kw-profile-prose" id="kwProfileProseHost">${renderReadHTML(summaryData)}</div>
+
+    <div class="kw-profile-reply hidden" id="kwProfileReplyBox" aria-live="polite"></div>
+
+    <div class="kw-profile-ask-dock" id="kwProfileAskDock">
+     <form class="kw-profile-ask-pill" id="kwProfileAskForm">
+      <input type="text" class="kw-profile-ask-input" id="kwProfileAskInp" maxlength="1000" autocomplete="off" placeholder="询问或更新，如：下周改考数二…">
+      <button type="submit" class="icon-btn kw-profile-ask-send" id="btnProfileAskSend" title="发送询问或更新" aria-label="发送询问或更新">${ICONS.arrowUp}</button>
+     </form>
+    </div>
+   </div>
+  `;
+  syncHeaderStatus(summaryData);
+
+  const bindWeakChips = () => {
+   box.querySelectorAll('[data-profile-weak]').forEach((btn) => {
+    btn.onclick = async () => {
+     const name = btn.dataset.profileWeak;
+     if (!name) return;
+     if (!this._isMobileTarget()) this.app?.closeStudioOverlay?.();
+     await this.app.chat?.createNewSession('tutor', `帮我针对性巩固薄弱知识点“${name}”，先诊断我最容易混淆的地方并出 1 道辨析小题。`, `巩固 · ${name}`);
+    };
+   });
+  };
+
+  const renderBodyByMode = () => {
+   const host = box.querySelector('#kwProfileProseHost');
+   const dock = box.querySelector('#kwProfileAskDock');
+   if (!host) return;
+   box.querySelectorAll('#kwMemoryModeSeg [data-mem-mode]').forEach((b) => {
+    const on = b.dataset.memMode === memViewMode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+   });
+   if (memViewMode === 'edit') {
+    host.innerHTML = renderEditHTML(summaryData);
+    dock?.classList.add('hidden');
+    bindEditorEvents();
+   } else {
+    host.innerHTML = renderReadHTML(summaryData);
+    dock?.classList.remove('hidden');
+    bindWeakChips();
+   }
+  };
+
+  const resetToAutoSummary = async () => {
+   if (isMobileUnconfigured()) {
+    toast('当前处于离线模式，连接电脑后端后可恢复自动汇总', '△', 2200);
+    return;
+   }
+   try {
+    const res = await api.put('/api/learn/profile-summary/markdown', { markdown: '', reset_to_auto: true, lang: curLang });
+    const nextData = res?.summary || (res?.markdown !== undefined ? res : null) || (await fetchSummary(true));
+    if (nextData) {
+     summaryData = nextData;
+     memViewMode = 'read';
+     renderBodyByMode();
+     syncHeaderStatus(summaryData);
+     toast('已恢复为自动汇总的记忆档案', '✓', 1800);
+    }
+   } catch (err) {
+    toast(err?.message || '恢复自动汇总失败', '△', 2400);
+   }
+  };
+
+  const bindEditorEvents = () => {
+   const ed = box.querySelector('#kwMemoryMdEditor');
+   const saveBtn = box.querySelector('#btnSaveMemoryMd');
+   const cancelBtn = box.querySelector('#btnCancelMemoryMd');
+   const resetBtn = box.querySelector('#btnResetMemoryMd');
+   cancelBtn?.addEventListener('click', () => {
+    memViewMode = 'read';
+    renderBodyByMode();
+   });
+   resetBtn?.addEventListener('click', () => {
+    openModal({
+     title: '恢复为自动汇总？',
+     width: 420,
+     bodyHTML: `<p style="margin:0;line-height:1.65;color:var(--ink-2)">将清除当前手改版本，重新根据你的对话、目标、错题与讲解习惯自动汇总生成新的 MEMORY.md。</p>`,
+     footHTML: `<button type="button" class="btn ghost" id="btnCancelResetMem">取消</button><button type="button" class="btn primary" id="btnConfirmResetMem">恢复自动汇总</button>`,
+     onMount: (mRoot, close) => {
+      mRoot.querySelector('#btnCancelResetMem').onclick = close;
+      mRoot.querySelector('#btnConfirmResetMem').onclick = async () => {
+       close();
+       await resetToAutoSummary();
+      };
+     },
+    });
+   });
+   saveBtn?.addEventListener('click', async () => {
+    if (isMobileUnconfigured()) {
+     toast('当前处于离线模式，连接电脑后端后可保存 MEMORY.md', '△', 2200);
+     return;
+    }
+    const content = String(ed?.value || '').trim();
+    if (!content) {
+     toast('档案内容不能为空，如需清空请点击“重置为自动汇总”', '△', 2200);
+     return;
+    }
+    saveBtn.disabled = true;
+    try {
+     const res = await api.put('/api/learn/profile-summary/markdown', { markdown: content, lang: curLang });
+     const nextData = res?.summary || (res?.markdown !== undefined ? res : null);
+     if (nextData) {
+      summaryData = { ...summaryData, ...nextData, is_user_edited: nextData.is_user_edited !== false };
+     } else {
+      summaryData = { ...(summaryData || {}), markdown: content, is_user_edited: true, updated_at: new Date().toISOString() };
+     }
+     memViewMode = 'read';
+     renderBodyByMode();
+     syncHeaderStatus(summaryData);
+     toast('已保存 MEMORY.md（你的手改优先级最高，AI 不会覆盖）', '✓', 2200);
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'profile_summary' } }));
+    } catch (err) {
+     toast(err?.message || '保存记忆档案失败', '△', 2600);
+    } finally {
+     saveBtn.disabled = false;
+    }
+   });
+  };
+
+  bindWeakChips();
+
+  box.querySelector('#kwMemoryModeSeg')?.addEventListener('click', (e) => {
+   const b = e.target.closest('[data-mem-mode]');
+   if (!b) return;
+   const nextMode = b.dataset.memMode === 'edit' ? 'edit' : 'read';
+   if (nextMode === memViewMode) return;
+   memViewMode = nextMode;
+   renderBodyByMode();
+  });
+
+  box.querySelector('#btnProfileRefresh')?.addEventListener('click', async (ev) => {
+   const b = ev.currentTarget;
+   const doRefresh = async () => {
+    b.disabled = true;
+    const stEl = box.querySelector('#kwProfileStatusTxt');
+    if (stEl) stEl.textContent = '正在更新…';
+    try {
+     const fresh = await fetchSummary(true);
+     if (fresh) {
+      summaryData = fresh;
+      renderBodyByMode();
+      syncHeaderStatus(fresh);
+      toast('已刷新记忆档案', '✓', 1600);
+     }
+    } finally {
+     b.disabled = false;
+    }
+   };
+   if (summaryData?.is_user_edited) {
+    openModal({
+     title: '你已亲自编辑过 MEMORY.md',
+     width: 440,
+     bodyHTML: `<p style="margin:0;line-height:1.65;color:var(--ink-2)">为保护你的手改内容，普通刷新不会覆盖正文。你可以仅刷新状态，或选择恢复为系统自动汇总。</p>`,
+     footHTML: `<button type="button" class="btn" id="btnKeepEditedRefresh">保留手改并刷新</button><button type="button" class="btn primary" id="btnRestoreAutoRefresh">恢复自动汇总</button>`,
+     onMount: (mRoot, close) => {
+      mRoot.querySelector('#btnKeepEditedRefresh').onclick = async () => {
+       close();
+       await doRefresh();
+      };
+      mRoot.querySelector('#btnRestoreAutoRefresh').onclick = async () => {
+       close();
+       await resetToAutoSummary();
+      };
+     },
+    });
+    return;
+   }
+   await doRefresh();
+  });
+
+  box.querySelector('#btnProfileMore')?.addEventListener('click', (ev) => {
+   const curTs = this._readNormalizedTeachingStyle();
+   const memOn = curTs.reference_saved_memories !== false;
+   const histOn = curTs.reference_chat_history !== false;
+   openPopover(
+    ev.currentTarget,
+    [
+     {
+      value: 'toggle_mem',
+      icon: ICONS.memory,
+      label: memOn ? '参考已保存记忆：已开启' : '参考已保存记忆：已关闭',
+      sub: '点击切换是否允许结合长期记忆档案',
+     },
+     {
+      value: 'toggle_hist',
+      icon: ICONS.modeChat,
+      label: histOn ? '参考历史对话记录：已开启' : '参考历史对话记录：已关闭',
+      sub: '点击切换是否回查过往普通会话上下文',
+     },
+     {
+      value: 'open_memlab',
+      icon: ICONS.navNotes,
+      label: '查看和管理全部原始记忆条目 ›',
+      sub: '逐条查看、修改或删除自动捕获的碎片记忆',
+     },
+    ],
+    '',
+    async (picked) => {
+     if (picked === 'toggle_mem') {
+      const nextVal = !memOn;
+      this.app?.persistTeachingStylePatch?.({ reference_saved_memories: nextVal }, { delayMs: 0 });
+      toast(nextVal ? '已开启参考已保存记忆' : '已暂停参考已保存记忆', '✓', 1800);
+      const fresh = await fetchSummary(true);
+      if (fresh) {
+       summaryData = fresh;
+       renderBodyByMode();
+       syncHeaderStatus(fresh);
+      }
+     } else if (picked === 'toggle_hist') {
+      const nextVal = !histOn;
+      this.app?.persistTeachingStylePatch?.({ reference_chat_history: nextVal }, { delayMs: 0 });
+      toast(nextVal ? '已开启参考历史对话记录' : '已关闭参考历史对话记录', '✓', 1800);
+     } else if (picked === 'open_memlab') {
+      this.show('memlab');
+     }
+    },
+    { width: 292, headerTitle: '记忆档案与控制' }
+   );
+  });
+
+  const askForm = box.querySelector('#kwProfileAskForm');
+  const askInp = box.querySelector('#kwProfileAskInp');
+  const askBtn = box.querySelector('#btnProfileAskSend');
+  const replyBox = box.querySelector('#kwProfileReplyBox');
+  askForm?.addEventListener('submit', async (ev) => {
+   ev.preventDefault();
+   const txt = String(askInp?.value || '').trim();
+   if (!txt) {
+    toast('请输入想询问或更新的内容', '△', 1800);
+    return;
+   }
+   if (isMobileUnconfigured()) {
+    toast('当前处于离线模式，连接电脑后端后可直接对话更新记忆档案', '△', 2400);
+    return;
+   }
+   if (askBtn) askBtn.disabled = true;
+   if (askInp) askInp.disabled = true;
+   try {
+    const res = await api.post('/api/learn/profile-summary/update', { instruction: txt, lang: curLang });
+    if (askInp) askInp.value = '';
+    if (res?.summary) {
+     summaryData = res.summary;
+     renderBodyByMode();
+     syncHeaderStatus(res.summary);
+    }
+    const changes = Array.isArray(res?.applied_changes) ? res.applied_changes : [];
+    if (replyBox) {
+     replyBox.classList.remove('hidden');
+     replyBox.innerHTML = `
+      <div class="kw-profile-reply-head">
+       <span>${changes.length ? `已同步更新 ${changes.length} 项` : '记忆档案答复'}</span>
+       <button type="button" class="icon-btn sm" id="btnCloseProfileReply" aria-label="收起提示">${ICONS.close}</button>
+      </div>
+      <div class="kw-profile-reply-body">${esc(res?.reply || '已处理你的请求并更新记忆档案。')}</div>
+      ${changes.length ? `<div class="kw-profile-change-chips">${changes.map((c) => `<span class="chip ok">${esc(c.summary || c.kind || '')}</span>`).join('')}</div>` : ''}
+     `;
+     replyBox.querySelector('#btnCloseProfileReply')?.addEventListener('click', () => replyBox.classList.add('hidden'));
+    }
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'profile_summary' } }));
+   } catch (err) {
+    toast(err?.message || '更新记忆档案失败，请稍后重试', '△', 2800);
+   } finally {
+    if (askBtn) askBtn.disabled = false;
+    if (askInp) askInp.disabled = false;
+   }
+  });
+ }
+
+ async renderCustomVisuals(box) {
+  const srvPrefs = await api.get('/api/system/preferences').catch(() => null);
+  const ts = this._readNormalizedTeachingStyle(srvPrefs);
+  const densityOpts = [
+   { id: 'minimal', label: '精简文字', desc: '仅保留必要公式与简短结构，减少配图打断' },
+   { id: 'auto', label: '按需配图', badge: '推荐', desc: '遇到几何、电路、流程或空间机理时自动配图' },
+   { id: 'rich', label: '每讲必配', desc: '积极使用分步白板、可调函数滑块与权威实图卡' },
+  ];
+
+  box.innerHTML = `
+   <div class="kw-cg-stack">
+    <section class="kw-cg-section">
+     <div class="kw-cg-sec-hd">
+      <span class="kw-cg-sec-lbl">图解丰富度</span>
+      <span class="tiny">一处设定，全局对话统一生效</span>
+     </div>
+     <div class="kw-cg-radio-stack" id="cvDensityGroup" role="radiogroup" aria-label="图解丰富度">
+      ${densityOpts
+       .map(
+        (opt) => `<button type="button" class="kw-cg-radio-row ${ts.visual_density === opt.id ? 'on' : ''}" data-cv-density="${esc(opt.id)}" role="radio" aria-checked="${ts.visual_density === opt.id}">
+          <span class="kw-cg-radio-body">
+           <span class="kw-cg-radio-title"><b>${esc(opt.label)}</b>${opt.badge ? `<span class="chip accent">${esc(opt.badge)}</span>` : ''}</span>
+           <span class="tiny">${esc(opt.desc)}</span>
+          </span>
+          <span class="kw-cg-radio-mark" aria-hidden="true">${ts.visual_density === opt.id ? ICONS.check : ''}</span>
+         </button>`
+       )
+       .join('')}
+     </div>
+    </section>
+
+    <div class="kw-cg-card">
+     <div class="kw-cg-ctrl-row">
+      <div class="kw-cg-ctrl-meta">
+       <span class="kw-cg-ctrl-lbl">分步白板演示</span>
+       <span class="tiny">复杂推导与拓扑关系使用可逐步播放的分步白板图解</span>
+      </div>
+      <label class="switch"><input type="checkbox" id="cvStepboardToggle" ${ts.stepboard_enabled !== false ? 'checked' : ''} aria-label="分步白板演示"><span class="track"></span></label>
+     </div>
+     <div class="kw-cg-ctrl-row">
+      <div class="kw-cg-ctrl-meta">
+       <span class="kw-cg-ctrl-lbl">真实事例图片卡</span>
+       <span class="tiny">讲解电路硬件、生物解剖、地理地貌或物理装置时检索权威实图（纯断网自动回退为函数图/白板）</span>
+      </div>
+      <label class="switch"><input type="checkbox" id="cvFigureCardsToggle" ${ts.figure_cards_enabled !== false ? 'checked' : ''} aria-label="真实事例图片卡"><span class="track"></span></label>
+     </div>
+    </div>
+   </div>
+  `;
+
+  box.querySelectorAll('[data-cv-density]').forEach((btn) => {
+   btn.addEventListener('click', () => {
+    const val = btn.dataset.cvDensity || 'auto';
+    const visTier = val === 'minimal' ? 'less' : val === 'rich' ? 'more' : 'default';
+    box.querySelectorAll('[data-cv-density]').forEach((x) => {
+     const on = x === btn;
+     x.classList.toggle('on', on);
+     x.setAttribute('aria-checked', String(on));
+     const mk = x.querySelector('.kw-cg-radio-mark');
+     if (mk) mk.innerHTML = on ? ICONS.check : '';
+    });
+    this.app?.persistTeachingStylePatch?.({ visual_density: val, visual_examples: visTier }, { delayMs: 80 });
+    toast('已更新图解丰富度', '✓', 1400);
+   });
+  });
+  box.querySelector('#cvStepboardToggle')?.addEventListener('change', (e) => {
+   const on = Boolean(e.target.checked);
+   this.app?.persistTeachingStylePatch?.({ stepboard_enabled: on }, { delayMs: 60 });
+   toast(on ? '已开启分步白板演示' : '已关闭分步白板演示', '✓', 1400);
+  });
+  box.querySelector('#cvFigureCardsToggle')?.addEventListener('change', (e) => {
+   const on = Boolean(e.target.checked);
+   this.app?.persistTeachingStylePatch?.({ figure_cards_enabled: on }, { delayMs: 60 });
+   toast(on ? '已开启真实事例图片卡' : '已关闭真实事例图片卡', '✓', 1400);
+  });
+ }
+
+ async renderCustomSkills(box) {
+  const [skillsRes, pluginsRes] = await Promise.all([
+   api.get('/api/harness/skills').catch(() => []),
+   api.get('/api/harness/plugins').catch(() => []),
+  ]);
+  const skills = Array.isArray(skillsRes) ? skillsRes.filter((s) => s && s.status !== 'archived') : [];
+  const plugins = Array.isArray(pluginsRes) ? pluginsRes : [];
+  const cleanName = (s) => String(s || '').replace(/^[∮⇄✦◈◎○□△\s]+/, '').trim();
+
+  const renderAll = (q = '') => {
+   const needle = String(q || '').trim().toLowerCase();
+   const matchIt = (name, desc) => !needle || `${name} ${desc}`.toLowerCase().includes(needle);
+   const enabledItems = [
+    ...skills.filter((s) => s.enabled !== 0).map((s) => ({ kind: 'skill', id: s.id, name: cleanName(s.name || s.id), icon: ICONS.skill })),
+    ...plugins.filter((p) => p.enabled !== false && p.enabled !== 0).map((p) => ({ kind: 'plugin', id: p.id, name: cleanName(p.name || p.id), icon: ICONS.pluginDefault })),
+   ];
+   const isBuiltinSkill = (s) => Boolean(s.builtin || s.is_builtin || s.origin === 'builtin');
+   const personalSkills = skills.filter((s) => !isBuiltinSkill(s)).filter((s) => matchIt(s.name, s.description));
+   const builtinSkills = skills.filter((s) => isBuiltinSkill(s)).filter((s) => matchIt(s.name, s.description));
+   const visPlugins = plugins.filter((p) => matchIt(p.name, p.description));
+
+   const renderSkillRow = (sk) => {
+    const on = sk.enabled !== 0;
+    return `<div class="kw-ext-row">
+     <span class="kw-ext-row-ico">${ICONS.skill}</span>
+     <div class="kw-ext-row-body">
+      <div class="kw-ext-row-name">${esc(cleanName(sk.name || sk.id))}</div>
+      <div class="kw-ext-row-desc">${esc(sk.description || '按需自动协助拆解与辅导')}</div>
+     </div>
+     <label class="switch"><input type="checkbox" data-csk-toggle="${esc(sk.id)}" ${on ? 'checked' : ''} aria-label="${esc(cleanName(sk.name || sk.id))}"><span class="track"></span></label>
+    </div>`;
+   };
+   const renderPluginRow = (pl) => {
+    const on = pl.enabled !== false && pl.enabled !== 0;
+    return `<div class="kw-ext-row">
+     <span class="kw-ext-row-ico">${ICONS.pluginDefault}</span>
+     <div class="kw-ext-row-body">
+      <div class="kw-ext-row-name">${esc(cleanName(pl.name || pl.id))}</div>
+      <div class="kw-ext-row-desc">${esc(pl.description || '学习工作台增强扩展')}</div>
+     </div>
+     <label class="switch"><input type="checkbox" data-cpl-toggle="${esc(pl.id)}" ${on ? 'checked' : ''} aria-label="${esc(cleanName(pl.name || pl.id))}"><span class="track"></span></label>
+    </div>`;
+   };
+
+   const listHost = box.querySelector('#kwCustomSkillsHost');
+   if (!listHost) return;
+   listHost.innerHTML = `
+    <section class="kw-cg-section">
+     <div class="kw-cg-sec-hd">
+      <span class="kw-cg-sec-lbl">已启用</span>
+      <span class="tiny mono">${enabledItems.length}</span>
+     </div>
+     <div class="kw-ext-enabled-strip" data-edge-fade="x">
+      ${
+       enabledItems.length
+        ? enabledItems
+           .map(
+            (it) => `<div class="kw-ext-tile" title="${esc(it.name)}">
+              <span class="kw-ext-tile-ico">${it.icon}</span>
+              <span class="kw-ext-tile-lbl">${esc(it.name)}</span>
+             </div>`
+           )
+           .join('')
+        : `<span class="tiny" style="color:var(--ink-3)">暂无已启用项，可在下方一键开启</span>`
+      }
+     </div>
+    </section>
+
+    ${
+     personalSkills.length
+      ? `<section class="kw-cg-section">
+          <div class="kw-cg-sec-hd"><span class="kw-cg-sec-lbl">我的自建技能</span></div>
+          <div class="kw-ext-list">${personalSkills.map(renderSkillRow).join('')}</div>
+         </section>`
+      : ''
+    }
+
+    ${
+     builtinSkills.length
+      ? `<section class="kw-cg-section">
+          <div class="kw-cg-sec-hd"><span class="kw-cg-sec-lbl">内置教学技能</span></div>
+          <div class="kw-ext-list">${builtinSkills.map(renderSkillRow).join('')}</div>
+         </section>`
+      : ''
+    }
+
+    ${
+     visPlugins.length
+      ? `<section class="kw-cg-section">
+          <div class="kw-cg-sec-hd"><span class="kw-cg-sec-lbl">学习扩展包</span></div>
+          <div class="kw-ext-list">${visPlugins.map(renderPluginRow).join('')}</div>
+         </section>`
+      : ''
+    }
+
+    ${!personalSkills.length && !builtinSkills.length && !visPlugins.length ? `<div class="kw-cg-empty-search">没有找到匹配的技能或扩展</div>` : ''}
+
+    <div class="kw-ext-manage-foot">
+     <button type="button" class="btn sm ghost" id="btnCsOpenFullSkills">${ICONS.plus}<span>新建或编辑自定义技能</span></button>
+    </div>
+   `;
+
+   listHost.querySelectorAll('[data-csk-toggle]').forEach((cb) => {
+    cb.onchange = async () => {
+     const id = cb.dataset.cskToggle;
+     const target = skills.find((x) => x.id === id);
+     if (target) target.enabled = cb.checked ? 1 : 0;
+     await api.put(`/api/harness/skills/${encodeURIComponent(id)}`, { enabled: cb.checked ? 1 : 0 }).catch(() => {});
+     this.app.chat?.refreshMeta?.();
+     renderAll(box.querySelector('#kwCustomSkillsSearch')?.value || '');
+    };
+   });
+   listHost.querySelectorAll('[data-cpl-toggle]').forEach((cb) => {
+    cb.onchange = async () => {
+     const id = cb.dataset.cplToggle;
+     const target = plugins.find((x) => x.id === id);
+     if (target) target.enabled = cb.checked;
+     await api.put(`/api/harness/plugins/${encodeURIComponent(id)}/toggle`, { enabled: cb.checked }).catch(() => {});
+     this.app.chat?.refreshMeta?.();
+     renderAll(box.querySelector('#kwCustomSkillsSearch')?.value || '');
+    };
+   });
+   listHost.querySelector('#btnCsOpenFullSkills')?.addEventListener('click', () => this.show('skills'));
+  };
+
+  box.innerHTML = `
+   <div class="kw-ext-page">
+    <div id="kwCustomSkillsHost"></div>
+    <div class="kw-cg-search-dock">
+     <div class="kw-cg-search-pill">
+      <span class="kw-cg-search-ico" aria-hidden="true">${ICONS.search}</span>
+      <input type="search" id="kwCustomSkillsSearch" class="kw-cg-search-input" autocomplete="off" placeholder="搜索技能或扩展" aria-label="搜索技能或扩展">
+     </div>
+    </div>
+   </div>
+  `;
+  renderAll('');
+  box.querySelector('#kwCustomSkillsSearch')?.addEventListener('input', (e) => renderAll(e.target.value));
+ }
+
+ /* ==================== 1. 外观与通用（单列自动保存表单 + 专属聚焦子页） ==================== */
+ async renderPrefs(box, scope = 'all') {
   let localPrefs = null;
   try {
    const rawLoc = nativeStorageGet('kw_local_prefs_v1');
@@ -1546,22 +2223,42 @@ export class StudioController {
    api.get('/api/system/preferences').catch(() => null),
    api.get('/api/learn/profile').catch(() => ({ name: localPrefs?.profile?.display_name || '学习者', daily_minutes: localPrefs?.profile?.daily_minutes || 60, prefs: {} })),
   ]);
-  const localTs = Number(localPrefs?.appearance_updated_at || 0);
-  const srvTs = Number(srvPrefs?.appearance_updated_at || 0);
-  const preferLocalAp = Boolean(localPrefs?.appearance && localTs > 0 && localTs >= srvTs);
   const prefs = srvPrefs
-   ? preferLocalAp
-     ? {
-        ...srvPrefs,
-        appearance: { ...(srvPrefs.appearance || {}), ...(localPrefs.appearance || {}) },
-        ...(localPrefs.interaction ? { interaction: { ...(srvPrefs.interaction || {}), ...(localPrefs.interaction || {}) } } : {}),
-        appearance_updated_at: localTs,
-       }
-     : srvPrefs
+   ? mergeUserPreferencesLww(localPrefs, srvPrefs)
    : localPrefs || { profile: {}, appearance: {}, interaction: {}, privacy: {} };
   const p = prefs.profile || {};
   const ap = prefs.appearance || {};
   const inter = { ...(this.app?.interactionPrefs || {}), ...(prefs.interaction || {}) };
+  const tsRaw = { ...(this.app?.teachingStylePrefs || {}), ...(prefs.teaching_style || {}) };
+  const ts = this.app?.normalizeTeachingStylePrefs
+   ? this.app.normalizeTeachingStylePrefs(tsRaw)
+   : {
+      base_style: ['guided', 'direct', 'rigorous', 'encouraging'].includes(tsRaw.base_style) ? tsRaw.base_style : 'guided',
+      warmth: ['less', 'default', 'more'].includes(tsRaw.warmth) ? tsRaw.warmth : 'default',
+      guidance: ['less', 'default', 'more'].includes(tsRaw.guidance) ? tsRaw.guidance : 'default',
+      structure: ['less', 'default', 'more'].includes(tsRaw.structure) ? tsRaw.structure : 'default',
+      visual_examples: ['less', 'default', 'more'].includes(tsRaw.visual_examples) ? tsRaw.visual_examples : 'default',
+      custom_instructions: String(tsRaw.custom_instructions || '').trim().slice(0, 4000),
+      reference_saved_memories: tsRaw.reference_saved_memories !== false,
+      reference_chat_history: tsRaw.reference_chat_history !== false,
+     };
+  const TS_BASE_CARDS = [
+   { id: 'guided', label: '温和引导', badge: '默认', desc: '先摸清你的背景与卡点，由浅入深循序启发思考' },
+   { id: 'direct', label: '直奔重点高效', badge: '高效率', desc: '减少铺垫寒暄，直接给出核心结论、步骤与要点' },
+   { id: 'rigorous', label: '严谨学术', badge: '重推导', desc: '强调严格定义、适用边界、推导依据与反例检验' },
+   { id: 'encouraging', label: '耐心鼓励', badge: '稳信心', desc: '更柔和细致地拆碎难点，帮你稳步建立理解信心' },
+  ];
+  const TS_DIM_ROWS = [
+   { id: 'warmth', label: '情绪温度', hint: '调节回应的亲和度与鼓励措辞' },
+   { id: 'guidance', label: '启发引导度', hint: '控制先用问题启发思考，还是更直接给出解答' },
+   { id: 'structure', label: '排版结构化', hint: '控制要点列表、对比表格与结论小节的密度' },
+   { id: 'visual_examples', label: '事例配图与类比密度', hint: '控制生动事例、科普实图与可调参数函数图的出现频率' },
+  ];
+  const TS_QUICK_EXAMPLES = [
+   { label: '先直观例子再推导', text: '讲解新概念前先给一个具体直观的例子或类比，再引出严格定义与公式推导，每步代数变形不要跳过。' },
+   { label: '每节附 1 道易错辨析', text: '每讲完一个核心考点后，顺手给出一道针对高频混淆点的辨析小题，等我作答后再揭晓解析。' },
+   { label: '多用对比表与图解', text: '遇到多个相近概念或协议机制时，优先用简洁对比表和示意图讲清差异，最后用三行总结核心考点。' },
+  ];
   const pr = prefs.privacy || {};
   const sc = prefs.sprint_config || {};
   const ws = prefs.web_search || {};
@@ -1591,14 +2288,42 @@ export class StudioController {
    COLOR_MOOD_PRESETS.find((m) => m.theme === curThemeDesk && m.skin === curSk && m.palette === curPalDesk)?.id || '';
   const eduSummary = [p.stage, p.grade, p.major].filter(Boolean).join(' · ') || '未设置学段方向';
 
+  const isAllScope = scope === 'all';
+  const showLang = isAllScope || scope === 'set_lang';
+  const showPrimary4 = isAllScope;
+  const showTheme = scope === 'set_theme';
+  const showFont = scope === 'set_font';
+  const showFeel = scope === 'set_feel';
+  const showBg = isAllScope || scope === 'set_bg';
+  const showHome = scope === 'set_home';
+  const showProfile = scope === 'set_lang';
+  const showPrivacy = scope === 'set_privacy';
+  const curFloatingBall = Boolean(inter.floating_ball);
+
   box.innerHTML = `
    <div class="kw-set-stack">
-    <section class="kw-set-group">
+    ${
+     isAllScope
+      ? `<button type="button" class="kw-cg-hero-card" data-jump-st-tab="custom_style">
+          <span class="kw-cg-hero-ico" aria-hidden="true">${ICONS.sparkles}</span>
+          <span class="kw-cg-hero-body">
+           <b class="kw-cg-hero-title">自定义知络</b>
+           <span class="kw-cg-hero-sub">个性风格、记忆档案、图解与技能</span>
+          </span>
+          <span class="kw-cg-row-chev" aria-hidden="true">${ICONS.chevRight}</span>
+         </button>`
+      : ''
+    }
+    ${
+     showLang || showPrimary4 || showTheme || showFont || showFeel || showBg
+      ? `<section class="kw-set-group">
      <div class="kw-set-group-hd">
-      <b>${esc(t('set.appearance'))}</b>
+      <b>${esc(showTheme ? '皮肤与主题' : showFont ? '阅读字体与字号' : showFeel ? '按钮手感与界面密度' : showBg && !isAllScope ? '背景纹理与动效' : t('set.appearance'))}</b>
      </div>
      <div class="kw-set-card">
-      <div class="kw-set-row">
+      ${
+       showLang
+        ? `<div class="kw-set-row">
        <div class="kw-set-meta">
         <span class="kw-set-lbl">${esc(t('set.language'))}</span>
         <span class="tiny">${esc(t('set.language_hint'))}</span>
@@ -1606,10 +2331,18 @@ export class StudioController {
        <div class="seg" id="apLangSeg">
         ${LANG_OPTIONS.map((lo) => `<button type="button" data-v="${esc(lo.id)}" class="${curLang === lo.id ? 'on' : ''}">${esc(lo.label)}</button>`).join('')}
        </div>
-      </div>
+      </div>`
+        : ''
+      }
 
-      <div class="kw-prefs-primary-4" id="kwPrefsPrimary4" data-prefs-tier="primary-4">
-       <div class="kw-set-row">
+      ${
+       showPrimary4
+        ? `<div class="kw-prefs-primary-4" id="kwPrefsPrimary4" data-prefs-tier="primary-4">`
+        : ''
+      }
+       ${
+        showPrimary4 || showTheme
+         ? `<div class="kw-set-row">
         <div class="kw-set-meta">
          <span class="kw-set-lbl">${esc(t('set.theme'))}</span>
          <span class="tiny">${isEnLang ? 'Supports live OS light/dark synchronization' : '支持浅色、深色与跟随操作系统实时切换'}</span>
@@ -1619,12 +2352,17 @@ export class StudioController {
          <button type="button" data-v="dark" class="${curThemePrefDesk === 'dark' ? 'on' : ''}">${esc(t('set.dark'))}</button>
          <button type="button" data-v="system" class="${curThemePrefDesk === 'system' ? 'on' : ''}">${isEnLang ? 'System' : isJaLang ? 'システム' : '跟随系统'}</button>
         </div>
-       </div>
+       </div>`
+         : ''
+       }
 
-       <div class="kw-set-row">
+       ${
+        showPrimary4 || showFont
+         ? `<div class="kw-set-row">
         <div class="kw-set-meta">
          <span class="kw-set-lbl">${isEnLang ? 'Global Font Size' : '全局字号'}</span>
-         <span class="tiny">${isEnLang ? 'Scales reading typography cleanly across views' : '调节正文与阅读基准字号（与公式缩放彼此独立）'}</span>
+         <span class="tiny">${isEnLang ? 'Scales reading and interface typography cleanly across views' : '同步调节正文、笔记与界面基准字号（与公式缩放彼此独立）'}</span>
+         <span class="kw-font-preview-line" id="apFontSizePreview">${isEnLang ? 'Aa · Live reading & UI scale preview' : 'Aa · 正文、笔记与界面排版字号实时预览'}</span>
         </div>
         <div class="kw-range-ctrl">
          <button type="button" class="kw-step-btn" id="apFontSizeDec" aria-label="减小字号">−</button>
@@ -1632,9 +2370,13 @@ export class StudioController {
          <button type="button" class="kw-step-btn" id="apFontSizeInc" aria-label="增大字号">+</button>
          <span class="mono kw-range-val" id="apFontSizeVal">${curFontSizeDesk}px</span>
         </div>
-       </div>
+       </div>`
+         : ''
+       }
 
-       <div class="kw-set-row">
+       ${
+        showPrimary4 || showFeel
+         ? `<div class="kw-set-row">
         <div class="kw-set-meta">
          <span class="kw-set-lbl">${isEnLang ? 'Interface Density' : '界面密度'}</span>
          <span class="tiny">${isEnLang ? 'Adjusts spacing across cards, nav, and messages' : '实时调整卡片、导航栏与对话消息的留白松紧'}</span>
@@ -1644,18 +2386,26 @@ export class StudioController {
          <button type="button" data-v="comfortable" class="${curDensityDesk === 'comfortable' ? 'on' : ''}">${isEnLang ? 'Standard' : '标准'}</button>
          <button type="button" data-v="spacious" class="${curDensityDesk === 'spacious' ? 'on' : ''}">${isEnLang ? 'Spacious' : '宽松'}</button>
         </div>
-       </div>
+       </div>`
+         : ''
+       }
 
-       <div class="kw-set-row">
+       ${
+        showPrimary4 || showFeel
+         ? `<div class="kw-set-row">
         <div class="kw-set-meta">
          <span class="kw-set-lbl">${isEnLang ? 'Send on Enter' : '回车发送'}</span>
          <span class="tiny">${isEnLang ? 'IME composition guarded; when off, Enter inserts a newline and Ctrl/Cmd+Enter sends' : '开启后按 Enter 发送（中文/多语输入法选词按回车绝不误发）；关闭后 Enter 换行、Ctrl+Enter 发送'}</span>
         </div>
         <label class="switch"><input type="checkbox" id="apSendOnEnter" ${curSendOnEnterDesk ? 'checked' : ''}><span class="track"></span></label>
-       </div>
-      </div>
+       </div>`
+         : ''
+       }
+      ${showPrimary4 ? `</div>` : ''}
 
-      <details class="kw-set-fold kw-prefs-more-4" id="kwPrefsMore4" data-prefs-tier="more-4">
+      ${
+       showPrimary4
+        ? `<details class="kw-set-fold kw-prefs-more-4" id="kwPrefsMore4" data-prefs-tier="more-4">
        <summary>${isEnLang ? 'More Fine Display & Interaction Controls (4)' : '更多精细显示与交互手感（4 项：公式缩放 / 快捷命令 / 自动右侧栏 / 提示音）'}</summary>
        <div class="kw-set-fold-body">
         <div class="kw-set-row">
@@ -1695,9 +2445,30 @@ export class StudioController {
          <label class="switch"><input type="checkbox" id="apSoundCue" ${curSoundCueDesk ? 'checked' : ''}><span class="track"></span></label>
         </div>
        </div>
-      </details>
+      </details>`
+        : ''
+      }
 
-      <div class="kw-set-block">
+      ${
+       showFont
+        ? `<div class="kw-set-row">
+        <div class="kw-set-meta">
+         <span class="kw-set-lbl">${isEnLang ? 'Math Formula Scale' : '公式单独大小'}</span>
+         <span class="tiny">${isEnLang ? 'Scales KaTeX formulas independently of body font size' : '独立调节 KaTeX 数学公式比例（85%–135%），不影响正文字号'}</span>
+        </div>
+        <div class="kw-range-ctrl">
+         <button type="button" class="kw-step-btn" id="apMathScaleDec" aria-label="缩小公式">−</button>
+         <input type="range" class="kw-range-slider" id="apMathScaleRange" min="0.85" max="1.35" step="0.01" value="${curMathScaleDesk.toFixed(2)}" aria-label="公式单独大小">
+         <button type="button" class="kw-step-btn" id="apMathScaleInc" aria-label="放大公式">+</button>
+         <span class="mono kw-range-val" id="apMathScaleVal">${Math.round(curMathScaleDesk * 100)}%</span>
+        </div>
+       </div>`
+        : ''
+      }
+
+      ${
+       showTheme
+        ? `<div class="kw-set-block">
        <div class="kw-set-label-row">
         <span class="kw-set-lbl">${esc(t('set.mood_presets'))}</span>
         <span class="tiny">${esc(t('set.mood_presets_hint'))}</span>
@@ -1746,33 +2517,29 @@ export class StudioController {
          </button>`;
         }).join('')}
         <button type="button" class="kw-color-trigger-btn ${curPalDesk === 'custom' ? 'on' : ''}" id="apCustomColorBtn" title="自定义十六进制主题色">
-         <span class="kw-color-trigger-dot" id="apCustomTriggerDot" style="background:${esc(ap.custom_accent || '#9A521E')}"></span>
-         <span class="mono" id="apCustomTriggerHex">${esc((ap.custom_accent || '#9A521E').toUpperCase())}</span>
+         <span class="kw-color-trigger-dot" id="apCustomTriggerDot" style="background:${esc(resolveAccentPreviewHex(curPalDesk, ap.custom_accent))}"></span>
+         <span class="mono" id="apCustomTriggerHex">${esc(resolveAccentPreviewHex(curPalDesk, ap.custom_accent))}</span>
         </button>
        </div>
-      </div>
+      </div>`
+        : ''
+      }
 
-      <div class="kw-set-block">
+      ${
+       showFont
+        ? `<div class="kw-set-block">
        <div class="kw-set-label-row">
         <span class="kw-set-lbl">${esc(t('set.font'))}</span>
+        <span class="tiny">${isEnLang ? '7 offline reading presets · updates live across chat, notes & cards' : '7 套离线阅读预设 · 即时同步对话、笔记与学习卡片'}</span>
        </div>
-       <div class="kw-font-compare-grid is-compact-font" id="apFontCompareGrid">
-        <button type="button" class="kw-font-cmp-card is-sans ${ap.font_body !== 'serif' ? 'on' : ''}" data-font-pick="sans">
-         <div class="kw-font-cmp-head">
-          <span class="kw-font-cmp-name">${esc(t('set.font_sans'))}</span>
-          <span class="kw-font-cmp-tag">${ap.font_body !== 'serif' ? esc(t('set.in_use')) : ''}</span>
-         </div>
-        </button>
-        <button type="button" class="kw-font-cmp-card is-serif ${ap.font_body === 'serif' ? 'on' : ''}" data-font-pick="serif">
-         <div class="kw-font-cmp-head">
-          <span class="kw-font-cmp-name">${esc(t('set.font_serif'))}</span>
-          <span class="kw-font-cmp-tag">${ap.font_body === 'serif' ? esc(t('set.in_use')) : ''}</span>
-         </div>
-        </button>
-       </div>
-      </div>
+       ${renderReadingFontPickerHTML(ap.font_body || 'sans', 'apFontCompareGrid', { isEnLang, isJaLang })}
+      </div>`
+        : ''
+      }
 
-      <div class="kw-set-block">
+      ${
+       showFeel
+        ? `<div class="kw-set-block">
        <div class="kw-set-label-row">
         <span class="kw-set-lbl">${esc(t('set.btn_style'))}</span>
         <span class="tiny">${esc(t('set.btn_style_hint'))}</span>
@@ -1788,43 +2555,40 @@ export class StudioController {
        </div>
       </div>
 
-      <div class="kw-set-block">
-       <div class="kw-set-label-row">
-        <span class="kw-set-lbl">${esc(t('set.bg_motif'))}</span>
-        <span class="tiny">${esc(t('set.bg_motif_hint'))}</span>
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">悬浮快捷球（移动端）</span>
+        <span class="tiny">移动端默认使用左上角菜单抽屉，开启此项后可额外启用右下角圆盘快捷球</span>
        </div>
-       <div class="kw-bg-set-layout">
-        <div class="kw-bg-set-left">
-         <div class="kw-motif-tile-grid" id="apMotifGrid">
-          ${BG_MOTIF_OPTIONS.map((m) => {
-           const activeMotif = ap.canvas_motif || 'inversion_grid';
-           return `<button type="button" class="kw-motif-tile ${activeMotif === m.id ? 'on' : ''}" data-motif="${m.id}" title="${esc(m.motionNote)}">
-            ${m.svg}
-            <span class="kw-motif-name">${esc(m.label)}</span>
-           </button>`;
-          }).join('')}
-         </div>
-         <div class="kw-bg-motion-row">
-          <span class="tiny" style="color:var(--ink-2);font-weight:500">${esc(t('set.bg_motion'))}</span>
-          <div id="apMotionHost">${renderBgMotionControlsHTML(
-           ap.canvas_motif || 'inversion_grid',
-           this._isMobileTarget() ? (ap.mobile_motion ?? 0) : ap.motion,
-           this._isMobileTarget(),
-           'apMotionSeg'
-          )}</div>
-         </div>
-        </div>
-        <div class="kw-bg-live-card ${normalizeBgMotion(ap.canvas_motif || 'inversion_grid', this._isMobileTarget() ? (ap.mobile_motion ?? 0) : ap.motion, this._isMobileTarget()) >= 3 ? 'is-follow' : ''}" id="apBgLiveCard">
-         <canvas class="kw-bg-live-canvas" id="apBgLiveCanvas"></canvas>
-         <div class="kw-bg-live-overlay">
-          <span class="kw-bg-live-caption" id="apBgStatusBadge">${esc(describeBgMotionStatus(ap.canvas_motif || 'inversion_grid', this._isMobileTarget() ? (ap.mobile_motion ?? 0) : ap.motion, this._isMobileTarget()).text)}</span>
-         </div>
-        </div>
+       <label class="switch"><input type="checkbox" id="apFloatingBall" ${curFloatingBall ? 'checked' : ''} aria-label="悬浮快捷球（移动端）"><span class="track"></span></label>
+      </div>
+
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">${isEnLang ? 'Slash Command Autocomplete (/)' : '/ 快捷命令自动补全'}</span>
+        <span class="tiny">${isEnLang ? 'Show slash command suggestions when typing / in chat input' : '在对话输入框首字符输入 / 时自动弹出常用快捷命令候选'}</span>
        </div>
+       <label class="switch"><input type="checkbox" id="apSlashAutocomplete" ${curSlashAutoDesk ? 'checked' : ''}><span class="track"></span></label>
+      </div>
+
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">${isEnLang ? 'Auto-Open Inspector Panel' : '自动弹出右侧参考/图解栏'}</span>
+        <span class="tiny">${isEnLang ? 'Automatically expand right inspector when replies include Stepboards, sources, or logic chains' : '当 AI 回答包含分步白板、参考出处或逻辑链节点时自动展开右侧透视栏'}</span>
+       </div>
+       <label class="switch"><input type="checkbox" id="apAutoOpenInspector" ${curAutoInspDesk ? 'checked' : ''}><span class="track"></span></label>
+      </div>
+
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">${isEnLang ? 'Subtle Sound Cues' : '微操作提示音'}</span>
+        <span class="tiny">${isEnLang ? 'Zero-dependency soft Web Audio chimes on send/complete/confirm (off by default)' : '纯本地 Web Audio 柔和微提示音（发送、完成与保存提示，默认关闭）'}</span>
+       </div>
+       <label class="switch"><input type="checkbox" id="apSoundCue" ${curSoundCueDesk ? 'checked' : ''}><span class="track"></span></label>
       </div>
 
       <details class="kw-set-fold">
-       <summary>应用内圆形导览球样式（仅在应用内显示，Alt+S 显隐）</summary>
+       <summary>圆盘导览球外观样式（Alt+S 显隐）</summary>
        <div class="kw-set-fold-body">
         <div class="kw-set-block" style="padding-top:10px">
          <div class="guide-style-grid" id="apGuideStyleSeg">
@@ -1838,11 +2602,122 @@ export class StudioController {
          </div>
         </div>
        </div>
-      </details>
-     </div>
-    </section>
+      </details>`
+        : ''
+      }
 
-    <section class="kw-set-group">
+      ${
+       showBg
+        ? `<div class="kw-set-block">
+       <div class="kw-set-label-row">
+        <span class="kw-set-lbl">${esc(t('set.bg_motif'))}</span>
+        <span class="tiny">${esc(t('set.bg_motif_hint'))}</span>
+       </div>
+       <div class="kw-bg-set-clean">
+        <div class="kw-motif-tile-grid" id="apMotifGrid">
+         ${BG_MOTIF_OPTIONS.map((m) => {
+          const activeMotif = ap.canvas_motif || 'inversion_grid';
+          return `<button type="button" class="kw-motif-tile ${activeMotif === m.id ? 'on' : ''}" data-motif="${m.id}" title="${esc(m.motionNote)}">
+           ${m.svg}
+           <span class="kw-motif-name">${esc(m.label)}</span>
+          </button>`;
+         }).join('')}
+        </div>
+        <div class="kw-bg-motion-row">
+         <span class="tiny" style="color:var(--ink-2);font-weight:500">${esc(t('set.bg_motion'))}</span>
+         <div id="apMotionHost">${renderBgMotionControlsHTML(
+          ap.canvas_motif || 'inversion_grid',
+          this._isMobileTarget() ? (ap.mobile_motion ?? 0) : ap.motion,
+          this._isMobileTarget(),
+          'apMotionSeg'
+         )}</div>
+        </div>
+       </div>
+      </div>
+
+      ${
+       isSystemReducedMotion()
+        ? `<div class="kw-reduced-motion-banner" id="apReducedMotionBanner" role="status">
+           ${ICONS.warn || ''}
+           <span>${
+            isEnLang
+             ? 'Your OS currently has "Reduce Motion / Animation Effects" enabled. KnowWeave follows this accessibility preference and softens transitions. Re-enable OS animations to preview full transitions.'
+             : '当前操作系统已开启「减少动态效果 / 关闭系统动画」，应用遵循无障碍规范已自动收敛界面动效。如需体验完整转场与微交互，请在系统设置中重新开启「动画效果」。'
+           }</span>
+          </div>`
+        : ''
+      }
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">${isEnLang ? 'Circular View Switch Transition' : '页面切换圆反演转场'}</span>
+        <span class="tiny">${isEnLang ? 'Play the signature circular reveal & elastic settle when switching pages' : '切换一级页面时播放知络标志性「化圆 → 扩散揭示 → 弹性回落」三拍转场'}</span>
+       </div>
+       <label class="switch"><input type="checkbox" id="apAnimViewMorph" ${this.app?.interactionPrefs?.anim_view_morph !== false ? 'checked' : ''}><span class="track"></span></label>
+      </div>
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">${isEnLang ? 'Smooth Sidebar Collapse' : '侧栏展开与折叠动画'}</span>
+        <span class="tiny">${isEnLang ? 'Animate sidebar width smoothly on Ctrl+B (off = instant zero-reflow snap)' : '开启后侧栏折叠平滑过渡；关闭后即时切换、零逐帧重排'}</span>
+       </div>
+       <label class="switch"><input type="checkbox" id="apAnimSidebarSlide" ${this.app?.interactionPrefs?.anim_sidebar_slide !== false ? 'checked' : ''}><span class="track"></span></label>
+      </div>
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">${isEnLang ? 'Expressive Micro-Animations' : '界面弹性微交互动画'}</span>
+        <span class="tiny">${isEnLang ? 'Enable tactile button press & spring dialog entrance (off = minimal fade)' : '开启后保留按钮弹性按压与浮层舒展动效；关闭则切为极简克制纯淡出风格'}</span>
+       </div>
+       <label class="switch"><input type="checkbox" id="apAnimUiExpressive" ${this.app?.interactionPrefs?.anim_ui_expressive !== false ? 'checked' : ''}><span class="track"></span></label>
+      </div>`
+        : ''
+      }
+     </div>
+    </section>`
+      : ''
+    }
+
+    ${
+     isAllScope
+      ? `<section class="kw-set-group">
+          <div class="kw-set-group-hd"><b>更多外观与常规选项</b></div>
+          <div class="kw-cg-list-card">
+           ${['set_theme', 'set_font', 'set_feel', 'set_home', 'set_lang', 'set_privacy']
+            .map((sid) => {
+             const s = SECTIONS.find((x) => x.id === sid);
+             if (!s) return '';
+             const val = this._getSectionRightSummary(sid);
+             return `<button type="button" class="kw-cg-row" data-jump-st-tab="${esc(sid)}">
+               <span class="kw-cg-row-ico" aria-hidden="true">${s.icon || ''}</span>
+               <span class="kw-cg-row-lbl">${esc(this._getSectionLabel(s))}</span>
+               ${val ? `<span class="kw-cg-row-val">${esc(val)}</span>` : ''}
+               <span class="kw-cg-row-chev" aria-hidden="true">${ICONS.chevRight}</span>
+              </button>`;
+            })
+            .join('')}
+          </div>
+         </section>`
+      : ''
+    }
+
+    ${
+     showHome
+      ? `<section class="kw-set-group" id="kwHomeLayoutSettings">
+     <div class="kw-set-group-hd kw-hl-group-hd">
+      <div class="kw-hl-group-title">
+       <b>今日首页模块与布局</b>
+       <span class="tiny">12 列磁吸拼图网格 · 自由控制模块显隐、固定规格尺寸与顺序</span>
+      </div>
+      <button type="button" class="btn sm primary" id="btnGoDailyBentoEdit">去今日页拖拽拼接 →</button>
+     </div>
+     <div class="kw-set-card">
+      <div class="kw-set-block" id="kwHomeLayoutEditorHost"></div>
+     </div>
+    </section>`
+      : ''
+    }
+
+    ${
+     showProfile
+      ? `<section class="kw-set-group">
      <div class="kw-set-group-hd">
       <b>个人档案</b>
       <span class="tiny">修改后自动保存</span>
@@ -1908,9 +2783,13 @@ export class StudioController {
        </select>
       </div>
      </div>
-    </section>
+    </section>`
+      : ''
+    }
 
-    <section class="kw-set-group">
+    ${
+     showPrivacy
+      ? `<section class="kw-set-group">
      <div class="kw-set-group-hd">
       <b>免费联网检索与网页精读</b>
      </div>
@@ -2005,9 +2884,18 @@ export class StudioController {
        </div>
       </div>
      </div>
-    </section>
+    </section>`
+      : ''
+    }
    </div>
   `;
+
+  box.querySelectorAll('[data-jump-st-tab]').forEach((btn) => {
+   btn.addEventListener('click', () => {
+    const targetTab = btn.dataset.jumpStTab;
+    if (targetTab) this.show(targetTab);
+   });
+  });
 
   let pickedSym = p.symbol || '◇';
   let pickedAvatarImg = p.avatar_image || '';
@@ -2025,8 +2913,201 @@ export class StudioController {
   let fontSizeDirty = false;
   let mathScaleDirty = false;
   let pickedDensity = curDensityDesk;
+  let pickedHomeLayout = normalizeHomeLayout(this.app?.homeLayout || ap.home_layout);
+  let pickedTeachingStyle = { ...ts };
   let pickedWsMode = wsMode;
   let pickedWsBudget = wsBudget;
+
+  // 绑定「个性化与教学风格」卡片区增量保存（严格仅传 teaching_style 分块，绝不碰 profile）
+  const commitTeachingStylePatch = (patch, { delayMs = 240, toastMsg = '' } = {}) => {
+   pickedTeachingStyle = { ...pickedTeachingStyle, ...patch };
+   this.app?.persistTeachingStylePatch?.(patch, { delayMs });
+   if (toastMsg) toast(toastMsg, '✓', 1600);
+  };
+  box.querySelectorAll('#tsBaseStyleGrid [data-ts-base]').forEach((btn) => {
+   btn.onclick = () => {
+    const val = btn.dataset.tsBase || 'guided';
+    box.querySelectorAll('#tsBaseStyleGrid [data-ts-base]').forEach((x) => {
+     const on = x === btn;
+     x.classList.toggle('on', on);
+     x.setAttribute('aria-checked', on ? 'true' : 'false');
+     const chip = x.querySelector('.chip');
+     if (chip) chip.classList.toggle('accent', on);
+    });
+    commitTeachingStylePatch({ base_style: val }, { delayMs: 120 });
+   };
+  });
+  box.querySelectorAll('[data-ts-dim]').forEach((seg) => {
+   const dimKey = seg.dataset.tsDim;
+   seg.querySelectorAll('button[data-v]').forEach((btn) => {
+    btn.onclick = () => {
+     seg.querySelectorAll('button[data-v]').forEach((x) => x.classList.toggle('on', x === btn));
+     commitTeachingStylePatch({ [dimKey]: btn.dataset.v || 'default' }, { delayMs: 120 });
+    };
+   });
+  });
+  const tsCustomEl = box.querySelector('#tsCustomInstructions');
+  const tsCountEl = box.querySelector('#tsCustomCharCount');
+  let tsCustomTimer = 0;
+  const syncCustomCharCount = () => {
+   const txt = String(tsCustomEl?.value || '').slice(0, 4000);
+   if (tsCountEl) tsCountEl.textContent = `${txt.length} / 4000`;
+   return txt;
+  };
+  tsCustomEl?.addEventListener('input', () => {
+   const txt = syncCustomCharCount();
+   pickedTeachingStyle = { ...pickedTeachingStyle, custom_instructions: txt.trim() };
+   clearTimeout(tsCustomTimer);
+   tsCustomTimer = setTimeout(() => {
+    commitTeachingStylePatch({ custom_instructions: txt.trim() }, { delayMs: 0 });
+   }, 500);
+  });
+  tsCustomEl?.addEventListener('blur', () => {
+   clearTimeout(tsCustomTimer);
+   const txt = syncCustomCharCount().trim();
+   commitTeachingStylePatch({ custom_instructions: txt }, { delayMs: 0 });
+  });
+  box.querySelectorAll('[data-ts-example]').forEach((btn) => {
+   btn.onclick = () => {
+    const ex = TS_QUICK_EXAMPLES[Number(btn.dataset.tsExample)];
+    if (!ex || !tsCustomEl) return;
+    const curTxt = tsCustomEl.value.trim();
+    const nextTxt = curTxt && !curTxt.includes(ex.text) ? `${curTxt}\n${ex.text}`.slice(0, 4000) : ex.text;
+    tsCustomEl.value = nextTxt;
+    syncCustomCharCount();
+    commitTeachingStylePatch({ custom_instructions: nextTxt.trim() }, { delayMs: 0, toastMsg: '已填入示例教学指令' });
+   };
+  });
+  box.querySelector('#tsRefSavedMemories')?.addEventListener('change', (ev) => {
+   commitTeachingStylePatch({ reference_saved_memories: Boolean(ev.target.checked) }, { delayMs: 0 });
+  });
+  box.querySelector('#tsRefChatHistory')?.addEventListener('change', (ev) => {
+   commitTeachingStylePatch({ reference_chat_history: Boolean(ev.target.checked) }, { delayMs: 0 });
+  });
+  box.querySelector('#btnTsManageMemories')?.addEventListener('click', () => {
+   this.show('memlab');
+  });
+
+  const moduleMetaById = new Map(HOME_LAYOUT_MODULES.map((m) => [m.id, m]));
+  const hlHost = box.querySelector('#kwHomeLayoutEditorHost');
+
+  box.querySelector('#btnGoDailyBentoEdit')?.addEventListener('click', (ev) => {
+   this.app?.openDailyLayoutEditor?.(ev);
+  });
+
+  const applyAndSaveHomeLayout = (nextLayout, toastMsg = '') => {
+   pickedHomeLayout = normalizeHomeLayout(nextLayout);
+   this.app?.applyHomeLayout?.(pickedHomeLayout, { persist: true });
+   renderHomeLayoutEditor();
+   if (toastMsg) toast(toastMsg, '✓', 1800);
+  };
+
+  const renderHomeLayoutEditor = () => {
+   if (!hlHost) return;
+   const { visible, visibleCount } = splitHomeLayout(pickedHomeLayout);
+
+   const rowsHTML = pickedHomeLayout.items
+    .map((it) => {
+     const meta = moduleMetaById.get(it.id) || { label: it.id, desc: '', allowedSizes: [it.size] };
+     const bounds = getHomeLayoutFlatBounds(pickedHomeLayout, it.id, { visibleOnly: false });
+     const sizeCtrlHTML =
+      meta.allowedSizes.length > 1
+       ? `<div class="seg kw-hl-size-seg" role="group" aria-label="模块规格">
+           ${meta.allowedSizes
+            .map((szId) => {
+             const szMeta = HOME_LAYOUT_SIZE_MAP[szId] || { label: szId, hint: '' };
+             return `<button type="button" data-hl-size-id="${esc(it.id)}" data-hl-size="${esc(szId)}" class="${it.size === szId ? 'on' : ''}" title="${esc(szMeta.hint)}">${esc(szMeta.label)}</button>`;
+            })
+            .join('')}
+          </div>`
+       : `<span class="tiny kw-hl-size-fixed">${esc(HOME_LAYOUT_SIZE_MAP[it.size]?.label || it.size)}</span>`;
+     return `<div class="kw-hl-row ${it.visible ? '' : 'is-hidden-mod'}">
+       <label class="switch" title="${it.visible ? '点击隐藏该模块' : '点击显示该模块'}">
+        <input type="checkbox" data-hl-toggle="${esc(it.id)}" ${it.visible ? 'checked' : ''} aria-label="${esc(meta.label)}">
+        <span class="track"></span>
+       </label>
+       <div class="kw-hl-meta">
+        <span class="kw-hl-name">${esc(meta.label)}</span>
+        <span class="tiny kw-hl-desc">${esc(meta.desc)}</span>
+       </div>
+       <div class="kw-hl-controls">
+        ${sizeCtrlHTML}
+        <div class="kw-hl-move-btns">
+         <button type="button" class="btn sm ghost" data-hl-move="${esc(it.id)}" data-hl-dir="-1" ${bounds.canMovePrev ? '' : 'disabled'} title="上移" aria-label="上移">↑</button>
+         <button type="button" class="btn sm ghost" data-hl-move="${esc(it.id)}" data-hl-dir="1" ${bounds.canMoveNext ? '' : 'disabled'} title="下移" aria-label="下移">↓</button>
+        </div>
+       </div>
+      </div>`;
+    })
+    .join('');
+
+   hlHost.innerHTML = `
+    <div class="kw-hl-top-bar">
+     <div class="kw-hl-presets" role="group" aria-label="首页布局预设">
+      ${HOME_LAYOUT_PRESETS.map((prItem) => {
+       const on = pickedHomeLayout.preset === prItem.id;
+       return `<button type="button" class="kw-hl-preset-card ${on ? 'on' : ''}" data-hl-preset="${esc(prItem.id)}" aria-pressed="${on ? 'true' : 'false'}">
+         <div class="kw-hl-preset-hd">
+          <b>${esc(prItem.label)}</b>
+          <span class="chip ${on ? 'accent' : ''}">${esc(prItem.badge)}</span>
+         </div>
+         <div class="tiny">${esc(prItem.desc)}</div>
+        </button>`;
+      }).join('')}
+     </div>
+     <div class="row-between" style="gap:8px;flex-wrap:wrap">
+      <span class="tiny">实时拼图预览（已开启 ${visibleCount} / ${HOME_LAYOUT_MODULES.length} 个模块${pickedHomeLayout.preset === 'custom' ? ' · 自定义方案' : ''}）</span>
+      <button type="button" class="btn sm ghost" id="btnHomeLayoutReset">恢复默认</button>
+     </div>
+    </div>
+
+    <div class="kw-hl-mini-bento" aria-hidden="true">
+     ${
+      visible.length
+       ? visible
+          .map((it) => {
+           const meta = moduleMetaById.get(it.id) || { shortLabel: it.id };
+           const szMeta = HOME_LAYOUT_SIZE_MAP[it.size] || { label: it.size };
+           return `<div class="kw-hl-mini-brick is-size-${esc(it.size)}">
+             <span class="kw-hl-mini-brick-name">${esc(meta.shortLabel)}</span>
+             <span class="kw-hl-mini-brick-sz">${esc(szMeta.label)}</span>
+            </div>`;
+          })
+          .join('')
+       : `<div class="tiny kw-hl-mini-empty">当前已隐藏所有首页模块</div>`
+     }
+    </div>
+
+    <div class="kw-hl-list">${rowsHTML}</div>
+   `;
+
+   hlHost.querySelectorAll('[data-hl-preset]').forEach((btn) => {
+    btn.onclick = () => {
+     const pid = btn.dataset.hlPreset || 'balanced';
+     const found = HOME_LAYOUT_PRESETS.find((x) => x.id === pid);
+     applyAndSaveHomeLayout(getHomeLayoutPreset(pid), `已切换为「${found?.label || pid}」首页布局`);
+    };
+   });
+   hlHost.querySelector('#btnHomeLayoutReset')?.addEventListener('click', () => {
+    applyAndSaveHomeLayout(cloneDefaultHomeLayout(), '已恢复默认均衡拼图布局');
+   });
+   hlHost.querySelectorAll('[data-hl-toggle]').forEach((cb) => {
+    cb.onchange = () => {
+     applyAndSaveHomeLayout(toggleHomeLayoutItem(pickedHomeLayout, cb.dataset.hlToggle, cb.checked));
+    };
+   });
+   hlHost.querySelectorAll('[data-hl-size-id]').forEach((btn) => {
+    btn.onclick = () => {
+     applyAndSaveHomeLayout(setHomeLayoutSize(pickedHomeLayout, btn.dataset.hlSizeId, btn.dataset.hlSize));
+    };
+   });
+   hlHost.querySelectorAll('[data-hl-move]').forEach((btn) => {
+    btn.onclick = () => {
+     applyAndSaveHomeLayout(moveHomeLayoutItemFlat(pickedHomeLayout, btn.dataset.hlMove, Number(btn.dataset.hlDir || -1), { visibleOnly: false }));
+    };
+   });
+  };
+  renderHomeLayoutEditor();
 
   const pfDailyInp = box.querySelector('#pfDaily');
   const pfDailyErr = box.querySelector('#pfDailyErr');
@@ -2049,8 +3130,8 @@ export class StudioController {
    const nextPayload = {
     profile: {
      ...(prefs.profile || {}),
-     display_name: box.querySelector('#pfName')?.value?.trim() || '',
-     tutor_name: box.querySelector('#pfTutorName')?.value?.trim() || 'AI 导师',
+     display_name: box.querySelector('#pfName') ? box.querySelector('#pfName').value.trim() : (p.display_name || ''),
+     tutor_name: box.querySelector('#pfTutorName') ? (box.querySelector('#pfTutorName').value.trim() || 'AI 导师') : (p.tutor_name || 'AI 导师'),
      symbol: pickedSym,
      avatar_image: pickedAvatarImg,
      daily_minutes: validMinutes,
@@ -2072,29 +3153,44 @@ export class StudioController {
      motion: isMobPrefs ? (ap.motion ?? 2) : pickedMotion,
      ...(isMobPrefs ? { mobile_motion: pickedMotion } : {}),
      font_body: pickedFont,
-     font_size: fontSizeDirty || ap.font_size == null ? pickedFontSize : ap.font_size,
-     math_scale: mathScaleDirty || ap.math_scale == null ? pickedMathScale : ap.math_scale,
-     density: pickedDensity,
+     font_size: fontSizeDirty
+      ? pickedFontSize
+      : Number(document.documentElement.dataset.fontSize) || ap.font_size || pickedFontSize,
+     math_scale: mathScaleDirty
+      ? pickedMathScale
+      : Number(document.documentElement.dataset.mathScale) || ap.math_scale || pickedMathScale,
+     density: document.documentElement.dataset.density || pickedDensity,
+     home_layout: pickedHomeLayout,
      language: getUiLang(),
     },
     interaction: {
      ...(this.app?.interactionPrefs || {}),
-     send_on_enter: box.querySelector('#apSendOnEnter') ? Boolean(box.querySelector('#apSendOnEnter').checked) : true,
-     slash_autocomplete: box.querySelector('#apSlashAutocomplete') ? Boolean(box.querySelector('#apSlashAutocomplete').checked) : true,
-     auto_open_inspector: box.querySelector('#apAutoOpenInspector') ? Boolean(box.querySelector('#apAutoOpenInspector').checked) : true,
-     sound_cue: box.querySelector('#apSoundCue') ? Boolean(box.querySelector('#apSoundCue').checked) : false,
+     send_on_enter: box.querySelector('#apSendOnEnter') ? Boolean(box.querySelector('#apSendOnEnter').checked) : inter.send_on_enter !== false,
+     slash_autocomplete: box.querySelector('#apSlashAutocomplete') ? Boolean(box.querySelector('#apSlashAutocomplete').checked) : inter.slash_autocomplete !== false,
+     auto_open_inspector: box.querySelector('#apAutoOpenInspector') ? Boolean(box.querySelector('#apAutoOpenInspector').checked) : inter.auto_open_inspector !== false,
+     sound_cue: box.querySelector('#apSoundCue') ? Boolean(box.querySelector('#apSoundCue').checked) : Boolean(inter.sound_cue),
+     anim_view_morph: box.querySelector('#apAnimViewMorph') ? Boolean(box.querySelector('#apAnimViewMorph').checked) : inter.anim_view_morph !== false,
+     anim_sidebar_slide: box.querySelector('#apAnimSidebarSlide') ? Boolean(box.querySelector('#apAnimSidebarSlide').checked) : inter.anim_sidebar_slide !== false,
+     anim_ui_expressive: box.querySelector('#apAnimUiExpressive') ? Boolean(box.querySelector('#apAnimUiExpressive').checked) : inter.anim_ui_expressive !== false,
+     floating_ball: box.querySelector('#apFloatingBall') ? Boolean(box.querySelector('#apFloatingBall').checked) : Boolean(inter.floating_ball),
+    },
+    teaching_style: {
+     ...pickedTeachingStyle,
+     custom_instructions: String(box.querySelector('#tsCustomInstructions')?.value ?? pickedTeachingStyle.custom_instructions ?? '').trim().slice(0, 4000),
+     reference_saved_memories: box.querySelector('#tsRefSavedMemories') ? Boolean(box.querySelector('#tsRefSavedMemories').checked) : pickedTeachingStyle.reference_saved_memories !== false,
+     reference_chat_history: box.querySelector('#tsRefChatHistory') ? Boolean(box.querySelector('#tsRefChatHistory').checked) : pickedTeachingStyle.reference_chat_history !== false,
     },
     privacy: {
      ...(pr || {}),
-     private_vault_enabled: box.querySelector('#prPrivateVaultEnabled') ? Boolean(box.querySelector('#prPrivateVaultEnabled').checked) : true,
-     airgapped_offline: Boolean(box.querySelector('#prAirgappedOffline')?.checked),
-     local_only: Boolean(box.querySelector('#prAirgappedOffline')?.checked),
+     private_vault_enabled: box.querySelector('#prPrivateVaultEnabled') ? Boolean(box.querySelector('#prPrivateVaultEnabled').checked) : pr.private_vault_enabled !== false,
+     airgapped_offline: box.querySelector('#prAirgappedOffline') ? Boolean(box.querySelector('#prAirgappedOffline').checked) : Boolean(pr.airgapped_offline ?? pr.local_only),
+     local_only: box.querySelector('#prAirgappedOffline') ? Boolean(box.querySelector('#prAirgappedOffline').checked) : Boolean(pr.airgapped_offline ?? pr.local_only),
     },
     web_search: {
      mode: pickedWsMode,
      budget: pickedWsBudget,
-     searxng_url: box.querySelector('#wsSearxngUrl')?.value?.trim() || '',
-     fetch_compress: Boolean(box.querySelector('#wsFetchCompress')?.checked),
+     searxng_url: box.querySelector('#wsSearxngUrl') ? box.querySelector('#wsSearxngUrl').value.trim() : wsSearxng,
+     fetch_compress: box.querySelector('#wsFetchCompress') ? Boolean(box.querySelector('#wsFetchCompress').checked) : wsCompress,
     },
     appearance_updated_at: Date.now(),
     profile_updated_at: Date.now(),
@@ -2116,6 +3212,7 @@ export class StudioController {
       ...(updated || nextPayload),
       appearance: { ...(updated?.appearance || {}), ...nextPayload.appearance },
       interaction: { ...(updated?.interaction || {}), ...nextPayload.interaction },
+      teaching_style: { ...(updated?.teaching_style || {}), ...nextPayload.teaching_style },
       appearance_updated_at: nextPayload.appearance_updated_at,
       profile_updated_at: nextPayload.profile_updated_at,
      };
@@ -2199,11 +3296,18 @@ export class StudioController {
   });
 
   ['#pfName', '#pfTutorName', '#pfRolloverHour', '#prPrivateVaultEnabled', '#prAirgappedOffline', '#pfTavily', '#wsSearxngUrl', '#wsFetchCompress'].forEach((sel) => {
-   box.querySelector(sel)?.addEventListener('change', () => {
+   box.querySelector(sel)?.addEventListener('change', async () => {
+    await persistPrefsNow({ toastMsg: sel === '#pfRolloverHour' ? '每日切日时间已更新' : '设置已保存' });
     if (sel === '#pfRolloverHour') {
+     const rhVal = Math.max(0, Math.min(12, Number(box.querySelector('#pfRolloverHour')?.value) || 0));
+     try {
+      const rawCfg = localStorage.getItem('kw_sprint_cfg_v1');
+      const parsed = rawCfg ? JSON.parse(rawCfg) : {};
+      parsed.rollover_hour = rhVal;
+      localStorage.setItem('kw_sprint_cfg_v1', JSON.stringify(parsed));
+     } catch {}
      window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
     }
-    persistPrefsNow({ toastMsg: sel === '#pfRolloverHour' ? '每日切日时间已更新' : '设置已保存' });
    });
   });
   box.querySelector('#wsModeSeg')?.addEventListener('click', (e) => {
@@ -2289,6 +3393,13 @@ export class StudioController {
     c.setAttribute('aria-pressed', on ? 'true' : 'false');
    });
   };
+  const syncDeskCustomPreview = (palId, customHex = '', themeHint = '') => {
+   const hex = resolveAccentPreviewHex(palId, customHex, themeHint);
+   const tDot = box.querySelector('#apCustomTriggerDot');
+   if (tDot) tDot.style.background = hex;
+   const tHex = box.querySelector('#apCustomTriggerHex');
+   if (tHex) tHex.textContent = hex;
+  };
   box.querySelector('#apMoodGrid')?.addEventListener('click', (e) => {
    const card = e.target.closest('[data-mood-id]');
    if (!card) return;
@@ -2297,6 +3408,7 @@ export class StudioController {
    pickedTheme = mp.theme;
    pickedSkin = mp.skin;
    pickedPalette = mp.palette;
+   pickedCustomAccent = '';
    this.app.applySkin(mp.skin, { persist: false });
    this.app.applyTheme(mp.theme, e.clientX, e.clientY, { persist: false });
    this.app.applyPalette(mp.palette, '', { persist: false });
@@ -2306,20 +3418,26 @@ export class StudioController {
    box.querySelectorAll('#apSkinGrid .kw-skin-tile').forEach((x) => x.classList.toggle('on', x.dataset.skin === mp.skin));
    box.querySelectorAll('#apPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.toggle('on', x.dataset.pal === mp.palette));
    box.querySelector('#apCustomColorBtn')?.classList.remove('on');
+   syncDeskCustomPreview(mp.palette, '', mp.theme);
    syncDeskMoodHighlight();
   });
   bindSeg('#apThemeSeg', (v, ev) => {
    pickedTheme = v;
    this.app.applyTheme(v, ev?.clientX, ev?.clientY);
+   if (pickedPalette !== 'custom') syncDeskCustomPreview(pickedPalette);
    syncDeskMoodHighlight();
   });
   const apFontRange = box.querySelector('#apFontSizeRange');
   const apFontVal = box.querySelector('#apFontSizeVal');
+  if (apFontRange) syncRangeTrack(apFontRange);
   const setDeskFontSize = (nextVal) => {
    const clamped = Math.max(13, Math.min(18, Math.round(Number(nextVal) || 15)));
    pickedFontSize = clamped;
    fontSizeDirty = true;
-   if (apFontRange) apFontRange.value = String(clamped);
+   if (apFontRange) {
+    apFontRange.value = String(clamped);
+    syncRangeTrack(apFontRange);
+   }
    if (apFontVal) apFontVal.textContent = `${clamped}px`;
    this.app.applyFontSize?.(clamped, { persist: true });
   };
@@ -2340,11 +3458,15 @@ export class StudioController {
 
   const apMathRange = box.querySelector('#apMathScaleRange');
   const apMathVal = box.querySelector('#apMathScaleVal');
+  if (apMathRange) syncRangeTrack(apMathRange);
   const setDeskMathScale = (nextVal) => {
    const clamped = Math.max(0.85, Math.min(1.35, Math.round((Number(nextVal) || 1.04) * 100) / 100));
    pickedMathScale = clamped;
    mathScaleDirty = true;
-   if (apMathRange) apMathRange.value = clamped.toFixed(2);
+   if (apMathRange) {
+    apMathRange.value = clamped.toFixed(2);
+    syncRangeTrack(apMathRange);
+   }
    if (apMathVal) apMathVal.textContent = `${Math.round(clamped * 100)}%`;
    this.app.applyMathScale?.(clamped, { persist: true });
   };
@@ -2363,6 +3485,26 @@ export class StudioController {
    const enabled = Boolean(e.target.checked);
    this.app.persistInteractionPatch?.({ sound_cue: enabled });
    if (enabled) playSoundCue('toggle');
+  });
+  box.querySelector('#apFloatingBall')?.addEventListener('change', (e) => {
+   const on = Boolean(e.target.checked);
+   this.app.persistInteractionPatch?.({ floating_ball: on });
+   toast(on ? '已开启移动端悬浮快捷球' : '已关闭移动端悬浮快捷球', '✓', 1500);
+  });
+  box.querySelector('#apAnimViewMorph')?.addEventListener('change', (e) => {
+   const on = Boolean(e.target.checked);
+   this.app.persistInteractionPatch?.({ anim_view_morph: on });
+   toast(isEnLang ? (on ? 'Circular view transition enabled' : 'Switched to quick fade view transition') : (on ? '已开启页面切换圆反演转场' : '已切换为快速淡入切页'), '✓', 1400);
+  });
+  box.querySelector('#apAnimSidebarSlide')?.addEventListener('change', (e) => {
+   const on = Boolean(e.target.checked);
+   this.app.persistInteractionPatch?.({ anim_sidebar_slide: on });
+   toast(isEnLang ? (on ? 'Smooth sidebar collapse enabled' : 'Instant sidebar snap enabled') : (on ? '已开启侧栏平滑展开折叠动画' : '已切换为侧栏即时收放'), '✓', 1400);
+  });
+  box.querySelector('#apAnimUiExpressive')?.addEventListener('change', (e) => {
+   const on = Boolean(e.target.checked);
+   this.app.persistInteractionPatch?.({ anim_ui_expressive: on });
+   toast(isEnLang ? (on ? 'Expressive micro-animations enabled' : 'Minimalist micro-animations enabled') : (on ? '已开启界面弹性微交互动画' : '已切换为极简克制微交互'), '✓', 1400);
   });
   box.querySelector('#apSkinGrid')?.addEventListener('click', (e) => {
    const tile = e.target.closest('[data-skin]');
@@ -2393,8 +3535,9 @@ export class StudioController {
   const openCustomColorPickerModal = () => {
    const prevPal = pickedPalette;
    const prevCustom = pickedCustomAccent;
+   const startHex = resolveAccentPreviewHex(pickedPalette, pickedCustomAccent);
    openHsvColorPickerModal({
-    initialHex: pickedCustomAccent || '#9A521E',
+    initialHex: startHex,
     onLiveChange: (hex) => {
      this.app.applyPalette('custom', hex, { persist: false });
     },
@@ -2414,6 +3557,7 @@ export class StudioController {
    box.querySelectorAll('#apPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.toggle('on', x === btn));
    box.querySelector('#apCustomColorBtn')?.classList.remove('on');
    this.app.applyPalette(pickedPalette, pickedCustomAccent);
+   syncDeskCustomPreview(pickedPalette);
    syncDeskMoodHighlight();
   });
   box.querySelector('#apCustomColorBtn')?.addEventListener('click', openCustomColorPickerModal);
@@ -2447,7 +3591,13 @@ export class StudioController {
     if (!b) return;
     segEl.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
     pickedMotion = normalizeBgMotion(pickedMotif, Number(b.dataset.v), this._isMobileTarget());
-    document.documentElement.dataset.motion = String(pickedMotion);
+    document.documentElement.dataset.bgMotif = pickedMotif;
+    document.documentElement.dataset.bgMotion = String(pickedMotion);
+    if (this._isMobileTarget()) {
+     document.documentElement.dataset.motion = String(pickedMotion);
+    } else if (!isSafeModeActive()) {
+     document.documentElement.dataset.motion = '2';
+    }
     this.app.shader?.configure({ motif: pickedMotif, motion: pickedMotion });
     const motionPatch = this._isMobileTarget()
      ? { canvas_motif: pickedMotif, mobile_motion: pickedMotion }
@@ -2464,11 +3614,7 @@ export class StudioController {
   bindDeskMotionSeg();
 
   this._cleanupDeskBgPreview?.();
-  this._cleanupDeskBgPreview = mountBgLivePreviewCanvas(box.querySelector('#apBgLiveCanvas'), () => ({
-   motif: pickedMotif,
-   motion: pickedMotion,
-   isMob: this._isMobileTarget(),
-  }));
+  this._cleanupDeskBgPreview = null;
 
   box.querySelector('#apMotifGrid')?.addEventListener('click', (e) => {
    const tile = e.target.closest('[data-motif]');
@@ -2481,7 +3627,13 @@ export class StudioController {
     host.innerHTML = renderBgMotionControlsHTML(pickedMotif, pickedMotion, this._isMobileTarget(), 'apMotionSeg');
     bindDeskMotionSeg();
    }
-   document.documentElement.dataset.motion = String(pickedMotion);
+   document.documentElement.dataset.bgMotif = pickedMotif;
+   document.documentElement.dataset.bgMotion = String(pickedMotion);
+   if (this._isMobileTarget()) {
+    document.documentElement.dataset.motion = String(pickedMotion);
+   } else if (!isSafeModeActive()) {
+    document.documentElement.dataset.motion = '2';
+   }
    this.app.shader?.configure({ motif: pickedMotif, motion: pickedMotion });
    const motifMotionPatch = this._isMobileTarget()
     ? { canvas_motif: pickedMotif, mobile_motion: pickedMotion }
@@ -2494,30 +3646,35 @@ export class StudioController {
   box.querySelector('#apFontCompareGrid')?.addEventListener('click', (e) => {
    const card = e.target.closest('[data-font-pick]');
    if (!card) return;
-   pickedFont = card.dataset.fontPick;
+   const nextFont = card.dataset.fontPick;
+   if (!READING_FONT_PRESETS.some((f) => f.id === nextFont)) return;
+   pickedFont = nextFont;
    document.body.dataset.font = pickedFont;
    document.documentElement.dataset.font = pickedFont;
    this.app.persistAppearancePatch?.({ font_body: pickedFont });
    box.querySelectorAll('#apFontCompareGrid .kw-font-cmp-card').forEach((c) => {
     const on = c === card;
     c.classList.toggle('on', on);
+    c.setAttribute('aria-pressed', on ? 'true' : 'false');
     const tag = c.querySelector('.kw-font-cmp-tag');
-    if (tag) tag.textContent = on ? '使用中' : '点击切换';
+    if (tag) tag.textContent = on ? t('set.in_use') : '';
    });
-   toast(pickedFont === 'serif' ? '已切换为出版宋体（全站阅读面已更新）' : '已切换为现代无衬线', '✓', 1500);
+   const fp = READING_FONT_PRESETS.find((f) => f.id === pickedFont);
+   const lbl = isEnLang ? (fp?.label_en || pickedFont) : (fp?.label || pickedFont);
+   toast(isEnLang ? `Switched reading font to ${lbl}` : `已切换为${lbl}（全站阅读面已更新）`, '✓', 1500);
   });
 
   attachFluidSegSlider(box.querySelector('#apThemeSeg'));
 
   box.querySelector('#btnStudioEduPicker')?.addEventListener('click', () => {
-   openOnboardingModal(this.app, () => this.renderPrefs(box));
+   openOnboardingModal(this.app, () => this.renderPrefs(box, scope));
   });
 
   box.querySelector('#btnResetUserData')?.addEventListener('click', () => {
    this.openResetToDefaultModal();
   });
 
-  box.querySelector('#btnExportCfg').onclick = async () => {
+  box.querySelector('#btnExportCfg')?.addEventListener('click', async () => {
    const bundle = await api.get('/api/system/export-config');
    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
    const a = document.createElement('a');
@@ -2525,9 +3682,9 @@ export class StudioController {
    a.download = 'knowweave-config.json';
    a.click();
    toast('配置已导出（不含密钥）', '✓');
-  };
+  });
 
-  box.querySelector('#btnImportCfg').onclick = () => {
+  box.querySelector('#btnImportCfg')?.addEventListener('click', () => {
    openModal({
     title: '导入配置 JSON',
     width: 520,
@@ -2540,14 +3697,14 @@ export class StudioController {
        await api.post('/api/system/import-config', parsed);
        close();
        toast('配置已恢复', '✓');
-       await this.renderPrefs(box);
+       await this.renderPrefs(box, scope);
       } catch (err) {
        toast(`JSON 解析失败: ${err.message}`, '✕');
       }
      };
     },
    });
-  };
+  });
   enhanceSelects(box);
  }
 
@@ -2556,10 +3713,10 @@ export class StudioController {
    title: '恢复默认状态（保留 API 与 Token Plan）',
    width: 460,
    bodyHTML: `<div style="display:grid;gap:8px;line-height:1.65;font-size:13.5px">
-    <p style="margin:0">将执行相当于「完全登出并恢复出厂默认」的清空操作：</p>
+    <p style="margin:0">将执行相当于“完全登出并恢复出厂默认”的清空操作：</p>
     <ul style="margin:0;padding-left:18px;font-size:12.5px;color:var(--ink-2)">
      <li>清空全部笔记、草稿、知识图谱、学习目标、题库、记忆、追踪日志与历史对话</li>
-     <li>退出云端/局域网同步登录态，并把个人档案、学段方向与界面偏好恢复为初始默认</li>
+     <li>退出云端与局域网同步登录态，并把个人档案、学段方向与界面偏好恢复为初始默认</li>
     </ul>
     <div style="padding:8px 10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--line);font-size:12.5px;color:var(--ink)">
      <strong>完整保留：</strong>你已配置的全部 AI 模型、Token Plan、任务路由与 API 密钥（含加密保险箱）都不会被删。
@@ -2614,7 +3771,7 @@ export class StudioController {
       this.app.chat.homeMode = 'daily';
       await this.app.switchView('daily');
       openOnboardingModal(this.app, async () => {
-       await this.app.chat.daily.load(true);
+       await this.app.refreshDaily?.(true);
        this.app.chat.render();
       });
      } catch {}
@@ -2712,7 +3869,7 @@ export class StudioController {
     </div>
 
     <div class="tiny" style="color:var(--ink-3);line-height:1.5;margin-top:-2px">
-     按学科分组生效：聊哪门课只注入「通用底线 + 该学科」习惯，互不串味；费曼/出题/精读模式下系统会自动屏蔽冲突习惯。点行末锁头可禁止 AI 改动（代码级写前护栏强制拦截）。
+     按学科分组生效：聊哪门课只带入“通用底线 + 该学科”习惯，互不串味；点行末锁头可禁止 AI 自动修改。
     </div>
 
     <div class="card" id="lpHabitStatsCard" style="padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
@@ -2722,9 +3879,7 @@ export class StudioController {
       <span>有效笔记 <b class="mono">${Number(lStats.note_cnt || 0)}</b> 篇</span>
       <span>近 30 天复习 <b class="mono">${Number(lStats.rev_cnt || 0)}</b> 次</span>
      </div>
-     <div class="tiny" id="lpHabitBudgetMeter" style="color:var(--ink-2)">
-      有界预算：槽位上限 <span class="mono">${Number(hBudget.max_slots || 8)}</span> · 单条 ≤ <span class="mono">${Number(hBudget.max_rule_chars || 96)}</span> 字 · 总字数上限 <span class="mono">${Number(hBudget.max_total_chars || 520)}</span>
-     </div>
+     <div class="tiny mono" id="lpHabitBudgetMeter" style="color:var(--ink-2)">已启用 ${habitRules.filter((r) => r.enabled !== false && String(r.text || '').trim()).length} 条习惯</div>
     </div>
 
     <div id="lpSubjectTabs" class="kw-habit-subj-tabs" role="tablist" aria-label="按学科筛选习惯"></div>
@@ -2781,9 +3936,11 @@ export class StudioController {
     const countFor = (k) => (k === 'all' ? habitRules.length : habitRules.filter((r) => normSubj(r.subject) === k).length);
     tabsHost.innerHTML = [
      `<button type="button" class="kw-habit-subj-tab ${activeSubject === 'all' ? 'is-active' : ''}" data-h-tab="all">全部 <span class="mono">${countFor('all')}</span></button>`,
-     ...subjs.map(
-      (s) => `<button type="button" class="kw-habit-subj-tab ${activeSubject === s ? 'is-active' : ''}" data-h-tab="${esc(s)}">${esc(subjLabel(s))} <span class="mono">${countFor(s)}</span></button>`
-     ),
+     ...subjs
+      .filter((s) => s === 'global' || countFor(s) > 0 || activeSubject === s)
+      .map(
+       (s) => `<button type="button" class="kw-habit-subj-tab ${activeSubject === s ? 'is-active' : ''}" data-h-tab="${esc(s)}">${esc(subjLabel(s))} <span class="mono">${countFor(s)}</span></button>`
+      ),
      `<button type="button" class="kw-habit-subj-tab is-add" id="btnAddHabitSubject" title="为其他学科新增专属习惯分组">+ 新学科</button>`,
     ].join('');
     tabsHost.querySelectorAll('[data-h-tab]').forEach((b) => {
@@ -2849,7 +4006,7 @@ export class StudioController {
    }
    const hintEl = box.querySelector('#lpPresetScopeHint');
    if (hintEl) {
-    hintEl.textContent = activeSubject === 'all' ? '套用到通用底线：' : `套用到「${subjLabel(activeSubject)}」：`;
+    hintEl.textContent = activeSubject === 'all' ? '套用到通用底线：' : `套用到“${subjLabel(activeSubject)}”：`;
    }
   };
 
@@ -2898,7 +4055,9 @@ export class StudioController {
    if (badgeEl) badgeEl.textContent = `已启用 ${enabledCount} / ${habitRules.length}`;
    const meterEl = box.querySelector('#lpHabitBudgetMeter');
    if (meterEl) {
-    meterEl.innerHTML = `有界预算：启用 <span class="mono">${enabledChars}</span>/${Number(hBudget.max_total_chars || 520)} 字 · 锁定 <span class="mono">${pinnedCount}</span> 条 · 槽位上限 <span class="mono">${Number(hBudget.max_slots || 8)}</span>`;
+    meterEl.textContent = getUiLang() === 'en'
+     ? `Enabled ${enabledCount} / ${habitRules.length} · Locked ${pinnedCount}`
+     : `已启用 ${enabledCount} / ${habitRules.length} 条 · 已锁定 ${pinnedCount} 条`;
    }
 
    const visibleEntries = habitRules
@@ -2906,7 +4065,7 @@ export class StudioController {
     .filter(({ r }) => activeSubject === 'all' || normSubj(r.subject) === activeSubject);
 
    if (!visibleEntries.length) {
-    listHost.innerHTML = `<div class="empty-state" style="padding:18px">${activeSubject === 'all' ? '暂无习惯条目，可点击上方预设或下方输入添加。' : `「${esc(subjLabel(activeSubject))}」暂无专属习惯（将自动沿用通用底线）；可点上方预设或在下方为本学科添加。`}</div>`;
+    listHost.innerHTML = `<div class="empty-state" style="padding:18px">${activeSubject === 'all' ? '暂无习惯条目，可点击上方预设或下方输入添加。' : `“${esc(subjLabel(activeSubject))}”暂无专属习惯（将自动沿用通用底线）；可点上方预设或在下方为本学科添加。`}</div>`;
     return;
    }
 
@@ -2935,7 +4094,7 @@ export class StudioController {
        ${HABIT_CATS.map((c) => `<option value="${esc(c)}" ${(r.category || '专属习惯') === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
       </select>
       <div class="kw-habit-body">
-       <input class="input kw-habit-inp" data-h-text="${idx}" value="${esc(r.text || '')}" placeholder="输入讲解习惯说明…">
+       <textarea class="textarea kw-habit-ta" rows="2" data-h-text="${idx}" placeholder="输入讲解习惯说明…">${esc(r.text || '')}</textarea>
        ${metaBits.length ? `<div class="kw-habit-meta">${metaBits.join('')}</div>` : ''}
       </div>
       <div class="kw-habit-acts">
@@ -3193,10 +4352,11 @@ export class StudioController {
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:18px;flex-wrap:wrap;gap:10px">
     <div>
-     <div class="tiny mono">${isMobStack ? '手机运行状态 · 连上电脑后由电脑提供加速与代码编译' : '多语言协同加速 · C++17 SIMD + C/Java 编译缓存 + SQLite MMAP + WASM + GLSL'}</div>
+     <div class="tiny mono">${isMobStack ? (getUiLang() === 'en' ? 'Mobile Runtime · Pair with PC for local acceleration & compilers' : '手机运行状态 · 连上电脑后由电脑提供加速与代码编译') : '多语言协同加速 · C++17 SIMD + C/Java 编译缓存 + SQLite MMAP + WASM + GLSL'}</div>
      <h2 style="margin:4px 0 0">${isMobStack ? '手机运行状态与诊断修复' : '运行状态、诊断修复与调用追踪'}</h2>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
+     <button type="button" class="btn sm ghost" id="btnStackOpenAbout">${isEn ? 'About & Updates →' : '关于与版本更新 →'}</button>
      <button type="button" class="btn sm" id="btnStackOpenRepair">${isEn ? 'Repair Center' : '修复中心'}</button>
      <button type="button" class="btn sm" id="btnStackExportDiag">${isEn ? 'Export Diagnostics' : '导出诊断包'}</button>
      <button type="button" class="btn sm" id="btnRerunBench">${isEn ? 'Re-run Benchmark' : '重新运行基准'}</button>
@@ -3319,12 +4479,372 @@ export class StudioController {
   `;
 
   box.querySelector('#btnRerunBench').onclick = () => this.renderStack(box);
+  box.querySelector('#btnStackOpenAbout')?.addEventListener('click', () => this.show('about'));
   box.querySelector('#btnStackOpenRepair')?.addEventListener('click', () => openRepairModeModal(this.app));
   box.querySelector('#btnStackExportDiag')?.addEventListener('click', () => exportSanitizedCrashBundle(this.app));
   box.querySelector('#btnExportCrashBundle')?.addEventListener('click', () => exportSanitizedCrashBundle(this.app));
   box.querySelector('#btnDiagOpenRepair')?.addEventListener('click', () => openRepairModeModal(this.app));
   box.querySelector('#btnDiagOneClickHeal')?.addEventListener('click', () => oneClickSelfHeal(this.app));
   box.querySelector('#btnDiagExitSafe')?.addEventListener('click', () => exitSafeMode({ restorePlugins: true }));
+ }
+
+ /* ==================== 13. 独立「快捷键」设置页（复用 shortcuts.js 单一真源） ==================== */
+ async renderShortcuts(box) {
+  const isEn = getUiLang() === 'en';
+  box.innerHTML = `
+   <div class="kw-about-page" id="kwShortcutsPage">
+    <div class="kw-shortcuts-page-head">
+     <input class="input" id="stShortcutsFilter" placeholder="${esc(isEn ? 'Search shortcuts or actions…' : '搜索快捷键或操作…')}" autocomplete="off">
+    </div>
+    <div id="stShortcutsBody">${renderShortcutsListHTML('')}</div>
+   </div>
+  `;
+  const inp = box.querySelector('#stShortcutsFilter');
+  const body = box.querySelector('#stShortcutsBody');
+  inp?.addEventListener('input', () => {
+   if (body) body.innerHTML = renderShortcutsListHTML(inp.value);
+  });
+ }
+
+ /* ==================== 14. 独立「关于知络」设置页（居中徽标 + 克制 SectionRow 列表 + 开源许可） ==================== */
+ _openBrandReplayOverlay(versionLabel) {
+  const isEn = getUiLang() === 'en';
+  const existing = document.getElementById('kwBrandReplayOverlay');
+  existing?.remove();
+
+  const overlay = document.createElement('div');
+  overlay.id = 'kwBrandReplayOverlay';
+  overlay.className = 'kw-brand-replay-overlay';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', isEn ? 'KnowWeave Brand Showcase' : '知络品牌展示');
+  overlay.innerHTML = `
+   <div class="kw-brand-replay-top">
+    <button type="button" class="btn sm ghost" id="btnBrandReplayClose">← ${esc(isEn ? 'Back' : '返回')}</button>
+   </div>
+   <div class="kw-brand-replay-center">
+    <div id="kwBrandReplayStage">${renderLayeredBrandSVG({ size: 120, animated: true })}</div>
+    <div class="kw-about-wordmark is-lg">
+     <strong>${esc(isEn ? 'KnowWeave' : '知络')}</strong>
+     <span>${esc(isEn ? 'Study Workbench' : 'KnowWeave')}</span>
+    </div>
+    <div class="kw-about-version mono">${esc(versionLabel)}</div>
+    <div class="tiny" style="color:var(--ink-3);margin-top:4px">${esc(isEn ? 'Click the emblem to replay · Press Esc to return' : '点击徽标可再次重播 · 按 Esc 返回设置')}</div>
+   </div>
+  `;
+  document.body.appendChild(overlay);
+
+  let popLayer = null;
+  let brandCtrl = null;
+  const closeOverlay = () => {
+   brandCtrl?.destroy?.();
+   const p = popLayer;
+   popLayer = null;
+   p?.({ restore: true });
+   overlay.classList.add('is-closing');
+   window.setTimeout(() => overlay.remove(), isReducedMotion() ? 40 : 120);
+  };
+
+  const stage = overlay.querySelector('#kwBrandReplayStage');
+  brandCtrl = mountBrandIntro(stage, { autoPlay: true, replayOnClick: true });
+  overlay.querySelector('#btnBrandReplayClose')?.addEventListener('click', closeOverlay);
+  popLayer = pushOverlayLayer({
+   id: 'kw-brand-replay',
+   element: overlay,
+   onClose: closeOverlay,
+   trapFocus: true,
+   restoreFocus: true,
+   isModal: true,
+  });
+ }
+
+ async renderAbout(box) {
+  const [aboutInfo, diagStatus] = await Promise.all([
+   fetchAboutInfo(),
+   isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/system/diagnostics/status').catch(() => null),
+  ]);
+
+  const isEn = getUiLang() === 'en';
+  const updaterPrefs = readUpdaterPrefs();
+  const cachedUpdate = getCachedUpdateInfo();
+  const curVersion = aboutInfo?.version || '0.4.0';
+  const runtimeModeLabel = formatRuntimeModeBadge(aboutInfo?.python_mode || (aboutInfo?.is_dev ? 'dev' : ''));
+  const releaseHref = resolveSafeReleaseHref(cachedUpdate, aboutInfo);
+  const versionLine = `v${curVersion}${runtimeModeLabel ? ` · ${runtimeModeLabel}` : ''}`;
+  const envSummary = `${aboutInfo?.platform || (typeof navigator !== 'undefined' ? navigator.platform : 'Desktop')} · Python ${aboutInfo?.python_version || '-'} · SQLite v${diagStatus?.sqlite_user_version ?? '-'}`;
+
+  box.innerHTML = `
+   <div class="kw-about-page" id="kwAboutUpdateCard">
+    <div class="kw-about-hero">
+     <button type="button" class="kw-about-hero-emblem" id="kwAboutBrandHost" title="${isEn ? 'Click to replay brand emblem' : '点击重播知络品牌动画'}" aria-label="${isEn ? 'KnowWeave brand emblem' : '知络品牌徽标'}">
+      ${renderLayeredBrandSVG({ size: 84 })}
+     </button>
+     <div class="kw-about-wordmark">
+      <strong>${isEn ? 'KnowWeave' : '知络'}</strong>
+      <span>${isEn ? 'Study Workbench' : 'KnowWeave'}</span>
+     </div>
+     <div class="kw-about-version mono">${esc(versionLine)}</div>
+    </div>
+
+    <div class="kw-about-rows">
+     <div class="kw-about-row is-first">
+      <div class="kw-about-row-main">
+       <div class="kw-about-row-title">${isEn ? 'Software Update' : '检查更新'}</div>
+       <div class="kw-about-row-desc">${
+        isEn
+         ? 'Signed Ed25519 manifest check; respects airgapped offline mode.'
+         : '支持 Ed25519 清单验签；纯断网模式下自动零外发。'
+       }</div>
+      </div>
+      <div class="kw-about-row-act">
+       <button type="button" class="btn sm primary" id="btnCheckUpdates">${isEn ? 'Check Now' : '检查更新'}</button>
+      </div>
+     </div>
+     <div class="kw-update-result-box" id="kwUpdateResultBox"></div>
+
+     <div class="kw-about-row">
+      <div class="kw-about-row-main">
+       <div class="kw-about-row-title">${isEn ? 'Preview Updates' : '接收预览版更新'}</div>
+       <div class="kw-about-row-desc">${
+        isEn
+         ? 'Receive early pre-release builds from the preview update channel.'
+         : '订阅预览通道，提前体验新功能与界面改进。'
+       }</div>
+      </div>
+      <div class="kw-about-row-act">
+       <label class="switch"><input type="checkbox" id="chkPreviewUpdates" ${updaterPrefs.previewChannel ? 'checked' : ''}><span class="track"></span></label>
+      </div>
+     </div>
+
+     <div class="kw-about-row">
+      <div class="kw-about-row-main">
+       <div class="kw-about-row-title">${isEn ? 'Replay Brand Intro' : '重播品牌开场动画'}</div>
+       <div class="kw-about-row-desc">${
+        isEn
+         ? 'Play the 5-layer KnowWeave vector orbital showcase without disturbing your workspace.'
+         : '全屏静谧重播 5 层矢量知络「线与反演」品牌动效，不打断当前学习状态。'
+       }</div>
+      </div>
+      <div class="kw-about-row-act">
+       <button type="button" class="btn sm" id="btnAboutReplayBrand">${isEn ? 'Play' : '播放'}</button>
+      </div>
+     </div>
+
+     <div class="kw-about-row">
+      <div class="kw-about-row-main">
+       <div class="kw-about-row-title">${isEn ? 'Diagnostics & Environment' : '环境与诊断信息'}</div>
+       <div class="kw-about-row-desc mono">${esc(envSummary)}</div>
+      </div>
+      <div class="kw-about-row-act">
+       <button type="button" class="btn sm" id="btnCopyDiagSummary" style="min-width:116px">${isEn ? 'Copy Diagnostics' : '复制诊断摘要'}</button>
+       <button type="button" class="btn sm ghost" id="btnAboutExportCrash">${isEn ? 'Export (.zip)' : '导出故障包'}</button>
+      </div>
+     </div>
+    </div>
+
+    <div class="kw-about-section">
+     <div class="kw-about-section-hd">${isEn ? 'Credits & Licenses' : '致谢与开源许可'}</div>
+     <div class="kw-about-rows">
+      <div class="kw-about-row is-first is-stack">
+       <div class="kw-about-row-title">${isEn ? 'Open Source Ecosystem' : '核心开源生态'}</div>
+       <div class="kw-about-row-desc">FastAPI, Uvicorn, SQLite FTS5, KaTeX, DOMPurify, Highlight.js, Capacitor, WebView2, Pyodide, Cryptography</div>
+      </div>
+      <div class="kw-about-row is-stack">
+       <div class="kw-about-row-title">${isEn ? 'Typography & Font Licenses' : '排版与字体许可'}</div>
+       <div class="kw-about-row-desc">Inter (SIL OFL) · JetBrains Mono (SIL OFL) · Source Han / HarmonyOS Sans CJK fallback stack</div>
+      </div>
+      <div class="kw-about-row">
+       <div class="kw-about-row-main">
+        <div class="kw-about-row-title">${isEn ? 'Releases & Changelog' : '发行说明与版本记录'}</div>
+        <div class="kw-about-row-desc">${isEn ? 'Download Windows Setup, portable archive, or Android APK from GitHub Releases.' : '查看完整更新日志，或下载 Windows 安装包、绿色便携包与 Android APK。'}</div>
+       </div>
+       <div class="kw-about-row-act">
+        <a class="btn sm ghost" href="${esc(releaseHref)}" target="_blank" rel="noopener noreferrer">${isEn ? 'GitHub Releases ↗' : '前往发布页 ↗'}</a>
+       </div>
+      </div>
+     </div>
+    </div>
+
+    <div class="kw-about-dedication">
+     ${isEn ? 'Woven for deep understanding and lasting knowledge · Local-first, yours to keep.' : '为深度理解与长久积累而织 · 本地优先，知识归你所有。'}
+    </div>
+   </div>
+  `;
+
+  const brandHost = box.querySelector('#kwAboutBrandHost');
+  if (brandHost) {
+   const brandCtrl = mountBrandIntro(brandHost, { autoPlay: false, replayOnClick: false });
+   brandHost.addEventListener('click', () => brandCtrl.play());
+  }
+
+  box.querySelector('#btnAboutReplayBrand')?.addEventListener('click', () => {
+   this._openBrandReplayOverlay(versionLine);
+  });
+
+  box.querySelector('#btnAboutExportCrash')?.addEventListener('click', () => {
+   exportSanitizedCrashBundle(this.app);
+  });
+
+  const updBox = box.querySelector('#kwUpdateResultBox');
+  const renderUpdatePanel = (info, errMsg = '') => {
+   if (!updBox) return;
+   if (errMsg) {
+    const href = resolveSafeReleaseHref(info, aboutInfo);
+    updBox.innerHTML = `
+     <div class="kw-update-status-row">
+      <span class="chip warn">${isEn ? 'Check Failed' : '检查失败'}</span>
+      <span class="tiny" style="color:var(--ink-2)">${esc(errMsg)}</span>
+      <a class="btn sm ghost" style="margin-left:auto" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${isEn ? 'Open Releases ↗' : '前往发布页 ↗'}</a>
+     </div>`;
+    return;
+   }
+   if (!info) {
+    updBox.innerHTML = '';
+    return;
+   }
+   const href = resolveSafeReleaseHref(info, aboutInfo);
+   if (info.status === 'skipped') {
+    const reasonMap = {
+     airgapped_offline: isEn ? 'Airgapped offline mode is enabled — automatic checks are skipped.' : '已开启纯断网离线模式，自动跳过联网检查。',
+     dev_checkout: isEn ? 'Running from source checkout — use git pull or click Check Now to force a query.' : '当前为源码开发态，启动自动跳过联网检查；点击「检查更新」可强制查询。',
+     dev_mode: isEn ? 'Running from source checkout — use git pull or click Check Now to force a query.' : '当前为源码开发态，启动自动跳过联网检查；点击「检查更新」可强制查询。',
+     mobile_offline: isEn ? 'Connect to your desktop server or visit GitHub Releases to download updates.' : '移动端未连接电脑端服务，请前往 GitHub Releases 获取安装包。',
+    };
+    updBox.innerHTML = `
+     <div class="kw-update-status-row">
+      <span class="chip">${isEn ? 'Skipped' : '已跳过'}</span>
+      <span class="tiny" style="color:var(--ink-2)">${esc(reasonMap[info.reason] || info.reason || '')}</span>
+      <a class="btn sm ghost" style="margin-left:auto" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${isEn ? 'GitHub Releases ↗' : '前往发布页 ↗'}</a>
+     </div>`;
+    return;
+   }
+   if (!info.update_available) {
+    updBox.innerHTML = `
+     <div class="kw-update-status-row">
+      <span class="chip ok">${isEn ? 'Up to Date' : '已是最新'}</span>
+      <span class="tiny" style="color:var(--ink-2)">${
+       isEn
+        ? `KnowWeave v${esc(info.current_version || curVersion)} is the latest version on the ${esc(info.channel || 'stable')} channel.`
+        : `当前 v${esc(info.current_version || curVersion)} 已是${info.channel === 'preview' ? '预览版' : '稳定版'}通道的最新版本。`
+      }</span>
+     </div>`;
+    return;
+   }
+   const notesHTML = renderChangelogNotesHTML(info.notes);
+   updBox.innerHTML = `
+    <div class="kw-update-status-row">
+     <span class="chip accent">${isEn ? `New v${esc(info.latest_version)}` : `发现新版本 v${esc(info.latest_version)}`}</span>
+     ${info.verified || info.signed ? `<span class="chip ok">Ed25519</span>` : ''}
+     ${info.channel === 'preview' ? `<span class="chip warn">${isEn ? 'Preview' : '预览版'}</span>` : ''}
+     <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+      ${
+       info.can_install
+        ? `<button type="button" class="btn sm primary" id="btnStageDesktopUpdate">${isEn ? 'Download & Stage Update' : '下载并准备更新'}</button>`
+        : ''
+      }
+      <a class="btn sm ${info.can_install ? 'ghost' : 'primary'}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${isEn ? 'Open Release Page ↗' : '前往发布页下载 ↗'}</a>
+     </div>
+    </div>
+    ${
+     !info.can_install && info.install_block_reason
+      ? `<div class="tiny" style="color:var(--ink-3)">${
+         isEn
+          ? 'Automatic in-place staging is disabled for this install directory (read-only or dev); please download from the release page.'
+          : '当前安装目录不支持原位自动更新（只读或开发态），请点击「前往发布页下载」获取最新安装包。'
+        }</div>`
+      : ''
+    }
+    ${notesHTML ? `<div class="kw-changelog-box">${notesHTML}</div>` : ''}`;
+
+   updBox.querySelector('#btnStageDesktopUpdate')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    const prevW = btn.getBoundingClientRect().width;
+    if (prevW > 0) btn.style.minWidth = `${Math.ceil(prevW)}px`;
+    btn.disabled = true;
+    const origTxt = btn.textContent;
+    btn.textContent = isEn ? 'Downloading…' : '正在校验并下载…';
+    try {
+     const res = await stageDesktopUpdate(info);
+     flashButtonConfirm(btn, isEn ? 'Staged' : '已准备就绪', { durationMs: 2600 });
+     toast(
+      isEn
+       ? `Update v${res.version} verified (SHA-256) and staged. Run the apply script after closing KnowWeave.`
+       : `新版本 v${res.version} 已完成 SHA-256 校验并暂存，退出软件后运行暂存目录中的更新脚本即可完成升级。`,
+      '✓',
+      5600
+     );
+    } catch (err) {
+     btn.textContent = origTxt;
+     btn.disabled = false;
+     toast(err?.message || (isEn ? 'Failed to download update package' : '下载更新包失败，请前往发布页手动更新'), '✕', 4600);
+    }
+   });
+  };
+
+  if (cachedUpdate) renderUpdatePanel(cachedUpdate);
+
+  box.querySelector('#chkPreviewUpdates')?.addEventListener('change', (ev) => {
+   const enabled = Boolean(ev.currentTarget.checked);
+   setPreviewUpdateChannel(enabled);
+   toast(
+    enabled
+     ? isEn
+       ? 'Switched to preview update channel'
+       : '已切换至预览版更新通道'
+     : isEn
+       ? 'Switched to stable update channel'
+       : '已切换回稳定版更新通道',
+    '✓',
+    2400
+   );
+  });
+
+  box.querySelector('#btnCheckUpdates')?.addEventListener('click', async (ev) => {
+   const btn = ev.currentTarget;
+   const prevW = btn.getBoundingClientRect().width;
+   if (prevW > 0) btn.style.minWidth = `${Math.ceil(prevW)}px`;
+   btn.disabled = true;
+   const origTxt = btn.textContent;
+   btn.textContent = isEn ? 'Checking…' : '检查中…';
+   try {
+    const res = await checkForUpdates({ channel: getActiveUpdateChannel(), force: true });
+    renderUpdatePanel(res);
+    btn.textContent = origTxt;
+    btn.disabled = false;
+    if (res?.update_available) {
+     toast(isEn ? `Update v${res.latest_version} available` : `发现新版本 v${res.latest_version}`, '✦', 3600);
+    } else if (res?.status === 'up_to_date') {
+     flashButtonConfirm(btn, isEn ? 'Up to Date' : '已是最新', { durationMs: 1800 });
+    }
+   } catch (err) {
+    btn.textContent = origTxt;
+    btn.disabled = false;
+    renderUpdatePanel(null, err?.message || (isEn ? 'Unable to reach update channel' : '暂时无法连接更新通道'));
+   }
+  });
+
+  box.querySelector('#btnCopyDiagSummary')?.addEventListener('click', async (ev) => {
+   const btn = ev.currentTarget;
+   const summary = buildDiagnosticSummaryText({ about: aboutInfo, diagStatus });
+   try {
+    await navigator.clipboard.writeText(summary);
+    flashButtonConfirm(btn, isEn ? 'Copied' : '已复制', { durationMs: 1600 });
+   } catch {
+    try {
+     const ta = document.createElement('textarea');
+     ta.value = summary;
+     ta.style.position = 'fixed';
+     ta.style.opacity = '0';
+     document.body.appendChild(ta);
+     ta.select();
+     document.execCommand('copy');
+     ta.remove();
+     flashButtonConfirm(btn, isEn ? 'Copied' : '已复制', { durationMs: 1600 });
+    } catch {
+     toast(isEn ? 'Clipboard unavailable' : '剪贴板暂不可用', '△', 2400);
+    }
+   }
+  });
  }
 }
 
@@ -3350,11 +4870,11 @@ StudioController.prototype.renderMemLab = async function renderMemLabWithIsolati
  isoStrip.innerHTML = `
   <div style="display:grid;gap:3px">
    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-    <b style="font-size:13.5px">日常唯一生效：V6 混合记忆（物理隔离空间）</b>
-    <span class="chip ok">零混入笔记 Vault</span>
+    <b style="font-size:13.5px">日常默认生效：V6 混合记忆（独立存储空间）</b>
+    <span class="chip ok">不混入笔记库</span>
    </div>
    <div class="tiny" style="color:var(--ink-2);line-height:1.5">
-    记忆文件独立存放于应用数据目录（<span class="mono">memory_v6/</span>），不进入笔记列表、全文搜索、知识网与同步清单；实验基线评测已收于下方开发者折叠实验室，与日常记忆物理隔离。
+    记忆文件独立存放于应用数据目录（<span class="mono">memory_v6/</span>），不进入笔记列表、全文搜索、知识网与同步清单；实验基线评测已收于下方开发者折叠实验室，与日常记忆相互独立。
    </div>
   </div>
  `;
@@ -3371,13 +4891,7 @@ StudioController.prototype.renderKB = async function renderKBWithEmbedStatusBann
  box.querySelector('#kwKbEmbedStatusBanner')?.remove();
  const isHybrid = Boolean(embSt.has_real_embed);
  const actionablePending = Number(embSt.eligible_total_pending ?? embSt.total_pending ?? 0);
- if (!isHybrid) {
-  box.querySelectorAll('b').forEach((el) => {
-   if (el.textContent && el.textContent.includes('混合检索即时测试')) {
-    el.textContent = '本地 FTS5/BM25 关键词检索即时测试（零伪向量 · 零额外 LLM 调用）';
-   }
-  });
- }
+ const legacyCleanupCnt = Number(embSt.mock_vectors_remaining || 0);
  const kbStrip = document.createElement('div');
  kbStrip.id = 'kwKbEmbedStatusBanner';
  kbStrip.className = 'card';
@@ -3385,32 +4899,38 @@ StudioController.prototype.renderKB = async function renderKBWithEmbedStatusBann
  kbStrip.innerHTML = `
   <div style="display:grid;gap:3px">
    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-    <b style="font-size:13.5px">当前检索内核：${isHybrid ? '真实向量 + 本地 FTS5 混合检索' : '纯净本地 FTS5/BM25 关键词检索'}</b>
-    <span class="chip ${isHybrid ? 'ok' : 'accent'}">${isHybrid ? '已配置真实嵌入模型' : '零伪向量 · 日常零额外 LLM 精筛'}</span>
+    <b style="font-size:13.5px">${isHybrid ? '当前检索方式：语义向量 + 关键词混合检索' : '当前检索方式：本地关键词极速检索'}</b>
+    <span class="chip ${isHybrid ? 'ok' : 'accent'}">${isHybrid ? '混合检索已就绪' : '离线直查 · 零额外模型开销'}</span>
    </div>
    <div class="tiny" style="color:var(--ink-2);line-height:1.5">
-    待补算切块 <span class="mono">${Number(embSt.pending_chunks || 0)}</span> · 待补算笔记 <span class="mono">${Number(embSt.pending_notes || 0)}</span> · 库内伪向量残留 <span class="mono">${Number(embSt.mock_vectors_remaining || 0)}</span>
+    ${
+     isHybrid
+      ? actionablePending > 0
+        ? `待建立语义索引：资料切块 ${Number(embSt.pending_chunks || 0)} 条 · 笔记 ${Number(embSt.pending_notes || 0)} 篇${legacyCleanupCnt > 0 ? ` · 待清理旧索引 ${legacyCleanupCnt} 条` : ''}`
+        : `全部资料与笔记均已建立语义索引${legacyCleanupCnt > 0 ? `（待清理旧索引 ${legacyCleanupCnt} 条）` : ''}`
+      : '已建立全文索引，配置嵌入模型后可开启语义理解检索'
+    }
    </div>
   </div>
   ${
    isHybrid && actionablePending > 0
-    ? `<button type="button" class="btn sm primary" id="btnKbRunBackfill">补算待算向量 (${actionablePending})</button>`
-    : `<span class="tiny" style="color:var(--ink-3)">${isHybrid ? '全部可补算向量已就绪' : '配置真实嵌入模型后可按需补算'}</span>`
+    ? `<button type="button" class="btn sm primary" id="btnKbRunBackfill">补全语义索引 (${actionablePending})</button>`
+    : `<span class="tiny" style="color:var(--ink-3)">${isHybrid ? '全部语义索引已就绪' : '可在“模型”页配置嵌入模型开启语义检索'}</span>`
   }
  `;
  box.prepend(kbStrip);
  kbStrip.querySelector('#btnKbRunBackfill')?.addEventListener('click', async (ev) => {
   const btn = ev.currentTarget;
   btn.disabled = true;
-  btn.textContent = '补算中…';
+  btn.textContent = '索引中…';
   try {
    const res = await api.post('/api/kb/embed-backfill', { limit: 64 });
-   toast(`已完成补算：切块 ${res?.processed_chunks || 0} 条、笔记 ${res?.processed_notes || 0} 篇`, '✓');
+   toast(`已完成语义索引补全：资料切块 ${res?.processed_chunks || 0} 条、笔记 ${res?.processed_notes || 0} 篇`, '✓');
    await this.renderKB(box);
   } catch (e) {
-   toast(e?.message || '补算失败', '△', 3500);
+   toast(e?.message || '补全索引失败', '△', 3500);
    btn.disabled = false;
-   btn.textContent = `补算待算向量 (${actionablePending})`;
+   btn.textContent = `补全语义索引 (${actionablePending})`;
   }
  });
 };

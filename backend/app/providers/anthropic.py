@@ -41,6 +41,8 @@ def _convert(messages: list[Message]) -> list[dict]:
                     blocks.append({"type": "image", "source": {"type": "base64", "media_type": mt, "data": b64}})
         if m.content:
             blocks.append({"type": "text", "text": m.content})
+        if m.role == "user" and m.wire_context:
+            blocks.append({"type": "text", "text": f"<turn_context>\n{m.wire_context}\n</turn_context>"})
         for t in m.tool_calls or []:
             blocks.append({"type": "tool_use", "id": t.id, "name": _to_wire_tool_name(t.name), "input": t.arguments})
         if not blocks:
@@ -100,7 +102,15 @@ class AnthropicProvider(Provider):
                         insert_idx = idx
                         break
             if insert_idx < len(conv_msgs) and isinstance(conv_msgs[insert_idx].get("content"), list):
-                conv_msgs[insert_idx]["content"] = [*conv_msgs[insert_idx]["content"], dyn_block]
+                existing_blocks = conv_msgs[insert_idx]["content"]
+                already_has_wc = any(
+                    isinstance(b, dict)
+                    and b.get("type") == "text"
+                    and str(b.get("text") or "").startswith("<turn_context>\n")
+                    for b in existing_blocks
+                )
+                if not already_has_wc:
+                    conv_msgs[insert_idx]["content"] = [*existing_blocks, dyn_block]
             else:
                 conv_msgs.append({"role": "user", "content": [dyn_block]})
 
@@ -172,16 +182,25 @@ class AnthropicProvider(Provider):
                         usage.cache_write = u.get("cache_creation_input_tokens", 0)
                     elif t == "content_block_start":
                         cb = ev.get("content_block") or {}
-                        blocks[ev["index"]] = {"type": cb.get("type"), "id": cb.get("id"), "name": cb.get("name"), "json": ""}
+                        cb_type = cb.get("type")
+                        blocks[ev["index"]] = {"type": cb_type, "id": cb.get("id"), "name": cb.get("name"), "json": ""}
+                        if cb_type == "thinking":
+                            yield {"type": "text", "delta": "<think>"}
                     elif t == "content_block_delta":
                         d = ev.get("delta") or {}
                         if d.get("type") == "text_delta":
                             yield {"type": "text", "delta": d.get("text", "")}
+                        elif d.get("type") == "thinking_delta":
+                            th = d.get("thinking", "")
+                            if th:
+                                yield {"type": "text", "delta": th}
                         elif d.get("type") == "input_json_delta":
                             blocks[ev["index"]]["json"] += d.get("partial_json", "")
                     elif t == "content_block_stop":
                         b = blocks.get(ev["index"])
-                        if b and b["type"] == "tool_use":
+                        if b and b["type"] == "thinking":
+                            yield {"type": "text", "delta": "</think>\n\n"}
+                        elif b and b["type"] == "tool_use":
                             try:
                                 args = json.loads(b["json"]) if b["json"] else {}
                             except ValueError:

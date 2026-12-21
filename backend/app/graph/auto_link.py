@@ -34,6 +34,8 @@ _GENERIC_HEADINGS = {
 _META_TAGS: set[str] = {
     "待复习", "复习", "重要", "重点", "草稿", "测试", "待办", "笔记", "学习笔记",
     "日常", "杂记", "归档", "置顶", "灵感", "摘录", "临时", "错题", "闪卡",
+    "标签", "知识点", "关键词", "示例", "待补充", "分类",
+    "tag", "tags",
     "todo", "draft", "inbox", "pinned", "wip", "test", "testing", "review",
     "note", "notes", "temp", "tmp", "archive", "archived", "daily", "journal",
 }
@@ -160,7 +162,7 @@ def _safe_add_link(src_id: str, dst_id: str, rel_type: str, reason: str, origin:
 def _invalidate_daily_plan_cache() -> None:
     try:
         from ..learn import planner
-        planner._invalidate_today_plan()
+        planner.invalidate_today_plan()
     except Exception as exc:  # noqa: BLE001
         log.debug("Failed to invalidate daily plan cache after graph reconcile: %s", exc)
 
@@ -275,8 +277,15 @@ def prune_dangling_note_bindings() -> dict[str, Any]:
     return {"dangling_paths": len(dangling), "pruned_concepts": pruned_total}
 
 
-async def sync_note_to_graph(note_path: str) -> dict[str, Any]:
-    """Tag 驱动多对多同步：根据笔记的 `#Tag` 建立或更新概念节点与多对多映射，未打知识 Tag 的笔记不入图。"""
+async def sync_note_to_graph(
+    note_path: str,
+    *,
+    defer_embed: bool = False,
+    exclude_link_pairs: set[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Tag 驱动多对多同步：根据笔记的 `#Tag` 建立或更新概念节点与多对多映射，未打知识 Tag 的笔记不入图。
+    `defer_embed=True` 时跳过同步远端向量嵌入（由后台队列补算），保证加 Tag 与保存秒级落库；
+    `exclude_link_pairs` 可排除用户在草稿审阅中显式取消勾选的概念连边。"""
     if not note_path or store.is_isolated_path(note_path):
         return {"concepts": 0, "links": 0}
     try:
@@ -350,6 +359,7 @@ async def sync_note_to_graph(note_path: str) -> dict[str, Any]:
                 summary=f"层级标签 #{spec['raw']} 上位分组",
                 status=None if existing_p else "new",
                 source_origin="tag_group",
+                defer_embed=defer_embed,
             )
             if p_c.get("dedup") is None:
                 c_count += 1
@@ -366,6 +376,7 @@ async def sync_note_to_graph(note_path: str) -> dict[str, Any]:
             note_path=rel_path,
             status=None if existing_leaf else default_status,
             source_origin="tag",
+            defer_embed=defer_embed,
         )
         if leaf_c.get("dedup") is None:
             c_count += 1
@@ -377,20 +388,28 @@ async def sync_note_to_graph(note_path: str) -> dict[str, Any]:
             if _safe_add_link(leaf_c["id"], parent_ids[-1], "part", f"层级标签 #{spec['raw']}", origin="tag_hierarchy", confidence=0.92):
                 l_count += 1
 
-    # 同笔记内 [[双链]] 若命中已有概念，为当前笔记主 Tag 概念补上 extend 关联（不因双链盲造新节点）
+    # 同笔记内 [[双链]] 若命中已有概念，为当前笔记主 Tag 概念补上 extend 关联（不因双链盲造新节点，并尊重用户取消勾选的连边）
     primary_c = leaf_concepts[0] if leaf_concepts else None
+    excl_pairs: set[tuple[str, str]] = {
+        (str(a).strip().casefold(), str(b).strip().casefold())
+        for a, b in (exclude_link_pairs or set())
+    }
     if primary_c:
         seen_wl: set[str] = set()
+        prim_low = primary_c["name"].casefold()
         for m in _WIKILINK_RE.finditer(body):
             target = str(m.group(1) or "").strip()
             if len(target) < 2 or len(target) > 48:
                 continue
             low = target.casefold()
-            if low in seen_wl or low == primary_c["name"].casefold():
+            if low in seen_wl or low == prim_low:
                 continue
             seen_wl.add(low)
             hit = g.find_concept(target, primary_c.get("subject")) or g.find_concept(target)
             if hit and hit["id"] != primary_c["id"]:
+                hit_low = str(hit.get("name") or "").strip().casefold()
+                if (prim_low, hit_low) in excl_pairs or (hit_low, prim_low) in excl_pairs or (prim_low, low) in excl_pairs or (low, prim_low) in excl_pairs:
+                    continue
                 if _safe_add_link(primary_c["id"], hit["id"], "extend", f"笔记《{title}》双链关联", origin="note_wikilink", confidence=0.9):
                     l_count += 1
             if len(seen_wl) >= 8:
@@ -571,11 +590,41 @@ async def subgraph_for_note(note_path: str) -> dict[str, Any]:
         if n["id"] in keep_ids
     ]
     sub_links = [l for l in links if l["src"] in keep_ids and l["dst"] in keep_ids]
+    in_notes: list[dict[str, Any]] = []
+    out_notes: list[dict[str, Any]] = []
+    if note_path and not store.is_isolated_path(note_path):
+        try:
+            in_notes = [
+                {"path": b["src"], "title": b["title"], "anchor": b.get("anchor")}
+                for b in store.backlinks(note_path)
+                if b.get("src") and not store.is_isolated_path(b["src"])
+            ]
+        except Exception as exc:  # noqa: BLE001
+            log.debug("subgraph_for_note backlinks failed for %s: %s", note_path, exc)
+        try:
+            for ol in store.outlinks(note_path):
+                dst_p = ol.get("dst_path")
+                if dst_p and store.is_isolated_path(dst_p):
+                    continue
+                target_t = str(ol.get("target") or "").strip()
+                if not target_t or store.is_isolated_path(target_t) or store.is_isolated_path(target_t + ".md"):
+                    continue
+                out_notes.append({
+                    "path": dst_p,
+                    "title": ol.get("title") or target_t,
+                    "target": target_t,
+                    "exists": bool(ol.get("exists")),
+                    "anchor": ol.get("anchor"),
+                })
+        except Exception as exc:  # noqa: BLE001
+            log.debug("subgraph_for_note outlinks failed for %s: %s", note_path, exc)
     return {
         "note_path": note_path,
         "direct_ids": list(direct_ids),
         "nodes": sub_nodes,
         "links": sub_links,
+        "in_notes": in_notes,
+        "out_notes": out_notes,
     }
 
 

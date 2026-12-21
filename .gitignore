@@ -22,6 +22,8 @@ mobile/android/keystore.properties
 # === 运行环境与构建缓存 ===
 backend/.venv/
 .venv/
+.cache/
+runtime/
 __pycache__/
 *.py[cod]
 *.egg-info/
