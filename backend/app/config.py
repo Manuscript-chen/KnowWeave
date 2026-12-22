@@ -15,7 +15,7 @@ log = logging.getLogger("kw.config")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_DIR = BACKEND_DIR.parent
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 
 # Canonical list of runtime user-data subdirectories stored inside data_dir()
 USER_DATA_SUBDIRS: tuple[str, ...] = (
@@ -293,6 +293,9 @@ class TeachingStylePrefs(BaseModel):
     guidance: Literal["less", "default", "more"] = "default"
     structure: Literal["less", "default", "more"] = "default"
     visual_examples: Literal["less", "default", "more"] = "default"
+    visual_density: Literal["minimal", "auto", "rich"] = "auto"
+    stepboard_enabled: bool = True
+    figure_cards_enabled: bool = True
     custom_instructions: str = ""
     reference_saved_memories: bool = True
     reference_chat_history: bool = True
@@ -438,6 +441,11 @@ def local_now() -> datetime:
         except ValueError:
             log.debug("Ignoring invalid KW_SIM_NOW value: %s", sim_raw)
     return datetime.now().astimezone()
+
+
+def utc_now() -> datetime:
+    """返回当前 UTC aware datetime（统一时钟入口，自动尊重 KW_SIM_NOW 仿真时钟）。"""
+    return local_now().astimezone(timezone.utc)
 
 
 def get_rollover_hour() -> int:

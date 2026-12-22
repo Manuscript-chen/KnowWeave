@@ -683,34 +683,22 @@ def test_slice4_settings_primary4_more4_hierarchy_and_dev_lab_v0_v5_hidden():
                 page.wait_for_selector("#btnRunCompare", state="visible", timeout=5000)
                 assert page.evaluate("() => Boolean(document.getElementById('kwMemDevLabFold')?.open)") is True
 
-                # 3) Context/Harness settings: low-level engineering params tucked inside collapsed Developer Lab <details>
+                # 3) Teaching preferences: redundant context-guardrail budget tab removed (unified into Models),
+                #    and Privacy & Network promoted to standalone top-level Settings nav group
                 page.click('#studioNavBar [data-st-grp-id="g_teach"]')
-                page.wait_for_selector('#studioSubTabsHost [data-st-subtab="context"]', state="visible", timeout=8000)
-                page.click('#studioSubTabsHost [data-st-subtab="context"]')
-                page.wait_for_selector("#btnSaveHs", state="visible", timeout=8000)
-
-                ctx_dev_lab = page.evaluate(
-                    """() => {
-                        const fold = document.getElementById('kwHarnessDevLabFold');
-                        const ids = ['hsBudget', 'hsSteps', 'hsFilter', 'hsCompress', 'hsVerify', 'extHops', 'extBranches', 'extTerms', 'hsInterleave'];
-                        const insideAll = ids.every((id) => Boolean(fold && document.getElementById(id) && fold.contains(document.getElementById(id))));
-                        const budgetRect = document.getElementById('hsBudget')?.getBoundingClientRect();
-                        return {
-                            foldExists: Boolean(fold && fold.tagName === 'DETAILS'),
-                            foldOpen: Boolean(fold && fold.open),
-                            insideAll,
-                            budgetHiddenWhenClosed: !budgetRect || (budgetRect.width === 0 && budgetRect.height === 0),
-                            dailyLimitVisible: Boolean(document.getElementById('hsDailyUsd')?.getBoundingClientRect().height > 0),
-                        };
-                    }"""
+                page.wait_for_selector('#studioSubTabsHost [data-st-subtab="habits"]', state="visible", timeout=8000)
+                teach_and_priv = page.evaluate(
+                    """() => ({
+                        contextSubtabRemoved: !document.querySelector('#studioSubTabsHost [data-st-subtab="context"]'),
+                        habitsStatsNoiseRemoved: !document.getElementById('lpHabitStatsCard'),
+                        privacyTopNavVisible: Boolean(document.querySelector('#studioNavBar [data-st-grp-id="g_privacy"]')),
+                    })"""
                 )
-                assert ctx_dev_lab == {
-                    "foldExists": True,
-                    "foldOpen": False,
-                    "insideAll": True,
-                    "budgetHiddenWhenClosed": True,
-                    "dailyLimitVisible": True,
-                }, f"Low-level harness engineering params not collapsed in Developer Lab: {ctx_dev_lab}"
+                assert teach_and_priv == {
+                    "contextSubtabRemoved": True,
+                    "habitsStatsNoiseRemoved": True,
+                    "privacyTopNavVisible": True,
+                }, f"Settings hierarchy cleanup regressed: {teach_and_priv}"
 
                 # 3b) Skills tab: low-level A/B/C mounting protocol card tucked inside collapsed Developer Lab <details>
                 page.click('#studioNavBar [data-st-grp-id="g_ext"]')

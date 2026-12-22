@@ -280,7 +280,7 @@ SCHEMA = "\n".join(
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return config.utc_now().isoformat(timespec="seconds")
 
 
 def new_id() -> str:

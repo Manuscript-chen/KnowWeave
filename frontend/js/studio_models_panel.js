@@ -1,7 +1,8 @@
 /* 工坊子模块：模型服务与按任务路由面板（第三方供应商 / 自定义接口 / 移动端直连 / 模型发现 / 路由分工） */
 import { api, isMobileUnconfigured, isLoopbackUrl } from './api.js?v=84';
 import { formatApiError, getUiLang } from './i18n.js?v=84';
-import { esc, toast, openModal, openPopover, enhanceSelects, pushOverlayLayer, composeControllerMethods } from './ui.js?v=84';
+import { esc, toast, openModal, openPopover, enhanceSelects, pushOverlayLayer, composeControllerMethods, animatePanelToggle } from './ui.js?v=84';
+import { isReducedMotion, scaledMs } from './motion.js?v=84';
 import { DIRECT_PROVIDER_PRESETS, findDirectProviderPreset, listDirectModels, listDirectProviders, getDirectProvider, saveDirectProvider, deleteDirectProvider, makeProviderModelEntryId, inferModelContextWindow, fetchProviderAvailableModels, getActiveDirectModel, setActiveDirectModelId, testDirectModelConnection } from './mobile_direct_llm.js?v=84';
 import { syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
 
@@ -148,18 +149,15 @@ class _StudioModelsPanel {
    const provId = provObj?.id || (isCustomMode ? '' : curPreset.id);
    return `
     <div class="kw-llm-catalog-sec">
-     <div class="row-between" style="gap:8px;align-items:flex-start;margin-bottom:8px">
-      <div>
-       <div style="font-size:13.5px;font-weight:600;color:var(--ink)">${isMobView ? '可选模型列表' : '模型目录（共用当前 API 与密钥）'}</div>
-       <div class="tiny" style="margin-top:2px">${
-        catModels.length
-         ? `已登记 ${catModels.length} 个模型 · 可继续查找勾选或直接手动新增`
-         : isMobView
-           ? '还没选模型，点查找可用模型拉取最新列表，或者点下面手动添加'
-           : '还没选模型，点右侧 查找可用模型 实时拉取，或点下方 + 手动添加模型 直接输入'
-       }</div>
+     <div class="row-between" style="gap:8px;align-items:center;margin-bottom:8px">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+       <span style="font-size:13.5px;font-weight:600;color:var(--ink)">可用模型</span>
+       ${catModels.length ? `<span class="chip">${catModels.length} 个</span>` : ''}
       </div>
-      <button type="button" class="btn sm primary" id="btnFetchAvailModels">查找可用模型</button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+       <button type="button" class="btn sm ghost" id="btnManualAddCatalogModel">+ 手动添加</button>
+       <button type="button" class="btn sm" id="btnFetchAvailModels">拉取模型列表</button>
+      </div>
      </div>
 
      ${
@@ -174,9 +172,9 @@ class _StudioModelsPanel {
              <div style="min-width:0;flex:1">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
                <code class="mono kw-break-anywhere" style="font-size:12.5px;font-weight:600">${esc(m.id)}</code>
-               ${isDef ? `<span class="chip accent">${isMobView ? '手机默认' : '全局默认'}</span>` : ''}
+               ${isDef ? `<span class="chip accent">${isMobView ? '手机默认' : '默认'}</span>` : ''}
               </div>
-              <div class="tiny" style="margin-top:2px">上下文长度 ${ctxK}K Tokens</div>
+              <div class="tiny" style="margin-top:2px">上下文 ${ctxK}K</div>
              </div>
              <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
               ${!isDef ? `<button type="button" class="btn sm ghost" data-cat-default="${esc(m.id)}" title="设为新对话默认模型">设为默认</button>` : ''}
@@ -188,28 +186,21 @@ class _StudioModelsPanel {
            })
            .join('')}
          </div>`
-       : `<div class="kw-llm-catalog-empty">${
-          isMobView
-           ? '这里不写死过时的模型名；先贴好密钥点获取可用模型就能拉取最新列表，也可以点下面手动添加模型 ID。'
-           : '这里不写死过时的默认模型；先贴好密钥点获取可用模型就能拉取实时列表，也可以点下方手动添加模型 ID。'
-         }</div>`
+       : `<div class="kw-llm-catalog-empty">填好密钥后点“拉取模型列表”，或点“+ 手动添加”输入模型 ID。</div>`
      }
 
-     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px">
-      <button type="button" class="btn sm" id="btnManualAddCatalogModel">+ 手动添加模型</button>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-       <button type="button" class="btn sm" id="btnTestCurrentProvider">${isMobView ? '测一下连通' : '测试连接'}</button>
-       <button type="button" class="btn sm primary" id="btnSaveProviderConfig">${isMobView ? '存到手机里' : isCustomMode ? '保存自定义提供商' : '保存提供商配置'}</button>
-      </div>
-     </div>
      <div id="manualAddInlineBox" class="card" style="display:none;margin-top:8px;padding:10px;background:var(--bg-subtle);border-color:var(--accent)">
-      <div class="tiny" style="margin-bottom:5px;font-weight:600">手动输入模型 ID（支持控制台精确标识或接入点 ID）</div>
+      <div class="tiny" style="margin-bottom:5px;font-weight:600">输入模型 ID</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
-       <input class="input mono" id="manualCatMid" style="flex:1 1 160px;min-width:0" placeholder="输入模型 ID">
+       <input class="input mono" id="manualCatMid" style="flex:1 1 160px;min-width:0" placeholder="如 gpt-4o / qwen-plus / deepseek-chat">
        <input class="input mono" type="number" id="manualCatCtx" value="128000" step="1000" min="4096" style="width:96px" title="上下文上限 Tokens">
        <button type="button" class="btn sm primary" id="btnConfirmManualCat">加入</button>
        <button type="button" class="btn sm ghost" id="btnCancelManualCat">取消</button>
       </div>
+     </div>
+     <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:12px">
+      <button type="button" class="btn sm" id="btnTestCurrentProvider">${isMobView ? '测试连通' : '测试连接'}</button>
+      <button type="button" class="btn sm primary" id="btnSaveProviderConfig">${isMobView ? '保存配置' : isCustomMode ? '保存接口' : '保存配置'}</button>
      </div>
      <div id="dmLiveTestOut" class="tiny" style="display:none;margin-top:8px;padding:8px 10px;border-radius:9px;background:var(--bg-subtle)"></div>
     </div>
@@ -401,7 +392,7 @@ class _StudioModelsPanel {
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:10px;min-width:0">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;max-width:100%">
-     <b style="font-size:15.5px">${isMobView ? '手机模型设置' : '模型服务、验活与预算双轨'}</b>
+     <b style="font-size:15.5px">${isMobView ? '手机模型设置' : '模型服务'}</b>
      ${
       effectiveDefaultInfo
        ? `<span class="chip ${effectiveDefaultInfo.cls} kw-def-model-chip" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(effectiveDefaultInfo.label)}">${esc(effectiveDefaultInfo.label)}</span>`
@@ -409,9 +400,9 @@ class _StudioModelsPanel {
      }
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-     ${!isMobileUnconfigured() ? `<button type="button" class="btn sm" id="btnHealthCheckAllModels" title="并发探测全部已配置云端账号，精准识别 401/403 失效密钥（默认不唤醒本地模型服务）">一键验活全部账号</button>` : ''}
+     ${!isMobileUnconfigured() ? `<button type="button" class="btn sm" id="btnHealthCheckAllModels" title="并发检测全部云端账号连通性与密钥状态">一键检测连通</button>` : ''}
      <button type="button" class="btn sm" id="btnOpenCustomApiModal">自定义接口${customProviders.length ? ` (${customProviders.length})` : ''}</button>
-     <button type="button" class="btn sm primary" id="btnOpenThirdPartyModal">+ 接入主流平台</button>
+     <button type="button" class="btn sm ${isDemoModeModels ? '' : 'primary'}" id="btnOpenThirdPartyModal">+ 接入平台</button>
     </div>
    </div>
 
@@ -419,10 +410,10 @@ class _StudioModelsPanel {
     isDemoModeModels
      ? `<div class="card" id="kwModelsDemoBanner" style="margin-bottom:12px;padding:12px 14px;border-color:var(--warn);background:color-mix(in srgb, var(--warn) 8%, var(--bg-elev));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
          <div style="min-width:0;flex:1 1 240px">
-          <div style="font-size:13.5px;font-weight:600;color:var(--ink)">当前处于离线演示模式（未配置云端 API 密钥，可无报错体验）</div>
-          <div class="tiny" style="margin-top:3px">推荐先接入阿里云百炼 Token Plan、千问、智谱 Coding Plan 等包月套餐，或 DeepSeek、OpenAI、Claude 按量接口。</div>
+          <div style="font-size:13.5px;font-weight:600;color:var(--ink)">当前为离线演示模式</div>
+          <div class="tiny" style="margin-top:2px">填入任意云端模型密钥或包月套餐，即可开启真实对话与智能整理。</div>
          </div>
-         <button type="button" class="btn sm primary" id="btnDemoBannerConnect">+ 立即接入云端或套餐</button>
+         <button type="button" class="btn sm primary" id="btnDemoBannerConnect">+ 立即接入</button>
         </div>`
      : ''
    }
@@ -475,18 +466,18 @@ class _StudioModelsPanel {
 
    ${
     !isMobileUnconfigured()
-     ? `<div class="card" id="kwModelPrivacyCard" style="margin-bottom:12px;padding:10px 14px;display:grid;gap:8px">
+     ? `<div class="card" id="kwModelPrivacyCard" style="margin-bottom:12px;padding:11px 14px;display:grid;gap:8px">
          <div class="row-between" style="gap:8px;flex-wrap:wrap">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
            <span class="chip ${keyStorageMeta.cls}" id="kwKeyStorageBadge" title="${esc(keyStorageMeta.desc)}">${esc(keyStorageMeta.label)}</span>
-           ${airgappedOffline ? `<span class="chip warn" id="kwAirgappedModelBadge">纯断网模式已开启 · 云端模型与外部发现已阻断</span>` : ''}
+           ${airgappedOffline ? `<span class="chip warn" id="kwAirgappedModelBadge">纯断网保护中 · 云端模型已拦截</span>` : ''}
           </div>
-          <span class="tiny">${esc(keyStorageMeta.desc)}</span>
+          <span class="tiny" style="color:var(--ink-3)">密钥仅保存在本机，绝不随同步上传</span>
          </div>
-         <div class="row-between" style="gap:10px;padding-top:6px;border-top:1px solid var(--line)">
+         <div class="row-between" style="gap:10px;padding-top:8px;border-top:1px solid var(--line)">
           <div style="min-width:0;flex:1">
-           <div style="font-size:13px;font-weight:600;color:var(--ink)">允许连接本机或局域网本地模型服务</div>
-           <div class="tiny" style="margin-top:2px">默认拦截未授权的本机与局域网模型端口（兼容 Ollama / LM Studio / llama.cpp / vLLM / SGLang 及自定义 OpenAI 兼容服务）；且<strong>后台任务不调用本地模型</strong>始终生效——未主动将任务路由到本地模型时，后台记忆、知识库、标题与推荐绝不私自唤醒任何本地推理服务。</div>
+           <div style="font-size:13px;font-weight:600;color:var(--ink)">允许连接本机或局域网本地模型</div>
+           <div class="tiny" style="margin-top:2px">兼容 Ollama / LM Studio 等本地服务；后台任务默认不唤醒本地模型。</div>
           </div>
           <label class="switch" title="允许本机与局域网模型服务访问">
            <input type="checkbox" id="chkAllowLanOllama" ${allowLanOllama ? 'checked' : ''}>
@@ -498,23 +489,23 @@ class _StudioModelsPanel {
         <div class="card" id="kwDualTrackBudgetCard" style="margin-bottom:12px;padding:13px 15px;display:grid;gap:12px">
          <div class="row-between" style="flex-wrap:wrap;gap:8px">
           <div>
-           <b style="font-size:14px">每日预算上限与可编辑参考价目表</b>
-           <div class="tiny" style="margin-top:2px">逻辑日 <b>${esc(budgetSt.logical_date || '')}</b> · 遵循全局切日时间 <b>${String(Number(budgetSt.rollover_hour ?? 0)).padStart(2, '0')}:00</b> 自动清零重算</div>
+           <b style="font-size:14px">每日配额与预算上限</b>
+           <div class="tiny" style="margin-top:2px">今日 <b class="mono">${esc(budgetSt.logical_date || '')}</b> · 每日 <b class="mono">${String(Number(budgetSt.rollover_hour ?? 0)).padStart(2, '0')}:00</b> 自动清零</div>
           </div>
-          <span class="chip ok" id="kwBgLocalLockChip">后台不调用本地模型：已开启</span>
+          <span class="chip ok" id="kwBgLocalLockChip">后台不唤醒本地模型</span>
          </div>
 
          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(250px, 1fr));gap:12px">
           <div id="kwBudgetTrackSub" style="padding:11px 12px;border-radius:11px;background:var(--bg-subtle);border:1px solid ${subSt.exceeded ? 'var(--err)' : 'var(--line)'};display:grid;gap:8px">
            <div class="row-between" style="gap:6px;flex-wrap:wrap">
-            <b style="font-size:13px">包月、套餐与免费配额轨</b>
-            <span class="chip ${subSt.exceeded ? 'warn' : 'ok'}" id="kwSubBudgetBadge">${subSt.exceeded ? '已达配额上限（已暂停）' : '配额正常'}</span>
+            <b style="font-size:13px">套餐与免费额度</b>
+            <span class="chip ${subSt.exceeded ? 'warn' : 'ok'}" id="kwSubBudgetBadge">${subSt.exceeded ? '已达上限' : '配额正常'}</span>
            </div>
-           <div class="tiny">面向 Token Plan、Coding Plan 与免费模型，仅统计次数与 Token 进度，不展示虚构美元账单。</div>
+           <div class="tiny">按调用次数与字数统计包月套餐或免费模型额度。</div>
            <div>
             <div class="row-between tiny">
-             <span>今日调用次数</span>
-             <span class="mono"><b>${Number(subSt.calls || 0)}</b>${subSt.call_limit > 0 ? ` / ${subSt.call_limit} 次 (${subCallPct}%)` : ' 次（不限）'}</span>
+             <span>今日调用</span>
+             <span class="mono"><b>${Number(subSt.calls || 0)}</b>${subSt.call_limit > 0 ? ` / ${subSt.call_limit} 次 (${subCallPct}%)` : ' 次 · 不限'}</span>
             </div>
             <div style="height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:4px">
              <div style="height:100%;width:${subCallPct}%;background:${subSt.calls_exceeded ? 'var(--err)' : 'var(--accent)'};transition:width .25s ease"></div>
@@ -522,8 +513,8 @@ class _StudioModelsPanel {
            </div>
            <div>
             <div class="row-between tiny">
-             <span>今日 Token 额度</span>
-             <span class="mono"><b>${Number(subSt.tokens || 0).toLocaleString()}</b>${subSt.token_limit > 0 ? ` / ${Number(subSt.token_limit).toLocaleString()} (${subTokPct}%)` : ' Tokens（不限）'}</span>
+             <span>今日 Token</span>
+             <span class="mono"><b>${Number(subSt.tokens || 0).toLocaleString()}</b>${subSt.token_limit > 0 ? ` / ${Number(subSt.token_limit).toLocaleString()} (${subTokPct}%)` : ' · 不限'}</span>
             </div>
             <div style="height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:4px">
              <div style="height:100%;width:${subTokPct}%;background:${subSt.tokens_exceeded ? 'var(--err)' : 'var(--ok)'};transition:width .25s ease"></div>
@@ -531,11 +522,11 @@ class _StudioModelsPanel {
            </div>
            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:2px;align-items:end">
             <label class="tiny" style="display:grid;gap:3px">
-             <span>每日次数上限 (0=不限)</span>
+             <span>每日次数上限 (0 不限)</span>
              <input class="input mono" type="number" min="0" step="1" id="budSubCallLimit" value="${Number(budgetCfg.subscription_daily_call_limit || 0)}">
             </label>
             <label class="tiny" style="display:grid;gap:3px">
-             <span>每日 Token 上限 (0=不限)</span>
+             <span>每日 Token 上限 (0 不限)</span>
              <input class="input mono" type="number" min="0" step="1000" id="budSubTokenLimit" value="${Number(budgetCfg.subscription_daily_token_limit || 0)}">
             </label>
            </div>
@@ -543,45 +534,48 @@ class _StudioModelsPanel {
 
           <div id="kwBudgetTrackPayg" style="padding:11px 12px;border-radius:11px;background:var(--bg-subtle);border:1px solid ${paygSt.exceeded ? 'var(--err)' : 'var(--line)'};display:grid;gap:8px">
            <div class="row-between" style="gap:6px;flex-wrap:wrap">
-            <b style="font-size:13px">按量计费参考预算轨 (USD)</b>
-            <span class="chip ${paygSt.exceeded ? 'warn' : 'ok'}" id="kwPaygBudgetBadge">${paygSt.exceeded ? '已达今日金额上限（已暂停）' : '预算正常'}</span>
+            <b style="font-size:13px">按量费用参考 (USD)</b>
+            <span class="chip ${paygSt.exceeded ? 'warn' : 'ok'}" id="kwPaygBudgetBadge">${paygSt.exceeded ? '已达上限' : '预算正常'}</span>
            </div>
-           <div class="tiny">按下方可编辑参考单价汇总主对话与后台辅助任务（摘要、记忆、嵌入与重排）。</div>
+           <div class="tiny">按单价估算当日主对话与后台辅助开销，超额自动提醒。</div>
            <div>
             <div class="row-between tiny">
-             <span>今日参考估算</span>
-             <span class="mono"><b>$${Number(paygSt.cost || 0).toFixed(4)}</b>${paygSt.usd_limit > 0 ? ` / $${Number(paygSt.usd_limit).toFixed(2)} USD (${paygUsdPct}%)` : ' USD（不限）'}</span>
+             <span>今日估算</span>
+             <span class="mono"><b>$${Number(paygSt.cost || 0).toFixed(4)}</b>${paygSt.usd_limit > 0 ? ` / $${Number(paygSt.usd_limit).toFixed(2)} (${paygUsdPct}%)` : ' · 不限'}</span>
             </div>
             <div style="height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:4px">
              <div style="height:100%;width:${paygUsdPct}%;background:${paygSt.exceeded ? 'var(--err)' : 'var(--accent)'};transition:width .25s ease"></div>
             </div>
            </div>
-           <div class="tiny mono" style="line-height:1.55;color:var(--ink-2)">
-            对话 $${Number(paygBk.chat?.cost || 0).toFixed(4)} · 摘要 $${Number(paygBk.summarize?.cost || 0).toFixed(4)} · 记忆 $${Number(paygBk.memory?.cost || 0).toFixed(4)} · 嵌入 $${Number(paygBk.embed?.cost || 0).toFixed(4)} · 重排 $${Number(paygBk.rerank?.cost || 0).toFixed(4)}${Number(paygBk.other?.cost || 0) > 0 ? ` · 其他 $${Number(paygBk.other.cost).toFixed(4)}` : ''}
+           <div class="tiny mono" style="line-height:1.5;color:var(--ink-3)">
+            对话 $${Number(paygBk.chat?.cost || 0).toFixed(4)} · 摘要 $${Number(paygBk.summarize?.cost || 0).toFixed(4)} · 记忆 $${Number(paygBk.memory?.cost || 0).toFixed(4)}
            </div>
            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:2px;align-items:end">
             <label class="tiny" style="display:grid;gap:3px">
-             <span>每日红线 USD (0=不限)</span>
+             <span>每日金额上限 USD</span>
              <input class="input mono" type="number" min="0" step="0.05" id="budPaygUsdLimit" value="${Number(budgetCfg.payg_daily_usd_limit || 0)}">
             </label>
             <label class="tiny" style="display:grid;gap:3px">
-             <span>后台调用上限 (0=不限)</span>
+             <span>后台次数上限 (0 不限)</span>
              <input class="input mono" type="number" min="0" step="1" id="budAuxCallLimit" value="${Number(budgetCfg.aux_daily_call_limit || 0)}">
             </label>
            </div>
           </div>
          </div>
 
-         <details id="kwRefPriceDetails" style="border-top:1px solid var(--line);padding-top:8px">
-          <summary class="tiny" style="cursor:pointer;font-weight:600;color:var(--ink)">可编辑参考价目表（USD / 1M Tokens · 点击展开自定义按量模型单价）</summary>
-          <div id="kwRefPriceTableWrap" data-edge-fade="x" style="margin-top:8px;display:grid;gap:6px;overflow-x:auto">
+         <details class="kw-set-fold" id="kwRefPriceDetails">
+          <summary style="padding:8px 2px">
+           <span style="color:var(--ink-2);font-weight:500">自定义按量参考单价表</span>
+           <span class="tiny" style="margin-left:auto">USD / 百万 Token</span>
+          </summary>
+          <div class="kw-set-fold-body" id="kwRefPriceTableWrap" data-edge-fade="x" style="padding:8px 0 4px;background:transparent;display:grid;gap:6px;overflow-x:auto">
            <table class="kw-table" style="font-size:12px">
             <thead>
              <tr>
-              <th>模型标识 / 规则</th>
+              <th>模型标识</th>
               <th align="right">输入 $/1M</th>
               <th align="right">输出 $/1M</th>
-              <th align="right">嵌入/重排 $/1M</th>
+              <th align="right">辅助 $/1M</th>
              </tr>
             </thead>
             <tbody>
@@ -598,7 +592,7 @@ class _StudioModelsPanel {
             </tbody>
            </table>
            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            <input class="input mono" id="ptNewKey" placeholder="新增模型标识（如 my-model）" style="flex:1 1 160px;height:30px">
+            <input class="input mono" id="ptNewKey" placeholder="新增模型 ID（如 my-model）" style="flex:1 1 160px;height:30px">
             <input class="input mono" id="ptNewIn" type="number" min="0" step="0.01" placeholder="输入 $/1M" style="width:94px;height:30px">
             <input class="input mono" id="ptNewOut" type="number" min="0" step="0.01" placeholder="输出 $/1M" style="width:94px;height:30px">
            </div>
@@ -609,9 +603,9 @@ class _StudioModelsPanel {
           <label class="switch" style="font-size:12.5px">
            <input type="checkbox" id="budAuxPaid" ${budgetCfg.aux_use_paid_model !== false ? 'checked' : ''}>
            <span class="track"></span>
-           <span>允许后台辅助任务（自动命名 / 摘要 / 概念抽取）在预算内沿用云端主模型</span>
+           <span>允许摘要与记忆提炼沿用当前付费模型</span>
           </label>
-          <button type="button" class="btn sm primary" id="btnSaveDualBudget">保存双轨预算与参考单价</button>
+          <button type="button" class="btn sm" id="btnSaveDualBudget">保存预算设置</button>
          </div>
         </div>`
      : ''
@@ -676,13 +670,13 @@ class _StudioModelsPanel {
 
    ${
     !isMobileUnconfigured()
-     ? `<details class="card" id="serverModelsDetails" style="padding:12px 14px;min-width:0;overflow:hidden" ${this._serverModelsOpen ? 'open' : ''}>
-         <summary style="cursor:pointer;font-weight:600;font-size:13.5px">${
+     ? `<details class="card kw-set-fold" id="serverModelsDetails" style="padding:0;min-width:0;overflow:hidden" ${this._serverModelsOpen ? 'open' : ''}>
+         <summary style="padding:12px 14px;cursor:pointer;font-weight:600;font-size:13.5px;color:var(--ink)">${
           isMobView
-           ? `已连电脑端模型（${allServerGroups.length} 组 · ${models.length} 个 · ${usableActiveDirect ? '补充与兜底可用' : '当前自动兜底中'}）`
-           : `服务端模型与路由（${allServerGroups.length} 组 · 共 ${models.length} 个）`
+           ? `已连电脑端模型（${allServerGroups.length} 组 · ${models.length} 个）`
+           : `服务端模型与路由（${allServerGroups.length} 组 · ${models.length} 个）`
          }</summary>
-         <div style="margin-top:12px;display:grid;gap:12px;min-width:0">
+         <div class="kw-set-fold-body" style="padding:12px 14px 14px;border-top:1px solid var(--line);display:grid;gap:12px;min-width:0;background:transparent">
           <div class="row-between" style="flex-wrap:wrap;gap:8px;min-width:0">
            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;max-width:100%">
             <span class="tiny kw-break-anywhere">${isMobView ? '电脑端默认模型' : '默认主力'}：<b>${esc(models.find((x) => x.id === routes.chat)?.name || routes.chat || '未设置')}</b></span>
@@ -799,9 +793,10 @@ class _StudioModelsPanel {
           </div>
           ${
            Object.keys(tasks).length
-            ? `<details id="kwTaskRoutesDetails" style="border-top:1px solid var(--line);padding-top:10px">
-                <summary class="tiny" style="cursor:pointer;font-weight:600;color:var(--ink)">按任务模型路由分工（未显式选中本地模型时，后台任务绝不唤醒本地推理端口）</summary>
-                <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(230px, 1fr));gap:8px;margin-top:10px">
+            ? `<details class="kw-set-fold" id="kwTaskRoutesDetails" style="margin-top:4px">
+                <summary style="padding:10px 2px;font-size:13px;font-weight:600;color:var(--ink)">按任务模型路由分工</summary>
+                <div class="kw-set-fold-body" style="padding:8px 0 4px;background:transparent">
+                <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(230px, 1fr));gap:8px">
                  ${Object.entries(tasks)
                   .map(([tk, desc]) => {
                    const curMid = routes[tk] || 'mock';
@@ -816,6 +811,7 @@ class _StudioModelsPanel {
                 </div>
                 <div style="margin-top:10px;display:flex;justify-content:flex-end">
                  <button type="button" class="btn sm primary" id="btnSaveRoutes">保存任务路由分工</button>
+                </div>
                 </div>
                </details>`
             : ''
@@ -1695,10 +1691,19 @@ class _StudioModelsPanel {
    document.body.appendChild(ov);
 
    let popPickerLayer = null;
+   let pickerClosing = false;
    const closePicker = () => {
-    ov.remove();
+    if (pickerClosing) return;
+    pickerClosing = true;
     popPickerLayer?.();
     popPickerLayer = null;
+    if (isReducedMotion()) {
+     ov.remove();
+     return;
+    }
+    ov.classList.add('is-closing');
+    const isMobPicker = (window.innerWidth || 1280) <= 860;
+    window.setTimeout(() => ov.remove(), scaledMs(isMobPicker ? 250 : 175));
    };
    const sheetEl = ov.querySelector('.kw-model-picker-sheet');
    if (sheetEl) sheetEl.setAttribute('tabindex', '-1');
@@ -2011,20 +2016,12 @@ class _StudioModelsPanel {
         .join('');
 
       const topSwitcherHTML = `
-       <div class="kw-prov-mode-switcher" id="kwProvModeSwitcher" role="tablist" aria-label="选择供应商或自定义接口">
-        <button type="button" role="tab" aria-selected="${curMode === 'third_party'}" class="kw-prov-mode-btn ${curMode === 'third_party' ? 'is-active' : ''}" data-switch-prov-mode="third_party">
-         <div class="row-between" style="width:100%;gap:6px">
-          <b>${isMobView ? '常见大模型平台' : '第三方模型提供商'}</b>
-          <span class="chip ${curMode === 'third_party' ? 'accent' : ''}">${DIRECT_PROVIDER_PRESETS.length} 家可选</span>
-         </div>
-         <div class="tiny" style="margin-top:2px;text-align:left">千问 / 百炼 / DeepSeek / OpenAI / Claude / Gemini / 本地模型服务</div>
+       <div class="seg kw-prov-mode-seg" id="kwProvModeSwitcher" role="tablist" aria-label="选择供应商或自定义接口" style="width:100%;margin-bottom:14px">
+        <button type="button" role="tab" aria-selected="${curMode === 'third_party'}" class="${curMode === 'third_party' ? 'on' : ''}" data-switch-prov-mode="third_party" style="flex:1">
+         <span>${isMobView ? '主流平台' : '主流模型平台'}</span>
         </button>
-        <button type="button" role="tab" aria-selected="${curMode === 'custom'}" class="kw-prov-mode-btn ${curMode === 'custom' ? 'is-active' : ''}" data-switch-prov-mode="custom">
-         <div class="row-between" style="width:100%;gap:6px">
-          <b>${isMobView ? '自定义模型接口' : '自定义模型 API'}</b>
-          <span class="chip ${curMode === 'custom' ? 'accent' : ''}">${mCustomProvs.length ? `已配 ${mCustomProvs.length} 个` : '兼容接口'}</span>
-         </div>
-         <div class="tiny" style="margin-top:2px;text-align:left">自部署网关、中转站或兼容 OpenAI / Anthropic / Gemini 协议</div>
+        <button type="button" role="tab" aria-selected="${curMode === 'custom'}" class="${curMode === 'custom' ? 'on' : ''}" data-switch-prov-mode="custom" style="flex:1">
+         <span>自定义接口${mCustomProvs.length ? ` (${mCustomProvs.length})` : ''}</span>
         </button>
        </div>
       `;
@@ -2121,61 +2118,60 @@ class _StudioModelsPanel {
             <div class="divider"></div>
             ${renderCatalogSection(mSavedThird || { id: mPreset.id, models: [] }, false)}
            </div>`
-        : `<div class="kw-llm-panel">
-            <div class="tiny" style="line-height:1.55">
-             连接中转站、自部署网关或其他兼容 OpenAI / Anthropic / Gemini 协议的接口。同一 API 下可连续查找勾选或手动增加任意多个模型。
-            </div>
+        : `<div class="kw-llm-panel studio-tab-stage">
             ${
              mCustomProvs.length
               ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-                  <span class="tiny">已配接口：</span>
                   ${mCustomProvs.map((cp) => `<button type="button" class="btn sm ${cp.id === selCustomId ? 'primary' : 'ghost'}" data-pick-custom="${esc(cp.id)}">${esc(cp.name)} (${(cp.models || []).length})</button>`).join('')}
-                  <button type="button" class="btn sm ${selCustomId === '__new__' ? 'primary' : ''}" data-pick-custom="__new__">+ 新建接口</button>
-                  ${rawSavedCustom ? `<button type="button" class="btn sm ghost danger" id="btnDelCustomProv" style="margin-left:auto">删除此接口</button>` : ''}
+                  <button type="button" class="btn sm ${selCustomId === '__new__' ? 'primary' : ''}" data-pick-custom="__new__">+ 新建</button>
+                  ${rawSavedCustom ? `<button type="button" class="btn sm ghost danger" id="btnDelCustomProv" style="margin-left:auto">删除</button>` : ''}
                  </div>`
               : ''
             }
             <div class="grid-2" style="gap:10px">
              <div class="kw-llm-field">
-              <label class="kw-llm-lbl" for="cpDisplayName">显示名称</label>
-              <input class="input" id="cpDisplayName" value="${esc(preCustomName)}" placeholder="例如：我的聚合中转站">
+              <label class="kw-llm-lbl" for="cpDisplayName">接口名称</label>
+              <input class="input" id="cpDisplayName" value="${esc(preCustomName)}" placeholder="如：自建网关 / 中转站">
              </div>
              <div class="kw-llm-field">
-              <label class="kw-llm-lbl" for="cpProvId">接口标识 ID（选填，自动生成）</label>
-              <input class="input mono" id="cpProvId" value="${esc(preCustomId)}" ${rawSavedCustom ? 'readonly' : ''} placeholder="留空将按接口域名自动生成">
-             </div>
-            </div>
-            <div class="kw-llm-field">
-             <label class="kw-llm-lbl" for="cpBaseUrl">API 地址（接口地址，勿当网页打开）</label>
-             <input class="input mono" id="cpBaseUrl" value="${esc(preCustomBase)}" placeholder="https://gateway.example.com/v1">
-            </div>
-            <div class="grid-2" style="gap:10px">
-             <div class="kw-llm-field">
-              <label class="kw-llm-lbl" for="cpProtocol">API 协议</label>
+              <label class="kw-llm-lbl" for="cpProtocol">接口协议</label>
               <select class="input" id="cpProtocol">
-               <option value="openai" ${preCustomProto === 'openai' ? 'selected' : ''}>OpenAI Chat Completions</option>
-               <option value="anthropic" ${preCustomProto === 'anthropic' ? 'selected' : ''}>Anthropic Messages</option>
+               <option value="openai" ${preCustomProto === 'openai' ? 'selected' : ''}>OpenAI 兼容</option>
+               <option value="anthropic" ${preCustomProto === 'anthropic' ? 'selected' : ''}>Anthropic Claude</option>
                <option value="gemini" ${preCustomProto === 'gemini' ? 'selected' : ''}>Google Gemini</option>
               </select>
              </div>
-             <div class="kw-llm-field">
-              <div class="row-between" style="margin-bottom:4px">
-               <label class="kw-llm-lbl" for="cpApiKey" style="margin:0">API 密钥</label>
-               ${mSavedCustom?.has_key ? `<span class="chip ok">已保存</span>` : ''}
-              </div>
-              <div style="display:flex;gap:6px">
-               <input class="input mono" type="password" id="cpApiKey" style="flex:1" autocomplete="off" placeholder="${mSavedCustom?.has_key ? '已加密保存（留空自动复用）' : '粘贴 API 密钥'}">
-               <button type="button" class="btn ghost" id="btnCpToggleKey" style="padding:0 10px">显/隐</button>
-              </div>
-             </div>
+            </div>
+            <div class="kw-llm-field">
+             <label class="kw-llm-lbl" for="cpBaseUrl">API 地址</label>
+             <input class="input mono" id="cpBaseUrl" value="${esc(preCustomBase)}" placeholder="https://gateway.example.com/v1">
             </div>
             <div class="kw-llm-field">
              <div class="row-between" style="margin-bottom:4px">
-              <label class="kw-llm-lbl" for="cpConsoleUrl" style="margin:0">官网 / 控制台链接（可选）</label>
-              ${safeHttpUrl(rawSavedCustom?.consoleUrl) ? `<a class="btn sm ghost kw-ext-link" href="${esc(rawSavedCustom.consoleUrl)}" target="_blank" rel="noopener noreferrer">访问官网 ↗</a>` : ''}
+              <label class="kw-llm-lbl" for="cpApiKey" style="margin:0">API 密钥</label>
+              ${mSavedCustom?.has_key ? `<span class="chip ok">已保存</span>` : ''}
              </div>
-             <input class="input mono" id="cpConsoleUrl" value="${esc(rawSavedCustom?.consoleUrl || '')}" placeholder="https://console.example.com/api-keys">
+             <div style="display:flex;gap:6px">
+              <input class="input mono" type="password" id="cpApiKey" style="flex:1" autocomplete="off" placeholder="${mSavedCustom?.has_key ? '留空自动复用已存密钥' : '粘贴 API 密钥'}">
+              <button type="button" class="btn ghost" id="btnCpToggleKey" style="padding:0 10px">显/隐</button>
+             </div>
             </div>
+            <details class="kw-set-fold" style="border:1px solid var(--line);border-radius:10px;overflow:hidden">
+             <summary style="padding:9px 12px;font-size:12.5px">高级选项（选填）</summary>
+             <div class="kw-set-fold-body" style="padding:10px 12px;display:grid;gap:10px">
+              <div class="kw-llm-field">
+               <label class="kw-llm-lbl" for="cpProvId">接口标识 ID（留空自动生成）</label>
+               <input class="input mono" id="cpProvId" value="${esc(preCustomId)}" ${rawSavedCustom ? 'readonly' : ''} placeholder="自动生成">
+              </div>
+              <div class="kw-llm-field">
+               <div class="row-between" style="margin-bottom:4px">
+                <label class="kw-llm-lbl" for="cpConsoleUrl" style="margin:0">控制台链接</label>
+                ${safeHttpUrl(rawSavedCustom?.consoleUrl) ? `<a class="btn sm ghost kw-ext-link" href="${esc(rawSavedCustom.consoleUrl)}" target="_blank" rel="noopener noreferrer">访问 ↗</a>` : ''}
+               </div>
+               <input class="input mono" id="cpConsoleUrl" value="${esc(rawSavedCustom?.consoleUrl || '')}" placeholder="https://console.example.com">
+              </div>
+             </div>
+            </details>
             <div class="divider"></div>
             ${renderCatalogSection(mSavedCustom || { id: '', models: [] }, true)}
            </div>`);
@@ -2293,14 +2289,14 @@ class _StudioModelsPanel {
       const showManualInline = () => {
        const mBox = host.querySelector('#manualAddInlineBox');
        if (mBox) {
-        mBox.style.display = 'block';
+        animatePanelToggle(mBox, true);
         host.querySelector('#manualCatMid')?.focus();
        }
       };
       host.querySelector('#btnManualAddCatalogModel')?.addEventListener('click', showManualInline);
       host.querySelector('#btnCancelManualCat')?.addEventListener('click', () => {
        const mBox = host.querySelector('#manualAddInlineBox');
-       if (mBox) mBox.style.display = 'none';
+       if (mBox) animatePanelToggle(mBox, false);
       });
       host.querySelector('#manualCatMid')?.addEventListener('input', (e) => {
        const ctxInp = host.querySelector('#manualCatCtx');
@@ -2612,8 +2608,8 @@ class _StudioModelsPanel {
     const gKey = btn.dataset.grpQuickToggle;
     const qBox = Array.from(box.querySelectorAll('[data-grp-quick-box]')).find((el) => el.dataset.grpQuickBox === gKey);
     if (!qBox) return;
-    const willOpen = qBox.style.display === 'none';
-    qBox.style.display = willOpen ? 'block' : 'none';
+    const willOpen = qBox.classList.contains('hidden') || getComputedStyle(qBox).display === 'none';
+    animatePanelToggle(qBox, willOpen);
     if (willOpen) qBox.querySelector('[data-grp-q-mid]')?.focus();
    };
   });
@@ -2622,7 +2618,7 @@ class _StudioModelsPanel {
    btn.onclick = () => {
     const gKey = btn.dataset.grpQCancel;
     const qBox = Array.from(box.querySelectorAll('[data-grp-quick-box]')).find((el) => el.dataset.grpQuickBox === gKey);
-    if (qBox) qBox.style.display = 'none';
+    if (qBox) animatePanelToggle(qBox, false);
    };
   });
 
@@ -2745,7 +2741,7 @@ class _StudioModelsPanel {
       onJumpManual: () => {
        const qBox = Array.from(box.querySelectorAll('[data-grp-quick-box]')).find((el) => el.dataset.grpQuickBox === grp.key);
        if (qBox) {
-        qBox.style.display = 'block';
+        animatePanelToggle(qBox, true);
         qBox.querySelector('[data-grp-q-mid]')?.focus();
        }
       },

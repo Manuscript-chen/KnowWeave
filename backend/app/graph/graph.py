@@ -790,6 +790,8 @@ def _analyze_concept_events(
     multi_active_verified = (
         quiz_pass_cnt >= 2
         or (quiz_pass_cnt >= 1 and card_recall_cnt >= 2)
+        or card_recall_cnt >= 3
+        or (dialogue_understood and (card_recall_cnt >= 1 or quiz_pass_cnt >= 1))
         or debt_cleared_cnt >= 1
     )
 
@@ -1997,13 +1999,16 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
             for h in (config.loads(r.get("headings"), []) or [])[:8]
             if isinstance(h, dict) and str(h.get("text") or "").strip()
         ]
+        fm_created = str(fm.get("created") or fm.get("created_at") or fm.get("date") or "").strip()
+        fm_updated = str(r.get("updated") or fm.get("updated") or fm.get("updated_at") or "").strip()
         item = {
             "path": rel,
             "title": str(r.get("title") or rel.rsplit("/", 1)[-1].removesuffix(".md")),
             "status": str(fm.get("status") or r.get("status") or "learning"),
             "mastery": float(r.get("mastery") or 0.0),
             "mtime": float(r.get("mtime") or 0.0),
-            "updated": str(r.get("updated") or ""),
+            "created": fm_created,
+            "updated": fm_updated,
             "fm_subject": str(fm.get("subject") or "").strip()[:60],
             "tags": raw_tags,
             "headings": raw_hs,
@@ -2015,13 +2020,20 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
             note_titles[t_low] = rel
 
     cn_by_cid: dict[str, list[dict]] = {}
-    for cn in db.q("SELECT concept_id, note_path, tag_name FROM concept_notes ORDER BY created DESC"):
+    earliest_cn_created_by_path_ci: dict[str, str] = {}
+    for cn in db.q("SELECT concept_id, note_path, tag_name, created FROM concept_notes ORDER BY created DESC"):
         p_raw = str(cn.get("note_path") or "").strip()
         if not p_raw or vault_store.is_isolated_path(p_raw):
             continue
-        nt_meta = note_by_path_ci.get(p_raw.casefold())
+        p_ci_cn = p_raw.casefold()
+        nt_meta = note_by_path_ci.get(p_ci_cn)
         if not nt_meta:
             continue
+        cn_ts = str(cn.get("created") or "").strip()
+        if cn_ts:
+            prev_ts = earliest_cn_created_by_path_ci.get(p_ci_cn)
+            if not prev_ts or cn_ts < prev_ts:
+                earliest_cn_created_by_path_ci[p_ci_cn] = cn_ts
         cid_s = str(cn["concept_id"])
         cn_by_cid.setdefault(cid_s, []).append({
             "path": nt_meta["path"],
@@ -2030,6 +2042,15 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
             "tag_name": cn.get("tag_name") or "",
             "tags": nt_meta["tags"],
         })
+    for p_ci_nt, nt_obj in note_by_path_ci.items():
+        cn_c = earliest_cn_created_by_path_ci.get(p_ci_nt) or ""
+        fm_c = str(nt_obj.get("created") or "").strip()
+        if cn_c and fm_c:
+            nt_obj["created"] = min(cn_c, fm_c)
+        elif cn_c:
+            nt_obj["created"] = cn_c
+        elif not fm_c:
+            nt_obj["created"] = nt_obj.get("updated") or ""
 
     lessons_by_tag_ci: dict[str, list[dict]] = {}
     for ml in db.q("SELECT id, title, tags_json, duration_sec, playback_sec, chapters_json, completed_chapters_json FROM media_lessons ORDER BY updated DESC"):
@@ -2058,8 +2079,9 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
                     if not any(x["id"] == l_item["id"] for x in arr):
                         arr.append(l_item)
 
-    nodes = list(data.get("nodes") or [])
-    links = list(data.get("links") or [])
+    nodes = [n for n in (data.get("nodes") or []) if str(n.get("name") or "").strip()]
+    valid_nids = {n["id"] for n in nodes}
+    links = [l for l in (data.get("links") or []) if l.get("src") in valid_nids and l.get("dst") in valid_nids]
     raw_concept_meta = {c["id"]: c for c in list_concepts()}
     attr_map = batch_mastery_attribution(nodes)
     path_to_node_ids: dict[str, list[str]] = {}
@@ -2272,19 +2294,19 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
         ]
         folder = nt["path"].rsplit("/", 1)[0] if "/" in nt["path"] else ""
         top_folder = nt["path"].split("/", 1)[0] if "/" in nt["path"] else ""
-        subj = nt["fm_subject"]
-        if not subj and bound_cids:
+        raw_subj = nt["fm_subject"]
+        if not raw_subj and bound_cids:
             for cid in bound_cids:
                 cs = concept_subject_by_id.get(cid)
                 if cs and cs not in _GRAPH_NON_SUBJECT_FOLDERS:
-                    subj = cs
+                    raw_subj = cs
                     break
-            if not subj:
-                subj = concept_subject_by_id.get(bound_cids[0], "")
-        if not subj and top_folder and top_folder not in _GRAPH_NON_SUBJECT_FOLDERS:
-            subj = top_folder
-        if not subj:
-            subj = "未分类"
+            if not raw_subj:
+                raw_subj = concept_subject_by_id.get(bound_cids[0], "")
+        if not raw_subj and top_folder and top_folder not in _GRAPH_NON_SUBJECT_FOLDERS:
+            raw_subj = top_folder
+        norm_subj = subjects.normalize_subject(raw_subj, nt["title"], note_path=nt["path"])
+        subj = norm_subj or raw_subj or "未分类"
         note_subject_by_path_ci[p_ci] = subj
         st = nt["status"] if nt["status"] in ("new", "learning", "review", "mastered") else "learning"
         m_val = float(nt["mastery"] or 0.0)
@@ -2297,6 +2319,7 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
             "status": st,
             "mastery": m_val,
             "mtime": nt["mtime"],
+            "created": nt.get("created") or nt.get("updated") or "",
             "updated": nt["updated"],
             "tags": nt["tags"],
             "headings": nt["headings"],
@@ -2362,13 +2385,16 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
             continue
         folder_hint = clean_t.rsplit("/", 1)[0].strip() if "/" in clean_t else ""
         top_hint = folder_hint.split("/", 1)[0] if folder_hint else ""
-        g_subj = (
+        raw_g_subj = (
             top_hint
             if (top_hint and top_hint not in _GRAPH_NON_SUBJECT_FOLDERS)
             else note_subject_by_path_ci.get(src_p, "未分类")
         )
+        g_subj = subjects.normalize_subject(raw_g_subj, disp_name) or raw_g_subj or "未分类"
         gid = ghost_node_id(disp_name)
         g_entry = unresolved_by_id.get(gid)
+        src_created = str(src_nt.get("created") or src_nt.get("updated") or "")
+        src_updated = str(src_nt.get("updated") or src_created)
         if g_entry is None:
             g_entry = {
                 "id": gid,
@@ -2379,6 +2405,8 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
                 "ref_count": 0,
                 "referenced_by": [],
                 "mtime": src_nt["mtime"],
+                "created": src_created,
+                "updated": src_updated,
             }
             unresolved_by_id[gid] = g_entry
         if src_nid not in g_entry["referenced_by"]:
@@ -2386,6 +2414,10 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
             g_entry["ref_count"] = len(g_entry["referenced_by"])
         if src_nt["mtime"] and (not g_entry["mtime"] or src_nt["mtime"] < g_entry["mtime"]):
             g_entry["mtime"] = src_nt["mtime"]
+        if src_created and (not g_entry.get("created") or src_created < str(g_entry["created"])):
+            g_entry["created"] = src_created
+        if src_updated and (not g_entry.get("updated") or src_updated > str(g_entry["updated"])):
+            g_entry["updated"] = src_updated
         pair = (src_nid, gid)
         if pair not in seen_note_pairs:
             seen_note_pairs.add(pair)
@@ -2470,19 +2502,29 @@ def confusable_pairs(limit: int = 6) -> dict:
 def export_graph(*, enriched: bool = False, include_untagged_notes: bool = False) -> dict:
     """导出整个知识网：默认返回经典 8 字段结构；enriched=True 返回完整富图谱视图（含多笔记/网课/双轨归因/双链与共现边）。"""
     nodes = []
+    valid_ids: set[str] = set()
     subj: dict[str, list[float]] = defaultdict(list)
     for c in list_concepts():
+        cname = str(c.get("name") or "").strip()
+        if not cname:
+            continue
         raw_s = c.get("subject")
         if c.get("kind") == "idea" and not raw_s:
             norm_s = None
         else:
-            norm_s = subjects.normalize_subject(raw_s, c.get("name") or "", note_path=str(c.get("note_path") or "")) or raw_s
+            norm_s = subjects.normalize_subject(raw_s, cname, note_path=str(c.get("note_path") or "")) or raw_s
         node = {k: c.get(k) for k in ("id", "name", "subject", "kind", "status", "mastery",
                                       "importance", "summary")}
+        node["name"] = cname
         node["subject"] = norm_s
         nodes.append(node)
+        valid_ids.add(str(c["id"]))
         subj[norm_s or "未分类"].append(c["mastery"])
-    links = [{k: l[k] for k in ("id", "src", "dst", "type", "confirmed", "reason")} for l in list_links()]
+    links = [
+        {k: l[k] for k in ("id", "src", "dst", "type", "confirmed", "reason")}
+        for l in list_links()
+        if str(l.get("src") or "") in valid_ids and str(l.get("dst") or "") in valid_ids
+    ]
     subjects_out = [{"name": s, "count": len(ms), "mastery": round(sum(ms) / len(ms), 3) if ms else 0.0}
                     for s, ms in sorted(subj.items(), key=lambda x: (-len(x[1]), x[0]))]
     data = {"nodes": nodes, "links": links, "subjects": subjects_out}

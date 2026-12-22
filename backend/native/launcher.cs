@@ -21,9 +21,9 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyCompany("KnowWeave")]
 [assembly: AssemblyProduct("知络 KnowWeave")]
 [assembly: AssemblyCopyright("Copyright © 2026 KnowWeave")]
-[assembly: AssemblyVersion("0.4.0.0")]
-[assembly: AssemblyFileVersion("0.4.0.0")]
-[assembly: AssemblyInformationalVersion("0.4.0")]
+[assembly: AssemblyVersion("0.4.1.0")]
+[assembly: AssemblyFileVersion("0.4.1.0")]
+[assembly: AssemblyInformationalVersion("0.4.1")]
 
 namespace KnowWeaveLauncher
 {

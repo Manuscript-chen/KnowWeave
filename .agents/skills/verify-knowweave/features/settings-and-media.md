@@ -21,7 +21,7 @@ The `设置` studio configures skins, light/dark theme, bilingual UI (`zh-CN` / 
 
 - Click `设置` (`#mainNav button[data-view="studio"]`) or user profile pill (`#btnUserPrefs`) in the desktop sidebar.
 - Use sidebar quick toggles `#btnThemeInvert` (light/dark) and `#btnSkinQuick` (skin popover).
-- Open `网课` directly from desktop `#mainNav button[data-view="media"]`, via the mobile floating dial (`#spiroCoreHit` → `[data-dial-id="nav_media"]`), `Ctrl+K` → `打开网课字幕与听记`, or `/?view=media`.
+- Open `网课` directly from desktop `#mainNav button[data-view="media"]`, mobile `.kw-mob-menu-btn` -> `#sidebar.mob-open #mainNav button[data-view="media"]`, `Ctrl+K` → `打开网课字幕与听记`, or `/?view=media`.
 
 ## Driving it with kw_verify
 
@@ -39,7 +39,8 @@ Preconditions:
 
 - `persistAppearancePatch` in `main.js` debounces `PUT /api/system/preferences` by `350ms`; reloading immediately after a skin/theme/language click can race the server write (though `localStorage` updates immediately). Wait briefly or confirm `/api/system/preferences` before reloading.
 - Passing `/?lang=zh-CN` in the URL overrides saved `appearance.language` on boot (`main.js` line 390); when testing language persistence across reload, navigate to `/` without `?lang=`.
-- Both desktop `#mainNav` and mobile `#spiroDialRing` now enforce the unified 7-destination order `今日 → 对话 → 笔记 → 知识网 → 练习 → 网课 → 设置` (`#mainNav button[data-view="media"]` is primary, and legacy `#mobileTabbar` is completely removed). Course notes & quizzes generated in `网课` stage into `study_drafts` (`练习 → 草稿箱`) before approval.
+- Both desktop `#mainNav` and mobile `#sidebar.mob-open #mainNav` (ADR-0010 Scheme 2 default; optional `#spiroDialRing` when enabled) enforce the unified 7-destination order `今日 → 对话 → 笔记 → 知识网 → 练习 → 网课 → 设置` (`#mainNav button[data-view="media"]` is primary, and legacy `#mobileTabbar` is completely removed). Course notes & quizzes generated in `网课` stage into `study_drafts` (`练习 → 草稿箱`) before approval.
+- Perceptual Settings invariants (`U1`/`U5`/`U9`/`U11`): all 8 desktop `外观与通用` subtabs (`#studioSubTabsHost`) fit cleanly on one row with zero right-edge clipping; `背景动效` renders a non-empty interactive preview canvas (`#apBgLiveCard` desktop / `#mobBgLiveCanvas` mobile); `自定义知络` links to `讲解习惯` via `#btnCustomJumpHabits` without duplicating the inline editor; mobile `.kw-set-row` toggle switches stay right-aligned inline rather than dropping below long descriptions.
 - Local microphone ASR (`Web Speech API` / `/api/media/asr`) requires real audio hardware and microphone permission and is unavailable in headless Chromium; mark live mic dictation `verified-unreachable` in headless runs.
 - Custom `.switch` toggles hide the native `<input type="checkbox">` visually; wait for and click `label.switch:has(#<id>)`, then assert checked state with `assert_count "#<id>:checked"`.
 - On mobile (`390x844`), `#spiroDialRing` is a zero-size anchor wrapper (`width: 0; height: 0`); wait for the petal button itself (e.g. `[data-dial-id="nav_studio"]`), then click `#mobSettingsTabBar [data-mob-st-tab="ai"]` -> `[data-open-st-tab="prefs"]` to open full preferences and privacy locks.

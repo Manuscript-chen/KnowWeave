@@ -53,10 +53,10 @@ SKILL_DISCOVERY_HINTS: dict[str, str] = {
     "quiz_check": "出变式题、按笔记出题或核对错题时用；纯初学概念未要出题勿调",
     "summary_outline": "列本轮逻辑链薄弱点、总结沉淀或写笔记提纲时用；日常单问勿调",
     "math": "多步公式推导、定理证明或需验算时用；非数学闲聊/极简口算勿调",
-    "visual": "明确要求画图/分步白板/函数图或复述对照图时用；纯图论文字推导未要画图勿调",
-    "code": "写/改/排错源码或跑代码仿真验证时用；纯概念文字笔记整理勿调",
-    "exam": "明确要求按考研/竞赛真题与阅卷考点剖析时用；兴趣通识或低学段入门勿调",
-    "research": "严格对照参考库/教材/笔记标 [n] 溯源或核查笔记冲突时用；纯闲聊勿调",
+    "visual": "画图、分步白板、装置/电路/空间原理剖面、时间轴、函数图或复述对照图时主动调用；纯闲聊勿调",
+    "code": "写、改、排错源码或跑代码仿真验证时用；纯概念文字笔记整理勿调",
+    "exam": "明确要求按考研或竞赛真题与阅卷考点剖析时用；兴趣通识或低学段入门勿调",
+    "research": "严格对照参考库、教材或笔记标 [n] 溯源，或核查笔记冲突时用；纯闲聊勿调",
 }
 
 COLD_TOOL_CATALOG: dict[str, str] = {
@@ -218,7 +218,7 @@ def curate_stale_skills(
     now_iso: str | None = None,
 ) -> dict[str, Any]:
     """程序性记忆老化治理（对标 Hermes 14/30 天生命周期）：非内置技能 14 天未用标 stale，30 天未用自动归档。"""
-    now_dt = _parse_iso_dt(now_iso) or datetime.now(timezone.utc)
+    now_dt = _parse_iso_dt(now_iso) or config.utc_now()
     rows = db.q("SELECT id, name, created, last_used, status, enabled, builtin, origin FROM skills WHERE builtin=0")
     stale_ids: list[str] = []
     archived_ids: list[str] = []
@@ -317,10 +317,10 @@ def manage_skill_action(
         if existing:
             ex_name = str(existing.get("name") or sid)
             if existing.get("builtin"):
-                return {"ok": False, "error": f"系统内置技能「{ex_name}」不可覆写，请另起一个新的标识。"}
+                return {"ok": False, "error": f"系统内置技能“{ex_name}”不可覆写，请另起一个新的标识。"}
             if str(existing.get("status") or "") == "archived":
-                return {"ok": False, "error": f"技能「{ex_name}」已归档，如需沿用请直接恢复并原地修订，无需另建副本。"}
-            return {"ok": False, "error": f"技能「{ex_name}」已存在，请直接原地修订现有内容，无需新建副本或改名。"}
+                return {"ok": False, "error": f"技能“{ex_name}”已归档，如需沿用请直接恢复并原地修订，无需另建副本。"}
+            return {"ok": False, "error": f"技能“{ex_name}”已存在，请直接原地修订现有内容，无需新建副本或改名。"}
         body = str(instructions or "").strip()
         if not body:
             return {"ok": False, "error": "技能执行步骤不能为空。"}
@@ -364,7 +364,7 @@ def manage_skill_action(
         return {"ok": False, "error": f"未找到指定技能：{sid}"}
     row_name = str(row.get("name") or sid)
     if row.get("builtin"):
-        return {"ok": False, "error": f"系统内置技能「{row_name}」受保护，不可修改或归档。"}
+        return {"ok": False, "error": f"系统内置技能“{row_name}”受保护，不可修改或归档。"}
 
     if act == "patch":
         cur_instr = str(row.get("instructions") or "")
@@ -373,7 +373,7 @@ def manage_skill_action(
             if old_str not in cur_instr:
                 return {
                     "ok": False,
-                    "error": f"未在技能「{row_name}」现有正文中匹配到待替换片段，请先查看该技能全文后再原地修订。",
+                    "error": f"未在技能“{row_name}”现有正文中匹配到待替换片段，请先查看该技能全文后再原地修订。",
                 }
             next_instr = cur_instr.replace(old_str, new_str, 1)
         elif instructions:
@@ -437,7 +437,7 @@ _SKILL_CATALOG_EN: dict[str, tuple[str, str]] = {
     "quiz_check": ("Quiz & Mistake Check", "Use to generate targeted/note-grounded variants or grade errors; avoid during pure first-time explanations."),
     "summary_outline": ("Summary & Outline", "Use when listing logic-chain weakpoints or writing note outlines (call get_logic_dag first); avoid on simple Q&A."),
     "math": ("Math Derivation & Verification", "Use for multi-step proofs/derivations requiring LaTeX and SymPy calculate verification; avoid on non-math chatter."),
-    "visual": ("Interactive Stepboard", "Use when diagrams, step-by-step visual walkthroughs, or contrast whiteboards are requested; do NOT trigger on text-only graph theory."),
+    "visual": ("Interactive Stepboard", "Proactively use for diagrams, step-by-step visual walkthroughs, physical apparatus, timelines, spatial mechanisms, or contrast whiteboards; avoid on casual chatter."),
     "code": ("Code Walkthrough & Sandbox", "Use when writing, debugging, or simulating code via verify_code_snippet; avoid on pure prose note edits."),
     "exam": ("Exam Preparation", "Use when explicitly asked for exam patterns, scoring rubrics, and pitfalls; avoid on casual or early-grade intuition."),
     "research": ("Multi-Source Grounded Reading", "Use for strict textbook/note citations [n] and resolving note-vs-textbook conflicts; avoid on open brainstorming."),
@@ -451,7 +451,7 @@ _SKILL_CATALOG_JA: dict[str, tuple[str, str]] = {
     "quiz_check": ("演習・誤答チェック", "類題作成・ノート出題・誤答診断に使用。初回概念説明のみでは不要。"),
     "summary_outline": ("要約と構成整理", "弱点整理やノート構成作成前に get_logic_dag で確認して使用。単発質問では不要。"),
     "math": ("数式導出と検算", "多段階の証明・導出・calculate 検算が必要な時に使用。雑談では不要。"),
-    "visual": ("インタラクティブ図解", "図解・ステップ白板・対比図を求められた時に使用（グラフ理論の文章証明のみでは誤起動しない）。"),
+    "visual": ("インタラクティブ図解", "図解・ステップ白板・物理装置・時系列・空間構造・対比図を分かりやすく示す時に積極活用（雑談のみでは不要）。"),
     "code": ("コード解説と実行検証", "実装・デバッグ・シミュレーションで verify_code_snippet を実行して解説する時に使用。"),
     "exam": ("試験対策スタイル", "過去問傾向・頻出論点・減点ポイントを明示要求された時に使用。"),
     "research": ("複数資料精読と出典調停", "参考ライブラリやノートの [n] 出典明示・矛盾確認が必要な時に使用。"),
@@ -473,7 +473,7 @@ def build_progressive_skill_section(
 
     if lang_code == "en":
         catalog_lines = [
-            "## On-Demand Skill Catalog (call `load_skill` ONLY when user intent matches; multiple skills compose together seamlessly in one turn without suppressing prose or citations)",
+            "## On-Demand Skill Catalog (call `load_skill` ONLY when user intent matches; multiple skills compose together in one turn without suppressing prose or citations)",
         ]
         for s in all_skills:
             en_pair = _SKILL_CATALOG_EN.get(str(s["id"]))
@@ -513,10 +513,10 @@ def build_strict_routing_section() -> str:
     """方案 C：极简工具路由规范，不预塞长技能正文。"""
     return (
         "## 工具路由规则（严格 Schema 优先）\n"
-        "1. 若用户要求「先别给答案、用提问带我学习」，直接用循序渐进的苏格拉底式单步提问引导，不要调用检索或写入工具。\n"
-        "2. 若用户要求「根据我的笔记出题/查资料」，先调用 `search_notes`（需要全文再调 `read_note`），再基于真实笔记内容调用 `create_quiz` 或核对回答。\n"
-        "3. 若用户要求「列出逻辑链薄弱点并写入笔记提纲」，必须先调用 `get_logic_dag` 获取真实节点与薄弱点，再调用 `write_note_outline` 结构化写入，严禁编造未检索到的节点。\n"
-        "4. 所有工具参数严格遵守枚举值与必填字段，不传空泛大段文本。"
+        "1. 用户要求“先别给答案、用提问带学”时，直接按单步脚手架提问引导，不调检索或写入工具。\n"
+        "2. 用户要求“按我的笔记出题或查资料”时，先调 `search_notes`（需全文再调 `read_note`），再基于真实内容调 `create_quiz` 或核对。\n"
+        "3. 用户要求“列逻辑链薄弱点并写笔记提纲”时，先调 `get_logic_dag` 读真实节点，再调 `write_note_outline` 写入，不编造节点。\n"
+        "4. 工具参数严守枚举与必填字段，不传空泛大段文本。"
     )
 
 
@@ -636,7 +636,7 @@ def _spec_write_note_outline(strict: bool = False) -> ToolSpec:
 
 
 def _spec_calculate(strict: bool = False) -> ToolSpec:
-    desc = "SymPy 精确计算/化简/等价验算。"
+    desc = "SymPy 精确计算、化简与等价验算。"
     props = {
         "expression": {"type": "string"},
         "mode": {"type": "string", "enum": ["simplify", "verify_equal"]},
@@ -686,7 +686,7 @@ def _spec_search_visual_example(strict: bool = False) -> ToolSpec:
 
 def _spec_discover_extra_tools(strict: bool = False, extra_names: list[str] | None = None) -> ToolSpec:
     cold_names = list(dict.fromkeys([*COLD_TOOL_CATALOG.keys(), *(extra_names or [])]))
-    desc = "按需查询或代理调用扩展工具（笔记读写/知识网/联网/工作区/停车场/子会话）；仅传 tool_name 查 Schema，附带 arguments 可直接代理执行且不改动工具列表。"
+    desc = "按需查询或代理调用扩展工具（笔记读写、知识网、联网、工作区、停车场与子会话）；仅传 tool_name 查 Schema，附带 arguments 可直接代理执行且不改动工具列表。"
     props = {
         "tool_name": {"type": "string", "enum": cold_names},
         "arguments": {"type": "object", "additionalProperties": True},

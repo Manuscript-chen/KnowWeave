@@ -2,23 +2,26 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("知络 KnowWeave 安装程序")]
-[assembly: AssemblyDescription("知络 KnowWeave v0.4.0 Windows 独立安装向导")]
+[assembly: AssemblyDescription("知络 KnowWeave v0.4.1 Windows 独立安装向导")]
 [assembly: AssemblyCompany("KnowWeave")]
 [assembly: AssemblyProduct("知络 KnowWeave Setup")]
 [assembly: AssemblyCopyright("Copyright © 2026 KnowWeave")]
-[assembly: AssemblyVersion("0.4.0.0")]
-[assembly: AssemblyFileVersion("0.4.0.0")]
-[assembly: AssemblyInformationalVersion("0.4.0")]
+[assembly: AssemblyVersion("0.4.1.0")]
+[assembly: AssemblyFileVersion("0.4.1.0")]
+[assembly: AssemblyInformationalVersion("0.4.1")]
 
 namespace KnowWeaveInstaller
 {
@@ -36,7 +39,7 @@ namespace KnowWeaveInstaller
     internal sealed class InstallConfig
     {
         public const string AppName = "知络 KnowWeave";
-        public const string AppVersion = "0.4.0";
+        public const string AppVersion = "0.4.1";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\KnowWeave";
 
         public string InstallDir;
@@ -439,6 +442,26 @@ namespace KnowWeaveInstaller
         }
     }
 
+    internal sealed class InstallProgress
+    {
+        public int StepIndex;
+        public int Percent;
+        public string StageTitle;
+        public string DetailLine;
+        public string SpeedOrMirror;
+        public string ElapsedText;
+        public string LogLine;
+    }
+
+    internal sealed class PypiMirror
+    {
+        public string Name;
+        public string IndexUrl;
+        public string Host;
+        public int LatencyMs;
+        public bool Reachable;
+    }
+
     internal static class InstallerCore
     {
         public static Icon LoadEmbeddedIcon()
@@ -759,25 +782,294 @@ namespace KnowWeaveInstaller
                 throw new InvalidOperationException("目标目录未包含知络 KnowWeave 安装标记（知络 KnowWeave.exe 或 backend\\app\\main.py），已拒绝卸载：" + full);
         }
 
+        public static string FormatElapsed(TimeSpan elapsed)
+        {
+            if (elapsed.TotalSeconds < 0) elapsed = TimeSpan.Zero;
+            int totalMins = (int)elapsed.TotalMinutes;
+            return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", totalMins, elapsed.Seconds);
+        }
+
+        public static string FormatBytes(long bytes)
+        {
+            if (bytes < 0) bytes = 0;
+            if (bytes < 1024L) return bytes + " B";
+            double kb = bytes / 1024.0;
+            if (kb < 1024.0) return string.Format(CultureInfo.InvariantCulture, "{0:0.0} KB", kb);
+            double mb = kb / 1024.0;
+            if (mb < 1024.0) return string.Format(CultureInfo.InvariantCulture, "{0:0.0} MB", mb);
+            double gb = mb / 1024.0;
+            return string.Format(CultureInfo.InvariantCulture, "{0:0.00} GB", gb);
+        }
+
+        public static string FormatSpeed(double bytesPerSec)
+        {
+            if (bytesPerSec <= 0 || double.IsNaN(bytesPerSec) || double.IsInfinity(bytesPerSec))
+                return "0.0 MB/s";
+            if (bytesPerSec < 1024.0)
+                return string.Format(CultureInfo.InvariantCulture, "{0:0} B/s", bytesPerSec);
+            double kb = bytesPerSec / 1024.0;
+            if (kb < 1024.0)
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0} KB/s", kb);
+            double mb = kb / 1024.0;
+            return string.Format(CultureInfo.InvariantCulture, "{0:0.1} MB/s", mb);
+        }
+
+        public static bool PayloadHasBundledPython()
+        {
+            try
+            {
+                using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("kw.payload.zip"))
+                {
+                    if (resStream == null) return false;
+                    using (var archive = new ZipArchive(resStream, ZipArchiveMode.Read))
+                    {
+                        foreach (ZipArchiveEntry entry in archive.Entries)
+                        {
+                            string norm = (entry.FullName ?? "").Replace('\\', '/').TrimStart('/');
+                            if (string.Equals(norm, "runtime/python/python.exe", StringComparison.OrdinalIgnoreCase))
+                                return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static int CountRequirements(string reqFile)
+        {
+            int count = 0;
+            try
+            {
+                if (!File.Exists(reqFile)) return 16;
+                foreach (string raw in File.ReadAllLines(reqFile, Encoding.UTF8))
+                {
+                    string ln = (raw ?? "").Trim();
+                    if (ln.Length == 0 || ln.StartsWith("#") || ln.StartsWith("-")) continue;
+                    count++;
+                }
+            }
+            catch { }
+            return count > 0 ? count : 16;
+        }
+
+        private static string ExtractPipTarget(string rawRest)
+        {
+            string s = (rawRest ?? "").Trim();
+            if (s.Length == 0) return "";
+            int parenIdx = s.IndexOf(" (from ", StringComparison.OrdinalIgnoreCase);
+            if (parenIdx > 0) s = s.Substring(0, parenIdx).Trim();
+            if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || s.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                int spaceIdx = s.IndexOf(' ');
+                string urlPart = spaceIdx > 0 ? s.Substring(0, spaceIdx) : s;
+                string tailPart = spaceIdx > 0 ? s.Substring(spaceIdx) : "";
+                int slashIdx = urlPart.LastIndexOf('/');
+                if (slashIdx >= 0 && slashIdx + 1 < urlPart.Length)
+                    s = urlPart.Substring(slashIdx + 1) + tailPart;
+            }
+            if (s.Length > 72) s = s.Substring(0, 69) + "…";
+            return s;
+        }
+
+        internal static List<PypiMirror> SelectFastestPypiMirrors(Action<string> logLine, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                // Explicitly enable TLS 1.2 (3072) on .NET Framework 4.x
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            }
+            catch { }
+
+            var mirrors = new List<PypiMirror>
+            {
+                new PypiMirror { Name = "清华源", IndexUrl = "https://pypi.tuna.tsinghua.edu.cn/simple", Host = "pypi.tuna.tsinghua.edu.cn", LatencyMs = int.MaxValue, Reachable = false },
+                new PypiMirror { Name = "阿里云", IndexUrl = "https://mirrors.aliyun.com/pypi/simple/", Host = "mirrors.aliyun.com", LatencyMs = int.MaxValue, Reachable = false },
+                new PypiMirror { Name = "中科大", IndexUrl = "https://pypi.mirrors.ustc.edu.cn/simple/", Host = "pypi.mirrors.ustc.edu.cn", LatencyMs = int.MaxValue, Reachable = false },
+                new PypiMirror { Name = "PyPI 官方", IndexUrl = "https://pypi.org/simple", Host = "pypi.org", LatencyMs = int.MaxValue, Reachable = false },
+            };
+
+            var tasks = new Task[mirrors.Count];
+            var activeReqs = new HttpWebRequest[mirrors.Count];
+
+            for (int i = 0; i < mirrors.Count; i++)
+            {
+                int idx = i;
+                PypiMirror m = mirrors[idx];
+                tasks[idx] = Task.Run(() =>
+                {
+                    var sw = Stopwatch.StartNew();
+                    try
+                    {
+                        if (ct.IsCancellationRequested) return;
+                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(m.IndexUrl);
+                        activeReqs[idx] = req;
+                        req.Method = "HEAD";
+                        req.Timeout = 1800;
+                        req.ReadWriteTimeout = 1800;
+                        req.AllowAutoRedirect = true;
+                        req.KeepAlive = false;
+                        req.UserAgent = "KnowWeave-Setup/" + InstallConfig.AppVersion;
+                        using (var resp = (HttpWebResponse)req.GetResponse())
+                        {
+                            int code = (int)resp.StatusCode;
+                            if (code >= 200 && code < 400)
+                            {
+                                m.LatencyMs = (int)Math.Max(1L, sw.ElapsedMilliseconds);
+                                m.Reachable = true;
+                            }
+                        }
+                    }
+                    catch (WebException wex)
+                    {
+                        try
+                        {
+                            var httpResp = wex.Response as HttpWebResponse;
+                            if (httpResp != null)
+                            {
+                                int code = (int)httpResp.StatusCode;
+                                httpResp.Close();
+                                if (code == 405 || (code >= 200 && code < 400))
+                                {
+                                    m.LatencyMs = (int)Math.Max(1L, sw.ElapsedMilliseconds);
+                                    m.Reachable = true;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                    catch { }
+                });
+            }
+
+            try
+            {
+                var gateWatch = Stopwatch.StartNew();
+                while (gateWatch.ElapsedMilliseconds < 2200)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    bool allDone = true;
+                    for (int i = 0; i < tasks.Length; i++)
+                    {
+                        if (!tasks[i].IsCompleted) { allDone = false; break; }
+                    }
+                    if (allDone) break;
+                    int waitSlice = (int)Math.Max(10L, Math.Min(80L, 2200L - gateWatch.ElapsedMilliseconds));
+                    try { Task.WaitAll(tasks, waitSlice); } catch { }
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < activeReqs.Length; i++)
+                {
+                    if (!tasks[i].IsCompleted && activeReqs[i] != null)
+                    {
+                        try { activeReqs[i].Abort(); } catch { }
+                    }
+                }
+            }
+
+            ct.ThrowIfCancellationRequested();
+
+            var ordered = new List<PypiMirror>(mirrors);
+            ordered.Sort((a, b) =>
+            {
+                if (a.Reachable != b.Reachable) return a.Reachable ? -1 : 1;
+                if (a.Reachable && b.Reachable) return a.LatencyMs.CompareTo(b.LatencyMs);
+                return mirrors.IndexOf(a).CompareTo(mirrors.IndexOf(b));
+            });
+
+            if (logLine != null)
+            {
+                var summary = new StringBuilder("PyPI 镜像测速结果：");
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    if (i > 0) summary.Append("，");
+                    PypiMirror m = ordered[i];
+                    if (m.Reachable)
+                        summary.Append(m.Name).Append(" ").Append(m.LatencyMs).Append(" ms");
+                    else
+                        summary.Append(m.Name).Append(" 超时/不可达");
+                }
+                logLine(summary.ToString());
+
+                if (ordered.Count > 0 && ordered[0].Reachable)
+                {
+                    logLine("已择优镜像：" + ordered[0].Name + " (" + ordered[0].LatencyMs + " ms)");
+                }
+                else
+                {
+                    logLine("未收到镜像快速响应，将按国内优先顺序自动回退尝试。");
+                }
+            }
+
+            return ordered;
+        }
+
         public static void RunInstall(InstallConfig cfg, Action<int, string> report)
         {
+            Action<InstallProgress> adapter = null;
+            if (report != null)
+            {
+                adapter = (p) =>
+                {
+                    if (p == null) return;
+                    string msg = p.StageTitle ?? "";
+                    if (!string.IsNullOrEmpty(p.DetailLine))
+                    {
+                        msg = string.IsNullOrEmpty(msg) ? p.DetailLine : (msg + " · " + p.DetailLine);
+                    }
+                    report(p.Percent, msg);
+                };
+            }
+            RunInstall(cfg, adapter, CancellationToken.None);
+        }
+
+        public static void RunInstall(InstallConfig cfg, Action<InstallProgress> onProgress, CancellationToken cancelToken)
+        {
+            var totalWatch = Stopwatch.StartNew();
+            Action<int, int, string, string, string, string> emit = (step, pct, stage, detail, speed, log) =>
+            {
+                if (onProgress == null) return;
+                int clamped = Math.Max(0, Math.Min(100, pct));
+                onProgress(new InstallProgress
+                {
+                    StepIndex = step,
+                    Percent = clamped,
+                    StageTitle = stage ?? "",
+                    DetailLine = detail ?? "",
+                    SpeedOrMirror = speed ?? "",
+                    ElapsedText = FormatElapsed(totalWatch.Elapsed),
+                    LogLine = log,
+                });
+            };
+
+            cancelToken.ThrowIfCancellationRequested();
+            if (cfg == null || string.IsNullOrWhiteSpace(cfg.InstallDir))
+                throw new InvalidOperationException("安装目录不能为空。");
+
             string dir = Path.GetFullPath(cfg.InstallDir.Trim());
-            report(5, "准备安装目录：" + dir);
+            emit(0, 3, "准备安装目录", dir, "", "准备安装目录：" + dir);
             AssertNoReparsePointAlongPath(dir, dir);
             if (Directory.Exists(dir))
             {
+                emit(0, 6, "检查目录占用进程", dir, "", "检测安装目录内是否存在锁定或运行中的进程…");
                 var locks = NativeProcessAndLock.DetectActiveLocks(dir);
                 if (locks.Count > 0)
                 {
                     string detail = NativeProcessAndLock.FormatLockReport(locks);
-                    report(8, "检测到正在占用安装目录的进程：\n" + detail);
+                    emit(0, 8, "检测到正在占用安装目录的进程", detail, "", "检测到占用进程：\r\n" + detail);
                     throw new InvalidOperationException("检测到以下进程正在占用安装目录，请先关闭知络 KnowWeave 后重试：\n" + detail);
                 }
             }
+            cancelToken.ThrowIfCancellationRequested();
             Directory.CreateDirectory(dir);
             AssertNoReparsePointAlongPath(dir, dir);
             string normInstallDir = dir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            emit(0, 10, "安装目录已就绪", dir, "", "安装目录校验通过：" + dir);
 
+            // Step 1: 字节加权 64 KB 平滑解压 kw.payload.zip (10% - 65%)
             using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("kw.payload.zip"))
             {
                 if (resStream == null)
@@ -785,11 +1077,34 @@ namespace KnowWeaveInstaller
 
                 using (var archive = new ZipArchive(resStream, ZipArchiveMode.Read))
                 {
-                    int total = Math.Max(1, archive.Entries.Count);
-                    int idx = 0;
+                    long totalBytes = 0;
+                    int totalFiles = 0;
+                    foreach (ZipArchiveEntry e in archive.Entries)
+                    {
+                        if (string.IsNullOrEmpty(e.FullName)) continue;
+                        if (e.FullName.EndsWith("/") || string.IsNullOrEmpty(e.Name)) continue;
+                        totalFiles++;
+                        if (e.Length > 0) totalBytes += e.Length;
+                    }
+
+                    emit(
+                        1,
+                        10,
+                        "正在释放应用文件",
+                        string.Format(CultureInfo.InvariantCulture, "共 {0} 个文件（{1}）", totalFiles, FormatBytes(totalBytes)),
+                        "",
+                        string.Format(CultureInfo.InvariantCulture, "开始释放内置载荷：{0} 个文件，总计 {1}", totalFiles, FormatBytes(totalBytes))
+                    );
+
+                    byte[] buffer = new byte[65536];
+                    var extractWatch = Stopwatch.StartNew();
+                    long bytesDone = 0;
+                    int filesDone = 0;
+                    long lastReportMs = -1000;
+
                     foreach (ZipArchiveEntry entry in archive.Entries)
                     {
-                        idx++;
+                        cancelToken.ThrowIfCancellationRequested();
                         string rel = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
                         if (string.IsNullOrEmpty(rel)) continue;
                         string dest = Path.GetFullPath(Path.Combine(dir, rel));
@@ -811,16 +1126,79 @@ namespace KnowWeaveInstaller
                             Directory.CreateDirectory(parent);
                         }
                         AssertNoReparsePointAlongPath(dir, dest);
-                        entry.ExtractToFile(dest, true);
 
-                        if (idx % 25 == 0 || idx == total)
+                        bool partialCancelled = false;
+                        try
                         {
-                            int pct = 10 + (int)(55.0 * idx / total);
-                            report(pct, "正在释放应用文件 (" + idx + "/" + total + ")…");
+                            using (Stream entryStream = entry.Open())
+                            using (var outStream = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                            {
+                                int read;
+                                while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+                                {
+                                    cancelToken.ThrowIfCancellationRequested();
+                                    outStream.Write(buffer, 0, read);
+                                    bytesDone += read;
+
+                                    long nowMs = extractWatch.ElapsedMilliseconds;
+                                    if (nowMs - lastReportMs >= 60)
+                                    {
+                                        lastReportMs = nowMs;
+                                        double ratio = totalBytes > 0
+                                            ? Math.Min(1.0, (double)bytesDone / (double)totalBytes)
+                                            : Math.Min(1.0, (double)(filesDone + 1) / (double)Math.Max(1, totalFiles));
+                                        int pct = 10 + (int)Math.Round(55.0 * ratio);
+                                        double sec = Math.Max(0.05, extractWatch.Elapsed.TotalSeconds);
+                                        string speedText = FormatSpeed(bytesDone / sec);
+                                        emit(
+                                            1,
+                                            pct,
+                                            string.Format(CultureInfo.InvariantCulture, "正在释放应用文件 ({0}/{1})", Math.Min(filesDone + 1, Math.Max(1, totalFiles)), Math.Max(1, totalFiles)),
+                                            "正在写入：" + entry.FullName,
+                                            speedText,
+                                            null
+                                        );
+                                    }
+                                }
+                            }
                         }
+                        catch (OperationCanceledException)
+                        {
+                            partialCancelled = true;
+                            throw;
+                        }
+                        finally
+                        {
+                            if (partialCancelled)
+                            {
+                                try { if (File.Exists(dest)) File.Delete(dest); } catch { }
+                            }
+                        }
+
+                        try
+                        {
+                            if (entry.LastWriteTime.Year >= 1980)
+                                File.SetLastWriteTime(dest, entry.LastWriteTime.DateTime);
+                        }
+                        catch { }
+
+                        filesDone++;
                     }
+
+                    double totalExtractSec = Math.Max(0.02, extractWatch.Elapsed.TotalSeconds);
+                    string avgSpeed = FormatSpeed(bytesDone / totalExtractSec);
+                    emit(
+                        1,
+                        65,
+                        "应用文件释放完成",
+                        string.Format(CultureInfo.InvariantCulture, "已释放 {0} 个文件（{1}）", filesDone, FormatBytes(bytesDone)),
+                        avgSpeed,
+                        string.Format(CultureInfo.InvariantCulture, "文件释放完成：{0} 个文件，总计 {1}，平均速度 {2}", filesDone, FormatBytes(bytesDone), avgSpeed)
+                    );
                 }
             }
+
+            cancelToken.ThrowIfCancellationRequested();
 
             // 复制自身作为卸载程序
             string uninstExe = Path.Combine(dir, "Uninstall.exe");
@@ -838,7 +1216,7 @@ namespace KnowWeaveInstaller
             string icoPath = Path.Combine(dir, @"backend\native\knowweave.ico");
             string iconLoc = File.Exists(icoPath) ? (icoPath + ",0") : (appExe + ",0");
 
-            report(70, "创建快捷方式…");
+            emit(1, 70, "创建快捷方式", "配置桌面与“开始”菜单入口…", "", "正在创建快捷方式…");
             if (cfg.CreateDesktopShortcut)
             {
                 string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -872,9 +1250,11 @@ namespace KnowWeaveInstaller
                 );
             }
 
+            cancelToken.ThrowIfCancellationRequested();
+
             if (!cfg.SkipRegistry)
             {
-                report(76, "写入 Windows 应用卸载注册表…");
+                emit(1, 76, "写入卸载注册表", "登记 Windows 应用列表与卸载命令…", "", "正在写入 Windows 应用卸载注册表…");
                 using (RegistryKey key = Registry.CurrentUser.CreateSubKey(InstallConfig.UninstallRegKey))
                 {
                     if (key != null)
@@ -892,56 +1272,220 @@ namespace KnowWeaveInstaller
                 }
             }
 
+            cancelToken.ThrowIfCancellationRequested();
+
+            // Step 2: 运行环境配置 (76% - 98%)
             string envWarning = null;
             string bundledPy = Path.Combine(dir, @"runtime\python\python.exe");
             if (File.Exists(bundledPy))
             {
-                report(92, "已内置独立 Python 3.13 运行环境，跳过联网依赖配置…");
+                emit(
+                    2,
+                    92,
+                    "已内置独立 Python 3.13 运行环境",
+                    "跳过联网依赖配置，即开即用",
+                    "内置 Python 3.13（免联网）",
+                    "检测到内置独立 Python 3.13（runtime\\python\\python.exe），跳过联网依赖配置。"
+                );
             }
             else if (cfg.SetupPythonEnv)
             {
                 string venvPy = Path.Combine(dir, @"backend\.venv\Scripts\python.exe");
                 string reqRuntime = Path.Combine(dir, @"backend\requirements-runtime.txt");
                 string reqFile = File.Exists(reqRuntime) ? reqRuntime : Path.Combine(dir, @"backend\requirements.txt");
-                if (!File.Exists(venvPy))
+                if (File.Exists(venvPy))
+                {
+                    emit(
+                        2,
+                        94,
+                        "检测到现有本地 Python 虚拟环境",
+                        "沿用已有 backend\\.venv，跳过重复安装",
+                        "已有虚拟环境",
+                        "检测到已有本地虚拟环境：" + venvPy
+                    );
+                }
+                else
                 {
                     string sysPy = FindSystemPython();
                     if (!string.IsNullOrEmpty(sysPy) && File.Exists(reqFile))
                     {
-                        report(82, "检测到 Python，正在初始化本地虚拟环境…");
-                        int venvRc = RunCmd(sysPy, "-m venv \"" + Path.Combine(dir, @"backend\.venv") + "\"", dir, 120000);
+                        emit(2, 78, "初始化本地 Python 虚拟环境", "使用：" + sysPy, "创建 .venv", "检测到系统 Python：" + sysPy);
+                        int venvRc = RunCmdStreaming(
+                            sysPy,
+                            "-m venv \"" + Path.Combine(dir, @"backend\.venv") + "\"",
+                            dir,
+                            120000,
+                            (ln) =>
+                            {
+                                emit(2, 79, "正在初始化本地虚拟环境", ln, "创建 .venv", ln);
+                            },
+                            cancelToken
+                        );
                         if (venvRc != 0 || !File.Exists(venvPy))
                         {
                             envWarning = "Python 虚拟环境初始化失败（退出码 " + venvRc + "），请稍后手动检查 Python 环境。";
-                            report(88, envWarning);
+                            emit(2, 88, "虚拟环境初始化未完成", envWarning, "", envWarning);
                         }
                         else
                         {
-                            report(90, "正在安装知络核心后端依赖（首次约需 1-2 分钟）…");
-                            int pipRc = RunCmd(venvPy, "-m pip install --disable-pip-version-check -r \"" + reqFile + "\"", dir, 300000);
-                            if (pipRc != 0)
+                            emit(2, 80, "正在探测最快 PyPI 镜像源", "并发测速：清华源 / 阿里云 / 中科大 / PyPI 官方…", "镜像测速中…", "开始并发测速 4 组 PyPI 镜像源（单源 1800ms，总等待 <= 2200ms）…");
+                            List<PypiMirror> mirrors = SelectFastestPypiMirrors(
+                                (logLn) => emit(2, 80, "正在探测最快 PyPI 镜像源", logLn, "镜像测速中…", logLn),
+                                cancelToken
+                            );
+
+                            int reqCount = CountRequirements(reqFile);
+                            int estPackages = Math.Max(12, reqCount * 2);
+                            int maxTries = Math.Min(3, mirrors.Count);
+                            bool pipOk = false;
+                            int lastPipRc = -1;
+
+                            for (int mi = 0; mi < maxTries; mi++)
                             {
-                                envWarning = "后端依赖安装未成功（pip 退出码 " + pipRc + "），请联网后重新运行依赖安装。";
-                                report(95, envWarning);
+                                cancelToken.ThrowIfCancellationRequested();
+                                PypiMirror mirror = mirrors[mi];
+                                string mirrorTag = mirror.Reachable
+                                    ? ("镜像：" + mirror.Name + " (" + mirror.LatencyMs + " ms)")
+                                    : ("镜像：" + mirror.Name);
+                                int pipPct = 81;
+                                int collectedCount = 0;
+                                int downloadedCount = 0;
+                                string currentStage = "正在安装知络核心后端依赖";
+
+                                emit(
+                                    2,
+                                    pipPct,
+                                    currentStage,
+                                    "正在连接 " + mirror.Name + " 解析依赖清单…",
+                                    mirrorTag,
+                                    string.Format(CultureInfo.InvariantCulture, "尝试镜像 [{0}/{1}]：{2} ({3})", mi + 1, maxTries, mirror.Name, mirror.IndexUrl)
+                                );
+
+                                string pipArgs = "-m pip install --disable-pip-version-check --prefer-binary --progress-bar off -i \"" + mirror.IndexUrl + "\" --trusted-host " + mirror.Host + " -r \"" + reqFile + "\"";
+                                int pipRc = RunCmdStreaming(
+                                    venvPy,
+                                    pipArgs,
+                                    dir,
+                                    300000,
+                                    (rawLine) =>
+                                    {
+                                        string ln = (rawLine ?? "").Trim();
+                                        if (ln.Length == 0) return;
+
+                                        string detail = ln;
+                                        if (ln.StartsWith("Collecting ", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            collectedCount++;
+                                            string pkg = ExtractPipTarget(ln.Substring(11));
+                                            int target = 81 + (int)Math.Min(7, Math.Round(7.0 * collectedCount / (double)estPackages));
+                                            if (target > pipPct) pipPct = target;
+                                            currentStage = "正在解析并拉取依赖包";
+                                            detail = "解析依赖：" + pkg;
+                                        }
+                                        else if (ln.StartsWith("Downloading ", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            downloadedCount++;
+                                            string pkg = ExtractPipTarget(ln.Substring(12));
+                                            int target = 84 + (int)Math.Min(9, Math.Round(9.0 * downloadedCount / (double)estPackages));
+                                            if (target > pipPct) pipPct = target;
+                                            currentStage = "正在下载 Python 依赖包";
+                                            detail = "正在下载：" + pkg;
+                                        }
+                                        else if (ln.StartsWith("Using cached ", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            downloadedCount++;
+                                            string pkg = ExtractPipTarget(ln.Substring(13));
+                                            int target = 84 + (int)Math.Min(9, Math.Round(9.0 * downloadedCount / (double)estPackages));
+                                            if (target > pipPct) pipPct = target;
+                                            currentStage = "正在复用本地依赖缓存";
+                                            detail = "命中缓存：" + pkg;
+                                        }
+                                        else if (ln.StartsWith("Building wheels for collected packages", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            if (pipPct < 93) pipPct = 93;
+                                            currentStage = "正在构建本地扩展依赖";
+                                            detail = ln.Length > 72 ? (ln.Substring(0, 69) + "…") : ln;
+                                        }
+                                        else if (ln.StartsWith("Installing collected packages:", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            if (pipPct < 95) pipPct = 95;
+                                            currentStage = "正在安装已下载的依赖包";
+                                            string pkgList = ln.Substring(30).Trim();
+                                            int pkgNum = pkgList.Length == 0 ? 0 : pkgList.Split(',').Length;
+                                            string preview = pkgList.Length > 46 ? (pkgList.Substring(0, 46) + "…") : pkgList;
+                                            detail = pkgNum > 0
+                                                ? string.Format(CultureInfo.InvariantCulture, "写入 {0} 个包：{1}", pkgNum, preview)
+                                                : "正在写入依赖包到虚拟环境…";
+                                        }
+                                        else if (ln.StartsWith("Successfully installed", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            pipPct = 98;
+                                            currentStage = "后端依赖安装完成";
+                                            detail = "全部 Python 核心依赖已安装就绪";
+                                        }
+                                        else
+                                        {
+                                            detail = ln.Length > 72 ? (ln.Substring(0, 69) + "…") : ln;
+                                        }
+
+                                        emit(2, pipPct, currentStage, detail, mirrorTag, ln);
+                                    },
+                                    cancelToken
+                                );
+
+                                if (pipRc == 0)
+                                {
+                                    pipOk = true;
+                                    emit(2, 98, "Python 依赖环境就绪", "已通过 " + mirror.Name + " 完成依赖安装", mirrorTag, "依赖安装成功（镜像：" + mirror.Name + "）。");
+                                    break;
+                                }
+
+                                lastPipRc = pipRc;
+                                cancelToken.ThrowIfCancellationRequested();
+                                if (mi + 1 < maxTries)
+                                {
+                                    string nextName = mirrors[mi + 1].Name;
+                                    emit(
+                                        2,
+                                        81,
+                                        "首选镜像安装受阻，切换备用镜像",
+                                        "正在顺延尝试：" + nextName,
+                                        "切换至：" + nextName,
+                                        string.Format(CultureInfo.InvariantCulture, "镜像 {0} 安装失败（退出码 {1}），自动顺延尝试下一个镜像：{2}", mirror.Name, pipRc, nextName)
+                                    );
+                                }
+                            }
+
+                            if (!pipOk)
+                            {
+                                envWarning = "后端依赖安装未成功（pip 退出码 " + lastPipRc + "），请联网后重新运行依赖安装。";
+                                emit(2, 95, "后端依赖安装未成功", envWarning, "", envWarning);
                             }
                         }
                     }
                     else
                     {
                         envWarning = "未检测到本机 Python，已跳过虚拟环境初始化（启动前请安装 Python 3.10+）。";
-                        report(92, envWarning);
+                        emit(2, 92, "未检测到本机 Python", envWarning, "", envWarning);
                     }
                 }
             }
+            else
+            {
+                emit(2, 95, "已按选项跳过 Python 环境配置", "安装完成后可按需手动配置环境", "已跳过", "用户已关闭自动 Python 环境配置。");
+            }
 
+            cancelToken.ThrowIfCancellationRequested();
+
+            // Step 3: 完成 (100%)
             ShellRefresh.RefreshIcons();
             if (!string.IsNullOrEmpty(envWarning))
             {
-                report(100, "应用文件已释放，但环境初始化有提醒：" + envWarning);
+                emit(3, 100, "应用文件已释放，但环境初始化有提醒", envWarning, "", "安装完成（含环境提醒）：" + envWarning);
             }
             else
             {
-                report(100, "知络 KnowWeave v" + InstallConfig.AppVersion + " 安装完成！");
+                emit(3, 100, "知络 KnowWeave v" + InstallConfig.AppVersion + " 安装完成！", "点击“完成”即可开始使用知络工作台", "", "知络 KnowWeave v" + InstallConfig.AppVersion + " 安装完成！");
             }
         }
 
@@ -968,6 +1512,118 @@ namespace KnowWeaveInstaller
                     }
                     return p.ExitCode;
                 }
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        private static void KillProcessTree(Process p)
+        {
+            if (p == null) return;
+            int pid = 0;
+            try { pid = p.Id; } catch { }
+            if (pid > 0)
+            {
+                try
+                {
+                    var tk = new ProcessStartInfo
+                    {
+                        FileName = "taskkill",
+                        Arguments = "/PID " + pid + " /T /F",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden,
+                    };
+                    using (Process kp = Process.Start(tk))
+                    {
+                        if (kp != null) kp.WaitForExit(3000);
+                    }
+                }
+                catch { }
+            }
+            try
+            {
+                if (!p.HasExited) p.Kill();
+            }
+            catch { }
+            try { p.WaitForExit(2000); } catch { }
+        }
+
+        private static int RunCmdStreaming(
+            string file,
+            string args,
+            string workDir,
+            int timeoutMs,
+            Action<string> onLine,
+            CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = file,
+                    Arguments = args,
+                    WorkingDirectory = workDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                };
+                try
+                {
+                    psi.EnvironmentVariables["PYTHONUNBUFFERED"] = "1";
+                    psi.EnvironmentVariables["PYTHONUTF8"] = "1";
+                    psi.EnvironmentVariables["PIP_NO_COLOR"] = "1";
+                }
+                catch { }
+
+                using (var p = new Process { StartInfo = psi })
+                {
+                    object lineLock = new object();
+                    DataReceivedEventHandler handler = (s, e) =>
+                    {
+                        if (e == null || string.IsNullOrEmpty(e.Data)) return;
+                        if (onLine != null)
+                        {
+                            lock (lineLock)
+                            {
+                                try { onLine(e.Data); } catch { }
+                            }
+                        }
+                    };
+                    p.OutputDataReceived += handler;
+                    p.ErrorDataReceived += handler;
+
+                    if (!p.Start()) return -1;
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+
+                    var sw = Stopwatch.StartNew();
+                    while (!p.WaitForExit(200))
+                    {
+                        if (ct.IsCancellationRequested)
+                        {
+                            KillProcessTree(p);
+                            ct.ThrowIfCancellationRequested();
+                        }
+                        if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs)
+                        {
+                            KillProcessTree(p);
+                            return -2;
+                        }
+                    }
+                    try { p.WaitForExit(); } catch { }
+                    return p.ExitCode;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch
             {
@@ -1397,26 +2053,257 @@ namespace KnowWeaveInstaller
         }
     }
 
+    internal sealed class KnowWeaveCardPanel : Panel
+    {
+        public KnowWeaveCardPanel()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw,
+                true);
+            BackColor = Color.FromArgb(252, 249, 244);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Color.FromArgb(246, 242, 233));
+
+            var rect = new RectangleF(0.5f, 0.5f, Math.Max(2f, Width - 1.5f), Math.Max(2f, Height - 1.5f));
+            float rad = 8f;
+            float d = rad * 2f;
+            using (var path = new System.Drawing.Drawing2D.GraphicsPath())
+            {
+                path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+                path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+                path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+                path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+
+                using (var bg = new SolidBrush(BackColor))
+                using (var border = new Pen(Color.FromArgb(223, 214, 197), 1f))
+                {
+                    g.FillPath(bg, path);
+                    g.DrawPath(border, path);
+                }
+            }
+        }
+    }
+
+    internal sealed class KnowWeaveStepBar : Control
+    {
+        private static readonly string[] StepLabels = new[] { "准备目录", "释放文件", "运行环境", "完成" };
+        private int _currentStep = 0;
+        private bool _completed = false;
+        private readonly float _dpi;
+
+        public int CurrentStep
+        {
+            get { return _currentStep; }
+            set
+            {
+                int v = Math.Max(0, Math.Min(StepLabels.Length - 1, value));
+                if (_currentStep != v) { _currentStep = v; Invalidate(); }
+            }
+        }
+
+        public bool Completed
+        {
+            get { return _completed; }
+            set
+            {
+                if (_completed != value) { _completed = value; Invalidate(); }
+            }
+        }
+
+        public KnowWeaveStepBar(float dpi)
+        {
+            _dpi = dpi > 0.5f ? dpi : 1f;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw,
+                true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            g.Clear(Parent != null ? Parent.BackColor : Color.FromArgb(246, 242, 233));
+
+            int count = StepLabels.Length;
+            float circleD = 22f * _dpi;
+            float gapText = 7f * _dpi;
+            float connPad = 10f * _dpi;
+            float cy = Height / 2f;
+
+            var colAccent = Color.FromArgb(154, 82, 30);
+            var colDone = Color.FromArgb(31, 110, 84);
+            var colCard = Color.FromArgb(252, 249, 244);
+            var colMuted = Color.FromArgb(148, 134, 117);
+            var colBorder = Color.FromArgb(207, 195, 174);
+            var colLineOff = Color.FromArgb(216, 206, 188);
+
+            using (var numFont = new Font("Consolas", 8.5f, FontStyle.Bold))
+            using (var lblRegFont = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Regular))
+            using (var lblBoldFont = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold))
+            using (var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            {
+                var itemWidths = new float[count];
+                var labelSizes = new SizeF[count];
+                float totalContentW = 0f;
+                for (int i = 0; i < count; i++)
+                {
+                    bool isBold = (_completed && i == count - 1) || (!_completed && i == _currentStep);
+                    labelSizes[i] = g.MeasureString(StepLabels[i], isBold ? lblBoldFont : lblRegFont);
+                    itemWidths[i] = circleD + gapText + labelSizes[i].Width;
+                    totalContentW += itemWidths[i];
+                }
+
+                float sidePad = 4f * _dpi;
+                float availW = Math.Max(totalContentW, Width - sidePad * 2f);
+                float spacing = count > 1 ? Math.Max(14f * _dpi, (availW - totalContentW) / (count - 1)) : 0f;
+
+                var leftXs = new float[count];
+                var rightXs = new float[count];
+                float curX = sidePad;
+                for (int i = 0; i < count; i++)
+                {
+                    leftXs[i] = curX;
+                    rightXs[i] = curX + itemWidths[i];
+                    curX = rightXs[i] + spacing;
+                }
+
+                // Draw connectors first
+                for (int i = 0; i < count - 1; i++)
+                {
+                    float x1 = rightXs[i] + connPad;
+                    float x2 = leftXs[i + 1] - connPad;
+                    if (x2 > x1 + 4f)
+                    {
+                        bool passed = _completed || i < _currentStep;
+                        using (var connPen = new Pen(passed ? colDone : colLineOff, Math.Max(1.5f, 1.5f * _dpi)))
+                        {
+                            g.DrawLine(connPen, x1, cy, x2, cy);
+                        }
+                    }
+                }
+
+                // Draw step badges & labels
+                for (int i = 0; i < count; i++)
+                {
+                    bool isDone = _completed || i < _currentStep;
+                    bool isActive = !_completed && i == _currentStep;
+
+                    var cRect = new RectangleF(leftXs[i], cy - circleD / 2f, circleD, circleD);
+                    if (isDone)
+                    {
+                        using (var fill = new SolidBrush(colDone))
+                        {
+                            g.FillEllipse(fill, cRect);
+                        }
+                        // Crisp vector checkmark
+                        using (var chkPen = new Pen(Color.FromArgb(255, 253, 249), Math.Max(1.8f, 1.8f * _dpi)))
+                        {
+                            chkPen.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                            chkPen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                            chkPen.LineJoin = System.Drawing.Drawing2D.LineJoin.Round;
+                            var pts = new PointF[]
+                            {
+                                new PointF(cRect.X + circleD * 0.27f, cRect.Y + circleD * 0.52f),
+                                new PointF(cRect.X + circleD * 0.44f, cRect.Y + circleD * 0.69f),
+                                new PointF(cRect.X + circleD * 0.74f, cRect.Y + circleD * 0.34f),
+                            };
+                            g.DrawLines(chkPen, pts);
+                        }
+                    }
+                    else if (isActive)
+                    {
+                        using (var fill = new SolidBrush(colAccent))
+                        {
+                            g.FillEllipse(fill, cRect);
+                        }
+                        using (var txtBrush = new SolidBrush(Color.FromArgb(255, 253, 249)))
+                        {
+                            g.DrawString((i + 1).ToString(CultureInfo.InvariantCulture), numFont, txtBrush, cRect, sfCenter);
+                        }
+                    }
+                    else
+                    {
+                        using (var fill = new SolidBrush(colCard))
+                        using (var border = new Pen(colBorder, Math.Max(1.2f, 1.2f * _dpi)))
+                        using (var txtBrush = new SolidBrush(colMuted))
+                        {
+                            g.FillEllipse(fill, cRect);
+                            g.DrawEllipse(border, cRect);
+                            g.DrawString((i + 1).ToString(CultureInfo.InvariantCulture), numFont, txtBrush, cRect, sfCenter);
+                        }
+                    }
+
+                    Color labelCol = isDone ? colDone : (isActive ? colAccent : colMuted);
+                    Font lblFont = (isActive || (_completed && i == count - 1)) ? lblBoldFont : lblRegFont;
+                    float textX = cRect.Right + gapText;
+                    float textY = cy - labelSizes[i].Height / 2f;
+                    using (var lblBrush = new SolidBrush(labelCol))
+                    {
+                        g.DrawString(StepLabels[i], lblFont, lblBrush, textX, textY);
+                    }
+                }
+            }
+        }
+    }
+
     internal sealed class SetupForm : Form
     {
         private readonly InstallConfig _cfg;
+        private readonly float _dpi;
+        private readonly bool _hasBundledPython;
+        private readonly KnowWeaveStepBar _stepBar;
         private readonly TextBox _dirBox;
+        private readonly Button _btnBrowse;
+        private readonly Label _diskSpaceLbl;
         private readonly CheckBox _chkDesktop;
         private readonly CheckBox _chkStartMenu;
         private readonly CheckBox _chkVenv;
         private readonly CheckBox _chkLaunch;
         private readonly KnowWeaveProgressBar _bar;
+        private readonly Label _stageLbl;
+        private readonly Label _detailLbl;
         private readonly Label _pctLbl;
-        private readonly Label _statusLbl;
+        private readonly Label _metaLbl;
+        private readonly Button _btnToggleLog;
+        private readonly Panel _logPanel;
+        private readonly TextBox _logBox;
         private readonly Button _btnInstall;
         private readonly Button _btnCancel;
+        private readonly System.Windows.Forms.Timer _elapsedTimer;
+        private readonly System.Windows.Forms.Timer _resizeTimer;
+        private readonly Stopwatch _uiWatch = new Stopwatch();
+        private CancellationTokenSource _cts = null;
+        private string _lastSpeedOrMirror = "";
+        private bool _installing = false;
         private bool _finished = false;
+        private bool _logExpanded = false;
+        private int _targetClientHeight;
+        private int _installSeq = 0;
+
+        private int S(int v)
+        {
+            return (int)Math.Round(v * _dpi);
+        }
 
         public SetupForm(InstallConfig cfg)
         {
             _cfg = cfg;
-            float dpi = NativeDpiAndChrome.GetScale();
-            Func<int, int> S = (v) => (int)Math.Round(v * dpi);
+            _dpi = NativeDpiAndChrome.GetScale();
+            _hasBundledPython = InstallerCore.PayloadHasBundledPython();
+            _targetClientHeight = S(520);
 
             AutoScaleMode = AutoScaleMode.None;
             Text = "知络 KnowWeave v" + InstallConfig.AppVersion + " 安装向导";
@@ -1424,62 +2311,78 @@ namespace KnowWeaveInstaller
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(S(584), S(448));
+            ClientSize = new Size(S(640), S(520));
             BackColor = Color.FromArgb(246, 242, 233);
             ForeColor = Color.FromArgb(35, 29, 23);
-            Font = new Font("Microsoft YaHei UI", 9.5f);
+            Font = new Font("Microsoft YaHei UI", 9.25f);
             DoubleBuffered = true;
 
+            // 1) Header
             var header = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = S(92),
+                Height = S(76),
                 BackColor = Color.FromArgb(252, 249, 244),
             };
             var logoBox = new KnowWeaveLogoBox
             {
-                Location = new Point(S(24), S(20)),
-                Size = new Size(S(50), S(50)),
+                Location = new Point(S(24), S(15)),
+                Size = new Size(S(46), S(46)),
             };
             var titleLbl = new Label
             {
                 Text = "知络 KnowWeave",
-                Font = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold),
+                Font = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(35, 29, 23),
                 BackColor = header.BackColor,
                 AutoSize = true,
-                Location = new Point(S(86), S(18)),
-                UseCompatibleTextRendering = false
+                Location = new Point(S(82), S(13)),
+                UseCompatibleTextRendering = false,
             };
             var titleSize = TextRenderer.MeasureText(titleLbl.Text, titleLbl.Font);
             var verBadge = new Label
             {
                 Text = "v" + InstallConfig.AppVersion,
-                Font = new Font("Consolas", 9f, FontStyle.Bold),
+                Font = new Font("Consolas", 8.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(154, 82, 30),
                 BackColor = Color.FromArgb(242, 232, 219),
                 AutoSize = true,
                 Padding = new Padding(S(6), S(2), S(6), S(2)),
-                Location = new Point(S(86) + titleSize.Width + S(8), S(22))
+                Location = new Point(S(82) + titleSize.Width + S(8), S(17)),
             };
             var subLbl = new Label
             {
                 Text = "AI 嵌入式知识库 · 笔记图谱与自适应学习工作台",
-                Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular),
+                Font = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Regular),
                 ForeColor = Color.FromArgb(109, 97, 83),
                 BackColor = header.BackColor,
                 AutoSize = true,
-                Location = new Point(S(86), S(52))
+                Location = new Point(S(82), S(44)),
             };
-            var line = new Panel { Dock = DockStyle.Bottom, Height = Math.Max(1, S(1)), BackColor = Color.FromArgb(226, 218, 203) };
-            header.Controls.AddRange(new Control[] { logoBox, titleLbl, verBadge, subLbl, line });
+            var headerLine = new Panel
+            {
+                Dock = DockStyle.Bottom,
+                Height = Math.Max(1, S(1)),
+                BackColor = Color.FromArgb(226, 218, 203),
+            };
+            header.Controls.AddRange(new Control[] { logoBox, titleLbl, verBadge, subLbl, headerLine });
             Controls.Add(header);
 
-            var body = new Panel
+            // 2) Step Bar (44px)
+            _stepBar = new KnowWeaveStepBar(_dpi)
             {
-                Location = new Point(S(26), S(108)),
-                Size = new Size(S(532), S(268)),
-                BackColor = BackColor
+                Location = new Point(S(24), S(84)),
+                Size = new Size(S(592), S(44)),
+                CurrentStep = 0,
+                Completed = false,
+            };
+            Controls.Add(_stepBar);
+
+            // 3) Cardified Path & Options Area
+            var configCard = new KnowWeaveCardPanel
+            {
+                Location = new Point(S(24), S(136)),
+                Size = new Size(S(592), S(198)),
             };
 
             var dirLbl = new Label
@@ -1487,33 +2390,47 @@ namespace KnowWeaveInstaller
                 Text = "安装位置",
                 Font = new Font("Microsoft YaHei UI", 9.25f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(60, 52, 43),
+                BackColor = configCard.BackColor,
                 AutoSize = true,
-                Location = new Point(0, S(2))
+                Location = new Point(S(18), S(13)),
+            };
+            _diskSpaceLbl = new Label
+            {
+                Text = "",
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(109, 97, 83),
+                BackColor = configCard.BackColor,
+                TextAlign = ContentAlignment.MiddleRight,
+                Location = new Point(S(136), S(12)),
+                Size = new Size(S(438), S(20)),
+                AutoEllipsis = true,
             };
             _dirBox = new TextBox
             {
                 Text = _cfg.InstallDir,
-                Location = new Point(0, S(28)),
-                Width = S(434),
-                BackColor = Color.FromArgb(252, 249, 244),
+                Location = new Point(S(18), S(39)),
+                Width = S(462),
+                BackColor = Color.FromArgb(255, 253, 249),
                 ForeColor = Color.FromArgb(35, 29, 23),
-                BorderStyle = BorderStyle.FixedSingle
+                BorderStyle = BorderStyle.FixedSingle,
             };
-            int browseH = Math.Max(S(28), _dirBox.PreferredHeight + S(2));
-            var btnBrowse = new Button
+            _dirBox.TextChanged += (s, e) => UpdateDiskSpaceInfo();
+
+            int browseH = Math.Max(S(26), _dirBox.PreferredHeight + S(2));
+            _btnBrowse = new Button
             {
                 Text = "浏览…",
-                Location = new Point(S(444), S(27)),
-                Width = S(88),
+                Location = new Point(S(488), S(38)),
+                Width = S(86),
                 Height = browseH,
-                BackColor = Color.FromArgb(252, 249, 244),
+                BackColor = Color.FromArgb(246, 242, 233),
                 ForeColor = Color.FromArgb(35, 29, 23),
                 FlatStyle = FlatStyle.Flat,
-                Cursor = Cursors.Hand
+                Cursor = Cursors.Hand,
             };
-            btnBrowse.FlatAppearance.BorderColor = Color.FromArgb(207, 195, 174);
-            btnBrowse.FlatAppearance.MouseOverBackColor = Color.FromArgb(237, 231, 218);
-            btnBrowse.Click += (s, e) =>
+            _btnBrowse.FlatAppearance.BorderColor = Color.FromArgb(207, 195, 174);
+            _btnBrowse.FlatAppearance.MouseOverBackColor = Color.FromArgb(237, 231, 218);
+            _btnBrowse.Click += (s, e) =>
             {
                 using (var dlg = new FolderBrowserDialog { SelectedPath = _dirBox.Text, Description = "选择知络 KnowWeave 安装目录" })
                 {
@@ -1527,48 +2444,211 @@ namespace KnowWeaveInstaller
                 }
             };
 
-            _chkDesktop = new CheckBox { Text = "创建桌面快捷方式", Checked = _cfg.CreateDesktopShortcut, AutoSize = true, Location = new Point(0, S(72)) };
-            _chkStartMenu = new CheckBox { Text = "添加到「开始」菜单", Checked = _cfg.CreateStartMenuShortcut, AutoSize = true, Location = new Point(0, S(104)) };
-            _chkVenv = new CheckBox { Text = "自动检测并配置本地 Python 运行环境（推荐）", Checked = _cfg.SetupPythonEnv, AutoSize = true, Location = new Point(0, S(136)) };
-            _chkLaunch = new CheckBox { Text = "安装完成后立即启动 知络 KnowWeave", Checked = _cfg.LaunchAfterInstall, AutoSize = true, Location = new Point(0, S(168)) };
-
-            var progDivider = new Panel { Location = new Point(0, S(204)), Size = new Size(S(532), Math.Max(1, S(1))), BackColor = Color.FromArgb(226, 218, 203) };
-            _statusLbl = new Label
+            var cardDivider = new Panel
             {
-                Text = "点击「立即安装」开始部署知络桌面版。",
-                ForeColor = Color.FromArgb(95, 84, 71),
-                Location = new Point(0, S(216)),
-                Size = new Size(S(460), S(24)),
-                AutoEllipsis = true
+                Location = new Point(S(18), S(77)),
+                Size = new Size(S(556), Math.Max(1, S(1))),
+                BackColor = Color.FromArgb(234, 226, 211),
+            };
+            var optLbl = new Label
+            {
+                Text = "安装选项",
+                Font = new Font("Microsoft YaHei UI", 9.25f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(60, 52, 43),
+                BackColor = configCard.BackColor,
+                AutoSize = true,
+                Location = new Point(S(18), S(87)),
+            };
+            if (_hasBundledPython)
+            {
+                var rtBadge = new Label
+                {
+                    Text = "已内置独立 Python 3.13（免联网）",
+                    Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Bold),
+                    ForeColor = Color.FromArgb(31, 110, 84),
+                    BackColor = Color.FromArgb(232, 244, 239),
+                    AutoSize = true,
+                    Padding = new Padding(S(6), S(2), S(6), S(2)),
+                };
+                var badgeSz = TextRenderer.MeasureText(rtBadge.Text, rtBadge.Font);
+                int badgeX = Math.Max(S(140), S(574) - badgeSz.Width - S(12));
+                rtBadge.Location = new Point(badgeX, S(85));
+                configCard.Controls.Add(rtBadge);
+            }
+
+            _chkDesktop = new CheckBox
+            {
+                Text = "创建桌面快捷方式",
+                Checked = _cfg.CreateDesktopShortcut,
+                BackColor = configCard.BackColor,
+                AutoSize = true,
+                Location = new Point(S(18), S(118)),
+            };
+            _chkStartMenu = new CheckBox
+            {
+                Text = "添加到“开始”菜单",
+                Checked = _cfg.CreateStartMenuShortcut,
+                BackColor = configCard.BackColor,
+                AutoSize = true,
+                Location = new Point(S(304), S(118)),
+            };
+            _chkVenv = new CheckBox
+            {
+                Text = _hasBundledPython ? "已内置独立 Python 3.13（免联网）" : "自动配置本地 Python 环境（推荐）",
+                Checked = _hasBundledPython ? true : _cfg.SetupPythonEnv,
+                Enabled = !_hasBundledPython,
+                BackColor = configCard.BackColor,
+                AutoSize = true,
+                Location = new Point(S(18), S(154)),
+            };
+            _chkLaunch = new CheckBox
+            {
+                Text = "安装完成后立即启动 知络",
+                Checked = _cfg.LaunchAfterInstall,
+                BackColor = configCard.BackColor,
+                AutoSize = true,
+                Location = new Point(S(304), S(154)),
+            };
+
+            configCard.Controls.AddRange(new Control[]
+            {
+                dirLbl, _diskSpaceLbl, _dirBox, _btnBrowse, cardDivider, optLbl,
+                _chkDesktop, _chkStartMenu, _chkVenv, _chkLaunch
+            });
+            Controls.Add(configCard);
+
+            // 4) Real-Time Transfer Status Area
+            var statusCard = new KnowWeaveCardPanel
+            {
+                Location = new Point(S(24), S(344)),
+                Size = new Size(S(592), S(102)),
+            };
+
+            _stageLbl = new Label
+            {
+                Text = "点击“立即安装”开始部署知络桌面版。",
+                Font = new Font("Microsoft YaHei UI", 9.25f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(35, 29, 23),
+                BackColor = statusCard.BackColor,
+                Location = new Point(S(18), S(11)),
+                Size = new Size(S(480), S(22)),
+                AutoEllipsis = true,
             };
             _pctLbl = new Label
             {
                 Text = "0%",
-                Font = new Font("Consolas", 9.5f, FontStyle.Bold),
+                Font = new Font("Consolas", 10.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(154, 82, 30),
+                BackColor = statusCard.BackColor,
                 TextAlign = ContentAlignment.MiddleRight,
-                Location = new Point(S(464), S(215)),
-                Size = new Size(S(68), S(24))
+                Location = new Point(S(502), S(10)),
+                Size = new Size(S(72), S(22)),
             };
-            _bar = new KnowWeaveProgressBar { Location = new Point(0, S(246)), Width = S(532), Height = Math.Max(8, S(10)), Value = 0 };
+            _detailLbl = new Label
+            {
+                Text = _hasBundledPython
+                    ? "已检测到内置独立 Python 运行时，安装过程无需联网。"
+                    : "安装期间将自动测速择优高速 PyPI 镜像并实时汇报进度。",
+                Font = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(109, 97, 83),
+                BackColor = statusCard.BackColor,
+                Location = new Point(S(18), S(35)),
+                Size = new Size(S(556), S(18)),
+                AutoEllipsis = true,
+            };
+            _bar = new KnowWeaveProgressBar
+            {
+                Location = new Point(S(18), S(58)),
+                Width = S(556),
+                Height = Math.Max(8, S(10)),
+                Value = 0,
+            };
+            _metaLbl = new Label
+            {
+                Text = "已耗时 00:00",
+                Font = new Font("Consolas", 8.4f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(109, 97, 83),
+                BackColor = statusCard.BackColor,
+                Location = new Point(S(18), S(74)),
+                Size = new Size(S(420), S(20)),
+                AutoEllipsis = true,
+            };
+            _btnToggleLog = new Button
+            {
+                Text = "查看详细日志 ▾",
+                Font = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(154, 82, 30),
+                BackColor = statusCard.BackColor,
+                FlatStyle = FlatStyle.Flat,
+                TextAlign = ContentAlignment.MiddleRight,
+                Location = new Point(S(444), S(71)),
+                Size = new Size(S(130), S(24)),
+                Cursor = Cursors.Hand,
+                TabStop = true,
+            };
+            _btnToggleLog.FlatAppearance.BorderSize = 0;
+            _btnToggleLog.FlatAppearance.MouseOverBackColor = Color.FromArgb(242, 232, 219);
+            _btnToggleLog.Click += OnToggleLogClick;
 
-            body.Controls.AddRange(new Control[] { dirLbl, _dirBox, btnBrowse, _chkDesktop, _chkStartMenu, _chkVenv, _chkLaunch, progDivider, _statusLbl, _pctLbl, _bar });
-            Controls.Add(body);
+            statusCard.Controls.AddRange(new Control[] { _stageLbl, _pctLbl, _detailLbl, _bar, _metaLbl, _btnToggleLog });
+            Controls.Add(statusCard);
 
-            var footerLine = new Panel { Location = new Point(0, S(382)), Size = new Size(S(584), Math.Max(1, S(1))), BackColor = Color.FromArgb(226, 218, 203) };
-            Controls.Add(footerLine);
+            // 5) Collapsible Read-Only Monospace Log Panel (hidden by default)
+            _logPanel = new Panel
+            {
+                Location = new Point(S(24), S(454)),
+                Size = new Size(S(592), S(114)),
+                BackColor = BackColor,
+                Visible = false,
+            };
+            _logBox = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Multiline = true,
+                ReadOnly = true,
+                WordWrap = false,
+                ScrollBars = ScrollBars.Vertical,
+                Font = new Font("Consolas", 8.4f, FontStyle.Regular),
+                BackColor = Color.FromArgb(244, 239, 229),
+                ForeColor = Color.FromArgb(60, 52, 43),
+                BorderStyle = BorderStyle.FixedSingle,
+            };
+            _logPanel.Controls.Add(_logBox);
+            Controls.Add(_logPanel);
 
+            // 6) Footer Bar (docked at bottom so smooth height expansion moves buttons cleanly)
+            var footer = new Panel
+            {
+                Dock = DockStyle.Bottom,
+                Height = S(62),
+                BackColor = BackColor,
+            };
+            var footerLine = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = Math.Max(1, S(1)),
+                BackColor = Color.FromArgb(226, 218, 203),
+            };
+            var footerHint = new Label
+            {
+                Text = "免管理员权限 · 默认安装至当前用户目录",
+                Font = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(148, 134, 117),
+                BackColor = footer.BackColor,
+                AutoSize = true,
+                Location = new Point(S(24), S(22)),
+            };
             _btnInstall = new Button
             {
                 Text = "立即安装",
-                Location = new Point(S(344), S(396)),
-                Width = S(118),
+                Location = new Point(S(392), S(13)),
+                Width = S(120),
                 Height = S(36),
                 BackColor = Color.FromArgb(154, 82, 30),
                 ForeColor = Color.FromArgb(255, 253, 249),
                 Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
                 FlatStyle = FlatStyle.Flat,
-                Cursor = Cursors.Hand
+                Cursor = Cursors.Hand,
             };
             _btnInstall.FlatAppearance.BorderSize = 0;
             _btnInstall.FlatAppearance.MouseOverBackColor = Color.FromArgb(130, 68, 24);
@@ -1577,26 +2657,248 @@ namespace KnowWeaveInstaller
             _btnCancel = new Button
             {
                 Text = "取消",
-                Location = new Point(S(470), S(396)),
-                Width = S(88),
+                Location = new Point(S(520), S(13)),
+                Width = S(96),
                 Height = S(36),
                 BackColor = Color.FromArgb(252, 249, 244),
                 ForeColor = Color.FromArgb(35, 29, 23),
                 FlatStyle = FlatStyle.Flat,
-                Cursor = Cursors.Hand
+                Cursor = Cursors.Hand,
             };
             _btnCancel.FlatAppearance.BorderColor = Color.FromArgb(207, 195, 174);
             _btnCancel.FlatAppearance.MouseOverBackColor = Color.FromArgb(237, 231, 218);
-            _btnCancel.Click += (s, e) => Close();
+            _btnCancel.Click += OnCancelClick;
 
-            Controls.Add(_btnInstall);
-            Controls.Add(_btnCancel);
+            footer.Controls.AddRange(new Control[] { footerLine, footerHint, _btnInstall, _btnCancel });
+            Controls.Add(footer);
+            footer.BringToFront();
+
+            // Timers for live elapsed clock & smooth log drawer expansion
+            _elapsedTimer = new System.Windows.Forms.Timer { Interval = 500 };
+            _elapsedTimer.Tick += (s, e) =>
+            {
+                if (_installing && _uiWatch.IsRunning)
+                    RefreshMetaLine(InstallerCore.FormatElapsed(_uiWatch.Elapsed));
+            };
+
+            _resizeTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            _resizeTimer.Tick += OnResizeTimerTick;
+
+            UpdateDiskSpaceInfo();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_elapsedTimer != null)
+                {
+                    _elapsedTimer.Stop();
+                    _elapsedTimer.Dispose();
+                }
+                if (_resizeTimer != null)
+                {
+                    _resizeTimer.Stop();
+                    _resizeTimer.Dispose();
+                }
+                if (_cts != null)
+                {
+                    try { _cts.Cancel(); } catch { }
+                    try { _cts.Dispose(); } catch { }
+                    _cts = null;
+                }
+            }
+            base.Dispose(disposing);
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             NativeDpiAndChrome.ApplyWarmPaperTitleBar(Handle);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_installing)
+            {
+                e.Cancel = true;
+                RequestAbortInstall();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        private void UpdateDiskSpaceInfo()
+        {
+            string raw = (_dirBox.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(raw))
+            {
+                _diskSpaceLbl.ForeColor = Color.FromArgb(148, 134, 117);
+                _diskSpaceLbl.Text = "请输入有效的安装路径";
+                return;
+            }
+            try
+            {
+                string full = Path.GetFullPath(raw);
+                string root = Path.GetPathRoot(full);
+                if (string.IsNullOrEmpty(root) || root.StartsWith(@"\\", StringComparison.Ordinal))
+                {
+                    _diskSpaceLbl.ForeColor = Color.FromArgb(109, 97, 83);
+                    _diskSpaceLbl.Text = "网络路径（跳过剩余空间检测）";
+                    return;
+                }
+                var di = new DriveInfo(root);
+                if (!di.IsReady)
+                {
+                    _diskSpaceLbl.ForeColor = Color.FromArgb(180, 83, 9);
+                    _diskSpaceLbl.Text = "目标磁盘未就绪";
+                    return;
+                }
+                long freeBytes = di.AvailableFreeSpace;
+                const long MinRecommended = 500L * 1024L * 1024L;
+                string driveLabel = root.TrimEnd('\\');
+                if (freeBytes < MinRecommended)
+                {
+                    _diskSpaceLbl.ForeColor = Color.FromArgb(180, 83, 9);
+                    _diskSpaceLbl.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0} 可用空间偏低：{1}（建议 >= 500 MB）",
+                        driveLabel,
+                        InstallerCore.FormatBytes(freeBytes)
+                    );
+                }
+                else
+                {
+                    _diskSpaceLbl.ForeColor = Color.FromArgb(109, 97, 83);
+                    _diskSpaceLbl.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0} 可用空间：{1}",
+                        driveLabel,
+                        InstallerCore.FormatBytes(freeBytes)
+                    );
+                }
+            }
+            catch
+            {
+                _diskSpaceLbl.ForeColor = Color.FromArgb(148, 134, 117);
+                _diskSpaceLbl.Text = "无法检测目标磁盘剩余空间";
+            }
+        }
+
+        private void RefreshMetaLine(string elapsedText)
+        {
+            string el = string.IsNullOrEmpty(elapsedText) ? "00:00" : elapsedText;
+            if (string.IsNullOrEmpty(_lastSpeedOrMirror))
+                _metaLbl.Text = "已耗时 " + el;
+            else
+                _metaLbl.Text = _lastSpeedOrMirror + " · 已耗时 " + el;
+        }
+
+        private void AppendLog(string line)
+        {
+            if (string.IsNullOrEmpty(line) || _logBox.IsDisposed) return;
+            string ts = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            string entry = "[" + ts + "] " + line + Environment.NewLine;
+            if (_logBox.TextLength > 80000)
+            {
+                _logBox.Text = _logBox.Text.Substring(_logBox.TextLength - 40000);
+            }
+            _logBox.AppendText(entry);
+        }
+
+        private void OnToggleLogClick(object sender, EventArgs e)
+        {
+            _logExpanded = !_logExpanded;
+            _btnToggleLog.Text = _logExpanded ? "收起详细日志 ▴" : "查看详细日志 ▾";
+            _targetClientHeight = _logExpanded ? S(640) : S(520);
+            if (_logExpanded)
+                _logPanel.Visible = true;
+            _resizeTimer.Start();
+        }
+
+        private void OnResizeTimerTick(object sender, EventArgs e)
+        {
+            int curH = ClientSize.Height;
+            int diff = _targetClientHeight - curH;
+            int step = Math.Max(16, S(26));
+            if (Math.Abs(diff) <= step)
+            {
+                ClientSize = new Size(S(640), _targetClientHeight);
+                _resizeTimer.Stop();
+                if (!_logExpanded)
+                    _logPanel.Visible = false;
+                return;
+            }
+            int nextH = curH + (diff > 0 ? step : -step);
+            ClientSize = new Size(S(640), nextH);
+        }
+
+        private void SetConfigControlsEnabled(bool enabled)
+        {
+            _dirBox.Enabled = enabled;
+            _btnBrowse.Enabled = enabled;
+            _chkDesktop.Enabled = enabled;
+            _chkStartMenu.Enabled = enabled;
+            _chkVenv.Enabled = enabled && !_hasBundledPython;
+            _chkLaunch.Enabled = enabled;
+        }
+
+        private void OnCancelClick(object sender, EventArgs e)
+        {
+            if (_installing)
+            {
+                RequestAbortInstall();
+            }
+            else
+            {
+                Close();
+            }
+        }
+
+        private void RequestAbortInstall()
+        {
+            if (!_installing) return;
+            if (_cts != null && _cts.IsCancellationRequested) return;
+            var ans = MessageBox.Show(
+                this,
+                "确定要取消当前安装吗？\n正在进行的解压或依赖安装子进程将被安全中止。",
+                "取消安装",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning
+            );
+            if (ans == DialogResult.Yes && _cts != null && !_cts.IsCancellationRequested)
+            {
+                _btnCancel.Enabled = false;
+                _btnCancel.Text = "正在取消…";
+                _stageLbl.Text = "正在安全中止安装…";
+                _detailLbl.Text = "正在回收后台任务，请稍候…";
+                AppendLog("用户确认取消安装，正在安全中止后台任务…");
+                try { _cts.Cancel(); } catch { }
+            }
+        }
+
+        private void ApplyProgressUi(InstallProgress prog)
+        {
+            if (prog == null || IsDisposed) return;
+            int clamped = Math.Max(0, Math.Min(100, prog.Percent));
+            _stepBar.CurrentStep = prog.StepIndex;
+            _stepBar.Completed = (prog.StepIndex >= 3 && clamped >= 100);
+            _bar.Value = clamped;
+            _pctLbl.Text = clamped + "%";
+            _pctLbl.ForeColor = clamped >= 100
+                ? Color.FromArgb(31, 110, 84)
+                : Color.FromArgb(154, 82, 30);
+
+            if (!string.IsNullOrEmpty(prog.StageTitle))
+                _stageLbl.Text = prog.StageTitle;
+            if (!string.IsNullOrEmpty(prog.DetailLine))
+                _detailLbl.Text = prog.DetailLine;
+            if (!string.IsNullOrEmpty(prog.SpeedOrMirror))
+                _lastSpeedOrMirror = prog.SpeedOrMirror;
+
+            RefreshMetaLine(prog.ElapsedText);
+            if (!string.IsNullOrEmpty(prog.LogLine))
+                AppendLog(prog.LogLine);
         }
 
         private async void OnInstallClick(object sender, EventArgs e)
@@ -1615,46 +2917,122 @@ namespace KnowWeaveInstaller
                 return;
             }
 
-            _cfg.InstallDir = _dirBox.Text.Trim();
+            string targetDir = (_dirBox.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(targetDir))
+            {
+                MessageBox.Show(this, "请先选择有效的安装位置。", "知络 KnowWeave 安装向导", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            _cfg.InstallDir = targetDir;
             _cfg.CreateDesktopShortcut = _chkDesktop.Checked;
             _cfg.CreateStartMenuShortcut = _chkStartMenu.Checked;
             _cfg.SetupPythonEnv = _chkVenv.Checked;
             _cfg.LaunchAfterInstall = _chkLaunch.Checked;
 
-            _btnInstall.Enabled = false;
-            _btnCancel.Enabled = false;
-            _dirBox.Enabled = false;
+            _installing = true;
+            _lastSpeedOrMirror = "";
+            _stepBar.CurrentStep = 0;
+            _stepBar.Completed = false;
+            _bar.Value = 0;
             _bar.Active = true;
+            _pctLbl.Text = "0%";
+            _pctLbl.ForeColor = Color.FromArgb(154, 82, 30);
+            _logBox.Clear();
+            AppendLog("开始安装 知络 KnowWeave v" + InstallConfig.AppVersion + " -> " + _cfg.InstallDir);
+
+            SetConfigControlsEnabled(false);
+            _btnInstall.Enabled = false;
+            _btnInstall.Text = "安装中…";
+            _btnCancel.Enabled = true;
+            _btnCancel.Text = "取消安装";
+
+            _uiWatch.Restart();
+            _elapsedTimer.Start();
+            _cts = new CancellationTokenSource();
+            CancellationToken token = _cts.Token;
+            int runSeq = ++_installSeq;
 
             try
             {
-                await Task.Run(() => InstallerCore.RunInstall(_cfg, (pct, msg) =>
+                await Task.Run(() => InstallerCore.RunInstall(_cfg, (prog) =>
                 {
-                    BeginInvoke((Action)(() =>
+                    if (IsDisposed || !IsHandleCreated) return;
+                    try
                     {
-                        int clamped = Math.Max(0, Math.Min(100, pct));
-                        _bar.Value = clamped;
-                        _pctLbl.Text = clamped + "%";
-                        if (clamped >= 100) _pctLbl.ForeColor = Color.FromArgb(31, 110, 84);
-                        _statusLbl.Text = msg;
-                    }));
-                }));
+                        BeginInvoke((Action)(() =>
+                        {
+                            if (runSeq != _installSeq) return;
+                            ApplyProgressUi(prog);
+                        }));
+                    }
+                    catch { }
+                }, token));
+
+                _uiWatch.Stop();
+                _elapsedTimer.Stop();
                 _bar.Active = false;
+                _installing = false;
                 _finished = true;
+                _stepBar.CurrentStep = 3;
+                _stepBar.Completed = true;
+                _bar.Value = 100;
+                _pctLbl.Text = "100%";
+                _pctLbl.ForeColor = Color.FromArgb(31, 110, 84);
+                RefreshMetaLine(InstallerCore.FormatElapsed(_uiWatch.Elapsed));
+
                 _btnInstall.Text = "完成";
                 _btnInstall.BackColor = Color.FromArgb(31, 110, 84);
                 _btnInstall.FlatAppearance.MouseOverBackColor = Color.FromArgb(24, 92, 70);
                 _btnInstall.Enabled = true;
                 _btnCancel.Text = "关闭";
                 _btnCancel.Enabled = true;
+                UpdateDiskSpaceInfo();
+            }
+            catch (OperationCanceledException)
+            {
+                _installSeq++;
+                _uiWatch.Stop();
+                _elapsedTimer.Stop();
+                _bar.Active = false;
+                _installing = false;
+                _stepBar.CurrentStep = 0;
+                _stepBar.Completed = false;
+                _stageLbl.Text = "安装已取消 — 可调整选项后重新点击“立即安装”";
+                _detailLbl.Text = "已安全中止后台任务，未残留运行中的子进程。";
+                AppendLog("安装已由用户安全取消，表单已恢复可用。");
+
+                SetConfigControlsEnabled(true);
+                _btnInstall.Text = "立即安装";
+                _btnInstall.Enabled = true;
+                _btnCancel.Text = "取消";
+                _btnCancel.Enabled = true;
+                UpdateDiskSpaceInfo();
             }
             catch (Exception ex)
             {
+                _installSeq++;
+                _uiWatch.Stop();
+                _elapsedTimer.Stop();
                 _bar.Active = false;
-                MessageBox.Show("安装过程中出现错误：\n" + ex.Message, "知络 KnowWeave 安装失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                _installing = false;
+                AppendLog("安装失败：" + ex.Message);
+                MessageBox.Show(this, "安装过程中出现错误：\n" + ex.Message, "知络 KnowWeave 安装失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+
+                SetConfigControlsEnabled(true);
+                _btnInstall.Text = "立即安装";
                 _btnInstall.Enabled = true;
+                _btnCancel.Text = "取消";
                 _btnCancel.Enabled = true;
-                _dirBox.Enabled = true;
+                UpdateDiskSpaceInfo();
+            }
+            finally
+            {
+                if (_cts != null)
+                {
+                    try { _cts.Dispose(); } catch { }
+                    _cts = null;
+                }
             }
         }
     }

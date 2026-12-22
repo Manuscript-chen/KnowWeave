@@ -3563,7 +3563,17 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
     import httpx
     from playwright.sync_api import sync_playwright
 
-    t0 = _step("Layer 4: 桌面 (1280×800) 与手机 (360×780) 双视口全 7 项一级目的地 + EN 零 CJK UI 壳冒烟")
+    probes_dir = str((ROOT / ".agents" / "skills" / "verify-knowweave" / "scripts").resolve())
+    if probes_dir not in sys.path:
+        sys.path.insert(0, probes_dir)
+    from ui_probes import (  # type: ignore[import-not-found]
+        probe_collapsed_sidebar_tooltip,
+        probe_multiline_composer,
+        probe_tab_click_stability,
+        run_ui_audit,
+    )
+
+    t0 = _step("Layer 4: 桌面 (1280×800) 与手机 (360×780) 双视口全 7 项一级目的地 + U1–U12 感官巡检 + EN 零 CJK UI 壳冒烟")
     port = _pick_ephemeral_port()
     base_url = f"http://127.0.0.1:{port}"
     viewport_reports: dict[str, Any] = {}
@@ -3689,6 +3699,7 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
 
                         visited: list[str] = []
                         max_overflow_x = 0
+                        ui_audit_errors: list[dict[str, Any]] = []
 
                         if is_mob:
                             # Scheme 2 contract: mobile floating ball is OFF by default and MUST NOT block bottom taps
@@ -3766,17 +3777,27 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
                                 raise SystemExit(f"[FAIL] Layer 4 [{vp_key}] destination '{dest}' horizontal overflow={probe['overflowX']}px")
                             max_overflow_x = max(max_overflow_x, int(probe["overflowX"]))
 
-                            # Core interactive checks on ALL 7 destinations across BOTH desktop (1280x800) & mobile (360x780)
+                            # Core interactive checks + perceptual UI audit (U1-U12) on ALL 7 destinations
+                            audit_res = run_ui_audit(page, view=dest)
+                            ui_audit_errors.extend(f for f in (audit_res.get("findings") or []) if f.get("severity") == "error")
+
                             if dest == "daily":
                                 has_daily_ctl = page.evaluate("() => document.querySelectorAll('#homeDailyLayer button').length > 0")
                                 if not has_daily_ctl:
                                     raise SystemExit(f"[FAIL] Layer 4 [{vp_key}] daily destination missing interactive buttons")
+                                if not is_mob:
+                                    ui_audit_errors.extend(
+                                        f for f in probe_collapsed_sidebar_tooltip(page, view="daily") if f.get("severity") == "error"
+                                    )
                             elif dest == "chat":
                                 chat_input = page.locator("#input-0, #view-chat textarea").first
                                 chat_input.wait_for(state="visible", timeout=6000)
                                 chat_input.click()
                                 chat_input.blur()
                                 page.wait_for_timeout(160)
+                                ui_audit_errors.extend(
+                                    f for f in probe_multiline_composer(page, view="chat") if f.get("severity") == "error"
+                                )
                             elif dest == "notes":
                                 if not is_mob:
                                     page.locator("#btnNewNote").wait_for(state="visible", timeout=6000)
@@ -3807,6 +3828,9 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
                                 if not has_graph_ui:
                                     raise SystemExit(f"[FAIL] Layer 4 [{vp_key}] graph destination missing visible interactive UI")
                             elif dest == "learn":
+                                ui_audit_errors.extend(
+                                    f for f in probe_tab_click_stability(page, "#learnTabSeg", view="learn") if f.get("severity") == "error"
+                                )
                                 wrong_tab = page.locator('#learnTabSeg button[data-t="wrong"]').first
                                 wrong_tab.wait_for(state="visible", timeout=6000)
                                 wrong_tab.click()
@@ -3820,15 +3844,40 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
                                 imp_btn.wait_for(state="visible", timeout=6000)
                                 imp_btn.click()
                                 page.wait_for_selector("#modalRoot:not(.hidden)", state="visible", timeout=5000)
+                                modal_audit = run_ui_audit(page, view="media:import_modal")
+                                ui_audit_errors.extend(f for f in (modal_audit.get("findings") or []) if f.get("severity") == "error")
                                 page.keyboard.press("Escape")
                                 page.wait_for_selector("#modalRoot.hidden", state="attached", timeout=5000)
                             elif dest == "studio":
                                 if not is_mob:
                                     page.wait_for_selector("#studioContent", state="visible", timeout=6000)
+                                    bg_sub = page.locator("#studioSubTabsHost [data-st-subtab='set_bg']").first
+                                    if bg_sub.count() and bg_sub.is_visible():
+                                        bg_sub.click()
+                                        page.wait_for_timeout(320)
+                                        bg_audit = run_ui_audit(page, view="studio:set_bg")
+                                        ui_audit_errors.extend(f for f in (bg_audit.get("findings") or []) if f.get("severity") == "error")
                                     page.keyboard.press("Escape")
                                     page.wait_for_timeout(140)
                                 else:
                                     page.locator("#view-studio .st-mob-index-page, #view-studio button").first.wait_for(state="visible", timeout=6000)
+                                    # Verify mobile Settings detail switch alignment & live BG canvas
+                                    bg_row = page.locator("#view-studio button, #view-studio [role='button']", has_text="背景纹理与动效").first
+                                    if bg_row.count() and bg_row.is_visible():
+                                        bg_row.click()
+                                        page.wait_for_timeout(380)
+                                        mbg_audit = run_ui_audit(page, view="studio:mob_bg")
+                                        ui_audit_errors.extend(f for f in (mbg_audit.get("findings") or []) if f.get("severity") == "error")
+                                        page.evaluate(
+                                            """() => {
+                                              const b = Array.from(document.querySelectorAll('#view-studio button')).find(x => {
+                                                const r = x.getBoundingClientRect();
+                                                return r.left < 80 && r.top < 80 && r.width > 0;
+                                              });
+                                              if (b) b.click();
+                                            }"""
+                                        )
+                                        page.wait_for_timeout(260)
                                     # Verify unified mobile ≡ drawer navigates cleanly back out of Settings to Today
                                     menu_btn = page.locator("#view-studio .kw-mob-menu-btn >> visible=true").first
                                     menu_btn.wait_for(state="visible", timeout=6000)
@@ -3839,6 +3888,10 @@ def check_layer4_dual_viewport_smoke() -> dict[str, Any]:
 
                             visited.append(dest)
 
+                        if ui_audit_errors:
+                            raise SystemExit(
+                                f"[FAIL] Layer 4 [{vp_key}] perceptual UI audit (U1-U12) detected {len(ui_audit_errors)} defects: {ui_audit_errors[:5]}"
+                            )
                         if console_errors or page_errors or http_errors or request_failures:
                             raise SystemExit(
                                 f"[FAIL] Layer 4 [{vp_key}] runtime errors: console={console_errors} "

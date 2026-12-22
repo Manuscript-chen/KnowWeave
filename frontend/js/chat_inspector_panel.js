@@ -1,7 +1,8 @@
 /* 对话工作台子模块：右侧透视栏 / 逻辑链图谱 / 代码练习台 IDE / 教学参数调校弹窗 */
 import { api } from './api.js?v=84';
 import { getPendingSyncConflicts } from './sync_manager.js?v=84';
-import { MATH_META, esc, toast, openModal, composeControllerMethods } from './ui.js?v=84';
+import { MATH_META, esc, toast, openModal, enhanceSelects, animatePanelToggle, composeControllerMethods } from './ui.js?v=84';
+import { isReducedMotion, scaledMs } from './motion.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { renderMarkdown, renderInlineMath } from './markdown.js?v=84';
 import { mountVSCodeIDE, guessLangFromPath } from './code_ide.js?v=84';
@@ -87,20 +88,63 @@ class _ChatInspectorPanel {
   }
   this._hasPendingAutoCode = false;
   this._syncActiveCodeFileFromDeck(sid);
+  const isClosing = Boolean(document.getElementById('chatInspector')?.classList.contains('is-closing'));
+  this._inspAnimSeq = (this._inspAnimSeq || 0) + 1;
+  try { this._inspCloseAnim?.cancel?.(); } catch {}
+  this._inspCloseAnim = null;
+  const wasOpen = this.inspectorOpen && !isClosing;
   this.inspectorOpen = true;
   this.inspectorTab = 'code';
+  this.inspectorDesktopCollapsed = false;
   this.inspectorMobileCollapsed = false;
-  this.inspectorMobileHeightVh = Math.max(76, this.inspectorMobileHeightVh || 76);
+  if (!Number.isFinite(this.inspectorMobileHeightVh) || this.inspectorMobileHeightVh < 44 || (this.inspectorMobileHeightVh > 66 && this.inspectorMobileHeightVh < 90)) {
+   this.inspectorMobileHeightVh = 54;
+  }
+  if (!wasOpen) this._pendingInspectorEnterAnim = true;
   this.ensureBankCodeExercisesMerged();
   this.render();
  }
 
  stepCodeDeck(delta) {
   const n = this.codeDeck.length;
-  if (!n) return;
-  this.codeDeckIdx = (this.codeDeckIdx + delta + n) % n;
-  this._syncActiveCodeFileFromDeck(this.focusedSessionId() || this.activeSid);
-  this.refreshInspector();
+  if (!n || this._steppingCodeDeck) return;
+  const oldBody = document.querySelector('#vscProblemRefCard .vsc-problem-body');
+  const shouldAnim = !isReducedMotion() && oldBody && getComputedStyle(oldBody).display !== 'none' && typeof oldBody.animate === 'function';
+  const commitStep = (animateIn = false) => {
+   this.codeDeckIdx = (this.codeDeckIdx + delta + n) % n;
+   this._syncActiveCodeFileFromDeck(this.focusedSessionId() || this.activeSid);
+   this.refreshInspector();
+   if (animateIn) {
+    requestAnimationFrame(() => {
+     const nextBody = document.querySelector('#vscProblemRefCard .vsc-problem-body');
+     if (nextBody && getComputedStyle(nextBody).display !== 'none' && typeof nextBody.animate === 'function') {
+      nextBody.animate(
+       [
+        { opacity: 0, transform: 'translate3d(0, 18px, 0) scale(0.985)' },
+        { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+       ],
+       { duration: scaledMs(230), easing: 'cubic-bezier(0.22, 1.08, 0.36, 1)' }
+      );
+     }
+    });
+   }
+  };
+  if (!shouldAnim) {
+   commitStep(false);
+   return;
+  }
+  this._steppingCodeDeck = true;
+  const anim = oldBody.animate(
+   [
+    { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+    { opacity: 0, transform: 'translate3d(0, 16px, 0) scale(0.985)' },
+   ],
+   { duration: scaledMs(140), easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }
+  );
+  anim.finished.catch(() => {}).finally(() => {
+   this._steppingCodeDeck = false;
+   commitStep(true);
+  });
  }
 
  maybeAutoTriggerCodePractice(sid) {
@@ -414,7 +458,7 @@ class _ChatInspectorPanel {
    }
   }
 
-  const isFullMob = !this.inspectorMobileCollapsed && this.inspectorMobileHeightVh >= 76;
+  const isFullMob = !this.inspectorMobileCollapsed && this.inspectorMobileHeightVh >= 90;
   return `
    <div class="insp-resize-bar hide-on-mobile" id="inspResizeBar" title="左右拖动调宽，松手吸附收起 / 标准 / 半屏（双击恢复标准宽度）"><i></i></div>
    <button type="button" class="insp-collapsed-strip hide-on-mobile" id="btnExpandInspStrip" title="展开${esc(panelLabel)}">
@@ -431,10 +475,10 @@ class _ChatInspectorPanel {
         ? '参考来源已收起'
         : '逻辑链已收起'
       : this.inspectorTab === 'code'
-      ? '上下拖动调高 · 代码练习'
+      ? '上下拖动吸附 · 代码练习'
       : this.inspectorTab === 'sources'
-      ? '上下拖动调高 · 参考来源'
-      : '上下拖动调高 · 逻辑链'
+      ? '上下拖动吸附 · 参考来源'
+      : '上下拖动吸附 · 逻辑链'
     }</span>
     <div style="margin-left:auto;display:flex;align-items:center;gap:4px;flex:none">
      <button type="button" class="btn sm ghost" id="btnCollapseMobSheet" data-open-dir="up" aria-expanded="${!this.inspectorMobileCollapsed}" style="height:24px;min-height:24px;padding:0 8px;font-size:12px"><span>${
@@ -533,27 +577,67 @@ class _ChatInspectorPanel {
   this.bindInspectorEvents();
  }
 
- bindInspectorEvents() {
+ closeInspectorAnimated({ markManual = true } = {}) {
+  const seq = (this._inspAnimSeq = (this._inspAnimSeq || 0) + 1);
   const el = document.getElementById('chatInspector');
-  if (!el) return;
-  const closeInsp = () => {
+  const bd = document.getElementById('inspBackdrop');
+  const commitClose = () => {
+   if (seq !== this._inspAnimSeq) return;
+   this._inspCloseAnim = null;
    const curSid = this.focusedSessionId();
-   if (!this._inspManualClosedSids) this._inspManualClosedSids = new Set();
-   if (curSid) this._inspManualClosedSids.add(curSid);
-   if (this.inspectorTab === 'code') {
-    if (this._autoCodeTriggeredBy) {
-     this._autoCodeDismissedIds.add(this._autoCodeTriggeredBy);
+   if (markManual) {
+    if (!this._inspManualClosedSids) this._inspManualClosedSids = new Set();
+    if (curSid) this._inspManualClosedSids.add(curSid);
+    if (this.inspectorTab === 'code') {
+     if (this._autoCodeTriggeredBy) {
+      this._autoCodeDismissedIds.add(this._autoCodeTriggeredBy);
+     }
+     this.inspectorTab = 'logic';
+     this._codeWsManualClosed = true;
     }
-    this.inspectorTab = 'logic';
-    this._codeWsManualClosed = true;
    }
    this.inspectorOpen = false;
    this.inspectorMobileCollapsed = false;
    this._inspUserManualOpen = false;
    this.render();
   };
+  if (!el || isReducedMotion() || typeof el.animate !== 'function' || el.classList.contains('is-closing')) {
+   commitClose();
+   return;
+  }
+  const isDesk = (window.innerWidth || 1280) > 860;
+  el.classList.add('is-closing');
+  if (bd && !bd.classList.contains('is-split-pass') && typeof bd.animate === 'function') {
+   bd.animate([{ opacity: 1 }, { opacity: 0 }], {
+    duration: scaledMs(isDesk ? 185 : 235),
+    easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
+    fill: 'forwards',
+   });
+  }
+  const keyframes = isDesk
+   ? [
+      { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+      { opacity: 0, transform: 'translate3d(34px, 0, 0) scale(0.99)' },
+     ]
+   : [
+      { transform: 'translate3d(0, 0, 0)' },
+      { transform: 'translate3d(0, 100%, 0)' },
+     ];
+  const anim = el.animate(keyframes, {
+   duration: scaledMs(isDesk ? 195 : 250),
+   easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
+   fill: 'forwards',
+  });
+  this._inspCloseAnim = anim;
+  anim.finished.catch(() => {}).finally(commitClose);
+ }
+
+ bindInspectorEvents() {
+  const el = document.getElementById('chatInspector');
+  if (!el) return;
+  const closeInsp = () => this.closeInspectorAnimated({ markManual: true });
   const syncMobHandleUI = () => {
-   const isFull = !this.inspectorMobileCollapsed && this.inspectorMobileHeightVh >= 76;
+   const isFull = !this.inspectorMobileCollapsed && this.inspectorMobileHeightVh >= 90;
    el.classList.toggle('is-fullscreen-sheet', isFull);
    const colBtn = el.querySelector('#btnCollapseMobSheet');
    if (colBtn) {
@@ -579,26 +663,27 @@ class _ChatInspectorPanel {
   };
 
   const applyMobSheetHeight = (vh, collapsed = false) => {
-   const clamped = Math.max(28, Math.min(86, Math.round(vh)));
-   if (!collapsed && clamped < 74) {
+   const clamped = Math.max(32, Math.min(100, Math.round(vh)));
+   const isFull = !collapsed && clamped >= 90;
+   if (!collapsed && !isFull) {
     this._prevSheetVh = clamped;
    }
-   this.inspectorMobileHeightVh = clamped;
+   this.inspectorMobileHeightVh = isFull ? 100 : clamped;
    this.inspectorMobileCollapsed = Boolean(collapsed);
-   this.inspectorMobileSplit = !collapsed && clamped < 74;
+   this.inspectorMobileSplit = !collapsed && !isFull;
    try {
-    localStorage.setItem('kw_code_sheet_h_v1', String(clamped));
+    localStorage.setItem('kw_code_sheet_h_v1', String(this.inspectorMobileHeightVh));
    } catch {}
    el.classList.toggle('is-collapsed-bar', this.inspectorMobileCollapsed);
    el.classList.toggle('is-mobile-split', (this.inspectorTab === 'code' || this.inspectorTab === 'logic') && this.inspectorMobileSplit);
-   el.style.setProperty('--kw-sheet-h', `${clamped}dvh`);
+   el.style.setProperty('--kw-sheet-h', isFull ? '100dvh' : `${this.inspectorMobileHeightVh}dvh`);
    const ws = this.root.querySelector('.chat-workspace');
    if (ws) {
-    const nextActiveH = this.inspectorMobileCollapsed ? '48px' : clamped >= 74 ? '0px' : `${clamped}dvh`;
+    const nextActiveH = this.inspectorMobileCollapsed ? 'calc(48px + var(--kw-safe-bottom))' : isFull ? '0px' : `${this.inspectorMobileHeightVh}dvh`;
     ws.style.setProperty('--kw-active-sheet-h', nextActiveH);
    }
    const bd = document.getElementById('inspBackdrop');
-   bd?.classList.toggle('is-split-pass', this.inspectorMobileCollapsed || clamped < 74);
+   bd?.classList.toggle('is-split-pass', this.inspectorMobileCollapsed || !isFull);
    syncMobHandleUI();
    requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
   };
@@ -623,12 +708,12 @@ class _ChatInspectorPanel {
   el.querySelector('#btnCloseInspDesktop')?.addEventListener('click', closeInsp);
   el.querySelector('#btnCollapseMobSheet')?.addEventListener('click', (e) => {
    e.stopPropagation();
-   applyMobSheetHeight(this.inspectorMobileHeightVh || 56, !this.inspectorMobileCollapsed);
+   applyMobSheetHeight(this._prevSheetVh || 54, !this.inspectorMobileCollapsed);
   });
   el.querySelector('#btnFullMobSheet')?.addEventListener('click', (e) => {
    e.stopPropagation();
-   const isFull = !this.inspectorMobileCollapsed && this.inspectorMobileHeightVh >= 76;
-   const targetVh = isFull ? (this._prevSheetVh && this._prevSheetVh < 74 ? this._prevSheetVh : 56) : 84;
+   const isFull = !this.inspectorMobileCollapsed && this.inspectorMobileHeightVh >= 90;
+   const targetVh = isFull ? (this._prevSheetVh && this._prevSheetVh < 85 ? this._prevSheetVh : 54) : 100;
    applyMobSheetHeight(targetVh, false);
   });
   el.querySelector('#btnDeckPrev')?.addEventListener('click', (e) => {
@@ -649,7 +734,7 @@ class _ChatInspectorPanel {
    const toggleBtn = el.querySelector('#btnToggleVscProb');
    const openNow = !curSt._codeProbCollapsed;
    card?.classList.toggle('is-open', openNow);
-   if (bodyEl) bodyEl.style.display = openNow ? '' : 'none';
+   if (bodyEl) animatePanelToggle(bodyEl, openNow);
    if (toggleBtn) {
     toggleBtn.setAttribute('aria-expanded', String(openNow));
     toggleBtn.innerHTML = `<span>${openNow ? '收起题面' : '展开题面'}</span><svg class="kw-fold-chev ${openNow ? 'is-open' : ''}" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg>`;
@@ -662,20 +747,37 @@ class _ChatInspectorPanel {
     if ((window.innerWidth || 1280) > 860) return;
     e.preventDefault();
     const vhTotal = Math.max(360, window.innerHeight || 800);
-    const maxPx = Math.max(240, vhTotal - 108);
+    const maxPx = vhTotal;
     const startY = e.clientY;
     const curRectH = el.getBoundingClientRect().height;
-    const startH = this.inspectorMobileCollapsed ? 48 : (curRectH > 44 ? curRectH : (this.inspectorMobileHeightVh / 100) * vhTotal);
+    const startH = this.inspectorMobileCollapsed ? 52 : (curRectH > 44 ? curRectH : (Math.min(100, this.inspectorMobileHeightVh || 58) / 100) * vhTotal);
     let curVh = (startH / vhTotal) * 100;
     let lastY = startY;
     let lastT = performance.now();
     let vy = 0; // 正值=向上拉，负值=向下收
     let dragged = false;
+    let pendingDy = 0;
+    let rafId = 0;
     el.classList.add('is-dragging-sheet');
     if (this.inspectorMobileCollapsed) {
      el.classList.remove('is-collapsed-bar');
     }
+    el.style.setProperty('--kw-sheet-h', `${Math.round(startH)}px`);
     handle.setPointerCapture?.(e.pointerId);
+    const flushDragFrame = () => {
+     rafId = 0;
+     if (pendingDy < 0 && !this.inspectorMobileCollapsed) {
+      // 向下拖动纯 GPU translate3d，零 layout 重排，锁定 60fps 丝滑跟手
+      const maxDown = Math.max(0, startH - 52);
+      const downPx = Math.min(maxDown, -pendingDy);
+      el.style.setProperty('--kw-sheet-h', `${Math.round(startH)}px`);
+      el.style.transform = `translate3d(0, ${Math.round(downPx)}px, 0)`;
+     } else {
+      const nextPx = Math.max(52, Math.min(maxPx, startH + pendingDy));
+      el.style.removeProperty('transform');
+      el.style.setProperty('--kw-sheet-h', `${Math.round(nextPx)}px`);
+     }
+    };
     const onMove = (ev) => {
      const dy = startY - ev.clientY;
      const now = performance.now();
@@ -683,38 +785,38 @@ class _ChatInspectorPanel {
      vy = (lastY - ev.clientY) / dt;
      lastY = ev.clientY;
      lastT = now;
-     if (Math.abs(dy) > 4) dragged = true;
+     if (Math.abs(dy) > 3) dragged = true;
      if (!dragged) return;
-     const nextPx = Math.max(48, Math.min(maxPx, startH + dy));
+     pendingDy = dy;
+     const nextPx = Math.max(52, Math.min(maxPx, startH + dy));
      curVh = (nextPx / vhTotal) * 100;
-     el.classList.toggle('is-collapsed-bar', nextPx <= 60);
-     el.classList.toggle('is-fullscreen-sheet', curVh >= 76);
-     el.style.setProperty('--kw-sheet-h', `${Math.round(nextPx)}px`);
-     const ws = this.root.querySelector('.chat-workspace');
-     if (ws) {
-      ws.style.setProperty('--kw-active-sheet-h', curVh >= 74 ? '0px' : `${Math.round(nextPx)}px`);
-     }
+     if (!rafId) rafId = requestAnimationFrame(flushDragFrame);
     };
     const onUp = (ev) => {
+     if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+     }
      el.classList.remove('is-dragging-sheet');
+     el.style.removeProperty('transform');
      handle.releasePointerCapture?.(ev.pointerId);
      handle.removeEventListener('pointermove', onMove);
      handle.removeEventListener('pointerup', onUp);
      handle.removeEventListener('pointercancel', onUp);
      if (!dragged) {
       if (this.inspectorMobileCollapsed) {
-       applyMobSheetHeight(this._prevSheetVh || 56, false);
+       applyMobSheetHeight(this._prevSheetVh || 58, false);
       }
       return;
      }
-     // 按松手速度 + 位置吸附三档：收起 (48px) / 半屏 (56dvh) / 全屏 (84dvh，底部仍留 ≥96px 给功能球)
+     // 按松手速度 + 位置平滑吸附三档：收起 (48px) / 半屏 (54dvh) / 全屏 (100dvh 贴齐顶底)
      const projectedVh = curVh + vy * 120;
-     if (projectedVh < 26 || (vy < -0.55 && curVh < 58)) {
-      applyMobSheetHeight(56, true);
-     } else if (projectedVh >= 70 || (vy > 0.55 && curVh > 42)) {
-      applyMobSheetHeight(84, false);
+     if (projectedVh < 26 || (vy < -0.55 && curVh < 54)) {
+      applyMobSheetHeight(54, true);
+     } else if (projectedVh >= 76 || (vy > 0.55 && curVh > 48)) {
+      applyMobSheetHeight(100, false);
      } else {
-      applyMobSheetHeight(56, false);
+      applyMobSheetHeight(54, false);
      }
     };
     handle.addEventListener('pointermove', onMove);
@@ -845,7 +947,7 @@ class _ChatInspectorPanel {
    const curFile = st?.activeCodeFile || {
     path: 'practice/scratch.py',
     language: 'python',
-    content: '# 在此自由编写练习代码，完成后可点击「请 AI 审阅辅导」直接发送源码与运行输出\n\ndef main():\n    print("ready")\n\nif __name__ == "__main__":\n    main()\n',
+    content: '# 在这里自由编写练习代码，完成后点“请 AI 审阅辅导”即可发送源码和运行结果\n\ndef main():\n    print("ready")\n\nif __name__ == "__main__":\n    main()\n',
     stdin: '',
     lastResult: null,
    };
@@ -1108,6 +1210,7 @@ class _ChatInspectorPanel {
     <button type="button" class="btn primary" id="btnSaveTune">应用到当前会话</button>
    `,
    onMount: (mRoot, close) => {
+    enhanceSelects(mRoot);
     mRoot.querySelectorAll('[data-persona-id]').forEach((card) => {
      card.onclick = () => {
       pickedPersona = card.dataset.personaId;

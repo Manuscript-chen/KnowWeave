@@ -658,7 +658,7 @@ GRADE_PROMPT = f"""你是耐心且严谨的阅卷老师。请根据参考答案�
 学生答案：{{given}}"""
 
 WRONG_CAUSE_PROMPT = f"""学生答错了一道题。请结合学习者背景，严格依据下方给出的选项原文、参考答案与学生思路，从以下错因中选择最主要的一个：概念不清 / 方法不会 / 计算失误 / 审题错误 / 粗心。
-硬性约束：必须对照真实选项原文解释为什么学生所选选项不对以及思路卡在哪一步；严禁凭空猜测其他选项含义，严禁质疑或推翻已给定的标准答案。
+硬性约束：必须对照真实选项原文解释为什么学生所选选项不对以及思路卡在哪一步；严禁凭空猜测其他选项含义，严禁质疑或推翻已给定的标准答案。涉及二进制补码、最高位/低位或数值换算时，务必逐位核对 0/1 与正负号后再下结论，严禁把 1000 0000 等误称全 1。
 只输出 JSON：{{{{"cause": "错因", "reason": "一两句话精准点出学生为什么会选/算出这个错误答案、究竟卡在哪一步，不要用工单编号或审计腔"}}}}
 
 题型：{{qtype}}
@@ -671,7 +671,7 @@ WRONG_ANALYSIS_PROMPT = f"""请像老师面对面讲错题一样分析下面这�
 {{{{"cause": "概念不清|方法不会|计算失误|审题错误|粗心", "analysis": "直接说清错在哪一步、为什么会这样想", "approach": "下次遇到这类题怎么一步步下手",
   "variant": {{{{"stem": "一道同考点、老师口述风格的变式题", "answer": "变式题答案", "explanation": "简明解析"}}}}}}}}
 {_QUIZ_STYLE_GUARD}
-硬性约束：必须严格对照下方给出的选项原文、参考答案与学生错选来剖析；严禁凭空猜测选项内容或把正确选项与错选说反。
+硬性约束：必须严格对照下方给出的选项原文、参考答案与学生错选来剖析；严禁凭空猜测选项内容或把正确选项与错选说反。涉及二进制补码、最高位/低位或数值换算时，务必逐位核对 0/1 与正负号后再下结论，严禁把 1000 0000 等误称全 1。
 坏例子：排查风险项 R1/R2，完成安全审计与门禁闭环。
 好例子：你把带负权边的图也直接套了 Dijkstra，忽略了“已确定最短距离的点不会再变短”这个前提；下次先看边权有没有负数。
 
@@ -1668,7 +1668,7 @@ def wrong_book(cause: str | None = None, include_graduated: bool = False) -> lis
     if not include_graduated:
         sql += " AND w.graduated=0"
     rows = db.q(sql + " ORDER BY w.last_wrong DESC", params)
-    now = datetime.now(timezone.utc)
+    now = config.utc_now()
     out = []
     for r in rows:
         q = get_question(r["question_id"])
@@ -1801,7 +1801,7 @@ def pick_interleave(concept_ids: list[str], k: int = 2) -> list[dict]:
                 _add(nc.get("id"), rel, name)
                 _add(nc.get("name"), rel, name)
 
-    now = datetime.now(timezone.utc)
+    now = config.utc_now()
     scored = []
     for wb in wrong_book():
         q = wb["question"]

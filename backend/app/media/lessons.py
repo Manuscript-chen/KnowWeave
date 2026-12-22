@@ -679,7 +679,7 @@ async def ask_lesson_question(lesson_id: str, body: Any, *, llm_for_fn: Callable
         "a": answer,
         "anchor_sec": ctx_window["anchor_sec"],
         "anchor_ts": anchor_ts,
-        "meta": f"锚点 [{anchor_ts}] · 携带前后 {win_count} 段{vision_tag} · 模板 {assembled.template}",
+        "meta": f"锚点 [{anchor_ts}] · 携带前后 {win_count} 段{vision_tag}",
         "citations": citations,
         "used_vision_slides": used_vision_slides,
         "created": db.now(),

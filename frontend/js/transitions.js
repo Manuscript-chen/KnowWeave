@@ -109,6 +109,21 @@ function ensureCirclePortal() {
  return portalEl;
 }
 
+export function cancelMorphTransition() {
+ activeToken += 1;
+ clearTimeout(cleanupTimer);
+ cleanupTimer = 0;
+ clearMorphClasses();
+ if (portalEl) portalEl.classList.add('hidden');
+ if (activeVT) {
+  try { activeVT.skipTransition(); } catch {}
+  activeVT = null;
+ }
+ if (typeof document !== 'undefined') {
+  document.documentElement?.classList.remove('view-switching');
+ }
+}
+
 export async function runMorphTransition({
  originX,
  originY,
@@ -143,16 +158,22 @@ export async function runMorphTransition({
  if (prefersReducedMotion() || root.dataset.animViewMorph === '0') {
   await onCommit?.();
   if (incomingEl && token === activeToken) {
-   trackAnim(incomingEl.animate([{ opacity: 0.45 }, { opacity: 1 }], { duration: scaledMs(100), easing: 'ease-out', fill: 'none' }));
+   trackAnim(
+    incomingEl.animate([{ opacity: 0.55 }, { opacity: 1 }], {
+     duration: scaledMs(110),
+     easing: 'ease-out',
+     fill: 'none',
+    })
+   );
   }
   return;
  }
 
  const motion = getMotionTier();
- const morphToCircleMs = scaledMs(motion === 1 ? 52 : 68);
- const expandMs = scaledMs(motion === 1 ? 230 : 290);
- const reboundMs = scaledMs(motion === 1 ? 170 : 220);
- const maxR = Math.hypot(Math.max(ox, vw - ox), Math.max(oy, vh - oy)) + 24;
+ const morphToCircleMs = scaledMs(motion === 1 ? 48 : 62);
+ const expandMs = scaledMs(motion === 1 ? 230 : 295);
+ const reboundMs = scaledMs(motion === 1 ? 160 : 210);
+ const maxR = Math.hypot(Math.max(ox, vw - ox), Math.max(oy, vh - oy)) + 28;
 
  const portal = ensureCirclePortal();
  const anchor = portal.querySelector('#kwCircleAnchor');
@@ -162,54 +183,62 @@ export async function runMorphTransition({
  const waveRing = portal.querySelector('#kwWaveRing');
  const reboundRing = portal.querySelector('#kwReboundRing');
 
- anchor.style.left = `${Math.round(ox)}px`;
- anchor.style.top = `${Math.round(oy)}px`;
+ if (anchor) {
+  anchor.style.left = `${Math.round(ox)}px`;
+  anchor.style.top = `${Math.round(oy)}px`;
+ }
  portal.classList.remove('hidden');
 
- // 第 1 拍：几何图形收拢化为正圆（图形 → 圆）
- petalPath.setAttribute('d', SHAPE_ROSETTE_D);
- waveRing.style.opacity = '0';
- reboundRing.style.opacity = '0';
- morphSvg.style.opacity = '1';
+ // 第 1 拍：点击处几何星纹收拢为正圆（图形 → 圆）
+ if (petalPath) petalPath.setAttribute('d', SHAPE_ROSETTE_D);
+ if (waveRing) waveRing.style.opacity = '0';
+ if (reboundRing) reboundRing.style.opacity = '0';
+ if (morphSvg) morphSvg.style.opacity = '1';
 
- const morphAnim = trackAnim(
-  morphSvg.animate(
-   [
-    { transform: 'scale(1.18) rotate(-22deg)', opacity: 0.85 },
-    { transform: 'scale(0.86) rotate(0deg)', opacity: 1 },
-   ],
-   { duration: morphToCircleMs, easing: EASE_OUT, fill: 'none' }
-  )
- );
- trackAnim(
-  petalPath.animate([{ opacity: 0.95 }, { opacity: 0 }], {
-   duration: morphToCircleMs,
-   easing: 'ease-out',
-   fill: 'none',
-  })
- );
- trackAnim(
-  pureCircle.animate(
-   [
-    { opacity: 0.15, transform: 'scale(1.22)' },
-    { opacity: 1, transform: 'scale(1)' },
-   ],
-   { duration: morphToCircleMs, easing: EASE_OUT, fill: 'none' }
-  )
- );
+ const morphAnim = morphSvg
+  ? trackAnim(
+     morphSvg.animate(
+      [
+       { transform: 'scale(1.18) rotate(-22deg)', opacity: 0.85 },
+       { transform: 'scale(0.86) rotate(0deg)', opacity: 1 },
+      ],
+      { duration: morphToCircleMs, easing: EASE_OUT, fill: 'none' }
+     )
+    )
+  : null;
+ if (petalPath) {
+  trackAnim(
+   petalPath.animate([{ opacity: 0.95 }, { opacity: 0 }], {
+    duration: morphToCircleMs,
+    easing: 'ease-out',
+    fill: 'none',
+   })
+  );
+ }
+ if (pureCircle) {
+  trackAnim(
+   pureCircle.animate(
+    [
+     { opacity: 0.15, transform: 'scale(1.22)' },
+     { opacity: 1, transform: 'scale(1)' },
+    ],
+    { duration: morphToCircleMs, easing: EASE_OUT, fill: 'none' }
+   )
+  );
+ }
 
  await new Promise((r) => setTimeout(r, morphToCircleMs));
  if (token !== activeToken) return;
- try { morphAnim.cancel(); } catch {}
- morphSvg.style.opacity = '0';
+ try { morphAnim?.cancel(); } catch {}
+ if (morphSvg) morphSvg.style.opacity = '0';
 
  const triggerReboundRing = () => {
-  if (token !== activeToken) return;
+  if (token !== activeToken || !reboundRing) return;
   trackAnim(
    reboundRing.animate(
     [
-     { transform: 'translate(-50%, -50%) scale(2.15)', opacity: 0.48 },
-     { transform: 'translate(-50%, -50%) scale(0.8)', opacity: 0.34, offset: 0.68 },
+     { transform: 'translate(-50%, -50%) scale(2.15)', opacity: 0.46 },
+     { transform: 'translate(-50%, -50%) scale(0.82)', opacity: 0.30, offset: 0.68 },
      { transform: 'translate(-50%, -50%) scale(0.98)', opacity: 0 },
     ],
     { duration: reboundMs, easing: EASE_SPRING, fill: 'none' }
@@ -217,15 +246,14 @@ export async function runMorphTransition({
   );
  };
 
- // 播放第 3 拍弹性回缩定格（仅 ViewTransition 路径使用）
  const runElasticRebound = () => {
   if (token !== activeToken) return;
   if (incomingEl) {
    trackAnim(
     incomingEl.animate(
      [
-      { transform: 'scale(1.022)' },
-      { transform: 'scale(0.995)', offset: 0.62 },
+      { transform: 'scale(1.018)' },
+      { transform: 'scale(0.996)', offset: 0.62 },
       { transform: 'scale(1)' },
      ],
      { duration: reboundMs, easing: EASE_SPRING, fill: 'none' }
@@ -235,18 +263,19 @@ export async function runMorphTransition({
   triggerReboundRing();
  };
 
- // 细线正圆波前同步向外扩展
- const targetWaveScale = Math.max(2, maxR / 18);
- trackAnim(
-  waveRing.animate(
-   [
-    { transform: 'translate(-50%, -50%) scale(1)', opacity: 0.92 },
-    { transform: `translate(-50%, -50%) scale(${(targetWaveScale * 0.68).toFixed(2)})`, opacity: 0.45, offset: 0.55 },
-    { transform: `translate(-50%, -50%) scale(${targetWaveScale.toFixed(2)})`, opacity: 0 },
-   ],
-   { duration: expandMs, easing: EASE_OUT, fill: 'none' }
-  )
- );
+ const targetWaveScale = Math.max(2.2, maxR / 18);
+ if (waveRing) {
+  trackAnim(
+   waveRing.animate(
+    [
+     { transform: 'translate(-50%, -50%) scale(1)', opacity: 0.9 },
+     { transform: `translate(-50%, -50%) scale(${(targetWaveScale * 0.66).toFixed(2)})`, opacity: 0.42, offset: 0.54 },
+     { transform: `translate(-50%, -50%) scale(${targetWaveScale.toFixed(2)})`, opacity: 0 },
+    ],
+    { duration: expandMs, easing: EASE_OUT, fill: 'none' }
+   )
+  );
+ }
 
  const finishCleanup = () => {
   if (token !== activeToken) return;
@@ -256,9 +285,9 @@ export async function runMorphTransition({
   portal.classList.add('hidden');
   clearMorphClasses();
  };
- cleanupTimer = window.setTimeout(finishCleanup, expandMs + reboundMs + 180);
+ cleanupTimer = window.setTimeout(finishCleanup, expandMs + reboundMs + 160);
 
- // 第 2 拍：仅在显式启用时使用 ViewTransition，避免切页时旧视图快照残影重叠
+ // 第 2 拍：径向正圆揭示 + 弹性微放缩（实底隔离旧页，零透底重影；全视口自然舒展）
  if (useViewTransition && document.startViewTransition) {
   try {
    root.style.setProperty('--vt-x', `${Math.round(ox)}px`);
@@ -287,7 +316,6 @@ export async function runMorphTransition({
   }
  }
 
- // 无 View Transitions API 时的局部坐标系圆形揭示（实底隔离旧页，零透底重影；可随时取消无残影）
  if (outgoingEl && outgoingEl !== incomingEl) {
   outgoingEl.classList.add('is-morph-outgoing');
   activeOutgoingEl = outgoingEl;
@@ -302,26 +330,23 @@ export async function runMorphTransition({
   const parentRect = parentEl.getBoundingClientRect();
   const localX = Math.max(-24, Math.min(parentRect.width + 24, ox - parentRect.left));
   const localY = Math.max(-24, Math.min(parentRect.height + 24, oy - parentRect.top));
-  const localMaxR = Math.hypot(
-   Math.max(localX, parentRect.width - localX),
-   Math.max(localY, parentRect.height - localY)
-  ) + 28;
+  const localMaxR =
+   Math.hypot(Math.max(localX, parentRect.width - localX), Math.max(localY, parentRect.height - localY)) + 28;
 
-  // 在扩散后段（65%）同步触发回声圆环，避免刚播就被隐藏
-  reboundTimer = window.setTimeout(triggerReboundRing, Math.round(expandMs * 0.65));
+  reboundTimer = window.setTimeout(triggerReboundRing, Math.round(expandMs * 0.64));
 
   const expandAnim = trackAnim(
    incomingEl.animate(
     [
      {
       clipPath: `circle(18px at ${Math.round(localX)}px ${Math.round(localY)}px)`,
-      opacity: 0.96,
-      transform: 'scale(0.992)',
+      opacity: 0.94,
+      transform: 'scale(0.986)',
      },
      {
       clipPath: `circle(${Math.ceil(localMaxR)}px at ${Math.round(localX)}px ${Math.round(localY)}px)`,
       opacity: 1,
-      transform: 'scale(1.003)',
+      transform: 'scale(1.004)',
       offset: 0.82,
      },
      {
@@ -336,9 +361,8 @@ export async function runMorphTransition({
   await expandAnim.finished.catch(() => {});
   if (token !== activeToken) return;
 
-  // 扩散完成立即移除视图叠压类以恢复透明透出背景着色器，再让回声圆环自然收尾后隐藏 portal
   clearMorphOverlayOnly();
-  const tailMs = Math.min(120, Math.round(reboundMs * 0.5));
+  const tailMs = Math.min(110, Math.round(reboundMs * 0.48));
   await new Promise((r) => setTimeout(r, tailMs));
   if (token !== activeToken) return;
  }

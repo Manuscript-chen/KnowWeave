@@ -116,8 +116,8 @@ def get_policy(name: str) -> str:
                 return "ask" if inter.get("confirm_note_write") else (row["policy"] if row and row["policy"] == "deny" else "auto")
             if "confirm_note_write" in priv:
                 return "ask" if priv.get("confirm_note_write") else (row["policy"] if row and row["policy"] == "deny" else "auto")
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001
+            log.debug("Failed reading confirm_note_write preference in get_policy", exc_info=True)
     if row:
         return row["policy"]
     t = _TOOLS.get(name)
@@ -135,6 +135,14 @@ def get_effective_policy(
     from . import permissions
 
     base_pol = get_policy(name)
+    # write_note_outline(action="create") 只写入 study_drafts 待审草稿箱（0 写盘，已有草稿箱人工审批），
+    # 不受 confirm_note_write 弹窗阻塞；仅 action="append"（真实改盘已有笔记）才走审批。
+    if (
+        name == "write_note_outline"
+        and base_pol == "ask"
+        and str((args or {}).get("action") or "create").strip().lower() != "append"
+    ):
+        base_pol = "auto"
     cand_pol = base_pol
     cand_reason: str | None = "该工具已被用户策略禁止。" if base_pol == "deny" else None
     if mode and cand_pol != "deny":
@@ -1428,6 +1436,16 @@ async def _quiz(args, ctx):
     qs = await exercises.generate_questions(concept_arg, n=int(args.get("n") or 3), stage_to_drafts=True)
     if not qs:
         return "未生成题目。"
+    raw_concept = str(args.get("concept") or "").strip()
+    staged_qs: list[dict] = []
+    for q in qs:
+        if isinstance(q, dict):
+            item = dict(q)
+            if not item.get("concept") and raw_concept:
+                item["concept"] = raw_concept
+            staged_qs.append(item)
+    if staged_qs:
+        ctx.extra.setdefault("generated_quizzes", []).extend(staged_qs)
     blocks = []
     for i, q in enumerate(qs, 1):
         lines = [f"{i}. 题干：{q.get('stem', '')}"]
@@ -1439,7 +1457,10 @@ async def _quiz(args, ctx):
         if q.get("explanation"):
             lines.append(f"   核对解析：{q.get('explanation')}")
         blocks.append("\n".join(lines))
-    blocks.append(f"（以上 {len(qs)} 道练习题已暂存至待确认草稿箱，审阅确认后正式入题库。）")
+    blocks.append(
+        f"（以上 {len(qs)} 道练习题已暂存至待确认草稿箱。注意：界面不会自动弹题卡，请挑选 1 道最合适的题，"
+        "用规范三行 ```quiz JSON 块呈现唯一题卡——LaTeX 反斜杠双写、JSON 字符串内禁裸英文双引号、options 不带 A. 前缀——且提交前绝不剧透答案。）"
+    )
     return "\n\n".join(blocks)
 
 
@@ -2201,16 +2222,20 @@ async def _write_note_outline(args, ctx):
             checkpoints.record_note_before(ctx.run_id, ctx.session_id, target_path, "write_note_outline")
             store.append_to_note(target_path, "\n" + body)
             return f"已将结构化提纲追加写入：{target_path}（共 {len(sections)} 条要点）"
+    from ..graph import subjects as _subjects
     from ..learn import drafts as draft_store
     md_body = f"# {title}\n\n" + "\n".join(f"- {s}" for s in sections) + "\n"
+    inferred_subj = _subjects.normalize_subject("", f"{title} {' '.join(sections[:3])}")
+    if not inferred_subj or inferred_subj in _subjects.GENERIC_SUBJECTS:
+        inferred_subj = "学习梳理"
     dr = draft_store.create_draft(
         kind="note",
         title=title,
         payload={
             "session_id": ctx.session_id or "",
             "title": title,
-            "subject": "学习梳理",
-            "folder": "学习梳理",
+            "subject": inferred_subj,
+            "folder": inferred_subj,
             "body": md_body,
             "raw_source_body": md_body,
             "style": "style:outline",

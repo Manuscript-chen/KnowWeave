@@ -183,7 +183,7 @@ def _habit_decay_weight(updated_at: str | None, *, pinned: bool, origin: str, hi
     dt = config.parse_utc_dt(updated_at)
     if dt is None:
         return round(min(1.0, base + boost), 3)
-    age_days = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+    age_days = max(0.0, (config.utc_now() - dt).total_seconds() / 86400.0)
     half_life = 45.0 if origin == "manual" else (30.0 if origin == "preset" else 21.0)
     decay = math.pow(0.5, age_days / half_life)
     return round(max(0.15, min(1.0, (base + boost) * decay)), 3)
@@ -876,10 +876,56 @@ def adapt_state(signals: list[str]) -> dict:
 MAX_INSTRUCTION_TOKENS = 240
 _DIVERGENT_READING_RE = re.compile(r"生活类比|生活例子|直观例子|比喻|写代码|代码示例|最小可运行|苏格拉底|追问", re.I)
 _QUIZ_CHECK_CAT_RE = re.compile(r"随堂检验|巩固|互动检验|错因|测验", re.I)
+_TUTOR_SPOIL_RE = re.compile(
+    r"直接给(?:出)?(?:完整)?答案|直接给出完整代码|一口气讲完|不要提问|别反问|减少反问|跳过引导|直接讲授|别问了直接|"
+    r"减少寒暄和浅层铺垫.{0,6}直接给出",
+    re.I,
+)
+_VISUAL_DEMAND_RE = re.compile(r"图解为主|优先用图解|关键步配图|画流程图|画结构图|步骤流程图|白板图解", re.I)
+_PROJECT_KEEP_RE = re.compile(
+    r"代码|源码|工程|注释|命名|测试|架构|重构|寄存器|中断|位宽|性能|安全|报错|调试|diff|c\+\+|python|rust|sql|typescript|javascript",
+    re.I,
+)
+_TUTOR_COMPAT_STRATEGIES: frozenset[str] = frozenset({
+    "socratic",
+    "example_analogy",
+    "story_context",
+    "code_analogy",
+    "visual_first",
+})
 
 
 def _theta_label(theta: float) -> str:
     return "低" if theta < 0.35 else ("中" if theta < 0.7 else "高")
+
+
+def _adapt_strategy_label(
+    strategy_id: str,
+    *,
+    mode: str,
+    visual_level: int | None = None,
+) -> str:
+    """按 L1 模式与图解档位裁决老虎机策略描述，杜绝 #方法 与引导/项目/关图解档位互相打架。"""
+    m = str(mode or "").strip().lower()
+    if m in ("feynman", "quiz", "reading", "project"):
+        return ""
+    visuals_off = visual_level is not None and int(visual_level) == 0
+    if visuals_off and strategy_id == "visual_first":
+        return ""
+    if m == "tutor" and strategy_id not in _TUTOR_COMPAT_STRATEGIES:
+        return ""
+    label = str((STRATEGIES.get(strategy_id) or {}).get("label") or "").strip()
+    if not label:
+        return ""
+    tokens = [tok for tok in label.split() if tok]
+    filtered: list[str] = []
+    for tok in tokens:
+        if visuals_off and any(k in tok for k in ("图解", "配图")):
+            continue
+        if m == "tutor" and tok in ("每节后小测", "讲完集中练"):
+            continue
+        filtered.append(tok)
+    return " ".join(filtered)
 
 
 def _select_active_habits(
@@ -887,11 +933,13 @@ def _select_active_habits(
     subject: str | None,
     *,
     mode: str | None = None,
+    visual_level: int | None = None,
 ) -> list[dict[str, Any]]:
     """按学科隔离与 L1→L2 冲突裁决矩阵筛选本轮生效的讲解习惯。"""
     m = str(mode or "").strip().lower()
     if m == "feynman":
         return []
+    visuals_off = visual_level is not None and int(visual_level) == 0
     deduped = normalize_habit_rules(rules, dedupe=True)
     enabled = [r for r in deduped if r.get("enabled", True) and str(r.get("text") or "").strip()]
     if not enabled:
@@ -901,14 +949,23 @@ def _select_active_habits(
     glob_rules: list[dict[str, Any]] = []
     for r in enabled:
         rs = _normalize_habit_subject(r.get("subject"))
+        rid = str(r.get("id") or "")
         cat = str(r.get("category") or "")
         txt = str(r.get("text") or "")
-        # L1 模式冲突裁决
+        # L1 模式与图解档位冲突裁决
+        if visuals_off and (rid == "cal_visual" or _VISUAL_DEMAND_RE.search(txt)):
+            continue
         if m == "quiz":
             if not _QUIZ_CHECK_CAT_RE.search(cat):
                 continue
         elif m == "reading":
             if cat in ("代码规范",) or _DIVERGENT_READING_RE.search(txt):
+                continue
+        elif m == "tutor":
+            if rid == "cal_faster" or _TUTOR_SPOIL_RE.search(txt):
+                continue
+        elif m == "project":
+            if cat not in ("代码规范",) and not _PROJECT_KEEP_RE.search(txt):
                 continue
         if rs == GLOBAL_HABIT_SUBJECT:
             glob_rules.append(r)
@@ -932,6 +989,7 @@ def select_active_habits(
     *,
     mode: str | None = None,
     task_kind: str = "teach",
+    visual_level: int | None = None,
 ) -> list[dict[str, Any]]:
     """对外暴露本轮真正注入模型的分学科习惯列表（供 context report 与前端透明归因面板保持 100% 一致）。"""
     if str(task_kind or "teach").strip().lower() != "teach":
@@ -940,7 +998,7 @@ def select_active_habits(
     rules = (prof.get("prefs") or {}).get("rules")
     if not isinstance(rules, list) or not rules:
         return []
-    selected = _select_active_habits(rules, subject, mode=mode)
+    selected = _select_active_habits(rules, subject, mode=mode, visual_level=visual_level)
     return [
         {
             "id": str(r.get("id") or ""),
@@ -961,19 +1019,21 @@ def teaching_instruction(
     task_kind: str = "teach",
     mode: str | None = None,
     lang: str = "zh-CN",
+    visual_level: int | None = None,
 ) -> str:
-    """按任务类型（T1–T5）与 L1 场景模式生成精准裁剪的学习者画像指令。
+    """按任务类型（T1–T5）、L1 场景模式与图解档位生成精准裁剪的学习者画像指令。
 
     - task_kind='tool' (T5): 返回空字符串（纯工具提取严禁混入画像）
     - task_kind='quiz' (T2): 仅学段 + 学科能力 θ + 强弱项（绝不注入讲课口癖/策略）
     - task_kind='summary' (T3): 仅学段 + 术语深浅参考（绝不注入对话追问/口头讲解习惯）
     - task_kind='plan' (T4): 仅学段 + 学科能力 θ + 每日时长 + 并行方向 + 强弱项 + 目标
-    - task_kind='teach' (T1): 完整按学科筛选习惯并执行 L1→L2 冲突裁决（feynman/quiz/reading 自动屏蔽冲突项）
+    - task_kind='teach' (T1): 完整按学科筛选习惯并执行 L1→L2 冲突裁决（feynman/quiz/reading/tutor/project 及 visual_level=0 自动屏蔽冲突项）
     """
     tk = str(task_kind or "teach").strip().lower()
     if tk == "tool":
         return ""
     is_en = str(lang or "").strip().lower().startswith("en")
+    visuals_off = visual_level is not None and int(visual_level) == 0
 
     prof = get_profile()
     prefs = prof["prefs"]
@@ -1022,9 +1082,15 @@ def teaching_instruction(
             en_lines.append(f"#Background {identity_txt}")
         if m == "feynman":
             en_lines.append("#ModeOverride Feynman role-reversal active; learner teaches while AI probes without lecturing")
-        elif m not in ("quiz", "reading"):
+        elif m not in ("quiz", "reading", "project"):
+            eff_way = str(prefs.get("way") or "lecture")
+            if m == "tutor" and eff_way == "lecture":
+                eff_way = "guided"
+            eff_form = str(prefs.get("form") or "text")
+            if visuals_off and eff_form == "visual":
+                eff_form = "text"
             en_lines.append(
-                f"#Prefs order={prefs.get('order', 'inductive')} way={prefs.get('way', 'lecture')} form={prefs.get('form', 'text')}"
+                f"#Prefs order={prefs.get('order', 'inductive')} way={eff_way} form={eff_form}"
             )
         if prof["goal"] and not re.search(r"[\u4e00-\u9fff]", prof["goal"]):
             en_lines.append(f"#Goal {prof['goal'][:40]}")
@@ -1096,22 +1162,27 @@ def teaching_instruction(
         sw.append("#弱项 " + "、".join(prof["weaknesses"][:3]))
     if sw:
         tail_lines.append(" ".join(sw))
-    if m != "feynman" and (adapt["pace"] != "normal" or adapt["depth"]):
-        tail_lines.append(f"#当前 {adapt['label']}")
+    if m not in ("feynman", "project") and (adapt["pace"] != "normal" or adapt["depth"]):
+        adapt_lbl = str(adapt["label"])
+        if visuals_off:
+            adapt_lbl = adapt_lbl.replace("、配图解", "").replace("配图解", "")
+        tail_lines.append(f"#当前 {adapt_lbl}")
     if prof["goal"]:
         tail_lines.append(f"#目标 {prof['goal'][:30]}")
 
     mid_lines: list[str] = []
-    # L1→L2 冲突裁决：feynman / quiz 模式屏蔽抢讲策略，仅参考能力与术语上限
+    # L1→L2 冲突裁决：feynman / quiz / reading / project / tutor / visual_level=0 均在拼装层消除矛盾指令
     if m == "feynman":
         mid_lines.append("#模式裁决 费曼互换由学习者主讲，已自动屏蔽讲解顺序与示范习惯，仅参考能力深浅")
     else:
-        if m not in ("quiz", "reading"):
+        if m not in ("quiz", "reading", "project"):
             strategy = current_strategy(subject)
-            mid_lines.append(f"#方法 {STRATEGIES[strategy]['label']}")
+            strat_lbl = _adapt_strategy_label(strategy, mode=m, visual_level=visual_level)
+            if strat_lbl:
+                mid_lines.append(f"#方法 {strat_lbl}")
         rules = prefs.get("rules")
         if isinstance(rules, list) and rules:
-            selected_rules = _select_active_habits(rules, subject, mode=m or None)
+            selected_rules = _select_active_habits(rules, subject, mode=m or None, visual_level=visual_level)
             if selected_rules:
                 base_tok = count_tokens("\n".join(header_lines + mid_lines + tail_lines))
                 rem_tok = max(24, MAX_INSTRUCTION_TOKENS - base_tok - 6)
@@ -1126,14 +1197,40 @@ def teaching_instruction(
                     parts_r.append(item_s)
                 if parts_r:
                     mid_lines.append(truncate_tokens("#讲解习惯 " + "；".join(parts_r), rem_tok))
-        elif m not in ("quiz",):
+        elif m not in ("quiz", "project"):
             if m != "reading":
-                mid_lines.append("#偏好 " + " ".join(PREF_OPTIONS[k].get(prefs.get(k), "") for k in ("order", "way", "form")).strip())
+                pref_bits = []
+                ord_txt = PREF_OPTIONS["order"].get(prefs.get("order"), "")
+                if ord_txt:
+                    pref_bits.append(ord_txt)
+                raw_way = str(prefs.get("way") or "lecture")
+                if not (m == "tutor" and raw_way == "lecture"):
+                    way_txt = PREF_OPTIONS["way"].get(raw_way, "")
+                    if way_txt:
+                        pref_bits.append(way_txt)
+                raw_form = str(prefs.get("form") or "text")
+                if visuals_off and raw_form == "visual":
+                    raw_form = "text"
+                form_txt = PREF_OPTIONS["form"].get(raw_form, "")
+                if form_txt:
+                    pref_bits.append(form_txt)
+                if pref_bits:
+                    mid_lines.append("#偏好 " + " ".join(pref_bits))
             custom_note = str(prefs.get("custom_note") or "").strip()
             if custom_note:
-                base_tok = count_tokens("\n".join(header_lines + mid_lines + tail_lines))
-                rem_tok = max(20, MAX_INSTRUCTION_TOKENS - base_tok - 6)
-                mid_lines.append(truncate_tokens(f"#用户自定义讲解要求 {custom_note[:240]}", rem_tok))
+                # 若与全局 teaching_style.custom_instructions 重复，在对话模式（m 非空）下不重复注入
+                dup_ts_ci = False
+                if m:
+                    try:
+                        ts_ci = str(config.get_teaching_style_prefs().get("custom_instructions") or "").strip()
+                        if ts_ci and (_norm_rule_text_core(custom_note) in _norm_rule_text_core(ts_ci)):
+                            dup_ts_ci = True
+                    except Exception:  # noqa: BLE001
+                        dup_ts_ci = False
+                if not dup_ts_ci:
+                    base_tok = count_tokens("\n".join(header_lines + mid_lines + tail_lines))
+                    rem_tok = max(20, MAX_INSTRUCTION_TOKENS - base_tok - 6)
+                    mid_lines.append(truncate_tokens(f"#用户自定义讲解要求 {custom_note[:240]}", rem_tok))
 
     text = "\n".join(header_lines + mid_lines + tail_lines)
     if count_tokens(text) > MAX_INSTRUCTION_TOKENS:
@@ -1242,9 +1339,9 @@ def check_habit_write_guardrail(
         if not r.get("pinned") or r.get("subject") != subj:
             continue
         if r.get("id") == clean_txt or _rules_near_duplicate(str(r.get("text") or ""), clean_txt):
-            return False, "pinned", f"代码级写前护栏已拦截：「{str(r.get('text') or '')[:24]}」已被学习者手动锁定，AI 不可修改或关闭。"
+            return False, "pinned", f"代码级写前护栏已拦截：“{str(r.get('text') or '')[:24]}”已被学习者手动锁定，AI 不可修改或关闭。"
         if _canonical_habit_slot(r.get("slot") or r.get("category")) == slot and slot != "专属习惯":
-            return False, "pinned", f"代码级写前护栏已拦截：「{subj}」的「{slot}」槽位已被用户锁定，禁止覆盖写入。"
+            return False, "pinned", f"代码级写前护栏已拦截：“{subj}”的“{slot}”槽位已被用户锁定，禁止覆盖写入。"
     return True, "", ""
 
 
@@ -1305,7 +1402,7 @@ def adapt_habit_rule(
         return {
             "ok": False,
             "blocked": "auto_adapt_disabled",
-            "summary": "学习者已关闭「允许 AI 按学科自动微调习惯」，本次未修改习惯清单。",
+            "summary": "学习者已关闭“允许 AI 按学科自动微调习惯”，本次未修改习惯清单。",
         }
 
     act = str(action or "upsert").strip().lower()
@@ -1359,7 +1456,7 @@ def adapt_habit_rule(
             "ok": False,
             "blocked": "pinned",
             "rule": rules[hit_idx],
-            "summary": f"「{rules[hit_idx]['text'][:24]}」已被学习者手动锁定，AI 不可修改或关闭。",
+            "summary": f"“{rules[hit_idx]['text'][:24]}”已被学习者手动锁定，AI 不可修改或关闭。",
         }
 
     _backup_profile_snapshot(f"AI 微调习惯 ({subj})")
@@ -1369,13 +1466,13 @@ def adapt_habit_rule(
 
     if act == "disable":
         if hit_idx < 0:
-            return {"ok": False, "blocked": "not_found", "summary": f"在「{subj_disp}」中未找到匹配的习惯条目。"}
+            return {"ok": False, "blocked": "not_found", "summary": f"在“{subj_disp}”中未找到匹配的习惯条目。"}
         rules[hit_idx]["enabled"] = False
         rules[hit_idx]["updated_at"] = now_iso
         if clean_reason:
             rules[hit_idx]["evidence"] = clean_reason
         target_rule = rules[hit_idx]
-        summary = f"已暂停「{subj_disp}」中的习惯：{target_rule['text'][:32]}"
+        summary = f"已暂停“{subj_disp}”中的习惯：{target_rule['text'][:32]}"
     else:
         if hit_idx >= 0:
             rules[hit_idx]["category"] = cat
@@ -1387,7 +1484,7 @@ def adapt_habit_rule(
                 rules[hit_idx]["evidence"] = clean_reason
             rules[hit_idx]["updated_at"] = now_iso
             target_rule = rules[hit_idx]
-            summary = f"已更新「{subj_disp}」讲解习惯：{clean_txt[:36]}"
+            summary = f"已更新“{subj_disp}”讲解习惯：{clean_txt[:36]}"
         else:
             target_rule = {
                 "id": f"ai_obs_{db.new_id()[:8]}",
@@ -1401,7 +1498,7 @@ def adapt_habit_rule(
                 "updated_at": now_iso,
             }
             rules.insert(0, target_rule)
-            summary = f"已将「{clean_txt[:34]}」记入「{subj_disp}」讲解习惯（可随时锁定或撤销）"
+            summary = f"已将“{clean_txt[:34]}”记入“{subj_disp}”讲解习惯（可随时锁定或撤销）"
 
         # 维护单组启用上限（通用 ≤3、单学科 ≤4），绝不关闭 pinned 条目
         cap = MAX_GLOBAL_ENABLED_HABITS if subj == GLOBAL_HABIT_SUBJECT else MAX_SUBJECT_ENABLED_HABITS

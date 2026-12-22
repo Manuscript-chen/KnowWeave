@@ -16,9 +16,122 @@ export function subjectHubId(subject) {
   return `subj_${String(subject || '未分类').trim() || '未分类'}`;
 }
 
+const _SUBJECT_ALIAS_EXACT = {
+  'mysql与redis': '数据库与缓存',
+  'mysql与redis缓存': '数据库与缓存',
+  'mysql': '数据库与缓存',
+  'redis': '数据库与缓存',
+  '缓存技术': '数据库与缓存',
+  '缓存': '数据库与缓存',
+  '数据库': '数据库与缓存',
+  '数据库系统': '数据库与缓存',
+  '数据库原理': '数据库与缓存',
+  '信号采样网课': '信号处理与采样',
+  '物联网信号采样': '信号处理与采样',
+  '信号采样': '信号处理与采样',
+  '信号处理': '信号处理与采样',
+  '数字信号处理': '信号处理与采样',
+  '信号与系统': '信号处理与采样',
+  'dsp': '信号处理与采样',
+  'jvm': '后端与分布式系统',
+  'jvm调优': '后端与分布式系统',
+  'java后端': '后端与分布式系统',
+  '后端工程': '后端与分布式系统',
+  '后端开发': '后端与分布式系统',
+  '分布式系统': '后端与分布式系统',
+  '分布式': '后端与分布式系统',
+  '高并发': '后端与分布式系统',
+  '消息队列': '后端与分布式系统',
+  'kafka': '后端与分布式系统',
+  '操作系统': '操作系统',
+  '操作系统原理': '操作系统',
+  '408操作系统': '操作系统',
+  'os': '操作系统',
+  '计算机组成原理': '计算机组成原理',
+  '计算机组成': '计算机组成原理',
+  '计组': '计算机组成原理',
+  '408计组': '计算机组成原理',
+  'coa': '计算机组成原理',
+  '数据结构与算法': '数据结构与算法',
+  '数据结构与核心算法': '数据结构与算法',
+  '数据结构': '数据结构与算法',
+  '算法与图论': '数据结构与算法',
+  '算法': '数据结构与算法',
+  '计算机网络': '计算机网络',
+  '计网': '计算机网络',
+  '408计网': '计算机网络',
+  '数字逻辑电路': '数字逻辑电路',
+  '数字电路': '数字逻辑电路',
+  '数字逻辑': '数字逻辑电路',
+  '数电': '数字逻辑电路',
+  '嵌入式系统': '嵌入式系统',
+  '嵌入式': '嵌入式系统',
+  '嵌入式开发': '嵌入式系统',
+  '电子与嵌入式': '嵌入式系统',
+  '单片机': '嵌入式系统',
+  '模拟电路': '模拟电路',
+  '模拟电子': '模拟电路',
+  '模电': '模拟电路',
+  '高等数学': '高等数学',
+  '高数': '高等数学',
+  '微积分': '高等数学',
+  '线性代数': '线性代数',
+  '线代': '线性代数',
+  '概率统计': '概率统计',
+  '概率论': '概率统计',
+  '概率论与数理统计': '概率统计',
+  '英语': '英语',
+  '考研英语': '英语',
+  '政治': '政治',
+  '考研政治': '政治',
+};
+
+const _GENERIC_SUBJECT_SET = new Set([
+  '', '通用', '未分类', '综合', '综合学习', '综合笔记', '其他', '其他主题',
+  '学习笔记', '我的笔记', '学习梳理', '核心主线', '进阶路径', '默认', '杂项',
+  '草稿', '笔记', '会话', '根目录', '对话摘录', 'general', 'misc', 'other', 'uncategorized', 'notes',
+]);
+
 export function normalizeSubjectLabel(raw) {
-  const s = String(raw || '').trim();
+  let s = String(raw || '').trim();
+  if (!s) return '未分类';
+  // 去掉末尾括号备注，保留主体学科名
+  s = s.replace(/\s*[（(][^）)]*[）)]\s*$/, '').trim();
+  const low = s.toLowerCase();
+  if (_GENERIC_SUBJECT_SET.has(low)) return '未分类';
+  if (_SUBJECT_ALIAS_EXACT[low]) return _SUBJECT_ALIAS_EXACT[low];
+  // 文件夹名与学科常见关键词归并（消除 4 学科裂变）
+  if (/(?:mysql|redis|sql|innodb|缓存|数据库)/i.test(s)) return '数据库与缓存';
+  if (/(?:信号采样|信号处理|傅里叶|采样定理|滤波|频谱|dsp)/i.test(s)) return '信号处理与采样';
+  if (/(?:kafka|分布式|限流|熔断|微服务|消息队列|jvm|高并发|后端)/i.test(s)) return '后端与分布式系统';
+  if (/(?:数电|数字逻辑|数字电路|触发器|卡诺图)/i.test(s)) return '数字逻辑电路';
+  if (/(?:嵌入式|stm32|单片机|rtos|串口|外设)/i.test(s)) return '嵌入式系统';
+  if (/(?:操作系统|进程|线程|虚拟内存|页表)/i.test(s)) return '操作系统';
+  if (/(?:计算机网络|计网|tcp|http|网络协议)/i.test(s)) return '计算机网络';
+  if (/(?:数据结构|算法|二叉树|动态规划|图论)/i.test(s)) return '数据结构与算法';
   return s || '未分类';
+}
+
+function _resolveNoteLogicalTs(nt) {
+  if (!nt || typeof nt !== 'object') return 0;
+  return parseTimestampMs(nt.created) || parseTimestampMs(nt.updated) || parseTimestampMs(nt.mtime);
+}
+
+function _resolveConceptLogicalTs(c) {
+  if (!c || typeof c !== 'object') return 0;
+  return parseTimestampMs(c.created) || parseTimestampMs(c.updated) || parseTimestampMs(c.note_mtime);
+}
+
+function _resolveUnresolvedLogicalTs(u, noteTsById) {
+  if (!u || typeof u !== 'object') return 0;
+  const direct = parseTimestampMs(u.created) || parseTimestampMs(u.updated);
+  if (direct) return direct;
+  let earliestRef = 0;
+  for (const rid of u.referenced_by || []) {
+    const rts = noteTsById?.get?.(rid) || 0;
+    if (rts && (!earliestRef || rts < earliestRef)) earliestRef = rts;
+  }
+  return earliestRef || parseTimestampMs(u.mtime);
 }
 
 export function parseTimestampMs(val) {
@@ -204,11 +317,17 @@ export function computeLocalNeighborhood(seedId, links, hops = 1, direction = 'b
  */
 export function buildGraphProjection(rawData, opts = {}) {
   const raw = rawData || { nodes: [], links: [], subjects: [], note_nodes: [], note_links: [], unresolved_links: [] };
-  const rawConcepts = Array.isArray(raw.nodes) ? raw.nodes : [];
+  const rawConcepts = (Array.isArray(raw.nodes) ? raw.nodes : []).filter(
+    (n) => n && n.id && String(n.name || '').trim().length > 0
+  );
   const rawConceptLinks = Array.isArray(raw.links) ? raw.links : [];
-  const rawNoteNodes = Array.isArray(raw.note_nodes) ? raw.note_nodes : [];
+  const rawNoteNodes = (Array.isArray(raw.note_nodes) ? raw.note_nodes : []).filter(
+    (nt) => nt && nt.id && String(nt.title || nt.name || nt.path || '').trim().length > 0
+  );
   const rawNoteLinks = Array.isArray(raw.note_links) ? raw.note_links : [];
-  const rawUnresolved = Array.isArray(raw.unresolved_links) ? raw.unresolved_links : [];
+  const rawUnresolved = (Array.isArray(raw.unresolved_links) ? raw.unresolved_links : []).filter(
+    (u) => u && u.id && String(u.name || u.target || '').trim().length > 0
+  );
 
   const tierMode = opts.tierMode || 'auto'; // auto | full | branch | notes
   const showUnlearned = Boolean(opts.showUnlearned);
@@ -299,6 +418,20 @@ export function buildGraphProjection(rawData, opts = {}) {
   }
   const keptConceptIdSet = new Set(keptConcepts.map((c) => c.id));
   const keptConceptById = new Map(keptConcepts.map((c) => [c.id, c]));
+  const noteLogicalTsById = new Map();
+  for (const nt of keptNotesPool) {
+    if (nt?.id) noteLogicalTsById.set(nt.id, _resolveNoteLogicalTs(nt));
+  }
+  const resolveNoteSubject = (nt) => {
+    const rawSubj = normalizeSubjectLabel(nt?.subject || nt?.folder || '');
+    if (rawSubj !== '未分类') return rawSubj;
+    for (const cid of nt?.concept_ids || []) {
+      const c = keptConceptById.get(cid);
+      const cs = normalizeSubjectLabel(c?.subject);
+      if (cs && cs !== '未分类') return cs;
+    }
+    return rawSubj;
+  };
 
   const outNodes = [];
   const outLinks = [];
@@ -316,10 +449,12 @@ export function buildGraphProjection(rawData, opts = {}) {
   // ==================== 模式 A：纯笔记双链模式（Obsidian 原生视图） ====================
   if (effectiveTier === 'notes') {
     for (const nt of keptNotesPool) {
-      const subj = normalizeSubjectLabel(nt.subject);
+      const subj = resolveNoteSubject(nt);
+      const ntName = String(nt.title || nt.name || nt.path || '').trim();
+      if (!ntName) continue;
       outNodes.push({
         id: nt.id,
-        name: nt.title,
+        name: ntName,
         subject: subj,
         kind: 'note_leaf',
         tier: 3,
@@ -337,7 +472,7 @@ export function buildGraphProjection(rawData, opts = {}) {
         has_knowledge_tags: Boolean(nt.has_knowledge_tags),
         source_kind: 'note',
         note_mtime: Number(nt.mtime || 0),
-        ts: parseTimestampMs(nt.mtime || nt.updated),
+        ts: _resolveNoteLogicalTs(nt),
       });
       addedNodeIds.add(nt.id);
     }
@@ -357,7 +492,7 @@ export function buildGraphProjection(rawData, opts = {}) {
           subject: normalizeSubjectLabel(c.subject),
           tier: 2,
           nodeRole: c.is_tag_branch ? 'branch' : 'concept',
-          ts: parseTimestampMs(c.created || c.note_mtime || c.updated),
+          ts: _resolveConceptLogicalTs(c),
         });
         addedNodeIds.add(c.id);
       }
@@ -440,7 +575,7 @@ export function buildGraphProjection(rawData, opts = {}) {
           folder_hint: u.folder_hint || '',
           ref_count: Number(u.ref_count || 1),
           referenced_by: u.referenced_by || [],
-          ts: parseTimestampMs(u.mtime),
+          ts: _resolveUnresolvedLogicalTs(u, noteLogicalTsById),
         });
         addedNodeIds.add(u.id);
       }
@@ -483,7 +618,7 @@ export function buildGraphProjection(rawData, opts = {}) {
   if (includeNotes) {
     for (const nt of keptNotesPool) {
       const boundInKept = (nt.concept_ids || []).filter((cid) => keptConceptIdSet.has(cid));
-      const subj = normalizeSubjectLabel(nt.subject);
+      const subj = resolveNoteSubject(nt);
       if (collapsedHubSubjects.has(subj)) continue;
       if (includeAllLeaves) {
         visibleNotes.push({ nt, boundInKept, subj });
@@ -528,15 +663,15 @@ export function buildGraphProjection(rawData, opts = {}) {
     for (const ln of c.linked_notes || []) {
       if (ln?.path) st.notePaths.add(ln.path);
     }
-    const ts = parseTimestampMs(c.created || c.note_mtime || c.updated);
+    const ts = _resolveConceptLogicalTs(c);
     if (ts && (!st.earliestTs || ts < st.earliestTs)) st.earliestTs = ts;
   }
   if (includeNotes) {
     for (const nt of keptNotesPool) {
-      const st = ensureSubjStat(nt.subject);
+      const st = ensureSubjStat(resolveNoteSubject(nt));
       st.notePaths.add(nt.path);
       if (!nt.has_knowledge_tags) st.untaggedNoteCount += 1;
-      const ts = parseTimestampMs(nt.mtime || nt.updated);
+      const ts = _resolveNoteLogicalTs(nt);
       if (ts && (!st.earliestTs || ts < st.earliestTs)) st.earliestTs = ts;
     }
   }
@@ -588,7 +723,7 @@ export function buildGraphProjection(rawData, opts = {}) {
       tier: 2,
       nodeRole: c.kind === 'idea' ? 'idea' : c.is_tag_branch ? 'branch' : 'concept',
       _notesExpanded: includeAllLeaves || expandedTagIds.has(c.id),
-      ts: parseTimestampMs(c.created || c.note_mtime || c.updated),
+      ts: _resolveConceptLogicalTs(c),
     });
     addedNodeIds.add(c.id);
   }
@@ -615,7 +750,7 @@ export function buildGraphProjection(rawData, opts = {}) {
       has_knowledge_tags: Boolean(nt.has_knowledge_tags),
       source_kind: 'note',
       note_mtime: Number(nt.mtime || 0),
-      ts: parseTimestampMs(nt.mtime || nt.updated),
+      ts: _resolveNoteLogicalTs(nt),
     });
     addedNodeIds.add(nt.id);
   }
@@ -640,7 +775,7 @@ export function buildGraphProjection(rawData, opts = {}) {
         folder_hint: u.folder_hint || '',
         ref_count: Number(u.ref_count || refs.length),
         referenced_by: refs,
-        ts: parseTimestampMs(u.mtime),
+        ts: _resolveUnresolvedLogicalTs(u, noteLogicalTsById),
       });
       addedNodeIds.add(u.id);
     }

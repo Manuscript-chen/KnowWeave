@@ -423,9 +423,11 @@ def test_context_and_memory_noise_filtering():
 
 
 def test_health_reports_v040(client):
+    from app import config
+
     res = client.get("/api/health").json()
     assert res["ok"] is True
-    assert res["version"] == "0.4.0"
+    assert res["version"] == config.APP_VERSION
 
 
 def test_llm_for_inherits_real_model_for_summarize_but_keeps_filter_fast(client):

@@ -15,7 +15,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import config, util
+from .. import config, db, util
 from ..errors import AppError, reraise_app_error
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
@@ -178,21 +178,57 @@ def read(path: str) -> dict:
     return note
 
 
-def _emit_note_written_event(path: str, title: str = "") -> None:
+def _emit_note_written_event(path: str, title: str = "", *, body_text: str = "") -> None:
+    """笔记写入/新建/追加后回写 note_written；实质笔记（>=120 字）补发全量关联概念（concept_notes / note_path / 标题 / 标签）。"""
     try:
-        from ..graph import graph as g
+        from ..graph import auto_link, graph as g
+
         clean_p = str(path or "").strip()
         if not clean_p or store.is_isolated_path(clean_p):
             return
-        bound = g.get_note_concepts(clean_p)
-        if bound:
-            for c in bound:
-                g.record_concept_event(c["id"], "note_written", {"note_path": clean_p})
-        elif title:
-            # 仅对已存在同名概念回写 note_written，绝不为无 Tag 测试笔记凭空造点
-            hit = g.find_concept(title)
+        note_obj = store.read_note(clean_p)
+        eff_body = str(body_text or (note_obj or {}).get("body") or (note_obj or {}).get("content") or "")
+        is_substantive = len(eff_body.strip()) >= 120
+        eff_title = str(title or (note_obj or {}).get("title") or "").strip()
+        ev_payload = {"note_path": clean_p, "substantive": is_substantive}
+
+        recorded: set[str] = set()
+
+        def _record(cid: str | None) -> None:
+            s = str(cid or "").strip()
+            if s and s not in recorded:
+                g.record_concept_event(s, "note_written", ev_payload)
+                recorded.add(s)
+
+        # 1) 已经绑定的 concept_notes 与 concepts.note_path 概念
+        for c in g.get_note_concepts(clean_p):
+            _record(c.get("id"))
+        for row in db.q("SELECT id FROM concepts WHERE lower(note_path)=lower(?)", (clean_p,)):
+            _record(row.get("id"))
+
+        # 2) 按标题与清洗体裁后缀后的干净标题对齐已有概念（绝不为无 Tag 测试笔记凭空造点）
+        clean_title = re.sub(
+            r"\s*[·\-—|]\s*(?:康奈尔笔记|深度逻辑笔记|一页纸速记|思维导图笔记|费曼复述笔记|理解梳理笔记|简明结构化大纲|总结笔记)\s*$",
+            "",
+            eff_title,
+        ).strip()
+        for cand_name in dict.fromkeys(x for x in (clean_title, eff_title) if x):
+            hit = g.find_concept(cand_name)
             if hit:
-                g.record_concept_event(hit["id"], "note_written", {"note_path": clean_p})
+                _record(hit.get("id"))
+
+        # 3) 实质笔记（正文 >= 120 字）额外按有效知识标签对齐所有已存在概念，消除掌握度长期停滞 15%-16%
+        if is_substantive and note_obj:
+            fm = note_obj.get("frontmatter") or {}
+            folder_subj = clean_p.split("/", 1)[0] if "/" in clean_p else ""
+            fb_subj = str(fm.get("subject") or folder_subj or "").strip()[:60] or None
+            for raw_tg in note_obj.get("tags") or []:
+                spec = auto_link.parse_knowledge_tag(str(raw_tg), fallback_subject=fb_subj)
+                if not spec:
+                    continue
+                hit = g.find_concept(spec["name"], spec.get("subject")) or g.find_concept(spec["name"])
+                if hit:
+                    _record(hit.get("id"))
     except Exception:  # noqa: BLE001
         log.warning("Failed to emit note_written event for %s", path, exc_info=True)
 
@@ -205,7 +241,11 @@ async def write(body: WriteIn) -> dict:
         await sync_note_to_graph(res["path"], defer_embed=True)
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync written note %s to graph", res.get("path"), exc_info=True)
-    _emit_note_written_event(res["path"], res.get("title") or "")
+    _emit_note_written_event(
+        res["path"],
+        res.get("title") or "",
+        body_text=str(res.get("body") or body.body or body.content or ""),
+    )
     return res
 
 
@@ -217,7 +257,11 @@ async def create(body: CreateIn) -> dict:
         await sync_note_to_graph(res["path"], defer_embed=True)
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync created note %s to graph", res.get("path"), exc_info=True)
-    _emit_note_written_event(res["path"], body.title or res.get("title") or "")
+    _emit_note_written_event(
+        res["path"],
+        body.title or res.get("title") or "",
+        body_text=str(res.get("body") or body.body or ""),
+    )
     return res
 
 
@@ -229,7 +273,11 @@ async def append(body: AppendIn) -> dict:
         await sync_note_to_graph(res["path"], defer_embed=True)
     except Exception:  # noqa: BLE001
         log.warning("Failed to sync appended note %s to graph", res.get("path"), exc_info=True)
-    _emit_note_written_event(res["path"], res.get("title") or "")
+    _emit_note_written_event(
+        res["path"],
+        res.get("title") or "",
+        body_text=str(res.get("body") or ""),
+    )
     return res
 
 
@@ -758,7 +806,7 @@ async def understand_synthesize(body: UnderstandSynthIn) -> dict:
         "note_synthesize",
         task_payload=(
             "学生刚刚针对一份学习内容写出了自己的理解。请你完成两件事：\n"
-            "1. **优先输出完整的 `corrections` 数组**：逐题指出他理解准确的地方、需要修正或补充的地方，并讲清楚背后的因果原因。\n"
+            "1. **优先输出完整的 `corrections` 数组**：逐题指出他理解准确的地方、需要修正或补充的地方，并讲清楚背后的因果原因。涉及公式换算或单位（如 `rad/s` 与 `Hz`、`ω=2πf`、二进制位宽、数量级换算）时，点评前后务必核对量纲与换算方向一致，切勿前后自相矛盾。\n"
             "2. 再输出 `synthesis_markdown`：把学生自己的核心直觉、你的修正与关键机制融合写成一篇**精炼紧凑（严格控制在 700–1200 字，绝不机械复写整篇原笔记导致输出截断）**的深度因果梳理 Markdown：\n"
             "   - 开篇用 `> [!abstract] 核心洞察` 提炼学生自己的理解突破口（带 `[[双链]]`）；\n"
             "   - 按因果脉络提炼核心机制、关键 LaTeX 公式（`$...$`/`$$...$$`）与典型边界易错对比；\n"
@@ -848,7 +896,48 @@ async def understand_synthesize(body: UnderstandSynthIn) -> dict:
         )
     try:
         from ..graph import graph as g
-        g.record_event_by_name(title, "dialogue_understood", {"path": body.path or ""})
+
+        recorded_cids: set[str] = set()
+        norm_note_path = str(body.path or "").replace("\\", "/").lstrip("/").strip()
+        if norm_note_path:
+            for r_cn in db.q(
+                "SELECT DISTINCT concept_id FROM concept_notes WHERE lower(note_path)=lower(?)",
+                (norm_note_path,),
+            ):
+                cid = str(r_cn.get("concept_id") or "").strip()
+                if cid and cid not in recorded_cids:
+                    g.record_concept_event(
+                        cid,
+                        "dialogue_understood",
+                        {"path": norm_note_path, "source": "note_understand"},
+                    )
+                    recorded_cids.add(cid)
+            for r_c in db.q(
+                "SELECT id FROM concepts WHERE lower(note_path)=lower(?)",
+                (norm_note_path,),
+            ):
+                cid = str(r_c.get("id") or "").strip()
+                if cid and cid not in recorded_cids:
+                    g.record_concept_event(
+                        cid,
+                        "dialogue_understood",
+                        {"path": norm_note_path, "source": "note_understand"},
+                    )
+                    recorded_cids.add(cid)
+        clean_title = re.sub(
+            r"\s*[·\-—|]\s*(?:康奈尔笔记|深度逻辑笔记|一页纸速记|思维导图笔记|费曼复述笔记|理解梳理笔记|简明结构化大纲|总结笔记)\s*$",
+            "",
+            str(title or "").strip(),
+        ).strip()
+        for cand_name in dict.fromkeys(x for x in (clean_title, str(title or "").strip()) if x):
+            hit_c = g.find_concept(cand_name)
+            if hit_c and hit_c["id"] not in recorded_cids:
+                g.record_concept_event(
+                    hit_c["id"],
+                    "dialogue_understood",
+                    {"path": norm_note_path, "source": "note_understand"},
+                )
+                recorded_cids.add(hit_c["id"])
     except Exception:  # noqa: BLE001
         log.warning("Failed to record dialogue_understood event for %s", title, exc_info=True)
     return {

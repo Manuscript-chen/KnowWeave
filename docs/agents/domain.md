@@ -4,9 +4,10 @@ How engineering skills and implementation agents consume KnowWeave's domain docu
 
 ## Before exploring, read these
 
+- **`HANDOFF.md`** at the repo root: 5-minute baseline, verified metrics, doc authority order, and current working-tree state.
 - **`GLOSSARY.md`** at the repo root: canonical Chinese/English domain vocabulary and explicitly avoided synonyms.
-- **`docs/adr/`**: architectural decision records (`0001` through `0008`) governing encrypted remote envelopes, dual-track mastery, per-session Project Mode, V6 memory isolation, dual-track AI quotas & background local-model locks, Stepboard synergy & `plan_state` anchoring, compliant media/store & Drafts staging gates, and zero-build CSS `@layer` / English error codes.
-- **`PRODUCT.md`** and **`DESIGN.md`** at the repo root: public-release product boundaries, 7 primary destinations (`今日 / 对话 / 笔记 / 知识网 / 练习 / 网课 / 设置`), and `Line & Inversion` visual rules.
+- **`docs/adr/`**: architectural decision records (`0001` through `0010`) governing encrypted remote envelopes, dual-track mastery, per-session Project Mode, V6 memory isolation, dual-track AI quotas & background local-model locks, Stepboard synergy & `plan_state` anchoring, compliant media/store & Drafts staging gates, zero-build CSS `@layer` / English error codes, KV-cache v2 / visual examples / teaching style (`0009`), and 7-page visual consistency / Scheme 2 mobile `≡` drawer / editable `MEMORY.md` profile / dual-source hot visual search (`0010`).
+- **`PRODUCT.md`** and **`DESIGN.md`** at the repo root: public-release product boundaries, 7 primary destinations (`今日`, `对话`, `笔记`, `知识网`, `练习`, `网课`, `设置`), and visual/interaction rules.
 
 ## File structure
 
@@ -14,11 +15,12 @@ Single-context repo:
 
 ```text
 /
+├── HANDOFF.md
 ├── GLOSSARY.md
 ├── PRODUCT.md
 ├── DESIGN.md
 ├── docs/
-│   ├── adr/0001..0008-*.md
+│   ├── adr/0001..0010-*.md
 │   ├── agents/{domain,issue-tracker,triage-labels}.md
 │   ├── plans/00..21_*.md
 │   └── tickets/issues/01..27-*.md

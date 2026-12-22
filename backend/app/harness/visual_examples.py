@@ -159,15 +159,81 @@ def _is_good_candidate(
         fname_seg = urlparse(image_url).path.rsplit("/", 1)[-1]
         if _JUNK_FILENAME_RE.search(title or "") or _JUNK_FILENAME_RE.search(fname_seg):
             return False
-    if width and width < 220:
+    path_low = urlparse(image_url).path.lower()
+    is_svg = path_low.endswith(".svg") or ".svg/" in path_low
+    min_w = 160 if is_svg else 220
+    min_h = 110 if is_svg else 160
+    min_aspect = 0.18 if is_svg else 0.22
+    max_aspect = 5.5 if is_svg else 4.5
+    if width and width < min_w:
         return False
-    if height and height < 160:
+    if height and height < min_h:
         return False
     if width > 0 and height > 0:
         aspect = width / float(height)
-        if aspect > 4.5 or aspect < 0.22:
+        if aspect > max_aspect or aspect < min_aspect:
             return False
     return True
+
+
+_EN_GENERIC_VISUAL_MODIFIERS_RE = re.compile(
+    r"\b(?:schematic|schematics|circuit|circuits|diagram|diagrams|"
+    r"second[\s-]*order|first[\s-]*order|third[\s-]*order|"
+    r"low[\s-]*pass|high[\s-]*pass|band[\s-]*pass|band[\s-]*stop|"
+    r"active|passive|filter|filters|waveform|waveforms|"
+    r"illustration|illustrations|example|examples|principle|working|"
+    r"structure|architecture|tutorial|overview|graph|plot|chart|photo|image|picture)\b",
+    re.I,
+)
+_EN_CIRCUIT_HINT_RE = re.compile(
+    r"\b(?:schematic|circuit|filter|op[\s-]*amp|amplifier|oscillator|rectifier|converter|bridge|topology)\b",
+    re.I,
+)
+_ZH_GENERIC_VISUAL_MODIFIERS_RE = re.compile(
+    r"工作原理|工作过程|电路原理图|电路图|原理图|示意图|结构图|流程图|波形图|拓扑图|示例图|图解|"
+    r"二阶|一阶|三阶|有源|无源|低通|高通|带通|滤波器"
+)
+
+
+def _generate_fallback_queries(en_term: str, raw_q: str) -> list[str]:
+    """长专业查询自动缩词器：剥离泛修饰词并生成 2–3 级高命中核心短词，解决长短语在百科零命中问题。"""
+    originals = {s.strip().casefold() for s in (en_term, raw_q) if s and s.strip()}
+    out: list[str] = []
+    seen: set[str] = set(originals)
+
+    def _add(cand: str) -> None:
+        c = re.sub(r"\s+", " ", str(cand or "")).strip(" ,;:-_/()（）")
+        if len(c) < 2:
+            return
+        k = c.casefold()
+        if k in seen:
+            return
+        seen.add(k)
+        out.append(c)
+
+    if en_term:
+        stripped_en = _EN_GENERIC_VISUAL_MODIFIERS_RE.sub(" ", en_term)
+        stripped_en = re.sub(r"\s+", " ", stripped_en).strip(" ,;:-_/")
+        en_tokens = [t for t in stripped_en.split() if len(t) >= 2]
+        if en_tokens:
+            core_en = " ".join(en_tokens[:3])
+            if _EN_CIRCUIT_HINT_RE.search(en_term) and "topology" not in core_en.lower() and len(en_tokens) <= 2:
+                _add(f"{core_en} topology")
+            _add(core_en)
+            if len(en_tokens) > 2:
+                _add(" ".join(en_tokens[:2]))
+        else:
+            raw_tokens = [t for t in re.split(r"\s+", en_term) if len(t) >= 2]
+            if len(raw_tokens) > 2:
+                _add(" ".join(raw_tokens[:2]))
+
+    if raw_q and raw_q.strip().casefold() != (en_term or "").strip().casefold():
+        stripped_zh = _ZH_GENERIC_VISUAL_MODIFIERS_RE.sub(" ", raw_q)
+        stripped_zh = re.sub(r"\s+", " ", stripped_zh).strip(" ,;:-_/()（）")
+        if stripped_zh:
+            _add(stripped_zh)
+
+    return out[:3]
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
@@ -663,6 +729,23 @@ async def search_visual_examples(
         if commons_term and len(candidates) < lim * 3:
             _extend_unique(await _fetch_commons_candidates(client, commons_term, allow_flag=allow_flag))
 
+        # 长专业短语首次未命中时自动缩词逐级重试（严格限额 <= 4 次额外请求控制延迟）
+        fallback_queries = _generate_fallback_queries(en_term, q_norm)
+        if not candidates and fallback_queries:
+            fb_reqs = 0
+            for fb_q in fallback_queries:
+                if fb_reqs >= 4 or len(candidates) >= lim * 2:
+                    break
+                if re.search(r"[\u4e00-\u9fff]", fb_q):
+                    _extend_unique(await _fetch_wikipedia_candidates(client, "zh.wikipedia.org", fb_q, allow_flag=allow_flag))
+                    fb_reqs += 1
+                else:
+                    _extend_unique(await _fetch_wikipedia_candidates(client, "en.wikipedia.org", fb_q, allow_flag=allow_flag))
+                    fb_reqs += 1
+                    if len(candidates) < lim and fb_reqs < 4:
+                        _extend_unique(await _fetch_commons_candidates(client, fb_q, allow_flag=allow_flag))
+                        fb_reqs += 1
+
         items: list[dict[str, Any]] = []
         seen_cids: set[str] = set()
         for cand in candidates[: max(6, lim * 3)]:
@@ -676,20 +759,23 @@ async def search_visual_examples(
 
         # 国内直连兜底：仅在 Wikimedia / Wikipedia 主源返回 0 张可用真图时自动启用 Bing CN 检索并本地安全缓存
         if not items:
-            bing_q = q_norm or en_norm
-            bing_cands = await _fetch_bing_cn_candidates(
-                client,
-                bing_q,
-                limit=max(6, lim * 3),
-                allow_flag=allow_flag,
-            )
-            for cand in bing_cands:
-                saved = await _download_and_cache_image(client, cand, cache_dir)
-                if not saved or saved["cache_id"] in seen_cids:
-                    continue
-                seen_cids.add(saved["cache_id"])
-                items.append(saved)
-                if len(items) >= lim:
+            bing_queries = [q for q in dict.fromkeys([q_norm or en_norm, *(fallback_queries[:1])]) if q]
+            for bing_q in bing_queries:
+                bing_cands = await _fetch_bing_cn_candidates(
+                    client,
+                    bing_q,
+                    limit=max(6, lim * 3),
+                    allow_flag=allow_flag,
+                )
+                for cand in bing_cands:
+                    saved = await _download_and_cache_image(client, cand, cache_dir)
+                    if not saved or saved["cache_id"] in seen_cids:
+                        continue
+                    seen_cids.add(saved["cache_id"])
+                    items.append(saved)
+                    if len(items) >= lim:
+                        break
+                if items:
                     break
 
     if items:

@@ -45,7 +45,7 @@ STATES = ("new", "learning", "review", "relearning")
 def _utc(dt: datetime | None) -> datetime:
     """统一为带时区的 UTC 时间；naive datetime 视为 UTC。"""
     if dt is None:
-        return datetime.now(timezone.utc)
+        return config.utc_now()
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
@@ -144,7 +144,7 @@ def new_card(kind: str, ref_id: str, front: str = "", back: str = "") -> dict:
         raise DomainValueError("ERR_LEARN_CARD_KIND_EMPTY")
     if ref_id is None or not str(ref_id).strip():
         raise DomainValueError("ERR_LEARN_CARD_REF_EMPTY")
-    now = _iso(datetime.now(timezone.utc))
+    now = _iso(config.utc_now())
     card = {"id": db.new_id(), "kind": str(kind).strip(), "ref_id": str(ref_id), "front": front or "",
             "back": back or "", "stability": 0.0, "difficulty": 0.0, "due": now, "last_review": None,
             "reps": 0, "lapses": 0, "state": "new", "created": now}
@@ -255,7 +255,7 @@ def recompute_card_from_logs(card_id: str, newly_inserted: int = 0) -> dict | No
         if rating not in RATINGS:
             continue
         raw_ts = r.get("created")
-        dt = _parse(str(raw_ts).replace("Z", "+00:00") if raw_ts else None) or datetime.now(timezone.utc)
+        dt = _parse(str(raw_ts).replace("Z", "+00:00") if raw_ts else None) or config.utc_now()
         parsed_logs.append((dt, str(r["id"]), rating))
     if not parsed_logs:
         return card

@@ -102,6 +102,107 @@ def parse_knowledge_tag(raw_tag: str, fallback_subject: str | None = None) -> di
     }
 
 
+_CONCEPT_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{3,}|[\u4e00-\u9fff]{2,}")
+_PURE_TAGS_LINE_RE = re.compile(r"^(?:#[^\s#]+(?:\s+|$))+$")
+
+
+def _clean_summary_line(st: str) -> str:
+    cleaned = re.sub(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]", lambda m: m.group(2) or m.group(1), st)
+    cleaned = re.sub(r"[*`]+|(?<!\w)_+|_+(?!\w)", "", cleaned).strip(" -*+0123456789.、")
+    return cleaned
+
+
+def _concept_match_score(text: str, concept_name: str, tokens: list[str]) -> int:
+    if not text or not concept_name:
+        return 0
+    t_low = text.casefold()
+    c_low = concept_name.strip().casefold()
+    score = 0
+    if len(c_low) >= 2 and c_low in t_low:
+        score += 10
+    for tk in tokens:
+        if tk in t_low:
+            score += 3 if len(tk) >= 4 else 2
+    return score
+
+
+def _extract_concept_summary(
+    body: str,
+    concept_name: str,
+    *,
+    title: str = "",
+    allow_first_para_fallback: bool = False,
+    max_chars: int = 130,
+) -> str:
+    """按目标概念名精准定位最相关的章节/段落抽取摘要，杜绝多主题笔记首段群发导致简介串台。"""
+    cname = str(concept_name or "").strip()
+    raw_toks = _CONCEPT_TOKEN_RE.findall(cname)
+    tokens: list[str] = []
+    for tk in raw_toks:
+        t_low = tk.casefold()
+        if t_low not in tokens:
+            tokens.append(t_low)
+        # 对长中文短语（如“Kafka泄洪策略”）同步切出 2 字核心滑窗提升召回
+        if re.fullmatch(r"[\u4e00-\u9fff]{4,}", tk):
+            for i in range(0, len(tk) - 1, 2):
+                sub = tk[i : i + 2]
+                if len(sub) == 2 and sub not in tokens:
+                    tokens.append(sub)
+
+    sections: list[tuple[str, list[str]]] = [("", [])]
+    in_code = False
+    h_count = 0
+    for ln in str(body or "").splitlines():
+        st = ln.strip()
+        if st.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not st or _PURE_TAGS_LINE_RE.match(st):
+            continue
+        m_h = re.match(r"^(#{1,4})\s+(.+)$", st)
+        if m_h:
+            if len(m_h.group(1)) >= 2:
+                h_count += 1
+            sections.append((m_h.group(2).strip(), []))
+            continue
+        if st.startswith((">", "|", "---", "- [", "![")):
+            continue
+        cleaned = _clean_summary_line(st)
+        if len(cleaned) >= 6:
+            sections[-1][1].append(cleaned)
+
+    best_sec_para = ""
+    best_sec_score = 0
+    best_para = ""
+    best_para_score = 0
+    for h_txt, paras in sections:
+        if not paras:
+            continue
+        h_score = _concept_match_score(h_txt, cname, tokens)
+        if h_score > best_sec_score:
+            best_sec_score = h_score
+            best_sec_para = paras[0]
+        for p in paras:
+            p_score = _concept_match_score(p, cname, tokens)
+            if p_score > best_para_score:
+                best_para_score = p_score
+                best_para = p
+
+    chosen = ""
+    if best_sec_score >= 4 and best_sec_para:
+        chosen = best_sec_para
+    elif best_para_score >= 2 and best_para:
+        chosen = best_para
+    elif allow_first_para_fallback and h_count <= 1:
+        chosen = _extract_first_summary(body, max_chars=max_chars)
+    elif title and _concept_match_score(title, cname, tokens) >= 4:
+        chosen = _extract_first_summary(body, max_chars=max_chars)
+    else:
+        chosen = f"记录于笔记《{title}》" if title else f"知识标签 #{cname}"
+
+    return (chosen[: max_chars - 1] + "…") if len(chosen) > max_chars else chosen
+
+
 def _extract_first_summary(body: str, max_chars: int = 130) -> str:
     lines = []
     in_code = False
@@ -308,7 +409,6 @@ async def sync_note_to_graph(
     fallback_subj = str(fm.get("subject") or folder_subj or "").strip()[:60] or None
     title = str(note.get("title") or parts[-1].replace(".md", "")).strip()
     body = str(note.get("body") or note.get("content") or "")
-    summary = _extract_first_summary(body) or (f"关联笔记《{title}》" if title else "")
     raw_status = str(fm.get("status") or "").strip()
     default_status = raw_status if raw_status in g.STATUSES else "learning"
 
@@ -369,10 +469,16 @@ async def sync_note_to_graph(
             parent_ids.append(p_c["id"])
 
         existing_leaf = g.find_concept(spec["name"], subj)
+        leaf_summary = _extract_concept_summary(
+            body,
+            spec["name"],
+            title=title,
+            allow_first_para_fallback=(len(parsed_tags) == 1),
+        )
         leaf_c = await g.upsert_concept(
             spec["name"],
             subject=subj,
-            summary=summary or f"知识标签 #{spec['raw']}",
+            summary=leaf_summary or f"知识标签 #{spec['raw']}",
             note_path=rel_path,
             status=None if existing_leaf else default_status,
             source_origin="tag",

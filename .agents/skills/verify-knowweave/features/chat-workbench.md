@@ -21,7 +21,7 @@ The `对话` workspace lets a learner open a new conversation session, send a pr
 - Click `对话` (`#mainNav button[data-view="chat"]`) in the desktop sidebar.
 - Click `新开对话` (`#btnNewChat`) or the mode menu (`#btnNewModeMenu` → `.popover .pop-item[data-val="project"]` for an isolated Project Mode session, then `#btnProjWs-0` / `[data-open-project-ws="0"]` to bind a folder) in the sidebar.
 - Press `Ctrl+K` from any view and select `切到对话` or `新开自由问答`.
-- On mobile (`<= 860px`), open `#spiroCoreHit` and tap `[data-dial-id="nav_dialogue"]`.
+- On mobile (`<= 860px`), tap `.kw-mob-menu-btn` and pick `对话` (`#sidebar.mob-open #mainNav button[data-view="chat"]`).
 
 ## Driving it with kw_verify
 
@@ -48,6 +48,7 @@ Preconditions:
 - While a turn is streaming, `[data-send-btn]` is replaced by `[data-stop-run]`. Wait for `[data-send-btn]` to reappear before reloading or taking the final screenshot.
 - Without a configured cloud API key, replies come from `backend/app/providers/mock.py` (`离线模拟模型`). Record in your report that mock streaming proved UI/SSE/DB persistence, not live LLM reasoning.
 - On narrow viewports (`<= 860px`), split chat (`Ctrl+\`) is disabled by design (`main.js`).
+- Composer perceptual invariants (`U4`/`U5`/`U6`/`U8`): `#ctx-ring-0` stays a bare circular ring without text or box border; growing `#input-0` into `.is-multiline` leaves zero phantom empty bottom line (`check_multiline`); desktop `+` popover omits `切换模型` (kept on `.composer-model-subtle` with upward-opening chevron flip `check_chevron`) and shares zero overlapping items with topbar `#btnChatTopMore`.
 - Inline code cards (`details[data-inline-code-card]`) lazy-mount `.vsc-ide-card` only when expanded (`toggle` event) to keep collapsed chat threads lightweight; lightweight JS runs inside an ephemeral `<iframe data-kw-code-sandbox="1" sandbox="allow-scripts">` removed immediately after completion.
 - Triggering chat summary (`#btnTopSummarize` / `[data-end-summarize]`, `POST /api/chat/sessions/{sid}/end`) or single-message save (`[data-msg-act="save-note"]`, `POST /api/chat/sessions/{sid}/message-draft`) creates a `kind="note"` draft in `study_drafts` using default style `style:deep_logic` with `0` formal vault writes until explicitly approved; `#modalQuickStyleSeg` toggles `deep_logic` <-> `outline` in-place via `POST /api/chat/drafts/{did}/restyle`.
 - Plan State (`GET/PUT /api/chat/sessions/{sid}/plan`, `PATCH /api/chat/sessions/{sid}/plan/steps/{step_id}`, `POST /api/chat/sessions/{sid}/plan/restore`) enforces a `< 3` steps stealth rule: 1–2 step Q&A never mounts `[data-plan-state-bar]` or injects `<plan_state_checkpoint>`; 3+ step tasks inject `<plan_state_checkpoint>` strictly in tail `system_dynamic` without mutating frozen `system_static` SHA-256.

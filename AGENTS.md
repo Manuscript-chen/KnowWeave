@@ -2,8 +2,9 @@
 
 ## Navigation Pointers
 
+- **Project handoff**: read `HANDOFF.md` first for the 5-minute baseline, doc authority order, and current working-tree state.
 - **Tickets & workflow**: single-file Git tickets live at `docs/tickets/issues/<NN>-<slug>.md` (index: `docs/tickets/README.md`). Follow `docs/agents/issue-tracker.md` for claim/resolve flow and `docs/agents/triage-labels.md` for canonical `**Status:**` roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`).
-- **Domain terms & ADRs**: check `GLOSSARY.md` and `docs/adr/0001–0010` when naming concepts or crossing module boundaries (see `docs/agents/domain.md`). `backend/SPEC.md` and `frontend/FRONTEND_SPEC.md` are archived legacy references; rely on `PRODUCT.md`, `DESIGN.md`, `GLOSSARY.md`, and `docs/adr/`.
+- **Domain terms & ADRs**: check `GLOSSARY.md` and `docs/adr/0001–0011` when naming concepts or crossing module boundaries (see `docs/agents/domain.md`). `backend/SPEC.md` and `frontend/FRONTEND_SPEC.md` are archived legacy references; rely on `PRODUCT.md`, `DESIGN.md`, `GLOSSARY.md`, and `docs/adr/`.
 - **Reviewing diffs**: apply judgement-call standards in `CODING_STANDARDS.md` (mechanical checks live in `scripts/preflight.py`).
 - **Editing UI or CSS**: follow visual tokens, `@layer` hierarchy, and desktop/mobile ergonomics in `DESIGN.md`.
 - **Verifying features live**: drive isolated desktop (`1440x900`) and mobile (`390x844`) sessions via `.agents/skills/verify-knowweave/SKILL.md` and `.agents/skills/verify-knowweave/features/README.md`.
@@ -32,6 +33,7 @@ When a mistake repeats, add the highest-level automated enforcer (architecture �
 | Hardcoded `backend/data\|vault`, unguarded outbound HTTP, bare/silent `except`, or wall-clock `date.today()` drift | `scripts/preflight.py` (`Layer 3I-1`, `Layer 3I-2`, `Layer 3I-3`, `Layer 3I-4`), `backend/app/config.py` (`logical_today()`), `.githooks/pre-commit` |
 | Schema drift, SQLite corruption, or backend/Harness behavioral regressions | `scripts/preflight.py` (`Layer 1A`, `Layer 1B`, `Layer 2`) |
 | Broken 7-destination desktop/mobile flows, runtime errors, or overflow | `scripts/preflight.py` (`Layer 4`), `.github/workflows/preflight.yml` |
+| Recurring UI/UX visual, tooltip, native-select, chevron, menu-dup, tab-jump, blank-row, or mobile ergonomics regressions (`U1`–`U12`) | `.agents/skills/verify-knowweave/scripts/ui_probes.py`, `kw_verify.py ui-patrol`, `.agents/skills/verify-knowweave/ui-audit-rubric.md`, `scripts/preflight.py` (`Layer 4`) |
 | Tests touching live `backend/data/` or `backend/vault/` | `backend/app/config.py` (`KW_TESTING=1` fail-closed `data_dir()` / `vault_dir()`) |
 | Non-loopback exposure, loose CORS, SSRF, or airgapped/private-vault leaks | `backend/app/main.py` (loopback/CORS gate), `backend/app/net_guard.py`, `backend/app/vault/store.py` |
 | Bypassed local or CI release gates | `.githooks/pre-commit` (`--fast`), `.github/workflows/preflight.yml` (full 4-layer `--check-only`) |

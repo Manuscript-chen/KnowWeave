@@ -27,8 +27,8 @@ REMOTE_SAFE_PREF_KEYS: dict[str, tuple[str, ...]] = {
     "interaction": ("confirm_note_write", "auto_summary"),
     "teaching_style": (
         "base_style", "warmth", "guidance", "structure",
-        "visual_examples", "custom_instructions",
-        "reference_saved_memories", "reference_chat_history",
+        "visual_examples", "visual_density", "stepboard_enabled", "figure_cards_enabled",
+        "custom_instructions", "reference_saved_memories", "reference_chat_history",
     ),
 }
 

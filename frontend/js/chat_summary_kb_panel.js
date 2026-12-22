@@ -1,9 +1,10 @@
 /* 对话工作台子模块：会话重命名 / 知识总结与草稿复审弹窗 / 参考知识库挂载浮窗与智能推荐 */
-import { api, isMobileUnconfigured } from './api.js?v=84';
+import { api, isDesktopConnected, isMobileUnconfigured } from './api.js?v=84';
 import { t } from './i18n.js?v=84';
 import { esc, toast, openCustomPopover, openModal, enhanceSelects, composeControllerMethods, renderLoadingInlineHTML } from './ui.js?v=84';
-import { renderMarkdown } from './markdown.js?v=84';
+import { renderMarkdown, hydrateInteractiveBlocks } from './markdown.js?v=84';
 import { ICONS } from './icons.js?v=84';
+import { completeDirectJsonTurn, getActiveDirectModel, hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
 
 class _ChatSummaryKbPanel {
  openRenameSessionModal(s) {
@@ -59,6 +60,83 @@ class _ChatSummaryKbPanel {
   } catch {}
  }
 
+ async _generateDirectSummaryDraft(sid, styleId = 'deep_logic', sourceBodyOverride = '') {
+  const st = this.slotState(sid);
+  const s = this.getSession(sid);
+  const cleanShort = String(styleId || 'deep_logic').replace(/^style:/, '');
+  const styleDescMap = {
+   deep_logic: '深度逻辑推导（核心直觉、前提条件、完整因果推导、例题与易错边界）',
+   outline: '简明大纲（层次清晰的提纲要点，便于快速回看）',
+   onepage: '一页纸速记（高密度速查表：定义、公式/对比表、3条避坑口诀）',
+   cornell: '康奈尔笔记（核心问题线索、详细笔记区、底部一句话总结）',
+   atomic: '原子卡片（单一核心概念拆解 + 最小例证 + [[双链]] 关联）',
+   qa: '问答式（按核心疑问与清晰解答逐条整理）',
+   textbook: '教科书式（规范定义、定理/机理、例题解析与习题思考）',
+   vocab: '语言学习（核心词汇/表达、例句、近义辨析与常见误区）',
+  };
+  const styleLabelMap = {
+   deep_logic: '深度逻辑推导',
+   outline: '简明大纲',
+   onepage: '一页纸速记',
+   cornell: '康奈尔笔记',
+   atomic: '原子卡片',
+   qa: '问答式',
+   textbook: '教科书式',
+   vocab: '语言学习（词汇-例句-辨析）',
+  };
+  const modelEntry = getActiveDirectModel();
+  if (!modelEntry) {
+   throw new Error('请先在设置中配置一个手机直连模型，再使用整理存笔记功能');
+  }
+  const transcript = sourceBodyOverride
+   ? sourceBodyOverride.slice(0, 12000)
+   : (st.messages || [])
+     .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && String(m.content || '').trim())
+     .slice(-18)
+     .map((m) => `${m.role === 'user' ? '学习者' : '导师'}：${String(m.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim()}`)
+     .join('\n\n')
+     .slice(0, 12000);
+  const folderFallback = this._inferSessionSubjectFolder?.(s) || this.app.defaultNoteFolder?.() || '学习笔记';
+  const sysPrompt =
+   '你是知络学习笔记整理助手。请根据对话内容按指定体裁提炼结构化 Markdown 笔记，严格只输出单个合法 JSON 对象（不要加额外说明），字段格式如下：\n' +
+   '{"title":"简洁标题","folder":"学科文件夹名","body":"完整Markdown正文（支持LaTeX与[[双链]]）","concepts":[{"name":"核心概念","summary":"一句说明"}],"links":[{"from":"概念A","to":"概念B","type":"prereq","reason":"关联原因"}],"cards":[{"front":"记忆卡正面问题","back":"背面精简答案"}]}';
+  const userPrompt = `目标笔记风格：${styleDescMap[cleanShort] || styleDescMap.deep_logic}\n建议文件夹：${folderFallback}\n对话标题：${s?.title || '学习对话'}\n\n待整理内容：\n${transcript}`;
+  const res = await completeDirectJsonTurn({ systemPrompt: sysPrompt, userPrompt, modelEntry, maxTokens: 4096 });
+  const parsed = res?.json && typeof res.json === 'object' ? res.json : {};
+  const title = String(parsed.title || s?.title || '学习笔记').trim().slice(0, 80) || '学习笔记';
+  const folder = String(parsed.folder || folderFallback).trim().replace(/^\/+|\/+$/g, '') || folderFallback;
+  const body = String(parsed.body || res?.text || transcript).trim();
+  const links = Array.isArray(parsed.links) ? parsed.links : [];
+  const concepts = Array.isArray(parsed.concepts) ? parsed.concepts : [];
+  const cards = Array.isArray(parsed.cards) ? parsed.cards : [];
+  const payload = {
+   title,
+   folder,
+   subject: folder,
+   body,
+   content: body,
+   style: `style:${cleanShort}`,
+   style_id: cleanShort,
+   style_name: styleLabelMap[cleanShort] || cleanShort,
+   concepts,
+   links,
+   cards,
+   model_used: modelEntry.name || modelEntry.model || '直连模型',
+   source: 'summary',
+  };
+  const savedRes = await api.post('/api/learn/drafts', {
+   items: [{ kind: 'note', title, source_type: 'chat_summary', source_ref: sid, source_label: '手机直连整理', payload }],
+  }).catch(() => null);
+  const created = savedRes?.items?.[0];
+  return {
+   id: created?.id || `ldraft_${Date.now().toString(36)}`,
+   status: 'pending',
+   session_id: sid,
+   local_direct: true,
+   payload,
+  };
+ }
+
  async openSummaryModal(sid, styleId = null) {
   const st = this.slotState(sid);
   if (!st.messages.length) {
@@ -68,12 +146,17 @@ class _ChatSummaryKbPanel {
   toast('正在按笔记风格提炼结构化笔记与知识关联…', '◎');
   let draft;
   try {
-   draft = await api.post(`/api/chat/sessions/${sid}/end`, styleId ? { style: styleId } : {});
+   if ((!isDesktopConnected() || String(sid).startsWith('local-')) && hasConfiguredDirectModel()) {
+    draft = await this._generateDirectSummaryDraft(sid, styleId || 'deep_logic');
+   } else {
+    draft = await api.post(`/api/chat/sessions/${sid}/end`, styleId ? { style: styleId } : {});
+   }
   } catch (e) {
-   toast(e.message, '✕');
+   toast(e?.message || '整理笔记失败', '✕');
    return;
   }
   this._syncLocalDraftRef(sid, draft);
+  window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
   this.render();
   await this.refreshMeta();
   this.showDraftReviewModal(draft, sid);
@@ -272,8 +355,25 @@ class _ChatSummaryKbPanel {
      });
     };
 
+    const renderAndHydratePreview = (mdText) => {
+     prevBox.innerHTML = renderMarkdown(mdText || '');
+     hydrateInteractiveBlocks(prevBox, {
+      onOpenNote: (target) => this.app.openNoteByTitle?.(target),
+     });
+    };
+    renderAndHydratePreview(p.body || '');
+
+    let prevHydrateTimer = 0;
     bodyInp.oninput = () => {
+     clearTimeout(prevHydrateTimer);
      prevBox.innerHTML = renderMarkdown(bodyInp.value);
+     prevHydrateTimer = setTimeout(() => {
+      if (prevBox.isConnected) {
+       hydrateInteractiveBlocks(prevBox, {
+        onOpenNote: (target) => this.app.openNoteByTitle?.(target),
+       });
+      }
+     }, 240);
     };
     mRoot.querySelector('#btnAddDraftLink')?.addEventListener('click', () => {
      const defaultTo = (p.concepts?.[0]?.name || titleInp.value || '').trim();
@@ -296,7 +396,13 @@ class _ChatSummaryKbPanel {
      badgeBox.innerHTML = `<span class="chip accent">正在原地按 ${esc(lbl)} 切换体裁…</span>`;
      try {
       await persistDraftEdits();
-      const nextDraft = await api.post(`/api/chat/drafts/${activeDraft.id}/restyle`, { style: cleanShort });
+      let nextDraft;
+      if ((activeDraft.local_direct || !isDesktopConnected()) && hasConfiguredDirectModel()) {
+       nextDraft = await this._generateDirectSummaryDraft(sid || activeDraft.session_id || this.activeSid, cleanShort, bodyInp.value);
+       nextDraft.id = activeDraft.id;
+      } else {
+       nextDraft = await api.post(`/api/chat/drafts/${activeDraft.id}/restyle`, { style: cleanShort });
+      }
       activeDraft = nextDraft;
       p = nextDraft.payload || {};
       linkItems = (p.links || []).map((l) => ({
@@ -311,7 +417,7 @@ class _ChatSummaryKbPanel {
       titleInp.value = p.title || titleInp.value;
       if (p.folder || p.subject) folderInp.value = p.folder || p.subject;
       bodyInp.value = p.body || '';
-      prevBox.innerHTML = renderMarkdown(p.body || '');
+      renderAndHydratePreview(p.body || '');
       if (datalistEl) datalistEl.innerHTML = buildConceptSuggestions(p).map((c) => `<option value="${esc(c)}">`).join('');
       refreshLinksUI();
       badgeBox.innerHTML = renderModelBadge(p);
@@ -349,13 +455,24 @@ class _ChatSummaryKbPanel {
     });
 
     const persistDraftEdits = async () => {
+     const editPayload = {
+      title: titleInp.value.trim(),
+      folder: folderInp.value.trim(),
+      body: bodyInp.value,
+      content: bodyInp.value,
+      links: collectLinksPayload(false),
+     };
+     if (activeDraft.local_direct || !isDesktopConnected()) {
+      const updated = await api.put(`/api/learn/drafts/${encodeURIComponent(activeDraft.id)}`, { title: editPayload.title, payload: { ...p, ...editPayload } }).catch(() => null);
+      if (updated) {
+       activeDraft = { ...activeDraft, ...updated, payload: { ...p, ...editPayload } };
+       this._syncLocalDraftRef(sid || activeDraft.session_id, activeDraft);
+       this.render();
+      }
+      return;
+     }
      const updated = await api
-      .put(`/api/chat/drafts/${activeDraft.id}`, {
-       title: titleInp.value.trim(),
-       folder: folderInp.value.trim(),
-       body: bodyInp.value,
-       links: collectLinksPayload(false),
-      })
+      .put(`/api/chat/drafts/${activeDraft.id}`, editPayload)
       .catch(() => null);
      if (updated) {
       activeDraft = updated;
@@ -383,14 +500,42 @@ class _ChatSummaryKbPanel {
      btn.disabled = true;
      btn.textContent = '入库中…';
      try {
-      const res = await api.post(`/api/chat/drafts/${activeDraft.id}/accept`, {
-       title: titleInp.value.trim(),
-       folder: folderInp.value.trim(),
-       body: bodyInp.value,
-       links: collectLinksPayload(true),
-      });
+      let res;
+      const checkedLinks = collectLinksPayload(true);
+      if (activeDraft.local_direct || !isDesktopConnected()) {
+       const noteTitle = titleInp.value.trim() || '学习笔记';
+       const noteFolder = folderInp.value.trim();
+       const noteRec = await api.post('/api/notes/create', {
+        title: noteTitle,
+        folder: noteFolder,
+        subject: noteFolder,
+        content: bodyInp.value,
+       });
+       for (const lk of checkedLinks) {
+        await api.post('/api/graph/concepts', { name: lk.from, subject: noteFolder || '综合学习' }).catch(() => {});
+        await api.post('/api/graph/concepts', { name: lk.to, subject: noteFolder || '综合学习' }).catch(() => {});
+        await api.post('/api/graph/links', { source: lk.from, target: lk.to, relation: lk.type || 'related' }).catch(() => {});
+       }
+       let cardCnt = 0;
+       for (const c of Array.isArray(p.cards) ? p.cards : []) {
+        if (c?.front) {
+         await api.post('/api/learn/cards', { front: c.front, back: c.back || '', ref_id: noteTitle }).catch(() => {});
+         cardCnt += 1;
+        }
+       }
+       await api.del(`/api/learn/drafts/${encodeURIComponent(activeDraft.id)}`).catch(() => {});
+       res = { note: noteRec?.path || `${noteFolder ? `${noteFolder}/` : ''}${noteTitle}.md`, links: checkedLinks, cards: cardCnt };
+      } else {
+       res = await api.post(`/api/chat/drafts/${activeDraft.id}/accept`, {
+        title: titleInp.value.trim(),
+        folder: folderInp.value.trim(),
+        body: bodyInp.value,
+        links: checkedLinks,
+       });
+      }
       this._syncLocalDraftRef(sid || activeDraft.session_id, activeDraft, { status: 'accepted', notePath: res.note || '' });
       window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+      window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'chat_summary_accept' } }));
       close();
       await this.refreshMeta();
       this.refreshSessions().catch(() => {});
@@ -597,7 +742,7 @@ class _ChatSummaryKbPanel {
      const selCnt = selectedSet.size;
      if (countEl) countEl.textContent = selCnt ? `已挂 ${selCnt}` : `共 ${allKbs.length} 库`;
      if (actsEl) {
-      actsEl.innerHTML = `<button type="button" class="kb-pop-mini-btn" data-kb-act="refresh" title="刷新参考知识库列表">${ICONS.refresh}</button>${
+      actsEl.innerHTML = `<button type="button" class="kb-pop-mini-btn is-icon" data-kb-act="refresh" title="刷新参考知识库列表" aria-label="刷新参考知识库列表">${ICONS.refresh}</button>${
        selCnt
         ? `<button type="button" class="kb-pop-mini-btn ${onlyMounted ? 'active' : ''}" data-kb-act="only">${onlyMounted ? '看全部' : '仅看已挂'}</button>
            <button type="button" class="kb-pop-mini-btn" data-kb-act="clear">清空</button>`

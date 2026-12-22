@@ -282,12 +282,92 @@ export function statusColor(status) {
   return 'var(--ink-3)';
 }
 
-export function daysUntil(dateStr) {
+const _DOMAIN_ENTITY_MARKERS = [
+  ['mysql', /(?:mysql|innodb|mvcc|b\+?树|联合索引|最左前缀|回表|聚簇索引|binlog|redo\s*log)/i],
+  ['redis', /(?:redis|缓存穿透|缓存击穿|缓存雪崩|布隆过滤器|aof|rdb|哨兵|跳表)/i],
+  ['kafka', /(?:kafka|消息队列|削峰|泄洪|分区|消费组|offset|零拷贝|积压)/i],
+  ['signal', /(?:采样定理|奈奎斯特|nyquist|傅里叶|fft|混叠|低通滤波|频谱|信号采样)/i],
+  ['jvm', /(?:jvm|垃圾回收|gc|g1|cms|类加载|堆内存|栈帧|字节码)/i],
+  ['os', /(?:虚拟内存|页表|tlb|缺页中断|进程调度|死锁|信号量)/i],
+  ['net', /(?:tcp|udp|三次握手|拥塞控制|滑动窗口|http|dns|ospf)/i],
+  ['embedded', /(?:stm32|gpio|nvic|spi|i2c|uart|dma|寄存器|单片机|rtos)/i],
+];
+
+function _extractConceptTokens(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  const tokens = new Set();
+  for (const m of raw.matchAll(/[A-Za-z][A-Za-z0-9_+.-]{1,}/g)) {
+    tokens.add(m[0].toLowerCase());
+  }
+  const cjkRuns = raw.match(/[\u4e00-\u9fff]{2,}/g) || [];
+  const stopRe = /^(?:原理|概念|基础|机制|策略|总结|梳理|学习|复习|专题|核心|应用|分析|入门)$/;
+  for (const run of cjkRuns) {
+    if (!stopRe.test(run)) tokens.add(run);
+    for (let i = 0; i <= run.length - 2; i++) {
+      const bi = run.slice(i, i + 2);
+      if (!stopRe.test(bi)) tokens.add(bi);
+    }
+  }
+  return Array.from(tokens);
+}
+
+export function isReasonRelevantToConcept(reason, targetConcept, anchorConcept = '') {
+  const text = String(reason || '').trim();
+  const target = String(targetConcept || '').trim();
+  if (!text || !target) return true;
+  const textLow = text.toLowerCase();
+  const combinedTarget = `${target} ${anchorConcept || ''}`;
+  const targetTokens = _extractConceptTokens(target);
+  const hasTargetHit = targetTokens.some((tok) => textLow.includes(tok));
+
+  // 检测简介中是否出现了与目标/锚点概念明显不属于同一技术领域的实体（杜绝多话题会话摘录串台）
+  const targetDomains = new Set();
+  const reasonDomains = new Set();
+  for (const [dom, re] of _DOMAIN_ENTITY_MARKERS) {
+    if (re.test(combinedTarget)) targetDomains.add(dom);
+    if (re.test(text)) reasonDomains.add(dom);
+  }
+  if (reasonDomains.size > 0 && !hasTargetHit) {
+    const hasOverlapDomain = Array.from(reasonDomains).some((d) => targetDomains.has(d));
+    if (!hasOverlapDomain) return false;
+  }
+  if (targetDomains.size > 0 && reasonDomains.size > 0 && !hasTargetHit) {
+    const foreignDomains = Array.from(reasonDomains).filter((d) => !targetDomains.has(d));
+    if (foreignDomains.length > 0) return false;
+  }
+  return true;
+}
+
+export function sanitizeRecommendationReason(reason, targetConcept, anchorConcept = '', fallback = '') {
+  const raw = String(reason || '').trim();
+  const target = String(targetConcept || '').trim();
+  const anchor = String(anchorConcept || '').trim();
+  const defaultFb =
+    fallback ||
+    (anchor
+      ? `从「${anchor}」自然延伸到「${target || '下一主题'}」的核心机理与边界`
+      : target
+      ? `围绕「${target}」梳理核心机制、适用条件与典型反例`
+      : '沿着已有知识脉络向外延伸 1 步。');
+  if (!raw) return defaultFb;
+  if (isReasonRelevantToConcept(raw, target, anchor)) return raw;
+  // 若整段存在跨话题串台，尝试筛选包含目标概念关键词的单句
+  const targetTokens = _extractConceptTokens(target);
+  const sentences = raw.split(/[。！？!?\n;；]+/).map((s) => s.trim()).filter(Boolean);
+  const matched = sentences.find((s) => {
+    const sl = s.toLowerCase();
+    return targetTokens.some((tok) => sl.includes(tok)) && isReasonRelevantToConcept(s, target, anchor);
+  });
+  return matched || defaultFb;
+}
+
+export function daysUntil(dateStr, todayRef = null) {
   if (!dateStr) return null;
   const m = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!m) return null;
-  const now = new Date();
+  const now = todayRef instanceof Date && !Number.isNaN(todayRef.getTime()) ? todayRef : new Date();
   const targetUtc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
   const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
-  return Math.max(0, Math.round((targetUtc - todayUtc) / 86400000));
+  return Math.round((targetUtc - todayUtc) / 86400000);
 }

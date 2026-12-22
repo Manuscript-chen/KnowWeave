@@ -467,6 +467,7 @@ def test_06_memory_and_history_master_switches_off(monkeypatch):
     req = cap.captured_requests[0]
     assert "秘密偏好" not in (req.system or "")
     assert "秘密偏好" not in (req.system_dynamic or "")
+    assert "</study_memory>" not in (req.system or "")
     assert "</frozen_memory>" not in (req.system or "")
     assert "</memory>" not in (req.system_dynamic or "")
     assert ctx_ev["report"]["frozen_prefix"]["frozen_memory_tokens"] == 0

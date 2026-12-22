@@ -3,11 +3,12 @@ import { api, apiUrl, cacheSet, isMobileUnconfigured, isNativeMobileShell } from
 import { formatApiError, getUiLang, t } from './i18n.js?v=84';
 import { autoDiscoverAndSyncLan, getPendingSyncConflicts } from './sync_manager.js?v=84';
 import { listDirectModels, listDirectProviders, buildAdhocSessionModel, getActiveDirectModel, hasConfiguredDirectModel, streamDirectChatTurn, DIRECT_BUILTIN_SKILLS, loadLocalLearnRules, saveLocalLearnRules, filterLocalLearnRulesForSession, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
-import { MATH_META, CHEV_SVG, esc, qsAttr, toast, playSoundCue, openPopover, closePopover, openModal, mountEpicycleSpinner, renderStatusMark, renderMobTopbarHTML } from './ui.js?v=84';
-import { renderMarkdown, renderInlineMath, hydrateInteractiveBlocks, extractThinkingSegments, isValidVisualCacheUrl } from './markdown.js?v=84';
+import { MATH_META, CHEV_SVG, esc, qsAttr, toast, playSoundCue, openPopover, closePopover, openModal, enhanceSelects, mountEpicycleSpinner, renderStatusMark, renderMobTopbarHTML } from './ui.js?v=84';
+import { renderMarkdown, renderInlineMath, hydrateInteractiveBlocks, extractThinkingSegments, isValidVisualCacheUrl, isAllowedFigureUrl } from './markdown.js?v=84';
 import { DailyHomeController } from './daily_home.js?v=84';
 import { openGoalPlannerModal } from './onboarding_goals.js?v=84';
-import { runMorphTransition, getOriginFromEvent } from './transitions.js?v=84';
+import { runMorphTransition, cancelMorphTransition, getOriginFromEvent } from './transitions.js?v=84';
+import { isReducedMotion, scaledMs } from './motion.js?v=84';
 import { openUnderstandSynthesisModal } from './note_understand.js?v=84';
 import { mountEmptyStarfield } from './starfield_empty.js?v=84';
 import { toggleLiveVoiceDictation, openFeynmanOralRecallModal } from './media_view.js?v=84';
@@ -56,12 +57,14 @@ export class ChatController {
   this.inspectorMobileHeightVh = (() => {
    try {
     const v = Number(localStorage.getItem('kw_code_sheet_h_v1'));
-    return Number.isFinite(v) && v >= 28 && v <= 90 ? v : 56;
+    if (Number.isFinite(v) && v >= 90 && v <= 100) return 100;
+    if (Number.isFinite(v) && v >= 32 && v <= 66) return v;
+    return 54;
    } catch {
-    return 56;
+    return 54;
    }
   })();
-  this._prevSheetVh = this.inspectorMobileHeightVh >= 76 ? 56 : this.inspectorMobileHeightVh;
+  this._prevSheetVh = this.inspectorMobileHeightVh >= 90 ? 54 : this.inspectorMobileHeightVh;
   this.inspectorCustomWidth = (() => {
    try {
     const w = Number(localStorage.getItem('kw_insp_custom_w_v1'));
@@ -114,7 +117,67 @@ export class ChatController {
      .then(() => this._syncMountedDraftRefBars())
      .catch(() => {});
    });
+   window.addEventListener('kw:learning-updated', () => {
+    if (this._welcomeDueRefreshTimer) clearTimeout(this._welcomeDueRefreshTimer);
+    this._welcomeDueRefreshTimer = setTimeout(() => {
+     if (this.homeMode !== 'chat' || this.app?.currentView !== 'chat') return;
+     const curSid = this.activeSid;
+     if (!curSid) return;
+     const curSt = this.cache.get(curSid);
+     if (curSt && (!curSt.messages || curSt.messages.length === 0) && !curSt.streaming) {
+      Promise.resolve(this.daily?.load?.(false))
+       .then(() => {
+        const liveSt = this.cache.get(this.activeSid);
+        if (this.homeMode === 'chat' && this.activeSid === curSid && liveSt && (!liveSt.messages || !liveSt.messages.length) && !liveSt.streaming) {
+         this.mountPaneMessages(curSid, 0);
+        }
+       })
+       .catch(() => {});
+     }
+    }, 350);
+   });
   }
+ }
+
+ collapseInspectorForNarrowViewport() {
+  if (!this.inspectorOpen) return;
+  this.inspectorOpen = false;
+  this.inspectorMobileCollapsed = true;
+  if (this.app?.currentView === 'chat' && this.homeMode === 'chat') {
+   this.render();
+  }
+ }
+
+ _isOverlappingAnswer(prevTxt, nextTxt) {
+  const cleanNorm = (s) =>
+   String(s || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[#>*`\-_\[\]()（）【】“”"'：:，,。！？!\s]+/g, '')
+    .toLowerCase();
+  const a = cleanNorm(prevTxt);
+  const b = cleanNorm(nextTxt);
+  if (a.length < 36 || b.length < 36) return false;
+  if (b.includes(a.slice(0, Math.min(60, a.length)))) return true;
+  const firstLine = (s) =>
+   String(s || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[#>*\-\s]+/, '').trim())
+    .find((l) => l.length >= 8) || '';
+  const fa = firstLine(prevTxt);
+  const fb = firstLine(nextTxt);
+  if (fa && fb && fa === fb) return true;
+  const toBigrams = (s) => {
+   const set = new Set();
+   const lim = Math.min(s.length - 1, 800);
+   for (let i = 0; i < lim; i++) set.add(s.slice(i, i + 2));
+   return set;
+  };
+  const sa = toBigrams(a);
+  const sb = toBigrams(b);
+  if (!sa.size || !sb.size) return false;
+  let inter = 0;
+  for (const bg of sa) if (sb.has(bg)) inter += 1;
+  return inter / (sa.size + sb.size - inter) >= 0.45;
  }
 
  _patchDraftRefChipDOM(draftId, status = 'accepted', notePath = '', title = '') {
@@ -257,29 +320,42 @@ export class ChatController {
   this.ensureStructure();
   const dailyEl = this.root.querySelector('#homeDailyLayer');
   const chatEl = this.root.querySelector('#homeChatLayer');
+  const isMob = (window.innerWidth || 1280) <= 860;
+  const triggerBgDailyRefresh = () => {
+   this.daily._dirty = false;
+   Promise.resolve(this.daily.load(true))
+    .then(() => {
+     const liveDailyEl = this.root?.querySelector('#homeDailyLayer');
+     if (this.app.currentView === 'chat' && this.homeMode === 'daily' && liveDailyEl?.isConnected) {
+      this.daily.renderInto(liveDailyEl);
+     }
+    })
+    .catch(() => {});
+  };
   if (this.app.currentView !== 'chat') {
    this.homeMode = nextMode;
-   if (nextMode === 'daily' && (refreshDaily || this.daily._dirty || !this.daily.data)) {
-    this.daily._dirty = false;
-    await this.daily.load(true);
-   }
-   await this.app.switchView('chat', null, originEvOrEl);
+   const needBg = nextMode === 'daily' && (refreshDaily || this.daily._dirty || !this.daily.data);
+   if (needBg) this.daily._dirty = false;
+   await this.app.switchView('chat', null, originEvOrEl, { fast: Boolean(skipAnim || isMob) });
+   if (needBg) triggerBgDailyRefresh();
    return;
   }
   if (this.homeMode === nextMode) {
    this.render();
+   if (nextMode === 'daily' && (refreshDaily || this.daily._dirty || !this.daily.data)) {
+    triggerBgDailyRefresh();
+   }
    return;
   }
+  const homeSeq = (this._homeModeSeq = (this._homeModeSeq || 0) + 1);
   const prevMode = this.homeMode;
   const outgoingEl = prevMode === 'daily' ? dailyEl : chatEl;
   const incomingEl = nextMode === 'daily' ? dailyEl : chatEl;
-
-  if (nextMode === 'daily' && (refreshDaily || this.daily._dirty || !this.daily.data)) {
-   this.daily._dirty = false;
-   await this.daily.load(true);
-  }
+  const needBg = nextMode === 'daily' && (refreshDaily || this.daily._dirty || !this.daily.data);
+  if (needBg) this.daily._dirty = false;
 
   const commit = () => {
+   if (homeSeq !== this._homeModeSeq) return;
    this.homeMode = nextMode;
    dailyEl?.classList.toggle('active', nextMode === 'daily');
    chatEl?.classList.toggle('active', nextMode === 'chat');
@@ -287,22 +363,23 @@ export class ChatController {
    this.app.syncNavShape?.();
   };
 
-  if (skipAnim) {
+  if (skipAnim || isMob) {
+   cancelMorphTransition();
    commit();
-   return;
+  } else {
+   const { x, y } = getOriginFromEvent(originEvOrEl);
+   await runMorphTransition({
+    fromShape: prevMode,
+    toShape: nextMode,
+    originX: x,
+    originY: y,
+    outgoingEl,
+    incomingEl,
+    onCommit: commit,
+    useViewTransition: false,
+   });
   }
-
-  const { x, y } = getOriginFromEvent(originEvOrEl);
-  await runMorphTransition({
-   fromShape: prevMode,
-   toShape: nextMode,
-   originX: x,
-   originY: y,
-   outgoingEl,
-   incomingEl,
-   onCommit: commit,
-   useViewTransition: false,
-  });
+  if (homeSeq === this._homeModeSeq && needBg) triggerBgDailyRefresh();
  }
 
  async refreshMeta() {
@@ -1186,7 +1263,7 @@ export class ChatController {
 
   try {
    closePopover();
-   document.getElementById('sidebar')?.classList.remove('mobile-open');
+   this.app?.closeAllMobileDrawers?.();
 
    const isEn = getUiLang() === 'en';
    const isIncognito = Boolean(opts?.incognito);
@@ -1251,10 +1328,11 @@ export class ChatController {
     this.inspectorOpen = false;
    }
    if (this.app.currentView !== 'chat') {
-    await this.app.switchView('chat', null, originEvOrEl, { fast: true });
+    await this.app.switchView('chat', null, originEvOrEl);
    } else {
     this.render();
     this.app.syncNavShape?.();
+    this._animateActiveChatPane(targetSlot === 1 ? 1 : 0);
    }
    this.renderSidebarSessions();
    const sbList = document.getElementById('sessionList');
@@ -1407,10 +1485,11 @@ export class ChatController {
   }
   this.homeMode = 'chat';
   if (this.app.currentView !== 'chat') {
-   await this.app.switchView('chat', null, originEvOrEl, { fast: true });
+   await this.app.switchView('chat', null, originEvOrEl);
   } else {
    this.render();
    this.app.syncNavShape?.();
+   this._animateActiveChatPane(this.focusedSlot || 0);
   }
   this.renderSidebarSessions();
   if (needAsyncLoad) {
@@ -1422,6 +1501,19 @@ export class ChatController {
     })
     .catch(() => {});
   }
+ }
+
+ _animateActiveChatPane(slotIdx = 0) {
+  if (document.documentElement.dataset.uiMotion === '0') return;
+  const host = document.getElementById(`msgs-${slotIdx}`) || this.root?.querySelector(`.chat-pane[data-slot="${slotIdx}"] .messages-scroll`);
+  if (!host || typeof host.animate !== 'function') return;
+  host.animate(
+   [
+    { opacity: 0, transform: 'translate3d(0, 8px, 0)' },
+    { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+   ],
+   { duration: scaledMs(240), easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }
+  );
  }
 
  async openSubSessionInSplit(childId, originEvOrEl = null) {
@@ -1792,10 +1884,11 @@ export class ChatController {
 
  async _openInsertFigureToNoteModal(sid, fig) {
   const url = String(fig?.url || '').trim();
-  if (!isValidVisualCacheUrl(url)) {
-   toast('仅支持将本地权威缓存实图插入笔记', '△', 2400);
+  if (!isAllowedFigureUrl(url)) {
+   toast('仅支持将已核验的事例实图插入笔记', '△', 2400);
    return;
   }
+  const previewSrc = url.startsWith('https://') ? url : apiUrl(url);
   const s = this.getSession(sid);
   const title = String(fig?.title || '事例实图').trim();
   const caption = String(fig?.caption || '').trim();
@@ -1818,7 +1911,7 @@ export class ChatController {
    width: 500,
    bodyHTML: `
     <div class="kw-fig-insert-preview">
-     <img src="${esc(apiUrl(url))}" alt="${esc(title)}" class="kw-fig-insert-thumb" />
+     <img src="${esc(previewSrc)}" alt="${esc(title)}" class="kw-fig-insert-thumb" referrerpolicy="no-referrer" />
      <div class="kw-fig-insert-info">
       <div class="kw-fig-insert-title">${esc(title)}</div>
       ${caption ? `<div class="tiny kw-fig-insert-cap">${esc(caption)}</div>` : ''}
@@ -1851,6 +1944,7 @@ export class ChatController {
     <button type="button" class="btn primary" id="figInsertConfirm">确认插入笔记</button>
    `,
    onMount: (mRoot, close) => {
+    enhanceSelects(mRoot);
     let mode = defaultMode;
     const appendBox = mRoot.querySelector('#figAppendBox');
     const createBox = mRoot.querySelector('#figCreateBox');
@@ -1969,17 +2063,16 @@ export class ChatController {
   const conflictCnt = getPendingSyncConflicts().length;
   const isMobSheetOpen = this.inspectorOpen && (window.innerWidth || 1280) <= 860;
   const isDeskCollapsed = this.inspectorOpen && !isMobSheetOpen && (this.inspectorDesktopCollapsed || (isEmptyLogicPanel && !this._inspUserExpanded));
-  const isFullscreenSheet = isMobSheetOpen && !this.inspectorMobileCollapsed && this.inspectorMobileHeightVh >= 76;
-  const isPassThrough =
-   this.inspectorMobileCollapsed ||
-   (this.inspectorMobileHeightVh < 74 && (this.inspectorTab === 'code' || this.inspectorMobileHeightVh <= 62));
+  const isFullscreenSheet = isMobSheetOpen && !this.inspectorMobileCollapsed && this.inspectorMobileHeightVh >= 90;
+  // 非全屏半屏对照模式下始终透出上方聊天区（不盖灰遮罩、可自由滚动看对话）
+  const isPassThrough = this.inspectorMobileCollapsed || !isFullscreenSheet;
   const activeSheetH = !isMobSheetOpen
    ? '0px'
    : this.inspectorMobileCollapsed
-   ? '48px'
-   : this.inspectorMobileHeightVh >= 74
+   ? 'calc(48px + var(--kw-safe-bottom))'
+   : isFullscreenSheet
    ? '0px'
-   : `${Math.round(this.inspectorMobileHeightVh)}dvh`;
+   : `${Math.round(this.inspectorMobileHeightVh || 54)}dvh`;
 
   if (Array.isArray(this._toolbarCleanups)) {
    this._toolbarCleanups.forEach((fn) => { try { fn(); } catch {} });
@@ -2048,8 +2141,8 @@ export class ChatController {
      this.inspectorOpen
       ? `<div class="insp-backdrop ${isPassThrough ? 'is-split-pass' : ''}" id="inspBackdrop"></div><aside class="inspector chat-inspector open is-open is-mobile-sheet ${
          this.inspectorMobileCollapsed ? 'is-collapsed-bar' : ''
-        } ${isFullscreenSheet ? 'is-fullscreen-sheet' : ''} ${this.inspectorTab === 'code' && this.inspectorMobileSplit && !this.inspectorMobileCollapsed ? 'is-mobile-split' : ''}" id="chatInspector" style="--kw-sheet-h:${Math.round(
-         this.inspectorMobileHeightVh || 76
+        } ${isFullscreenSheet ? 'is-fullscreen-sheet' : ''} ${!isFullscreenSheet && !this.inspectorMobileCollapsed ? 'is-mobile-split' : ''}" id="chatInspector" style="--kw-sheet-h:${Math.round(
+         this.inspectorMobileHeightVh || 54
         )}dvh">${this.renderInspectorHTML(focusedSid)}</aside>`
       : ''
     }
@@ -2057,6 +2150,44 @@ export class ChatController {
   `;
 
   this.bindWorkspaceEvents();
+  if (this._pendingInspectorEnterAnim) {
+   this._pendingInspectorEnterAnim = false;
+   this._inspAnimSeq = (this._inspAnimSeq || 0) + 1;
+   try { this._inspCloseAnim?.cancel?.(); } catch {}
+   this._inspCloseAnim = null;
+   const inspEl = document.getElementById('chatInspector');
+   const bdEl = document.getElementById('inspBackdrop');
+   if (isMobSheetOpen && !isFullscreenSheet) {
+    requestAnimationFrame(() => {
+     const scEl = document.getElementById('scroll-0');
+     if (scEl) scEl.scrollTop = scEl.scrollHeight;
+    });
+   }
+   if (inspEl && !isReducedMotion() && typeof inspEl.animate === 'function') {
+    const isDeskEnter = (window.innerWidth || 1280) > 860;
+    inspEl.animate(
+     isDeskEnter
+      ? [
+         { opacity: 0, transform: 'translate3d(34px, 0, 0) scale(0.99)' },
+         { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+        ]
+      : [
+         { transform: 'translate3d(0, 100%, 0)' },
+         { transform: 'translate3d(0, 0, 0)' },
+        ],
+     {
+      duration: scaledMs(isDeskEnter ? 250 : 320),
+      easing: isDeskEnter ? 'cubic-bezier(0.22, 1, 0.36, 1)' : 'cubic-bezier(0.32, 0.72, 0, 1)',
+     }
+    );
+    if (bdEl && !bdEl.classList.contains('is-split-pass') && typeof bdEl.animate === 'function') {
+     bdEl.animate([{ opacity: 0 }, { opacity: 1 }], {
+      duration: scaledMs(260),
+      easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+     });
+    }
+   }
+  }
   this.mountPaneMessages(this.activeSid, 0, { deferScroll: Boolean(renderSnap?.panes?.[0]) });
   if (this.splitSid) this.mountPaneMessages(this.splitSid, 1, { deferScroll: Boolean(renderSnap?.panes?.[1]) });
   this._restoreChatRenderSnapshot(renderSnap);
@@ -2675,9 +2806,6 @@ export class ChatController {
        const pj = pSt?.bound ? pSt.project : null;
        const activeSkillHtml = this.renderActiveSkillPillsHTML(st, sid);
        const pills = [];
-       if (s.mode && s.mode !== 'chat') {
-        pills.push(`<button type="button" class="kw-comp-active-chip" data-open-mode-pick="${slotIdx}" title="点击切换对话模式">${modeObj.icon || ''}<span>${esc(modeObj.label)}</span></button>`);
-       }
        if (kbCount) {
         pills.push(`<button type="button" class="kw-comp-active-chip is-accent" id="btnKbPick-${slotIdx}" data-open-kb-pick="${slotIdx}" title="管理已挂载的参考资料库">${ICONS.kb}<span>参考库 (${kbCount})</span></button>`);
        }
@@ -2696,28 +2824,29 @@ export class ChatController {
       <div class="composer-box" id="cbox-${slotIdx}">
        <div class="composer-att-strip" id="att-strip-${slotIdx}"></div>
        <div class="composer-quote-bar hidden" id="quote-strip-${slotIdx}"></div>
-       <textarea id="input-${slotIdx}" rows="1" enterkeyhint="${this.app?.interactionPrefs?.send_on_enter !== false ? 'send' : 'enter'}" placeholder="${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '问个问题、拍道题，或者贴段代码…' : '输入问题、题目或代码…'}">${esc(this._getComposerDraft(sid))}</textarea>
-       <div class="composer-foot">
-        <div class="composer-upload-btns">
-         <input type="file" id="photo-inp-${slotIdx}" accept="image/*" capture="environment" style="display:none" multiple>
+       <div class="composer-main-row">
+        <div class="composer-plus-wrap">
+         <input type="file" id="photo-inp-${slotIdx}" accept="image/*" capture="environment" style="display:none">
+         <input type="file" id="gallery-inp-${slotIdx}" accept="image/*" style="display:none" multiple>
          <input type="file" id="file-inp-${slotIdx}" ${isNativeMobileShell() ? 'accept="*/*"' : 'accept="image/*,.txt,.md,.markdown,.pdf,.docx,.csv,.json,.html,.htm,.py,.c,.cpp,.cc,.h,.hpp,.js,.mjs,.ts,.tsx,.sql,.java,.rs,.go,.yaml,.yml,.tex,.log"'} style="display:none" multiple>
-         <button type="button" class="composer-plus-btn" id="btnComposerPlus-${slotIdx}" data-composer-plus="${slotIdx}" title="上传文件/图片、切换模型、挂载资料库、技能与无痕模式" aria-label="更多输入与模式选项">
+         <button type="button" class="composer-plus-btn" id="btnComposerPlus-${slotIdx}" data-composer-plus="${slotIdx}" title="上传附件、切换模式与技能" aria-label="更多输入与模式选项">
           <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 3.5v11M3.5 9h11"/></svg>
          </button>
-         <button type="button" class="composer-model-subtle hide-on-mobile" data-pop="model" title="${explicitModel ? '当前会话指定模型（点击可切换）' : '当前跟随任务默认路由模型（点击可切换）'}">
-          <span>${esc(activeModel.name)}</span>
-          ${CHEV_SVG}
-         </button>
         </div>
+        <textarea id="input-${slotIdx}" rows="1" enterkeyhint="${this.app?.interactionPrefs?.send_on_enter !== false ? 'send' : 'enter'}" placeholder="${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '问个问题或贴段代码…' : '输入问题、题目或代码…'}">${esc(this._getComposerDraft(sid))}</textarea>
+        <button type="button" class="composer-model-subtle hide-on-mobile" data-pop="model" title="${explicitModel ? '切换当前模型' : '切换路由模型'}">
+         <span class="pill-lbl">${esc(activeModel.name)}</span>
+         ${CHEV_SVG}
+        </button>
         <div class="composer-foot-right">
          ${this.renderContextRingButtonHTML(sid, slotIdx)}
-         <button type="button" class="icon-btn voice-btn composer-voice-btn" id="btnComposerVoice-${slotIdx}" data-composer-voice="${slotIdx}" title="语音听写输入" aria-label="语音听写输入">
+         <button type="button" class="icon-btn voice-btn composer-voice-btn" id="btnComposerVoice-${slotIdx}" data-composer-voice="${slotIdx}" title="语音输入" aria-label="语音输入">
           <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2.8" width="6" height="9.4" rx="3"/><path d="M4.6 9.8a5.4 5.4 0 0 0 10.8 0"/><path d="M10 15.2v2.4M7.2 17.6h5.6"/></svg>
          </button>
          ${
           st.streaming
-           ? `<button type="button" class="btn sm danger" data-stop-run="${esc(sid)}">停止</button>`
-           : `<button type="button" class="btn primary composer-send-btn" data-send-btn="${esc(sid)}"><span>发送</span>${ICONS.send}</button>`
+           ? `<button type="button" class="btn sm danger composer-stop-btn" data-stop-run="${esc(sid)}" title="停止生成" aria-label="停止生成">停止</button>`
+           : `<button type="button" class="btn primary composer-send-btn" data-send-btn="${esc(sid)}" title="发送 (Enter)" aria-label="发送">${ICONS.send}</button>`
          }
         </div>
        </div>
@@ -2734,11 +2863,26 @@ export class ChatController {
   return `${v}`;
  }
 
+ _isCustomSkill(sk) {
+  if (!sk) return false;
+  if (sk.builtin === 1 || sk.builtin === true || sk.is_builtin === 1 || sk.is_builtin === true) return false;
+  if (sk.builtin === 0 || sk.builtin === false || sk.is_builtin === 0 || sk.is_builtin === false) return true;
+  return sk.origin === 'agent' || sk.origin === 'user' || sk.origin === 'custom';
+ }
+
  getAvailableSkills() {
   const fromMeta = (this.meta?.skills || []).filter((x) => x && x.enabled !== 0 && x.enabled !== false);
   const src = fromMeta.length ? fromMeta : DIRECT_BUILTIN_SKILLS;
-  const rank = (id) => (id === 'visual' ? 0 : id === 'socratic' ? 1 : id === 'math' ? 2 : id === 'code' ? 3 : 10);
-  return [...src].sort((a, b) => rank(a.id) - rank(b.id));
+  const rank = (sk) => {
+   if (this._isCustomSkill(sk)) return 0;
+   const id = sk?.id;
+   if (id === 'visual') return 1;
+   if (id === 'socratic') return 2;
+   if (id === 'math') return 3;
+   if (id === 'code') return 4;
+   return 10;
+  };
+  return [...src].sort((a, b) => rank(a) - rank(b));
  }
 
  skillIconFor(id) {
@@ -3023,19 +3167,18 @@ export class ChatController {
  }
 
  renderContextRingInnerHTML(m) {
-  const r = 7.4;
+  const r = 7.6;
   const circ = 2 * Math.PI * r;
   const pct = Math.max(0, Math.min(100, Math.round(m.pctRaw || 0)));
-  const visualPct = Math.max(6, pct);
+  const visualPct = Math.max(7, pct);
   const dashOffset = (circ * (1 - visualPct / 100)).toFixed(2);
   return `
    <span class="ctx-ring-svg-wrap" aria-hidden="true">
-    <svg class="ctx-ring-svg" viewBox="0 0 20 20" width="16" height="16">
+    <svg class="ctx-ring-svg" viewBox="0 0 20 20" width="18" height="18">
      <circle class="ctx-ring-track" cx="10" cy="10" r="${r}" />
      <circle class="ctx-ring-prog" cx="10" cy="10" r="${r}" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOffset}" />
     </svg>
    </span>
-   <span class="ctx-ring-lbl mono kw-num">${pct}%</span>
   `;
  }
 
@@ -3043,8 +3186,9 @@ export class ChatController {
   const inp = document.getElementById(`input-${slotIdx}`);
   const m = this.computeContextMetrics(sid, inp?.value || '');
   const stateCls = `${m.hasCacheHit ? 'is-cached' : ''} ${m.pctRaw >= 85 ? 'is-high' : m.pctRaw >= 65 ? 'is-mid' : ''}`.trim();
+  const pct = Math.max(0, Math.min(100, Math.round(m.pctRaw || 0)));
   return `
-   <button type="button" class="ctx-usage-ring-btn ${stateCls}" id="ctx-ring-${slotIdx}" data-ctx-ring="${esc(sid)}" data-ctx-slot="${slotIdx}" aria-label="上下文与思考调节" title="上下文与思考调节 · 已用 ${m.usedTokens.toLocaleString()} / ${m.windowLimit.toLocaleString()} Tokens（点击查看缓存命中与滑块）">
+   <button type="button" class="ctx-usage-ring-btn is-pure-dot ${stateCls}" id="ctx-ring-${slotIdx}" data-ctx-ring="${esc(sid)}" data-ctx-slot="${slotIdx}" aria-label="上下文与思考调节 (${pct}%)" title="上下文 ${pct}% · ${m.usedTokens.toLocaleString()} / ${m.windowLimit.toLocaleString()} Tokens（点击查看详情与思考强度）">
     ${this.renderContextRingInnerHTML(m)}
    </button>
   `;
@@ -3055,20 +3199,19 @@ export class ChatController {
   if (!btn) return;
   const inp = document.getElementById(`input-${slotIdx}`);
   const m = this.computeContextMetrics(sid, inp?.value || '');
+  const pct = Math.max(0, Math.min(100, Math.round(m.pctRaw || 0)));
   btn.classList.toggle('is-cached', m.hasCacheHit);
   btn.classList.toggle('is-high', m.pctRaw >= 85);
   btn.classList.toggle('is-mid', m.pctRaw >= 65 && m.pctRaw < 85);
-  btn.title = `上下文使用量 ${m.usedTokens.toLocaleString()} / ${m.windowLimit.toLocaleString()} Tokens（点击查看缓存命中与分项占比）`;
+  btn.setAttribute('aria-label', `上下文与思考调节 (${pct}%)`);
+  btn.setAttribute('data-kw-tip', `上下文 ${pct}% · ${m.usedTokens.toLocaleString()} / ${m.windowLimit.toLocaleString()} Tokens`);
   const prog = btn.querySelector('.ctx-ring-prog');
-  const lbl = btn.querySelector('.ctx-ring-lbl');
-  if (prog && lbl) {
-   const r = 7.4;
+  if (prog) {
+   const r = 7.6;
    const circ = 2 * Math.PI * r;
-   const pct = Math.max(0, Math.min(100, Math.round(m.pctRaw || 0)));
-   const visualPct = Math.max(6, pct);
+   const visualPct = Math.max(7, pct);
    const dashOffset = (circ * (1 - visualPct / 100)).toFixed(2);
    prog.setAttribute('stroke-dashoffset', dashOffset);
-   lbl.textContent = `${pct}%`;
   } else {
    btn.innerHTML = this.renderContextRingInnerHTML(m);
   }
@@ -3121,7 +3264,7 @@ export class ChatController {
   };
  }
 
- mountPaneMessages(sid, slotIdx, { deferScroll = false, keepLastTraceOpen = false } = {}) {
+ mountPaneMessages(sid, slotIdx, { deferScroll = false, keepLastTraceOpen = false, animateStartersIn = false } = {}) {
   const container = document.getElementById(`msgs-${slotIdx}`);
   const scrollBox = document.getElementById(`scroll-${slotIdx}`);
   if (!container) return;
@@ -3214,24 +3357,18 @@ export class ChatController {
      : `
     ${mobOfflineBanner}
     <div class="welcome">
-     <div class="welcome-mark">
-      <span class="welcome-mark-text">结合 ${esc(contextHint)} 推荐切入</span>
-      <button type="button" class="starter-refresh-btn" data-refresh-starters="${slotIdx}" title="换一批推荐话题">↻ 换一批</button>
-     </div>
      <h1>${esc(headingTxt)}</h1>
-     <p class="welcome-sub-p">${
-      isMob
-       ? '随时提问、拍照传题或贴代码试跑；点上方逻辑链可回看每一步推导。'
-       : '随时提问、贴代码试跑、传讲义或题目截图；右侧逻辑链会随对话自动生长，点节点可跳回对应步骤追问。'
-     }</p>
+     <div class="starter-grid-head">
+      <button type="button" class="btn sm ghost starter-refresh-btn" data-refresh-starters="${slotIdx}" aria-label="换一批">${ICONS.refresh}<span>换一批</span></button>
+     </div>
      <div class="starter-grid">
       ${cards
        .map(
         (c) => `<button type="button" class="starter-card ${c.claimed ? 'is-claimed' : ''} is-kind-${esc(c.kind || 'concept')}" data-starter-id="${esc(c.id || '')}" data-starter-concept="${esc(c.conceptId || '')}" data-starter-title="${esc(c.rawTitle || c.title)}" data-starter-mode="${esc(c.mode)}" data-starter="${esc(c.prompt)}">
          <div class="starter-card-head">
           <span class="s-sym">${c.icon}</span>
-          <span class="chip ${c.kind === 'wrong' ? 'err' : c.kind === 'review' ? 'warn' : 'accent'}">${esc(c.subject || '今日推荐')}</span>
-          <span class="starter-card-go">${c.claimed ? '已学' : '开始 →'}</span>
+          <span class="starter-card-tag is-${c.kind === 'wrong' ? 'err' : c.kind === 'review' ? 'warn' : 'muted'}">${esc(c.subject || '今日推荐')}</span>
+          <span class="starter-card-go">${c.claimed ? '已学' : '→'}</span>
          </div>
          <div class="starter-card-body">
           <div class="s-title">${renderInlineMath(c.title)}</div>
@@ -3245,6 +3382,25 @@ export class ChatController {
    `;
    const welcomeBox = container.querySelector('.welcome');
    if (welcomeBox) mountEmptyStarfield(welcomeBox);
+   if (animateStartersIn && !isReducedMotion()) {
+    const freshCards = Array.from(container.querySelectorAll('.starter-grid .starter-card'));
+    const inDur = scaledMs(270);
+    const inStagger = scaledMs(38);
+    freshCards.forEach((c, idx) => {
+     c.animate?.(
+      [
+       { opacity: 0, transform: 'translate3d(0, 26px, 0) scale(0.97)' },
+       { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+      ],
+      {
+       duration: inDur,
+       delay: idx * inStagger,
+       easing: 'cubic-bezier(0.22, 1.08, 0.36, 1)',
+       fill: 'backwards',
+      }
+     );
+    });
+   }
    container.querySelector('[data-welcome-focus-input]')?.addEventListener('click', () => {
     const ta = document.getElementById(`input-${slotIdx}`);
     ta?.focus();
@@ -3290,9 +3446,43 @@ export class ChatController {
    container.querySelector('[data-chat-goto-sync]')?.addEventListener('click', () => {
     this.app.switchView('studio', 'sync');
    });
-   container.querySelector('[data-refresh-starters]')?.addEventListener('click', () => {
-    this.starterOffset = (this.starterOffset || 0) + 4;
-    this.mountPaneMessages(sid, slotIdx);
+   container.querySelector('[data-refresh-starters]')?.addEventListener('click', (ev) => {
+    if (this._swappingStarters) return;
+    const btn = ev.currentTarget;
+    const ico = btn?.querySelector('svg');
+    const oldCards = Array.from(container.querySelectorAll('.starter-grid .starter-card'));
+    const animateSwap = !isReducedMotion() && oldCards.length > 0 && typeof oldCards[0].animate === 'function';
+    if (!animateSwap) {
+     this.starterOffset = (this.starterOffset || 0) + 4;
+     this.mountPaneMessages(sid, slotIdx);
+     return;
+    }
+    this._swappingStarters = true;
+    ico?.animate?.([{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }], {
+     duration: scaledMs(380),
+     easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    });
+    const outDur = scaledMs(160);
+    const outStagger = scaledMs(22);
+    const anims = oldCards.map((c, idx) =>
+     c.animate(
+      [
+       { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+       { opacity: 0, transform: 'translate3d(0, 22px, 0) scale(0.975)' },
+      ],
+      {
+       duration: outDur,
+       delay: idx * outStagger,
+       easing: 'cubic-bezier(0.4, 0, 1, 1)',
+       fill: 'forwards',
+      }
+     )
+    );
+    Promise.allSettled(anims.map((a) => a.finished)).finally(() => {
+     this._swappingStarters = false;
+     this.starterOffset = (this.starterOffset || 0) + 4;
+     this.mountPaneMessages(sid, slotIdx, { animateStartersIn: true });
+    });
    });
    container.querySelectorAll('[data-starter]').forEach((card) => {
     card.onclick = async () => {
@@ -3355,9 +3545,9 @@ export class ChatController {
      <div class="msg-row user" data-mid="${esc(m.id)}">
       <div class="msg-user-bubble">${imgsHTML}${cmd ? `<span class="msg-cmd-tag">${esc(cmd)}</span>` : ''}${renderInlineMath(displayUserContent)}${attsHTML}</div>
       <div class="msg-hover-bar">
-       <button type="button" data-msg-act="edit" data-mid="${esc(m.id)}">编辑重发</button>
-       <button type="button" data-msg-act="fork" data-mid="${esc(m.id)}">从此分叉</button>
-       <button type="button" data-msg-act="copy" data-mid="${esc(m.id)}">复制文字</button>
+       <button type="button" class="msg-act-ico" data-msg-act="copy" data-mid="${esc(m.id)}" title="复制" aria-label="复制">${ICONS.copy}</button>
+       <button type="button" class="msg-act-ico" data-msg-act="edit" data-mid="${esc(m.id)}" title="编辑重发" aria-label="编辑重发">${ICONS.edit}</button>
+       <button type="button" class="msg-act-ico" data-msg-act="fork" data-mid="${esc(m.id)}" title="从此分叉" aria-label="从此分叉">${ICONS.branch}</button>
       </div>
      </div>
     `);
@@ -3429,11 +3619,18 @@ export class ChatController {
        /\$\$[\s\S]+\$\$/.test(cleanText)
       )
      );
+     const isSuperseded = Boolean(tm.meta?.superseded_by_final);
      const isIntermediateStep = idx < lastAssistantIdx || Boolean(tm.tool_calls?.length && idx < turnMsgs.length - 1);
      if (cleanText) {
-      if (isIntermediateStep && !isSubstantive) {
+      if (isSuperseded || (isIntermediateStep && !isSubstantive)) {
        traceItems.push({ kind: 'think', text: cleanText });
       } else {
+       if (answerParts.length && answerParts.some((prev) => this._isOverlappingAnswer(prev, cleanText))) {
+        while (answerParts.length) {
+         const oldPart = answerParts.shift();
+         if (oldPart) traceItems.push({ kind: 'think', text: oldPart });
+        }
+       }
        answerParts.push(cleanText);
       }
      }
@@ -3470,9 +3667,9 @@ export class ChatController {
     : '';
    const answerHTML = finalAnswer
     ? renderMarkdown(finalAnswer, { sources: mergedSources })
-    : !traceHTML
-    ? '<span class="tiny">（已完成处理）</span>'
-    : '';
+    : traceHTML
+    ? `<div class="tiny kw-blank-reply-fb"><span>本轮思考未输出正文</span><button type="button" class="btn sm ghost" data-msg-act="regen" data-mid="${esc(primaryMid)}">点击重新生成</button></div>`
+    : '<span class="tiny">（已完成处理）</span>';
 
    const turnMidList = turnMsgs.map((tm) => tm.id).filter(Boolean);
    const turnMidsAttr = turnMidList.join(',');
@@ -3503,9 +3700,13 @@ export class ChatController {
    const memStrat = st.context?.memory?.strategy || 'v6';
    const memHits = (st.context?.memory?.items || []).filter((it) => it && (it.content || it.key || it.title)).slice(0, 3);
    const attrCount = enabledRules.length + memHits.length;
+   const attrSummaryTxt =
+    getUiLang() === 'en'
+     ? `Used ${enabledRules.length} teaching habit(s)${memHits.length ? ` & ${memHits.length} memory item(s)` : ''} for this reply (click to inspect)`
+     : `本次回答参考了 ${enabledRules.length} 条讲解习惯${memHits.length ? `与 ${memHits.length} 条学习记忆` : ''}（点击查看或一键忘掉）`;
    const attrHTML = attrCount
     ? `<details class="kw-mem-attr">
-        <summary>本次回答参考了 ${enabledRules.length} 条讲解习惯${memHits.length ? `与 ${memHits.length} 条学习记忆` : ''}（点击查看或一键忘掉）</summary>
+        <summary>${esc(attrSummaryTxt)}</summary>
         <div class="kw-mem-attr-list">
          ${enabledRules
           .map(
@@ -3556,7 +3757,7 @@ export class ChatController {
    htmlParts.push(`
     <div class="msg-row ai" data-mid="${esc(primaryMid)}" data-turn-mids="${esc(turnMidsAttr)}">
      <div class="msg-ai-head">
-      <span class="msg-ai-mark">${ICONS.navHome}</span>
+      <span class="msg-ai-mark">${ICONS.tutorMark}</span>
       <span style="font-weight:500;color:var(--ink-2);cursor:pointer" data-edit-tutor-name="1" title="点击可自定义导师称呼">${esc(tutorTitle)}</span>
       ${usageTotal.input ? `<span class="tiny mono">${usageTotal.input} 输入 · ${usageTotal.output} 输出</span>` : ''}
      </div>
@@ -3569,13 +3770,9 @@ export class ChatController {
       ${undoRunHTML ? `<div class="msg-draft-ref-row">${undoRunHTML}</div>` : ''}
      </div>
      <div class="msg-hover-bar">
-      <button type="button" data-msg-act="copy" data-mid="${esc(primaryMid)}">复制解答</button>
-      <button type="button" data-msg-act="regen" data-mid="${esc(primaryMid)}">重新生成</button>
-      <button type="button" data-msg-act="quick-thought" data-mid="${esc(primaryMid)}" title="随手记下此刻的顿悟、疑问或反驳，自动存入草稿箱并关联本场主题">记一句想法</button>
-      <button type="button" data-msg-act="save-note" data-mid="${esc(primaryMid)}" title="送入笔记草稿箱，可修改内容与知识脉络后再入库">存草稿箱</button>
-      <button type="button" data-msg-act="retell" data-mid="${esc(primaryMid)}" title="遮住原回答用自己的话讲一遍，AI 会把你讲的模型画出来并标红纠偏">复述检验</button>
-      <button type="button" data-msg-act="fork" data-mid="${esc(primaryMid)}">分叉探讨</button>
-      ${st.context?.used_learning_bg !== false ? `<button type="button" class="msg-bg-hint" data-open-bg-mem="1" title="本次回答结合了结构化学习进度与偏好记忆，点击查看或管理">· 用了你的学习背景</button>` : ''}
+      <button type="button" class="msg-act-ico" data-msg-act="copy" data-mid="${esc(primaryMid)}" title="复制回答" aria-label="复制回答">${ICONS.copy}</button>
+      <button type="button" class="msg-act-ico" data-msg-act="regen" data-mid="${esc(primaryMid)}" title="重新生成" aria-label="重新生成">${ICONS.refresh}</button>
+      <button type="button" class="msg-act-ico" data-msg-more="1" data-mid="${esc(primaryMid)}" data-used-bg="${st.context?.used_learning_bg !== false ? '1' : '0'}" title="更多操作" aria-label="更多操作">${ICONS.more}</button>
      </div>
     </div>
    `);
@@ -3603,11 +3800,11 @@ export class ChatController {
           })
         : ''
       }</div>
-      <div id="stream-perm-${slotIdx}"></div>
       <div class="msg-ai-answer" id="stream-prose-${slotIdx}">${renderMarkdown(liveAnswer || '', {
        sources: sm.sources || [],
        streaming: true,
       })}</div>
+      <div id="stream-perm-${slotIdx}"></div>
      </div>
     </div>
    `);
@@ -3790,6 +3987,7 @@ export class ChatController {
   if (!q) {
    strip.classList.add('hidden');
    strip.innerHTML = '';
+   this.syncComposerLayout(slotIdx);
    return;
   }
   strip.classList.remove('hidden');
@@ -3802,6 +4000,7 @@ export class ChatController {
    st.quotedSelection = null;
    this._renderQuoteStrip(sid, slotIdx);
   });
+  this.syncComposerLayout(slotIdx);
  }
 
  _applyHighlightSpan(answerEl, hl) {
@@ -4071,6 +4270,12 @@ export class ChatController {
      if (hasLaterTool && !isSubstantive) {
       traceItems.push({ kind: 'think', text: cleanText, closed: true });
      } else {
+      if (liveAnswerParts.length && liveAnswerParts.some((prev) => this._isOverlappingAnswer(prev, cleanText))) {
+       while (liveAnswerParts.length) {
+        const oldDraft = liveAnswerParts.shift();
+        if (oldDraft) traceItems.push({ kind: 'think', text: oldDraft, closed: true });
+       }
+      }
       liveAnswerParts.push(cleanText);
      }
     }
@@ -4281,17 +4486,25 @@ export class ChatController {
    };
   });
 
-  container.querySelectorAll('[data-msg-act]').forEach((btn) => {
-   btn.onclick = async () => {
-    const act = btn.dataset.msgAct;
-    const mid = btn.dataset.mid;
+  const runMessageAction = async (act, mid, btn) => {
     const st = this.slotState(sid);
     const msg = st.messages.find((x) => x.id === mid);
     if (!msg) return;
     if (act === 'copy') {
      const cleanTxt = msg.role === 'assistant' ? (this._cleanAnswers.get(mid) ?? extractThinkingSegments(msg.content || '').cleanText) : (msg.content || '');
      navigator.clipboard?.writeText(cleanTxt || msg.content || '');
-     toast('已复制到剪贴板', '⊞');
+     if (btn && btn.classList.contains('msg-act-ico')) {
+      const origHtml = btn.innerHTML;
+      btn.classList.add('is-copied');
+      btn.innerHTML = ICONS.check;
+      setTimeout(() => {
+       if (btn.isConnected) {
+        btn.classList.remove('is-copied');
+        btn.innerHTML = origHtml;
+       }
+      }, 1400);
+     }
+     toast('已复制', '✓', 1400);
     } else if (act === 'regen') {
      await this.streamTurn(sid, `/api/chat/sessions/${sid}/regenerate`, {});
     } else if (act === 'fork') {
@@ -4502,16 +4715,142 @@ export class ChatController {
       },
      });
     }
+  };
+
+  container.querySelectorAll('[data-msg-act]').forEach((btn) => {
+   btn.onclick = () => runMessageAction(btn.dataset.msgAct, btn.dataset.mid, btn);
+  });
+
+  container.querySelectorAll('[data-msg-more]').forEach((btn) => {
+   btn.onclick = () => {
+    const mid = btn.dataset.mid;
+    const usedBg = btn.dataset.usedBg === '1';
+    const items = [
+     { value: 'save-note', icon: ICONS.archive, label: '存为笔记草稿' },
+     { value: 'quick-thought', icon: ICONS.sparkles, label: '记一句想法' },
+     { value: 'retell', icon: ICONS.oralRecall, label: '复述检验' },
+     { value: 'fork', icon: ICONS.branch, label: '从此分叉探讨' },
+    ];
+    if (usedBg) {
+     items.push({ value: 'open-bg-mem', icon: ICONS.memory, label: '查看参考记忆' });
+    }
+    openPopover(
+     btn,
+     items,
+     null,
+     async (act) => {
+      if (act === 'open-bg-mem') {
+       if (typeof this.app?.openStudioOverlay === 'function' && (window.innerWidth || 1280) > 860) {
+        this.app.openStudioOverlay('custom_profile');
+       } else {
+        this.app.switchView('studio', 'custom_profile');
+       }
+       return;
+      }
+      await runMessageAction(act, mid, btn);
+     },
+     { width: 184, compact: true }
+    );
    };
   });
  }
 
  /* ==================== 发送、附件上传与 SSE 流式处理 ==================== */
+ async _parseSingleFileLocally(file) {
+  const name = String(file?.name || 'attachment');
+  const mime = String(file?.type || '').toLowerCase();
+  const isImage = mime.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(name);
+  if (isImage) {
+   const rawDataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(file);
+   });
+   let finalUrl = rawDataUrl;
+   try {
+    const img = await new Promise((resolve, reject) => {
+     const el = new Image();
+     el.onload = () => resolve(el);
+     el.onerror = () => reject(new Error('decode'));
+     el.src = rawDataUrl;
+    });
+    const maxSide = 1600;
+    const nw = img.naturalWidth || img.width || 0;
+    const nh = img.naturalHeight || img.height || 0;
+    if (nw > 0 && nh > 0 && (Math.max(nw, nh) > maxSide || rawDataUrl.length > 900_000)) {
+     const scale = Math.min(1, maxSide / Math.max(nw, nh));
+     const cv = document.createElement('canvas');
+     cv.width = Math.max(1, Math.round(nw * scale));
+     cv.height = Math.max(1, Math.round(nh * scale));
+     const ctx = cv.getContext('2d');
+     if (ctx) {
+      ctx.drawImage(img, 0, 0, cv.width, cv.height);
+      finalUrl = cv.toDataURL('image/jpeg', 0.86);
+     }
+    }
+   } catch {}
+   return {
+    id: `local-img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    kind: 'image',
+    filename: name || 'photo.jpg',
+    mime: finalUrl.startsWith('data:image/png') ? 'image/png' : 'image/jpeg',
+    data_url: finalUrl,
+    chars: 1100,
+   };
+  }
+  const isTextLike =
+   mime.startsWith('text/') ||
+   /\.(txt|md|markdown|json|csv|xml|html?|css|js|mjs|ts|tsx|py|c|cpp|cc|h|hpp|java|rs|go|sql|yaml|yml|tex|log)$/i.test(name);
+  if (isTextLike && file.size <= 1_500_000) {
+   const rawTxt = await file.text();
+   const clipped = String(rawTxt || '').slice(0, 24000);
+   return {
+    id: `local-txt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    kind: 'text',
+    filename: name,
+    text: clipped,
+    chars: clipped.length,
+   };
+  }
+  throw new Error('离线模式下支持拍照/图片与常见文本源码文件，PDF/Word 请连接电脑后解析');
+ }
+
  async uploadFilesForSlot(sid, slotIdx, fileList) {
   const files = Array.from(fileList || []).filter(Boolean);
   if (!files.length) return;
   const st = this.slotState(sid);
   if (!st.pendingUploads) st.pendingUploads = [];
+  const lang = getUiLang();
+  const isEn = lang === 'en';
+
+  const runLocalFallback = async () => {
+   let added = 0;
+   const errs = [];
+   for (const f of files) {
+    try {
+     const item = await this._parseSingleFileLocally(f);
+     st.pendingUploads.push(item);
+     added += 1;
+    } catch (err) {
+     errs.push(err?.message || f.name || 'unsupported');
+    }
+   }
+   this.renderPendingUploads(sid, slotIdx);
+   if (errs.length && added > 0) {
+    toast(isEn ? `Added ${added}, some failed: ${errs[0]}` : `已添加 ${added} 个，部分未成功：${errs[0]}`, '△', 3400);
+   } else if (errs.length) {
+    toast(errs[0], '△', 3400);
+   } else if (added > 0) {
+    toast(isEn ? `Added ${added} attachment(s)` : `已添加 ${added} 个附件`, '✓');
+   }
+  };
+
+  if (isMobileUnconfigured()) {
+   toast(isEn ? `Preparing ${files.length} file(s)…` : `正在读取 ${files.length} 个文件…`, '◎');
+   await runLocalFallback();
+   return;
+  }
 
   const fd = new FormData();
   files.forEach((f) => fd.append('files', f));
@@ -4523,8 +4862,6 @@ export class ChatController {
     body: fd,
    });
    const data = await res.json().catch(() => ({}));
-   const lang = getUiLang();
-   const isEn = lang === 'en';
    if (!res.ok) throw new Error(formatApiError(data, lang) || (isEn ? `Upload failed (${res.status})` : `上传失败 (${res.status})`));
    for (const it of data.items || []) {
     st.pendingUploads.push(it);
@@ -4537,7 +4874,12 @@ export class ChatController {
    }
    this.renderPendingUploads(sid, slotIdx);
   } catch (e) {
-   toast(e?.message || (getUiLang() === 'en' ? 'Upload parsing failed' : '上传解析失败'), '✕');
+   // 若手机未连上电脑端后端，降级到本地图片压缩与文本解析，确保拍照识图始终可用
+   if (isNativeMobileShell() || /Failed to fetch|NetworkError|Load failed/i.test(String(e?.message || ''))) {
+    await runLocalFallback();
+    return;
+   }
+   toast(e?.message || (isEn ? 'Upload parsing failed' : '上传解析失败'), '✕');
   }
  }
 
@@ -4549,6 +4891,7 @@ export class ChatController {
   const list = st.pendingUploads || [];
   if (!list.length) {
    strip.innerHTML = '';
+   this.syncComposerLayout(slotIdx);
    return;
   }
   strip.innerHTML = list
@@ -4571,6 +4914,7 @@ export class ChatController {
     this.renderPendingUploads(sid, slotIdx);
    };
   });
+  this.syncComposerLayout(slotIdx);
  }
 
  collectDialogTextWithAttachments(sid) {
@@ -4987,7 +5331,11 @@ export class ChatController {
   );
   const quickToggles = {
    guided_learning: Boolean(qt.guided_learning),
-   visual_examples: Boolean(qt.visual_examples || (tsPrefs.figure_cards_enabled !== false && tsPrefs.visual_density !== 'minimal')),
+   visual_examples: Boolean(
+    tsPrefs.figure_cards_enabled !== false &&
+     tsPrefs.visual_density !== 'minimal' &&
+     (qt.visual_examples || tsPrefs.visual_density === 'rich' || tsPrefs.visual_examples === 'more')
+   ),
   };
   await this.streamTurn(sid, `/api/chat/sessions/${sid}/send`, {
    content: text,
@@ -5071,6 +5419,20 @@ export class ChatController {
   const prevLogicNodeCount = (st.logicChain?.nodes || []).filter((n) => n && n.stage !== 'session_branch').length;
   let turnSucceeded = false;
   let streamHadCancelOrErr = false;
+  let streamStagedDraft = false;
+  const rollbackUncommittedQuotaTurn = (errText) => {
+   const hadReply = (st.streaming?.timeline || []).some((it) => it.kind === 'text' && extractThinkingSegments(it.raw || '').cleanText);
+   if (hadReply) return;
+   const uIdx = st.messages.findIndex((m) => m.id === 'temp-u');
+   if (uIdx >= 0) st.messages.splice(uIdx, 1);
+   const rawOrig = String(payload?.content || '').trim();
+   if (rawOrig) {
+    this._setComposerDraft(sid, rawOrig);
+    const liveInp = document.getElementById(`input-${sid === this.splitSid ? 1 : 0}`);
+    if (liveInp && !liveInp.value) liveInp.value = rawOrig;
+   }
+   st.memoryNotice = { kind: 'warn', text: errText, retryable: false, isQuota: true };
+  };
   const ctrl = new AbortController();
   st.userScrolledUp = false;
   st._forceScrollBottomOnce = true;
@@ -5347,6 +5709,7 @@ export class ChatController {
           return `<div class="kw-diff-line is-${esc(ln.kind)}" data-diff-kind="${esc(ln.kind)}" style="display:grid;grid-template-columns:34px 34px 16px minmax(0,1fr);gap:4px;padding:1px 8px;font-family:var(--font-mono);font-size:12px;line-height:1.55;white-space:pre;font-variant-numeric:tabular-nums;${rowStyle}"><span style="opacity:0.65;text-align:right;user-select:none">${esc(oldNum)}</span><span style="opacity:0.65;text-align:right;user-select:none">${esc(newNum)}</span><span style="text-align:center;font-weight:700;user-select:none">${esc(sign)}</span><span>${esc(ln.text || '')}</span></div>`;
          })
          .join('');
+        pDiv.classList.add('kw-harness-perm-card');
         pDiv.innerHTML = `
          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
@@ -5361,7 +5724,7 @@ export class ChatController {
          <div data-diff-reason="1" style="margin-bottom:8px;padding:6px 10px;border-radius:6px;background:var(--bg-subtle);font-size:12.5px;line-height:1.55;color:var(--ink)">
           <span style="font-weight:600;color:var(--ink-2)">修改理由：</span>${esc(pv.reason || ev.reason || '按当前工程对话需求精准修改源码')}
          </div>
-         <div data-diff-preview="1" style="max-height:260px;max-width:100%;overflow:auto;border-radius:6px;background:var(--bg-elev);margin-bottom:8px;padding:4px 0">
+         <div data-diff-preview="1" style="max-height:260px;max-width:100%;overflow:auto;border-radius:6px;border:1px solid var(--line);background:var(--bg-elev);margin-bottom:8px;padding:4px 0">
           ${diffRowsHTML || `<div class="tiny" style="padding:8px 10px">（内容无文本行差异）</div>`}
          </div>
          <div class="tiny" style="margin-bottom:8px;color:var(--ink-2)">
@@ -5373,6 +5736,7 @@ export class ChatController {
           <button type="button" class="btn sm ghost danger" data-decision="reject" data-allow="0">拒绝</button>
          </div>`;
        } else {
+        pDiv.classList.add('kw-harness-perm-card');
         pDiv.innerHTML = `<div style="font-weight:600;margin-bottom:4px">工具权限确认：${esc(ev.name)}</div>
          <div class="tiny mono kw-break-anywhere" style="margin-bottom:8px">${esc(JSON.stringify(ev.args || {}))}</div>
          <div class="perm-actions-row" style="display:flex;gap:6px;flex-wrap:wrap">
@@ -5424,6 +5788,11 @@ export class ChatController {
        const stgP = document.getElementById(`stream-stage-${slotIdx}`);
        if (stgP) stgP.textContent = hasDiffPreview ? '等待红绿差异审批确认…' : `等待确认工具 ${ev.name}…`;
        this.scrollToBottomIfPinned(document.getElementById(`scroll-${slotIdx}`), st, slotIdx, false);
+       requestAnimationFrame(() => {
+        try {
+         pDiv.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        } catch {}
+       });
       }
      } else if (type === 'project_approval_tier') {
       const sTier = this.getSession(sid);
@@ -5445,6 +5814,10 @@ export class ChatController {
       if (hit) hit.result = ev.result || '';
       else st.streaming.timeline.push({ kind: 'tool', id: ev.id, name: ev.name || 'tool', args: {}, result: ev.result || '' });
       const resolvedToolName = String(ev.name || hit?.name || '').trim();
+      if (/^(?:stage_draft|create_quiz|create_card|save_note|write_note|append_note|generate_quiz)$/i.test(resolvedToolName)) {
+       streamStagedDraft = true;
+       window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+      }
       if (resolvedToolName === 'manage_skill') {
        this.refreshMeta()
         .then(() => {
@@ -5496,9 +5869,14 @@ export class ChatController {
        : Array.isArray(ev.missing) && ev.missing.length
        ? ev.missing
        : [];
+      const curSessCit = this.getSession(sid);
+      const isStrictWithKb =
+       (curSessCit?.settings?.strictness || curSessCit?.strictness) === 'strict' &&
+       Array.isArray(curSessCit?.kb_ids) &&
+       curSessCit.kb_ids.length > 0;
       if (badRefs.length) {
        toast(`回答中发现越界或未匹配参考编号：[${badRefs.join(', ')}]`, '△', 3400);
-      } else if (ev.missing === true && (st.streaming.sources || []).length) {
+      } else if (ev.missing === true && isStrictWithKb && (st.streaming.sources || []).length) {
        toast('本轮回答未附带显式来源编号，可点击右侧参考来源核对', '◎', 3000);
       }
      } else if (type === 'verify') {
@@ -5548,6 +5926,13 @@ export class ChatController {
       const readable = (!formatted && raw.includes('ConnectError'))
        ? formatApiError({ error_code: 'ERR_CHAT_MODEL_CONNECT_FAILED', params: { error_type: 'ConnectError' } }, getUiLang())
        : raw;
+      const isQuota = Boolean(
+       String(ev.error_code || '').toLowerCase().includes('quota') ||
+        /额度|配额|quota|rate.?limit|余额不足|达到上限/i.test(readable)
+      );
+      if (isQuota) {
+       rollbackUncommittedQuotaTurn(readable);
+      }
       toast(readable, '✕', 4500);
      }
    };
@@ -5568,6 +5953,7 @@ export class ChatController {
       images: payload.images || [],
       attachments: payload.attachments || [],
       skills: st.pinnedSkills || [],
+      quickToggles: payload.quick_toggles || null,
       modelEntry: activeModel,
       tutorName: this.app?.tutorName || 'AI 导师',
       effort: effortId,
@@ -5643,6 +6029,7 @@ export class ChatController {
         images: payload.images || [],
         attachments: payload.attachments || [],
         skills: st.pinnedSkills || [],
+        quickToggles: payload.quick_toggles || null,
         modelEntry: fallbackDirect,
         tutorName: this.app?.tutorName || 'AI 导师',
         effort: effortId,
@@ -5677,7 +6064,15 @@ export class ChatController {
       st._cachedHistChars = undefined;
       this._saveLocalSessionState(sid);
      }
-     toast(err.message || '请求异常', '△', 3800);
+     const errMsg = String(err?.message || '请求异常');
+     const isQuotaCatch = Boolean(
+      String(err?.errorCode || '').toLowerCase().includes('quota') ||
+       /额度|配额|quota|rate.?limit|余额不足|达到上限/i.test(errMsg)
+     );
+     if (isQuotaCatch) {
+      rollbackUncommittedQuotaTurn(errMsg);
+     }
+     toast(errMsg, '△', 3800);
     }
    } finally {
     if (flushTimer) {
@@ -5712,6 +6107,9 @@ export class ChatController {
      this.maybeAutoOpenInspector(sid, { prevLastAiId, prevLogicNodeCount });
      playSoundCue('receive');
      window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'chat_turn', sessionId: sid } }));
+     if (streamStagedDraft) {
+      window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+     }
     }
     const layoutChanged =
      this.inspectorOpen !== prevInspOpen ||
@@ -5730,7 +6128,9 @@ export class ChatController {
       nextSendBtn.type = 'button';
       nextSendBtn.className = 'btn primary composer-send-btn';
       nextSendBtn.dataset.sendBtn = String(sid);
-      nextSendBtn.innerHTML = `<span>发送</span>${ICONS.send}`;
+      nextSendBtn.title = '发送 (Enter)';
+      nextSendBtn.setAttribute('aria-label', '发送');
+      nextSendBtn.innerHTML = ICONS.send;
       nextSendBtn.addEventListener('click', () => {
        const inp = document.getElementById(`input-${slotIdx}`);
        const txt = (inp?.value || '').trim();
@@ -5828,7 +6228,11 @@ export class ChatController {
    document.getElementById('sidebar')?.classList.toggle('mobile-open');
   });
   this.root.querySelector('#btnChatExpandSb')?.addEventListener('click', () => {
-   document.getElementById('shell')?.classList.toggle('collapsed');
+   if (typeof this.app?._toggleSidebarCollapsed === 'function') {
+    this.app._toggleSidebarCollapsed();
+   } else {
+    document.getElementById('shell')?.classList.toggle('collapsed');
+   }
   });
 
   this.root.querySelector('#btnBackToDaily')?.addEventListener('click', (e) => {
@@ -5836,8 +6240,7 @@ export class ChatController {
   });
 
   this.root.querySelector('#inspBackdrop')?.addEventListener('click', () => {
-   this.inspectorOpen = false;
-   this.render();
+   this.closeInspectorAnimated({ markManual: false });
   });
 
   this.root.querySelectorAll('[data-tab-sid]').forEach((tab) => {
@@ -5906,9 +6309,10 @@ export class ChatController {
   });
 
   this.root.querySelector('#btnChatMobMore')?.addEventListener('click', (ev) => {
+   const mobMoreBtn = ev.currentTarget;
    const fSid = this.focusedSessionId();
    openPopover(
-    ev.currentTarget,
+    mobMoreBtn,
     [
      { value: 'logic', icon: ICONS.drawer, label: this.inspectorOpen && this.inspectorTab === 'logic' ? '收起逻辑链画布' : '查看逻辑链画布' },
      { value: 'summarize', icon: ICONS.archive, label: '整理并存成笔记' },
@@ -5921,17 +6325,28 @@ export class ChatController {
     '',
     async (val) => {
      if (val === 'logic') {
-      const wasLogic = this.inspectorOpen && this.inspectorTab === 'logic';
-      this.inspectorMobileCollapsed = false;
-      this.inspectorMobileHeightVh = Math.max(76, this.inspectorMobileHeightVh || 76);
-      this.inspectorTab = 'logic';
-      this.inspectorOpen = !wasLogic;
-      this.render();
+      const isClosing = Boolean(document.getElementById('chatInspector')?.classList.contains('is-closing'));
+      const wasLogic = this.inspectorOpen && this.inspectorTab === 'logic' && !isClosing;
+      if (wasLogic) {
+       this.closeInspectorAnimated({ markManual: true });
+      } else {
+       this._inspAnimSeq = (this._inspAnimSeq || 0) + 1;
+       try { this._inspCloseAnim?.cancel?.(); } catch {}
+       this._inspCloseAnim = null;
+       const wasOpen = this.inspectorOpen && !isClosing;
+       this.inspectorMobileCollapsed = false;
+       if (!Number.isFinite(this.inspectorMobileHeightVh) || this.inspectorMobileHeightVh < 44 || (this.inspectorMobileHeightVh > 66 && this.inspectorMobileHeightVh < 90)) {
+        this.inspectorMobileHeightVh = 54;
+       }
+       this.inspectorTab = 'logic';
+       this.inspectorOpen = true;
+       if (!wasOpen) this._pendingInspectorEnterAnim = true;
+       this.render();
+      }
      } else if (val === 'summarize' && fSid) {
-      this.openSummarizeChoicePopover(ev.currentTarget, fSid);
+      this.openSummarizeChoicePopover(mobMoreBtn, fSid);
      } else if (val === 'code') {
       this.inspectorMobileCollapsed = false;
-      this.inspectorMobileHeightVh = Math.max(76, this.inspectorMobileHeightVh || 76);
       this.openCodePracticeDeck();
      } else if (val === 'kb') {
       this.app?.switchView?.('studio', 'kb');
@@ -5949,6 +6364,8 @@ export class ChatController {
 
   this.root.querySelector('#btnChatTopMore')?.addEventListener('click', (ev) => {
    const fSid = this.focusedSessionId();
+   const fSess = fSid ? this.getSession(fSid) : null;
+   const fSt = fSid ? this.slotState(fSid) : null;
    const fileCnt = fSid ? this.getSessionFiles(fSid).length : 0;
    const cCnt = getPendingSyncConflicts().length;
    const items = [
@@ -5959,10 +6376,22 @@ export class ChatController {
      sub: '在当前会话下新建附属文档并归档至左侧会话树',
     },
     {
-     value: 'kb',
-     icon: ICONS.kb,
-     label: '参考资料库',
-     sub: '搜索、导入或挂载参考资料库（教材、讲义、笔记库）',
+     value: 'solver',
+     icon: ICONS.branch,
+     label: '开启解题分支',
+     sub: '独立子会话完成复杂推导，不打乱主线',
+    },
+    {
+     value: 'feynman_oral',
+     icon: ICONS.oralRecall,
+     label: '费曼口语复述体检',
+     sub: '三栏检验已讲清、遗漏卡与引导追问',
+    },
+    {
+     value: 'visuals_cfg',
+     icon: ICONS.image,
+     label: '图解与教学风格设置',
+     sub: '统一配置图解丰富度、分步白板与事例实图',
     },
    ];
    if (cCnt > 0) {
@@ -5980,14 +6409,37 @@ export class ChatController {
     (val) => {
      if (val === 'new_file' && fSid) {
       this.openCreateSessionFileModal(fSid);
-     } else if (val === 'kb') {
-      if (typeof this.app?.openStudioOverlay === 'function') this.app.openStudioOverlay('kb');
-      else this.app?.switchView?.('studio', 'kb');
+     } else if (val === 'solver' && fSid) {
+      openModal({
+       title: '开启独立解题分支',
+       width: 520,
+       bodyHTML: `<p class="tiny" style="margin:0 0 8px;line-height:1.6">将在独立子会话中执行推导或验算，完成后把精炼结论带回当前对话，你也可以双栏点开查看完整草稿。</p>
+        <textarea class="textarea" id="subTaskInput" rows="3" placeholder="输入需要单独推导或验算的题目…"></textarea>`,
+       footHTML: `<button type="button" class="btn primary" id="runSubBtn">启动解题分支</button>`,
+       onMount: (mRoot, close) => {
+        mRoot.querySelector('#runSubBtn').onclick = async () => {
+         const tVal = mRoot.querySelector('#subTaskInput').value.trim();
+         close();
+         if (tVal) {
+          await this.sendMessage(fSid, `/tool delegate_subsession ${JSON.stringify({ role: 'solver', task: tVal })}`);
+         }
+        };
+       },
+      });
+     } else if (val === 'feynman_oral') {
+      const refTxt = (fSt?.messages || []).map((m) => m.content || '').join('\n').slice(-2600);
+      openFeynmanOralRecallModal({ app: this.app, topic: fSess?.title || '当前对话主题', referenceText: refTxt });
+     } else if (val === 'visuals_cfg') {
+      if (typeof this.app?.openStudioOverlay === 'function' && (window.innerWidth || 1280) > 860) {
+       this.app.openStudioOverlay('custom_visuals');
+      } else {
+       this.app.switchView('studio', 'custom_visuals');
+      }
      } else if (val === 'conflicts') {
       this.app.switchView('studio', 'sync', null, { fast: true });
      }
     },
-    { headerTitle: '更多会话操作', width: 280 }
+    { headerTitle: '会话工具', width: 280 }
    );
   });
   this.root.querySelectorAll('[data-open-sess-file]').forEach((btn) => {
@@ -6024,14 +6476,13 @@ export class ChatController {
   this.root.querySelector('#btnToggleCodeWs')?.addEventListener('click', () => {
    const curSid = this.focusedSessionId();
    if (!this._inspManualClosedSids) this._inspManualClosedSids = new Set();
-   if (this.inspectorOpen && this.inspectorTab === 'code') {
-    this.inspectorOpen = false;
-    this.inspectorTab = 'logic';
-    this._inspUserManualOpen = false;
-    this._codeWsManualClosed = true;
-    if (curSid) this._inspManualClosedSids.add(curSid);
-    this.render();
+   const isClosing = Boolean(document.getElementById('chatInspector')?.classList.contains('is-closing'));
+   if (this.inspectorOpen && this.inspectorTab === 'code' && !isClosing) {
+    this.closeInspectorAnimated({ markManual: true });
    } else {
+    this._inspAnimSeq = (this._inspAnimSeq || 0) + 1;
+    try { this._inspCloseAnim?.cancel?.(); } catch {}
+    this._inspCloseAnim = null;
     this._inspUserManualOpen = true;
     this._codeWsManualClosed = false;
     if (curSid) this._inspManualClosedSids.delete(curSid);
@@ -6042,20 +6493,26 @@ export class ChatController {
   this.root.querySelector('#btnToggleInsp')?.addEventListener('click', () => {
    const curSid = this.focusedSessionId();
    if (!this._inspManualClosedSids) this._inspManualClosedSids = new Set();
-   if (this.inspectorOpen && this.inspectorTab === 'logic' && !this.inspectorDesktopCollapsed) {
-    this.inspectorOpen = false;
-    this._inspUserManualOpen = false;
-    if (curSid) this._inspManualClosedSids.add(curSid);
-   } else {
-    this.inspectorOpen = true;
-    this.inspectorDesktopCollapsed = false;
-    this.inspectorMobileCollapsed = false;
-    this.inspectorMobileHeightVh = Math.max(76, this.inspectorMobileHeightVh || 76);
-    this._inspUserExpanded = true;
-    this._inspUserManualOpen = true;
-    if (curSid) this._inspManualClosedSids.delete(curSid);
-    this.inspectorTab = 'logic';
+   const isClosing = Boolean(document.getElementById('chatInspector')?.classList.contains('is-closing'));
+   if (this.inspectorOpen && this.inspectorTab === 'logic' && !this.inspectorDesktopCollapsed && !isClosing) {
+    this.closeInspectorAnimated({ markManual: true });
+    return;
    }
+   this._inspAnimSeq = (this._inspAnimSeq || 0) + 1;
+   try { this._inspCloseAnim?.cancel?.(); } catch {}
+   this._inspCloseAnim = null;
+   const wasOpen = this.inspectorOpen && !isClosing;
+   this.inspectorOpen = true;
+   this.inspectorDesktopCollapsed = false;
+   this.inspectorMobileCollapsed = false;
+   if (!Number.isFinite(this.inspectorMobileHeightVh) || this.inspectorMobileHeightVh < 44 || (this.inspectorMobileHeightVh > 66 && this.inspectorMobileHeightVh < 90)) {
+    this.inspectorMobileHeightVh = 54;
+   }
+   this._inspUserExpanded = true;
+   this._inspUserManualOpen = true;
+   if (curSid) this._inspManualClosedSids.delete(curSid);
+   this.inspectorTab = 'logic';
+   if (!wasOpen) this._pendingInspectorEnterAnim = true;
    this.render();
   });
 
@@ -6393,7 +6850,16 @@ export class ChatController {
         </div>
        `;
        document.body.appendChild(ov);
-       const closeSheet = () => ov.remove();
+       enhanceSelects(ov);
+       const closeSheet = () => {
+        if (ov.classList.contains('is-closing')) return;
+        if (isReducedMotion()) {
+         ov.remove();
+         return;
+        }
+        ov.classList.add('is-closing');
+        setTimeout(() => ov.remove(), scaledMs(200));
+       };
        ov.addEventListener('click', (ev) => { if (ev.target === ov) closeSheet(); });
        ov.querySelector('#btnCmsClose').onclick = closeSheet;
        ov.querySelector('#btnCmsCancel').onclick = closeSheet;
@@ -6544,16 +7010,29 @@ export class ChatController {
    const slashEl = pane.querySelector(`#slash-${slot}`);
    const cbox = pane.querySelector(`#cbox-${slot}`);
    const photoInp = pane.querySelector(`#photo-inp-${slot}`);
+   const galleryInp = pane.querySelector(`#gallery-inp-${slot}`);
    const fileInp = pane.querySelector(`#file-inp-${slot}`);
    this.renderPendingUploads(sid, slot);
 
    pane.querySelector(`[data-pick-photo="${slot}"]`)?.addEventListener('click', () => photoInp?.click());
    pane.querySelector(`[data-composer-voice="${slot}"]`)?.addEventListener('click', (ev) => {
-    toggleLiveVoiceDictation({
-     buttonEl: ev.currentTarget,
-     targetInputEl: input,
-     hotwords: [s?.title || '', this.app?.userMajor || ''].filter(Boolean).join(' '),
-    });
+    try {
+     Promise.resolve(
+      toggleLiveVoiceDictation({
+       buttonEl: ev.currentTarget,
+       targetInputEl: input,
+       hotwords: [s?.title || '', this.app?.userMajor || ''].filter(Boolean).join(' '),
+      })
+     ).catch((err) => {
+      if (/not-allowed|permission|denied/i.test(String(err?.message || err || ''))) {
+       toast('请先在浏览器/系统里开启麦克风权限', '△', 3600);
+      }
+     });
+    } catch (err) {
+     if (/not-allowed|permission|denied/i.test(String(err?.message || err || ''))) {
+      toast('请先在浏览器/系统里开启麦克风权限', '△', 3600);
+     }
+    }
    });
    pane.querySelectorAll('[data-dismiss-skill]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
@@ -6617,12 +7096,16 @@ export class ChatController {
     const curSid = s?.id || sid;
     const curSt = this.slotState(curSid);
     const skList = this.getAvailableSkills().filter((sk) => sk.id !== 'visual');
-    const skOpts = skList.map((sk) => ({
-     value: sk.id,
-     icon: this.skillIconFor(sk.id),
-     label: String(sk.name || sk.id).replace(/^[∮⇄✦◈◎○□△\s]+/, ''),
-     sub: sk.description || '',
-    }));
+    const skOpts = skList.map((sk) => {
+     const rawDesc = String(sk.description || '').replace(/\s+/g, ' ').trim();
+     return {
+      value: sk.id,
+      icon: this.skillIconFor(sk.id),
+      label: String(sk.name || sk.id).replace(/^[∮⇄✦◈◎○□△\s]+/, ''),
+      badge: this._isCustomSkill(sk) ? '自建' : '',
+      sub: rawDesc.length > 68 ? `${rawDesc.slice(0, 67)}…` : rawDesc,
+     };
+    });
     skOpts.emptyText = '暂无更多技能，点击下方新建自定义技能';
     const curOthers = (curSt.pinnedSkills || []).filter((x) => x !== 'visual');
     openPopover(
@@ -6643,6 +7126,7 @@ export class ChatController {
       preferTop: true,
       headerTitle: '更多专项技能（可多选，关闭时零额外开销）',
       width: 320,
+      maxHeight: 520,
       footerAction: {
        label: '+ 管理与自定义技能',
        icon: ICONS.tune,
@@ -6751,7 +7235,7 @@ export class ChatController {
    });
    this._bindComposerToolbarScroll(pane, slot);
 
-   // 输入区左下角「+」统一菜单（13 → 3 极简减负：统一收纳附件、模型、资料库、技能、引导学、解题分支、工程项目、无痕与图解设置）
+   // 输入区左下角「+」统一菜单：仅收纳当前输入与本轮辅助（附件/资料库/引导学/技能/模式；零重复顶栏 ⋯ 与侧栏「方式」）
    pane.querySelectorAll(`[data-composer-plus="${slot}"]`).forEach((plusBtn) => {
     plusBtn.addEventListener('click', (ev) => {
      const anchor = ev.currentTarget;
@@ -6764,36 +7248,43 @@ export class ChatController {
      const { activeModel } = this.resolveSessionModel(s);
      const isProjSess = this.isProjectModeSession(s);
      const sessProj = isProjSess ? this.getSessionProjectStatus(curSid) : null;
+     const outerModelBtn = pane.querySelector('[data-pop="model"]');
+     const outerModelHidden = !outerModelBtn || !outerModelBtn.offsetParent || (window.innerWidth || 1280) <= 860;
+     const isMobPlus = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
+     const plusItems = [
+      ...(isMobPlus
+       ? [
+          { value: 'photo', icon: ICONS.camera, label: '拍照识图', sub: '直接打开相机拍题与公式解析' },
+          { value: 'gallery', icon: ICONS.image, label: '从相册选图片', sub: '选择手机相册中的题目或笔记照片' },
+         ]
+       : [{ value: 'photo', icon: ICONS.camera, label: '拍照或上传图片', sub: '拍题识图与公式解析' }]),
+      { value: 'file', icon: ICONS.attachment, label: '上传文档 / 代码文件', sub: 'Markdown、PDF、Word 或源码' },
+      { value: 'kb', icon: ICONS.kb, label: kbCnt ? `参考资料库（已挂 ${kbCnt}）` : '挂载参考资料库', sub: '选择教材、讲义或个人资料库' },
+      { value: 'guided', icon: ICONS.modeTutor, label: guidedOn ? '关闭本轮引导学' : '开启本轮引导学', sub: '苏格拉底式分步提问，先带你思考再给结论' },
+      { value: 'skills', icon: ICONS.skill, label: pinnedCnt ? `专项教学技能（已选 ${pinnedCnt}）` : '选择专项教学技能', sub: '按需挂载代码、数学或自定义技能' },
+      { value: 'mode', icon: curModeObj.icon || ICONS.modeChat, label: `对话模式（${curModeObj.label}）`, sub: '自由问答、分步辅导、费曼自测、刷题与伴读' },
+     ];
+     if (outerModelHidden) {
+      plusItems.splice(3, 0, {
+       value: 'model',
+       icon: ICONS.model,
+       label: `切换模型（${activeModel.name}）`,
+       sub: '为当前对话指定模型或跟随路由',
+      });
+     }
+     if (isProjSess) {
+      plusItems.push({
+       value: 'project',
+       icon: ICONS.folder,
+       label: '管理本会话项目目录',
+       sub: sessProj?.bound
+        ? `已绑定：${sessProj.project?.name || '本地目录'}（${getTeachModeLabel(sessProj.project?.teach_mode)}）`
+        : '为当前工程项目模式对话选择本地目录',
+      });
+     }
      openPopover(
       anchor,
-      [
-       { value: 'photo', icon: ICONS.camera, label: '拍照或上传图片', sub: '拍题识图与公式解析' },
-       { value: 'file', icon: ICONS.attachment, label: '上传文档 / 代码文件', sub: 'Markdown、PDF、Word 或源码' },
-       { value: 'kb', icon: ICONS.kb, label: kbCnt ? `参考资料库（已挂 ${kbCnt}）` : '挂载参考资料库', sub: '选择教材、讲义或个人资料库' },
-       { value: 'model', icon: ICONS.model, label: `切换模型（${activeModel.name}）`, sub: '为当前对话指定模型或跟随路由' },
-       { value: 'guided', icon: ICONS.modeTutor, label: guidedOn ? '关闭本轮引导学' : '开启本轮引导学', sub: '苏格拉底式分步提问，先带你思考再给结论' },
-       { value: 'skills', icon: ICONS.skill, label: pinnedCnt ? `专项教学技能（已选 ${pinnedCnt}）` : '选择专项教学技能', sub: '按需挂载代码、数学或自定义技能' },
-       { value: 'mode', icon: curModeObj.icon || ICONS.modeChat, label: `对话模式（${curModeObj.label}）`, sub: '自由问答、分步辅导、费曼自测、刷题与伴读' },
-       { value: 'solver', icon: ICONS.branch, label: '开启解题分支', sub: '独立子会话完成复杂推导，不打乱主线' },
-       isProjSess
-        ? {
-           value: 'project',
-           icon: ICONS.folder,
-           label: '管理本会话项目目录',
-           sub: sessProj?.bound
-            ? `已绑定：${sessProj.project?.name || '本地目录'}（${getTeachModeLabel(sessProj.project?.teach_mode)}）`
-            : '为当前工程项目模式对话选择本地目录',
-          }
-        : {
-           value: 'new_project_session',
-           icon: ICONS.folder,
-           label: '新开工程项目模式对话',
-           sub: '单会话隔离挂载本地目录，差异审批与撤回',
-          },
-       { value: 'incognito', icon: ICONS.incognito, label: '临时无痕对话', sub: '不读写长期记忆、历史记录与知识网' },
-       { value: 'visuals_cfg', icon: ICONS.image, label: '图解与教学风格设置', sub: '统一配置图解丰富度、分步白板与事例实图' },
-       { value: 'feynman_oral', icon: ICONS.oralRecall, label: '费曼口语复述体检', sub: '三栏检验已讲清、遗漏卡与引导追问' },
-      ],
+      plusItems,
       null,
       async (act) => {
        if (act === 'mode') {
@@ -6801,11 +7292,10 @@ export class ChatController {
        } else if (act === 'kb') {
         openKbPicker(anchor);
        } else if (act === 'model') {
-        const modelBtn = pane.querySelector('[data-pop="model"]');
-        if (modelBtn && modelBtn.offsetParent) {
-         modelBtn.click();
+        if (outerModelBtn && outerModelBtn.offsetParent) {
+         outerModelBtn.click();
         } else {
-         this._openModelPopFromAnchor?.(anchor, s, sid) || modelBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+         this._openModelPopFromAnchor?.(anchor, s, sid) || outerModelBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         }
        } else if (act === 'skills') {
         openSkillsPicker(anchor);
@@ -6814,48 +7304,17 @@ export class ChatController {
         curSt.quickToggles.guided_learning = !curSt.quickToggles.guided_learning;
         toast(curSt.quickToggles.guided_learning ? '已开启本轮“引导学”' : '已关闭“引导学”', curSt.quickToggles.guided_learning ? '✓' : '◎', 1800);
         this.render();
-       } else if (act === 'solver') {
-        openModal({
-         title: '开启独立解题分支',
-         width: 520,
-         bodyHTML: `<p class="tiny" style="margin:0 0 8px;line-height:1.6">将在独立子会话中执行推导或验算，完成后把精炼结论带回当前对话，你也可以双栏点开查看完整草稿。</p>
-          <textarea class="textarea" id="subTaskInput" rows="3" placeholder="输入需要单独推导或验算的题目…"></textarea>`,
-         footHTML: `<button type="button" class="btn primary" id="runSubBtn">启动解题分支</button>`,
-         onMount: (mRoot, close) => {
-          mRoot.querySelector('#runSubBtn').onclick = async () => {
-           const tVal = mRoot.querySelector('#subTaskInput').value.trim();
-           close();
-           if (tVal) {
-            await this.sendMessage(curSid, `/tool delegate_subsession ${JSON.stringify({ role: 'solver', task: tVal })}`);
-           }
-          };
-         },
-        });
-       } else if (act === 'incognito') {
-        await this.createNewSession('chat', '', '', null, { incognito: true });
-       } else if (act === 'visuals_cfg') {
-        if (typeof this.app?.openStudioOverlay === 'function' && (window.innerWidth || 1280) > 860) {
-         this.app.openStudioOverlay('custom_visuals');
-        } else {
-         this.app.switchView('studio', 'custom_visuals');
-        }
        } else if (act === 'photo') {
         photoInp?.click();
+       } else if (act === 'gallery') {
+        galleryInp?.click();
        } else if (act === 'file') {
         fileInp?.click();
        } else if (act === 'project') {
         openProjectModal();
-       } else if (act === 'new_project_session') {
-        const createdProjSess = await this.createNewSession('project', '', getUiLang() === 'en' ? 'Project Mode Chat' : '工程项目对话');
-        if (createdProjSess) {
-         await openProjectModal(createdProjSess);
-        }
-       } else if (act === 'feynman_oral') {
-        const refTxt = (st.messages || []).map((m) => m.content || '').join('\n').slice(-2600);
-        openFeynmanOralRecallModal({ app: this.app, topic: s?.title || '当前对话主题', referenceText: refTxt });
        }
       },
-      { preferTop: true, headerTitle: '添加内容与对话选项', width: 292, maxHeight: 380 }
+      { preferTop: true, headerTitle: '添加内容与本轮选项', width: 292, maxHeight: 520, compact: true }
      );
     });
    });
@@ -6968,13 +7427,27 @@ export class ChatController {
      }
     }
    });
-   pane.querySelector(`[data-voice-inp="${slot}"]`)?.addEventListener('click', (ev) => {
-    toggleLiveVoiceDictation({
-     buttonEl: ev.currentTarget,
-     targetInputEl: input,
-     hotwords: [s?.title || '', this.app?.userMajor || ''].filter(Boolean).join(' '),
-    });
-   });
+   const triggerVoice = (btnEl) => {
+    try {
+     Promise.resolve(
+      toggleLiveVoiceDictation({
+       buttonEl: btnEl,
+       targetInputEl: input,
+       hotwords: [s?.title || '', this.app?.userMajor || ''].filter(Boolean).join(' '),
+      })
+     ).catch((err) => {
+      const msg = String(err?.message || err || '');
+      if (/not-allowed|permission|denied/i.test(msg)) {
+       toast('请先在浏览器/系统里开启麦克风权限', '△', 3600);
+      }
+     });
+    } catch (err) {
+     if (/not-allowed|permission|denied/i.test(String(err?.message || err || ''))) {
+      toast('请先在浏览器/系统里开启麦克风权限', '△', 3600);
+     }
+    }
+   };
+   pane.querySelector(`[data-voice-inp="${slot}"]`)?.addEventListener('click', (ev) => triggerVoice(ev.currentTarget));
    pane.querySelector('[data-open-feynman-oral]')?.addEventListener('click', () => {
     const refTxt = (st.messages || []).map((m) => m.content || '').join('\n').slice(-2600);
     openFeynmanOralRecallModal({
@@ -6988,6 +7461,11 @@ export class ChatController {
     const liveSid = s?.id || sid;
     if (photoInp.files?.length) this.uploadFilesForSlot(liveSid, slot, photoInp.files);
     photoInp.value = '';
+   });
+   galleryInp?.addEventListener('change', () => {
+    const liveSid = s?.id || sid;
+    if (galleryInp.files?.length) this.uploadFilesForSlot(liveSid, slot, galleryInp.files);
+    galleryInp.value = '';
    });
    fileInp?.addEventListener('change', () => {
     const liveSid = s?.id || sid;
@@ -7027,31 +7505,62 @@ export class ChatController {
    });
    this.logicDagPlugin.bindComposerBannerEvents(pane, s?.id || sid);
 
-   let prevInputLen = input ? input.value.length : 0;
-   let prevInputH = 26;
-   if (input && input.value) {
-    input.style.height = '26px';
-    prevInputH = Math.min(150, Math.max(26, input.scrollHeight));
+   // 提前声明 IME 合成状态：合成期（及结束后 80ms 内）严禁触发回缩，根治拼音上屏塌缩跳闪
+   let imeComposing = false;
+   let imeEndedAt = 0;
+   const getComposerBounds = () => {
+    const mob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
+    return mob ? { isMob: true, minH: 44, maxH: 196 } : { isMob: false, minH: 26, maxH: 160 };
+   };
+   const syncStreamActionBtn = () => {
+    const stopBtn = pane.querySelector('[data-stop-run]');
+    if (!stopBtn) return;
+    const hasSteerText = Boolean((input?.value || '').trim());
+    const wantSteer = hasSteerText;
+    if (stopBtn.dataset.steerMode === (wantSteer ? '1' : '0')) return;
+    stopBtn.dataset.steerMode = wantSteer ? '1' : '0';
+    if (wantSteer) {
+     stopBtn.classList.remove('danger', 'composer-stop-btn');
+     stopBtn.classList.add('primary', 'composer-send-btn', 'is-steer-mode');
+     stopBtn.title = '插话发送 (Enter)';
+     stopBtn.setAttribute('aria-label', '插话发送');
+     stopBtn.innerHTML = ICONS.send;
+    } else {
+     stopBtn.classList.remove('primary', 'composer-send-btn', 'is-steer-mode');
+     stopBtn.classList.add('danger', 'composer-stop-btn');
+     stopBtn.title = '停止生成';
+     stopBtn.setAttribute('aria-label', '停止生成');
+     stopBtn.textContent = '停止';
+    }
+   };
+
+   const initBounds = getComposerBounds();
+   let prevInputH = initBounds.minH;
+   if (input) {
+    if (input.value) {
+     prevInputH = this._measureTextareaHeight(input, initBounds.minH, initBounds.maxH);
+    }
     input.style.height = `${prevInputH}px`;
    }
+   this.syncComposerLayout(slot, { allowShrink: true });
+   syncStreamActionBtn();
+
+   input?.addEventListener('compositionstart', () => {
+    imeComposing = true;
+   });
+   input?.addEventListener('compositionend', () => {
+    imeComposing = false;
+    imeEndedAt = performance.now();
+   });
+
    input?.addEventListener('input', () => {
     const liveSid = s?.id || sid;
     const val = input.value;
     this._setComposerDraft(liveSid, val);
-    // 仅在文本缩短时才重置测高，避免每次按键把输入框瞬间压回 26px 导致消息流与上下文弹窗跳闪
-    if (val.length < prevInputLen && prevInputH > 26) {
-     input.style.height = '26px';
-     const shrunkH = Math.min(150, Math.max(26, input.scrollHeight));
-     input.style.height = `${shrunkH}px`;
-     prevInputH = shrunkH;
-    } else {
-     const nextH = Math.min(150, Math.max(prevInputH, input.scrollHeight));
-     if (nextH !== prevInputH) {
-      input.style.height = `${nextH}px`;
-      prevInputH = nextH;
-     }
-    }
-    prevInputLen = val.length;
+    syncStreamActionBtn();
+    const freezeShrink = imeComposing || performance.now() - imeEndedAt < 80;
+    const syncedH = this.syncComposerLayout(slot, { allowShrink: !freezeShrink, prevH: prevInputH });
+    if (typeof syncedH === 'number' && syncedH > 0) prevInputH = syncedH;
     this.updateComposerContextRing(liveSid, slot);
     this.scheduleDraftKbRecommend(liveSid, slot, val);
     const slashEnabled = this.app?.interactionPrefs?.slash_autocomplete !== false;
@@ -7082,18 +7591,20 @@ export class ChatController {
     slashEl?.classList.add('hidden');
    });
 
-   let imeComposing = false;
-   let imeEndedAt = 0;
-   input?.addEventListener('compositionstart', () => {
-    imeComposing = true;
-   });
-   input?.addEventListener('compositionend', () => {
-    imeComposing = false;
-    imeEndedAt = Date.now();
-   });
+   const resetComposerAfterSend = (liveSid) => {
+    const b = getComposerBounds();
+    input.value = '';
+    input.style.height = `${b.minH}px`;
+    prevInputH = b.minH;
+    this._setComposerDraft(liveSid, '');
+    slashEl?.classList.add('hidden');
+    this.clearDraftKbRecommend(slot);
+    this.syncComposerLayout(slot, { allowShrink: true, forceReset: true });
+    syncStreamActionBtn();
+   };
 
    input?.addEventListener('keydown', (e) => {
-    if (e.isComposing || imeComposing || e.keyCode === 229 || Date.now() - imeEndedAt < 40) return; // 输入法选词中：回车只确认候选词，不发送
+    if (e.isComposing || imeComposing || e.keyCode === 229 || performance.now() - imeEndedAt < 40) return; // 输入法选词中：回车只确认候选词，不发送
     if (e.key !== 'Enter') return;
     const sendOnEnter = this.app?.interactionPrefs?.send_on_enter !== false;
     const ctrlOrMeta = Boolean(e.ctrlKey || e.metaKey);
@@ -7104,10 +7615,7 @@ export class ChatController {
      const txt = input.value.trim();
      const hasUp = (this.slotState(liveSid).pendingUploads || []).length > 0;
      if (txt || hasUp) {
-      input.value = '';
-      this._setComposerDraft(liveSid, '');
-      slashEl?.classList.add('hidden');
-      this.clearDraftKbRecommend(slot);
+      resetComposerAfterSend(liveSid);
       this.sendMessage(liveSid, txt);
      }
     }
@@ -7118,21 +7626,127 @@ export class ChatController {
     const txt = input.value.trim();
     const hasUp = (this.slotState(liveSid).pendingUploads || []).length > 0;
     if (txt || hasUp) {
-     input.value = '';
-     this._setComposerDraft(liveSid, '');
-     this.clearDraftKbRecommend(slot);
+     resetComposerAfterSend(liveSid);
      this.sendMessage(liveSid, txt);
     }
    });
 
    pane.querySelector('[data-stop-run]')?.addEventListener('click', async () => {
-    const curSt = this.slotState(s?.id || sid);
+    const liveSid = s?.id || sid;
+    const curSt = this.slotState(liveSid);
+    const steerTxt = (input?.value || '').trim();
+    if (steerTxt && curSt.streaming) {
+     resetComposerAfterSend(liveSid);
+     this.sendMessage(liveSid, steerTxt);
+     return;
+    }
     if (curSt.streaming?.runId) {
      await api.post(`/api/chat/runs/${curSt.streaming.runId}/cancel`, {});
     }
     curSt.streaming?.ctrl?.abort();
    });
   });
+ }
+
+ _measureTextareaHeight(inp, minH = 26, maxH = 160) {
+  if (!inp || typeof document === 'undefined') return minH;
+  const val = inp.value || '';
+  if (!val) return minH;
+  let mirror = document.getElementById('kwComposerMeasureMirror');
+  if (!mirror) {
+   mirror = document.createElement('textarea');
+   mirror.id = 'kwComposerMeasureMirror';
+   mirror.setAttribute('aria-hidden', 'true');
+   mirror.tabIndex = -1;
+   mirror.style.cssText = 'position:fixed;top:-9999px;left:-9999px;visibility:hidden;pointer-events:none;z-index:-1;overflow:hidden;resize:none;height:0;min-height:0;max-height:none;';
+   document.body.appendChild(mirror);
+  }
+  const cs = getComputedStyle(inp);
+  const w = inp.getBoundingClientRect().width || parseFloat(cs.width) || 260;
+  mirror.style.width = `${Math.max(60, Math.round(w))}px`;
+  mirror.style.boxSizing = cs.boxSizing;
+  mirror.style.fontFamily = cs.fontFamily;
+  mirror.style.fontSize = cs.fontSize;
+  mirror.style.fontWeight = cs.fontWeight;
+  mirror.style.lineHeight = cs.lineHeight;
+  mirror.style.letterSpacing = cs.letterSpacing;
+  mirror.style.paddingTop = cs.paddingTop;
+  mirror.style.paddingBottom = cs.paddingBottom;
+  mirror.style.paddingLeft = cs.paddingLeft;
+  mirror.style.paddingRight = cs.paddingRight;
+  mirror.style.borderTopWidth = cs.borderTopWidth;
+  mirror.style.borderBottomWidth = cs.borderBottomWidth;
+  mirror.style.borderLeftWidth = cs.borderLeftWidth;
+  mirror.style.borderRightWidth = cs.borderRightWidth;
+  mirror.style.whiteSpace = 'pre-wrap';
+  mirror.style.wordBreak = cs.wordBreak || 'break-word';
+  mirror.style.overflowWrap = cs.overflowWrap || 'break-word';
+  mirror.style.height = '0px';
+  mirror.value = val;
+  const rawH = Math.ceil(mirror.scrollHeight || minH);
+  return Math.min(maxH, Math.max(minH, rawH));
+ }
+
+ syncComposerLayout(slotIdx, { allowShrink = true, prevH = null, forceReset = false } = {}) {
+  const cbox = document.getElementById(`cbox-${slotIdx}`);
+  const inp = document.getElementById(`input-${slotIdx}`);
+  if (!cbox || !inp) return null;
+  const isMob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
+  const minH = isMob ? 44 : 26;
+  const maxH = isMob ? 196 : 160;
+  const att = document.getElementById(`att-strip-${slotIdx}`);
+  const qt = document.getElementById(`quote-strip-${slotIdx}`);
+  const hasExtras = Boolean((att && att.childElementCount > 0) || (qt && !qt.classList.contains('hidden')));
+  const val = inp.value || '';
+  const curH = Number.isFinite(prevH) ? prevH : (parseFloat(inp.style.height) || minH);
+
+  if (isMob) {
+   // 手机端永久满宽两层结构，绝不切换宽度，从数学上杜绝 120px↔350px 往复震荡
+   cbox.classList.remove('is-multiline');
+   if (forceReset || !val) {
+    inp.style.height = `${minH}px`;
+    return minH;
+   }
+   const measured = this._measureTextareaHeight(inp, minH, maxH);
+   let nextH = measured;
+   if (!allowShrink) {
+    nextH = Math.max(curH, measured);
+   } else if (measured < curH && curH - measured < 4) {
+    nextH = curH;
+   }
+   inp.style.height = `${nextH}px`;
+   return nextH;
+  }
+
+  // 桌面端：单向锁存多行态（One-Way Latched Multiline）——进入多行后在非空编辑期间永不退回窄胶囊，仅清空或发送后平稳复位
+  const alreadyMulti = cbox.classList.contains('is-multiline');
+  const measuredBefore = val ? this._measureTextareaHeight(inp, minH, maxH) : minH;
+  let multi;
+  if (forceReset || (!val && !hasExtras)) {
+   multi = false;
+  } else if (alreadyMulti) {
+   multi = true;
+  } else {
+   multi = hasExtras || val.includes('\n') || measuredBefore > 36;
+  }
+  cbox.classList.toggle('is-multiline', multi);
+
+  if (forceReset || !val) {
+   inp.style.height = `${minH}px`;
+   return minH;
+  }
+  // 若刚刚切换进入多行态（宽度变宽），在宽度更新后的新宽度下用离屏镜像精准测量，绝不把真 textarea 压回 26px
+  const measured = multi !== alreadyMulti ? this._measureTextareaHeight(inp, minH, maxH) : measuredBefore;
+  let nextH = measured;
+  if (multi !== alreadyMulti) {
+   nextH = Math.max(minH, measured);
+  } else if (!allowShrink) {
+   nextH = Math.max(curH, measured);
+  } else if (measured < curH && curH - measured < 4) {
+   nextH = curH;
+  }
+  inp.style.height = `${nextH}px`;
+  return nextH;
  }
 
 }

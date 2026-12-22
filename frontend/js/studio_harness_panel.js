@@ -1,12 +1,22 @@
 /* 工坊子模块：Harness 扩展与知识库面板（插件 / 工具试运行 / 技能 / 人格 / 模板 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG） */
-import { api, isMobileUnconfigured } from './api.js?v=84';
+import { api, isDesktopConnected, isMobileUnconfigured } from './api.js?v=84';
 import { formatApiError, getUiLang, t } from './i18n.js?v=84';
 import { esc, toast, openModal, enhanceSelects, composeControllerMethods, renderLoadingInlineHTML } from './ui.js?v=84';
 import { renderMarkdown } from './markdown.js?v=84';
 import { MEM_PLAIN_LABELS } from './chat_view.js?v=84';
-import { loadLocalLearnRules, saveLocalLearnRules, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
+import {
+ loadLocalLearnRules,
+ saveLocalLearnRules,
+ loadLocalSkillsOffline,
+ saveLocalSkillsOffline,
+ loadLocalPersonasOffline,
+ saveLocalPersonasOffline,
+ nativeStorageGet,
+ nativeStorageSet,
+} from './mobile_direct_llm.js?v=84';
 import {
  hydrateSyncedBundleToMemory,
+ getLocalSyncedNotes,
  runFullSync,
  createLocalKbOffline,
  addLocalKbDocOffline,
@@ -1022,7 +1032,7 @@ class _StudioHarnessPanel {
 
  /* ==================== 4. 技能工坊 Skills（含协议实验开关 + 实时触发测试器） ==================== */
  async renderSkills(box) {
-  const [skills, protoInfo] = await Promise.all([
+  const [skillsRaw, protoInfo] = await Promise.all([
    api.get('/api/harness/skills').catch(() => []),
    api.get('/api/harness/protocols').catch(() => ({
     current: 'hybrid_bc',
@@ -1034,6 +1044,20 @@ class _StudioHarnessPanel {
     ],
    })),
   ]);
+  let skills = Array.isArray(skillsRaw) ? skillsRaw : [];
+  if (!isDesktopConnected()) {
+   const localList = loadLocalSkillsOffline() || [];
+   const byId = new Map();
+   for (const s of skills) if (s?.id) byId.set(String(s.id), s);
+   for (const s of localList) if (s?.id) byId.set(String(s.id), { ...(byId.get(String(s.id)) || {}), ...s });
+   skills = Array.from(byId.values());
+  }
+  const syncOfflineSkillPatch = (updater) => {
+   if (isDesktopConnected()) return;
+   const cur = loadLocalSkillsOffline() || [];
+   const next = updater(Array.isArray(cur) ? cur.slice() : []);
+   saveLocalSkillsOffline(next);
+  };
   const SKILL_TOOL_ZH = {
    search_notes: '查笔记',
    read_note: '读笔记',
@@ -1167,11 +1191,19 @@ class _StudioHarnessPanel {
   box.querySelectorAll('[data-save-sk]').forEach((btn) => {
    btn.onclick = async () => {
     const sid = btn.dataset.saveSk;
-    await api.put(`/api/harness/skills/${sid}`, {
+    const patch = {
      name: box.querySelector(`[data-sk-name="${CSS.escape(sid)}"]`)?.value?.trim() || '自定义技能',
      trigger: box.querySelector(`[data-sk-trig="${CSS.escape(sid)}"]`)?.value?.trim() || '',
      description: box.querySelector(`[data-sk-desc="${CSS.escape(sid)}"]`)?.value?.trim() || '',
      instructions: box.querySelector(`[data-sk-instr="${CSS.escape(sid)}"]`)?.value?.trim() || '',
+    };
+    await api.put(`/api/harness/skills/${encodeURIComponent(sid)}`, patch).catch(() => {});
+    syncOfflineSkillPatch((arr) => {
+     const idx = arr.findIndex((x) => String(x.id) === String(sid));
+     const base = skills.find((x) => String(x.id) === String(sid)) || { id: sid, enabled: 1, builtin: false };
+     if (idx >= 0) arr[idx] = { ...arr[idx], ...patch };
+     else arr.push({ ...base, ...patch });
+     return arr;
     });
     await this.app.chat.refreshMeta();
     toast('技能内容已直接保存', '✓');
@@ -1180,7 +1212,21 @@ class _StudioHarnessPanel {
 
   box.querySelector('#btnTestSkillMatch').onclick = async () => {
    const text = box.querySelector('#skillProbeInput').value;
-   const res = await api.post('/api/harness/skills/match', { text });
+   let res = null;
+   try {
+    res = await api.post('/api/harness/skills/match', { text });
+   } catch {}
+   if (!res || !Array.isArray(res.matched)) {
+    const matched = skills.filter((s) => {
+     if (!s || s.enabled === 0 || !s.trigger) return false;
+     try {
+      return new RegExp(s.trigger, 'i').test(text);
+     } catch {
+      return String(s.trigger).split('|').some((w) => w.trim() && text.toLowerCase().includes(w.trim().toLowerCase()));
+     }
+    });
+    res = { count: matched.length, matched };
+   }
    box.querySelector('#skillProbeOut').innerHTML = res.matched.length
     ? `命中 <b>${res.count}</b> 项技能（含启用插件技能）：` + res.matched.map((m) => `<span class="chip accent">${esc(m.name)}</span>`).join(' ')
     : '未触发任何自动技能';
@@ -1188,7 +1234,16 @@ class _StudioHarnessPanel {
 
   box.querySelectorAll('[data-sk-en]').forEach((cb) => {
    cb.onchange = async () => {
-    await api.put(`/api/harness/skills/${cb.dataset.skEn}`, { enabled: cb.checked ? 1 : 0 });
+    const sid = cb.dataset.skEn;
+    const enVal = cb.checked ? 1 : 0;
+    await api.put(`/api/harness/skills/${encodeURIComponent(sid)}`, { enabled: enVal }).catch(() => {});
+    syncOfflineSkillPatch((arr) => {
+     const idx = arr.findIndex((x) => String(x.id) === String(sid));
+     const base = skills.find((x) => String(x.id) === String(sid)) || { id: sid, builtin: false };
+     if (idx >= 0) arr[idx] = { ...arr[idx], enabled: enVal };
+     else arr.push({ ...base, enabled: enVal });
+     return arr;
+    });
     await this.app.chat.refreshMeta();
     toast('技能状态已更新', '∮');
    };
@@ -1196,7 +1251,9 @@ class _StudioHarnessPanel {
 
   box.querySelectorAll('[data-del-sk]').forEach((btn) => {
    btn.onclick = async () => {
-    await api.del(`/api/harness/skills/${btn.dataset.delSk}`);
+    const sid = btn.dataset.delSk;
+    await api.del(`/api/harness/skills/${encodeURIComponent(sid)}`).catch(() => {});
+    syncOfflineSkillPatch((arr) => arr.filter((x) => String(x.id) !== String(sid)));
     await this.app.chat.refreshMeta();
     await this.renderSkills(box);
    };
@@ -1217,11 +1274,21 @@ class _StudioHarnessPanel {
     footHTML: `<button type="button" class="btn primary" id="saveSkBtn">创建技能 →</button>`,
     onMount: (mRoot, close) => {
      mRoot.querySelector('#saveSkBtn').onclick = async () => {
-      await api.post('/api/harness/skills', {
+      const payload = {
        name: mRoot.querySelector('#skName').value.trim() || '自定义技能',
        description: mRoot.querySelector('#skDesc').value.trim(),
        trigger: mRoot.querySelector('#skTrig').value.trim(),
        instructions: mRoot.querySelector('#skInstr').value.trim(),
+      };
+      const created = await api.post('/api/harness/skills', payload).catch(() => null);
+      syncOfflineSkillPatch((arr) => {
+       const rec = {
+        id: created?.id || `lsk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        ...payload,
+        enabled: 1,
+        builtin: false,
+       };
+       return [rec, ...arr.filter((x) => String(x.id) !== String(rec.id))];
       });
       await this.app.chat.refreshMeta();
       close();
@@ -1235,7 +1302,20 @@ class _StudioHarnessPanel {
 
  /* ==================== 5. 人格 Personas（支持内联新建与全字段直接编辑） ==================== */
  async renderPersonas(box) {
-  const personas = await api.get('/api/harness/personas').catch(() => []);
+  const personasRaw = await api.get('/api/harness/personas').catch(() => []);
+  let personas = Array.isArray(personasRaw) ? personasRaw : [];
+  if (!isDesktopConnected()) {
+   const localP = loadLocalPersonasOffline() || [];
+   const byId = new Map();
+   for (const p of personas) if (p?.id) byId.set(String(p.id), p);
+   for (const p of localP) if (p?.id) byId.set(String(p.id), { ...(byId.get(String(p.id)) || {}), ...p });
+   personas = Array.from(byId.values());
+  }
+  const syncOfflinePersonaPatch = (updater) => {
+   if (isDesktopConnected()) return;
+   const cur = loadLocalPersonasOffline() || [];
+   saveLocalPersonasOffline(updater(Array.isArray(cur) ? cur.slice() : []));
+  };
   const MODE_BADGE = { chat: '自由对话', tutor: '引导教学', feynman: '费曼互换', quiz: '出题核对', reading: '精读溯源' };
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:14px;flex-wrap:wrap;gap:10px">
@@ -1327,7 +1407,17 @@ class _StudioHarnessPanel {
     box.querySelector('#npNameInp')?.focus();
     return;
    }
-   await api.post('/api/harness/personas', { name, description, system_prompt });
+   const created = await api.post('/api/harness/personas', { name, description, system_prompt }).catch(() => null);
+   syncOfflinePersonaPatch((arr) => {
+    const rec = {
+     id: created?.id || `lper_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+     name,
+     description,
+     system_prompt,
+     builtin: false,
+    };
+    return [rec, ...arr.filter((x) => String(x.id) !== String(rec.id))];
+   });
    await this.app.chat.refreshMeta();
    toast(`已创建角色：${name}`, '✓');
    await this.renderPersonas(box);
@@ -1339,14 +1429,23 @@ class _StudioHarnessPanel {
     const name = box.querySelector(`[data-per-name="${CSS.escape(pid)}"]`)?.value?.trim() || '角色';
     const description = box.querySelector(`[data-per-desc="${CSS.escape(pid)}"]`)?.value?.trim() || '';
     const system_prompt = box.querySelector(`[data-per-prompt="${CSS.escape(pid)}"]`)?.value || '';
-    await api.put(`/api/harness/personas/${pid}`, { name, description, system_prompt });
+    await api.put(`/api/harness/personas/${encodeURIComponent(pid)}`, { name, description, system_prompt }).catch(() => {});
+    syncOfflinePersonaPatch((arr) => {
+     const idx = arr.findIndex((x) => String(x.id) === String(pid));
+     const base = personas.find((x) => String(x.id) === String(pid)) || { id: pid, builtin: false };
+     if (idx >= 0) arr[idx] = { ...arr[idx], name, description, system_prompt };
+     else arr.push({ ...base, name, description, system_prompt });
+     return arr;
+    });
     await this.app.chat.refreshMeta();
     toast(`角色 ${name} 已保存`, '✓');
    };
   });
   box.querySelectorAll('[data-del-per]').forEach((btn) => {
    btn.onclick = async () => {
-    await api.del(`/api/harness/personas/${btn.dataset.delPer}`);
+    const pid = btn.dataset.delPer;
+    await api.del(`/api/harness/personas/${encodeURIComponent(pid)}`).catch(() => {});
+    syncOfflinePersonaPatch((arr) => arr.filter((x) => String(x.id) !== String(pid)));
     await this.app.chat.refreshMeta();
     await this.renderPersonas(box);
    };
@@ -1690,13 +1789,34 @@ class _StudioHarnessPanel {
   async renderMemLab(box) {
    const defaultStrats = Object.entries(MEM_PLAIN_LABELS).map(([id, name]) => ({ id, name }));
    const inspectStrat = this.memInspectId || 'v6';
-   const [strategies, v6Items, labItems, board, evals] = await Promise.all([
+   const readLocalMems = () => {
+    try {
+     const parsed = JSON.parse(nativeStorageGet('kw_local_memories_v1') || '[]');
+     return Array.isArray(parsed) ? parsed : [];
+    } catch {
+     return [];
+    }
+   };
+   const saveLocalMems = (arr) => {
+    try {
+     nativeStorageSet('kw_local_memories_v1', JSON.stringify(arr || []));
+    } catch {}
+   };
+   const [strategies, v6ItemsRaw, labItems, board, evals] = await Promise.all([
     api.get('/api/memory/strategies').catch(() => defaultStrats),
     api.get('/api/memory/v6/items').catch(() => []),
     inspectStrat === 'v6' ? Promise.resolve(null) : api.get(`/api/memory/${inspectStrat}/items`).catch(() => []),
     api.get('/api/memory/lab/scoreboard').catch(() => []),
     api.get('/api/memory/lab/evals').catch(() => []),
    ]);
+   let v6Items = Array.isArray(v6ItemsRaw) ? v6ItemsRaw : [];
+   if (!isDesktopConnected()) {
+    const loc = readLocalMems();
+    const byId = new Map();
+    for (const m of v6Items) if (m?.id) byId.set(String(m.id), m);
+    for (const m of loc) if (m?.id) byId.set(String(m.id), m);
+    v6Items = Array.from(byId.values());
+   }
    const opts = strategies
     .map((s) => `<option value="${esc(s.id)}">${esc(s.id.toUpperCase())} · ${esc(MEM_PLAIN_LABELS[s.id] || s.name)}</option>`)
     .join('');
@@ -1858,6 +1978,18 @@ class _StudioHarnessPanel {
     const val = box.querySelector('#manualMemInp').value.trim();
     if (!val) return;
     try {
+     if (!isDesktopConnected()) {
+      const r = await api.post('/api/memory/v6/ingest', { content: val }).catch(() => null);
+      const loc = readLocalMems();
+      const rec = { id: r?.id || `lmem_${Date.now().toString(36)}`, kind: 'fact', content: val, created: new Date().toISOString() };
+      if (!loc.some((x) => String(x.id) === String(rec.id))) {
+       loc.unshift(rec);
+       saveLocalMems(loc);
+      }
+      toast('已写入本机学习记忆', '✓');
+      await this.renderMemLab(box);
+      return;
+     }
      const r = await api.post('/api/memory/v6/ingest', { content: val });
      if (r.fallback_reason || r.notice_code) {
       const fbMsg = (r.notice_code || r.error_code) ? formatApiError(r, getUiLang()) : r.fallback_reason;
@@ -1884,7 +2016,16 @@ class _StudioHarnessPanel {
         const nextTxt = (mRoot.querySelector('#editMemArea')?.value || '').trim();
         if (!nextTxt) return;
         try {
-         await api.put(`/api/memory/${encodeURIComponent(targetStrat)}/items/${encodeURIComponent(mid)}`, { content: nextTxt });
+         if (!isDesktopConnected()) {
+          await api.put(`/api/memory/${encodeURIComponent(targetStrat)}/items/${encodeURIComponent(mid)}`, { content: nextTxt }).catch(() => {});
+          const loc = readLocalMems();
+          const idx = loc.findIndex((x) => String(x.id) === String(mid));
+          if (idx >= 0) loc[idx] = { ...loc[idx], content: nextTxt };
+          else loc.unshift({ id: mid, kind: 'fact', content: nextTxt, created: new Date().toISOString() });
+          saveLocalMems(loc);
+         } else {
+          await api.put(`/api/memory/${encodeURIComponent(targetStrat)}/items/${encodeURIComponent(mid)}`, { content: nextTxt });
+         }
          close();
          toast('已更新记忆条目', '✓');
          await this.renderMemLab(box);
@@ -1901,7 +2042,12 @@ class _StudioHarnessPanel {
      const mid = b.dataset.delMemId;
      const targetStrat = b.dataset.delMemStrat || 'v6';
      try {
-      await api.del(`/api/memory/${encodeURIComponent(targetStrat)}/items/${encodeURIComponent(mid)}`);
+      if (!isDesktopConnected()) {
+       await api.del(`/api/memory/${encodeURIComponent(targetStrat)}/items/${encodeURIComponent(mid)}`).catch(() => {});
+       saveLocalMems(readLocalMems().filter((x) => String(x.id) !== String(mid)));
+      } else {
+       await api.del(`/api/memory/${encodeURIComponent(targetStrat)}/items/${encodeURIComponent(mid)}`);
+      }
       toast('已删除该条记忆', '✓');
       await this.renderMemLab(box);
      } catch (err) {
@@ -1975,7 +2121,7 @@ class _StudioHarnessPanel {
      ${isOfflineMob ? '<button type="button" class="btn sm" id="btnSyncKBFromPc">从电脑同步资料</button>' : ''}
      <button type="button" class="btn sm primary" id="btnKbOpenStore">↓ 去资料商城下载开放讲义</button>
      ${uninstalledCount > 0 ? `<button type="button" class="btn sm" id="btnInstallAllCatalog">安装全部官方库 (${uninstalledCount})</button>` : ''}
-     ${!isOfflineMob ? '<button type="button" class="btn sm" id="btnBuildKBFromNotes">从笔记建库</button>' : ''}
+     <button type="button" class="btn sm" id="btnBuildKBFromNotes">从笔记建库</button>
      <button type="button" class="btn sm" id="btnCreateKB">+ 新建知识库</button>
     </div>
    </div>
@@ -2322,8 +2468,71 @@ class _StudioHarnessPanel {
    });
   };
   const doBuildFromNotes = async () => {
-   if (isMobileUnconfigured()) {
-    toast('手机离线模式下笔记已可直接检索，连电脑同步后可自动汇总建库', '◎', 3200);
+   if (!isDesktopConnected()) {
+    try {
+     const [apiNotes, syncedNotes] = await Promise.all([
+      api.get('/api/notes/list').catch(() => []),
+      getLocalSyncedNotes().catch(() => []),
+     ]);
+     let rawLocalNotes = [];
+     try {
+      const parsed = JSON.parse(nativeStorageGet('kw_local_notes_v1') || '[]');
+      if (Array.isArray(parsed)) rawLocalNotes = parsed;
+     } catch {}
+     const byPath = new Map();
+     for (const n of [...(Array.isArray(syncedNotes) ? syncedNotes : []), ...(Array.isArray(apiNotes) ? apiNotes : []), ...rawLocalNotes]) {
+      if (!n || !n.path) continue;
+      const normP = String(n.path).replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!normP || n.archived) continue;
+      // 严格遵守隐私目录边界：排除 _private/、_trash/、_memories/ 与冲突副本
+      if (/^(?:_private|_trash|_memories)\//i.test(normP) || /\/(?:_private|_trash|_memories)\//i.test(normP) || /\.conflict/i.test(normP)) {
+       continue;
+      }
+      byPath.set(normP, { ...(byPath.get(normP) || {}), ...n, path: normP });
+     }
+     const eligible = Array.from(byPath.values());
+     if (!eligible.length) {
+      toast('手机本机暂无可导入的公开笔记（已自动跳过 _private/ 私密目录）', '△', 3200);
+      return;
+     }
+     const kb = await createLocalKbOffline('我的笔记参考库', '由本机笔记自动分块汇总（已排除 _private/ 私密目录）');
+     let imported = 0;
+     for (const n of eligible) {
+      let txt = String(n.content || n.body || '').trim();
+      if (!txt) {
+       const detail = await api.get(`/api/notes/read?path=${encodeURIComponent(n.path)}`).catch(() => null);
+       txt = String(detail?.content || detail?.body || '').trim();
+      }
+      if (!txt) continue;
+      const baseTitle = n.title || n.path.split('/').pop().replace(/\.md$/i, '') || n.path;
+      // 超长笔记按 2200 字分块写入本地 KB
+      if (txt.length <= 2400) {
+       await addLocalKbDocOffline(kb.id, kb.name, { title: baseTitle, text: txt, source: `vault:${n.path}` });
+      } else {
+       const paras = txt.split(/\n{2,}/);
+       let buf = '';
+       let part = 1;
+       for (const p of paras) {
+        if (buf.length + p.length > 2200 && buf.trim()) {
+         await addLocalKbDocOffline(kb.id, kb.name, { title: `${baseTitle} (${part})`, text: buf.trim(), source: `vault:${n.path}` });
+         part += 1;
+         buf = p;
+        } else {
+         buf = buf ? `${buf}\n\n${p}` : p;
+        }
+       }
+       if (buf.trim()) {
+        await addLocalKbDocOffline(kb.id, kb.name, { title: part > 1 ? `${baseTitle} (${part})` : baseTitle, text: buf.trim(), source: `vault:${n.path}` });
+       }
+      }
+      imported += 1;
+     }
+     await this.app.chat?.refreshMeta?.().catch(() => {});
+     toast(`已从本机笔记导入 ${imported} 篇建立本地参考库（已自动排除私密目录）`, '✓', 3400);
+     await this.renderKB(box);
+    } catch (err) {
+     toast(err?.message || '从本机笔记建库失败', '✕');
+    }
     return;
    }
    try {

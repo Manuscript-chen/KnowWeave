@@ -1,15 +1,14 @@
 /* 知络 KnowWeave · 主入口控制器：视图路由（几何伸缩形变转场）、主题圆反演切换、全局命令面板与快捷键 */
-import { api, apiUrl, cacheSet, isMobileUnconfigured, isNativeMobileShell, mergeUserPreferencesLww } from './api.js?v=84';
+import { api, apiUrl, cacheSet, getApiBase, isMobileUnconfigured, isNativeMobileShell, listTrustedLanPeers, mergeUserPreferencesLww } from './api.js?v=84';
 import { applyStaticI18n, getUiLang, normalizeUiLang, setUiLang, t, translateUiString } from './i18n.js?v=84';
 import { nativeStorageGet, nativeStorageSet, hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
-import { UI_SKINS, MATH_META, renderAvatarEmblemHTML, symToIconHTML, esc, toast, flashButtonConfirm, initSmartTruncTooltips, initGlobalEdgeFades, pickContrastInkForHex, openPopover, closePopover, openModal, openServerConfigModal, pushOverlayLayer, closeAllModals, closeTopOverlay, dismissBootVeil } from './ui.js?v=84';
+import { UI_SKINS, MATH_META, renderAvatarEmblemHTML, symToIconHTML, esc, toast, clearTransientToasts, flashButtonConfirm, initSmartTruncTooltips, initGlobalEdgeFades, initSmoothDetails, pickContrastInkForHex, openPopover, closePopover, openModal, openServerConfigModal, pushOverlayLayer, closeAllModals, closeTopOverlay, dismissBootVeil } from './ui.js?v=84';
 import { initMotionSystem, isReducedMotion, overlayExitMs, scaledMs } from './motion.js?v=84';
 import { readableAccentColor } from './oklch.js?v=84';
 import { getRecentItems, matchCommandQuery, openShortcutsModal, pruneRecentNoteItems, recordRecentItem, renderKbdHTML } from './shortcuts.js?v=84';
 import { scheduleStartupUpdateCheck } from './updater.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import {
- autoDiscoverAndSyncLan,
  connectAndSyncLan,
  getPendingSyncConflicts,
  hydrateSyncedBundleToMemory,
@@ -40,7 +39,7 @@ import { LearnController } from './learn_view.js?v=84';
 import { StoreController } from './store_view.js?v=84';
 import { MediaController } from './media_view.js?v=84';
 import { StudioController } from './studio_view.js?v=84';
-import { runMorphTransition, getOriginFromEvent } from './transitions.js?v=84';
+import { runMorphTransition, cancelMorphTransition, getOriginFromEvent } from './transitions.js?v=84';
 import { FloatingSpiroWidget } from './spiro_floating.js?v=84';
 import { openOnboardingModal, openGoalPlannerModal, syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
 import { normalizeHomeLayout } from './home_layout.js?v=84';
@@ -92,6 +91,7 @@ class KnowWeaveApp {
   initMotionSystem();
   initSmartTruncTooltips();
   initGlobalEdgeFades();
+  initSmoothDetails();
   const bootState = initBootGuard();
   setUiLang(getUiLang());
   applyStaticI18n(document);
@@ -279,15 +279,19 @@ class KnowWeaveApp {
     .catch((err) => {
      toast(err?.message || '没连上电脑，稍后再试', '△', 4200);
     });
-  } else if (isNativeMobileShell() && isMobileUnconfigured() && !hasConfiguredDirectModel()) {
-   // 仅在既未配置手机直连模型也未配对电脑时，后台轻量探测是否有同网络已开启同步的电脑
-   setTimeout(() => {
-    autoDiscoverAndSyncLan()
-     .then((r) => {
-      toast(`找到并连上电脑 ${r.serverName || ''}，资料已同步到手机`, '✓', 3200);
-     })
-     .catch(() => {});
-   }, 600);
+  } else if (isNativeMobileShell()) {
+   // 仅在已有历史受信任电脑记录或已显式配置电脑地址时静默探活已知地址；
+   // 纯新机独立启动绝不后台盲扫 1,540 个局域网 IP（全网段发现仅在用户主动点“查找同 Wi-Fi 电脑”时触发）。
+   const knownTarget = getApiBase() || listTrustedLanPeers()[0]?.primaryUrl || '';
+   if (knownTarget) {
+    setTimeout(() => {
+     connectAndSyncLan(knownTarget)
+      .then((r) => {
+       toast(`连上电脑 ${r.serverName || ''} 了，资料已同步到手机`, '✓', 3000);
+      })
+      .catch(() => {});
+    }, 600);
+   }
   }
 
   // 支持从跨应用悬浮窗 / 直达链接跳转目标模块 (?view=daily|graph|notes|learn|store|media|studio|chat&tab=...&prompt=...)
@@ -515,6 +519,7 @@ class KnowWeaveApp {
    anim_view_morph: inter.anim_view_morph !== false,
    anim_sidebar_slide: inter.anim_sidebar_slide !== false,
    anim_ui_expressive: inter.anim_ui_expressive !== false,
+   boot_style: ['ring', 'breath', 'off'].includes(inter.boot_style) ? inter.boot_style : 'ring',
    floating_ball: Boolean(inter.floating_ball),
   };
   this.interactionPrefs = next;
@@ -526,6 +531,7 @@ class KnowWeaveApp {
   root.dataset.animViewMorph = next.anim_view_morph ? '1' : '0';
   root.dataset.animSidebar = next.anim_sidebar_slide ? '1' : '0';
   root.dataset.animExpressive = next.anim_ui_expressive ? '1' : '0';
+  root.dataset.bootStyle = next.boot_style;
   root.dataset.floatingBall = next.floating_ball ? '1' : '0';
   this.spiroWidget?.setFloatingBallPref?.(Boolean(next.floating_ball));
   this.chat?.onInteractionPrefsChanged?.(next);
@@ -1123,10 +1129,27 @@ class KnowWeaveApp {
  }
 
  closeStudioOverlay() {
+  clearTimeout(this._studioCloseTimer);
+  this._studioCloseTimer = 0;
   const studioEl = document.getElementById('view-studio');
-  studioEl?.classList.remove('active', 'is-modal-overlay');
+  if (studioEl) {
+   const finishHide = () => {
+    this._studioCloseTimer = 0;
+    if (this.currentView === 'studio' && !studioEl.classList.contains('is-closing')) return;
+    studioEl.classList.remove('active', 'is-modal-overlay', 'is-closing');
+   };
+   if (!isReducedMotion() && studioEl.classList.contains('is-modal-overlay')) {
+    studioEl.classList.add('is-closing');
+    this._studioCloseTimer = window.setTimeout(finishHide, scaledMs(100));
+   } else {
+    finishHide();
+   }
+  }
   this._unmountStudioOverlayLayer({ restore: true });
   const back = this._studioReturnView && this._studioReturnView !== 'studio' ? this._studioReturnView : 'chat';
+  if (back === 'chat' && (this._studioReturnHomeMode === 'daily' || this._studioReturnHomeMode === 'chat') && this.chat) {
+   this.chat.homeMode = this._studioReturnHomeMode;
+  }
   this.currentView = back;
   const shellEl = document.getElementById('shell');
   if (shellEl) shellEl.dataset.activeView = back;
@@ -1191,29 +1214,48 @@ class KnowWeaveApp {
   const bd = document.getElementById('sbBackdrop');
   if (!sb) return;
   closePopover();
+  clearTimeout(this._sbBdCloseTimer);
+  bd?.classList.remove('is-closing');
   sb.classList.add('mobile-open', 'mob-open');
   bd?.classList.add('show');
  }
 
- closeAllMobileDrawers() {
-  document.getElementById('sidebar')?.classList.remove('mobile-open', 'mob-open');
-  document.getElementById('sbBackdrop')?.classList.remove('show');
+ closeAllMobileDrawers({ immediate = false } = {}) {
+  const sb = document.getElementById('sidebar');
+  const bd = document.getElementById('sbBackdrop');
+  const wasOpen = Boolean(
+   sb?.classList.contains('mobile-open') || sb?.classList.contains('mob-open') || bd?.classList.contains('show')
+  );
+  sb?.classList.remove('mobile-open', 'mob-open');
+  clearTimeout(this._sbBdCloseTimer);
+  if (bd) {
+   bd.classList.remove('show', 'open');
+   if (!immediate && wasOpen && (window.innerWidth || 1280) <= 860 && document.documentElement.dataset.uiMotion !== '0') {
+    bd.classList.add('is-closing');
+    this._sbBdCloseTimer = setTimeout(() => {
+     bd.classList.remove('is-closing');
+    }, 250);
+   } else {
+    bd.classList.remove('is-closing');
+   }
+  }
   document.querySelectorAll('.vault-tree.mobile-open, .vault-backlinks.mobile-open').forEach((el) => {
    el.classList.remove('mobile-open');
   });
-  document.querySelectorAll('.vault-drawer-backdrop.show').forEach((el) => {
-   el.classList.remove('show');
+  document.querySelectorAll('.vault-drawer-backdrop.show, .vault-drawer-backdrop.is-closing').forEach((el) => {
+   el.classList.remove('show', 'is-closing');
   });
  }
 
  async switchView(view, param = null, originEvOrEl = null, { fast = false } = {}) {
   const switchSeq = (this._switchSeq = (this._switchSeq || 0) + 1);
+  this.closeAllMobileDrawers();
   this.chat?._snapshotLiveComposerDrafts?.();
   closePopover();
+  clearTransientToasts();
   if (view !== 'learn') {
    this.store?.closeMiniWindow?.();
   }
-  this.closeAllMobileDrawers();
   closeAllModals();
   document.querySelectorAll('.kw-ctx-effort-pop').forEach((el) => el.remove());
 
@@ -1265,6 +1307,9 @@ class KnowWeaveApp {
 
   // 桌面端「设置与工坊」作为独立居中悬浮大面板打开，保留底层工作区上下文零双侧栏挤压
   if (!isMob && view === 'studio') {
+   cancelMorphTransition();
+   clearTimeout(this._studioCloseTimer);
+   this._studioCloseTimer = 0;
    if (this.currentView === 'studio') {
     if (param) await this.studio.show(param);
     else this.closeStudioOverlay();
@@ -1277,8 +1322,10 @@ class KnowWeaveApp {
        ? document.activeElement
        : null;
    this._studioReturnView = this.currentView || 'chat';
+   this._studioReturnHomeMode = this.chat?.homeMode || 'daily';
    this.currentView = 'studio';
    const studioEl = document.getElementById('view-studio');
+   studioEl?.classList.remove('is-closing');
    studioEl?.classList.add('active', 'is-modal-overlay');
    this._mountStudioOverlayLayer(studioEl, prevFocus);
    this.syncNavShape();
@@ -1296,7 +1343,9 @@ class KnowWeaveApp {
   const prevWasStudioOverlay = Boolean(!isMob && this.currentView === 'studio' && studioEl?.classList.contains('is-modal-overlay') && view !== 'studio');
   const studioUnderlyingView = prevWasStudioOverlay ? (this._studioReturnView || 'chat') : null;
   if (prevWasStudioOverlay) {
-   studioEl.classList.remove('active', 'is-modal-overlay');
+   clearTimeout(this._studioCloseTimer);
+   this._studioCloseTimer = 0;
+   studioEl.classList.remove('active', 'is-modal-overlay', 'is-closing');
    this._unmountStudioOverlayLayer({ restore: false });
   }
 
@@ -1308,7 +1357,7 @@ class KnowWeaveApp {
    if (view === 'chat') {
     if (explicitHomeMode && explicitHomeMode !== this.chat.homeMode) {
      await this.chat.setHomeMode(explicitHomeMode, originEvOrEl, {
-      skipAnim: Boolean(fast),
+      skipAnim: Boolean(fast || isMob),
       refreshDaily: explicitHomeMode === 'daily',
      });
      this.syncNavShape();
@@ -1316,11 +1365,14 @@ class KnowWeaveApp {
     }
     if (this.chat.homeMode === 'daily' && this.daily?._dirty) {
      this.daily._dirty = false;
-     await Promise.resolve(this.daily.load(true)).catch(() => {});
-     const dailyEl = document.getElementById('homeDailyLayer');
-     if (this.chat.homeMode === 'daily' && dailyEl?.isConnected) {
-      this.daily.renderInto(dailyEl);
-     }
+     Promise.resolve(this.daily.load(true))
+      .then(() => {
+       const dailyEl = document.getElementById('homeDailyLayer');
+       if (this.currentView === 'chat' && this.chat.homeMode === 'daily' && dailyEl?.isConnected) {
+        this.daily.renderInto(dailyEl);
+       }
+      })
+      .catch(() => {});
     }
    } else if (view === 'notes' && param) {
     await this.notes.show(param);
@@ -1339,7 +1391,7 @@ class KnowWeaveApp {
    if (view === 'chat') {
     if (explicitHomeMode) {
      await this.chat.setHomeMode(explicitHomeMode, originEvOrEl, {
-      skipAnim: Boolean(fast),
+      skipAnim: Boolean(fast || isMob),
       refreshDaily: explicitHomeMode === 'daily',
      });
      this.syncNavShape();
@@ -1347,7 +1399,10 @@ class KnowWeaveApp {
     }
     if (originEvOrEl && !fast) {
      const nextMode = this.chat.homeMode === 'daily' ? 'chat' : 'daily';
-     await this.chat.setHomeMode(nextMode, originEvOrEl, { refreshDaily: nextMode === 'daily' });
+     await this.chat.setHomeMode(nextMode, originEvOrEl, {
+      skipAnim: Boolean(isMob),
+      refreshDaily: nextMode === 'daily',
+     });
      return;
     }
     if (fast) {
@@ -1364,6 +1419,10 @@ class KnowWeaveApp {
    return;
   }
 
+  if (view === 'studio' && this.currentView !== 'studio') {
+   this._studioReturnView = this.currentView || 'chat';
+   this._studioReturnHomeMode = this.chat?.homeMode || 'daily';
+  }
   if (view === 'chat' && explicitHomeMode) {
    this.chat.homeMode = explicitHomeMode;
   }
@@ -1407,10 +1466,17 @@ class KnowWeaveApp {
    else if (view === 'media') afterSwapLoad = this.media.show(param);
    else if (view === 'studio') afterSwapLoad = this.studio.show(param);
    else if (view === 'chat') {
-    if (this.chat.homeMode === 'daily' && (explicitHomeMode === 'daily' || !this.daily?.data)) {
-     afterSwapLoad = this.refreshDaily(false).then(() => this.chat.render());
-    } else {
-     this.chat.render();
+    this.chat.render();
+    if (this.chat.homeMode === 'daily' && (explicitHomeMode === 'daily' || !this.daily?.data || this.daily?._dirty)) {
+     this.daily._dirty = false;
+     this.refreshDaily(false)
+      .then(() => {
+       const dailyEl = document.getElementById('homeDailyLayer');
+       if (this.currentView === 'chat' && this.chat.homeMode === 'daily' && dailyEl?.isConnected) {
+        this.daily.renderInto(dailyEl);
+       }
+      })
+      .catch(() => {});
     }
    }
   };
@@ -1419,7 +1485,21 @@ class KnowWeaveApp {
   this.syncNavShape(view, view === 'chat' ? (explicitHomeMode || this.chat.homeMode) : this.chat?.homeMode);
 
   if (fast || isMob) {
+   cancelMorphTransition();
    commitView();
+   if (isMob && !fast && incomingEl && typeof incomingEl.animate === 'function' && document.documentElement.dataset.uiMotion !== '0') {
+    try { incomingEl._kwMobEnterAnim?.cancel?.(); } catch {}
+    const mobAnim = incomingEl.animate(
+     [
+      { opacity: 0.01, transform: 'translate3d(0, 12px, 0) scale(0.99)' },
+      { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+     ],
+     { duration: scaledMs(220), easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'none' }
+    );
+    incomingEl._kwMobEnterAnim = mobAnim;
+    mobAnim.onfinish = () => { if (incomingEl._kwMobEnterAnim === mobAnim) incomingEl._kwMobEnterAnim = null; };
+    mobAnim.oncancel = () => { if (incomingEl._kwMobEnterAnim === mobAnim) incomingEl._kwMobEnterAnim = null; };
+   }
    if (afterSwapLoad) await afterSwapLoad;
    return;
   }
@@ -1500,16 +1580,25 @@ class KnowWeaveApp {
    if (topSearchPh) {
     topSearchPh.textContent = translateUiString('跳转、搜索或执行操作');
    }
+   const setSmartTip = (el, tipTxt) => {
+    if (!el) return;
+    if (el.hasAttribute('data-tip') || el.hasAttribute('data-kw-tip')) {
+     el.setAttribute('data-kw-tip', tipTxt);
+     el.removeAttribute('title');
+    } else {
+     el.title = tipTxt;
+    }
+   };
    const colBtn = document.getElementById('btnCollapseSb');
-   if (colBtn) colBtn.title = t('nav.collapse_tip');
+   setSmartTip(colBtn, t('nav.collapse_tip'));
    const newChatBtn = document.getElementById('btnNewChat');
    if (newChatBtn) {
-    newChatBtn.title = t('nav.new_chat');
+    setSmartTip(newChatBtn, t('nav.new_chat'));
     const sp = newChatBtn.querySelector('span');
     if (sp) sp.textContent = t('nav.new_chat');
    }
    const newModeBtn = document.getElementById('btnNewModeMenu');
-   if (newModeBtn) newModeBtn.title = t('nav.mode_tip');
+   setSmartTip(newModeBtn, t('nav.mode_tip'));
    applyStaticI18n(document);
   };
   this._syncMobileDrawerCopy = syncMobileDrawerCopy;
@@ -1530,31 +1619,41 @@ class KnowWeaveApp {
    const sh = document.getElementById('shell');
    if (!sh) return;
    clearTimeout(this._sbCollapseTimer);
+   clearTimeout(this._sbSettleTimer);
    const willCollapse = !sh.classList.contains('collapsed');
    const animate = document.documentElement.dataset.animSidebar !== '0' && !isReducedMotion();
-   if (willCollapse && animate) {
-    sh.classList.add('is-sb-collapsing');
-    this._sbCollapseTimer = setTimeout(() => {
-     sh.classList.add('collapsed');
-     sh.classList.remove('is-sb-collapsing');
-     try { localStorage.setItem('kw_sb_collapsed_v1', '1'); } catch {}
-     requestAnimationFrame(() => this._syncSidebarNavIndicator());
-    }, scaledMs(110));
-   } else if (!willCollapse && animate) {
-    sh.classList.add('is-sb-collapsing');
-    sh.classList.remove('collapsed');
-    try { localStorage.setItem('kw_sb_collapsed_v1', '0'); } catch {}
-    requestAnimationFrame(() => {
-     requestAnimationFrame(() => {
-      sh.classList.remove('is-sb-collapsing');
-      this._syncSidebarNavIndicator();
-     });
-    });
-   } else {
-    sh.classList.remove('is-sb-collapsing');
+   const colBtn = document.getElementById('btnCollapseSb');
+   sh.classList.remove('is-sb-collapsing', 'is-sb-expanding');
+   if (!animate) {
     const collapsed = sh.classList.toggle('collapsed');
+    colBtn?.setAttribute('aria-expanded', String(!collapsed));
     try { localStorage.setItem('kw_sb_collapsed_v1', collapsed ? '1' : '0'); } catch {}
     requestAnimationFrame(() => this._syncSidebarNavIndicator());
+    return;
+   }
+   if (willCollapse) {
+    // 保持文字在 300ms 列宽平滑收拢期间渐隐滑出，待收拢到位后再置 display:none，零瞬间消失感
+    sh.classList.add('is-sb-collapsing', 'collapsed');
+    colBtn?.setAttribute('aria-expanded', 'false');
+    try { localStorage.setItem('kw_sb_collapsed_v1', '1'); } catch {}
+    requestAnimationFrame(() => this._syncSidebarNavIndicator());
+    this._sbCollapseTimer = setTimeout(() => {
+     sh.classList.remove('is-sb-collapsing');
+     this._syncSidebarNavIndicator();
+    }, scaledMs(300));
+   } else {
+    // 展开列宽同时令文字保持隐藏 45ms，随后顺着展开轨丝滑滑入，连点随时平滑反向
+    sh.classList.add('is-sb-expanding');
+    sh.classList.remove('collapsed');
+    colBtn?.setAttribute('aria-expanded', 'true');
+    try { localStorage.setItem('kw_sb_collapsed_v1', '0'); } catch {}
+    requestAnimationFrame(() => this._syncSidebarNavIndicator());
+    this._sbCollapseTimer = setTimeout(() => {
+     sh.classList.remove('is-sb-expanding');
+    }, scaledMs(45));
+    this._sbSettleTimer = setTimeout(() => {
+     this._syncSidebarNavIndicator();
+    }, scaledMs(315));
    }
   };
 
@@ -1635,7 +1734,7 @@ class KnowWeaveApp {
     sh?.classList.remove('collapsed');
    } else {
     // 跨过 860px 回到桌面视口时立即清理全部移动抽屉与遮罩，防止 #sbBackdrop 残留阻断点击
-    this.closeAllMobileDrawers();
+    this.closeAllMobileDrawers({ immediate: true });
     try {
      sh?.classList.toggle('collapsed', localStorage.getItem('kw_sb_collapsed_v1') === '1');
     } catch {}
@@ -1645,6 +1744,9 @@ class KnowWeaveApp {
    if (nowMob !== lastWasMob) {
     lastWasMob = nowMob;
     this.closeAllMobileDrawers();
+    if (nowMob) {
+     this.chat?.collapseInspectorForNarrowViewport?.();
+    }
     const locAp = this._readLocalPrefsObject()?.appearance || {};
     const curMotif = locAp.canvas_motif || this.shader.motif || 'inversion_grid';
     const nextEffMo = this._resolveEffectiveMotion(locAp, nowMob);
@@ -1721,13 +1823,26 @@ class KnowWeaveApp {
      sub: '不参考也不写入个人记忆、历史记录与知识网',
     },
    ];
-   openPopover(e.currentTarget, modeItems, 'chat', (modeVal) => {
-    if (modeVal === 'incognito') {
-     this.chat.createNewSession('chat', '', '', origin, { incognito: true });
-     return;
+   const splitGroup = e.currentTarget.closest('.new-chat-group');
+   const groupW = splitGroup ? Math.round(splitGroup.getBoundingClientRect().width) : 268;
+   openPopover(
+    e.currentTarget,
+    modeItems,
+    'chat',
+    (modeVal) => {
+     if (modeVal === 'incognito') {
+      this.chat.createNewSession('chat', '', '', origin, { incognito: true });
+      return;
+     }
+     this.chat.createNewSession(modeVal, '', '', origin);
+    },
+    {
+     alignTo: splitGroup || e.currentTarget,
+     matchAnchorWidth: (window.innerWidth || 1280) <= 860,
+     width: Math.max(256, groupW),
+     maxHeight: 520,
     }
-    this.chat.createNewSession(modeVal, '', '', origin);
-   });
+   );
   });
 
   const sInp = document.getElementById('sessionSearch');
@@ -1743,6 +1858,7 @@ class KnowWeaveApp {
   });
 
   document.getElementById('btnRailBrand')?.addEventListener('click', (e) => {
+   if (e.detail > 0) e.currentTarget?.blur?.();
    this.switchView('daily', null, e);
   });
 
@@ -1845,8 +1961,12 @@ class KnowWeaveApp {
     return true;
    }
    if (this.currentView === 'chat' && this.chat?.inspectorOpen && (window.innerWidth || 1280) <= 920) {
-    this.chat.inspectorOpen = false;
-    this.chat.render();
+    if (typeof this.chat.closeInspectorAnimated === 'function') {
+     this.chat.closeInspectorAnimated({ markManual: false });
+    } else {
+     this.chat.inspectorOpen = false;
+     this.chat.render();
+    }
     return true;
    }
    if (this.store?._miniHost?.classList.contains('is-open')) {
@@ -2122,7 +2242,9 @@ class KnowWeaveApp {
     const livePill = triggerEl ? triggerEl.getBoundingClientRect() : null;
     const toW = livePill && livePill.width >= 80 ? Math.round(livePill.width) : pillW;
     const toH = livePill && livePill.height >= 20 ? Math.round(livePill.height) : pillH;
-    const closeDur = scaledMs(160);
+    const toDx = livePill ? Math.round((livePill.left + livePill.width / 2) - (curRect.left + curRect.width / 2)) : 0;
+    const toDy = livePill ? Math.round(livePill.top - curRect.top) : 0;
+    const closeDur = scaledMs(200);
     box.style.width = `${Math.round(curRect.width)}px`;
     box.style.height = `${Math.round(curRect.height)}px`;
     box.animate(
@@ -2130,17 +2252,21 @@ class KnowWeaveApp {
       {
        width: `${Math.round(curRect.width)}px`,
        height: `${Math.round(curRect.height)}px`,
+       borderRadius: '14px',
+       transform: 'translate3d(0, 0, 0)',
        boxShadow: 'var(--shadow-pop)',
       },
       {
        width: `${toW}px`,
        height: `${toH}px`,
+       borderRadius: '999px',
+       transform: `translate3d(${toDx}px, ${toDy}px, 0)`,
        boxShadow: 'var(--shadow-sm)',
       },
      ],
      {
       duration: closeDur,
-      easing: 'cubic-bezier(0.2, 0, 0, 1)',
+      easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
       fill: 'forwards',
      }
     );
@@ -2311,37 +2437,49 @@ class KnowWeaveApp {
 
     draw();
 
-    // 桌面顶栏搜索舱原位舒展动效：从 #kwTopSearchTrigger 精确尺寸对称扩宽并向下展开，零文字拉伸、边框阴影全程锐利
-    if (isAnchored && expressive && paletteBoxEl) {
+    // 桌面顶栏搜索舱原位丝滑拉伸展开：精确对齐 #kwTopSearchTrigger 中心与尺寸，无跳动、无闪烁地扩宽伸展
+    if (isAnchored && expressive && paletteBoxEl && rawRect) {
      const targetRect = paletteBoxEl.getBoundingClientRect();
-     const targetH = Math.max(pillH + 64, Math.round(targetRect.height));
-     const openDur = scaledMs(260);
+     const targetH = Math.max(pillH + 72, Math.round(targetRect.height));
+     const dx = Math.round((rawRect.left + rawRect.width / 2) - (targetRect.left + targetRect.width / 2));
+     const dy = Math.round(rawRect.top - targetRect.top);
+     const openDur = scaledMs(290);
      paletteBoxEl.animate(
       [
        {
         width: `${pillW}px`,
         height: `${pillH}px`,
+        borderRadius: '999px',
+        transform: `translate3d(${dx}px, ${dy}px, 0)`,
         boxShadow: 'var(--shadow-sm)',
        },
        {
         width: `${targetW}px`,
         height: `${targetH}px`,
+        borderRadius: '14px',
+        transform: 'translate3d(0, 0, 0)',
         boxShadow: 'var(--shadow-pop)',
        },
       ],
       {
        duration: openDur,
-       easing: 'cubic-bezier(0.2, 1.01, 0.32, 1)',
+       easing: 'cubic-bezier(0.22, 1.04, 0.36, 1)',
       }
      );
+     if (searchBar) {
+      searchBar.animate(
+       [{ height: `${pillH}px` }, { height: '44px' }],
+       { duration: scaledMs(220), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+      );
+     }
      paletteBodyEl?.animate(
       [
-       { opacity: 0, transform: 'translateY(-6px)' },
+       { opacity: 0, transform: 'translateY(-8px)' },
        { opacity: 1, transform: 'translateY(0)' },
       ],
       {
-       duration: scaledMs(200),
-       delay: scaledMs(40),
+       duration: scaledMs(210),
+       delay: scaledMs(55),
        easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
        fill: 'backwards',
       }

@@ -919,6 +919,7 @@ class UpdateStageIn(BaseModel):
     download_url: str = Field(min_length=8, max_length=2048)
     sha256: str = Field(min_length=64, max_length=64)
     version: str = Field(default="next", max_length=64)
+    size_bytes: int = Field(default=0, ge=0)
 
 
 @router.get("/about")
@@ -964,4 +965,34 @@ async def stage_system_update(body: UpdateStageIn, request: Request):
         download_url=body.download_url,
         expected_sha256=body.sha256,
         version=body.version,
+        size_bytes=body.size_bytes,
     )
+
+
+@router.post("/update/stage/start")
+async def start_stage_system_update(body: UpdateStageIn, request: Request):
+    """Start async streaming download & SHA-256 staging job (loopback-only)."""
+    _require_loopback_diagnostics(request)
+    from .. import updater
+    return await updater.start_stage_update_job(
+        download_url=body.download_url,
+        expected_sha256=body.sha256,
+        version=body.version,
+        size_bytes=body.size_bytes,
+    )
+
+
+@router.get("/update/stage/{job_id}")
+def get_stage_system_update(job_id: str, request: Request):
+    """Poll real-time streaming progress for a staged update job (loopback-only)."""
+    _require_loopback_diagnostics(request)
+    from .. import updater
+    return updater.get_stage_update_job(job_id)
+
+
+@router.post("/update/stage/{job_id}/cancel")
+def cancel_stage_system_update(job_id: str, request: Request):
+    """Cancel an in-flight update download job and remove its partial .tmp file (loopback-only)."""
+    _require_loopback_diagnostics(request)
+    from .. import updater
+    return updater.cancel_stage_update_job(job_id)

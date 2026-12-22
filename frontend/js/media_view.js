@@ -7,12 +7,13 @@
  * - 语音听写优先本机 Web Speech API，回退本地 Whisper 桥接（带课程热词），绝不上传第三方未知服务器；
  * - 费曼口语复述对照原课程/笔记给出三栏反馈：已讲清 / 遗漏要点（一键建复习卡草稿）/ 讲错处（仅启发式追问，不直出答案）。
  */
-import { api, getApiBase, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { api, getApiBase, isDesktopConnected, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { formatApiError, getUiLang } from './i18n.js?v=84';
 import { ICONS } from './icons.js?v=84';
-import { esc, toast, openModal } from './ui.js?v=84';
+import { esc, toast, openModal, enhanceSelects, animateTabStageSwap } from './ui.js?v=84';
 import { renderMarkdown, hydrateInteractiveBlocks } from './markdown.js?v=84';
 import { getSyncedBundle } from './sync_manager.js?v=84';
+import { hasConfiguredDirectModel, completeDirectJsonTurn } from './mobile_direct_llm.js?v=84';
 
 function fmtTs(sec) {
   const s = Math.max(0, Math.floor(Number(sec || 0)));
@@ -617,40 +618,7 @@ export class MediaController {
   }
 
   _renderCapabilitiesStrip() {
-    const c = this.caps;
-    if (!c) return '';
-    const chips = [
-      `<span class="media-cap-chip ${c.range_streaming ? 'is-ready' : ''}">Range 206 流式播放：${c.range_streaming ? '就绪' : '需电脑端'}</span>`,
-      `<span class="media-cap-chip ${c.public_subtitle_extract ? 'is-ready' : ''}">公开字幕提取：${c.airgapped_offline ? '纯断网已暂停' : c.public_subtitle_extract ? '就绪' : '需电脑端'}</span>`,
-      `<span class="media-cap-chip is-ready">分屏听写伴学：就绪</span>`,
-      `<span class="media-cap-chip">系统 ffmpeg：${c.ffmpeg ? '已检测到' : '未安装'}</span>`,
-      `<span class="media-cap-chip ${c.whisper ? 'is-ready' : ''}">Whisper CLI：${c.whisper ? '已检测到' : '未安装'}</span>`,
-      `<span class="media-cap-chip">合规声明：零盗源与零破解爬虫</span>`,
-    ];
-    const capTip =
-      getUiLang() === 'en'
-        ? [
-            'Local HTTP Range streaming, subtitle timeline jump, split-screen live dictation, and timestamped AI tutoring are ready.',
-            c.airgapped_offline
-              ? 'Air-gapped offline mode is active; public course URL caption extraction is paused.'
-              : 'Public login-free course links support compliant timeline subtitle extraction.',
-            c.whisper
-              ? 'Local whisper CLI detected.'
-              : 'Whisper CLI not detected (use browser live dictation or manual timestamp notes).',
-            c.ffmpeg ? 'Local ffmpeg detected.' : 'ffmpeg not detected.',
-            'Compliant by design: zero login bypass, paywall bypass, or anti-hotlink video scraping.',
-          ].join(' ')
-        : c.note || '';
-    const summaryHint = c.range_streaming
-      ? '本地音视频与实时听写已就绪'
-      : '连接电脑端可启用完整本地影音处理';
-    return `<details class="media-cap-fold ${c.range_streaming ? 'is-ready-quiet' : ''}" id="mediaCapStrip" title="${esc(capTip)}">
-      <summary>
-        <span class="media-cap-dot-row"><span class="kw-inline-dot ${c.range_streaming ? 'is-ok' : 'is-warn'}" aria-hidden="true"></span><span>${c.range_streaming ? '影音环境就绪' : '影音环境说明'}</span></span>
-        <span class="tiny">${summaryHint}</span>
-      </summary>
-      <div class="media-cap-strip">${chips.join('')}</div>
-    </details>`;
+    return '';
   }
 
   _buildRightPanelHTML(L, desktopUnavailable) {
@@ -681,11 +649,11 @@ export class MediaController {
                         (seg) => `<div class="media-seg-row ${Math.abs(Number(seg.start || 0) - this.activeSec) <= 1.5 ? 'is-active-cue' : ''}" data-jump-sec="${Number(seg.start || 0)}">
                           <span class="media-ts-chip mono">${esc(seg.ts || fmtTs(seg.start))}</span>
                           <span style="font-size:13px;line-height:1.55;flex:1">${esc(seg.text || '')}</span>
-                          <button type="button" class="btn sm ghost media-cue-stuck-btn" data-stuck-sec="${Number(seg.start || 0)}" ${this._desktopBtnAttrs(desktopUnavailable, `围绕 ${seg.ts || fmtTs(seg.start)} 前后讲稿发起卡点提问`)}>卡点</button>
+                          <button type="button" class="btn sm ghost media-cue-stuck-btn" data-stuck-sec="${Number(seg.start || 0)}" data-stuck-text="${esc(String(seg.text || '').slice(0, 48))}" ${this._desktopBtnAttrs(desktopUnavailable && !hasConfiguredDirectModel(), `将 ${seg.ts || fmtTs(seg.start)} 填入卡点提问框`)}>卡点</button>
                         </div>`
                       )
                       .join('')
-                  : `<div class="tiny" style="padding:18px;text-align:center">暂无字幕；可点击右上“+ 补传字幕”、使用“自动生成字幕”（需本机 Whisper），或打开“分屏伴学与听写”实时记录带时间戳讲稿。</div>`
+                  : `<div class="tiny" style="padding:18px;text-align:center">暂无字幕，可点击右上角补传字幕或开启实时听写。</div>`
               }
             </div>`
           : this.panelTab === 'notes'
@@ -701,28 +669,38 @@ export class MediaController {
               }
             </div>`
           : `<div style="display:grid;gap:10px">
-              <div class="tiny">当前锚点 <span class="media-ts-chip mono">[${esc(fmtTs(this.activeSec))}]</span>：直接点“卡点精讲”或补充你的卡壳问题，自动携带前后讲稿与附近板书截帧（问答自动持久化保存）。</div>
+              <div class="tiny">当前时间点 <span class="media-ts-chip mono">[${esc(fmtTs(this.activeSec))}]</span></div>
               <div class="media-qa-input-row">
-                <input class="input" id="mediaQaInp" placeholder="补充你的卡点疑惑（留空直接点卡点精讲也可）…" style="flex:1;min-width:160px">
-                <button type="button" class="btn sm voice-btn" id="btnMediaQaVoice" title="语音提问">语音</button>
-                <button type="button" class="btn sm accent" id="btnMediaQaSend" ${this._desktopBtnAttrs(desktopUnavailable)}>卡点精讲</button>
+                <input class="input" id="mediaQaInp" value="${esc(this._qaDraftText || '')}" placeholder="写下卡壳的地方，或点字幕右侧「卡点」填入时间戳…" style="flex:1;min-width:160px" ${this._qaGenerating ? 'disabled' : ''}>
+                <button type="button" class="btn sm voice-btn" id="btnMediaQaVoice" title="语音提问" ${this._qaGenerating ? 'disabled' : ''}>语音</button>
+                <button type="button" class="btn sm accent" id="btnMediaQaSend" ${this._qaGenerating ? 'disabled' : this._desktopBtnAttrs(desktopUnavailable && !hasConfiguredDirectModel())}>${this._qaGenerating ? '精讲中…' : '卡点精讲'}</button>
               </div>
               <div id="mediaQaList" data-edge-fade="y" style="display:grid;gap:8px;max-height:460px;overflow:auto">
+                ${
+                  this._qaGenerating
+                    ? `<div class="card media-qa-card" style="padding:10px 12px;background:var(--bg-subtle);border-color:var(--accent)">
+                        <div class="tiny" style="color:var(--accent);font-weight:600">正在结合 [${esc(fmtTs(this.activeSec))}] 前后讲稿生成卡点精讲…</div>
+                      </div>`
+                    : ''
+                }
                 ${this.qaHistory
                   .map(
-                    (qa) => `<div class="card media-qa-card" style="padding:10px 12px;background:var(--bg-subtle)">
+                    (qa) => {
+                      const cleanMeta = String(qa.meta || '').replace(/\s*·?\s*模板\s*T\d+\b/gi, '').trim();
+                      return `<div class="card media-qa-card" style="padding:10px 12px;background:var(--bg-subtle)">
                       <div class="row-between" style="gap:6px;margin-bottom:6px;flex-wrap:wrap">
                         <div style="font-size:13px;font-weight:600">问：${esc(qa.q)}</div>
                         ${
-                          qa.meta
-                            ? `<span class="tiny mono media-qa-meta">${esc(qa.meta)}</span>`
+                          cleanMeta
+                            ? `<span class="tiny mono media-qa-meta">${esc(cleanMeta)}</span>`
                             : ''
                         }
                       </div>
                       <div class="prose" data-linkify-ts="1" style="font-size:13px">${renderMarkdown(qa.a || '')}</div>
-                    </div>`
+                    </div>`;
+                    }
                   )
-                  .join('') || `<div class="tiny" style="padding:12px">在任意播放进度点击“卡点提问”、每条字幕右侧的“卡点”，或课件截帧上的“AI 看图精讲”，即可获得针对性拆解并持久保存。</div>`}
+                  .join('') || (this._qaGenerating ? '' : `<div class="tiny" style="padding:12px">点击播放器“卡点提问”或字幕右侧“卡点”，即可围绕当前片段精讲。</div>`)}
               </div>
             </div>`
       }
@@ -736,7 +714,7 @@ export class MediaController {
     });
   }
 
-  _renderRightPanel() {
+  _renderRightPanel(tabDir = 0) {
     const L = this.activeLesson;
     const workCol = this.root?.querySelector('#mediaWorkCol');
     if (!L || !workCol) {
@@ -744,17 +722,26 @@ export class MediaController {
       return;
     }
     workCol.innerHTML = this._buildRightPanelHTML(L, this.isDesktopProcessingUnavailable());
+    enhanceSelects(workCol);
     hydrateInteractiveBlocks(workCol, { onOpenNote: (t) => this.app.openNoteByTitle(t) });
     this._linkifyMountedTimestamps(workCol);
     this._bindRightPanelEvents(workCol, L);
+    if (tabDir) {
+      const pane = workCol.querySelector('.media-work-head')?.nextElementSibling;
+      if (pane) animateTabStageSwap(pane, tabDir);
+    }
   }
 
   _bindRightPanelEvents(scopeEl, L) {
+    const MEDIA_TAB_ORDER = ['transcript', 'notes', 'qa'];
     scopeEl.querySelector('#mediaWorkTabSeg')?.addEventListener('click', (e) => {
       const b = e.target.closest('[data-mtab]');
-      if (!b) return;
+      if (!b || b.dataset.mtab === this.panelTab) return;
+      const prevIdx = MEDIA_TAB_ORDER.indexOf(this.panelTab);
+      const nextIdx = MEDIA_TAB_ORDER.indexOf(b.dataset.mtab);
+      const dir = prevIdx >= 0 && nextIdx >= 0 ? (nextIdx > prevIdx ? 1 : -1) : 1;
       this.panelTab = b.dataset.mtab;
-      this._renderRightPanel();
+      this._renderRightPanel(dir);
     });
     scopeEl.querySelectorAll('[data-jump-sec]').forEach((el) => {
       el.addEventListener('click', (e) => {
@@ -765,7 +752,26 @@ export class MediaController {
     scopeEl.querySelectorAll('[data-stuck-sec]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        this._runStuckPointAsk({ sec: Number(btn.dataset.stuckSec || 0), stuckPoint: true });
+        const targetSec = Math.max(0, Number(btn.dataset.stuckSec || 0));
+        const cueText = String(btn.dataset.stuckText || '').trim();
+        this._seekPlayer(targetSec);
+        this._updateActiveTimestampUI(targetSec);
+        const tsLbl = fmtTs(targetSec);
+        this._qaDraftText = cueText
+          ? `围绕 [${tsLbl}]「${cueText.slice(0, 26)}${cueText.length > 26 ? '…' : ''}」，这里没太听懂：`
+          : `围绕 [${tsLbl}] 这段讲稿，请帮我讲清关键推导和易错点：`;
+        this.panelTab = 'qa';
+        this._renderRightPanel(1);
+        requestAnimationFrame(() => {
+          const inp = this.root?.querySelector('#mediaQaInp');
+          if (inp) {
+            inp.focus();
+            const len = inp.value.length;
+            try {
+              inp.setSelectionRange(len, len);
+            } catch {}
+          }
+        });
       });
     });
 
@@ -792,10 +798,15 @@ export class MediaController {
     });
 
     const sendQa = async () => {
+      if (this._qaGenerating) return;
       const q = (qaInp?.value || '').trim();
+      this._qaDraftText = '';
       if (qaInp) qaInp.value = '';
       await this._runStuckPointAsk({ sec: null, question: q, stuckPoint: true });
     };
+    qaInp?.addEventListener('input', () => {
+      this._qaDraftText = qaInp.value || '';
+    });
     scopeEl.querySelector('#btnMediaQaSend')?.addEventListener('click', sendQa);
     qaInp?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -834,7 +845,7 @@ export class MediaController {
           }
         </div>
         <div class="kw-page-topbar-right">
-          <button type="button" class="btn sm" id="btnMediaImportModal" ${this._desktopBtnAttrs(desktopUnavailable)}>${ICONS.plus}<span>${isMob ? (desktopUnavailable ? '配对导入' : '导入') : '导入音视频 / 链接'}</span></button>
+          <button type="button" class="btn sm ${L ? '' : 'primary'}" id="btnMediaImportModal" ${this._desktopBtnAttrs(desktopUnavailable)}>${ICONS.plus}<span>${isMob ? (desktopUnavailable ? '配对' : '导入') : '导入课程'}</span></button>
         </div>
       </div>
       ${
@@ -865,18 +876,25 @@ export class MediaController {
           ${this._renderCapabilitiesStrip()}
           ${
             !L
-              ? `<div class="card media-empty-drop" style="padding:36px 18px;text-align:center;display:grid;gap:12px;justify-items:center">
-                  <b style="font-size:15.5px">尚未导入网课视频或音频</b>
-                  <div class="tiny" style="max-width:520px;line-height:1.65">
-                    ${
-                      isMob
-                        ? '点击下方按钮选择本地 <code class="mono">.mp4 / .webm / .mp3 / .wav</code> 音视频或 <code class="mono">.srt / .vtt</code> 字幕，也可以粘贴公开网课链接提取时间轴讲稿。'
-                        : '支持将本地 <code class="mono">.mp4 / .webm / .mp3 / .wav</code> 拖入此区域进行 HTTP Range 断点流式播放，或导入 <code class="mono">.srt / .vtt</code> 字幕；粘贴公开网课链接可合规提取时间轴字幕，受保护商业网课支持内置分屏浏览配合本地实时听写。'
-                    }
+              ? `<div class="card media-empty-drop kw-media-empty-card">
+                  <h2 class="kw-media-empty-title">边看网课，边记笔记与提问</h2>
+                  <div class="kw-media-flow-steps">
+                    <div class="kw-media-step">
+                      <span class="kw-media-step-num mono">01</span>
+                      <div class="kw-media-step-txt"><b>导入课程</b><span class="tiny">本地音视频、字幕或网课链接</span></div>
+                    </div>
+                    <div class="kw-media-step">
+                      <span class="kw-media-step-num mono">02</span>
+                      <div class="kw-media-step-txt"><b>边看边记</b><span class="tiny">点击字幕跳秒，随手记时间戳笔记</span></div>
+                    </div>
+                    <div class="kw-media-step">
+                      <span class="kw-media-step-num mono">03</span>
+                      <div class="kw-media-step-txt"><b>卡点伴学</b><span class="tiny">随时针对当前片段提问或口语复述</span></div>
+                    </div>
                   </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
-                    <button type="button" class="btn primary" id="btnMediaEmptyImport" ${this._desktopBtnAttrs(desktopUnavailable)}>+ 导入第一堂网课</button>
-                    <button type="button" class="btn" id="btnMediaTrySample" ${this._desktopBtnAttrs(desktopUnavailable)}>载入示例微课</button>
+                  <div class="kw-media-empty-acts">
+                    <button type="button" class="btn primary" id="btnMediaEmptyImport" ${this._desktopBtnAttrs(desktopUnavailable)}>+ 导入第一堂课</button>
+                    <button type="button" class="btn" id="btnMediaTrySample" ${this._desktopBtnAttrs(desktopUnavailable)}>体验示例课</button>
                   </div>
                 </div>`
               : `<div class="media-layout">
@@ -1003,7 +1021,7 @@ export class MediaController {
                           : '本机未检测到 Whisper CLI（安装 whisper 后即可一键生成时间轴字幕）';
                         return `<div class="media-action-stack">
                           <button type="button" class="btn primary" id="btnStuckPointAsk" ${this._desktopBtnAttrs(desktopUnavailable)}>卡点提问 [<span id="mediaActiveTsLbl" class="mono">${esc(fmtTs(this.activeSec))}</span>]</button>
-                          <div class="media-action-grid ${isThreeCols ? 'is-cols-3' : 'is-cols-2'}">
+                          <div class="media-action-grid is-cols-3">
                             <button type="button" class="btn sm" id="btnPressNNote" ${this._desktopBtnAttrs(desktopUnavailable, isMob ? '记下当前时间点笔记' : '快捷键 N：插入当前时间戳笔记')}>${isMob ? '记时间点' : '时间戳笔记 (N)'}</button>
                             <button type="button" class="btn sm ${this.splitCompanionOpen ? 'on' : ''}" id="btnToggleSplitCompanion">${this.splitCompanionOpen ? '收起分屏伴学' : '分屏伴学 / 听写'}</button>
                             <button type="button" class="btn sm" id="btnLessonFeynman">费曼口语复述</button>
@@ -1084,6 +1102,7 @@ export class MediaController {
 
     hydrateInteractiveBlocks(this.root, { onOpenNote: (t) => this.app.openNoteByTitle(t) });
     this._linkifyMountedTimestamps(this.root);
+    enhanceSelects(this.root);
     if (prevScrollTop > 0) {
       const nextScroller = this.root.querySelector('.scroll-page');
       if (nextScroller) nextScroller.scrollTop = prevScrollTop;
@@ -1095,7 +1114,9 @@ export class MediaController {
 
   async _runStuckPointAsk({ sec = null, question = '', stuckPoint = true, slideId = '' } = {}) {
     const L = this.activeLesson;
-    if (!L || !this._requireDesktopPaired()) return;
+    if (!L) return;
+    const useDirectMobile = !isDesktopConnected() && hasConfiguredDirectModel();
+    if (!useDirectMobile && !this._requireDesktopPaired()) return;
     const player = this.root?.querySelector('#mediaPlayerEl');
     const targetSec = sec !== null ? Math.max(0, Number(sec) || 0) : (player ? Number(player.currentTime || this.activeSec || 0) : Number(this.activeSec || 0));
     this._updateActiveTimestampUI(targetSec);
@@ -1103,28 +1124,47 @@ export class MediaController {
 
     const cleanQ = String(question || '').trim();
     const displayQ = cleanQ || `我在 [${fmtTs(targetSec)}] 这里卡住了，请结合前后讲稿讲透`;
+    this._qaGenerating = true;
+    this.panelTab = 'qa';
+    this._renderRightPanel();
     try {
-      const res = await api.post(`/api/media/lessons/${encodeURIComponent(L.id)}/ask`, {
-        question: cleanQ,
-        current_sec: targetSec,
-        stuck_point: Boolean(stuckPoint),
-        window_sec: 45,
-        slide_id: String(slideId || ''),
-        include_slide_images: true,
-      });
-      if (Array.isArray(res.qa_history)) {
-        this.qaHistory = res.qa_history;
-        L.qa_history = res.qa_history;
+      if (useDirectMobile) {
+        const segs = (L.transcript || []).filter((s) => Math.abs(Number(s.start || 0) - targetSec) <= 45);
+        const contextTxt = segs.map((s) => `[${s.ts || fmtTs(s.start)}] ${s.text || ''}`).join('\n') || String(L.notes_markdown || '').slice(0, 1500);
+        const { json, text } = await completeDirectJsonTurn({
+          systemPrompt: '你是知络网课伴学导师。请结合课程标题和锚点前后的字幕片段，用清晰直白、循序渐进的 Markdown 讲透学习者卡壳之处，并点出最易错的边界。严格返回 JSON：{"answer":"Markdown 精讲正文"}。',
+          userPrompt: `课程：《${L.title}》\n锚点时间：[${fmtTs(targetSec)}]\n学习者提问：${displayQ}\n\n前后字幕片段：\n${contextTxt.slice(0, 3200)}`,
+          maxTokens: 2000,
+        });
+        const ansMd = String(json?.answer || text || '').trim() || '请稍后重试卡点精讲。';
+        const meta = `锚点 [${fmtTs(targetSec)}] · 携带前后 ${segs.length} 段`;
+        this.qaHistory.unshift({ q: displayQ, a: ansMd, meta });
+        L.qa_history = this.qaHistory;
       } else {
-        const winSegs = res.context_window?.segments?.length || 0;
-        const visTxt = res.used_vision_slides ? ` · 识图 ${res.used_vision_slides} 帧` : '';
-        const meta = `锚点 [${res.anchor_ts || fmtTs(targetSec)}] · 携带前后 ${winSegs} 段${visTxt} · 模板 ${res.template_id || 'T1'}`;
-        this.qaHistory.unshift({ q: displayQ, a: res.answer || '', meta });
+        const res = await api.post(`/api/media/lessons/${encodeURIComponent(L.id)}/ask`, {
+          question: cleanQ,
+          current_sec: targetSec,
+          stuck_point: Boolean(stuckPoint),
+          window_sec: 45,
+          slide_id: String(slideId || ''),
+          include_slide_images: true,
+        });
+        if (Array.isArray(res.qa_history)) {
+          this.qaHistory = res.qa_history;
+          L.qa_history = res.qa_history;
+        } else {
+          const winSegs = res.context_window?.segments?.length || 0;
+          const visTxt = res.used_vision_slides ? ` · 识图 ${res.used_vision_slides} 帧` : '';
+          const meta = `锚点 [${res.anchor_ts || fmtTs(targetSec)}] · 携带前后 ${winSegs} 段${visTxt}`;
+          this.qaHistory.unshift({ q: displayQ, a: res.answer || '', meta });
+        }
       }
-      this.panelTab = 'qa';
-      this._renderRightPanel();
     } catch (e) {
       toast(e.message || '卡点提问失败', '✕');
+    } finally {
+      this._qaGenerating = false;
+      this.panelTab = 'qa';
+      this._renderRightPanel();
     }
   }
 
@@ -1145,7 +1185,7 @@ export class MediaController {
             <textarea class="textarea mono" id="subAttachText" rows="5" placeholder="[00:00] 讲稿内容…&#10;[00:45] 下一段讲解…"></textarea>
           </div>
           <label class="tiny" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
-            <input type="checkbox" id="subAttachMerge">
+            <input type="checkbox" id="subAttachMerge" checked>
             <span>合并到现有字幕时间轴（不勾选则覆盖原字幕）</span>
           </label>
         </div>
@@ -1270,75 +1310,90 @@ export class MediaController {
   }
 
   openImportModal(prefillFiles = null) {
-    const isMob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
     const desktopUnavailable = this.isDesktopProcessingUnavailable();
     openModal({
-      title: isMob ? '导入音视频或网络课程' : '导入本地音视频 / 网络课程（合规双模）',
-      width: 580,
+      title: '导入课程',
+      width: 540,
+      backdropClass: 'is-mob-dialog-backdrop',
+      boxClass: 'is-mob-dialog',
       bodyHTML: `
-        <div style="display:grid;gap:12px">
+        <div style="display:grid;gap:14px">
           <div class="kw-underline-tabs" id="mediaImportModeTabs" style="border-bottom:1px solid var(--line)">
-            <button type="button" class="kw-utab on" data-imode="local">本地音视频与字幕</button>
-            <button type="button" class="kw-utab" data-imode="url">网络课程链接（合规双模）</button>
+            <button type="button" class="kw-utab on" data-imode="local">本地音视频</button>
+            <button type="button" class="kw-utab" data-imode="url">网课链接</button>
           </div>
 
-          <div id="mediaImportLocalPane" class="kw-u-grid" style="gap:10px">
-            <div class="tiny">${
-              isMob
-                ? '可选手机里的 <code class="mono">.mp4/.webm/.mp3/.m4a/.wav</code> 音视频和 <code class="mono">.srt/.vtt</code> 字幕，或直接粘贴带 <code class="mono">[00:30]</code> 时间点的讲稿文字（需配对同一网络电脑处理）。'
-                : '选择或拖放本地 <code class="mono">.mp4/.webm/.mp3/.m4a/.wav</code> 音视频与 <code class="mono">.srt/.vtt</code> 字幕，支持 HTTP Range 206 流畅拖动播放与字幕时间轴跳秒。'
-            }</div>
+          <div id="mediaImportLocalPane" class="kw-u-grid" style="gap:12px">
             <div>
-              <div class="tiny" style="margin-bottom:4px">课程标题</div>
-              <input class="input" id="miTitle" placeholder="例如：STM32 定时器与 PWM 原理精讲">
+              <div class="tiny" style="margin-bottom:5px;color:var(--ink-2)">课程名称</div>
+              <input class="input" id="miTitle" placeholder="例如：STM32 定时器与 PWM">
             </div>
-            <div class="grid-2" style="gap:10px">
-              <div>
-                <div class="tiny" style="margin-bottom:4px">本地视频 / 音频文件（选填）</div>
-                <input type="file" class="input" id="miMediaFile" accept=".mp4,.webm,.mp3,.m4a,.wav,.ogg,.mov">
-              </div>
-              <div>
-                <div class="tiny" style="margin-bottom:4px">字幕文件 .srt / .vtt（选填）</div>
-                <input type="file" class="input" id="miSubFile" accept=".srt,.vtt,.txt">
-              </div>
+            <div class="kw-file-drop-grid">
+              <label class="kw-file-drop" for="miMediaFile" id="miMediaDropLbl">
+                <input type="file" class="kw-sr-file" id="miMediaFile" accept=".mp4,.webm,.mp3,.m4a,.wav,.ogg,.mov">
+                <span class="kw-file-drop-ico" aria-hidden="true">${ICONS.navMedia}</span>
+                <span class="kw-file-drop-title" id="miMediaFileName">选择视频或音频</span>
+                <span class="kw-file-drop-sub">MP4 / MP3 / WAV · 选填</span>
+              </label>
+              <label class="kw-file-drop" for="miSubFile" id="miSubDropLbl">
+                <input type="file" class="kw-sr-file" id="miSubFile" accept=".srt,.vtt,.txt">
+                <span class="kw-file-drop-ico" aria-hidden="true">${ICONS.navNotes}</span>
+                <span class="kw-file-drop-title" id="miSubFileName">选择字幕文件</span>
+                <span class="kw-file-drop-sub">SRT / VTT · 选填</span>
+              </label>
             </div>
             <div>
-              <div class="tiny" style="margin-bottom:4px">或直接粘贴带时间戳讲稿（如 [00:15] 讲义内容）</div>
-              <textarea class="textarea mono" id="miTranscript" rows="4" placeholder="[00:00] 本节先回顾时钟树与预分频器概念&#10;[01:20] 当 ARR 设为 999、PSC 设为 71 时 PWM 频率为 1kHz"></textarea>
+              <div class="tiny" style="margin-bottom:5px;color:var(--ink-2)">粘贴带时间讲稿（选填）</div>
+              <textarea class="textarea mono" id="miTranscript" rows="3" placeholder="[00:15] 本节核心结论…&#10;[01:20] 关键公式与例题…"></textarea>
             </div>
           </div>
 
-          <div id="mediaImportUrlPane" class="kw-u-grid hidden" style="gap:10px">
-            <div class="tiny" style="line-height:1.6">
-              <b>合规双模说明：</b>公开免登录且带字幕的课程链接，经安全网关合规提取时间轴字幕；遇到需登录、付费或加密防盗的商业网课，严禁破解或盗取视频源，将自动进入<b>内置分屏浏览原网页 + 本地实时听写/速记</b>伴学模式。
+          <div id="mediaImportUrlPane" class="kw-u-grid hidden" style="gap:12px">
+            <div>
+              <div class="tiny" style="margin-bottom:5px;color:var(--ink-2)">课程链接</div>
+              <input class="input" id="miCourseUrl" placeholder="粘贴公开课或网课网址 https://...">
             </div>
             <div>
-              <div class="tiny" style="margin-bottom:4px">课程网页或公开字幕链接</div>
-              <input class="input" id="miCourseUrl" placeholder="https://...">
+              <div class="tiny" style="margin-bottom:5px;color:var(--ink-2)">课程名称（选填）</div>
+              <input class="input" id="miCourseUrlTitle" placeholder="留空将自动识别网页标题">
             </div>
             <div>
-              <div class="tiny" style="margin-bottom:4px">课程标题（留空则自动读取网页标题）</div>
-              <input class="input" id="miCourseUrlTitle" placeholder="例如：MIT 18.06 线性代数公开课">
-            </div>
-            <div>
-              <div class="tiny" style="margin-bottom:4px">处理方式</div>
+              <div class="tiny" style="margin-bottom:5px;color:var(--ink-2)">伴学模式</div>
               <select class="input" id="miCourseUrlMode">
-                <option value="auto">自动：公开页提取字幕，受保护商业页切入分屏伴学</option>
-                <option value="split_companion">直接开启分屏伴学 + 实时听写（不联网抓取页面）</option>
+                <option value="auto">自动识别（公开课提字幕，站内课分屏伴学）</option>
+                <option value="split_companion">分屏伴学 + 实时听写</option>
               </select>
             </div>
           </div>
         </div>
       `,
       footHTML: `
-        <button type="button" class="btn primary" id="btnDoMediaUpload" data-desktop-required="1" ${desktopUnavailable ? 'disabled aria-disabled="true"' : ''}>导入本地课程 →</button>
-        <button type="button" class="btn primary hidden" id="btnDoMediaUrlImport" data-desktop-required="1" ${desktopUnavailable ? 'disabled aria-disabled="true"' : ''}>合规导入网络课程 →</button>
+        <button type="button" class="btn primary" id="btnDoMediaUpload" data-desktop-required="1" ${desktopUnavailable ? 'disabled aria-disabled="true"' : ''}>开始导入 →</button>
+        <button type="button" class="btn primary hidden" id="btnDoMediaUrlImport" data-desktop-required="1" ${desktopUnavailable ? 'disabled aria-disabled="true"' : ''}>导入链接 →</button>
       `,
       onMount: (mRoot, close) => {
+        enhanceSelects(mRoot);
         const localPane = mRoot.querySelector('#mediaImportLocalPane');
         const urlPane = mRoot.querySelector('#mediaImportUrlPane');
         const btnLocal = mRoot.querySelector('#btnDoMediaUpload');
         const btnUrl = mRoot.querySelector('#btnDoMediaUrlImport');
+        const mfInp = mRoot.querySelector('#miMediaFile');
+        const sfInp = mRoot.querySelector('#miSubFile');
+        const mfLbl = mRoot.querySelector('#miMediaDropLbl');
+        const sfLbl = mRoot.querySelector('#miSubDropLbl');
+        const mfName = mRoot.querySelector('#miMediaFileName');
+        const sfName = mRoot.querySelector('#miSubFileName');
+
+        const syncFileLabels = () => {
+          const mf = mfInp?.files?.[0];
+          if (mfName) mfName.textContent = mf ? mf.name : '选择视频或音频';
+          mfLbl?.classList.toggle('is-filled', Boolean(mf));
+          const sf = sfInp?.files?.[0];
+          if (sfName) sfName.textContent = sf ? sf.name : '选择字幕文件';
+          sfLbl?.classList.toggle('is-filled', Boolean(sf));
+        };
+        mfInp?.addEventListener('change', syncFileLabels);
+        sfInp?.addEventListener('change', syncFileLabels);
 
         mRoot.querySelector('#mediaImportModeTabs')?.addEventListener('click', (ev) => {
           const tab = ev.target.closest('[data-imode]');
@@ -1360,10 +1415,9 @@ export class MediaController {
               if (/\.(srt|vtt|txt)$/.test(low)) subDt.items.add(f);
               else if (/\.(mp4|webm|mp3|m4a|wav|ogg|mov)$/.test(low)) mediaDt.items.add(f);
             }
-            const mfInp = mRoot.querySelector('#miMediaFile');
-            const sfInp = mRoot.querySelector('#miSubFile');
             if (mfInp && mediaDt.files.length) mfInp.files = mediaDt.files;
             if (sfInp && subDt.files.length) sfInp.files = subDt.files;
+            syncFileLabels();
           } catch {}
         }
 
@@ -1375,8 +1429,8 @@ export class MediaController {
             const fd = new FormData();
             fd.append('title', mRoot.querySelector('#miTitle')?.value?.trim() || '');
             fd.append('transcript_text', mRoot.querySelector('#miTranscript')?.value?.trim() || '');
-            const mf = mRoot.querySelector('#miMediaFile')?.files?.[0];
-            const sf = mRoot.querySelector('#miSubFile')?.files?.[0];
+            const mf = mfInp?.files?.[0];
+            const sf = sfInp?.files?.[0];
             if (mf) fd.append('media_file', mf);
             if (sf) fd.append('subtitle_file', sf);
             const base = getApiBase() || '';
@@ -1393,7 +1447,7 @@ export class MediaController {
           } catch (err) {
             toast(err.message || '导入失败', '✕');
             btn.disabled = false;
-            btn.textContent = '导入本地课程 →';
+            btn.textContent = '开始导入 →';
           }
         };
 
@@ -1401,11 +1455,11 @@ export class MediaController {
           const btn = ev.currentTarget;
           const url = mRoot.querySelector('#miCourseUrl')?.value?.trim() || '';
           if (!url) {
-            toast('请先填写课程网页或公开字幕链接', '△');
+            toast('请先填写课程链接', '△');
             return;
           }
           btn.disabled = true;
-          btn.textContent = '合规解析中…';
+          btn.textContent = '解析中…';
           try {
             const data = await api.post('/api/media/import-url', {
               url,
@@ -1421,7 +1475,7 @@ export class MediaController {
           } catch (err) {
             toast(err.message || '链接导入失败', '✕', 4200);
             btn.disabled = false;
-            btn.textContent = '合规导入网络课程 →';
+            btn.textContent = '导入链接 →';
           }
         };
       },

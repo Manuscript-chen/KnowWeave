@@ -1,8 +1,10 @@
 /* WASM + Web Worker 知识网可视化：三级真实拓扑（学科 → 分支 Tag → 具体笔记）/ Obsidian 专业图谱工作台 / 掌握度光环 / 最短学习路径 */
-import { api, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { api, isDesktopConnected, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { hasConfiguredDirectModel, completeDirectJsonTurn } from './mobile_direct_llm.js?v=84';
 import { hydrateSyncedBundleToMemory } from './sync_manager.js?v=84';
 import { translateUiString } from './i18n.js?v=84';
-import { esc, toast, openModal, openPopover, syncRangeTrack, renderLoadingInlineHTML, CHEV_SVG } from './ui.js?v=84';
+import { esc, toast, openModal, openPopover, syncRangeTrack, renderLoadingInlineHTML, attachFluidSegSlider, CHEV_SVG } from './ui.js?v=84';
+import { isReducedMotion, scaledMs } from './motion.js?v=84';
 import { openGoalPlannerModal } from './onboarding_goals.js?v=84';
 import { renderMarkdown, renderInlineMath } from './markdown.js?v=84';
 import { ICONS } from './icons.js?v=84';
@@ -268,12 +270,13 @@ export class GraphController {
        <span class="kw-graph-mob-search-ico">${ICONS.search}</span>
        <input class="input" id="gQuickSearchInpMob" value="${esc(this.searchQuery || '')}" placeholder="搜知识点、#标签…" aria-label="搜索知识网" autocomplete="off">
       </div>
+      <button type="button" class="icon-btn kw-mob-circle-btn" id="btnGraphMobTimelapse" title="知识生长回放" aria-label="知识生长回放"><svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"><polygon points="6.5,4.8 15.8,10 6.5,15.2"/></svg></button>
       <button type="button" class="icon-btn kw-mob-circle-btn ${this.displayPanelOpen ? 'on' : ''}" id="btnGraphMobFilter" title="筛选与视图设置" aria-label="筛选与视图设置">${ICONS.filter}</button>
       <button type="button" class="icon-btn kw-mob-circle-btn ${this.viewMode === 'list' ? 'on' : ''}" id="btnGraphMobListToggle" title="${this.viewMode === 'list' ? '切回图谱画布' : '切换为三级列表'}" aria-label="切换画布与列表">${this.viewMode === 'list' ? ICONS.navGraph : ICONS.sidebarToggle}</button>
      </div>
      <div class="graph-hud-primary hide-on-mobile">
       <b class="graph-hud-title" style="display:inline-flex;align-items:center;gap:7px"><span style="color:var(--accent);display:inline-flex">${ICONS.navGraph}</span><span>知识网</span></b>
-      <span class="tiny mono kw-num" id="graphNodeCountLbl"></span>
+      <span class="hidden" id="graphNodeCountLbl" aria-hidden="true"></span>
       <div class="seg kw-graph-persp-seg" id="gPerspectiveSeg" role="tablist" aria-label="知识网视角切换">
        <button type="button" role="tab" aria-selected="${this.graphPerspective === 'concepts' ? 'true' : 'false'}" data-persp="concepts" class="${this.graphPerspective === 'concepts' ? 'on' : ''}" title="仅展示学习概念与前置/关联边，不含孤立笔记叶节点">学习概念网</button>
        <button type="button" role="tab" aria-selected="${this.graphPerspective === 'notes' ? 'true' : 'false'}" data-persp="notes" class="${this.graphPerspective === 'notes' ? 'on' : ''}" title="仅看自己写的笔记、[[双链]] 与同 #Tag 关联">笔记双链网</button>
@@ -288,10 +291,13 @@ export class GraphController {
        <span class="pill-lbl" id="btnGraphSubjectFilterLbl">${esc(this.subjectFilter ? cleanGraphSubject(this.subjectFilter) : '全部学科')}</span>${CHEV_SVG}
       </button>
       <div class="kw-graph-search-wrap">
-       <input class="input" id="gQuickSearchInp" value="${esc(this.searchQuery || '')}" placeholder="搜知识点、#标签、path:目录、-排除…" aria-label="搜知识点、标签或目录" autocomplete="off">
+       <input class="input" id="gQuickSearchInp" value="${esc(this.searchQuery || '')}" placeholder="搜索概念或 #标签…" aria-label="搜知识点或标签" autocomplete="off">
        <button type="button" class="kw-graph-search-clr ${this.searchQuery ? '' : 'hidden'}" id="btnGraphClearSearch" aria-label="清空搜索" title="清空筛选">${ICONS.close}</button>
       </div>
       <div style="margin-left:auto;display:inline-flex;align-items:center;gap:6px">
+       <button type="button" class="btn sm ghost" id="btnGraphHudTimelapse" title="按时间顺序播放知识网生长回放">
+        <svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" style="width:13px;height:13px"><polygon points="6.5,4.8 15.8,10 6.5,15.2"/></svg><span>生长回放</span>
+       </button>
        <button type="button" class="btn sm ${this.displayPanelOpen ? 'on' : ''}" id="btnGraphDisplayToggle" title="筛选层级、分组着色、显示与物理引擎微调">
         ${ICONS.tune}<span>显示</span>
        </button>
@@ -305,149 +311,6 @@ export class GraphController {
        <button type="button" id="btnSyncGraphSources"></button>
        <button type="button" id="btnBuildPyramid"></button>
       </div>
-     </div>
-     <div class="kw-graph-disp-pop ${this.displayPanelOpen ? '' : 'hidden'}" id="graphDisplayPanel" data-edge-fade="y">
-      <div class="kw-gdp-mob-head">
-       <b>视图与筛选</b>
-       <button type="button" class="icon-btn kw-mob-circle-btn" id="btnGraphDispCloseMob" aria-label="关闭筛选">${ICONS.close}</button>
-      </div>
-      <div class="kw-gdp-mob-quick">
-       <div class="kw-gdp-row">
-        <span class="tiny">视角</span>
-        <div class="seg" id="gPerspectiveSegMob">
-         <button type="button" data-persp="concepts" class="${this.graphPerspective === 'concepts' ? 'on' : ''}">概念网</button>
-         <button type="button" data-persp="notes" class="${this.graphPerspective === 'notes' ? 'on' : ''}">笔记网</button>
-         <button type="button" data-persp="fused" class="${this.graphPerspective === 'fused' ? 'on' : ''}">融合</button>
-        </div>
-       </div>
-       <div class="kw-gdp-row">
-        <span class="tiny">排布</span>
-        <div class="seg" id="gLayoutSegMob">
-         <button type="button" data-l="force" class="${this.viewMode === 'graph' && this.layout === 'force' ? 'on' : ''}">关联图</button>
-         <button type="button" data-l="tree" class="${this.viewMode === 'graph' && this.layout === 'tree' ? 'on' : ''}">脉络树</button>
-         <button type="button" data-l="list" class="${this.viewMode === 'list' ? 'on' : ''}">列表</button>
-        </div>
-       </div>
-       <div class="kw-gdp-row">
-        <span class="tiny">学科</span>
-        <button type="button" class="btn sm" id="btnGraphMobSubjPick">${esc(this.subjectFilter ? cleanGraphSubject(this.subjectFilter) : '全部学科')}</button>
-       </div>
-       <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button type="button" class="btn sm primary" id="btnGraphMobAddConcept">${ICONS.plus}<span>新建概念</span></button>
-        <button type="button" class="btn sm" id="btnGraphMobFit">适应全屏</button>
-        <button type="button" class="btn sm ghost" id="btnGraphMobRefresh">刷新图谱</button>
-       </div>
-      </div>
-      <details class="kw-gdp-sec" open>
-       <summary class="kw-gdp-sum">层级与筛选</summary>
-       <div class="kw-gdp-body">
-        <div class="kw-gdp-row">
-         <span class="tiny">拓扑层级</span>
-         <div class="seg" id="gTierSeg">
-          <button type="button" data-tier="auto" class="${this.tierMode === 'auto' ? 'on' : ''}" title="笔记 ≤ ${AUTO_FULL_NOTE_LIMIT} 篇展开三级，大库自动收拢到分支">智能</button>
-          <button type="button" data-tier="branch" class="${this.tierMode === 'branch' ? 'on' : ''}" title="学科 → 分支 Tag（点击分支懒展开下属笔记）">到分支</button>
-          <button type="button" data-tier="full" class="${this.tierMode === 'full' ? 'on' : ''}" title="始终展开学科 → 分支 Tag → 全部笔记">全三级</button>
-          <button type="button" data-tier="notes" class="${this.tierMode === 'notes' ? 'on' : ''}" title="Obsidian 纯笔记双链视图">纯笔记</button>
-         </div>
-        </div>
-        <div class="kw-gdp-row">
-         <span class="tiny">局部视野</span>
-         <div class="seg" id="gScopeSeg">
-          <button type="button" data-hops="0" class="${this.scopeHops === 0 ? 'on' : ''}">全局</button>
-          <button type="button" data-hops="1" class="${this.scopeHops === 1 ? 'on' : ''}">1 跳</button>
-          <button type="button" data-hops="2" class="${this.scopeHops === 2 ? 'on' : ''}">2 跳</button>
-          <button type="button" data-hops="3" class="${this.scopeHops === 3 ? 'on' : ''}">3 跳</button>
-         </div>
-        </div>
-        <div class="kw-gdp-row ${this.scopeHops > 0 ? '' : 'hidden'}" id="gScopeDirRow">
-         <span class="tiny">连线方向</span>
-         <div class="seg" id="gScopeDirSeg">
-          <button type="button" data-dir="both" class="${this.scopeDir === 'both' ? 'on' : ''}">全部</button>
-          <button type="button" data-dir="in" class="${this.scopeDir === 'in' ? 'on' : ''}">仅入链</button>
-          <button type="button" data-dir="out" class="${this.scopeDir === 'out' ? 'on' : ''}">仅出链</button>
-         </div>
-        </div>
-        <div class="kw-gdp-switches">
-         <label class="switch"><input type="checkbox" id="gShowSubjHubsChk" ${this.showSubjectHubs ? 'checked' : ''}><span class="track"></span><span>显示学科总节点</span></label>
-         <label class="switch"><input type="checkbox" id="gShowNoteNodesChk" ${this.showNoteNodes ? 'checked' : ''}><span class="track"></span><span>显示笔记叶节点</span></label>
-         <label class="switch"><input type="checkbox" id="gShowUntaggedChk" ${this.showUntaggedNotes ? 'checked' : ''}><span class="track"></span><span>包含无 Tag 笔记</span></label>
-         <label class="switch"><input type="checkbox" id="gShowUnresolvedChk" ${this.showUnresolved ? 'checked' : ''}><span class="track"></span><span id="gShowUnresolvedLbl">显示未创建双链</span></label>
-         <label class="switch"><input type="checkbox" id="gHideIsolatedChk" ${this.hideIsolated ? 'checked' : ''}><span class="track"></span><span>隐藏孤立节点</span></label>
-         <label class="switch"><input type="checkbox" id="gIsolatedChk" ${this.onlyIsolated ? 'checked' : ''}><span class="track"></span><span id="gIsolatedLbl">仅看孤立节点</span></label>
-         <label class="switch"><input type="checkbox" id="gShowUnlearnedChk" ${this.showUnlearned ? 'checked' : ''}><span class="track"></span><span id="gShowUnlearnedLbl">显示未学规划节点</span></label>
-         <label class="switch"><input type="checkbox" id="gShowAiChk" ${this.showAI ? 'checked' : ''}><span class="track"></span><span>显示 AI 推测关联</span></label>
-         <label class="switch"><input type="checkbox" id="gCollapseSubjChk" ${this.collapsedSubjects ? 'checked' : ''}><span class="track"></span><span>关联图按学科折叠</span></label>
-         <label class="switch"><input type="checkbox" id="gNoteOverlayChk" ${this.noteOverlayOpen ? 'checked' : ''}><span class="track"></span><span>点击叠览关联笔记</span></label>
-        </div>
-        <div class="tiny kw-gdp-hint">查询语法：<span class="kw-gdp-syntax">#标签</span> · <span class="kw-gdp-syntax">path:目录</span> · <span class="kw-gdp-syntax">subject:学科</span> · <span class="kw-gdp-syntax">is:note</span> · <span class="kw-gdp-syntax">-排除</span></div>
-       </div>
-      </details>
-
-      <details class="kw-gdp-sec">
-       <summary class="kw-gdp-sum">分组着色</summary>
-       <div class="kw-gdp-body">
-        <div class="kw-gdp-row">
-         <span class="tiny">节点配色</span>
-         <div class="seg" id="gColorSeg">
-          <button type="button" data-cm="mastery" class="${this.colorMode === 'mastery' ? 'on' : ''}">掌握度</button>
-          <button type="button" data-cm="subject" class="${this.colorMode === 'subject' ? 'on' : ''}">学科</button>
-          <button type="button" data-cm="groups" class="${this.colorMode === 'groups' ? 'on' : ''}">分组</button>
-         </div>
-        </div>
-        <div id="gColorGroupsHost" class="kw-gdp-groups"></div>
-        <button type="button" class="btn sm ghost" id="btnAddColorGroup" style="width:100%">+ 添加自定义色组</button>
-       </div>
-      </details>
-
-      <details class="kw-gdp-sec">
-       <summary class="kw-gdp-sum">显示与回放</summary>
-       <div class="kw-gdp-body">
-        <div class="kw-gdp-row">
-         <span class="tiny">画布底纹</span>
-         <div class="seg" id="gGridSeg">
-          <button type="button" data-gm="dots" class="${this.gridMode === 'dots' ? 'on' : ''}">细点阵</button>
-          <button type="button" data-gm="grid" class="${this.gridMode === 'grid' ? 'on' : ''}">细线格</button>
-         </div>
-        </div>
-        <label class="switch"><input type="checkbox" id="gShowArrowsChk" ${this.showArrows ? 'checked' : ''}><span class="track"></span><span>显示方向箭头</span></label>
-        <div class="kw-gdp-slider">
-         <div class="row-between"><span class="tiny">文字淡出阈值</span><span class="tiny mono kw-num" id="gTextFadeVal">${this.textFade.toFixed(2)}</span></div>
-         <input type="range" id="gTextFadeSlider" min="0.15" max="1.35" step="0.05" value="${this.textFade}" aria-label="文字淡出阈值">
-        </div>
-        <div class="kw-gdp-slider">
-         <div class="row-between"><span class="tiny">节点尺寸</span><span class="tiny mono kw-num" id="gNodeScaleVal">${Math.round(this.nodeScale * 100)}%</span></div>
-         <input type="range" id="gNodeScaleSlider" min="0.65" max="1.6" step="0.05" value="${this.nodeScale}" aria-label="节点尺寸">
-        </div>
-        <div class="kw-gdp-slider">
-         <div class="row-between"><span class="tiny">连线粗细</span><span class="tiny mono kw-num" id="gLinkWidthVal">${Math.round(this.linkWidthScale * 100)}%</span></div>
-         <input type="range" id="gLinkWidthSlider" min="0.5" max="2.2" step="0.1" value="${this.linkWidthScale}" aria-label="连线粗细">
-        </div>
-        <button type="button" class="btn sm" id="btnGraphTimelapse" style="width:100%">▶ 播放知识生长回放</button>
-       </div>
-      </details>
-
-      <details class="kw-gdp-sec">
-       <summary class="kw-gdp-sum">物理引擎（关联图）</summary>
-       <div class="kw-gdp-body">
-        <div class="kw-gdp-slider">
-         <div class="row-between"><span class="tiny">中心引力</span><span class="tiny mono kw-num" id="gForceCenterVal">${this.forces.center.toFixed(2)}</span></div>
-         <input type="range" id="gForceCenter" min="0.2" max="2.5" step="0.1" value="${this.forces.center}" aria-label="中心引力">
-        </div>
-        <div class="kw-gdp-slider">
-         <div class="row-between"><span class="tiny">节点排斥力</span><span class="tiny mono kw-num" id="gForceRepelVal">${this.forces.repel.toFixed(2)}</span></div>
-         <input type="range" id="gForceRepel" min="0.3" max="2.5" step="0.1" value="${this.forces.repel}" aria-label="节点排斥力">
-        </div>
-        <div class="kw-gdp-slider">
-         <div class="row-between"><span class="tiny">连线弹力</span><span class="tiny mono kw-num" id="gForceLinkVal">${this.forces.link.toFixed(2)}</span></div>
-         <input type="range" id="gForceLink" min="0.2" max="2.5" step="0.1" value="${this.forces.link}" aria-label="连线弹力">
-        </div>
-        <div class="kw-gdp-slider">
-         <div class="row-between"><span class="tiny">连线距离</span><span class="tiny mono kw-num" id="gForceDistVal">${this.forces.distance.toFixed(2)}</span></div>
-         <input type="range" id="gForceDist" min="0.5" max="2.0" step="0.05" value="${this.forces.distance}" aria-label="连线距离">
-        </div>
-        <button type="button" class="btn sm ghost" id="btnResetForces" style="width:100%">恢复默认物理参数</button>
-       </div>
-      </details>
      </div>
      <div class="graph-mastery-strip hidden" id="graphMasteryStrip" data-edge-fade="x"></div>
     </div>
@@ -463,9 +326,9 @@ export class GraphController {
       }
      </p>
      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
-      <button type="button" class="btn primary hidden" id="btnGraphShowPlannedEmpty">临时显示待学规划节点</button>
       <button type="button" class="btn primary" id="btnGraphAiGoal">${isMob ? '定个目标，自动搭起知识网' : '定个目标，自动搭起知识脉络'}</button>
-      <button type="button" class="btn" id="btnGraphEmptyAdd">手动添加知识点</button>
+      <button type="button" class="btn sm hidden" id="btnGraphShowPlannedEmpty">临时显示待学规划节点</button>
+      <button type="button" class="btn sm" id="btnGraphEmptyAdd">手动添加知识点</button>
      </div>
     </div>
 
@@ -484,6 +347,11 @@ export class GraphController {
     </div>
 
     <div class="graph-legend-box${this.viewMode === 'list' ? ' hidden' : ''}" id="graphLegendBox">
+     <div class="seg kw-graph-mob-persp" id="gPerspectiveDockMob" role="tablist" aria-label="知识网视角切换">
+      <button type="button" data-persp="concepts" class="${this.graphPerspective === 'concepts' ? 'on' : ''}">概念网</button>
+      <button type="button" data-persp="notes" class="${this.graphPerspective === 'notes' ? 'on' : ''}">笔记网</button>
+      <button type="button" data-persp="fused" class="${this.graphPerspective === 'fused' ? 'on' : ''}">融合</button>
+     </div>
      <button type="button" class="graph-legend-toggle" id="btnGraphLegendToggle" data-open-dir="up" aria-expanded="false" title="查看节点状态图例">
       <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2.2" fill="currentColor" stroke="none"/></svg>
       <span>图例</span>
@@ -503,16 +371,161 @@ export class GraphController {
       <span class="tiny mono hide-on-mobile" id="wasmBadge" style="opacity:0.65"></span>
      </div>
     </div>
-    <div class="graph-list-layer ${this.viewMode === 'list' ? '' : 'hidden'}" id="graphListLayer" data-edge-fade="y"></div>
+    <div class="graph-list-layer ${this.viewMode === 'list' ? '' : 'hidden'}" id="graphListLayer"></div>
     <div class="graph-ctx-menu hidden" id="graphContextMenu" role="menu"></div>
     <div class="graph-achieve-toast hidden" id="graphAchievementBadge" role="status" aria-live="polite"></div>
     <div class="graph-note-overlay hidden" id="graphNoteOverlay"></div>
     <div class="graph-drawer-backdrop hidden" id="graphDrawerBackdrop"></div>
     <div class="graph-drawer hidden" id="graphDrawer"></div>
+    <div class="graph-disp-backdrop hidden" id="graphDisplayBackdrop"></div>
+    <div class="kw-graph-disp-pop ${this.displayPanelOpen ? '' : 'hidden'}" id="graphDisplayPanel">
+     <div class="kw-gdp-mob-head">
+      <b>视图与筛选</b>
+      <button type="button" class="icon-btn kw-mob-circle-btn" id="btnGraphDispCloseMob" aria-label="关闭筛选">${ICONS.close}</button>
+     </div>
+     <div class="kw-gdp-mob-quick">
+      <div class="kw-gdp-row">
+       <span class="tiny">视角</span>
+       <div class="seg" id="gPerspectiveSegMob">
+        <button type="button" data-persp="concepts" class="${this.graphPerspective === 'concepts' ? 'on' : ''}">概念网</button>
+        <button type="button" data-persp="notes" class="${this.graphPerspective === 'notes' ? 'on' : ''}">笔记网</button>
+        <button type="button" data-persp="fused" class="${this.graphPerspective === 'fused' ? 'on' : ''}">融合</button>
+       </div>
+      </div>
+      <div class="kw-gdp-row">
+       <span class="tiny">排布</span>
+       <div class="seg" id="gLayoutSegMob">
+        <button type="button" data-l="force" class="${this.viewMode === 'graph' && this.layout === 'force' ? 'on' : ''}">关联图</button>
+        <button type="button" data-l="tree" class="${this.viewMode === 'graph' && this.layout === 'tree' ? 'on' : ''}">脉络树</button>
+        <button type="button" data-l="list" class="${this.viewMode === 'list' ? 'on' : ''}">列表</button>
+       </div>
+      </div>
+      <div class="kw-gdp-row">
+       <span class="tiny">学科</span>
+       <button type="button" class="btn sm" id="btnGraphMobSubjPick">${esc(this.subjectFilter ? cleanGraphSubject(this.subjectFilter) : '全部学科')}</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+       <button type="button" class="btn sm primary" id="btnGraphMobAddConcept">${ICONS.plus}<span>新建概念</span></button>
+       <button type="button" class="btn sm" id="btnGraphMobFit">适应全屏</button>
+       <button type="button" class="btn sm ghost" id="btnGraphMobRefresh">刷新图谱</button>
+      </div>
+     </div>
+     <details class="kw-gdp-sec" open>
+      <summary class="kw-gdp-sum">层级与筛选</summary>
+      <div class="kw-gdp-body">
+       <div class="kw-gdp-row">
+        <span class="tiny">拓扑层级</span>
+        <div class="seg" id="gTierSeg">
+         <button type="button" data-tier="auto" class="${this.tierMode === 'auto' ? 'on' : ''}" title="笔记 ≤ ${AUTO_FULL_NOTE_LIMIT} 篇展开三级，大库自动收拢到分支">智能</button>
+         <button type="button" data-tier="branch" class="${this.tierMode === 'branch' ? 'on' : ''}" title="学科 → 分支 Tag（点击分支懒展开下属笔记）">到分支</button>
+         <button type="button" data-tier="full" class="${this.tierMode === 'full' ? 'on' : ''}" title="始终展开学科 → 分支 Tag → 全部笔记">全三级</button>
+         <button type="button" data-tier="notes" class="${this.tierMode === 'notes' ? 'on' : ''}" title="Obsidian 纯笔记双链视图">纯笔记</button>
+        </div>
+       </div>
+       <div class="kw-gdp-row">
+        <span class="tiny">局部视野</span>
+        <div class="seg" id="gScopeSeg">
+         <button type="button" data-hops="0" class="${this.scopeHops === 0 ? 'on' : ''}">全局</button>
+         <button type="button" data-hops="1" class="${this.scopeHops === 1 ? 'on' : ''}">1 跳</button>
+         <button type="button" data-hops="2" class="${this.scopeHops === 2 ? 'on' : ''}">2 跳</button>
+         <button type="button" data-hops="3" class="${this.scopeHops === 3 ? 'on' : ''}">3 跳</button>
+        </div>
+       </div>
+       <div class="kw-gdp-row ${this.scopeHops > 0 ? '' : 'hidden'}" id="gScopeDirRow">
+        <span class="tiny">连线方向</span>
+        <div class="seg" id="gScopeDirSeg">
+         <button type="button" data-dir="both" class="${this.scopeDir === 'both' ? 'on' : ''}">全部</button>
+         <button type="button" data-dir="in" class="${this.scopeDir === 'in' ? 'on' : ''}">仅入链</button>
+         <button type="button" data-dir="out" class="${this.scopeDir === 'out' ? 'on' : ''}">仅出链</button>
+        </div>
+       </div>
+       <div class="kw-gdp-switches">
+        <label class="switch"><input type="checkbox" id="gShowSubjHubsChk" ${this.showSubjectHubs ? 'checked' : ''}><span class="track"></span><span>显示学科总节点</span></label>
+        <label class="switch"><input type="checkbox" id="gShowNoteNodesChk" ${this.showNoteNodes ? 'checked' : ''}><span class="track"></span><span>显示笔记叶节点</span></label>
+        <label class="switch"><input type="checkbox" id="gShowUntaggedChk" ${this.showUntaggedNotes ? 'checked' : ''}><span class="track"></span><span>包含无 Tag 笔记</span></label>
+        <label class="switch"><input type="checkbox" id="gShowUnresolvedChk" ${this.showUnresolved ? 'checked' : ''}><span class="track"></span><span id="gShowUnresolvedLbl">显示未创建双链</span></label>
+        <label class="switch"><input type="checkbox" id="gHideIsolatedChk" ${this.hideIsolated ? 'checked' : ''}><span class="track"></span><span>隐藏孤立节点</span></label>
+        <label class="switch"><input type="checkbox" id="gIsolatedChk" ${this.onlyIsolated ? 'checked' : ''}><span class="track"></span><span id="gIsolatedLbl">仅看孤立节点</span></label>
+        <label class="switch"><input type="checkbox" id="gShowUnlearnedChk" ${this.showUnlearned ? 'checked' : ''}><span class="track"></span><span id="gShowUnlearnedLbl">显示未学规划节点</span></label>
+        <label class="switch"><input type="checkbox" id="gShowAiChk" ${this.showAI ? 'checked' : ''}><span class="track"></span><span>显示 AI 推测关联</span></label>
+        <label class="switch"><input type="checkbox" id="gCollapseSubjChk" ${this.collapsedSubjects ? 'checked' : ''}><span class="track"></span><span>关联图按学科折叠</span></label>
+        <label class="switch"><input type="checkbox" id="gNoteOverlayChk" ${this.noteOverlayOpen ? 'checked' : ''}><span class="track"></span><span>点击叠览关联笔记</span></label>
+       </div>
+       <div class="tiny kw-gdp-hint">查询语法：<span class="kw-gdp-syntax">#标签</span> · <span class="kw-gdp-syntax">path:目录</span> · <span class="kw-gdp-syntax">subject:学科</span> · <span class="kw-gdp-syntax">is:note</span> · <span class="kw-gdp-syntax">-排除</span></div>
+      </div>
+     </details>
+
+     <details class="kw-gdp-sec">
+      <summary class="kw-gdp-sum">分组着色</summary>
+      <div class="kw-gdp-body">
+       <div class="kw-gdp-row">
+        <span class="tiny">节点配色</span>
+        <div class="seg" id="gColorSeg">
+         <button type="button" data-cm="mastery" class="${this.colorMode === 'mastery' ? 'on' : ''}">掌握度</button>
+         <button type="button" data-cm="subject" class="${this.colorMode === 'subject' ? 'on' : ''}">学科</button>
+         <button type="button" data-cm="groups" class="${this.colorMode === 'groups' ? 'on' : ''}">分组</button>
+        </div>
+       </div>
+       <div id="gColorGroupsHost" class="kw-gdp-groups"></div>
+       <button type="button" class="btn sm ghost" id="btnAddColorGroup" style="width:100%">+ 添加自定义色组</button>
+      </div>
+     </details>
+
+     <details class="kw-gdp-sec">
+      <summary class="kw-gdp-sum">显示与回放</summary>
+      <div class="kw-gdp-body">
+       <div class="kw-gdp-row">
+        <span class="tiny">画布底纹</span>
+        <div class="seg" id="gGridSeg">
+         <button type="button" data-gm="dots" class="${this.gridMode === 'dots' ? 'on' : ''}">细点阵</button>
+         <button type="button" data-gm="grid" class="${this.gridMode === 'grid' ? 'on' : ''}">细线格</button>
+        </div>
+       </div>
+       <label class="switch"><input type="checkbox" id="gShowArrowsChk" ${this.showArrows ? 'checked' : ''}><span class="track"></span><span>显示方向箭头</span></label>
+       <div class="kw-gdp-slider">
+        <div class="row-between"><span class="tiny">文字淡出阈值</span><span class="tiny mono kw-num" id="gTextFadeVal">${this.textFade.toFixed(2)}</span></div>
+        <input type="range" id="gTextFadeSlider" min="0.15" max="1.35" step="0.05" value="${this.textFade}" aria-label="文字淡出阈值">
+       </div>
+       <div class="kw-gdp-slider">
+        <div class="row-between"><span class="tiny">节点尺寸</span><span class="tiny mono kw-num" id="gNodeScaleVal">${Math.round(this.nodeScale * 100)}%</span></div>
+        <input type="range" id="gNodeScaleSlider" min="0.65" max="1.6" step="0.05" value="${this.nodeScale}" aria-label="节点尺寸">
+       </div>
+       <div class="kw-gdp-slider">
+        <div class="row-between"><span class="tiny">连线粗细</span><span class="tiny mono kw-num" id="gLinkWidthVal">${Math.round(this.linkWidthScale * 100)}%</span></div>
+        <input type="range" id="gLinkWidthSlider" min="0.5" max="2.2" step="0.1" value="${this.linkWidthScale}" aria-label="连线粗细">
+       </div>
+       <button type="button" class="btn sm" id="btnGraphTimelapse" style="width:100%">▶ 播放知识生长回放</button>
+      </div>
+     </details>
+
+     <details class="kw-gdp-sec">
+      <summary class="kw-gdp-sum">物理引擎（关联图）</summary>
+      <div class="kw-gdp-body">
+       <div class="kw-gdp-slider">
+        <div class="row-between"><span class="tiny">中心引力</span><span class="tiny mono kw-num" id="gForceCenterVal">${this.forces.center.toFixed(2)}</span></div>
+        <input type="range" id="gForceCenter" min="0.2" max="2.5" step="0.1" value="${this.forces.center}" aria-label="中心引力">
+       </div>
+       <div class="kw-gdp-slider">
+        <div class="row-between"><span class="tiny">节点排斥力</span><span class="tiny mono kw-num" id="gForceRepelVal">${this.forces.repel.toFixed(2)}</span></div>
+        <input type="range" id="gForceRepel" min="0.3" max="2.5" step="0.1" value="${this.forces.repel}" aria-label="节点排斥力">
+       </div>
+       <div class="kw-gdp-slider">
+        <div class="row-between"><span class="tiny">连线弹力</span><span class="tiny mono kw-num" id="gForceLinkVal">${this.forces.link.toFixed(2)}</span></div>
+        <input type="range" id="gForceLink" min="0.2" max="2.5" step="0.1" value="${this.forces.link}" aria-label="连线弹力">
+       </div>
+       <div class="kw-gdp-slider">
+        <div class="row-between"><span class="tiny">连线距离</span><span class="tiny mono kw-num" id="gForceDistVal">${this.forces.distance.toFixed(2)}</span></div>
+        <input type="range" id="gForceDist" min="0.5" max="2.0" step="0.05" value="${this.forces.distance}" aria-label="连线距离">
+       </div>
+       <button type="button" class="btn sm ghost" id="btnResetForces" style="width:100%">恢复默认物理参数</button>
+      </div>
+     </details>
+    </div>
    </div>
   `;
 
   this._renderColorGroupsEditor();
+  this._syncGraphLegend();
   this._syncGraphHudOffset();
   if (typeof ResizeObserver === 'function') {
    const hudEl = this.root.querySelector('#graphHudTop');
@@ -550,6 +563,10 @@ export class GraphController {
  }
 
  hide() {
+  this.displayPanelOpen = false;
+  clearTimeout(this._drawerBackdropTimer);
+  try { this._drawerAnim?.cancel?.(); } catch {}
+  this._drawerAnim = null;
   if (this._hudRo) {
    this._hudRo.disconnect();
    this._hudRo = null;
@@ -602,13 +619,16 @@ export class GraphController {
  }
 
  _syncPerspectiveUi() {
-  this.root?.querySelectorAll('#gPerspectiveSeg button[data-persp]').forEach((b) => {
+  this.root?.querySelectorAll('#gPerspectiveSeg button[data-persp], #gPerspectiveSegMob button[data-persp], #gPerspectiveDockMob button[data-persp]').forEach((b) => {
    const on = b.dataset.persp === this.graphPerspective;
    b.classList.toggle('on', on);
    b.setAttribute('aria-selected', on ? 'true' : 'false');
   });
   this.root?.querySelectorAll('#gTierSeg button[data-tier]').forEach((b) => {
    b.classList.toggle('on', b.dataset.tier === this.tierMode);
+  });
+  this.root?.querySelectorAll('#gPerspectiveSeg, #gPerspectiveSegMob, #gPerspectiveDockMob, #gTierSeg').forEach((seg) => {
+   seg._kwSyncGlide?.(true);
   });
   const noteChk = this.root?.querySelector('#gShowNoteNodesChk');
   if (noteChk) noteChk.checked = this.graphPerspective !== 'concepts' && this.showNoteNodes;
@@ -724,6 +744,7 @@ export class GraphController {
   this._visDirty = true;
   this._syncSubjectFilterUi();
   this.updateMasteryHud();
+  this._syncGraphLegend();
   if (this.viewMode === 'list') {
    this.renderListView();
   } else {
@@ -1039,7 +1060,7 @@ export class GraphController {
     btnPlanned?.classList.add('hidden');
     if (titleEl) titleEl.textContent = '当前还没有写下的笔记节点';
     if (descEl) {
-     descEl.textContent = '笔记双链网只展示你自己写下的笔记以及 [[双链]] / 同 #Tag 关联。写下第一篇笔记后这里就会点亮，也可切回「学习概念网」或「概念×笔记融合」查看知识脉络。';
+     descEl.textContent = '笔记双链网只显示你自己写的笔记，以及 [[双链]] 和同 #Tag 关联。写下第一篇笔记后这里就会显示内容，也可以切回“学习概念网”或“概念×笔记融合”查看整体关系。';
     }
    } else if (this.hiddenUnlearnedCount > 0 && !this.showUnlearned) {
     if (titleEl) titleEl.textContent = '当前还没有已学知识或笔记节点';
@@ -1097,31 +1118,7 @@ export class GraphController {
   if (isoLbl) isoLbl.textContent = isoCnt ? `仅看孤立节点 (${isoCnt})` : '仅看孤立节点';
   const cntLbl = this.root.querySelector('#graphNodeCountLbl');
   if (cntLbl) {
-   let conceptCnt = 0;
-   let noteCnt = 0;
-   let unresolvedCnt = 0;
-   for (const n of this.nodes) {
-    if (n.kind === 'note_leaf') noteCnt += 1;
-    else if (n.kind === 'unresolved') unresolvedCnt += 1;
-    else if (n.kind !== 'subject_hub') conceptCnt += 1;
-   }
-   const hidSuffix =
-    this.graphPerspective !== 'notes' && !this.showUnlearned && this.hiddenUnlearnedCount
-     ? ` · 已藏 ${this.hiddenUnlearnedCount} 未学`
-     : '';
-   if (!this.nodes.length) {
-    cntLbl.textContent = '';
-   } else if (this.graphPerspective === 'notes') {
-    cntLbl.textContent = `${noteCnt || this.nodes.length} 篇笔记${unresolvedCnt ? ` · ${unresolvedCnt} 待建双链` : ''}`;
-   } else if (this.graphPerspective === 'concepts') {
-    cntLbl.textContent = `${conceptCnt || this.nodes.length} 概念 · 概念网${hidSuffix}`;
-   } else {
-    const parts = [];
-    if (conceptCnt) parts.push(`${conceptCnt} 概念`);
-    if (noteCnt) parts.push(`${noteCnt} 笔记`);
-    if (unresolvedCnt) parts.push(`${unresolvedCnt} 待建`);
-    cntLbl.textContent = parts.length ? `${parts.join(' + ')}${hidSuffix}` : `${this.nodes.length} 节点 · 融合网${hidSuffix}`;
-   }
+   cntLbl.textContent = '';
   }
   if (!this._userTouchedCollapse) {
    const isMobVp = (window.innerWidth || 1280) <= 860;
@@ -1160,6 +1157,7 @@ export class GraphController {
    }
   });
   this.updateMasteryHud();
+  this._syncGraphLegend();
 
   this._labelCache.clear();
   this._visDirty = true;
@@ -1323,6 +1321,74 @@ export class GraphController {
    if (p < 1 && el.isConnected) requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
+ }
+
+ _subjectColorFor(subj, isDark = document.documentElement.dataset.theme === 'dark') {
+  const PAL_LIGHT = ['#3B52A4', '#1F6E54', '#C97506', '#6E42A8', '#186980', '#B83B33', '#0D8A7B', '#B5477A', '#5E7A1F', '#4A607A'];
+  const PAL_DARK = ['#8BA1F2', '#52D1A0', '#F2B254', '#BA96F5', '#58C8F2', '#F07D78', '#4FD6C6', '#F088B8', '#A5CC58', '#9CB4CF'];
+  const pal = isDark ? PAL_DARK : PAL_LIGHT;
+  const s = String(subj || '通用');
+  const pool = this.nodes?.length ? this.nodes : (this.rawData?.nodes || []);
+  const uniq = Array.from(
+   new Set(
+    pool
+     .filter((n) => n && n.kind !== 'unresolved' && n.kind !== 'idea')
+     .map((n) => String(n.subject || '通用'))
+   )
+  ).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const idx = uniq.indexOf(s);
+  if (idx >= 0 && idx < pal.length) return pal[idx];
+  let hsh = 0;
+  for (let i = 0; i < s.length; i++) hsh = (hsh * 31 + s.charCodeAt(i)) >>> 0;
+  return pal[hsh % pal.length];
+ }
+
+ _syncGraphLegend() {
+  const row = this.root?.querySelector('#graphLegendRow');
+  if (!row) return;
+  const prevWasm = row.querySelector('#wasmBadge')?.textContent || '';
+  const isDark = document.documentElement.dataset.theme === 'dark';
+  const hintTail = `<span class="tiny hide-on-mobile">${esc(translateUiString('双击直达 · 右键菜单 · 滚轮缩放'))}</span><span class="tiny mono hide-on-mobile" id="wasmBadge" style="opacity:0.65">${esc(prevWasm)}</span>`;
+
+  if (this.colorMode === 'subject') {
+   row.dataset.legendMode = 'subject';
+   const pool = this.nodes?.length ? this.nodes : (this.rawData?.nodes || []);
+   const counts = new Map();
+   for (const n of pool) {
+    if (!n || n.kind === 'unresolved' || n.kind === 'idea') continue;
+    const rawKey = String(n.subject || '通用');
+    counts.set(rawKey, (counts.get(rawKey) || 0) + 1);
+   }
+   const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+   const top = sorted.slice(0, 10);
+   const hasMore = sorted.length > 10;
+   const itemsHTML = top
+    .map(([rawSubj]) => {
+     const col = this._subjectColorFor(rawSubj, isDark);
+     const lbl = cleanGraphSubject(rawSubj) || rawSubj;
+     return `<span class="gl-item gl-subj-item"><span class="gl-swatch" style="background:${col}"></span><span>${esc(translateUiString(lbl))}</span></span>`;
+    })
+    .join('');
+   const moreHTML = hasMore
+    ? `<span class="gl-item gl-subj-item" style="color:var(--ink-3)"><span class="gl-swatch" style="background:var(--ink-3)"></span><span>${esc(translateUiString('其他'))}</span></span>`
+    : '';
+   row.innerHTML = `${itemsHTML || `<span class="gl-item" style="color:var(--ink-3)">${esc(translateUiString('暂无学科'))}</span>`}${moreHTML}${hintTail}`;
+   return;
+  }
+
+  row.dataset.legendMode = this.colorMode || 'mastery';
+  row.innerHTML = `
+   <span class="gl-item" style="color:var(--ink)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="4.2"/></svg>${esc(translateUiString('学科'))}</span>
+   <span class="gl-item" style="color:var(--idea)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 3.2L16.8 10L10 16.8L3.2 10Z"/></svg>${esc(translateUiString('分支'))}</span>
+   <span class="gl-item" style="color:var(--accent)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="12" height="12" rx="3"/></svg>${esc(translateUiString('笔记'))}</span>
+   <span class="gl-item" style="color:var(--accent)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="6"/><circle cx="10" cy="10" r="2.3" fill="currentColor" stroke="none"/></svg>${esc(translateUiString('学习中'))}</span>
+   <span class="gl-item" style="color:var(--err)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10" cy="10" r="6" fill="currentColor" fill-opacity="0.2"/><path d="M10 6.8v3.6M10 13.1h.01" stroke-linecap="round"/></svg>${esc(translateUiString('红区警示'))}</span>
+   <span class="gl-item" style="color:var(--warn)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="6"/><circle cx="10" cy="10" r="3.2"/></svg>${esc(translateUiString('待巩固'))}</span>
+   <span class="gl-item" style="color:var(--ok)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="10" cy="10" r="6" fill="currentColor" fill-opacity="0.24"/><path d="M7.3 10.2l1.8 1.8 3.6-3.7" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(translateUiString('已掌握'))}</span>
+   <span class="gl-item" style="color:var(--ink-3)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4"><circle cx="10" cy="10" r="5.5"/></svg>${esc(translateUiString('待创建'))}</span>
+   <span class="gl-item${this.showUnlearned ? '' : ' hidden'}" id="glPendingItem"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2.4 2.4"><circle cx="10" cy="10" r="6"/></svg>${esc(translateUiString('待学规划'))}</span>
+   ${hintTail}
+  `;
  }
 
  updateMasteryHud() {
@@ -1562,7 +1628,7 @@ export class GraphController {
        } else {
         nd._sx = nd.x;
         nd._sy = nd.y;
-        nd._morphDelay = i < 12 ? i * 16 : 0;
+        nd._morphDelay = Math.min(i, 8) * 14;
        }
       });
       if (!reduced) {
@@ -1792,7 +1858,7 @@ export class GraphController {
    const sig = this._currentGraphSig();
    if (this._forceLayoutSig !== sig && this.nodes.length > 0 && !this._forceLayoutPending) {
     this._forceLayoutPending = true;
-    // 懒算力导向：后台 Worker 约 30–90ms 算完后平滑落位
+    // 懒算力导向：后台 Worker 约 30–90ms 算完后一次性平滑落位，避免旧坐标+新坐标二次跳动
     this.computeForceLayout({ morph: !immediate }).then(() => {
      this._forceLayoutPending = false;
      if (this._currentGraphSig() !== sig) return;
@@ -1800,10 +1866,13 @@ export class GraphController {
      if (this.layout === 'force') {
       this._syncRestLengths();
       this.updateMasteryHud();
-      this.fitCamera({ immediate: false, useTargetCoords: true });
+      if (!preserveCamera) {
+       this.fitCamera({ immediate: immediate || this._isReducedMotion(), useTargetCoords: true });
+      }
       this.requestRender();
      }
     });
+    return;
    }
    this.nodes.forEach((n) => {
     if (n.fx !== undefined) {
@@ -1905,7 +1974,9 @@ export class GraphController {
    const levelGapY = isNarrow ? 116 : 128;
    const treeBlockGap = isNarrow ? 128 : 148;
 
-   // 计算每棵子树所需叶宽，按索引顺序从左到右平稳排布（绝不重叠、保留笔记内引用先后）
+   // 计算每棵子树所需叶宽，对单父节点超 8 子节点的宽扇面自动拆分为多行均衡子网格，彻底消除数千像素一字长蛇
+   const wideFanLimit = 8;
+   const wideGridCols = isNarrow ? 3 : 6;
    const spanCache = new Map();
    const calcSpan = (id) => {
     if (spanCache.has(id)) return spanCache.get(id);
@@ -1914,71 +1985,82 @@ export class GraphController {
      spanCache.set(id, 1);
      return 1;
     }
+    if (kids.length > wideFanLimit) {
+     let maxRowSpan = 1;
+     for (let i = 0; i < kids.length; i += wideGridCols) {
+      let rowSum = 0;
+      for (let j = i; j < Math.min(kids.length, i + wideGridCols); j++) {
+       rowSum += calcSpan(kids[j]);
+      }
+      if (rowSum > maxRowSpan) maxRowSpan = rowSum;
+     }
+     spanCache.set(id, Math.max(1, maxRowSpan));
+     return spanCache.get(id);
+    }
     let sum = 0;
     for (const k of kids) sum += calcSpan(k);
     spanCache.set(id, Math.max(1, sum));
     return spanCache.get(id);
    };
-   const maxDepthOf = (id, d = 0) => {
-    const kids = childrenMap.get(id) || [];
-    if (!kids.length) return d;
-    return Math.max(...kids.map((k) => maxDepthOf(k, d + 1)));
-   };
 
    let cursorX = 0;
    let maxTreeY = 0;
-   const placeTree = (id, leftX, depth) => {
-    const span = calcSpan(id);
-    const widthPx = span * nodeGapX;
-    const nd = this.byId.get(id);
-    if (nd) {
-     nd.tx = leftX + widthPx / 2;
-     nd.ty = depth * levelGapY;
-     maxTreeY = Math.max(maxTreeY, nd.ty);
-    }
-    const kids = childrenMap.get(id) || [];
-    let childLeft = leftX;
-    for (const kid of kids) {
-     const ks = calcSpan(kid);
-     placeTree(kid, childLeft, depth + 1);
-     childLeft += ks * nodeGapX;
-    }
-   };
 
    // 宽树与多棵独立树自动分排换行，避免一字长蛇导致缩得过小
-   const maxRowWidth = isNarrow ? nodeGapX * 3.2 : Math.max(nodeGapX * 6, cvW * 1.45);
+   const maxRowWidth = isNarrow ? nodeGapX * 3.4 : Math.max(nodeGapX * 7, cvW * 1.45);
    let curRowY = 0;
-   let curRowMaxDepth = 0;
+   let curRowBottomY = 0;
    for (const rid of roots) {
     const wPx = calcSpan(rid) * nodeGapX;
     if (cursorX > 0 && cursorX + wPx > maxRowWidth) {
-     curRowY += (curRowMaxDepth + 1.95) * levelGapY;
+     curRowY = curRowBottomY + levelGapY * 1.45;
      cursorX = 0;
-     curRowMaxDepth = 0;
+     curRowBottomY = curRowY;
     }
-    const dMax = maxDepthOf(rid, 0);
-    curRowMaxDepth = Math.max(curRowMaxDepth, dMax);
-    const prevMaxY = maxTreeY;
-    const baseRowY = curRowY;
-    const placeShifted = (id, leftX, depth) => {
+    const placeShifted = (id, leftX, baseY) => {
      const span = calcSpan(id);
      const widthPx = span * nodeGapX;
      const nd = this.byId.get(id);
      if (nd) {
       nd.tx = leftX + widthPx / 2;
-      nd.ty = baseRowY + depth * levelGapY;
+      nd.ty = baseY;
       maxTreeY = Math.max(maxTreeY, nd.ty);
      }
      const kids = childrenMap.get(id) || [];
+     if (!kids.length) return baseY;
+     if (kids.length > wideFanLimit) {
+      let rowY = baseY + levelGapY;
+      let deepestY = baseY;
+      for (let i = 0; i < kids.length; i += wideGridCols) {
+       const rowKids = kids.slice(i, i + wideGridCols);
+       const rowSpan = rowKids.reduce((acc, k) => acc + calcSpan(k), 0);
+       const rowW = rowSpan * nodeGapX;
+       let curX = leftX + Math.max(0, (widthPx - rowW) / 2);
+       let rowMaxY = rowY;
+       for (const kid of rowKids) {
+        const ks = calcSpan(kid);
+        const kidBottom = placeShifted(kid, curX, rowY);
+        if (kidBottom > rowMaxY) rowMaxY = kidBottom;
+        curX += ks * nodeGapX;
+       }
+       deepestY = Math.max(deepestY, rowMaxY);
+       rowY = rowMaxY + levelGapY * 0.85;
+      }
+      return deepestY;
+     }
      let childLeft = leftX;
+     let deepestY = baseY;
      for (const kid of kids) {
       const ks = calcSpan(kid);
-      placeShifted(kid, childLeft, depth + 1);
+      const kidBottom = placeShifted(kid, childLeft, baseY + levelGapY);
+      if (kidBottom > deepestY) deepestY = kidBottom;
       childLeft += ks * nodeGapX;
      }
+     return deepestY;
     };
-    placeShifted(rid, cursorX, 0);
-    maxTreeY = Math.max(prevMaxY, maxTreeY);
+    const rootBottom = placeShifted(rid, cursorX, curRowY);
+    curRowBottomY = Math.max(curRowBottomY, rootBottom);
+    maxTreeY = Math.max(maxTreeY, rootBottom);
     cursorX += wPx + treeBlockGap;
    }
 
@@ -2062,10 +2144,33 @@ export class GraphController {
      )
    : this.nodes;
   let fitList = targetNodes.length ? targetNodes : this.nodes;
-  // 移动端大节点树状排布兜底：先锁定中心学科枢纽与活跃子集，避免极小缩放导致首屏发白
-  if (w <= 860 && this.layout === 'tree' && fitList.length > 42) {
+  // 大规模树状排布二维居中：围绕最活跃学科的前 24 个代表节点（含枢纽与 1–2 层子节点）计算均衡二维包围盒，绝不压成顶部一排
+  if (this.layout === 'tree' && fitList.length > 32) {
    const hubs = fitList.filter((n) => n.kind === 'subject_hub' || n._isSubjectHub);
-   if (hubs.length >= 2) fitList = hubs;
+   if (hubs.length) {
+    hubs.sort((a, b) => Number(b._subjectTotal || b._subjectConceptCount || 0) - Number(a._subjectTotal || a._subjectConceptCount || 0));
+    const focusSubj = hubs[0].subject || '';
+    const sameSubjNodes = fitList
+     .filter((n) => (n.subject || '') === focusSubj && n.id !== hubs[0].id)
+     .sort((a, b) => {
+      const ay = useTargetCoords ? (a.ty ?? a.y) : a.y;
+      const by = useTargetCoords ? (b.ty ?? b.y) : b.y;
+      return ay - by;
+     });
+    const picked = [hubs[0], ...sameSubjNodes.slice(0, 20)];
+    for (const extraHub of hubs.slice(1, 4)) {
+     if (picked.length >= 24) break;
+     picked.push(extraHub);
+    }
+    if (picked.length >= 4) fitList = picked;
+   } else {
+    const sorted2D = fitList.slice().sort((a, b) => {
+     const ay = useTargetCoords ? (a.ty ?? a.y) : a.y;
+     const by = useTargetCoords ? (b.ty ?? b.y) : b.y;
+     return ay - by;
+    });
+    fitList = sorted2D.slice(0, 24);
+   }
   }
   const xs = fitList.map((n) => (useTargetCoords ? (n.tx ?? n.x) : n.x));
   const ys = fitList.map((n) => (useTargetCoords ? (n.ty ?? n.y) : n.y));
@@ -2074,25 +2179,38 @@ export class GraphController {
   const minY = Math.min(...ys);
   const maxY = Math.max(...ys);
 
-  // 严格避开顶部 HUD 浮栏、底部图例，保证首帧节点清晰可见绝不发白
+  // 严格避开顶部 HUD 浮栏、底部图例与手机左侧安全边距，保证首帧节点自适应居中不裁边
   const hudEl = this.root.querySelector('.graph-hud-top');
   const hudRect = hudEl?.getBoundingClientRect?.();
   const rawHudH = hudEl ? Math.max(hudEl.offsetHeight, hudRect?.height || 0) : 52;
-  const hudH = Math.min(rawHudH, w <= 860 ? 96 : 148) + (w <= 860 ? 16 : 30);
-  const botSafe = w <= 860 ? 54 : 90;
-  const padX = w <= 560 ? 54 : 152;
+  const hudH = Math.min(rawHudH, w <= 860 ? 96 : 148) + (w <= 860 ? 18 : 30);
+  const botSafe = w <= 860 ? 86 : 90;
+  const padX = w <= 860 ? 64 : 152;
   const availH = Math.max(180, h - hudH - botSafe);
+  const availW = Math.max(160, w - padX * (w <= 860 ? 1.5 : 1));
   const spanX = Math.max(200, maxX - minX);
   const spanY = Math.max(180, maxY - minY);
-  const fitX = (w - padX) / (spanX + 120);
+  const fitX = availW / (spanX + (w <= 860 ? 140 : 120));
   const fitY = availH / (spanY + 150);
   const kRaw = Math.min(fitX, fitY);
-  const kMin = w <= 860 ? 0.34 : 0.20;
+  const kMin = w <= 860 ? 0.24 : 0.20;
   const k = Math.max(kMin, Math.min(kRaw, 1.24));
   const tx = (minX + maxX) / 2;
   const targetCenterY = hudH + availH / 2;
   const ty = (minY + maxY) / 2 - (targetCenterY - h / 2) / k;
   this._glideCameraTo(tx, ty, k, { immediate });
+ }
+
+ _syncLayoutSegUi() {
+  const activeKey = this.viewMode === 'list' ? 'list' : (this.layout || 'tree');
+  this.root?.querySelectorAll('#gLayoutSeg [data-l]').forEach((x) => x.classList.toggle('on', x.dataset.l === activeKey));
+  this.root?.querySelectorAll('#gLayoutSegMob [data-l]').forEach((x) => x.classList.toggle('on', x.dataset.l === activeKey));
+  const mobListBtn = this.root?.querySelector('#btnGraphMobListToggle');
+  if (mobListBtn) {
+   mobListBtn.classList.toggle('on', this.viewMode === 'list');
+   mobListBtn.title = this.viewMode === 'list' ? '切回图谱画布' : '切换为三级列表';
+   mobListBtn.innerHTML = this.viewMode === 'list' ? ICONS.navGraph : ICONS.sidebarToggle;
+  }
  }
 
  _drawSyncedGrid(ctx, w, h, C) {
@@ -2213,10 +2331,21 @@ export class GraphController {
 
   // 缓存画布与 HUD 尺寸（仅在 ResizeObserver / HUD 更新时测量，帧循环内 0 次 DOM 同步回流）
   this._measureLayoutBoxes();
+  this._lastIsMobBp = (window.innerWidth || 1280) <= 860;
   if (this._ro) this._ro.disconnect();
   if (typeof ResizeObserver !== 'undefined') {
    this._ro = new ResizeObserver(() => {
     this._measureLayoutBoxes();
+    const nowMob = (window.innerWidth || 1280) <= 860;
+    if (nowMob !== this._lastIsMobBp) {
+     this._lastIsMobBp = nowMob;
+     this._syncLayoutSegUi();
+     this._syncPerspectiveUi();
+     this._labelCache.clear();
+     if (this.viewMode === 'graph' && this.nodes.length) {
+      this.fitCamera({ immediate: true });
+     }
+    }
     this.requestRender();
    });
    this._ro.observe(cv);
@@ -2225,6 +2354,7 @@ export class GraphController {
   this._mo = new MutationObserver(() => {
    cachedTheme = '';
    this._measureLayoutBoxes();
+   this._syncGraphLegend();
    this.requestRender();
   });
   this._mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-skin', 'data-palette', 'data-motion', 'style'] });
@@ -2232,22 +2362,7 @@ export class GraphController {
    this._mo.observe(this.root, { attributes: true, attributeFilter: ['class'] });
   }
 
-  const SUBJECT_COLORS_LIGHT = ['#3B52A4', '#1F6E54', '#C97506', '#6E42A8', '#186980', '#B83B33', '#0D8A7B'];
-  const SUBJECT_COLORS_DARK = ['#8BA1F2', '#52D1A0', '#F2B254', '#BA96F5', '#58C8F2', '#F07D78', '#4FD6C6'];
-  const subjColorCache = new Map();
-  const subjColor = (subj) => {
-   const isDark = document.documentElement.dataset.theme === 'dark';
-   const s = String(subj || '通用');
-   const cacheKey = `${isDark ? 'd' : 'l'}:${s}`;
-   let col = subjColorCache.get(cacheKey);
-   if (col) return col;
-   let hsh = 0;
-   for (let i = 0; i < s.length; i++) hsh = (hsh * 31 + s.charCodeAt(i)) >>> 0;
-   const pal = isDark ? SUBJECT_COLORS_DARK : SUBJECT_COLORS_LIGHT;
-   col = pal[hsh % pal.length];
-   subjColorCache.set(cacheKey, col);
-   return col;
-  };
+  const subjColor = (subj) => this._subjectColorFor(subj, document.documentElement.dataset.theme === 'dark');
 
   // 预计算并缓存标签折行与 measureText 宽度（消除每帧 ~500 次 DirectWrite 文本排版开销）
   const getLabelLayout = (rawName, isNarrowCv, isSubjFoldedHub, fontStr, fontSize) => {
@@ -2306,7 +2421,7 @@ export class GraphController {
 
    const w = this._layoutMetrics.w || cv.clientWidth || 800;
    const h = this._layoutMetrics.h || cv.clientHeight || 600;
-   const dpr = Math.min(devicePixelRatio || 1, 2);
+   const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2.5);
    const targetW = Math.round(w * dpr);
    const targetH = Math.round(h * dpr);
    if (cv.width !== targetW || cv.height !== targetH) {
@@ -2700,6 +2815,9 @@ export class GraphController {
    const nowPerf = performance.now();
    let entranceActive = false;
    let scaleSettling = false;
+   for (let i = 0; i < this.nodes.length; i++) {
+    this.nodes[i]._labelHitRect = null;
+   }
    const tiers = [[], [], [], []];
    for (let i = 0; i < this.nodes.length; i++) {
     const n = this.nodes[i];
@@ -3222,13 +3340,15 @@ export class GraphController {
 
      const isLargeHub = isSubjFoldedHub && (n._subjectTotal || 0) >= 18;
      const isHub = (n._degree || 0) >= 4 || n.kind === 'idea' || isSubjFoldedHub;
-     const fontSize = isFocus
-      ? isNarrowCv ? 11 : 13.5
+     const dprFontBoost = isNarrowCv ? (dpr >= 2 ? 1.06 : 1.02) : 1;
+     const baseFontSize = isFocus
+      ? isNarrowCv ? 11.4 : 13.5
       : isLargeHub
-      ? isNarrowCv ? 10.2 : 13.5
+      ? isNarrowCv ? 10.6 : 13.5
       : is1Hop || isHub
-      ? isNarrowCv ? 9.8 : 12.5
-      : isNarrowCv ? 9.6 : 11.8;
+      ? isNarrowCv ? 10.2 : 12.5
+      : isNarrowCv ? 9.8 : 11.8;
+     const fontSize = Math.round(baseFontSize * dprFontBoost * 10) / 10;
      const fontStr = `${isFocus || is1Hop || isHub ? '600' : '500'} ${fontSize}px Inter, sans-serif`;
 
      const { lines, maxLineW } = getLabelLayout(rawName, isNarrowCv, isSubjFoldedHub, fontStr, fontSize);
@@ -3288,6 +3408,7 @@ export class GraphController {
      if (!chosen) continue;
 
      const { bx, by, rect } = chosen;
+     n._labelHitRect = [bx - 4, by - 4, bx + boxW + 4, by + boxH + 4];
      insertRect(rect);
      seenLabels.add(dedupKey);
      drawnLabels++;
@@ -3619,6 +3740,24 @@ export class GraphController {
   svg.innerHTML = basePaths + activePath;
  }
 
+ _animateDrawerOpen(drawer, wasHidden, isMob) {
+  if (!drawer || !wasHidden || this._isReducedMotion()) return;
+  try { this._drawerAnim?.cancel?.(); } catch {}
+  const anim = drawer.animate(
+   isMob
+    ? [{ transform: 'translate3d(0, 100%, 0)' }, { transform: 'translate3d(0, 0, 0)' }]
+    : [{ opacity: 0, transform: 'translate3d(14px, 0, 0)' }, { opacity: 1, transform: 'translate3d(0, 0, 0)' }],
+   {
+    duration: scaledMs(isMob ? 310 : 220),
+    easing: isMob ? 'cubic-bezier(0.32, 0.72, 0, 1)' : 'cubic-bezier(0.16, 1, 0.3, 1)',
+   }
+  );
+  this._drawerAnim = anim;
+  anim.onfinish = () => {
+   if (this._drawerAnim === anim) this._drawerAnim = null;
+  };
+ }
+
  _closeDrawer() {
   const drawer = this.root?.querySelector('#graphDrawer');
   const backdrop = this.root?.querySelector('#graphDrawerBackdrop');
@@ -3628,24 +3767,39 @@ export class GraphController {
   this._branchAnim = null;
   this.requestRender();
   if (overlay) overlay.classList.add('hidden');
+  clearTimeout(this._drawerBackdropTimer);
   if (backdrop) {
    backdrop.style.setProperty('--overlay-alpha', '0');
-   setTimeout(() => backdrop.classList.add('hidden'), 180);
+   this._drawerBackdropTimer = setTimeout(() => {
+    if (!this.selected) backdrop.classList.add('hidden');
+   }, scaledMs(220));
   }
   if (!drawer || drawer.classList.contains('hidden')) return;
   drawer.classList.remove('is-open');
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  const reduced = motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  try { this._drawerAnim?.cancel?.(); } catch {}
+  this._drawerAnim = null;
+  const reduced = isReducedMotion();
   if (reduced) {
    drawer.classList.add('hidden');
    return;
   }
+  const isMob = (window.innerWidth || 1280) <= 860;
   const anim = drawer.animate(
-   [{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(0.92)' }],
-   { duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' }
+   isMob
+    ? [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, 100%, 0)' }]
+    : [{ opacity: 1, transform: 'translate3d(0, 0, 0)' }, { opacity: 0, transform: 'translate3d(12px, 0, 0)' }],
+   {
+    duration: scaledMs(isMob ? 245 : 170),
+    easing: isMob ? 'cubic-bezier(0.32, 0.72, 0, 1)' : 'cubic-bezier(0.4, 0, 0.2, 1)',
+    fill: 'forwards',
+   }
   );
+  this._drawerAnim = anim;
   anim.onfinish = () => {
-   drawer.classList.add('hidden');
+   if (this._drawerAnim === anim) this._drawerAnim = null;
+   if (!this.selected) {
+    drawer.classList.add('hidden');
+   }
    anim.cancel();
   };
  }
@@ -3660,7 +3814,11 @@ export class GraphController {
    return;
   }
   const isMob = (window.innerWidth || 1280) <= 860;
-  const wasHidden = drawer.classList.contains('hidden');
+  const wasHidden = drawer.classList.contains('hidden') || !drawer.classList.contains('is-open');
+  if (wasHidden) this._drawerOpenedAt = performance.now();
+  clearTimeout(this._drawerBackdropTimer);
+  try { this._drawerAnim?.cancel?.(); } catch {}
+  this._drawerAnim = null;
   drawer.classList.remove('hidden');
   drawer.classList.add('is-open');
   if (backdrop) {
@@ -3813,6 +3971,7 @@ export class GraphController {
      if (p) this.app.openNoteByPath(p);
     });
    });
+   this._animateDrawerOpen(drawer, wasHidden, isMob);
    return;
   }
 
@@ -3862,6 +4021,7 @@ export class GraphController {
      if (p) this.app.openNoteByPath(p);
     });
    });
+   this._animateDrawerOpen(drawer, wasHidden, isMob);
    return;
   }
 
@@ -3963,6 +4123,7 @@ export class GraphController {
      }
     };
    });
+   this._animateDrawerOpen(drawer, wasHidden, isMob);
    return;
   }
 
@@ -4103,21 +4264,7 @@ export class GraphController {
    </div>
   `;
 
-  const reduced = this._isReducedMotion();
-  if (wasHidden && !reduced) {
-   const dr = drawer.getBoundingClientRect();
-   const dx = isMob ? 0 : Math.max(-280, Math.min(280, originX - (dr.left - stageR.left + dr.width * 0.5)));
-   const dy = isMob ? 24 : Math.max(-240, Math.min(240, originY - (dr.top - stageR.top + dr.height * 0.5)));
-   drawer.animate(
-    [
-     { opacity: 0, transform: `translate(${dx}px, ${dy}px) scale(${isMob ? 0.96 : 0.24})` },
-     { opacity: 1, transform: 'translate(0, 0) scale(1)' },
-    ],
-    { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
-   );
-   const bodyEl = drawer.querySelector('.kw-gd-body');
-   bodyEl?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, delay: 110, fill: 'backwards', easing: 'ease-out' });
-  }
+  this._animateDrawerOpen(drawer, wasHidden, isMob);
 
   drawer.querySelector('#closeGraphDrawer').onclick = () => this._closeDrawer();
   drawer.querySelector('#btnStartTutorConcept').onclick = () => {
@@ -4706,7 +4853,7 @@ export class GraphController {
           this.selected = null;
           this.closeDrawer?.();
          }
-         toast(`已删除概念「${nd.name || ''}」`, '✓');
+         toast(`已删除概念“${nd.name || ''}”`, '✓');
          await this.reloadData();
         } catch (err) {
          toast(err?.message || '删除失败', '✕');
@@ -4754,6 +4901,7 @@ export class GraphController {
     if (this.colorMode !== 'groups') {
      this.colorMode = 'groups';
      this.root?.querySelectorAll('#gColorSeg button').forEach((x) => x.classList.toggle('on', x.dataset.cm === 'groups'));
+     this._syncGraphLegend();
     }
     this._persistPrefs();
     this.requestRender();
@@ -4764,6 +4912,7 @@ export class GraphController {
      if (this.colorMode !== 'groups') {
       this.colorMode = 'groups';
       this.root?.querySelectorAll('#gColorSeg button').forEach((x) => x.classList.toggle('on', x.dataset.cm === 'groups'));
+      this._syncGraphLegend();
      }
      this._persistPrefs();
      this._renderColorGroupsEditor();
@@ -4787,7 +4936,7 @@ export class GraphController {
    if (this.viewMode !== 'graph') return;
    if (this.layout !== 'force') {
     this.layout = 'force';
-    this.root?.querySelectorAll('#gLayoutSeg button').forEach((x) => x.classList.toggle('on', x.dataset.l === 'force'));
+    this._syncLayoutSegUi();
    }
    this._forceLayoutSig = '';
    await this.computeForceLayout({ morph: true });
@@ -4805,13 +4954,13 @@ export class GraphController {
   const item = items[cur - 1] || null;
   let dateStr = '';
   if (item?.created) {
-   const m = String(item.created).match(/\d{4}-\d{2}-\d{2}/);
-   if (m) dateStr = m[0];
+   const m = String(item.created).match(/\d{4}-(\d{2}-\d{2})/);
+   if (m) dateStr = m[1];
   }
   if (!dateStr && item?.ts && Number(item.ts) > 1000000000) {
    const dObj = new Date(Number(item.ts) > 1e12 ? Number(item.ts) : Number(item.ts) * 1000);
    if (!Number.isNaN(dObj.getTime())) {
-    dateStr = `${dObj.getFullYear()}-${String(dObj.getMonth() + 1).padStart(2, '0')}-${String(dObj.getDate()).padStart(2, '0')}`;
+    dateStr = `${String(dObj.getMonth() + 1).padStart(2, '0')}-${String(dObj.getDate()).padStart(2, '0')}`;
    }
   }
   return dateStr ? `${dateStr} · ${cur}/${total}` : `${cur}/${total}`;
@@ -4823,7 +4972,10 @@ export class GraphController {
    return;
   }
   this._stopTimelapse(false);
-  const orderedNodes = this.nodes
+  // 知识生长回放默认隐藏尚未创建的空虚占位节点，只回放真实学习概念与笔记节点
+  const realNodes = this.nodes.filter((n) => n && n.kind !== 'unresolved' && n.nodeRole !== 'unresolved');
+  const pool = realNodes.length ? realNodes : this.nodes;
+  const orderedNodes = pool
    .slice()
    .sort((a, b) => (a.ts || 0) - (b.ts || 0) || (a.tier || 2) - (b.tier || 2) || String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN'));
   const ordered = orderedNodes.map((n) => n.id);
@@ -4843,12 +4995,19 @@ export class GraphController {
    sortedItems: orderedItems,
    timer: 0,
   };
+  this.root?.querySelector('#btnGraphHudTimelapse')?.classList.add('on');
+  this.root?.querySelector('#btnGraphMobTimelapse')?.classList.add('on');
   const bar = this.root?.querySelector('#graphTimelapseBar');
   const scrub = this.root?.querySelector('#gTlScrubber');
   const cnt = this.root?.querySelector('#gTlCounter');
   const btnPP = this.root?.querySelector('#btnTlPlayPause');
   const btnSpd = this.root?.querySelector('#btnTlSpeed');
-  if (bar) bar.classList.remove('hidden');
+  if (bar) {
+   bar.classList.remove('hidden');
+   bar.classList.remove('kw-tab-enter');
+   void bar.offsetWidth;
+   bar.classList.add('kw-tab-enter');
+  }
   if (scrub) {
    scrub.min = '1';
    scrub.max = String(ordered.length);
@@ -4859,9 +5018,15 @@ export class GraphController {
   if (btnPP) btnPP.textContent = this._timelapse.playing ? '暂停' : '继续';
   if (btnSpd) btnSpd.textContent = '1×';
   if (this.displayPanelOpen) {
-   this.displayPanelOpen = false;
-   this.root?.querySelector('#graphDisplayPanel')?.classList.add('hidden');
-   this.root?.querySelector('#btnGraphDisplayToggle')?.classList.remove('on');
+   if (typeof this._setDispOpen === 'function') {
+    this._setDispOpen(false);
+   } else {
+    this.displayPanelOpen = false;
+    this.root?.querySelector('#graphDisplayPanel')?.classList.add('hidden');
+    this.root?.querySelector('#graphDisplayBackdrop')?.classList.add('hidden');
+    this.root?.querySelector('#btnGraphDisplayToggle')?.classList.remove('on');
+    this.root?.querySelector('#btnGraphMobFilter')?.classList.remove('on');
+   }
   }
   if (this._timelapse.playing) {
    this._runTimelapseTick();
@@ -4906,6 +5071,8 @@ export class GraphController {
   }
   this._timelapse = { active: false, playing: false, cursor: 0, speed: 1, sortedIds: [], sortedItems: [], timer: 0 };
   this.root?.querySelector('#graphTimelapseBar')?.classList.add('hidden');
+  this.root?.querySelector('#btnGraphHudTimelapse')?.classList.remove('on');
+  this.root?.querySelector('#btnGraphMobTimelapse')?.classList.remove('on');
   if (rerender) this.requestRender();
  }
 
@@ -4949,15 +5116,22 @@ export class GraphController {
 
  bindEvents() {
   const cv = this.root.querySelector('#graphCanvas');
+  const getCanvasPos = (e) => {
+   const r = cv.getBoundingClientRect();
+   return [e.clientX - r.left, e.clientY - r.top];
+  };
   const toWorld = (sx, sy) => [
    (sx - cv.clientWidth / 2) / this.cam.k + this.cam.x,
    (sy - cv.clientHeight / 2) / this.cam.k + this.cam.y,
   ];
   const hitNode = (sx, sy, isTouch = false) => {
    const [wx, wy] = toWorld(sx, sy);
-   const pad = (isTouch ? 20 : 11) / this.cam.k;
+   const pad = (isTouch ? 22 : 11) / this.cam.k;
    const vis = this._lastVisibleIds;
    const w = this._lastCanvasW || cv.clientWidth || 1024;
+   let bestCircle = null;
+   let bestDist = Infinity;
+   let labelHit = null;
    for (let i = this.nodes.length - 1; i >= 0; i--) {
     const n = this.nodes[i];
     if (vis && !vis.has(n.id)) continue;
@@ -4978,9 +5152,19 @@ export class GraphController {
      : n.kind === 'subject_hub'
      ? (Math.max(12.5, Math.min(26, (n.r * 0.88 + 2.4) * this.cam.k)) * nScale) / this.cam.k
      : n.r * nScale;
-    if (Math.hypot(n.x - wx, n.y - wy) <= hitR + pad) return n;
+    const dist = Math.hypot(n.x - wx, n.y - wy);
+    if (dist <= hitR + pad && dist < bestDist) {
+     bestDist = dist;
+     bestCircle = n;
+    }
+    if (!labelHit && Array.isArray(n._labelHitRect)) {
+     const [lx0, ly0, lx1, ly1] = n._labelHitRect;
+     if (sx >= lx0 && sx <= lx1 && sy >= ly0 && sy <= ly1) {
+      labelHit = n;
+     }
+    }
    }
-   return null;
+   return bestCircle || labelHit;
   };
 
   const pointers = new Map();
@@ -4992,8 +5176,14 @@ export class GraphController {
    if (e.button === 2) return;
    e.preventDefault();
    this._closeContextMenu();
+   // 主触点重新按下时清理任何历史残留指针，彻底杜绝丢包后永久锁死在双指模式
+   if (e.isPrimary && pointers.size > 0) {
+    pointers.clear();
+    pinchDist0 = 0;
+   }
+   const [sx, sy] = getCanvasPos(e);
    try { cv.setPointerCapture?.(e.pointerId); } catch {}
-   pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+   pointers.set(e.pointerId, { x: sx, y: sy });
    if (pointers.size === 2) {
     if (this._longPressTimer) { clearTimeout(this._longPressTimer); this._longPressTimer = 0; }
     const pts = Array.from(pointers.values());
@@ -5002,32 +5192,41 @@ export class GraphController {
     drag = null;
     return;
    }
-   const nd = hitNode(e.offsetX, e.offsetY, e.pointerType === 'touch');
-   drag = { nd, sx: e.offsetX, sy: e.offsetY, cx: this.cam.x, cy: this.cam.y, lastWx: nd?.x || 0, lastWy: nd?.y || 0, moved: false, longPressed: false };
-   if (nd) {
-    this.morphAlpha = 0;
-    this.draggingNode = nd;
-    this._coupledWeights = this._buildCouplingWeights(nd);
-    this.simAlpha = 1.0;
-    if (e.pointerType === 'touch') {
-     const cx0 = e.clientX;
-     const cy0 = e.clientY;
-     if (this._longPressTimer) clearTimeout(this._longPressTimer);
-     this._longPressTimer = setTimeout(() => {
-      this._longPressTimer = 0;
-      if (drag && !drag.moved && drag.nd === nd) {
-       drag.longPressed = true;
-       this.draggingNode = null;
-       this._openNodeContextMenu(nd, cx0, cy0);
-      }
-     }, 520);
-    }
+   const nd = hitNode(sx, sy, e.pointerType === 'touch');
+   const [wx0, wy0] = toWorld(sx, sy);
+   // 轻点/轻触绝不提前唤醒物理引擎或把节点瞬间拉到指尖，仅在位移超过拖拽阈值后才激活平滑牵引
+   drag = {
+    nd,
+    sx,
+    sy,
+    cx: this.cam.x,
+    cy: this.cam.y,
+    grabOffX: nd ? nd.x - wx0 : 0,
+    grabOffY: nd ? nd.y - wy0 : 0,
+    dragThresh: e.pointerType === 'touch' ? 13 : 5,
+    moved: false,
+    dragActive: false,
+    longPressed: false,
+   };
+   if (nd && e.pointerType === 'touch') {
+    const cx0 = e.clientX;
+    const cy0 = e.clientY;
+    if (this._longPressTimer) clearTimeout(this._longPressTimer);
+    this._longPressTimer = setTimeout(() => {
+     this._longPressTimer = 0;
+     if (drag && !drag.moved && drag.nd === nd) {
+      drag.longPressed = true;
+      this.draggingNode = null;
+      this._openNodeContextMenu(nd, cx0, cy0);
+     }
+    }, 520);
    }
-   cv.style.cursor = 'grabbing';
+   cv.style.cursor = nd ? 'pointer' : 'grabbing';
   });
   cv.addEventListener('contextmenu', (e) => {
    e.preventDefault();
-   const nd = hitNode(e.offsetX, e.offsetY, false);
+   const [sx, sy] = getCanvasPos(e);
+   const nd = hitNode(sx, sy, false);
    if (nd) {
     this.selected = nd;
     this._openNodeContextMenu(nd, e.clientX, e.clientY);
@@ -5037,15 +5236,17 @@ export class GraphController {
    }
   });
   cv.addEventListener('dblclick', (e) => {
-   const nd = hitNode(e.offsetX, e.offsetY, false);
+   const [sx, sy] = getCanvasPos(e);
+   const nd = hitNode(sx, sy, false);
    if (nd) {
     e.preventDefault();
     this._handleNodeDoubleActivate(nd);
    }
   });
   cv.addEventListener('pointermove', (e) => {
+   const [sx, sy] = getCanvasPos(e);
    if (pointers.has(e.pointerId)) {
-    pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+    pointers.set(e.pointerId, { x: sx, y: sy });
    }
    if (pointers.size === 2 && pinchDist0 > 0) {
     const pts = Array.from(pointers.values());
@@ -5056,30 +5257,43 @@ export class GraphController {
     return;
    }
    if (drag) {
-    const dx = e.offsetX - drag.sx;
-    const dy = e.offsetY - drag.sy;
-    if (Math.abs(dx) + Math.abs(dy) > 4) {
+    const dx = sx - drag.sx;
+    const dy = sy - drag.sy;
+    const moveDist = Math.hypot(dx, dy);
+    if (!drag.moved) {
+     if (moveDist <= (drag.dragThresh || 5)) return;
      drag.moved = true;
      if (this._longPressTimer) { clearTimeout(this._longPressTimer); this._longPressTimer = 0; }
     }
     this._markInteracting();
     if (drag.nd) {
-     const [wx, wy] = toWorld(e.offsetX, e.offsetY);
-     const ddx = wx - drag.nd.x;
-     const ddy = wy - drag.nd.y;
-     drag.nd.x = wx;
-     drag.nd.y = wy;
-     drag.nd.tx = wx;
-     drag.nd.ty = wy;
+     if (!drag.dragActive) {
+      drag.dragActive = true;
+      this.morphAlpha = 0;
+      this.draggingNode = drag.nd;
+      this._coupledWeights = this._buildCouplingWeights(drag.nd);
+      this._syncRestLengths();
+      this.simAlpha = 0.45;
+      cv.style.cursor = 'grabbing';
+     }
+     const [wx, wy] = toWorld(sx, sy);
+     const nx = wx + drag.grabOffX;
+     const ny = wy + drag.grabOffY;
+     const ddx = nx - drag.nd.x;
+     const ddy = ny - drag.nd.y;
+     drag.nd.x = nx;
+     drag.nd.y = ny;
+     drag.nd.tx = nx;
+     drag.nd.ty = ny;
      drag.nd.vx = 0;
      drag.nd.vy = 0;
-     this.simAlpha = 1.0;
+     this.simAlpha = Math.max(this.simAlpha, 0.42);
      // 同步柔顺牵移关联邻居的均衡锚点，使拉动子图呈现自然的弹性跟随并在松手后顺滑落位
      this._coupledWeights.forEach((w, id) => {
       if (id === drag.nd.id) return;
       const nb = this.byId.get(id);
       if (nb) {
-       const follow = w > 0.8 ? 0.42 : 0.16;
+       const follow = w > 0.8 ? 0.36 : 0.14;
        nb.tx = (nb.tx ?? nb.x) + ddx * follow;
        nb.ty = (nb.ty ?? nb.y) + ddy * follow;
       }
@@ -5091,8 +5305,8 @@ export class GraphController {
      this._glideCameraTo(nx, ny, this.cam.k, { immediate: true });
     }
    } else if (e.pointerType !== 'touch') {
-    this._pointerScreen = { x: e.offsetX, y: e.offsetY, inside: true };
-    const nextHover = hitNode(e.offsetX, e.offsetY);
+    this._pointerScreen = { x: sx, y: sy, inside: true };
+    const nextHover = hitNode(sx, sy);
     const hoverChanged = nextHover !== this.hover;
     this.hover = nextHover;
     cv.style.cursor = this.hover ? 'pointer' : 'grab';
@@ -5109,11 +5323,16 @@ export class GraphController {
     this.requestRender();
    }
   });
-  const endPtr = (e) => {
-   if (this._longPressTimer) { clearTimeout(this._longPressTimer); this._longPressTimer = 0; }
+  cv.addEventListener('lostpointercapture', (e) => {
    pointers.delete(e.pointerId);
    if (pointers.size < 2) pinchDist0 = 0;
-   if (drag && !drag.moved && !drag.longPressed && pointers.size === 0) {
+  });
+  const endPtr = (e) => {
+   if (this._longPressTimer) { clearTimeout(this._longPressTimer); this._longPressTimer = 0; }
+   const isCancel = e.type === 'pointercancel';
+   pointers.delete(e.pointerId);
+   if (pointers.size < 2) pinchDist0 = 0;
+   if (!isCancel && drag && !drag.moved && !drag.longPressed && pointers.size === 0) {
     const nd = drag.nd;
     if (nd && e.pointerType === 'touch') {
      const nowT = Date.now();
@@ -5148,8 +5367,9 @@ export class GraphController {
      this.requestRender();
      toast(`已收起 ${cleanGraphSubject(subjKey)}`, '✓', 1800);
     } else {
+     const [sxUp, syUp] = getCanvasPos(e);
      const r = cv.getBoundingClientRect();
-     this._drawerOrigin = nd ? { x: r.left + e.offsetX, y: r.top + e.offsetY } : null;
+     this._drawerOrigin = nd ? { x: r.left + sxUp, y: r.top + syUp } : null;
      this.selected = nd;
      this.pathIds = [];
      this._computeTrunkBranch(nd);
@@ -5171,11 +5391,12 @@ export class GraphController {
    (e) => {
     e.preventDefault();
     this._markInteracting();
-    const [wxBefore, wyBefore] = toWorld(e.offsetX, e.offsetY);
+    const [sx, sy] = getCanvasPos(e);
+    const [wxBefore, wyBefore] = toWorld(sx, sy);
     const factor = Math.exp(-e.deltaY * 0.0014);
     const nk = Math.max(0.28, Math.min(3.2, this.cam.k * factor));
-    const nx = wxBefore - (e.offsetX - cv.clientWidth / 2) / nk;
-    const ny = wyBefore - (e.offsetY - cv.clientHeight / 2) / nk;
+    const nx = wxBefore - (sx - cv.clientWidth / 2) / nk;
+    const ny = wyBefore - (sy - cv.clientHeight / 2) / nk;
     this._glideCameraTo(nx, ny, nk, { immediate: true });
    },
    { passive: false }
@@ -5189,18 +5410,71 @@ export class GraphController {
   });
   this.root.querySelector('#btnGraphZoomFit')?.addEventListener('click', () => this.fitCamera());
   const dispPanel = this.root.querySelector('#graphDisplayPanel');
+  const dispBackdrop = this.root.querySelector('#graphDisplayBackdrop');
   const dispBtn = this.root.querySelector('#btnGraphDisplayToggle');
   const mobFilterBtn = this.root.querySelector('#btnGraphMobFilter');
+  let dispCloseTimer = 0;
   const setDispOpen = (open) => {
-   this.displayPanelOpen = Boolean(open);
-   dispPanel?.classList.toggle('hidden', !this.displayPanelOpen);
-   dispBtn?.classList.toggle('on', this.displayPanelOpen);
-   mobFilterBtn?.classList.toggle('on', this.displayPanelOpen);
-   if (this.displayPanelOpen && dispPanel && (window.innerWidth || 1280) > 860) {
-    dispPanel.style.removeProperty('top');
-    dispPanel.style.removeProperty('max-height');
+   const nextOpen = Boolean(open);
+   this.displayPanelOpen = nextOpen;
+   dispBtn?.classList.toggle('on', nextOpen);
+   mobFilterBtn?.classList.toggle('on', nextOpen);
+   if (!dispPanel) return;
+   clearTimeout(dispCloseTimer);
+   const isMobDisp = (window.innerWidth || 1280) <= 860;
+   if (nextOpen) {
+    dispPanel.classList.remove('is-closing', 'hidden');
+    if (dispBackdrop) {
+     if (isMobDisp) {
+      dispBackdrop.classList.remove('is-closing', 'hidden');
+     } else {
+      dispBackdrop.classList.add('hidden');
+     }
+    }
+    if (!isMobDisp) {
+     dispPanel.style.removeProperty('top');
+     dispPanel.style.removeProperty('max-height');
+    }
+    requestAnimationFrame(() => {
+     dispPanel.querySelectorAll('.seg').forEach((s) => s._kwSyncGlide?.(false));
+    });
+   } else if (!dispPanel.classList.contains('hidden')) {
+    if (isReducedMotion()) {
+     dispPanel.classList.remove('is-closing');
+     dispPanel.classList.add('hidden');
+     dispBackdrop?.classList.remove('is-closing');
+     dispBackdrop?.classList.add('hidden');
+    } else {
+     dispPanel.classList.add('is-closing');
+     if (dispBackdrop && !dispBackdrop.classList.contains('hidden')) {
+      dispBackdrop.classList.add('is-closing');
+     }
+     dispCloseTimer = setTimeout(() => {
+      if (!this.displayPanelOpen) {
+       dispPanel.classList.remove('is-closing');
+       dispPanel.classList.add('hidden');
+       dispBackdrop?.classList.remove('is-closing');
+       dispBackdrop?.classList.add('hidden');
+      }
+     }, scaledMs(isMobDisp ? 250 : 170));
+    }
    }
   };
+  this._setDispOpen = setDispOpen;
+  let dispBdDown = false;
+  dispBackdrop?.addEventListener('pointerdown', (e) => {
+   if (e.target === dispBackdrop) dispBdDown = true;
+  });
+  dispBackdrop?.addEventListener('pointerup', (e) => {
+   if (dispBdDown && e.target === dispBackdrop) {
+    dispBdDown = false;
+    setDispOpen(false);
+   }
+  });
+  dispBackdrop?.addEventListener('pointercancel', () => { dispBdDown = false; });
+  this.root.querySelectorAll('#gPerspectiveSeg, #gLayoutSeg, #gPerspectiveDockMob, #gPerspectiveSegMob, #gLayoutSegMob, #gTierSeg, #gScopeSeg, #gScopeDirSeg, #gColorSeg, #gGridSeg').forEach((seg) => {
+   attachFluidSegSlider(seg);
+  });
   dispBtn?.addEventListener('click', (e) => {
    e.stopPropagation();
    setDispOpen(!this.displayPanelOpen);
@@ -5232,7 +5506,11 @@ export class GraphController {
    const b = e.target.closest('[data-persp]');
    if (!b) return;
    this.root.querySelector(`#gPerspectiveSeg [data-persp="${b.dataset.persp}"]`)?.click();
-   this.root.querySelectorAll('#gPerspectiveSegMob [data-persp]').forEach((x) => x.classList.toggle('on', x === b));
+  });
+  this.root.querySelector('#gPerspectiveDockMob')?.addEventListener('click', (e) => {
+   const b = e.target.closest('[data-persp]');
+   if (!b) return;
+   this.root.querySelector(`#gPerspectiveSeg [data-persp="${b.dataset.persp}"]`)?.click();
   });
   this.root.querySelector('#gLayoutSegMob')?.addEventListener('click', (e) => {
    const b = e.target.closest('[data-l]');
@@ -5280,21 +5558,38 @@ export class GraphController {
   });
   const legendBox = this.root.querySelector('#graphLegendBox');
   const legendBtn = this.root.querySelector('#btnGraphLegendToggle');
+  const legendChev = legendBtn?.querySelector('.kw-fold-chev');
+  let legendCloseTimer = 0;
+  const setLegendOpen = (nextOpen) => {
+   if (!legendBox) return;
+   clearTimeout(legendCloseTimer);
+   legendBtn?.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+   legendChev?.classList.toggle('is-open', nextOpen);
+   if (nextOpen) {
+    legendBox.classList.remove('is-closing');
+    legendBox.classList.add('is-open');
+   } else if (legendBox.classList.contains('is-open')) {
+    if (isReducedMotion()) {
+     legendBox.classList.remove('is-open', 'is-closing');
+    } else {
+     legendBox.classList.add('is-closing');
+     legendCloseTimer = setTimeout(() => {
+      legendBox.classList.remove('is-open', 'is-closing');
+     }, scaledMs(170));
+    }
+   }
+  };
   legendBtn?.addEventListener('click', (e) => {
    e.stopPropagation();
-   const nextOpen = !legendBox?.classList.contains('is-open');
-   legendBox?.classList.toggle('is-open', nextOpen);
-   legendBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+   const curOpen = legendBox?.classList.contains('is-open') && !legendBox?.classList.contains('is-closing');
+   setLegendOpen(!curOpen);
   });
   cv.addEventListener('pointerdown', () => {
    if (this.displayPanelOpen) {
-    this.displayPanelOpen = false;
-    dispPanel?.classList.add('hidden');
-    dispBtn?.classList.remove('on');
+    setDispOpen(false);
    }
    if (legendBox?.classList.contains('is-open')) {
-    legendBox.classList.remove('is-open');
-    legendBtn?.setAttribute('aria-expanded', 'false');
+    setLegendOpen(false);
    }
   });
   this.root.querySelector('#btnGraphMoreMenu')?.addEventListener('click', (e) => {
@@ -5303,9 +5598,9 @@ export class GraphController {
     [
      { value: 'refresh', icon: ICONS.refresh, label: '刷新知识网视图', sub: '重新载入最新概念节点与布局' },
      { value: 'pairs', icon: ICONS.modeFeynman, label: '易混概念成对辨析', sub: '挑出相近易混淆的知识点两两对比边界' },
-     { value: 'curate', icon: ICONS.sparkles, label: 'AI 整理知识网（提案入草稿箱）', sub: '按脏社区常量窗口查重合并、补连边并经 DAG 护栏检验' },
-     { value: 'health', icon: ICONS.tune, label: '图谱健康体检', sub: '检查悬空笔记、孤立率、环路与近似重复 Tag' },
-     { value: 'sync', icon: ICONS.refresh, label: '同步带 Tag 笔记并清幽灵', sub: '同步全部 #Tag 笔记并回收已删笔记残留节点' },
+     { value: 'curate', icon: ICONS.sparkles, label: 'AI 整理知识网（提案入草稿箱）', sub: '自动查重合并标签、补充遗漏关联并校验无循环依赖' },
+     { value: 'health', icon: ICONS.tune, label: '图谱健康体检', sub: '检查未创建双链、孤立节点、前置环路与近似重复标签' },
+     { value: 'sync', icon: ICONS.refresh, label: '同步带标签笔记并清理失效项', sub: '同步全部 #标签 笔记并回收已删笔记残留节点' },
      { value: 'pyramid', icon: ICONS.navLearn, label: '更新分层摘要', sub: '重新计算学科聚类与主题概括' },
      { value: 'fit', icon: ICONS.expandWin, label: '适应画布视野', sub: '缩放并居中显示当前全部节点' },
     ],
@@ -5322,11 +5617,24 @@ export class GraphController {
      else if (act === 'pyramid') this.root.querySelector('#btnBuildPyramid')?.click();
      else if (act === 'fit') this.fitCamera();
     },
-    { headerTitle: '知识脉络工具', width: 268 }
+    { headerTitle: '知识脉络工具', width: 280, maxHeight: 460 }
    );
   });
 
-  this.root.querySelector('#graphDrawerBackdrop')?.addEventListener('click', () => this._closeDrawer());
+  const drawerBackdrop = this.root.querySelector('#graphDrawerBackdrop');
+  let drawerBdDown = false;
+  drawerBackdrop?.addEventListener('pointerdown', (e) => {
+   if (e.target === drawerBackdrop) drawerBdDown = true;
+  });
+  drawerBackdrop?.addEventListener('pointerup', (e) => {
+   if (drawerBdDown && e.target === drawerBackdrop && performance.now() - (this._drawerOpenedAt || 0) > 120) {
+    drawerBdDown = false;
+    this._closeDrawer();
+   } else {
+    drawerBdDown = false;
+   }
+  });
+  drawerBackdrop?.addEventListener('pointercancel', () => { drawerBdDown = false; });
   if (this._escHandler) window.removeEventListener('keydown', this._escHandler);
   this._escHandler = (e) => {
    if (e.key !== 'Escape' || !this.root?.classList.contains('active')) return;
@@ -5339,6 +5647,10 @@ export class GraphController {
     this._stopTimelapse(true);
     return;
    }
+   if (this.displayPanelOpen) {
+    setDispOpen(false);
+    return;
+   }
    if (this.selected) {
     this._closeDrawer();
    }
@@ -5349,7 +5661,6 @@ export class GraphController {
    const b = e.target.closest('[data-l]');
    if (!b) return;
    const target = b.dataset.l;
-   this.root.querySelectorAll('#gLayoutSeg button').forEach((x) => x.classList.toggle('on', x === b));
    const listLayer = this.root.querySelector('#graphListLayer');
    const zoomEl = this.root.querySelector('.graph-zoom-ctrl');
    const legendEl = this.root.querySelector('.graph-legend-box');
@@ -5358,6 +5669,7 @@ export class GraphController {
     listLayer?.classList.remove('hidden');
     zoomEl?.classList.add('hidden');
     legendEl?.classList.add('hidden');
+    this._syncLayoutSegUi();
     this.renderListView();
    } else {
     this.viewMode = 'graph';
@@ -5365,6 +5677,7 @@ export class GraphController {
     zoomEl?.classList.remove('hidden');
     legendEl?.classList.remove('hidden');
     this.applyLayout(target);
+    this._syncLayoutSegUi();
     this._persistPrefs();
    }
   });
@@ -5518,6 +5831,7 @@ export class GraphController {
    this.colorMode = b.dataset.cm || 'mastery';
    this.root.querySelectorAll('#gColorSeg button').forEach((x) => x.classList.toggle('on', x === b));
    this._persistPrefs();
+   this._syncGraphLegend();
    this.requestRender();
   });
   this.root.querySelector('#btnAddColorGroup')?.addEventListener('click', () => {
@@ -5526,6 +5840,7 @@ export class GraphController {
    this.colorMode = 'groups';
    this.root.querySelectorAll('#gColorSeg button').forEach((x) => x.classList.toggle('on', x.dataset.cm === 'groups'));
    this._persistPrefs();
+   this._syncGraphLegend();
    this._renderColorGroupsEditor();
    const inputs = this.root.querySelectorAll('.kw-gdp-grp-inp');
    inputs[inputs.length - 1]?.focus();
@@ -5589,6 +5904,12 @@ export class GraphController {
    this._scheduleForceRecompute();
   });
   this.root.querySelector('#btnGraphTimelapse')?.addEventListener('click', () => this._startTimelapse());
+  const toggleTimelapse = () => {
+   if (this._timelapse?.active) this._stopTimelapse(true);
+   else this._startTimelapse();
+  };
+  this.root.querySelector('#btnGraphHudTimelapse')?.addEventListener('click', toggleTimelapse);
+  this.root.querySelector('#btnGraphMobTimelapse')?.addEventListener('click', toggleTimelapse);
   this.root.querySelector('#btnTlPlayPause')?.addEventListener('click', () => {
    if (!this._timelapse.active) return;
    const total = this._timelapse.sortedIds.length;
@@ -5658,9 +5979,9 @@ export class GraphController {
    else if (this.noteOverlayOpen && this.selected) this.openNoteOverlay(this.selected);
   });
   this.root.querySelector('#btnSyncGraphSources')?.addEventListener('click', async () => {
-   if (isMobileUnconfigured()) {
+   if (!isDesktopConnected()) {
     await this.reloadData();
-    toast('已从手机同步缓存刷新知识网（如需重新从全库抽取概念，请在电脑同步）', '◎', 3200);
+    toast('已从本机笔记与知识图谱缓存刷新脉络', '✓', 2600);
     return;
    }
    toast('正在从笔记库与知识库提取概念并构建脉络…', '◎');
@@ -5790,27 +6111,180 @@ export class GraphController {
   });
  }
 
- async openCurateGraphModal() {
-  if (isMobileUnconfigured()) {
-   toast('手机离线模式暂不支持服务端 AI 知识网整理，请连接电脑端使用', '!');
-   return;
+ _computeLocalGraphHealth() {
+  const raw = this._rawGraphData || {};
+  const concepts = (Array.isArray(raw.nodes) ? raw.nodes : this.nodes || []).filter(
+   (n) => n && n.id && n.kind !== 'subject_hub' && n.kind !== 'unresolved' && n.kind !== 'note_leaf' && String(n.name || '').trim()
+  );
+  const links = Array.isArray(raw.links) ? raw.links : this.links || [];
+  const unresolved = Array.isArray(raw.unresolved_links) ? raw.unresolved_links : (this.nodes || []).filter((n) => n?.kind === 'unresolved');
+  const notes = Array.isArray(raw.note_nodes) ? raw.note_nodes : [];
+
+  const deg = new Map();
+  concepts.forEach((c) => deg.set(c.id, 0));
+  for (const l of links) {
+   if (deg.has(l.src)) deg.set(l.src, (deg.get(l.src) || 0) + 1);
+   if (deg.has(l.dst)) deg.set(l.dst, (deg.get(l.dst) || 0) + 1);
   }
-  toast('AI 正在按脏社区常量窗口扫描知识网…', '✓');
-  let res;
-  try {
-   res = await api.post('/api/graph/curate', { stage_to_drafts: true });
-  } catch (e) {
-   toast(e?.message || '整理知识网失败', '✕');
-   return;
+  let isolatedCount = 0;
+  for (const v of deg.values()) {
+   if (v === 0) isolatedCount += 1;
+  }
+  const totalConcepts = concepts.length;
+  const isolatedRatio = totalConcepts ? isolatedCount / totalConcepts : 0;
+
+  // 前置环路检测（DFS 三色法）
+  const prereqAdj = new Map();
+  for (const l of links) {
+   if (l.type === 'prereq' || l.type === 'prerequisite') {
+    if (!prereqAdj.has(l.src)) prereqAdj.set(l.src, []);
+    prereqAdj.get(l.src).push(l.dst);
+   }
+  }
+  const color = new Map();
+  let cycleCount = 0;
+  const dfsCycle = (u) => {
+   color.set(u, 1);
+   for (const v of prereqAdj.get(u) || []) {
+    const st = color.get(v) || 0;
+    if (st === 1) cycleCount += 1;
+    else if (st === 0) dfsCycle(v);
+   }
+   color.set(u, 2);
+  };
+  for (const u of prereqAdj.keys()) {
+   if (!color.get(u)) dfsCycle(u);
+  }
+
+  // 近似重复概念/标签检测（归一化同形与包含关系）
+  const normKey = (s) => String(s || '').toLowerCase().replace(/[\s_\-·/()（）【】[\]]+/g, '');
+  const dups = [];
+  const seenPair = new Set();
+  for (let i = 0; i < concepts.length; i++) {
+   const a = concepts[i];
+   const ka = normKey(a.name);
+   if (ka.length < 2) continue;
+   for (let j = i + 1; j < concepts.length; j++) {
+    const b = concepts[j];
+    const kb = normKey(b.name);
+    if (kb.length < 2) continue;
+    const isExactNorm = ka === kb;
+    const isNearContain = !isExactNorm && Math.min(ka.length, kb.length) >= 3 && Math.abs(ka.length - kb.length) <= 2 && (ka.includes(kb) || kb.includes(ka));
+    if (!isExactNorm && !isNearContain) continue;
+    const pKey = a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`;
+    if (seenPair.has(pKey)) continue;
+    seenPair.add(pKey);
+    const keepA = (deg.get(a.id) || 0) >= (deg.get(b.id) || 0);
+    const keep = keepA ? a : b;
+    const drop = keepA ? b : a;
+    dups.push({
+     keep_id: keep.id,
+     keep_name: keep.name,
+     drop_id: drop.id,
+     drop_name: drop.name,
+     reason: isExactNorm ? '名称仅空格或符号不同，建议合并为同一标签' : '名称高度相近，疑似同义重复标签',
+    });
+    if (dups.length >= 12) break;
+   }
+   if (dups.length >= 12) break;
+  }
+
+  // 宽泛章节级概念检测
+  const coarse = concepts
+   .filter((c) => /(?:第[一二三四五六七八九十\d]+[章讲节]|总复习|概论|综合专题|全套)/.test(String(c.name || '')))
+   .slice(0, 8)
+   .map((c) => ({ id: c.id, name: c.name, reason: '章节级宽泛主题，建议拆细为可检验的小知识点' }));
+
+  const danglingCount = unresolved.length;
+  const totalBindings = notes.reduce((acc, nt) => acc + (Array.isArray(nt?.concept_ids) ? nt.concept_ids.length : 0), 0);
+  const penalty = Math.min(60, danglingCount * 3 + cycleCount * 10 + dups.length * 4 + Math.round(isolatedRatio * 20));
+  return {
+   score: Math.max(40, 100 - penalty),
+   total_concepts: totalConcepts,
+   total_links: links.length,
+   total_note_bindings: totalBindings,
+   isolated_count: isolatedCount,
+   isolated_ratio: isolatedRatio,
+   dangling_count: danglingCount,
+   prereq_cycle_count: cycleCount,
+   coarse_count: coarse.length,
+   coarse_concepts: coarse,
+   duplicate_candidates: dups,
+   local_computed: true,
+  };
+ }
+
+ async openCurateGraphModal() {
+  let res = null;
+  if (isDesktopConnected()) {
+   toast('AI 正在扫描知识网，排查重复标签与遗漏关联…', '◎');
+   try {
+    res = await api.post('/api/graph/curate', { stage_to_drafts: true });
+   } catch (e) {
+    toast(e?.message || '整理知识网失败', '✕');
+    return;
+   }
+  } else {
+   const health = this._computeLocalGraphHealth();
+   const conceptList = (this._rawGraphData?.nodes || this.nodes || [])
+    .filter((n) => n && n.id && n.kind !== 'subject_hub' && n.kind !== 'unresolved' && n.kind !== 'note_leaf')
+    .slice(0, 45);
+   const subjSet = new Set(conceptList.map((c) => c.subject || '通用'));
+   let ops = [];
+   if (hasConfiguredDirectModel() && conceptList.length >= 2) {
+    toast('AI 正在分析本机知识网，生成合并与补链建议…', '◎');
+    try {
+     const briefNodes = conceptList.map((c) => ({ id: c.id, name: c.name, subject: c.subject || '通用' }));
+     const briefLinks = (this._rawGraphData?.links || this.links || []).slice(0, 60).map((l) => ({ src: l.src, dst: l.dst, type: l.type }));
+     const { json } = await completeDirectJsonTurn({
+      systemPrompt:
+       '你是知识图谱整理助手。请根据给定的概念节点与连边，提出最多 6 条高价值整理操作（合并同义重复标签 merge_tags，或补充明确的前置/关联边 add_link，绝不制造前置环路）。严格返回 JSON：{"ops":[{"op":"merge_tags","keep_id":"...","keep_name":"...","drop_id":"...","drop_name":"...","reason":"..."},{"op":"add_link","src_id":"...","src_name":"...","dst_id":"...","dst_name":"...","type":"prereq|relates","reason":"..."}]}。',
+      userPrompt: `概念列表：\n${JSON.stringify(briefNodes)}\n\n现有连边：\n${JSON.stringify(briefLinks)}\n\n请返回严格 JSON。`,
+      maxTokens: 1400,
+     });
+     if (json && Array.isArray(json.ops)) {
+      ops = json.ops.filter((op) => op && (op.op === 'merge_tags' || op.op === 'add_link')).slice(0, 8);
+     }
+    } catch {}
+   }
+   if (!ops.length && health.duplicate_candidates.length) {
+    ops = health.duplicate_candidates.slice(0, 6).map((d) => ({
+     op: 'merge_tags',
+     keep_id: d.keep_id,
+     keep_name: d.keep_name,
+     drop_id: d.drop_id,
+     drop_name: d.drop_name,
+     reason: d.reason,
+    }));
+   }
+   let draft = null;
+   if (ops.length) {
+    try {
+     const staged = await api.post('/api/learn/drafts', {
+      items: [
+       {
+        kind: 'graph_patch',
+        title: `知识网整理提案（${ops.length} 项）`,
+        source_type: 'graph_curate',
+        source_label: '知识网 AI 整理',
+        payload: { ops },
+       },
+      ],
+     });
+     draft = staged?.items?.[0] || null;
+     window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+    } catch {}
+   }
+   res = { communities_scanned: Math.max(1, subjSet.size), ops, draft };
   }
   const ops = res?.ops || [];
   const draft = res?.draft || null;
   openModal({
-   title: 'AI 知识网局域整理提案',
+   title: 'AI 知识网整理提案',
    width: 580,
    bodyHTML: `
     <div style="display:grid;gap:12px">
-     <div class="tiny">已扫描 ${Number(res?.communities_scanned || 0)} 个活跃社区（常量窗口 + DAG 无环与度数硬护栏），产出 <b>${ops.length}</b> 项整理建议${draft ? '（已暂存草稿箱）' : ''}：</div>
+     <div class="tiny">已扫描 ${Number(res?.communities_scanned || 0)} 个知识主题分区（自动校验无循环依赖），产出 <b>${ops.length}</b> 项整理建议${draft ? '（已暂存草稿箱）' : ''}：</div>
      ${
       ops.length
        ? `<div style="display:grid;gap:8px;max-height:44vh;overflow-y:auto">
@@ -5818,7 +6292,7 @@ export class GraphController {
            .map(
             (op) => `<div class="card" style="padding:10px 12px">
              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span class="chip accent">${esc(op.op === 'merge_tags' ? '合并同义 Tag' : op.op === 'add_link' ? '补充有向关系' : op.op === 'retype_link' ? '修正边类型' : '修剪旧边')}</span>
+              <span class="chip accent">${esc(op.op === 'merge_tags' ? '合并同义标签' : op.op === 'add_link' ? '补充知识关联' : op.op === 'retype_link' ? '修正关系类型' : '清理冗余连边')}</span>
               <b style="font-size:13px">${esc(op.op === 'merge_tags' ? `${op.drop_name} → ${op.keep_name}` : op.op === 'add_link' ? `${op.src_name} → ${REL_LABEL[op.type] || op.type} → ${op.dst_name}` : op.link_id || '')}</b>
              </div>
              <div class="tiny" style="margin-top:4px">${esc(op.reason || '')}</div>
@@ -5826,12 +6300,12 @@ export class GraphController {
            )
            .join('')}
          </div>`
-       : `<div class="tiny" style="padding:14px;border:1px dashed var(--line);border-radius:var(--radius-sm)">当前知识网结构干净，暂未发现需要合并的同义 Tag 或缺失关键边。</div>`
+       : `<div class="tiny" style="padding:14px;border:1px dashed var(--line);border-radius:var(--radius-sm)">当前知识网结构干净，暂未发现需要合并的重复标签或缺失的关键关联。${!isDesktopConnected() && !hasConfiguredDirectModel() ? '（在设置中配置手机直连模型后，可开启更深入的 AI 关联发现）' : ''}</div>`
      }
     </div>
    `,
    footHTML: `
-    <button type="button" class="btn" id="btnCloseCurateModal">稍后在草稿箱审阅</button>
+    <button type="button" class="btn" id="btnCloseCurateModal">${draft ? '稍后在草稿箱审阅' : '关闭'}</button>
     ${draft ? `<button type="button" class="btn primary" id="btnApplyCurateNow">立即批准并执行全部 (${ops.length})</button>` : ''}
    `,
    onMount: (mRoot, close) => {
@@ -5842,6 +6316,7 @@ export class GraphController {
       close();
       await this.reloadData();
       window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+      window.dispatchEvent(new CustomEvent('kw:draft-status-changed'));
       toast(`已应用 ${done?.committed?.applied_count ?? ops.length} 项知识网整理提案`, '✓');
      } catch (e) {
       toast(e?.message || '执行整理提案失败', '✕');
@@ -5852,16 +6327,15 @@ export class GraphController {
  }
 
  async openGraphHealthModal() {
-  if (isMobileUnconfigured()) {
-   toast('请连接电脑端查看图谱健康体检', '!');
-   return;
-  }
-  let h;
-  try {
-   h = await api.get('/api/graph/health');
-  } catch (e) {
-   toast(e?.message || '获取图谱体检失败', '✕');
-   return;
+  let h = null;
+  if (isDesktopConnected()) {
+   try {
+    h = await api.get('/api/graph/health');
+   } catch {
+    h = this._computeLocalGraphHealth();
+   }
+  } else {
+   h = this._computeLocalGraphHealth();
   }
   const dups = h?.duplicate_candidates || [];
   const coarseList = h?.coarse_concepts || [];
@@ -5872,11 +6346,11 @@ export class GraphController {
     <div style="display:grid;gap:12px">
      <div style="display:grid;grid-template-columns:repeat(4, 1fr);gap:8px">
       <div class="card" style="padding:10px;text-align:center"><div class="tiny">健康评分</div><b class="mono kw-num" style="font-size:20px">${Number(h?.score ?? 100)}</b></div>
-      <div class="card" style="padding:10px;text-align:center"><div class="tiny">悬空笔记</div><b class="mono kw-num" style="font-size:20px">${Number(h?.dangling_count ?? 0)}</b></div>
-      <div class="card" style="padding:10px;text-align:center"><div class="tiny">先修环路</div><b class="mono kw-num" style="font-size:20px">${Number(h?.prereq_cycle_count ?? 0)}</b></div>
+      <div class="card" style="padding:10px;text-align:center"><div class="tiny">未创建双链</div><b class="mono kw-num" style="font-size:20px">${Number(h?.dangling_count ?? 0)}</b></div>
+      <div class="card" style="padding:10px;text-align:center"><div class="tiny">前置环路</div><b class="mono kw-num" style="font-size:20px">${Number(h?.prereq_cycle_count ?? 0)}</b></div>
       <div class="card" style="padding:10px;text-align:center"><div class="tiny">宽泛章节</div><b class="mono kw-num" style="font-size:20px">${Number(h?.coarse_count ?? 0)}</b></div>
      </div>
-     <div class="tiny">概念总数 ${Number(h?.total_concepts ?? 0)} · 连边 ${Number(h?.total_links ?? 0)} · 笔记-Tag 绑定 ${Number(h?.total_note_bindings ?? 0)} · 孤立节点 ${Number(h?.isolated_count ?? 0)}（${Math.round(Number(h?.isolated_ratio ?? 0) * 100)}%）</div>
+     <div class="tiny">概念总数 ${Number(h?.total_concepts ?? 0)} · 连边 ${Number(h?.total_links ?? 0)} · 笔记关联 ${Number(h?.total_note_bindings ?? 0)} · 孤立节点 ${Number(h?.isolated_count ?? 0)}（${Math.round(Number(h?.isolated_ratio ?? 0) * 100)}%）${h?.local_computed ? ' · 本地实时体检' : ''}</div>
      ${
       coarseList.length
        ? `<div>

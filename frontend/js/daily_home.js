@@ -3,7 +3,7 @@
   - 完整支持零用户信息的纯净空状态与一键制定/AI拆解学习目标
   - 数据全部复用 /api/learn/* 与 /api/graph/*，并支持离线缓存兜底
 */
-import { api, cacheGet, cacheSet, getApiBase, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { api, cacheGet, cacheSet, getApiBase, isDesktopConnected, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { getUiLang, t, translateUiString } from './i18n.js?v=84';
 import { hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
 import {
@@ -13,7 +13,7 @@ import {
  recordLocalCardReviewForSync,
  recordLocalPlanCompletionForSync,
 } from './sync_manager.js?v=84';
-import { esc, toast, openModal, openPopover, openServerConfigModal, stripThinkingText, renderStatusMark } from './ui.js?v=84';
+import { esc, toast, openModal, openPopover, enhanceSelects, openServerConfigModal, stripThinkingText, renderStatusMark } from './ui.js?v=84';
 import { renderMarkdown, renderInlineMath, truncateMathSafe } from './markdown.js?v=84';
 import { getOriginFromEvent } from './transitions.js?v=84';
 import { openGoalPlannerModal, openOnboardingModal, syncGlobalDemoModeIndicator } from './onboarding_goals.js?v=84';
@@ -49,6 +49,7 @@ import {
   statusShapeSVG,
   statusColor,
   daysUntil,
+  sanitizeRecommendationReason,
 } from './daily_home_helpers.js?v=84';
 
 export class DailyHomeController {
@@ -72,6 +73,8 @@ export class DailyHomeController {
   this._lastLiveUpdateAt = 0;
   this._editLayoutMode = false;
   this._draggingBentoId = '';
+  this._foldedCards = new Set();
+  this._expandedPlanIdx = null;
   if (typeof window !== 'undefined' && !window.__kwDailyDirtyBound) {
    window.__kwDailyDirtyBound = true;
    const markDirtyAndMaybeRefresh = (source = '') => {
@@ -192,8 +195,25 @@ export class DailyHomeController {
    const prereqDiag = val(10, null);
    const crossInsights = val(11, null);
    const extensions = val(12, []);
-   const calMonth = val(13, null);
+   let calMonth = val(13, null);
    const learningPathsRaw = val(14, null);
+   // 严格以服务端逻辑今日日期为准更新 _logicalTodayDate，防止浏览器墙钟跨月导致月历拉错月份
+   const logicalIsoRaw = String(plan?.logical_today || plan?.date || todayQueue?.effective_today || report?.until || '').trim();
+   const logicalIsoMatch = logicalIsoRaw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+   if (logicalIsoMatch) {
+    this._logicalTodayDate = new Date(
+     Number(logicalIsoMatch[1]),
+     Number(logicalIsoMatch[2]) - 1,
+     Number(logicalIsoMatch[3])
+    );
+   }
+   const expectedMonth = this._monthStrForOffset(this._calMonthOffset || 0);
+   if (!this.offline && expectedMonth && calMonth?.month !== expectedMonth) {
+    try {
+     const freshCal = await api.get(`/api/learn/calendar?month=${encodeURIComponent(expectedMonth)}`);
+     if (freshCal?.month) calMonth = freshCal;
+    } catch {}
+   }
    if (calMonth?.month) {
     this._calMonthCache[calMonth.month] = calMonth;
    }
@@ -437,7 +457,7 @@ export class DailyHomeController {
   const tx = (zh, en, ja) => (lang === 'en' ? en : lang === 'ja' ? ja : zh);
   const hostNow = new Date();
   const localIsoFallback = `${hostNow.getFullYear()}-${String(hostNow.getMonth() + 1).padStart(2, '0')}-${String(hostNow.getDate()).padStart(2, '0')}`;
-  const todayIsoKey = plan.date || report?.until || localIsoFallback;
+  const todayIsoKey = plan.logical_today || plan.date || d.todayQueue?.effective_today || report?.until || localIsoFallback;
   const isoDateMatch = String(todayIsoKey || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
   const logicalDate = isoDateMatch
    ? new Date(Number(isoDateMatch[1]), Number(isoDateMatch[2]) - 1, Number(isoDateMatch[3]))
@@ -488,7 +508,7 @@ export class DailyHomeController {
    goal && goal.days_remaining !== undefined && goal.days_remaining !== null
     ? Number(goal.days_remaining)
     : goal
-    ? daysUntil(goal.target_date)
+    ? daysUntil(goal.target_date, this._logicalTodayDate)
     : null;
   const progRatio = Number(plan.progress?.ratio || 0);
   const progPct = Math.round(progRatio * 100);
@@ -499,13 +519,31 @@ export class DailyHomeController {
   const distinctCardsCount = new Set((cards || []).slice(this.cardIdx).map((c) => c?.id).filter(Boolean)).size;
   const planPinned = Boolean(plan.pinned);
   const mainlineInfo = plan.mainline || null;
+  const goalProg = goal?.goal_progress && typeof goal.goal_progress === 'object' ? goal.goal_progress : null;
+  const hasGoalProg = Boolean(goal && goalProg && Number(goalProg.total || 0) > 0);
+  const activeConceptPool = (concepts || []).filter(
+   (c) => Number(c?.mastery || 0) > 0 || c?.status === 'learning' || c?.status === 'review' || c?.status === 'mastered'
+  );
+  const avgActiveConceptRatio = activeConceptPool.length
+   ? activeConceptPool.reduce((acc, c) => acc + Math.max(0, Math.min(1, Number(c?.mastery || 0))), 0) / activeConceptPool.length
+   : 0;
+  const ringRatio = hasGoalProg
+   ? Math.max(0, Math.min(1, Number(goalProg.ratio ?? goalProg.avg_mastery ?? 0)))
+   : goal && avgActiveConceptRatio > 0
+   ? avgActiveConceptRatio
+   : progRatio;
+  const ringPct =
+   hasGoalProg && goalProg.pct !== undefined && goalProg.pct !== null
+    ? Math.max(0, Math.min(100, Math.round(Number(goalProg.pct))))
+    : Math.round(ringRatio * 100);
+  const ringAriaLabel = goal ? tx('目标累计进度', 'Goal Progress', '目標の累計進捗') : tx('今日完成度', 'Today progress', '本日の進捗');
   try {
    // 手机功能球外圈细环显示今日计划进度
    window.__kwPlanProgress = plan.progress || null;
    window.dispatchEvent(new CustomEvent('kw:plan-progress', { detail: plan.progress || null }));
   } catch {}
   const ringLen = 175.9;
-  const ringOffset = (ringLen * (1 - Math.min(1, Math.max(0, progRatio)))).toFixed(1);
+  const ringOffset = (ringLen * (1 - Math.min(1, Math.max(0, ringRatio)))).toFixed(1);
   const paceLabel = !goal && !(plan.blocks || []).length
    ? { text: tx('点击制定首个目标 →', 'Set your first goal →', '最初の目標を設定 →'), color: 'var(--accent)' }
    : progRatio >= 0.7 || (plan.blocks?.length && planDone >= plan.blocks.length)
@@ -558,7 +596,7 @@ export class DailyHomeController {
   const routedTutorId = chatMetaForStatus.routes?.tutor || chatMetaForStatus.routes?.chat || '';
   const tutorIsDemo = !hasDirectLlm && (this.offline || (chatMetaForStatus.demo_mode === true) || (Array.isArray(chatMetaForStatus.models) && chatMetaForStatus.models.length > 0 && (!routedTutorId || routedTutorId === 'mock')));
   const tutorStatusShort = tutorIsDemo ? tx('离线演示模式', 'Offline Demo Mode', 'オフラインデモ') : tx(`${esc(tutorTitle)} 已就绪`, `${esc(tutorTitle)} Ready`, `${esc(tutorTitle)} 準備完了`);
-  const tutorStatusLong = tutorIsDemo ? tx('◇ 离线演示模式 · 未配置云端密钥，零报错畅游全功能（随时可配模型）', '◇ Offline Demo Mode · Zero-error preview without an API key (connect anytime)', '◇ オフラインデモモード · キー未設定でもエラーなしで体験可能') : tx(`${esc(tutorTitle)} 已就绪`, `${esc(tutorTitle)} Ready`, `${esc(tutorTitle)} 準備完了`);
+  const tutorStatusLong = tutorIsDemo ? tx('◇ 离线演示模式 · 随时可配模型', '◇ Offline Demo Mode · Connect model anytime', '◇ オフラインデモ · いつでもモデル設定可') : tx(`${esc(tutorTitle)} 已就绪`, `${esc(tutorTitle)} Ready`, `${esc(tutorTitle)} 準備完了`);
   const hideOfflineBanner = sessionStorage.getItem('kw_hide_daily_offline') === '1';
   const conflictCnt = getPendingSyncConflicts().length;
   const tq = d.todayQueue || { items: [], counts: { cards: 0, wrong: 0, nodes: 0, notes: 0, total: 0 }, sprint_config: { rollover_hour: 0, buffer_days: 3, daily_minutes: 60 } };
@@ -655,11 +693,10 @@ export class DailyHomeController {
      ${ICONS.sidebarToggle}
     </button>
     <div class="daily-crumb">
-     <span class="daily-sun-ico hide-on-mobile" style="color:var(--accent);display:inline-grid;place-items:center">
+     <span class="daily-sun-ico hide-on-mobile">
       <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"><circle cx="9" cy="9" r="3.2"/><path d="M9 1.8v2.1M9 14.1v2.1M1.8 9h2.1M14.1 9h2.1M3.9 3.9l1.5 1.5M12.6 12.6l1.5 1.5M14.1 3.9l-1.5 1.5M5.4 12.6l-1.5 1.5"/></svg>
      </span>
      <span>今日</span>
-     <span class="tiny hide-on-mobile">学习总览</span>
     </div>
     <div style="flex:1" class="hide-on-mobile"></div>
     <button type="button" class="btn sm kw-conflict-badge" data-global-conflict-badge="1" id="btnDailyConflicts" style="${conflictCnt ? '' : 'display:none'}" title="有待确认的同步冲突">${ICONS.alert}<span>${conflictCnt} 组冲突</span></button>
@@ -682,35 +719,27 @@ export class DailyHomeController {
    <div class="scroll-page daily-scroll" data-edge-fade="y">
     <div class="page-wrap daily-wrap">
      ${
-      ((this.offline && !hasDirectLlm) || forcePreviewBanner) && !hideOfflineBanner
-       ? `<div class="kw-banner-grow ${this._bannerShownOnce ? 'is-open' : ''}" id="dailyBannerWrap"><div class="kw-banner-grow-inner">
-          <div class="kw-slim-banner info" id="dailyOfflineBanner">
-           <span class="kw-slim-dot"></span>
-           <span class="kw-slim-txt" id="dailyOfflineStatusTxt">${
-            isMob
-             ? '配好模型即可直接提问，连电脑可同步资料'
-             : '本机服务未响应，可配直连模型或检查连接'
-           }</span>
-           <div class="kw-slim-acts">
-            <button type="button" class="btn sm primary" id="btnOfflineDirectModel">配模型</button>
-            ${isMob ? `<button type="button" class="btn sm" id="btnOfflineQuickDiscover">连电脑</button>` : `<button type="button" class="btn sm" id="btnOfflineCfg">连手机</button>`}
-            <button type="button" class="kw-slim-close" id="btnDismissOfflineBanner" title="收起提示" aria-label="关闭提示">×</button>
-           </div>
-          </div>
-         </div></div>`
-       : ''
-     }
-
-     ${
       isBrandNewEmpty
        ? `<header class="daily-head">
           <div class="daily-head-main">
            <div class="tiny mono daily-date-line">${esc(dateHeaderLine)}</div>
            <h1 class="daily-greet-title">${esc(greetTitle)}</h1>
           </div>
-          <div class="kw-stage-pill-box" data-stage-key="${esc(adaptive.stage_key || 'neutral')}">
-           <span class="kw-meta-tag">${esc(adaptive.stage_label || '纯净中立模式')}</span>
-           <span class="tiny mono">建议 ${Number(adaptive.recommended_block_minutes || 25)}′/节</span>
+          <div class="daily-head-right">
+           <div class="daily-goal-box" id="dailyGoalRingBtn" role="button" tabindex="0" title="${esc(tx('点这里设置学习目标、学段与每日时长', 'Set study goals, stage & daily pace', '目標・学段・学習時間を設定'))}" style="cursor:pointer">
+            <svg class="daily-goal-ring-svg" viewBox="0 0 80 80" width="70" height="70" aria-label="${esc(tx('制定目标与计划', 'Set Goal & Plan', '目標と計画'))}">
+             <circle cx="40" cy="40" r="34" fill="none" stroke="var(--line)" stroke-width="1"/>
+             <circle cx="40" cy="40" r="28" fill="none" stroke="var(--line)" stroke-width="2"/>
+             <circle id="dailyGoalRingArc" cx="40" cy="40" r="28" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-linecap="round"
+              stroke-dasharray="${ringLen}" stroke-dashoffset="${ringLen}" data-target-offset="${ringLen}" transform="rotate(-90 40 40)"/>
+             <text id="dailyGoalRingPct" x="40" y="46" text-anchor="middle" font-size="18" font-weight="600" fill="var(--ink)" class="mono kw-num">0%</text>
+            </svg>
+            <div class="daily-goal-meta">
+             <div class="tiny daily-goal-sub">${esc(adaptive.has_identity ? (this.app.userEduLabel || adaptive.stage_label || tx('尚未设定目标', 'No goal set', '目標未設定')) : tx('目标与学段', 'Goal & Stage', '目標と学段'))}</div>
+             <div class="daily-goal-main">${tx('+ 制定计划', '+ Set Plan', '+ 計画を設定')}</div>
+             <div class="tiny daily-goal-pace" id="dailyGoalPace"><span style="color:var(--accent)">${esc(tx(`每日 ${this.app.userDailyMinutes || 60} 分钟 →`, `${this.app.userDailyMinutes || 60} min/day →`, `1日${this.app.userDailyMinutes || 60}分 →`))}</span></div>
+            </div>
+           </div>
           </div>
          </header>
          <article class="card daily-empty-welcome" data-stage-key="${esc(adaptive.stage_key || 'neutral')}">
@@ -728,14 +757,11 @@ export class DailyHomeController {
            ${tutorIsDemo ? `<button type="button" class="btn sm" id="btnEmptySetupCloudModel">${esc(tx('接入云端 / 套餐模型 →', 'Connect Cloud / Plan Model →', 'クラウド・月額モデルを設定 →'))}</button>` : ''}
            <button type="button" class="btn sm" id="btnEmptyGoChat">${esc(t('home.enter_chat'))}</button>
            <button type="button" class="btn sm" id="btnEmptyGoStore">${esc(t('home.open_store'))}</button>
-           <button type="button" class="btn sm ghost" id="btnHeroSetGoal">◎ ${esc(t('home.set_goal'))}</button>
-           <button type="button" class="btn sm ghost" id="btnHeroInitGuide">${adaptive.has_identity ? '切换学段与方向' : '告诉 AI 我的学段'}</button>
           </div>
-          <div class="tiny" id="dailyEmptyHonestHint" style="margin-top:10px;color:var(--ink-3);line-height:1.6">
-           尚未产生真实学习记录，不展示预设模板推荐；在对话、笔记或题库开始学习后，今日主线、前置补漏、遗忘复习与跨学科关联将由真实知识图谱与遗忘曲线自动生成。
+          <div class="tiny" id="dailyEmptyHonestHint" style="margin-top:8px;color:var(--ink-3);line-height:1.55">
+           ${esc(tx('开始首次对话、笔记或刷题，或点右上角进度环定个目标，今日主线与遗忘曲线将自动生成。', 'Start a chat, note, or quiz—or tap the top-right ring to set a goal—to generate your daily plan.', '最初の会話・ノート・演習、または右上のリングから目標を設定すると今日の計画が自動生成されます。'))}
           </div>
-         </article>
-         ${this._renderAdaptiveCalibrationStrip(adaptive)}`
+         </article>`
        : `
      <header class="daily-head">
       <div class="daily-head-main">
@@ -747,13 +773,13 @@ export class DailyHomeController {
         ${this._editLayoutMode ? ICONS.check : ICONS.pluginVault}<span>${this._editLayoutMode ? '完成编辑' : '编辑布局'}</span>
        </button>
        <div class="daily-goal-box" id="dailyGoalRingBtn" role="button" tabindex="0" title="点这里制定或修改学习目标" style="cursor:pointer">
-       <svg class="daily-goal-ring-svg" viewBox="0 0 80 80" width="70" height="70" aria-label="今日完成度">
+       <svg class="daily-goal-ring-svg" viewBox="0 0 80 80" width="70" height="70" aria-label="${esc(ringAriaLabel)}">
         <circle cx="40" cy="40" r="34" fill="none" stroke="var(--line)" stroke-width="1"/>
         <circle cx="40" cy="40" r="28" fill="none" stroke="var(--line)" stroke-width="2"/>
         <circle id="dailyGoalRingArc" cx="40" cy="40" r="28" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-linecap="round"
          stroke-dasharray="${ringLen}" stroke-dashoffset="${this._ringAnimated ? ringOffset : ringLen}" data-target-offset="${ringOffset}" transform="rotate(-90 40 40)"
          style="transition:stroke-dashoffset 600ms var(--ease-out)"/>
-        <text id="dailyGoalRingPct" x="40" y="46" text-anchor="middle" font-size="18" font-weight="600" fill="var(--ink)" class="mono kw-num">${progPct}%</text>
+        <text id="dailyGoalRingPct" x="40" y="46" text-anchor="middle" font-size="18" font-weight="600" fill="var(--ink)" class="mono kw-num">${ringPct}%</text>
        </svg>
        <div class="daily-goal-meta">
         <div class="tiny daily-goal-sub" title="${esc(activeGoals.length > 1 ? activeGoals.map((g) => g.title).join(' / ') : goal?.title || '')}">${goal ? esc(goal.title) : tx('尚未设定目标', 'No goal set', '目標未設定')}</div>
@@ -761,14 +787,18 @@ export class DailyHomeController {
          ${
           goal
            ? remDays !== null
-            ? tx(`距目标 <span class="mono">${remDays}</span> 天`, `<span class="mono">${remDays}</span>d to target`, `目標まで <span class="mono">${remDays}</span> 日`)
+            ? remDays === 0
+             ? tx('目标日就在今天', 'Target date is today', '目標日は今日です')
+             : remDays < 0
+             ? `<span style="color:var(--warn)">${tx(`已过目标日 <span class="mono">${Math.abs(remDays)}</span> 天 · 点此延期`, `Overdue by <span class="mono">${Math.abs(remDays)}</span>d · Reschedule`, `目標日を <span class="mono">${Math.abs(remDays)}</span> 日超過 · 延期`)}</span>`
+             : tx(`距目标 <span class="mono">${remDays}</span> 天`, `<span class="mono">${remDays}</span>d to target`, `目標まで <span class="mono">${remDays}</span> 日`)
             : tx(`每日 <span class="mono">${goal.daily_minutes || 60}</span> 分钟`, `<span class="mono">${goal.daily_minutes || 60}</span> min / day`, `1日 <span class="mono">${goal.daily_minutes || 60}</span> 分`)
            : tx('+ 制定目标', '+ Set Goal', '+ 目標を設定')
          }
         </div>
         <div class="tiny daily-goal-pace" id="dailyGoalPace">${
          (plan.blocks || []).length
-          ? `${plan.progress?.done || 0}/${plan.progress?.total || 0} · `
+          ? `${tx('今日', 'Today', '本日')} ${plan.progress?.done || 0}/${plan.progress?.total || 0} · `
           : ''
         }<span style="color:${paceLabel.color}">${paceLabel.text}</span></div>
        </div>
@@ -777,6 +807,16 @@ export class DailyHomeController {
      </header>
 
      ${(() => {
+      const foldToggleHTML = (key) => {
+       const isFolded = this._foldedCards?.has(key);
+       return `<button type="button" class="btn sm ghost kw-fold-toggle ${isFolded ? 'is-collapsed' : ''}" data-card-fold="${esc(key)}" aria-expanded="${isFolded ? 'false' : 'true'}" title="${isFolded ? '展开板块' : '折叠板块'}">
+        <span>${isFolded ? '展开' : '折叠'}</span>
+        <svg class="kw-fold-chev" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg>
+       </button>`;
+      };
+      const isPathFolded = this._foldedCards?.has('learning_path');
+      const isPlanFolded = this._foldedCards?.has('plan');
+      const isRecFolded = this._foldedCards?.has('flashcards');
       const moduleHtmlMap = {
        calibration: this._renderAdaptiveCalibrationStrip(adaptive),
        review_guard: this._renderReviewGuardSection(plan, cards, wrong, prereqDiag),
@@ -787,71 +827,46 @@ export class DailyHomeController {
           hero || priNew
            ? `
             <div class="daily-hero-eyebrow-row">
-             <span class="daily-hero-kicker">
-              <span>${recBundle.hasReviewBeforeNew ? tx('今日主线 · 先复习再学新', "Today's Focus · Review First", '今日のメイン · 復習してから新学習') : tx('今日主线', "Today's Focus", '今日のメイン')}</span>
+             <span class="daily-hero-kicker kw-num">
+              <span>${esc(heroSubjClean || tx('今日主线', "Today's Focus", '今日のメイン'))}</span>
+              ${hero ? `<span class="daily-hero-sep">·</span><span>${esc(tx(`掌握度 ${Math.round(Number(hero.mastery || 0) * 100)}%`, `Mastery ${Math.round(Number(hero.mastery || 0) * 100)}%`, `習得度 ${Math.round(Number(hero.mastery || 0) * 100)}%`))}</span>` : ''}
+              ${planPinned ? `<span class="daily-hero-sep">·</span><span>${esc(tx('已锁定', 'Pinned', '固定中'))}</span>` : ''}
              </span>
-             ${planPinned ? `<span class="kw-meta-tag is-warn" id="dailyHeroPinnedTag" title="今日主线已锁定：跨科探索仅记录学习时长与概念事件">主线已锁定</span>` : mainlineInfo?.source === 'activity' ? `<span class="kw-meta-tag is-ok" id="dailyHeroLiveTag" title="${esc(mainlineInfo.switched_from ? `已由“${mainlineInfo.switched_from}”实时切换` : '随当前学习实时切换')}">实时主线</span>` : ''}
-             ${heroSubjClean ? `<span class="kw-meta-tag">${esc(heroSubjClean)}</span>` : ''}
-             ${Number(plan.today_minutes || 0) > 0 ? `<span class="kw-meta-tag kw-num" title="今日累计真实学习时长（含对话、做题与复习）">今日已学 ${Number(plan.today_minutes || 0)} 分钟</span>` : ''}
-             ${todayReviewsCnt > 0 ? `<span class="kw-meta-tag kw-num" id="dailyHeroReviewsBadge" data-today-reviews="${todayReviewsCnt}" title="今日已完成记忆卡复习次数">今日已复习 ${todayReviewsCnt} 次</span>` : ''}
-             ${hero ? `<span class="kw-meta-tag kw-num" title="仅代表当前知识点 ${esc(heroTitle)} 的掌握度">${tx(`本节点掌握 ${Math.round(Number(hero.mastery || 0) * 100)}%`, `Node Mastery ${Math.round(Number(hero.mastery || 0) * 100)}%`, `習得度 ${Math.round(Number(hero.mastery || 0) * 100)}%`)}</span>` : ''}
-             ${tutorIsDemo ? `<button type="button" class="kw-text-link tiny" id="btnHeroModelHint" title="当前未配置在线模型，正以离线演示模式运行">${tx('◇ 离线演示模式 · 去配置模型 →', '◇ Offline Demo Mode · Setup Model →', '◇ オフラインデモ · モデル設定 →')}</button>` : ''}
             </div>
             <h2 class="daily-hero-title">${renderInlineMath(heroTitle)}</h2>
-            <p class="muted daily-hero-desc">${renderInlineMath(heroDesc)}</p>
-            ${
-             recBundle.hasReviewBeforeNew && priRev
-              ? `<div class="daily-review-hint-bar ${priRev.kind === 'wrong' ? 'is-wrong' : 'is-review'}">
-                  <span class="kw-meta-tag ${priRev.kind === 'wrong' ? 'is-err' : 'is-warn'}">${priRev.kind === 'wrong' ? '错题复习' : '到期复习'}</span>
-                  <span class="daily-review-hint-txt" data-edge-fade="x">${renderInlineMath(priRev.title)}</span>
-                 </div>`
-              : ''
-            }
             <div class="daily-hero-actions">
              ${
               recBundle.hasReviewBeforeNew && priRev
                ? `<button type="button" class="btn sm primary daily-hero-cta-main" id="btnHeroReviewFirst" data-rec-id="${esc(priRev.id)}" data-rec-title="${esc(priRev.title)}" data-rec-mode="${esc(priRev.mode)}" data-rec-prompt="${esc(priRev.prompt)}">
-                   <span>先复习再学新 →</span>
+                   <span>${esc(tx('先复习再学新 →', 'Review First →', '復習してから学ぶ →'))}</span>
                   </button>
                   <button type="button" class="btn sm daily-hero-cta-sub" id="btnHeroStartTutor" data-concept="${esc(heroTitle)}" data-concept-id="${esc(hero?.id || priNew?.conceptId || '')}" data-rec-id="${esc(priNew?.id || '')}">
-                   <span>直接新学</span>
+                   <span>${esc(tx('直接新学', 'Learn New', '新しく学ぶ'))}</span>
                   </button>`
                : sameTopicSess
-               ? `<button type="button" class="btn sm primary daily-hero-cta-main" id="btnHeroContinueTopic" data-sid="${esc(sameTopicSess.id)}" title="继续上次关于 ${esc(heroTitle)} 的对话">
-                   <span>继续学习 · ${esc(distillConceptShort(heroTitle, 8))} →</span>
+               ? `<button type="button" class="btn sm primary daily-hero-cta-main" id="btnHeroContinueTopic" data-sid="${esc(sameTopicSess.id)}">
+                   <span>${esc(tx('继续学习 →', 'Continue →', '学習を続ける →'))}</span>
                   </button>
-                  <button type="button" class="btn sm daily-hero-cta-sub" id="btnHeroStartTutor" data-concept="${esc(heroTitle)}" data-concept-id="${esc(hero?.id || priNew?.conceptId || '')}" data-rec-id="${esc(priNew?.id || '')}" title="围绕 ${esc(heroTitle)} 新开一条全新对话">
-                   <span>新开对话重学</span>
+                  <button type="button" class="btn sm daily-hero-cta-sub" id="btnHeroStartTutor" data-concept="${esc(heroTitle)}" data-concept-id="${esc(hero?.id || priNew?.conceptId || '')}" data-rec-id="${esc(priNew?.id || '')}">
+                   <span>${esc(tx('新开对话', 'New Chat', '新しい会話'))}</span>
                   </button>`
-               : `<button type="button" class="btn sm primary daily-hero-cta-main" id="btnHeroStartTutor" data-concept="${esc(heroTitle)}" data-concept-id="${esc(hero?.id || priNew?.conceptId || '')}" data-rec-id="${esc(priNew?.id || '')}" title="围绕 ${esc(heroTitle)} 新开一节导师课">
-                   <span>新学 · ${esc(distillConceptShort(heroTitle, 8))} →</span>
+               : `<button type="button" class="btn sm primary daily-hero-cta-main" id="btnHeroStartTutor" data-concept="${esc(heroTitle)}" data-concept-id="${esc(hero?.id || priNew?.conceptId || '')}" data-rec-id="${esc(priNew?.id || '')}">
+                   <span>${esc(tx('开始学习 →', 'Start Learning →', '学習を始める →'))}</span>
+                  </button>
+                  <button type="button" class="btn sm daily-hero-cta-sub" id="btnHeroSetGoal">
+                   <span>${esc(tx('制定目标', 'Set Goal', '目標設定'))}</span>
                   </button>`
-             }
-             ${
-              hasMeaningfulSess && lastSess
-               ? `<button type="button" class="btn sm ghost daily-hero-cta-resume" id="btnHeroResumeSess" data-sid="${esc(lastSess.id)}" title="继续另一条未结束会话：${esc(lastSess.title || '上次对话')}">
-                  <span class="kw-resume-lbl">回到上次：${esc(lastSess.title || '上次对话')}</span>
-                 </button>`
-               : !sameTopicSess
-               ? `<button type="button" class="btn sm ghost daily-hero-cta-resume" id="btnHeroSetGoal">多任务目标</button>`
-               : ''
              }
             </div>
            `
            : `
             <div class="daily-hero-eyebrow-row">
-             <span class="daily-hero-kicker"><span>${esc(tx(`全新知识空间 · ${tutorTitle} 已连接`, `Fresh Workspace · ${tutorTitle} Ready`, `新しい学習空間 · ${tutorTitle} 接続済み`))}</span></span>
+             <span class="daily-hero-kicker"><span>${esc(tx(`全新知识空间 · ${tutorTitle}`, `Fresh Workspace · ${tutorTitle}`, `新しい学習空間 · ${tutorTitle}`))}</span></span>
             </div>
-            <h2 class="daily-hero-title">开启你的第一个学习主题</h2>
-            <p class="muted daily-hero-desc">
-             ${esc(tx(`先设定学习目标，让 ${tutorTitle} 自动拆解知识路径与每日计划。`, `Set a study goal so ${tutorTitle} can map your learning path and daily plan.`, `学習目標を設定すると、${tutorTitle} が学習パスと今日の計画を自動で作成します。`))}
-            </p>
+            <h2 class="daily-hero-title">${esc(tx('开启你的第一个学习主题', 'Start your first topic', '最初の学習テーマを始める'))}</h2>
             <div class="daily-hero-actions">
-             <button type="button" class="btn sm primary daily-hero-cta-main" id="btnHeroInitGuide">
-              <span>设置学段与专业</span>
-             </button>
-             <button type="button" class="btn sm daily-hero-cta-sub" id="btnHeroSetGoal">
-              <span>制定学习目标</span>
+             <button type="button" class="btn sm primary daily-hero-cta-main" id="btnHeroSetGoal">
+              <span>${esc(tx('制定目标与计划 →', 'Set Goal & Plan →', '目標と計画を設定 →'))}</span>
              </button>
             </div>
            `
@@ -870,46 +885,33 @@ export class DailyHomeController {
        </div>
       </article>`,
        learning_path: `<article class="card daily-expandable" id="dailyLearningPathCard">
-        <div class="row-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px">
-         <div style="cursor:pointer" data-expand-card="path" title="点击展开完整学习路径详情">
+        <div class="row-between" style="margin-bottom:${isPathFolded ? '0' : '8px'};flex-wrap:wrap;gap:6px">
+         <div style="cursor:pointer;display:flex;align-items:baseline;gap:7px;min-width:0;flex-wrap:wrap" data-expand-card="path" title="点击查看完整学习路径与掌握度调节">
           <b>${esc(t('home.learning_path'))}</b>
-          <span class="tiny" id="dailyPathAnchorLbl" style="margin-left:6px">${(() => {
+          <span class="tiny" id="dailyPathAnchorLbl">${(() => {
            const lp = d.learningPaths || {};
            const ap = lp.active_path;
            const activeTr = (lp.tracks || []).find((tr) => tr.id === lp.active_id);
            const dispName = activeTr?.label || ap?.anchor?.name || prereqDiag?.anchor?.name || '';
            const len = ap?.length || pathConcepts.length || 0;
-           if (!dispName) return '按你的聊天与在学内容自动更新';
-           const srcCue =
-            activeTr?.source_tag === 'chat'
-             ? ' · 随对话更新'
-             : activeTr?.source_tag === 'note'
-             ? ' · 关联笔记'
-             : '';
-           return `${esc(dispName)}${len > 1 ? ` · ${len} 步` : ''}${srcCue}`;
+           if (!dispName) return '按对话与在学自动更新';
+           return `${esc(dispName)}${len > 1 ? ` · ${len} 步` : ''}`;
           })()}</span>
           ${
            this._lastLiveUpdateSource === 'chat_turn' && Date.now() - (this._lastLiveUpdateAt || 0) < 15000
-            ? `<span class="chip ok" id="dailyPathLiveBadge" style="margin-left:6px">已按刚才对话更新</span>`
+            ? `<span class="chip ok" id="dailyPathLiveBadge">已随对话更新</span>`
             : ''
           }
          </div>
-         <div style="display:flex;gap:4px;flex-wrap:wrap">
-          <button type="button" class="btn sm ${d.learningPaths?.active_path?.anchor?.is_coarse ? '' : 'ghost'}" id="btnCustomizeCurPath" title="结合具体聊天内容与在学记录定制、拆细或让 AI 自动更新路径">${
-           d.learningPaths?.active_path?.anchor?.is_coarse ? '拆细 / 定制' : '定制 / 按聊更新'
-          }</button>
-          ${
-           d.learningPaths?.active_id
-            ? `<button type="button" class="btn sm ghost" id="btnDismissCurPath" title="从今日学习路径移除此条路径（保留笔记与图谱）">移除路径</button>`
-            : ''
-          }
-          <button type="button" class="btn sm ghost" id="btnDailyToGraph">${esc(t('home.go_graph'))}</button>
+         <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+          <button type="button" class="btn sm ghost" data-expand-card="path" title="查看完整学习路径与掌握度调节">详情 ↗</button>
+          ${foldToggleHTML('learning_path')}
          </div>
         </div>
+        <div class="kw-fold-grid ${isPathFolded ? 'is-collapsed' : ''}" data-card-fold-body="learning_path"><div class="kw-fold-inner">
         ${(() => {
          const tracks = d.learningPaths?.tracks || [];
          const activeId = d.learningPaths?.active_id || '';
-         // 只有 1 条已合并路径时隐藏切换栏，保持画面彻底干净
          if (tracks.length <= 1) return '';
          const maxDefault = 5;
          let visibleTracks = tracks;
@@ -953,11 +955,10 @@ export class DailyHomeController {
            }
           </div>`;
         })()}
-        <div id="dailyPathStageBody">
+        <div id="dailyPathStageBody" class="kw-daily-path-stage-cap">
          ${this._renderPathSVG(pathConcepts, gaps, concepts, plan, prereqDiag, d.learningPaths?.active_path || null, d.learningPaths?.recent_sessions || [])}
         </div>
         ${(() => {
-         // 底部只保留最多 1 行轻量行动提示（不重复堆砌已在上方图里画出的前置节点与后续列表）
          const ap = d.learningPaths?.active_path || null;
          const curDiag = ap?.diagnostics || prereqDiag;
          const coarseNodes = (ap?.nodes || []).filter((n) => n.is_coarse);
@@ -975,7 +976,7 @@ export class DailyHomeController {
              <span>${esc(topRed.name)}</span>
              <span class="mono tiny">${Math.round(Number(topRed.mastery || 0) * 100)}%</span>
             </button>
-            <button type="button" class="kw-prereq-chip-add" data-insert-prereq="${esc(topRed.id || topRed.name)}" data-insert-anchor="${esc(curDiag?.anchor?.name || '')}" title="一键插入今日计划首位">+计划</button>
+            <button type="button" class="kw-prereq-chip-add" data-insert-prereq="${esc(topRed.id || topRed.name)}" data-insert-anchor="${esc(curDiag?.anchor?.name || '')}" title="一键加入今日队列">+ 加入今日队列</button>
            </span>`);
          } else if (ap && ap.length <= 1 && ap.anchor?.name) {
           bits.push(`<span class="tiny">暂未连前置</span>
@@ -988,6 +989,7 @@ export class DailyHomeController {
          }
          return bits.length ? `<div class="kw-gap-pill-row">${bits.join('')}</div>` : '';
         })()}
+        </div></div>
        </article>`,
        extensions: `<article class="card" id="dailyUnifiedRecsCard" style="padding:11px 13px">
         <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
@@ -1005,7 +1007,7 @@ export class DailyHomeController {
            subject: ex.subject || ex.relation_label || '延伸专题',
            anchor: ex.anchor_concept || '',
            anchorEngaged: Boolean(ex.anchor_engaged),
-           reason: ex.cut_in_reason || '',
+           reason: sanitizeRecommendationReason(ex.cut_in_reason || '', ex.target_concept, ex.anchor_concept || ''),
            mode: 'tutor',
            conceptId: ex.target_id || '',
            prompt: ex.entry_prompt || (ex.anchor_engaged ? `从已学的${ex.anchor_concept}切入讲讲${ex.target_concept}` : `先简短铺垫${ex.anchor_concept}，再带我切入${ex.target_concept}`),
@@ -1014,7 +1016,12 @@ export class DailyHomeController {
            relationLabel: ex.relation_label || '延伸',
           }));
           const seenT = new Set(extMapped.map((x) => String(x.title || '').trim().toLowerCase()));
-          const backfill = (recBundle.top4 || []).filter((x) => !seenT.has(String(x.title || '').trim().toLowerCase()));
+          const backfill = (recBundle.top4 || [])
+           .filter((x) => !seenT.has(String(x.title || '').trim().toLowerCase()))
+           .map((x) => ({
+            ...x,
+            reason: sanitizeRecommendationReason(x.reason || '', x.title, x.anchor || ''),
+           }));
           const cardsToShow = [...extMapped, ...backfill].slice(0, 4);
           if (!cardsToShow.length) {
            return `<div class="tiny" style="grid-column:1/-1;padding:12px 2px;color:var(--ink-3);line-height:1.55">当前尚未形成可延伸的知识图谱邻域；继续学习新概念或建立关联笔记后，将自动呈现 1 跳延伸专题。</div>`;
@@ -1036,7 +1043,7 @@ export class DailyHomeController {
                 : `<span class="tiny" style="color:var(--ink-3);display:inline-flex;align-items:center;gap:2px">切入 <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg></span>`
               }
              </div>
-             <div class="daily-rec-title">${renderInlineMath(rc.title)}</div>
+             <div class="daily-rec-title" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:normal">${renderInlineMath(rc.title)}</div>
              ${rc.anchor ? `<div class="tiny kw-ext-anchor">${rc.anchorEngaged ? '关联已学' : '关联前置'}：${esc(rc.anchor)}</div>` : ''}
              <div class="tiny daily-rec-reason">${renderInlineMath(rc.reason || '')}</div>
             </button>`
@@ -1046,62 +1053,78 @@ export class DailyHomeController {
         </div>
        </article>`,
        plan: `<article class="card daily-expandable" id="dailyPlanCard">
-        <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-         <div style="cursor:pointer" data-expand-card="plan" title="点击放大查看今日完整计划与多目标详情">
-          <b>${esc(t('home.today_plan'))} (${planHeaderMinutes} ${esc(t('unit.min'))})</b>
-          <div class="tiny">勾选完成 · 点击直接进入</div>
+        <div class="row-between" style="margin-bottom:${isPlanFolded ? '0' : '8px'};flex-wrap:wrap;gap:6px">
+         <div style="cursor:pointer;display:flex;align-items:baseline;gap:7px" data-expand-card="plan" title="点击打开今日队列管理">
+          <b>今日队列</b>
+          <span class="mono tiny kw-num">${planDone}/${(plan.blocks || []).length}${planHeaderMinutes ? ` · ${planHeaderMinutes}′` : ''}</span>
          </div>
          <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
-          <button type="button" class="btn sm ${planPinned ? 'on' : 'ghost'}" id="btnDailyPinMainline" data-pinned="${planPinned ? '1' : '0'}" aria-pressed="${planPinned ? 'true' : 'false'}" title="${planPinned ? '已锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写剩余计划块（点击解锁）' : '锁定今日主线：跨科探索仅记录学习时长与概念事件，不改写当日剩余计划块'}">
-           <span style="display:inline-flex;align-items:center;gap:4px">${planPinned ? ICONS.pinFilled : ICONS.pin}<span>${planPinned ? '已锁主线' : '锁主线'}</span></span>
-          </button>
-          <button type="button" class="btn sm ghost" id="btnDailyAiPlan" title="让 AI 结合多任务目标与题库智能编排">AI 编排</button>
-          <button type="button" class="btn sm ghost" data-expand-card="plan">放大</button>
+          <button type="button" class="btn sm ghost" data-expand-card="plan">管理 ↗</button>
+          ${foldToggleHTML('plan')}
          </div>
         </div>
-        <div class="daily-plan-list">
+        <div class="kw-fold-grid ${isPlanFolded ? 'is-collapsed' : ''}" data-card-fold-body="plan"><div class="kw-fold-inner">
+        <div class="daily-plan-list kw-queue-clean-list">
          ${
           (plan.blocks || []).length
            ? (plan.blocks || [])
-             .slice(0, 5)
-             .map(
-              (b, idx) => `<div class="daily-plan-row kw-num-row ${b.done ? 'done' : ''} ${b.kind === 'prereq' ? 'is-prereq-block' : ''}" data-plan-row-idx="${idx}">
-               <label class="daily-plan-check">
-                <span class="kw-num-idx kw-num">${String(idx + 1).padStart(2, '0')}</span>
-                <span class="kw-spring-check">
-                 <input type="checkbox" data-daily-plan-idx="${idx}" ${b.done ? 'checked' : ''}>
-                 <span class="kw-spring-box" aria-hidden="true">
-                  <span class="kw-spring-fill"></span>
-                  <svg class="kw-spring-tick" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4l2.8 2.8 5.6-6"/></svg>
+             .slice(0, 4)
+             .map((b, idx) => {
+              const isRowOpen = this._expandedPlanIdx === idx;
+              const cleanTitle = b.kind === 'prereq'
+               ? String(b.title || '').replace(/^(?:前置补漏[：:\s]*)+/, '').trim() || b.title
+               : String(b.title || '').replace(/^(?:前置补漏[：:\s]*){2,}/, '前置补漏：');
+              const cleanDetail = cleanReasonText(b.detail || '');
+              return `<div class="daily-plan-row kw-queue-row ${b.done ? 'done' : ''} ${b.kind === 'prereq' ? 'is-prereq-block' : ''} ${isRowOpen ? 'is-expanded' : ''}" data-plan-row-idx="${idx}">
+               <div class="kw-queue-row-head">
+                <label class="daily-plan-check-only" title="勾选完成">
+                 <span class="kw-spring-check">
+                  <input type="checkbox" data-daily-plan-idx="${idx}" ${b.done ? 'checked' : ''}>
+                  <span class="kw-spring-box" aria-hidden="true">
+                   <span class="kw-spring-fill"></span>
+                   <svg class="kw-spring-tick" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 7.4l2.8 2.8 5.6-6"/></svg>
+                  </span>
                  </span>
-                </span>
-                <span class="daily-plan-txt">
+                </label>
+                <button type="button" class="kw-queue-row-trigger" data-plan-toggle-row="${idx}" aria-expanded="${isRowOpen ? 'true' : 'false'}">
                  <span class="daily-plan-title">
-                  ${b.kind === 'prereq' ? '<span class="kw-meta-tag is-err" style="margin-right:4px">前置补漏</span>' : ''}
-                  ${renderInlineMath(
-                   b.kind === 'prereq'
-                    ? String(b.title || '').replace(/^(?:前置补漏[：:\s]*)+/, '').trim() || b.title
-                    : String(b.title || '').replace(/^(?:前置补漏[：:\s]*){2,}/, '前置补漏：')
-                  )}
+                  ${b.kind === 'prereq' ? '<span class="kw-meta-tag is-err" style="margin-right:4px">前置</span>' : ''}
+                  ${renderInlineMath(cleanTitle)}
                  </span>
-                 <span class="tiny daily-plan-detail" style="display:block">${renderInlineMath(cleanReasonText(b.detail || ''))}</span>
-                </span>
-               </label>
-               <div style="display:flex;align-items:center;gap:6px;flex:none">
-                <span class="mono tiny kw-num">${b.minutes}′</span>
-                <button type="button" class="btn sm ghost" data-plan-go="${idx}" data-kind="${esc(
-               b.kind
-              )}" data-title="${esc(b.title)}" data-ref="${esc(b.refs?.[0] || '')}">去完成</button>
+                 <span class="tiny kw-queue-row-meta mono kw-num">${b.minutes} 分钟</span>
+                </button>
+                <button type="button" class="icon-btn kw-queue-chev-btn" data-plan-toggle-row="${idx}" aria-label="展开或收起任务详情">
+                 <svg class="kw-fold-chev" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg>
+                </button>
                </div>
-              </div>`
-             )
+               <div class="kw-fold-grid ${isRowOpen ? '' : 'is-collapsed'}">
+                <div class="kw-fold-inner">
+                 <div class="kw-queue-row-body">
+                  ${cleanDetail ? `<div class="tiny daily-plan-detail">${renderInlineMath(cleanDetail)}</div>` : ''}
+                  <div class="kw-queue-row-acts">
+                   <button type="button" class="btn sm" data-plan-go="${idx}" data-kind="${esc(b.kind)}" data-title="${esc(b.title)}" data-ref="${esc(b.refs?.[0] || '')}">开始学习 →</button>
+                   ${!b.done ? `<button type="button" class="btn sm ghost" data-plan-defer="${idx}" title="顺延到稍后再学">顺延</button>` : ''}
+                  </div>
+                 </div>
+                </div>
+               </div>
+              </div>`;
+             })
              .join('')
            : `<div style="padding:18px 8px;text-align:center">
               <div class="muted" style="font-size:13px;margin-bottom:8px">今天还没有排具体任务</div>
-              <button type="button" class="btn sm" id="btnEmptyPlanGoal">+ 制定目标生成计划</button>
+              <button type="button" class="btn sm" id="btnEmptyPlanGoal">+ 制定目标生成队列</button>
              </div>`
          }
         </div>
+        ${
+         (plan.blocks || []).length > 4
+          ? `<button type="button" class="kw-queue-overflow-btn" data-expand-card="plan">
+              <span>+ 其余 ${(plan.blocks || []).length - 4} 项任务</span>
+              <span>查看完整队列 ↗</span>
+             </button>`
+          : ''
+        }
         ${
          Array.isArray(plan.actual_explore) && plan.actual_explore.length
           ? `<div class="kw-plan-explore-strip">
@@ -1125,17 +1148,20 @@ export class DailyHomeController {
          const roll = Array.isArray(drw.rollover) ? drw.rollover : [];
          const park = Array.isArray(drw.parking) ? drw.parking : [];
          const drwTotal = roll.length + park.length;
-         if (!drwTotal) return '';
          const open = Boolean(this._planDrawerOpen);
          return `<div class="kw-plan-drawer ${open ? 'is-open' : ''}">
            <button type="button" class="kw-plan-drawer-toggle" id="btnTogglePlanDrawer" aria-expanded="${open}">
-            <span>顺延与稍后查 (${drwTotal})</span>
-            <span class="tiny">${roll.length ? `顺延 ${roll.length}` : ''}${roll.length && park.length ? ' · ' : ''}${park.length ? `稍后查 ${park.length}` : ''}</span>
+            <span>${drwTotal ? `顺延与稍后查 (${drwTotal})` : '随手记 · 稍后查'}</span>
+            <span class="tiny">${roll.length ? `顺延 ${roll.length}` : ''}${roll.length && park.length ? ' · ' : ''}${park.length ? `稍后查 ${park.length}` : (!drwTotal ? '+ 记一条' : '')}</span>
             <svg class="kw-fold-chev ${open ? 'is-open' : ''}" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg>
            </button>
            ${
             open
              ? `<div class="kw-plan-drawer-list">
+                 <div style="display:flex;gap:6px;margin-bottom:6px">
+                  <input class="input" id="dailyQuickParkInp" placeholder="记一个以后想查的概念或疑问…" style="flex:1;height:30px;font-size:12.5px">
+                  <button type="button" class="btn sm" id="btnDailyQuickParkAdd">暂存</button>
+                 </div>
                  ${roll
                   .map(
                    (r) => `<div class="kw-plan-drawer-row">
@@ -1161,88 +1187,27 @@ export class DailyHomeController {
            }
           </div>`;
         })()}
+        </div></div>
        </article>`,
        cross_insight: `<article class="card daily-expandable" id="dailyInsightCard">
         ${this._renderInsightCardInnerHTML(insights, insightRecs, [], concepts, crossInsights)}
        </article>`,
        flashcards: `<article class="card daily-expandable" id="dailyFlashCard">
-        <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <b>${curCard ? `${esc(t('home.flashcards'))} (${Math.min(this.cardIdx + 1, cards.length)}/${cards.length}${curCard._requeued ? ' · 重练' : ''})` : wrong.length ? `${esc(t('home.mistakes'))} (${wrong.length})` : esc(t('home.rhythm'))}</b>
-          <span class="kw-meta-tag kw-num" id="dailyTodayReviewsBadge" data-today-reviews="${todayReviewsCnt}" title="今日已完成的记忆卡复习次数">今日已复习 ${todayReviewsCnt} 次</span>
+        <div class="row-between" style="margin-bottom:${isRecFolded ? '0' : '8px'};flex-wrap:wrap;gap:6px">
+         <div style="cursor:pointer;display:flex;align-items:baseline;gap:7px;min-width:0" data-expand-card="report" title="查看本周学习档案与详细周报">
+          <b style="white-space:nowrap">学习记录与月历</b>
+          <span class="mono tiny kw-num" style="white-space:nowrap">${esc(tx(`本周 ${displayReportMinutes} 分钟`, `${displayReportMinutes}m/wk`, `今週 ${displayReportMinutes} 分`))}</span>
          </div>
-         <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
-          <button type="button" class="btn sm ghost" data-expand-card="flash">${esc(t('home.flashcards'))} (${distinctCardsCount})</button>
-          <button type="button" class="btn sm ghost" id="btnDailyToWrong">${esc(t('home.mistakes'))} (${wrong.length})</button>
-          <button type="button" class="btn sm ghost" data-expand-card="report">${esc(t('home.report_btn'))}</button>
+         <div style="display:flex;gap:4px;align-items:center;flex-wrap:nowrap;flex-shrink:0">
+          <button type="button" class="btn sm ghost" data-expand-card="report">档案 ↗</button>
+          ${foldToggleHTML('flashcards')}
          </div>
         </div>
-        ${
-         curCard
-          ? `
-          <div class="flash-stage is-compact" id="dailyFlashStage" data-card-id="${esc(curCard.id || '')}" data-requeued="${curCard._requeued ? '1' : '0'}">
-           <div class="flash-inner" id="dailyFlashInner">
-            <div class="flash-face front">
-             <div class="tiny" style="margin-bottom:3px;display:flex;align-items:center;gap:6px">
-              <span>正面提问 · 点击翻面</span>
-              ${curCard._requeued ? '<span class="kw-meta-tag is-warn">本轮重现</span>' : ''}
-             </div>
-             <div class="prose">${renderMarkdown(curCard.front || '')}</div>
-            </div>
-            <div class="flash-face back">
-             <div class="tiny" style="margin-bottom:3px">背面解答</div>
-             <div class="prose">${renderMarkdown(curCard.back || '')}</div>
-            </div>
-            <div class="flash-mirror"></div>
-           </div>
-          </div>
-          <div style="display:flex;justify-content:center;gap:5px;margin-top:6px;flex-wrap:wrap;align-items:center">
-           <button type="button" class="btn sm" data-daily-rate="1">没想起来</button>
-           <button type="button" class="btn sm" data-daily-rate="2">有点吃力</button>
-           <button type="button" class="btn sm on" data-daily-rate="3">记住了</button>
-           <button type="button" class="btn sm" data-daily-rate="4">很熟练</button>
-           <button type="button" class="btn sm ghost" data-card-tutor="1" data-card-front="${esc(curCard.front || '')}" data-card-back="${esc(curCard.back || '')}" title="结合这张记忆卡让 AI 用追问与反例带你彻底吃透">AI 带练 →</button>
-          </div>
-         `
-          : wrong.length
-            ? `
-            <div style="display:grid;gap:6px">
-             ${wrong
-              .slice(0, 2)
-              .map((w) => {
-               const stem = w.question?.stem || w.stem || '';
-               return `<div class="daily-wrong-row">
-                <div class="prose" style="font-size:12.6px;margin-bottom:4px">${renderInlineMath(stem)}</div>
-                <div class="row-between" style="gap:6px;flex-wrap:wrap">
-                 <div style="display:flex;gap:5px;align-items:center">
-                  <span class="chip err">${esc(w.cause || '待归因')}</span>
-                  <span class="tiny mono">错 ${w.count || 1} 次 · ${w.streak || 0}/3</span>
-                 </div>
-                 <button type="button" class="btn sm" data-wrong-tutor="${esc(w.question_id)}" data-stem="${esc(stem)}">AI 带练 →</button>
-                </div>
-               </div>`;
-              })
-              .join('')}
-            </div>
-           `
-            : `
-            <div id="dailyWeeklyReportCard" style="cursor:pointer" title="点击查看近 7 天详细学习周报">
-             <div class="daily-report-metrics daily-report-metrics-compact" style="margin-bottom:6px">
-              <div><div class="tiny">本周累计</div><b>${displayReportMinutes} 分钟</b></div>
-              <div><div class="tiny">刷题表现</div><b>${report.attempts || 0} 题${
-                report.accuracy !== null && report.accuracy !== undefined ? ` · ${Math.round(report.accuracy * 100)}%` : ''
-               }</b></div>
-              <div><div class="tiny">记忆卡复习</div><b>${report.reviews || 0} 次</b></div>
-              <div title="全图谱已掌握 ${masteredConceptCnt} / ${totalConceptCnt}（${masteredPct}%）· 在学 ${learningConceptCnt} · 节点均分 ${avgMasteryPct}%"><div class="tiny">全图谱掌握</div><b>${masteredConceptCnt} / ${totalConceptCnt}</b></div>
-             </div>
-            </div>
-           `
-        }
+        <div class="kw-fold-grid ${isRecFolded ? 'is-collapsed' : ''}" data-card-fold-body="flashcards"><div class="kw-fold-inner">
+        <div class="kw-daily-bars-strip" id="dailyWeeklyReportCard" style="cursor:pointer" title="点击查看完整学习档案">
+         ${this._renderWeeklyBars(normReportDaily)}
+        </div>
         <div class="kw-weekly-sub-block">
-         <div class="row-between" style="margin-bottom:4px">
-          <span class="tiny">点击任意日期原地展开当日学习记录</span>
-          <button type="button" class="kw-text-link tiny" data-expand-card="report">7天周报 (${displayReportMinutes}′) →</button>
-         </div>
          <div data-mcal-mount="inline">
           ${this._renderMonthCalendar(this._calMonthOffset || 0, this._logicalTodayDate || new Date(), calMonth, this._calSelectedDate)}
          </div>
@@ -1250,6 +1215,21 @@ export class DailyHomeController {
           ${this._calSelectedDate && this._calDayCache[this._calSelectedDate] ? this._renderDayLedgerHTML(this._calDayCache[this._calSelectedDate]) : ''}
          </div>
         </div>
+        ${
+         distinctCardsCount > 0 || wrong.length > 0
+          ? `<div class="kw-daily-practice-link-row">
+              <span class="tiny">${esc(
+               tx(
+                `${distinctCardsCount > 0 ? `待刷闪卡 ${distinctCardsCount} 张` : ''}${distinctCardsCount > 0 && wrong.length > 0 ? ' · ' : ''}${wrong.length > 0 ? `错题 ${wrong.length} 道` : ''}`,
+                `${distinctCardsCount > 0 ? `${distinctCardsCount} flashcards due` : ''}${distinctCardsCount > 0 && wrong.length > 0 ? ' · ' : ''}${wrong.length > 0 ? `${wrong.length} mistakes` : ''}`,
+                `${distinctCardsCount > 0 ? `復習カード ${distinctCardsCount} 枚` : ''}${distinctCardsCount > 0 && wrong.length > 0 ? ' · ' : ''}${wrong.length > 0 ? `誤答 ${wrong.length} 問` : ''}`
+               )
+              )}</span>
+              <button type="button" class="kw-text-link tiny" id="btnDailyGoLearnFlash">去练习处理 →</button>
+             </div>`
+          : ''
+        }
+        </div></div>
        </article>`,
       };
       const { layout: curLayout, visible, hidden, visibleCount } = splitHomeLayout(this.app?.homeLayout);
@@ -1402,6 +1382,25 @@ export class DailyHomeController {
      }
     </div>
    </div>
+   ${
+    ((this.offline && !hasDirectLlm) || forcePreviewBanner) && !hideOfflineBanner
+     ? `<div class="kw-banner-float ${this._bannerShownOnce ? 'is-open' : ''}" id="dailyBannerWrap" role="status" aria-live="polite">
+        <div class="kw-slim-banner info" id="dailyOfflineBanner">
+         <span class="kw-slim-dot"></span>
+         <span class="kw-slim-txt" id="dailyOfflineStatusTxt">${
+          isMob
+           ? esc(tx('未连电脑 · 可配直连模型', 'Offline · Direct model ready', 'PC未接続・モデル設定可'))
+           : esc(tx('本机服务未响应，可配直连模型或检查连接', 'Local server offline — connect direct model or check link', 'ローカル未接続・直結モデル設定可'))
+         }</span>
+         <div class="kw-slim-acts">
+          <button type="button" class="btn sm primary" id="btnOfflineDirectModel">${esc(tx('配模型', 'Models', 'モデル'))}</button>
+          ${isMob ? `<button type="button" class="btn sm" id="btnOfflineQuickDiscover">${esc(tx('连电脑', 'Pair PC', 'PC連携'))}</button>` : `<button type="button" class="btn sm" id="btnOfflineCfg">${esc(tx('连手机', 'Sync', '同期'))}</button>`}
+          <button type="button" class="kw-slim-close" id="btnDismissOfflineBanner" title="${esc(tx('收起提示', 'Dismiss', '閉じる'))}" aria-label="${esc(tx('关闭提示', 'Dismiss notice', '閉じる'))}">×</button>
+         </div>
+        </div>
+       </div>`
+     : ''
+   }
   `;
 
   this.bindEvents(container);
@@ -1417,7 +1416,7 @@ export class DailyHomeController {
   const rulesCnt = Number(adaptive?.prefs_summary?.rules_count || 0);
   return `
    <section class="kw-adapt-link-bar" id="dailyAdaptiveBar" data-stage-key="${esc(adaptive?.stage_key || 'neutral')}">
-    <button type="button" class="kw-adapt-link-main" id="btnAdaptOpenCustomize" title="前往「自定义知络」调整讲解风格与节奏">
+    <button type="button" class="kw-adapt-link-main" id="btnAdaptOpenCustomize" title="前往“自定义知络”调整讲解风格与节奏">
      <span class="kw-meta-tag">${esc(stageLbl)}</span>
      <span class="kw-adapt-link-txt">当前节奏：${esc(stratName)}${rulesCnt ? ` · ${rulesCnt} 条习惯` : ''}</span>
      <span class="kw-adapt-link-go">调整学习偏好 ›</span>
@@ -1495,7 +1494,12 @@ export class DailyHomeController {
   const monthKey = `${vy}-${String(vm + 1).padStart(2, '0')}`;
   const mData = (calMonth && calMonth.month === monthKey ? calMonth : this._calMonthCache?.[monthKey]) || null;
   const dayMap = new Map();
-  for (const row of mData?.days || []) {
+  const dayRows = Array.isArray(mData?.days)
+   ? mData.days
+   : mData?.days && typeof mData.days === 'object'
+    ? Object.values(mData.days)
+    : [];
+  for (const row of dayRows) {
    if (row?.date) dayMap.set(row.date, row);
   }
   const leadCount = (viewFirst.getDay() + 6) % 7; // 周一为首列 (0..6)
@@ -1525,7 +1529,7 @@ export class DailyHomeController {
    if (isOutside) {
     cellsHTML.push(`<span class="${cls.join(' ')}"><span class="kw-mcal-num">${cd}</span></span>`);
    } else {
-    cellsHTML.push(`<button type="button" class="${cls.join(' ')}" data-cal-day="${iso}" title="${esc(tip)}"${isToday ? ' aria-current="date"' : ''} aria-pressed="${isSel}"><span class="kw-mcal-num">${cd}</span></button>`);
+    cellsHTML.push(`<button type="button" class="${cls.join(' ')}" data-cal-day="${iso}" title="${esc(tip)}"${isToday ? ' aria-current="date"' : ''} aria-pressed="${isSel}"><span class="kw-mcal-num">${cd}</span>${lv > 0 ? '<span class="kw-mcal-dot" aria-hidden="true"></span>' : ''}</button>`);
    }
   }
 
@@ -1810,13 +1814,14 @@ export class DailyHomeController {
   const idx = total ? ((this._insightIdx % total) + total) % total : 0;
   const cur = pairs[idx] || null;
 
+  const isInsFolded = this._foldedCards?.has('cross_insight');
   return `
-   <div class="row-between" style="margin-bottom:4px;flex-wrap:wrap;gap:6px">
+   <div class="row-between" style="margin-bottom:${isInsFolded ? '0' : '6px'};flex-wrap:wrap;gap:6px">
     <div style="display:flex;align-items:center;gap:7px;min-width:0">
      <b style="cursor:pointer" data-expand-card="insight" title="点击查看全部跨学科关联发现">${esc(t('home.cross_obs'))}</b>
      <span class="kw-meta-tag is-idea">${cur ? esc(cur.bridgeTag) : '等待跨科交集'}</span>
     </div>
-    <div style="display:flex;align-items:center;gap:3px;flex:none">
+    <div style="display:flex;align-items:center;gap:4px;flex:none">
      ${
       total > 1
        ? `<div class="kw-ins-pager" role="group" aria-label="切换跨学科观察组">
@@ -1830,31 +1835,33 @@ export class DailyHomeController {
           </div>`
        : ''
      }
-     ${
-      cur
-       ? `<button type="button" class="btn sm ghost" data-ins-ask="${esc(cur.askPrompt)}" data-ins-title="${esc(cur.title)}" title="${cur.anchorEngaged ? '从已学概念切入串讲跨学科共性' : '对比串讲这一组跨学科共性'}">串讲</button>`
-       : ''
-     }
-     <button type="button" class="btn sm ghost" data-expand-card="insight">放大</button>
+     <button type="button" class="btn sm ghost" data-expand-card="insight">全部 ↗</button>
+     <button type="button" class="btn sm ghost kw-fold-toggle ${isInsFolded ? 'is-collapsed' : ''}" data-card-fold="cross_insight" aria-expanded="${isInsFolded ? 'false' : 'true'}" title="${isInsFolded ? '展开板块' : '折叠板块'}">
+      <span>${isInsFolded ? '展开' : '折叠'}</span>
+      <svg class="kw-fold-chev" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg>
+     </button>
     </div>
    </div>
 
-   ${cur ? this._renderInsightResonanceSVG(cur) : ''}
+   <div class="kw-fold-grid ${isInsFolded ? 'is-collapsed' : ''}" data-card-fold-body="cross_insight"><div class="kw-fold-inner">
+   <div class="kw-ins-prism-cap">
+    ${cur ? this._renderInsightResonanceSVG(cur) : ''}
+   </div>
 
-   <div style="margin-top:4px;display:grid;gap:5px">
+   <div style="margin-top:6px;display:grid;gap:5px">
     ${
      cur
-      ? `<div class="kw-insight-caption" data-ins-ask="${esc(cur.askPrompt)}" data-ins-title="${esc(cur.title)}" style="cursor:pointer" title="点击请 AI 深度串讲这一组跨学科同构原理">
-          ${cur.stepKnown ? `<div class="tiny" style="color:var(--ink-2)">${esc(cur.stepKnown)}</div>` : ''}
-          <div class="row-between" style="gap:6px">
+      ? `<div class="kw-insight-caption kw-ins-single-bar" data-ins-ask="${esc(cur.askPrompt)}" data-ins-title="${esc(cur.title)}" style="cursor:pointer">
+          <div class="kw-ins-single-txt">
            <div class="kw-insight-cap-title">${renderInlineMath(cur.title)}</div>
-           <span class="tiny kw-ins-cta-txt">${cur.anchorEngaged ? '从已学切入 →' : '对比切入 →'}</span>
+           ${cur.summary ? `<div class="tiny kw-insight-cap-sub">${renderInlineMath(cur.summary)}</div>` : ''}
           </div>
-          <div class="tiny kw-insight-cap-sub">${renderInlineMath(cur.summary)}</div>
+          <span class="btn sm kw-ins-cta-btn">对比串讲 →</span>
          </div>`
       : `<div class="tiny" style="line-height:1.55;padding:10px 2px">当前尚未检测到跨两个不同学科的底层同构关联；随着多学科笔记与对话积累，此处会自动亮起（绝不硬凑伪关联）。</div>`
     }
    </div>
+   </div></div>
   `;
  }
 
@@ -2008,7 +2015,7 @@ export class DailyHomeController {
    .join('');
 
   return `
-   <div class="kw-astrolabe-stage" id="dailyAstrolabeStage" title="轻点可拨动星盘旋转 · 点击轨道星珠可切入对应主题">
+   <div class="kw-astrolabe-stage" id="dailyAstrolabeStage" data-no-tip="1">
     <svg viewBox="0 0 200 192" class="kw-today-astrolabe" aria-label="今日学习星盘">
      <!-- 顶耳悬环（古典星盘冠环 Trone & Ring） -->
      <circle cx="100" cy="7.5" r="4.2" fill="none" stroke="var(--line-2)" stroke-width="1.1"/>
@@ -2134,7 +2141,7 @@ export class DailyHomeController {
   const items = Array.isArray(rg.priority_items) ? rg.priority_items.slice(0, 4) : [];
 
   if (totalCnt <= 0 || rg.pace_status === 'clear') {
-   return `<section class="card daily-review-guard is-clear" id="dailyReviewGuardCard" aria-label="今日复习护航">
+   return `<section class="card daily-review-guard is-clear" id="dailyReviewGuardCard" aria-label="今日必复习">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
      <span class="chip ok">今日复习已清零</span>
      <span class="tiny" style="color:var(--ink-2)">当前学习节奏稳健，可以专心推进今日新内容</span>
@@ -2155,7 +2162,7 @@ export class DailyHomeController {
   if (Number(counts.due_notes || 0) > 0) countPills.push(`<span class="chip accent kw-num">复盘笔记 ${counts.due_notes}</span>`);
   const estMin = Math.max(3, Number(rg.estimated_minutes || 10));
 
-  return `<section class="card daily-review-guard" id="dailyReviewGuardCard" aria-label="当前必复习与节奏护航">
+  return `<section class="card daily-review-guard" id="dailyReviewGuardCard" aria-label="当前必复习与复习节奏">
    <div class="daily-rg-head">
     <div class="daily-rg-title-wrap">
      <div class="daily-rg-title-line">
@@ -2489,9 +2496,12 @@ export class DailyHomeController {
       const mdMatch = rawDate.match(/(\d{2})-(\d{2})$/);
       const shortLbl = mdMatch ? `${Number(mdMatch[1])}/${Number(mdMatch[2])}` : rawDate.slice(5);
       const revCnt = Number(d.reviews || 0);
-      return `<div class="daily-bar-col" title="${esc(rawDate)}: ${mins} 分钟 · ${d.attempts || 0} 题 · ${revCnt} 次复习">
-       <span class="mono tiny daily-bar-val">${mins > 0 ? `${mins}′` : '0'}</span>
-       <div class="daily-bar-track">${mins > 0 ? `<div class="daily-bar-fill" style="height:${pct}%"></div>` : ''}</div>
+      const barTip = getUiLang() === 'en'
+       ? `${rawDate}: ${mins} min · ${d.attempts || 0} Qs · ${revCnt} reviews`
+       : `${rawDate}: ${mins} 分钟 · ${d.attempts || 0} 题 · ${revCnt} 次复习`;
+      return `<div class="daily-bar-col" title="${esc(barTip)}">
+       <span class="mono tiny daily-bar-val">${mins > 0 ? `${mins}′` : ''}</span>
+       <div class="daily-bar-track">${mins > 0 ? `<div class="daily-bar-fill" style="height:${pct}%"></div>` : '<div class="daily-bar-empty"></div>'}</div>
        <span class="mono tiny daily-bar-lbl">${esc(shortLbl)}</span>
       </div>`;
      })
@@ -2509,7 +2519,14 @@ export class DailyHomeController {
   const openGoals = () => openGoalPlannerModal(this.app, refreshAll);
 
   container.querySelector('#btnTopGoalPlanner')?.addEventListener('click', openGoals);
-  container.querySelector('#dailyGoalRingBtn')?.addEventListener('click', openGoals);
+  const goalRingBtn = container.querySelector('#dailyGoalRingBtn');
+  goalRingBtn?.addEventListener('click', openGoals);
+  goalRingBtn?.addEventListener('keydown', (e) => {
+   if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    openGoals();
+   }
+  });
   container.querySelector('#btnHeroSetGoal')?.addEventListener('click', openGoals);
   container.querySelector('#btnEmptyPlanGoal')?.addEventListener('click', openGoals);
   container.querySelector('#btnEmptySetupCloudModel')?.addEventListener('click', () => {
@@ -2739,6 +2756,7 @@ export class DailyHomeController {
      </div>`,
     footHTML: `<button type="button" class="btn primary" id="btnSaveSprintCfg">保存并刷新队列</button>`,
     onMount: (mRoot, close) => {
+     enhanceSelects(mRoot);
      mRoot.querySelector('#btnSaveSprintCfg').onclick = async () => {
       const dm = Number(mRoot.querySelector('#spDailyMin')?.value);
       const bd = Number(mRoot.querySelector('#spBufferDays')?.value);
@@ -2972,7 +2990,7 @@ export class DailyHomeController {
      const pid = btn.dataset.bentoPreset || 'balanced';
      const found = HOME_LAYOUT_PRESETS.find((x) => x.id === pid);
      this.app?.applyHomeLayout?.(getHomeLayoutPreset(pid), { persist: true });
-     toast(`已切换为「${found?.label || pid}」布局`, '✓', 1600);
+     toast(`已切换为“${found?.label || pid}”布局`, '✓', 1600);
     });
    });
    container.querySelectorAll('[data-bento-size-id]').forEach((btn) => {
@@ -3079,7 +3097,7 @@ export class DailyHomeController {
      await this.chat?.startPrereqBoostSession?.({
       missing: targetName,
       currentTopic: this.data?.learningPaths?.active_path?.anchor?.name || '',
-      reason: '首页复习护航建议优先补稳该薄弱前置',
+      reason: '首页复习列表建议优先补稳这个前置知识点',
       returnSid: this.chat?.activeSid || '',
      });
     }
@@ -3305,6 +3323,45 @@ export class DailyHomeController {
     else if (topic) this.chat.createNewSession('tutor', `继续学习：${topic}`, `学习 · ${topic}`, getOriginFromEvent(e), { topic });
    };
   });
+  container.querySelectorAll('[data-plan-defer]').forEach((btn) => {
+   btn.onclick = async (e) => {
+    e.stopPropagation();
+    const idx = Number(btn.dataset.planDefer);
+    const blk = this.data?.plan?.blocks?.[idx];
+    if (!blk) return;
+    try {
+     const res = await api.post('/api/learn/plan/adjust', { action: 'defer_block', index: idx, target: blk.title || '' });
+     if (res?.plan) this.data.plan = res.plan;
+     toast('已顺延到稍后学习抽屉', '✓');
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'daily_defer' } }));
+     await refreshAll();
+    } catch (err) {
+     toast(err?.message || '顺延任务失败', '△');
+    }
+   };
+  });
+  const submitQuickParking = async () => {
+   const inp = container.querySelector('#dailyQuickParkInp');
+   const val = String(inp?.value || '').trim();
+   if (!val) return;
+   try {
+    await api.post('/api/learn/parking', { name: val, note: '' });
+    if (inp) inp.value = '';
+    this._planDrawerOpen = true;
+    toast(`已暂存“${val}”到稍后查`, '✓');
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'daily_parking' } }));
+    await refreshAll();
+   } catch (err) {
+    toast(err?.message || '暂存失败', '△');
+   }
+  };
+  container.querySelector('#btnDailyQuickParkAdd')?.addEventListener('click', submitQuickParking);
+  container.querySelector('#dailyQuickParkInp')?.addEventListener('keydown', (e) => {
+   if (e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault();
+    submitQuickParking();
+   }
+  });
   container.querySelectorAll('[data-drawer-promote]').forEach((btn) => {
    btn.onclick = async () => {
     const target = btn.dataset.drawerPromote;
@@ -3363,6 +3420,43 @@ export class DailyHomeController {
    if (e.target.closest('button')) return;
    this.openCardDetailModal('report', container, refreshAll, e.currentTarget);
   });
+  container.querySelectorAll('[data-card-fold]').forEach((btn) => {
+   btn.onclick = (e) => {
+    e.stopPropagation();
+    const key = btn.dataset.cardFold;
+    if (!key) return;
+    if (!this._foldedCards) this._foldedCards = new Set();
+    const collapsed = !this._foldedCards.has(key);
+    if (collapsed) this._foldedCards.add(key);
+    else this._foldedCards.delete(key);
+    btn.classList.toggle('is-collapsed', collapsed);
+    btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    const lbl = btn.querySelector('span');
+    if (lbl) lbl.textContent = collapsed ? '展开' : '折叠';
+    const body = container.querySelector(`[data-card-fold-body="${key}"]`);
+    body?.classList.toggle('is-collapsed', collapsed);
+   };
+  });
+  container.querySelectorAll('[data-plan-toggle-row]').forEach((btn) => {
+   btn.onclick = (e) => {
+    e.stopPropagation();
+    const idx = Number(btn.dataset.planToggleRow);
+    const next = this._expandedPlanIdx === idx ? null : idx;
+    this._expandedPlanIdx = next;
+    container.querySelectorAll('.kw-queue-row').forEach((row) => {
+     const rIdx = Number(row.dataset.planRowIdx);
+     const open = rIdx === next;
+     row.classList.toggle('is-expanded', open);
+     const grid = row.querySelector('.kw-fold-grid');
+     grid?.classList.toggle('is-collapsed', !open);
+     row.querySelector('.kw-queue-row-trigger')?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+   };
+  });
+  container.querySelector('#btnDailyGoLearnFlash')?.addEventListener('click', (e) => {
+   this.app.learn.tab = 'overview';
+   this.app.switchView('learn', null, getOriginFromEvent(e));
+  });
   container.querySelectorAll('[data-expand-card]').forEach((el) => {
    el.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -3401,18 +3495,17 @@ export class DailyHomeController {
      window.__kwPlanProgress = this.data?.plan?.progress || null;
      window.dispatchEvent(new CustomEvent('kw:plan-progress', { detail: this.data?.plan?.progress || null }));
     } catch {}
-    if (isMobileUnconfigured()) {
+    try {
+     const updated = await api.post('/api/learn/plan/complete', { index: idx, done: checked });
+     if (updated && Array.isArray(updated.blocks)) this.data.plan = updated;
+     if (!isDesktopConnected()) {
+      await recordLocalPlanCompletionForSync(idx, checked).catch(() => {});
+     }
+    } catch {
      const localPlan = await recordLocalPlanCompletionForSync(idx, checked).catch(() => null);
      if (localPlan && Array.isArray(localPlan.blocks)) this.data.plan = localPlan;
-    } else {
-     try {
-      const updated = await api.post('/api/learn/plan/complete', { index: idx, done: checked });
-      if (updated && Array.isArray(updated.blocks)) this.data.plan = updated;
-     } catch {
-      const localPlan = await recordLocalPlanCompletionForSync(idx, checked).catch(() => null);
-      if (localPlan && Array.isArray(localPlan.blocks)) this.data.plan = localPlan;
-     }
     }
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'daily_plan' } }));
    };
   });
 
@@ -3475,22 +3568,27 @@ export class DailyHomeController {
     rateBtns.forEach((b) => { b.disabled = true; });
     try {
      let r;
-     if (isMobileUnconfigured()) {
-      r = await recordLocalCardReviewForSync(card.id, rating);
-     } else {
-      try {
-       r = await api.post(`/api/learn/cards/${card.id}/review`, { rating });
-      } catch (revErr) {
-       if (revErr?.isOffline) r = await recordLocalCardReviewForSync(card.id, rating);
-       else throw revErr;
+     try {
+      r = await api.post(`/api/learn/cards/${encodeURIComponent(card.id)}/review`, { rating });
+      if (!isDesktopConnected()) {
+       recordLocalCardReviewForSync(card.id, rating).catch(() => {});
       }
+     } catch (revErr) {
+      if (!isDesktopConnected() || revErr?.isOffline) r = await recordLocalCardReviewForSync(card.id, rating);
+      else throw revErr;
      }
      if (rating === 1 && Array.isArray(this.data?.cards)) {
       // 选「没想起来 (1)」时把该卡排回本轮队尾稍后重现，强化短期巩固
       this.data.cards.push({ ...card, _requeued: true });
       toast('已排入本轮尾部稍后重现这张卡片', '↻');
      } else {
-      toast(r?.offline_queued ? '复习进度已暂存本机，下次同步自动更新到电脑' : `复习进度已更新 · 下次复习 ${(r?.due || '').slice(0, 10)}`, '✓');
+      const dueStr = String(r?.due || '').slice(0, 10);
+      toast(
+       dueStr
+        ? `复习进度已更新 · 下次复习 ${dueStr}`
+        : '复习进度已暂存本机，下次同步自动更新到电脑',
+       '✓'
+      );
      }
      if (r?.plan && Array.isArray(r.plan.blocks)) {
       this.data.plan = r.plan;
@@ -3513,6 +3611,7 @@ export class DailyHomeController {
      try {
       window.__kwPlanProgress = this.data?.plan?.progress || null;
       window.dispatchEvent(new CustomEvent('kw:plan-progress', { detail: this.data?.plan?.progress || null }));
+      window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'daily_card' } }));
      } catch {}
      this.cardIdx++;
      this.renderInto(container);
@@ -3667,21 +3766,38 @@ export class DailyHomeController {
     : [];
 
    openModalFlip({
-    title: `本周学习详细报告（${report.since || '近 7 天'} ~ ${report.until || '今日'}）`,
+    title: `学习档案与周报（${report.since || '近 7 天'} ~ ${report.until || '今日'}）`,
     width: 780,
     bodyHTML: `
-     <div style="display:grid;gap:10px">
-      <div class="report-stat-grid">
-       <div class="card" style="padding:9px 12px"><div class="tiny">累计学习时长</div><div style="font-size:18px;font-weight:700;margin-top:2px">${modalReportMinutes} <span style="font-size:12px;font-weight:400">分钟</span></div></div>
-       <div class="card" style="padding:9px 12px"><div class="tiny">练习与正确率</div><div style="font-size:18px;font-weight:700;margin-top:2px">${report.attempts || 0} 题 <span style="font-size:12px;color:var(--ok)">${report.accuracy !== null && report.accuracy !== undefined ? `${Math.round(report.accuracy * 100)}%` : ''}</span></div></div>
-       <div class="card" style="padding:9px 12px"><div class="tiny">记忆卡复习</div><div style="font-size:18px;font-weight:700;margin-top:2px">${report.reviews || 0} <span style="font-size:12px;font-weight:400">次</span></div></div>
-       <div class="card" style="padding:9px 12px"><div class="tiny">错题攻克进度</div><div style="font-size:15.5px;font-weight:700;margin-top:4px;white-space:nowrap">待清 ${report.wrong?.active || 0} / 已掌握 ${report.wrong?.graduated || 0}</div></div>
+     <div class="kw-archive-modal-body" data-arch-tab="stats">
+      <div class="seg kw-archive-mob-tabs" role="tablist" aria-label="切换学习档案页签">
+       <button type="button" class="on" data-arch-switch="stats">本周统计</button>
+       <button type="button" data-arch-switch="calendar">月历打卡</button>
       </div>
 
-      <div class="card" style="padding:11px 14px">
-       <b style="display:block;margin-bottom:8px;font-size:13.5px">学习月历与近 7 天投入分布</b>
+      <div class="kw-editorial-metrics">
+       <div class="kw-ed-metric">
+        <div class="tiny kw-ed-metric-lbl">累计学习时长</div>
+        <div class="kw-ed-metric-val"><span class="kw-num">${modalReportMinutes}</span><span class="kw-ed-unit">分钟</span></div>
+       </div>
+       <div class="kw-ed-metric">
+        <div class="tiny kw-ed-metric-lbl">练习与正确率</div>
+        <div class="kw-ed-metric-val"><span class="kw-num">${report.attempts || 0}</span><span class="kw-ed-unit">题</span>${report.accuracy !== null && report.accuracy !== undefined ? `<span class="kw-ed-acc kw-num">${Math.round(report.accuracy * 100)}%</span>` : ''}</div>
+       </div>
+       <div class="kw-ed-metric">
+        <div class="tiny kw-ed-metric-lbl">记忆卡复习</div>
+        <div class="kw-ed-metric-val"><span class="kw-num">${report.reviews || 0}</span><span class="kw-ed-unit">次</span></div>
+       </div>
+       <div class="kw-ed-metric">
+        <div class="tiny kw-ed-metric-lbl">错题攻克</div>
+        <div class="kw-ed-metric-val"><span class="kw-num">${report.wrong?.active || 0}</span><span class="kw-ed-unit">待清</span><span class="kw-ed-sep">/</span><span class="kw-num">${report.wrong?.graduated || 0}</span><span class="kw-ed-unit">已掌</span></div>
+       </div>
+      </div>
+
+      <div class="card kw-archive-cal-card" style="padding:14px 16px">
+       <b style="display:block;margin-bottom:10px;font-size:13.5px">学习月历与近 7 天投入分布</b>
        <div class="report-cal-trend-grid">
-        <div>
+        <div class="kw-archive-pane-cal">
          <div class="kw-mcal-mount is-modal-cal" data-mcal-mount="modal">
           ${this._renderMonthCalendar(this._calMonthOffset || 0, this._logicalTodayDate || new Date(), d.calMonth || null, this._calSelectedDate)}
          </div>
@@ -3689,7 +3805,7 @@ export class DailyHomeController {
           ${this._calSelectedDate && this._calDayCache[this._calSelectedDate] ? this._renderDayLedgerHTML(this._calDayCache[this._calSelectedDate]) : ''}
          </div>
         </div>
-        <div class="report-bars-and-rows">
+        <div class="report-bars-and-rows kw-archive-pane-stats">
          <div class="tiny" style="margin-bottom:4px;font-weight:500;color:var(--ink-2)">近 7 天每日学习量（分钟）</div>
          <div class="report-bars-wrap">${this._renderWeeklyBars(modalDaily) || '<div class="tiny">暂无每日记录</div>'}</div>
          <div class="report-day-table" style="margin-top:8px">${dailyRows || '<div class="tiny" style="padding:8px 10px">暂无每日记录</div>'}</div>
@@ -3697,10 +3813,10 @@ export class DailyHomeController {
        </div>
       </div>
 
-      <div class="card" style="padding:11px 14px">
-       <div class="row-between" style="margin-bottom:7px;flex-wrap:wrap;gap:8px">
+      <div class="card kw-archive-pane-stats" style="padding:14px 16px">
+       <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
         <b>${esc(tutorTitle)} · 本周学习点评与下周建议</b>
-        <button type="button" class="btn sm primary" id="btnModalAiReport">生成有序点评</button>
+        <button type="button" class="btn sm" id="btnModalAiReport">生成有序点评</button>
        </div>
        <div id="modalAiReportBox">
         ${renderReportAiItems(defaultItems)}
@@ -3709,10 +3825,18 @@ export class DailyHomeController {
      </div>
     `,
     footHTML: `
-     <button type="button" class="btn" id="btnReportAskTutor">带着周报找 ${esc(tutorTitle)} 规划下周 →</button>
-     <button type="button" class="btn primary" id="btnCloseReportModal">关闭</button>
+     <button type="button" class="btn primary" id="btnReportAskTutor">带着周报找 ${esc(tutorTitle)} 规划下周 →</button>
+     <button type="button" class="btn ghost" id="btnCloseReportModal">关闭</button>
     `,
     onMount: (mRoot, close) => {
+     const archBody = mRoot.querySelector('.kw-archive-modal-body');
+     mRoot.querySelectorAll('[data-arch-switch]').forEach((tb) => {
+      tb.onclick = () => {
+       const mode = tb.dataset.archSwitch || 'stats';
+       if (archBody) archBody.dataset.archTab = mode;
+       mRoot.querySelectorAll('[data-arch-switch]').forEach((b) => b.classList.toggle('on', b === tb));
+      };
+     });
       let modalCalOff = this._calMonthOffset || 0;
       this._bindMonthCalendarMount(
        mRoot.querySelector('[data-mcal-mount="modal"]'),
@@ -3769,7 +3893,8 @@ export class DailyHomeController {
      <div style="display:grid;gap:12px">
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
        <div class="tiny">当前活跃任务目标：${activeModalGoals.length ? activeModalGoals.map((g) => esc(g.title)).join('、') : '自由学习模式'}</div>
-       <div style="display:flex;gap:6px">
+       <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn sm ${plan.pinned ? 'on' : ''}" id="btnModalPinMainline">${plan.pinned ? ICONS.pinFilled : ICONS.pin}<span>${plan.pinned ? '已锁主线' : '锁主线'}</span></button>
         <button type="button" class="btn sm" id="btnModalManageGoals">管理多任务目标</button>
         <button type="button" class="btn sm primary" id="btnModalAiPlan">AI 重新智能编排</button>
        </div>
@@ -3790,7 +3915,7 @@ export class DailyHomeController {
              </div>
              <div style="display:flex;align-items:center;gap:8px;flex:none">
               <span class="chip">${b.minutes} 分钟</span>
-              <button type="button" class="btn sm primary" data-modal-plan-start="${idx}">立即开始 →</button>
+              <button type="button" class="btn sm" data-modal-plan-start="${idx}">立即开始 →</button>
              </div>
             </div>`
            )
@@ -3800,9 +3925,21 @@ export class DailyHomeController {
       </div>
      </div>
     `,
-    footHTML: `<button type="button" class="btn primary" id="btnClosePlanModal">关闭</button>`,
+    footHTML: `<button type="button" class="btn ghost" id="btnClosePlanModal">关闭</button>`,
     onMount: (mRoot, close) => {
      mRoot.querySelector('#btnClosePlanModal').onclick = close;
+     mRoot.querySelector('#btnModalPinMainline')?.addEventListener('click', async () => {
+      try {
+       const nextPin = !plan.pinned;
+       const res = await api.post('/api/learn/plan/pin', { pinned: nextPin });
+       if (res && this.data?.plan) this.data.plan.pinned = Boolean(res.pinned ?? nextPin);
+       close();
+       await refreshAll();
+       toast(nextPin ? '已锁定今日主线' : '已解锁今日主线', '✓');
+      } catch (err) {
+       toast(err?.message || '切换锁定失败', '△');
+      }
+     });
      mRoot.querySelector('#btnModalManageGoals').onclick = () => {
       close();
       openGoalPlannerModal(this.app, refreshAll);
@@ -3947,48 +4084,89 @@ export class DailyHomeController {
    const gaps = (recs || []).filter((r) => r.kind === 'gap');
    const activePathDetail = d.learningPaths?.active_path || null;
    const nodes = activePathDetail?.nodes?.length ? activePathDetail.nodes : pathConcepts?.length ? pathConcepts : [];
-   openModal({
-    title: '完整学习路径放大视图（不限长度）',
+   openModalFlip({
+    title: '学习路径详情与掌握度调节',
     width: 820,
     bodyHTML: `
      <div style="display:grid;gap:14px">
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-       <span class="tiny">共 ${nodes.length} 步 · 点击图中或下方任意知识点即可进入 ${esc(tutorTitle)} 分步讲解</span>
+       <span class="tiny">共 ${nodes.length} 步 · 拖动滑块可直接校准掌握度</span>
        <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button type="button" class="btn sm" id="btnModalCustomizePath">定制此知识点路径</button>
+        <button type="button" class="btn sm" id="btnModalCustomizePath">定制路径</button>
         ${
          activePathDetail?.anchor?.id
           ? `<button type="button" class="btn sm ghost" id="btnModalDismissPath">移除路径</button>`
           : ''
         }
-        <button type="button" class="btn sm primary" id="btnModalAiPath">让 AI 诊断并补齐前置节点</button>
+        <button type="button" class="btn sm primary" id="btnModalAiPath">AI 诊断补齐前置</button>
        </div>
       </div>
       <div class="card" style="padding:16px">${this._renderPathSVG(pathConcepts, gaps, concepts, plan, d.prereqDiag, activePathDetail)}</div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));gap:10px;max-height:42vh;overflow-y:auto">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(230px, 1fr));gap:10px;max-height:42vh;overflow-y:auto">
        ${
         nodes.length
          ? nodes
-           .map(
-            (c, idx) => `<div class="card" style="padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+           .map((c, idx) => {
+            const pct = Math.max(0, Math.min(100, Math.round(Number(c.mastery || 0) * 100)));
+            const cid = c.id || '';
+            return `<div class="card kw-path-node-card" style="padding:12px 14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px">
              <div>
-              <div class="row-between"><b><span class="mono tiny kw-num" style="margin-right:4px">${String(idx + 1).padStart(2, '0')}</span>${renderInlineMath(c.full_name || c.name)}</b><span class="chip kw-num">${Math.round(Number(c.mastery || 0) * 100)}%</span></div>
-              <div class="tiny" style="margin-top:4px;line-height:1.5">${renderInlineMath(c.summary || c.reason || c.subject || '核心路径节点')}</div>
+              <div class="row-between" style="gap:8px">
+               <b style="font-size:13.5px"><span class="mono tiny kw-num" style="margin-right:5px;color:var(--ink-3)">${String(idx + 1).padStart(2, '0')}</span>${renderInlineMath(c.full_name || c.name)}</b>
+               <span class="mono tiny kw-num kw-node-pct-lbl" data-node-pct-for="${esc(cid || idx)}">${pct}%</span>
+              </div>
+              <div class="kw-node-slider-row">
+               <input type="range" class="kw-node-mastery-slider" min="0" max="100" step="1" value="${pct}" data-node-mastery-cid="${esc(cid)}" data-node-mastery-key="${esc(cid || idx)}" aria-label="${esc(c.full_name || c.name)} 掌握度">
+              </div>
              </div>
-             <button type="button" class="btn sm" data-modal-node-tutor="${esc(c.full_name || c.name)}">请 ${esc(tutorTitle)} 讲解 →</button>
-            </div>`
-           )
+             <div style="display:flex;justify-content:flex-end">
+              <button type="button" class="btn sm ghost" data-modal-node-tutor="${esc(c.full_name || c.name)}">请 ${esc(tutorTitle)} 讲解 →</button>
+             </div>
+            </div>`;
+           })
            .join('')
-         : `<div class="tiny">暂无路径节点，点击上方“定制此知识点路径”即可自由生成专属路径。</div>`
+         : `<div class="tiny">暂无路径节点，点击上方“定制路径”即可自由生成专属路径。</div>`
        }
       </div>
      </div>
     `,
     footHTML: `
-     <button type="button" class="btn" id="btnModalOpenFullGraph">在完整知识树中打开 →</button>
-     <button type="button" class="btn primary" id="btnClosePathModal">关闭</button>
+     <button type="button" class="btn" id="btnModalOpenFullGraph">打开知识网 →</button>
+     <button type="button" class="btn ghost" id="btnClosePathModal">关闭</button>
     `,
     onMount: (mRoot, close) => {
+     const saveTimers = new Map();
+     mRoot.querySelectorAll('[data-node-mastery-key]').forEach((inp) => {
+      const key = inp.dataset.nodeMasteryKey;
+      const cid = inp.dataset.nodeMasteryCid;
+      const lbl = mRoot.querySelector(`[data-node-pct-for="${CSS.escape(key)}"]`);
+      inp.addEventListener('input', () => {
+       const pct = Math.max(0, Math.min(100, Math.round(Number(inp.value) || 0)));
+       if (lbl) lbl.textContent = `${pct}%`;
+       const hit = nodes.find((n) => String(n.id || '') === cid);
+       if (hit) hit.mastery = pct / 100;
+      });
+      inp.addEventListener('change', () => {
+       if (!cid) return;
+       const pct = Math.max(0, Math.min(100, Math.round(Number(inp.value) || 0)));
+       clearTimeout(saveTimers.get(cid));
+       saveTimers.set(
+        cid,
+        setTimeout(async () => {
+         try {
+          await api.put(`/api/graph/concepts/${encodeURIComponent(cid)}/mastery`, {
+           mastery: pct / 100,
+           source: 'ui_manual',
+          });
+          toast(`已更新掌握度至 ${pct}%`, '✓', 1800);
+          window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
+         } catch (err) {
+          toast(err?.message || '更新掌握度失败', '△');
+         }
+        }, 160)
+       );
+      });
+     });
      mRoot.querySelector('#btnClosePathModal').onclick = close;
      mRoot.querySelector('#btnModalDismissPath')?.addEventListener('click', () => {
       const lp = this.data?.learningPaths || {};
@@ -4160,6 +4338,7 @@ export class DailyHomeController {
     <button type="button" class="btn primary" id="btnCustPathSave">确认保存路径</button>
    `,
    onMount: (mRoot, close) => {
+    enhanceSelects(mRoot);
     const sessionSel = mRoot.querySelector('#kwCustPathSession');
     const topicInp = mRoot.querySelector('#kwCustPathTopic');
     const noteInp = mRoot.querySelector('#kwCustPathNote');
@@ -4580,48 +4759,56 @@ export class DailyHomeController {
 
   openModalFlip({
    title: '跨学科同构观察与稍后待学清单',
-   width: 680,
+   width: 640,
    bodyHTML: `
-    <div style="display:grid;gap:12px">
+    <div style="display:grid;gap:14px">
      ${
       activePair
-       ? `<div class="card" style="padding:12px 14px;background:color-mix(in srgb, var(--bg-subtle) 45%, var(--bg-elev))">
-           ${this._renderInsightResonanceSVG(activePair)}
+       ? `<div class="card" style="padding:14px 16px;background:var(--bg-subtle)">
+           <div style="max-width:410px;margin:0 auto">
+            ${this._renderInsightResonanceSVG(activePair)}
+           </div>
           </div>`
        : ''
      }
-     <div class="card" style="padding:12px 14px">
-      <b style="display:block;margin-bottom:6px">已发现的跨学科同构连接 (${pairs.length})</b>
+     <div class="card" style="padding:14px 16px">
+      <div class="row-between" style="margin-bottom:8px">
+       <b style="font-size:13.8px">已发现的跨学科同构连接</b>
+       <span class="tiny mono">${pairs.length} 组</span>
+      </div>
       ${
        pairs.length
         ? pairs
           .map(
-           (p) => `<div class="row-between" style="padding:9px 0;border-bottom:1px dashed var(--line);gap:12px">
+           (p) => `<div class="row-between kw-ins-modal-row">
             <div style="min-width:0;flex:1">
              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <span style="font-size:13.8px;font-weight:600;color:var(--ink)">${renderInlineMath(p.title)}</span>
               <span class="kw-meta-tag is-idea">${esc(p.bridgeTag)}</span>
              </div>
-             <div class="tiny" style="margin-top:3px;line-height:1.48">${renderInlineMath(p.summary)}</div>
+             <div class="tiny" style="margin-top:4px;line-height:1.52;color:var(--ink-2)">${renderInlineMath(p.summary)}</div>
             </div>
-            <button type="button" class="btn sm primary" data-modal-ins-prompt="${esc(p.askPrompt)}" data-modal-ins-title="${esc(p.title)}">AI 深度串讲 →</button>
+            <button type="button" class="btn sm primary" data-modal-ins-prompt="${esc(p.askPrompt)}" data-modal-ins-title="${esc(p.title)}">对比串讲 →</button>
            </div>`
           )
           .join('')
         : `<div class="tiny">随着你在不同学科做笔记和对话，这里会自动展示跨领域的知识共性与类比连接。</div>`
       }
      </div>
-     <div class="card" style="padding:12px 14px">
-      <b style="display:block;margin-bottom:6px">稍后待学清单 (${parkingRecs.length})</b>
+     <div class="card" style="padding:14px 16px">
+      <div class="row-between" style="margin-bottom:8px">
+       <b style="font-size:13.8px">稍后待学清单</b>
+       <span class="tiny mono">${parkingRecs.length} 项</span>
+      </div>
       ${
        parkingRecs.length
         ? parkingRecs
           .map((p) => {
            const cleanName = cleanBracketNoise(p.title).replace(/^停车场[：:]/, '');
-           return `<div class="row-between" style="padding:8px 0;border-bottom:1px dashed var(--line);gap:12px">
+           return `<div class="row-between kw-ins-modal-row">
             <div style="min-width:0">
              <div style="font-size:13.5px;font-weight:600">${esc(cleanName)}</div>
-             <div class="tiny" style="margin-top:2px">${esc(cleanPackBoilerplate(cleanBracketNoise(p.detail || '')))}</div>
+             <div class="tiny" style="margin-top:2px;color:var(--ink-2)">${esc(cleanPackBoilerplate(cleanBracketNoise(p.detail || '')))}</div>
             </div>
             <button type="button" class="btn sm" data-modal-ins-prompt="${esc(`请结合我学过的内容，为我循序渐进讲解：${cleanName}`)}" data-modal-ins-title="${esc(cleanName)}">现在开始学 →</button>
            </div>`;
@@ -4632,7 +4819,7 @@ export class DailyHomeController {
      </div>
     </div>
    `,
-   footHTML: `<button type="button" class="btn primary" id="btnCloseInsModal">关闭</button>`,
+   footHTML: `<button type="button" class="btn ghost" id="btnCloseInsModal">关闭</button>`,
    onMount: (mRoot, close) => {
     const mStage = mRoot.querySelector('[data-ins-stage]');
     if (mStage) stopModalRaf = this._startInsightResonanceLoop(mStage);

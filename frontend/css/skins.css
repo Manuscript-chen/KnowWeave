@@ -46,6 +46,11 @@ html[data-skin] .starter-refresh-btn {
 html[data-skin] .icon-btn {
   border-radius: var(--skin-btn-radius);
 }
+html[data-skin] .icon-btn.kw-mob-circle-btn,
+html[data-skin] .icon-btn.composer-voice-btn,
+html[data-skin] .icon-btn.kw-profile-ask-send {
+  border-radius: var(--radius-pill);
+}
 
 html[data-skin] .seg {
   border-radius: var(--skin-btn-radius);
@@ -183,7 +188,7 @@ html[data-skin] .tree-file {
 }
 
 html[data-skin] .studio-tab.active {
-  background: var(--accent-soft);
+  background: var(--sel-bg);
   color: var(--ink);
   font-weight: 600;
   border: 1px solid transparent;
@@ -192,7 +197,7 @@ html[data-skin] .kw-studio-nav-list .studio-tab.active {
   background: transparent;
 }
 html[data-skin] .studio-tab.active .sym {
-  color: var(--accent-text, var(--accent));
+  color: var(--ink);
 }
 
 html[data-skin] .new-chat-group {
@@ -263,10 +268,15 @@ html[data-skin] .btn.kw-ob-chip.on {
   }
 }
 html[data-skin] .btn:active,
-html[data-skin] .icon-btn:active,
-html[data-skin] .pill-select:active,
+html[data-skin] .pill-select:active {
+  transform: scale(0.985);
+  box-shadow: 0 0 0 transparent;
+}
 html[data-skin] .new-chat-group:active {
-  transform: translateY(1.5px);
+  transform: none;
+}
+html[data-skin] .icon-btn:active {
+  transform: scale(0.94);
   box-shadow: 0 0 0 transparent;
 }
 html[data-skin][data-theme="dark"] .btn:active {
@@ -334,15 +344,19 @@ html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-act-btn:active {
 }
 /* 界面弹性微交互开关（置于 @layer skins .btn:active 之后，凌驾于皮肤默认按压态） */
 @keyframes kwStudioPopIn {
-  from { opacity: 0; transform: scale(0.965) translateY(6px); }
-  to { opacity: 1; transform: scale(1) translateY(0); }
+  0% { opacity: 0; transform: scale(0.91, 0.89) translateY(12px); }
+  68% { opacity: 1; transform: scale(1.008, 1.01) translateY(-1px); }
+  100% { opacity: 1; transform: scale(1, 1) translateY(0); }
 }
 html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .btn:active,
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .pill-select:active,
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .new-chat-group:active {
-  transform: scale(0.96) translateY(1.5px);
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .pill-select:active {
+  transform: scale(0.97) translateY(1px);
   box-shadow: 0 0 0 transparent;
-  transition: transform 90ms var(--ease-spring), border-color 140ms ease, background 140ms ease;
+  transition: transform 120ms cubic-bezier(0.32, 0.72, 0, 1), border-color 140ms ease, background 140ms ease;
+}
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .new-chat-group:active {
+  transform: none;
+  box-shadow: none;
 }
 html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .icon-btn:active {
   transform: scale(0.92);
@@ -362,7 +376,7 @@ html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui
   transform: scale(1.06);
   transition: transform var(--dur-fast) var(--ease-spring);
 }
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) #view-studio.is-modal-overlay > .studio-layout {
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) #view-studio.is-modal-overlay:not(.is-closing) > .studio-layout {
   animation: kwStudioPopIn var(--dur-comp) var(--ease-spring) both;
 }
 
@@ -397,10 +411,16 @@ html[data-skin][data-ui-motion="0"] .vsc-ide-card .vsc-action-left .btn:not(.pri
 html[data-skin][data-anim-expressive="0"] .nav-btn.active svg {
   transform: none;
 }
-html[data-skin][data-anim-expressive="0"] .popover,
+html[data-skin][data-anim-expressive="0"] .popover:not(.is-closing),
 html[data-skin][data-anim-expressive="0"] .modal-box,
-html[data-skin][data-anim-expressive="0"] #view-studio.is-modal-overlay > .studio-layout {
+html[data-skin][data-anim-expressive="0"] #view-studio.is-modal-overlay:not(.is-closing) > .studio-layout {
   animation-name: kwFadeOnly;
+  animation-duration: 110ms;
+}
+html[data-skin][data-anim-expressive="0"] .popover.is-closing,
+html[data-skin][data-anim-expressive="0"] .modal-backdrop.is-closing .modal-box,
+html[data-skin][data-anim-expressive="0"] #view-studio.is-modal-overlay.is-closing > .studio-layout {
+  animation-name: kwBackdropOut;
   animation-duration: 110ms;
 }
 html[data-skin][data-anim-expressive="0"] .kw-sb-nav-indicator,
@@ -484,25 +504,44 @@ html[data-skin] .prose blockquote {
   padding: 9px 14px;
 }
 
-/* 底部输入舱：与消息流同宽 (780px)，微透纸面悬浮在透明渐变底座之上 */
+/* 底部输入舱：与消息流同宽 (780px)，不透明暖纸圆润胶囊浮起（Stage 2 锁定质感） */
 html[data-skin] .composer-inner {
   max-width: 780px;
   width: 100%;
 }
 html[data-skin] .composer-toolbar .pill-select {
-  background: color-mix(in srgb, var(--bg-elev) 94%, transparent);
+  background: var(--bg-elev);
 }
 html[data-skin] .composer-box {
-  border-radius: var(--skin-comp-radius);
-  background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
+  border-radius: 28px;
+  background: var(--bg-elev);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   border: 1px solid var(--line-2);
-  box-shadow: 0 6px 22px rgba(15, 18, 28, 0.07);
+  box-shadow: 0 6px 24px rgba(15, 18, 28, 0.06);
+}
+html[data-skin] .composer-box.is-multiline {
+  border-radius: 24px;
 }
 html[data-skin][data-theme="dark"] .composer-box {
-  background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34);
+  background: var(--bg-elev);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.36);
+}
+html[data-skin] .composer-send-btn {
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  box-shadow: none;
+}
+html[data-skin] .composer-send-btn:active {
+  transform: scale(0.94);
+}
+html[data-skin] .composer-send-btn .kw-ico {
+  width: 17px;
+  height: 17px;
 }
 
 /* 4. 原生组件精修：移除右侧代码练习器伪 macOS 红黄绿圆点 */
@@ -685,12 +724,13 @@ html[data-skin="atelier"][data-theme="dark"] .btn.primary {
 }
 @media (hover: hover) and (pointer: fine) {
   .kw-skin-tile:hover {
-    border-color: var(--accent);
+    border-color: var(--sel-border);
+    background: var(--bg-hover);
   }
 }
 .kw-skin-tile.on {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent-soft) 65%, var(--bg-elev));
+  border-color: var(--sel-border);
+  background: var(--sel-bg);
 }
 .kw-skin-tile-head {
   display: flex;

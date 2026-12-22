@@ -12,14 +12,18 @@
 """
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 import hashlib
 import json
 import logging
 import random
 import re
+import time
+import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -57,6 +61,13 @@ class RemoteFetchError(AppError, RuntimeError):
     ) -> None:
         code, det = coerce_error_code(error_code, "ERR_STORE_REMOTE_FETCH_FAILED", detail=detail)
         super().__init__(code, status_code=status_code, params=params, detail=det)
+
+
+class _StoreDownloadCancelled(AppError, RuntimeError):
+    """用户取消商城资源包下载或索引时触发的内部协作中断异常。"""
+
+    def __init__(self) -> None:
+        super().__init__("ERR_STORE_DOWNLOAD_CANCELLED", status_code=499, detail="ERR_STORE_DOWNLOAD_CANCELLED")
 
 
 def _canonical_license(raw: str) -> str:
@@ -1277,6 +1288,20 @@ def _parse_qwerty_vocab(raw: Any, limit: int, source: str, source_url: str) -> l
 
 _RAW_GH_RE = re.compile(r"^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$", re.I)
 
+_STORE_REMOTE_TIMEOUT = httpx.Timeout(connect=4.5, read=12.0, write=10.0, pool=6.0)
+_STORE_STREAM_CHUNK_BYTES = 32 * 1024
+_STORE_MAX_CONCURRENT_DOWNLOADS = 5
+_MIRROR_FAIL_COOLDOWN_SEC = 300.0
+_MAX_DOWNLOAD_JOBS = 40
+_ACTIVE_JOB_STATUSES = frozenset({"queued", "downloading", "indexing"})
+
+# 进程内镜像线路亲和与冷却表：{mirror_label: {"ewma_ms": float, "fail_until": float, "last_ok": float}}
+_MIRROR_AFFINITY: dict[str, dict[str, float]] = {}
+
+
+def _utc_iso_now() -> str:
+    return config.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
 
 def _candidate_remote_urls(url: str) -> list[str]:
     """为 raw.githubusercontent.com 自动附加 jsDelivr 开源镜像回退，提升国内网络下载成功率。"""
@@ -1291,6 +1316,67 @@ def _candidate_remote_urls(url: str) -> list[str]:
         if mirror not in urls:
             urls.append(mirror)
     return urls
+
+
+def _infer_mirror_label(url: str) -> str:
+    host = (urlparse(str(url or "").strip()).hostname or "").lower()
+    if host == "cdn.jsdelivr.net":
+        return "jsDelivr CDN"
+    if host == "fastly.jsdelivr.net":
+        return "Fastly jsDelivr"
+    if host == "raw.githubusercontent.com":
+        return "GitHub Raw"
+    if "wikibooks.org" in host:
+        return "Wikibooks"
+    return "直连源"
+
+
+def _record_mirror_result(label: str, *, ok: bool, latency_ms: float = 0.0) -> None:
+    if not label:
+        return
+    now_m = time.monotonic()
+    rec = _MIRROR_AFFINITY.get(label)
+    if rec is None:
+        rec = {"ewma_ms": 0.0, "fail_until": 0.0, "last_ok": 0.0}
+        _MIRROR_AFFINITY[label] = rec
+    if ok:
+        prev = rec.get("ewma_ms", 0.0)
+        lat = max(1.0, float(latency_ms or 1.0))
+        rec["ewma_ms"] = lat if prev <= 0.0 else (0.65 * prev + 0.35 * lat)
+        rec["fail_until"] = 0.0
+        rec["last_ok"] = now_m
+    else:
+        rec["fail_until"] = now_m + _MIRROR_FAIL_COOLDOWN_SEC
+
+
+def _ordered_mirror_candidates(url: str) -> list[tuple[str, str]]:
+    """生成国内 CDN 优先 + 会话最快线路记忆排序的候选列表 [(mirror_label, candidate_url), ...]。"""
+    u = str(url or "").strip()
+    if not u:
+        return []
+    m = _RAW_GH_RE.match(u)
+    if not m:
+        return [(_infer_mirror_label(u), u)]
+    owner, repo, branch, path = m.groups()
+    base: list[tuple[str, str]] = [
+        ("jsDelivr CDN", f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"),
+        ("Fastly jsDelivr", f"https://fastly.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"),
+        ("GitHub Raw", u),
+    ]
+    now_m = time.monotonic()
+
+    def _sort_key(item: tuple[int, tuple[str, str]]) -> tuple[int, float, int]:
+        idx, (label, _cand_url) = item
+        rec = _MIRROR_AFFINITY.get(label)
+        if rec:
+            fail_until = float(rec.get("fail_until") or 0.0)
+            if fail_until > now_m:
+                return (2, fail_until, idx)
+            if float(rec.get("last_ok") or 0.0) > 0.0:
+                return (0, float(rec.get("ewma_ms") or 9999.0), idx)
+        return (1, float(idx), idx)
+
+    return [pair for _, pair in sorted(enumerate(base), key=_sort_key)]
 
 
 def _verify_remote_sha256(content: bytes, expected_sha: str, label: str) -> None:
@@ -1308,43 +1394,380 @@ def _verify_remote_sha256(content: bytes, expected_sha: str, label: str) -> None
         )
 
 
+def _parse_content_length(headers: Any) -> int:
+    if headers is None or not hasattr(headers, "get"):
+        return 0
+    raw = str(headers.get("content-length") or "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return 0
+
+
+async def _stream_remote_with_mirror(
+    cli: httpx.AsyncClient,
+    url: str,
+    *,
+    on_chunk: Callable[[int, str], None] | None = None,
+    on_file_progress: Callable[[int, int, str], None] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> tuple[bytes, str, str]:
+    """经 net_guard.safe_stream 按 32KB 流式拉取开放内容，CDN 优先且每镜像最多试 1 次。"""
+    if cancel_event is not None and cancel_event.is_set():
+        raise _StoreDownloadCancelled()
+    flags = net_guard.get_privacy_flags()
+    if flags["airgapped"]:
+        raise net_guard.AirgappedBlockedError("ERR_AIRGAPPED_OFFLINE")
+    allow_lan = flags["allow_lan_webdav"]
+    candidates = _ordered_mirror_candidates(url)
+    last_exc: Exception | None = None
+
+    for label, cand_url in candidates:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _StoreDownloadCancelled()
+        if on_file_progress is not None:
+            on_file_progress(0, 0, label)
+        t0 = time.monotonic()
+        try:
+            async with net_guard.safe_stream(cli, "GET", cand_url, allow_lan=allow_lan) as resp:
+                resp.raise_for_status()
+                total_hint = _parse_content_length(getattr(resp, "headers", None))
+                buf = bytearray()
+                if on_file_progress is not None and total_hint > 0:
+                    on_file_progress(0, total_hint, label)
+                if hasattr(resp, "aiter_bytes"):
+                    async for chunk in resp.aiter_bytes(chunk_size=_STORE_STREAM_CHUNK_BYTES):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise _StoreDownloadCancelled()
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if on_chunk is not None:
+                            on_chunk(len(chunk), label)
+                        if on_file_progress is not None:
+                            on_file_progress(len(buf), total_hint, label)
+                else:
+                    raw_all = bytes(getattr(resp, "content", b"") or b"")
+                    if raw_all:
+                        buf.extend(raw_all)
+                        if on_chunk is not None:
+                            on_chunk(len(raw_all), label)
+                        if on_file_progress is not None:
+                            on_file_progress(len(buf), total_hint or len(raw_all), label)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            _record_mirror_result(label, ok=True, latency_ms=elapsed_ms)
+            return bytes(buf), label, cand_url
+        except (_StoreDownloadCancelled, asyncio.CancelledError):
+            raise
+        except net_guard.AirgappedBlockedError:
+            raise
+        except net_guard.UnsafeOutboundUrlError as e:
+            _record_mirror_result(label, ok=False)
+            last_exc = e
+            break
+        except httpx.HTTPStatusError as e:
+            _record_mirror_result(label, ok=False)
+            last_exc = e
+            continue
+        except Exception as e:  # noqa: BLE001
+            _record_mirror_result(label, ok=False)
+            last_exc = e
+            continue
+
+    assert last_exc is not None
+    raise last_exc
+
+
 async def _fetch_remote_with_mirror(cli: httpx.AsyncClient, url: str) -> httpx.Response:
-    """依次尝试原始地址与镜像地址拉取公开开放内容（带逐跳 Fail-Closed SSRF 防护）。"""
+    """依次尝试优先线路与镜像地址拉取公开开放内容（带逐跳 Fail-Closed SSRF 防护）。"""
     flags = net_guard.get_privacy_flags()
     if flags["airgapped"]:
         raise net_guard.AirgappedBlockedError("ERR_AIRGAPPED_OFFLINE")
     allow_lan = flags["allow_lan_webdav"]
     last_exc: Exception | None = None
-    for cand in _candidate_remote_urls(url):
-        for _ in range(2):
-            try:
-                resp = await net_guard.safe_request(cli, "GET", cand, allow_lan=allow_lan)
-                resp.raise_for_status()
-                return resp
-            except net_guard.UnsafeOutboundUrlError as e:
-                last_exc = e
-                break
-            except httpx.HTTPStatusError as e:
-                last_exc = e
-                break
-            except Exception as e:  # noqa: BLE001
-                last_exc = e
+    for label, cand in _ordered_mirror_candidates(url):
+        t0 = time.monotonic()
+        try:
+            resp = await net_guard.safe_request(cli, "GET", cand, allow_lan=allow_lan)
+            resp.raise_for_status()
+            _record_mirror_result(label, ok=True, latency_ms=(time.monotonic() - t0) * 1000.0)
+            return resp
+        except net_guard.UnsafeOutboundUrlError as e:
+            _record_mirror_result(label, ok=False)
+            last_exc = e
+            break
+        except httpx.HTTPStatusError as e:
+            _record_mirror_result(label, ok=False)
+            last_exc = e
+            continue
+        except Exception as e:  # noqa: BLE001
+            _record_mirror_result(label, ok=False)
+            last_exc = e
+            continue
     assert last_exc is not None
     raise last_exc
 
 
-async def install_pack(pack_id: str, *, target_set_id: str | None = None, target_kb_id: str | None = None) -> dict[str, Any]:
-    """一键下载并导入指定商城包至学习页题库或工坊知识库，严格去重且记录归属以便纯净卸载。"""
+class _StoreJobTracker:
+    """单个资料商城后台下载/入库任务的状态、实时字节、EWMA 网速与取消控制器。"""
+
+    def __init__(self, item: dict[str, Any], seq: int) -> None:
+        now_iso = _utc_iso_now()
+        delivery = str(item.get("delivery") or "")
+        is_remote = delivery == "remote-fetch"
+        rfiles = item.get("remote_files") or []
+        self.seq = seq
+        self.cancel_event = asyncio.Event()
+        self.task: asyncio.Task[Any] | None = None
+        self.is_remote = is_remote
+        self._file_done: dict[int, int] = {}
+        self._file_total: dict[int, int] = {}
+        self._file_completed: set[int] = set()
+        self._start_ts = time.monotonic()
+        self._last_sample_ts = self._start_ts
+        self._last_sample_bytes = 0
+        self._ewma_bps = 0.0
+        self.job: dict[str, Any] = {
+            "job_id": f"dl_{uuid.uuid4().hex[:8]}",
+            "pack_id": str(item.get("id") or ""),
+            "title": str(item.get("title") or ""),
+            "kind": str(item.get("kind") or ""),
+            "delivery": delivery,
+            "status": "queued",
+            "phase": "queued",
+            "pct": 0,
+            "bytes_done": 0,
+            "bytes_total": 0,
+            "speed_bps": 0,
+            "eta_sec": 0,
+            "files_done": 0,
+            "files_total": len(rfiles) if is_remote else 0,
+            "current_file": "",
+            "mirror_label": "" if is_remote else "本地内置",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "error_code": "",
+            "error_message": "",
+            "result": None,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        return dict(self.job)
+
+    def _recompute_download_metrics(self, *, force_speed: bool = False) -> None:
+        if self.job["status"] not in _ACTIVE_JOB_STATUSES:
+            return
+        bytes_done = sum(self._file_done.values())
+        known_totals = [v for v in self._file_total.values() if v > 0]
+        sum_known = sum(known_totals)
+        files_total = max(1, int(self.job["files_total"] or 1))
+        files_done = len(self._file_completed)
+
+        if len(known_totals) >= files_total and sum_known > 0:
+            bytes_total = max(bytes_done, sum_known)
+        elif sum_known > 0:
+            avg_per_file = sum_known / max(1, len(known_totals))
+            bytes_total = max(bytes_done, int(round(avg_per_file * files_total)))
+        else:
+            bytes_total = 0
+
+        now_m = time.monotonic()
+        dt = now_m - self._last_sample_ts
+        if dt >= 0.15:
+            delta_b = max(0, bytes_done - self._last_sample_bytes)
+            inst_bps = delta_b / dt
+            self._ewma_bps = inst_bps if self._ewma_bps <= 0.0 else (0.35 * inst_bps + 0.65 * self._ewma_bps)
+            self._last_sample_ts = now_m
+            self._last_sample_bytes = bytes_done
+        elif force_speed and self._ewma_bps <= 0.0 and bytes_done > 0:
+            total_dt = max(0.01, now_m - self._start_ts)
+            self._ewma_bps = bytes_done / total_dt
+
+        speed_bps = int(round(self._ewma_bps)) if self._ewma_bps > 0.0 else 0
+        eta_sec = 0
+        if bytes_total > bytes_done and speed_bps > 0:
+            eta_sec = max(1, int(round((bytes_total - bytes_done) / speed_bps)))
+        elif files_done < files_total and files_done > 0:
+            elapsed = max(0.05, now_m - self._start_ts)
+            eta_sec = max(1, int(round(elapsed * (files_total - files_done) / files_done)))
+
+        if bytes_total > 0 and len(known_totals) >= files_total:
+            ratio = min(1.0, bytes_done / bytes_total)
+        else:
+            inflight_frac = 0.0
+            for fidx, fdone in self._file_done.items():
+                if fidx in self._file_completed:
+                    continue
+                ftot = self._file_total.get(fidx, 0)
+                if ftot > 0:
+                    inflight_frac += min(0.95, fdone / ftot)
+                elif fdone > 0:
+                    inflight_frac += 0.3
+            ratio = min(1.0, (files_done + inflight_frac) / files_total)
+
+        pct = max(int(self.job["pct"]), min(75, int(round(ratio * 75))))
+        self.job.update({
+            "status": "downloading",
+            "phase": "downloading",
+            "pct": pct,
+            "bytes_done": bytes_done,
+            "bytes_total": bytes_total,
+            "speed_bps": speed_bps,
+            "eta_sec": eta_sec,
+            "files_done": files_done,
+            "updated_at": _utc_iso_now(),
+        })
+
+    def set_downloading_start(self, files_total: int, first_file: str = "") -> None:
+        if self.job["status"] not in _ACTIVE_JOB_STATUSES:
+            return
+        self._start_ts = time.monotonic()
+        self._last_sample_ts = self._start_ts
+        self._last_sample_bytes = 0
+        self.job.update({
+            "status": "downloading",
+            "phase": "downloading",
+            "files_total": max(1, int(files_total)),
+            "current_file": first_file or self.job["current_file"],
+            "updated_at": _utc_iso_now(),
+        })
+
+    def update_file_progress(self, idx: int, filename: str, done_bytes: int, total_bytes: int, mirror_label: str) -> None:
+        if self.job["status"] not in _ACTIVE_JOB_STATUSES:
+            return
+        self._file_done[idx] = max(0, int(done_bytes))
+        if total_bytes > 0:
+            self._file_total[idx] = max(int(total_bytes), int(done_bytes))
+        elif done_bytes == 0:
+            self._file_total.pop(idx, None)
+        if filename:
+            self.job["current_file"] = filename
+        if mirror_label:
+            self.job["mirror_label"] = mirror_label
+        self._recompute_download_metrics()
+
+    def mark_file_done(self, idx: int, filename: str, final_bytes: int, mirror_label: str) -> None:
+        if self.job["status"] not in _ACTIVE_JOB_STATUSES:
+            return
+        self._file_completed.add(idx)
+        size = max(0, int(final_bytes))
+        self._file_done[idx] = size
+        if size > 0:
+            self._file_total[idx] = size
+        if filename:
+            self.job["current_file"] = filename
+        if mirror_label:
+            self.job["mirror_label"] = mirror_label
+        self._recompute_download_metrics(force_speed=True)
+
+    def set_indexing(self, done_steps: int, total_steps: int, current_file: str = "") -> None:
+        if self.job["status"] not in _ACTIVE_JOB_STATUSES:
+            return
+        tot = max(1, int(total_steps))
+        done = max(0, min(int(done_steps), tot))
+        if self.is_remote:
+            pct = max(75, min(99, 75 + int(round((done / tot) * 24))))
+        else:
+            self.job["mirror_label"] = "本地内置"
+            pct = max(10, min(99, 10 + int(round((done / tot) * 89))))
+        self.job.update({
+            "status": "indexing",
+            "phase": "indexing",
+            "pct": max(int(self.job["pct"]), pct),
+            "speed_bps": 0,
+            "eta_sec": 0,
+            "files_done": done,
+            "files_total": max(tot, int(self.job["files_total"] or 0)),
+            "current_file": current_file or self.job["current_file"],
+            "updated_at": _utc_iso_now(),
+        })
+
+    def mark_done(self, result: dict[str, Any]) -> None:
+        if self.job["status"] == "cancelled":
+            return
+        self.job.update({
+            "status": "done",
+            "phase": "done",
+            "pct": 100,
+            "speed_bps": 0,
+            "eta_sec": 0,
+            "error_code": "",
+            "error_message": "",
+            "result": result,
+            "updated_at": _utc_iso_now(),
+        })
+
+    def mark_cancelled(self) -> None:
+        if self.job["status"] == "done":
+            return
+        self.job.update({
+            "status": "cancelled",
+            "phase": "cancelled",
+            "speed_bps": 0,
+            "eta_sec": 0,
+            "error_code": "ERR_STORE_DOWNLOAD_CANCELLED",
+            "error_message": "ERR_STORE_DOWNLOAD_CANCELLED",
+            "updated_at": _utc_iso_now(),
+        })
+
+    def mark_error(self, error_code: str, error_message: str) -> None:
+        if self.job["status"] in ("cancelled", "done"):
+            return
+        self.job.update({
+            "status": "error",
+            "phase": "error",
+            "speed_bps": 0,
+            "eta_sec": 0,
+            "error_code": error_code or "ERR_STORE_REMOTE_FETCH_FAILED",
+            "error_message": (error_message or error_code or "ERR_STORE_REMOTE_FETCH_FAILED")[:240],
+            "updated_at": _utc_iso_now(),
+        })
+
+
+_DOWNLOAD_JOBS: dict[str, _StoreJobTracker] = {}
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+_JOB_SEQ = 0
+
+
+def _prune_download_jobs() -> None:
+    if len(_DOWNLOAD_JOBS) <= _MAX_DOWNLOAD_JOBS:
+        return
+    finished = sorted(
+        (tr for tr in _DOWNLOAD_JOBS.values() if tr.job["status"] not in _ACTIVE_JOB_STATUSES),
+        key=lambda tr: tr.seq,
+    )
+    for tr in finished:
+        if len(_DOWNLOAD_JOBS) <= _MAX_DOWNLOAD_JOBS:
+            break
+        _DOWNLOAD_JOBS.pop(tr.job["job_id"], None)
+
+
+def _check_cancelled(cancel_event: asyncio.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise _StoreDownloadCancelled()
+
+
+async def _resolve_pack_entry(pack_id: str) -> dict[str, Any]:
     item = _find_entry_sync(pack_id)
     if not item:
         extra, _ = await _fetch_custom_remote_index_entries()
         item = next((x for x in extra if x["id"] == pack_id), None)
     if not item:
         raise DomainKeyError("ERR_STORE_PACK_NOT_FOUND", params={"pack_id": pack_id})
-
     if item.get("kind") == "link-only" or item.get("delivery") == "link-only":
         raise DomainValueError("ERR_STORE_EXTERNAL_LINK_ONLY")
+    return item
 
+
+async def _install_pack_impl(
+    item: dict[str, Any],
+    *,
+    target_set_id: str | None = None,
+    target_kb_id: str | None = None,
+    tracker: _StoreJobTracker | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """商城资源包下载与入库统一内核（同步 install_pack 与异步任务队列共用）。"""
+    pack_id = str(item["id"])
     installed_map = _get_installed_map()
     prev_rec = installed_map.get(pack_id)
     now = db.now()
@@ -1352,11 +1775,16 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
     # ================================================================ 1. 题库 / 编程练习包
     if item["kind"] in ("quiz", "code-practice"):
         q_rows: list[dict[str, Any]] = []
+        fetch_errors: list[str] = []
         if item["delivery"] == "builtin-seed":
+            if tracker is not None:
+                tracker.set_indexing(0, 2, current_file=item["title"])
             q_rows = _load_seed_questions(item)
             if not q_rows:
                 raise DomainValueError("ERR_STORE_SEED_QUIZ_EMPTY", params={"pack_id": pack_id})
         elif item["delivery"] == "builtin-app" and item.get("builtin_bank_id"):
+            if tracker is not None:
+                tracker.set_indexing(0, 2, current_file=item["title"])
             bank = next((b for b in exercises.FOUNDATION_QUESTION_BANKS if b["id"] == item["builtin_bank_id"]), None)
             if not bank:
                 raise DomainValueError("ERR_STORE_BUILTIN_BANK_NOT_FOUND", status_code=404)
@@ -1381,56 +1809,86 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
             rfiles = item.get("remote_files") or []
             if not rfiles:
                 raise DomainValueError("ERR_STORE_REMOTE_URL_MISSING")
-            fetch_errors: list[str] = []
+            if tracker is not None:
+                first_t = str((rfiles[0] or {}).get("title") or item["title"]).strip()
+                tracker.set_downloading_start(len(rfiles), first_file=first_t)
             last_status = 503
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=False, headers=STORE_HTTP_HEADERS) as cli:
-                for rf in rfiles:
-                    url = str(rf.get("url") or "").strip()
-                    fmt = str(rf.get("fmt") or "json").lower()
-                    rf_title = str(rf.get("title") or item["title"]).strip()
-                    resp = None
-                    last_exc: Exception | None = None
-                    try:
-                        resp = await _fetch_remote_with_mirror(cli, url)
-                    except Exception as e:  # noqa: BLE001
-                        last_exc = e
-                    if last_exc is not None or resp is None:
-                        if isinstance(last_exc, httpx.HTTPStatusError):
-                            sc = last_exc.response.status_code
-                            last_status = 424
-                            fetch_errors.append(f"{rf_title} (HTTP {sc})")
-                        else:
-                            last_status = 503
-                            fetch_errors.append(f"{rf_title} ({type(last_exc).__name__})")
-                        continue
-                    src_label = f"{item['title']}（{item['license']}）"
-                    expected_sha = str(rf.get("sha256") or "").strip()
-                    if expected_sha:
-                        _verify_remote_sha256(resp.content, expected_sha, rf_title)
-                    try:
-                        if fmt == "open_quiz_commons":
-                            q_rows.extend(_parse_open_quiz_commons(resp.json(), src_label, item.get("source_url") or url))
-                        elif fmt == "qwerty_vocab":
-                            q_rows.extend(_parse_qwerty_vocab(resp.json(), int(rf.get("limit") or 80), src_label, item.get("source_url") or url))
-                        elif fmt == "json":
-                            parsed = resp.json()
-                            rows = parsed.get("questions") if isinstance(parsed, dict) else parsed
-                            for r in rows if isinstance(rows, list) else []:
-                                if isinstance(r, dict) and (r.get("stem") or r.get("question") or r.get("q")):
-                                    q_rows.append({
-                                        "stem": str(r.get("stem") or r.get("question") or r.get("q")),
-                                        "qtype": str(r.get("qtype") or "short"),
-                                        "options": r.get("options") or r.get("o") or [],
-                                        "answer": str(r.get("answer") or r.get("a") or ""),
-                                        "explanation": str(r.get("explanation") or r.get("e") or ""),
-                                        "concepts": r.get("concepts") or item["subjects"],
-                                        "difficulty": float(r.get("difficulty") or 0.5),
-                                        "source": str(r.get("source") or src_label),
-                                        "source_url": str(r.get("source_url") or item.get("source_url") or url),
-                                    })
-                    except Exception as e:  # noqa: BLE001
-                        last_status = 422
-                        fetch_errors.append(f"{rf_title} (parse error: {type(e).__name__})")
+            sem = asyncio.Semaphore(_STORE_MAX_CONCURRENT_DOWNLOADS)
+            src_label = f"{item['title']}（{item['license']}）"
+
+            async with httpx.AsyncClient(
+                timeout=_STORE_REMOTE_TIMEOUT,
+                follow_redirects=False,
+                headers=STORE_HTTP_HEADERS,
+            ) as cli:
+
+                async def _fetch_quiz_one(idx: int, rf: dict[str, Any]) -> tuple[int, list[dict[str, Any]], str | None, int]:
+                    async with sem:
+                        _check_cancelled(cancel_event)
+                        url = str(rf.get("url") or "").strip()
+                        fmt = str(rf.get("fmt") or "json").lower()
+                        rf_title = str(rf.get("title") or item["title"]).strip()
+                        on_prog = (
+                            (lambda done_b, tot_b, m_lbl, _i=idx, _t=rf_title: tracker.update_file_progress(_i, _t, done_b, tot_b, m_lbl))
+                            if tracker is not None
+                            else None
+                        )
+                        try:
+                            raw_bytes, m_lbl, _final_u = await _stream_remote_with_mirror(
+                                cli,
+                                url,
+                                on_file_progress=on_prog,
+                                cancel_event=cancel_event,
+                            )
+                        except (_StoreDownloadCancelled, asyncio.CancelledError, net_guard.AirgappedBlockedError):
+                            raise
+                        except httpx.HTTPStatusError as e:
+                            return idx, [], f"{rf_title} (HTTP {e.response.status_code})", 424
+                        except Exception as e:  # noqa: BLE001
+                            return idx, [], f"{rf_title} ({type(e).__name__})", 503
+
+                        if tracker is not None:
+                            tracker.mark_file_done(idx, rf_title, len(raw_bytes), m_lbl)
+
+                        expected_sha = str(rf.get("sha256") or "").strip()
+                        if expected_sha:
+                            _verify_remote_sha256(raw_bytes, expected_sha, rf_title)
+
+                        file_rows: list[dict[str, Any]] = []
+                        try:
+                            parsed = json.loads(raw_bytes.decode("utf-8"))
+                            if fmt == "open_quiz_commons":
+                                file_rows.extend(_parse_open_quiz_commons(parsed, src_label, item.get("source_url") or url))
+                            elif fmt == "qwerty_vocab":
+                                file_rows.extend(_parse_qwerty_vocab(parsed, int(rf.get("limit") or 80), src_label, item.get("source_url") or url))
+                            elif fmt == "json":
+                                rows = parsed.get("questions") if isinstance(parsed, dict) else parsed
+                                for r in rows if isinstance(rows, list) else []:
+                                    if isinstance(r, dict) and (r.get("stem") or r.get("question") or r.get("q")):
+                                        file_rows.append({
+                                            "stem": str(r.get("stem") or r.get("question") or r.get("q")),
+                                            "qtype": str(r.get("qtype") or "short"),
+                                            "options": r.get("options") or r.get("o") or [],
+                                            "answer": str(r.get("answer") or r.get("a") or ""),
+                                            "explanation": str(r.get("explanation") or r.get("e") or ""),
+                                            "concepts": r.get("concepts") or item["subjects"],
+                                            "difficulty": float(r.get("difficulty") or 0.5),
+                                            "source": str(r.get("source") or src_label),
+                                            "source_url": str(r.get("source_url") or item.get("source_url") or url),
+                                        })
+                        except Exception as e:  # noqa: BLE001
+                            return idx, [], f"{rf_title} (parse error: {type(e).__name__})", 422
+                        return idx, file_rows, None, 200
+
+                gathered = await asyncio.gather(*(_fetch_quiz_one(i, rf) for i, rf in enumerate(rfiles)))
+
+            for _idx, file_rows, err_msg, err_st in sorted(gathered, key=lambda x: x[0]):
+                if err_msg:
+                    last_status = err_st
+                    fetch_errors.append(err_msg)
+                elif file_rows:
+                    q_rows.extend(file_rows)
+
             if not q_rows:
                 detail_tail = "; ".join(fetch_errors[:3]) if fetch_errors else "empty upstream response"
                 raise RemoteFetchError(
@@ -1439,6 +1897,11 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
                     params={"title": item["title"], "reason": detail_tail},
                     detail=f"ERR_STORE_REMOTE_FETCH_FAILED: {detail_tail}",
                 )
+
+        _check_cancelled(cancel_event)
+        if tracker is not None:
+            tracker.set_indexing(1, 2, current_file=item["title"])
+            await asyncio.sleep(0)
 
         # 确定目标题集（优先复用已有同名/内置题集，绝不重复建同名题库；精确记录容器归属）
         qset = None
@@ -1469,27 +1932,41 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
         elif prev_rec and prev_rec.get("target_id") == qset["id"] and prev_rec.get("created_container"):
             created_container = True
 
-        # 永久在题集 meta 中保留许可证、署名与原始来源，下载与翻译后均不丢失
-        merged_meta = {
-            **(qset.get("meta") if isinstance(qset.get("meta"), dict) else {}),
-            "pack_id": pack_id,
-            "license": item.get("license") or "",
-            "license_url": item.get("license_url") or "",
-            "attribution": item.get("attribution") or "",
-            "source_url": item.get("source_url") or "",
-            "language": item.get("language") or "zh",
-        }
-        db.update("question_sets", "id", qset["id"], {"meta": config.dumps(merged_meta)})
+        try:
+            _check_cancelled(cancel_event)
+            # 永久在题集 meta 中保留许可证、署名与原始来源，下载与翻译后均不丢失
+            merged_meta = {
+                **(qset.get("meta") if isinstance(qset.get("meta"), dict) else {}),
+                "pack_id": pack_id,
+                "license": item.get("license") or "",
+                "license_url": item.get("license_url") or "",
+                "attribution": item.get("attribution") or "",
+                "source_url": item.get("source_url") or "",
+                "language": item.get("language") or "zh",
+            }
+            db.update("question_sets", "id", qset["id"], {"meta": config.dumps(merged_meta)})
 
-        payload_text = json.dumps({"questions": q_rows}, ensure_ascii=False)
-        res = exercises.import_questions_detailed(
-            qset["id"],
-            payload_text,
-            "json",
-            dedupe=True,
-            default_source=f"{item['title']} ({item['license']})",
-            source_url_override=item.get("source_url") or "",
-        )
+            payload_text = json.dumps({"questions": q_rows}, ensure_ascii=False)
+            res = exercises.import_questions_detailed(
+                qset["id"],
+                payload_text,
+                "json",
+                dedupe=True,
+                default_source=f"{item['title']} ({item['license']})",
+                source_url_override=item.get("source_url") or "",
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                for qid in res.get("question_ids") or []:
+                    exercises.delete_question(qid)
+                raise _StoreDownloadCancelled()
+        except (_StoreDownloadCancelled, asyncio.CancelledError):
+            if created_container and not exercises.list_questions(set_id=qset["id"]):
+                exercises.delete_set(qset["id"])
+            raise
+
+        if tracker is not None:
+            tracker.set_indexing(2, 2, current_file=item["title"])
+
         prev_ids = list((prev_rec or {}).get("item_ids") or [])
         all_ids = list(dict.fromkeys(prev_ids + res["question_ids"]))
         _save_installed_record(pack_id, {
@@ -1536,6 +2013,7 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
             and f.name.upper() != "LICENSE"
         )
         for f in files:
+            _check_cancelled(cancel_event)
             ext = f.suffix.lower()
             rel_src = f"store:{pack_id}/{f.relative_to(pdir).as_posix()}"
             if ext == ".wiki":
@@ -1577,6 +2055,7 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
             dl_dir = _downloaded_kbs_dir()
             if dl_dir.exists():
                 for f in sorted(dl_dir.rglob("*.md")):
+                    _check_cancelled(cancel_event)
                     txt = f.read_text(encoding="utf-8", errors="replace")
                     if not txt.strip():
                         continue
@@ -1616,56 +2095,78 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
         rfiles = item.get("remote_files") or []
         if not rfiles:
             raise DomainValueError("ERR_STORE_REMOTE_URL_MISSING")
+        if tracker is not None:
+            first_t = str((rfiles[0] or {}).get("title") or item["title"]).strip()
+            tracker.set_downloading_start(len(rfiles), first_file=first_t)
         fetch_errors: list[str] = []
         last_status = 503
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False, headers=STORE_HTTP_HEADERS) as cli:
-            for rf in rfiles:
-                url = str(rf.get("url") or "").strip()
-                fmt = str(rf.get("fmt") or "markdown").lower()
-                title = str(rf.get("title") or item["title"]).strip()
-                resp = None
-                last_exc: Exception | None = None
-                try:
-                    resp = await _fetch_remote_with_mirror(cli, url)
-                except Exception as e:  # noqa: BLE001
-                    last_exc = e
-                if last_exc is not None or resp is None:
-                    if isinstance(last_exc, httpx.HTTPStatusError):
-                        sc = last_exc.response.status_code
-                        last_status = 424
-                        fetch_errors.append(f"{title} (HTTP {sc})")
-                    else:
-                        last_status = 503
-                        fetch_errors.append(f"{title} ({type(last_exc).__name__})")
-                    continue
-                expected_sha = str(rf.get("sha256") or "").strip()
-                if expected_sha:
-                    _verify_remote_sha256(resp.content, expected_sha, title)
-                if fmt == "mediawiki_api":
+        sem = asyncio.Semaphore(_STORE_MAX_CONCURRENT_DOWNLOADS)
+
+        async with httpx.AsyncClient(
+            timeout=_STORE_REMOTE_TIMEOUT,
+            follow_redirects=False,
+            headers=STORE_HTTP_HEADERS,
+        ) as cli:
+
+            async def _fetch_note_one(idx: int, rf: dict[str, Any]) -> tuple[int, dict[str, Any] | None, str | None, int]:
+                async with sem:
+                    _check_cancelled(cancel_event)
+                    url = str(rf.get("url") or "").strip()
+                    fmt = str(rf.get("fmt") or "markdown").lower()
+                    title = str(rf.get("title") or item["title"]).strip()
+                    on_prog = (
+                        (lambda done_b, tot_b, m_lbl, _i=idx, _t=title: tracker.update_file_progress(_i, _t, done_b, tot_b, m_lbl))
+                        if tracker is not None
+                        else None
+                    )
                     try:
-                        j = resp.json()
+                        raw_bytes, m_lbl, _final_u = await _stream_remote_with_mirror(
+                            cli,
+                            url,
+                            on_file_progress=on_prog,
+                            cancel_event=cancel_event,
+                        )
+                    except (_StoreDownloadCancelled, asyncio.CancelledError, net_guard.AirgappedBlockedError):
+                        raise
+                    except httpx.HTTPStatusError as e:
+                        return idx, None, f"{title} (HTTP {e.response.status_code})", 424
                     except Exception as e:  # noqa: BLE001
-                        last_status = 422
-                        fetch_errors.append(f"{title} (non-JSON wiki response: {type(e).__name__})")
-                        continue
-                    if isinstance(j, dict) and j.get("error"):
-                        last_status = 424
-                        fetch_errors.append(f"{title} (wiki error: {j['error'].get('code', 'unknown')})")
-                        continue
-                    wt = ((j.get("parse") or {}).get("wikitext") or {}).get("*") or ""
-                    md = _wikitext_to_markdown(wt, title)
-                    if md.strip():
-                        docs_to_add.append({"title": title, "text": md, "source": url, "filename": f"{title[:40]}.md"})
-                    else:
-                        last_status = 422
-                        fetch_errors.append(f"{title} (empty page body)")
-                else:
-                    txt = resp.text
+                        return idx, None, f"{title} ({type(e).__name__})", 503
+
+                    if tracker is not None:
+                        tracker.mark_file_done(idx, title, len(raw_bytes), m_lbl)
+
+                    expected_sha = str(rf.get("sha256") or "").strip()
+                    if expected_sha:
+                        _verify_remote_sha256(raw_bytes, expected_sha, title)
+
+                    if fmt == "mediawiki_api":
+                        try:
+                            j = json.loads(raw_bytes.decode("utf-8"))
+                        except Exception as e:  # noqa: BLE001
+                            return idx, None, f"{title} (non-JSON wiki response: {type(e).__name__})", 422
+                        if isinstance(j, dict) and j.get("error"):
+                            return idx, None, f"{title} (wiki error: {j['error'].get('code', 'unknown')})", 424
+                        wt = ((j.get("parse") or {}).get("wikitext") or {}).get("*") or ""
+                        md = _wikitext_to_markdown(wt, title)
+                        if md.strip():
+                            return idx, {"title": title, "text": md, "source": url, "filename": f"{title[:40]}.md"}, None, 200
+                        return idx, None, f"{title} (empty page body)", 422
+
+                    txt = raw_bytes.decode("utf-8", errors="replace")
                     if txt.strip():
-                        docs_to_add.append({"title": title, "text": txt, "source": url, "filename": f"{title[:40]}.md"})
-                    else:
-                        last_status = 422
-                        fetch_errors.append(f"{title} (empty document)")
+                        return idx, {"title": title, "text": txt, "source": url, "filename": f"{title[:40]}.md"}, None, 200
+                    return idx, None, f"{title} (empty document)", 422
+
+            gathered = await asyncio.gather(*(_fetch_note_one(i, rf) for i, rf in enumerate(rfiles)))
+
+        for _idx, doc_item, err_msg, err_st in sorted(gathered, key=lambda x: x[0]):
+            if err_msg:
+                last_status = err_st
+                fetch_errors.append(err_msg)
+            elif doc_item is not None:
+                docs_to_add.append(doc_item)
+
         if not docs_to_add:
             detail_tail = "; ".join(fetch_errors[:3]) if fetch_errors else "empty upstream response"
             raise RemoteFetchError(
@@ -1677,6 +2178,10 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
 
     if not docs_to_add:
         raise DomainValueError("ERR_STORE_PACK_TEXT_EMPTY")
+
+    _check_cancelled(cancel_event)
+    if tracker is not None:
+        tracker.set_indexing(0, len(docs_to_add), current_file=str(docs_to_add[0]["title"]).strip())
 
     # 确定目标知识库（保守跟踪是否由本次资料广场新建，卸载时绝不误删用户原有知识库）
     target_kb = None
@@ -1704,46 +2209,68 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
     skipped = 0
     failed = 0
     errors: list[str] = []
-    for doc in docs_to_add:
-        t_key = str(doc["title"]).strip()
-        s_key = str(doc["source"]).strip()
-        if (t_key, s_key) in existing_keys or t_key in existing_titles:
-            skipped += 1
-            continue
-        try:
-            from . import pack_splitter as _ps
+    try:
+        for doc_idx, doc in enumerate(docs_to_add):
+            _check_cancelled(cancel_event)
+            t_key = str(doc["title"]).strip()
+            s_key = str(doc["source"]).strip()
+            if (t_key, s_key) in existing_keys or t_key in existing_titles:
+                skipped += 1
+                if tracker is not None:
+                    tracker.set_indexing(doc_idx + 1, len(docs_to_add), current_file=t_key)
+                continue
+            try:
+                from . import pack_splitter as _ps
 
-            doc_text = str(doc["text"] or "")
-            lic_str = str(doc.get("spdx_license") or item.get("license") or "").strip()
-            attr_str = str(doc.get("attribution") or item.get("attribution") or "").strip()
-            src_u = str(doc.get("source_url") or item.get("source_url") or "").strip()
-            doc_text = _ps.append_spdx_footer(
-                doc_text,
-                {"spdx_license": lic_str, "attribution": attr_str, "source_url": src_u},
-            )
-            added = await kb.add_document(
-                target_kb["id"],
-                title=t_key[:160],
-                text=doc_text,
-                filename=doc.get("filename") or f"{t_key[:60]}.md",
-                source=s_key[:400],
-            )
-            if doc.get("spdx_license"):
-                doc_meta = {
-                    **(added.get("meta") if isinstance(added.get("meta"), dict) else {}),
-                    "spdx_license": doc["spdx_license"],
-                    "attribution": attr_str,
-                    "source_url": src_u,
-                    "pack_id": pack_id,
-                    "pack_version": 2,
-                }
-                db.update("documents", "id", added["id"], {"meta": config.dumps(doc_meta)})
-            imported_doc_ids.append(added["id"])
-            existing_titles.add(t_key)
-        except Exception as e:  # noqa: BLE001
-            failed += 1
-            if len(errors) < 8:
-                errors.append(f"{t_key}：{e}")
+                doc_text = str(doc["text"] or "")
+                lic_str = str(doc.get("spdx_license") or item.get("license") or "").strip()
+                attr_str = str(doc.get("attribution") or item.get("attribution") or "").strip()
+                src_u = str(doc.get("source_url") or item.get("source_url") or "").strip()
+                doc_text = _ps.append_spdx_footer(
+                    doc_text,
+                    {"spdx_license": lic_str, "attribution": attr_str, "source_url": src_u},
+                )
+                added = await kb.add_document(
+                    target_kb["id"],
+                    title=t_key[:160],
+                    text=doc_text,
+                    filename=doc.get("filename") or f"{t_key[:60]}.md",
+                    source=s_key[:400],
+                )
+                if doc.get("spdx_license"):
+                    doc_meta = {
+                        **(added.get("meta") if isinstance(added.get("meta"), dict) else {}),
+                        "spdx_license": doc["spdx_license"],
+                        "attribution": attr_str,
+                        "source_url": src_u,
+                        "pack_id": pack_id,
+                        "pack_version": 2,
+                    }
+                    db.update("documents", "id", added["id"], {"meta": config.dumps(doc_meta)})
+                imported_doc_ids.append(added["id"])
+                existing_titles.add(t_key)
+            except (_StoreDownloadCancelled, asyncio.CancelledError):
+                raise
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                if len(errors) < 8:
+                    errors.append(f"{t_key}：{e}")
+            if tracker is not None:
+                tracker.set_indexing(doc_idx + 1, len(docs_to_add), current_file=t_key)
+                await asyncio.sleep(0)
+        _check_cancelled(cancel_event)
+    except (_StoreDownloadCancelled, asyncio.CancelledError):
+        for did in imported_doc_ids:
+            try:
+                kb.delete_document(did)
+            except Exception:  # noqa: BLE001
+                log.warning("Failed rolling back partial store doc %s on cancel", did, exc_info=True)
+        if created_container and not kb.list_documents(target_kb["id"]):
+            try:
+                kb.delete_kb(target_kb["id"])
+            except Exception:  # noqa: BLE001
+                log.warning("Failed deleting empty store KB %s on cancel", target_kb["id"], exc_info=True)
+        raise
 
     prev_ids = list((prev_rec or {}).get("item_ids") or [])
     all_ids = list(dict.fromkeys(prev_ids + imported_doc_ids))
@@ -1777,6 +2304,105 @@ async def install_pack(pack_id: str, *, target_set_id: str | None = None, target
         "attribution": item.get("attribution") or "",
         "source_url": item.get("source_url") or "",
     }
+
+
+async def install_pack(pack_id: str, *, target_set_id: str | None = None, target_kb_id: str | None = None) -> dict[str, Any]:
+    """一键下载并导入指定商城包至学习页题库或工坊知识库，严格去重且记录归属以便纯净卸载。"""
+    item = await _resolve_pack_entry(pack_id)
+    return await _install_pack_impl(item, target_set_id=target_set_id, target_kb_id=target_kb_id)
+
+
+async def _run_install_job(
+    tracker: _StoreJobTracker,
+    item: dict[str, Any],
+    *,
+    target_set_id: str | None = None,
+    target_kb_id: str | None = None,
+) -> None:
+    try:
+        res = await _install_pack_impl(
+            item,
+            target_set_id=target_set_id,
+            target_kb_id=target_kb_id,
+            tracker=tracker,
+            cancel_event=tracker.cancel_event,
+        )
+        tracker.mark_done(res)
+    except (_StoreDownloadCancelled, asyncio.CancelledError):
+        tracker.mark_cancelled()
+    except AppError as exc:
+        tracker.mark_error(exc.error_code, exc.detail or exc.error_code)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Store background download job %s failed", tracker.job["job_id"], exc_info=True)
+        tracker.mark_error("ERR_STORE_REMOTE_FETCH_FAILED", str(exc) or type(exc).__name__)
+
+
+async def start_install_job(
+    pack_id: str,
+    *,
+    target_set_id: str | None = None,
+    target_kb_id: str | None = None,
+) -> dict[str, Any]:
+    """启动异步商城资源包下载与导入任务；若同 pack_id 已有进行中任务则直接复用返回。"""
+    global _JOB_SEQ
+    for tr in sorted(_DOWNLOAD_JOBS.values(), key=lambda x: x.seq, reverse=True):
+        if tr.job["pack_id"] == pack_id and tr.job["status"] in _ACTIVE_JOB_STATUSES:
+            return {"ok": True, "job": tr.snapshot()}
+
+    item = await _resolve_pack_entry(pack_id)
+    if item.get("delivery") == "remote-fetch" and net_guard.get_privacy_flags()["airgapped"]:
+        raise RemoteFetchError("ERR_AIRGAPPED_OFFLINE", status_code=503)
+
+    _JOB_SEQ += 1
+    tracker = _StoreJobTracker(item, _JOB_SEQ)
+    _DOWNLOAD_JOBS[tracker.job["job_id"]] = tracker
+    _prune_download_jobs()
+
+    task = asyncio.create_task(
+        _run_install_job(tracker, item, target_set_id=target_set_id, target_kb_id=target_kb_id)
+    )
+    tracker.task = task
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return {"ok": True, "job": tracker.snapshot()}
+
+
+def list_download_jobs() -> dict[str, Any]:
+    """按最新优先返回商城下载任务队列快照（最多 40 条）与汇总速率。"""
+    ordered = sorted(_DOWNLOAD_JOBS.values(), key=lambda tr: tr.seq, reverse=True)[:_MAX_DOWNLOAD_JOBS]
+    jobs = [tr.snapshot() for tr in ordered]
+    active_count = sum(1 for j in jobs if j["status"] in _ACTIVE_JOB_STATUSES)
+    total_speed_bps = sum(int(j.get("speed_bps") or 0) for j in jobs if j["status"] == "downloading")
+    return {
+        "ok": True,
+        "jobs": jobs,
+        "active_count": active_count,
+        "total_speed_bps": total_speed_bps,
+    }
+
+
+def cancel_download_job(job_id: str) -> dict[str, Any]:
+    """取消进行中的商城下载任务，中止流读取并回滚未提交的新建空容器。"""
+    tracker = _DOWNLOAD_JOBS.get(str(job_id or "").strip())
+    if tracker is None:
+        raise DomainKeyError("ERR_STORE_DOWNLOAD_NOT_FOUND", status_code=404, params={"job_id": job_id})
+    if tracker.job["status"] in _ACTIVE_JOB_STATUSES:
+        tracker.cancel_event.set()
+        tracker.mark_cancelled()
+        if tracker.task is not None and not tracker.task.done():
+            tracker.task.cancel()
+    return {"ok": True, "job": tracker.snapshot()}
+
+
+def clear_finished_download_jobs() -> dict[str, Any]:
+    """清理已完成、已取消和失败记录，保留进行中任务。"""
+    to_remove = [
+        jid for jid, tr in _DOWNLOAD_JOBS.items()
+        if tr.job["status"] not in _ACTIVE_JOB_STATUSES
+    ]
+    for jid in to_remove:
+        _DOWNLOAD_JOBS.pop(jid, None)
+    return {"ok": True, "cleared": len(to_remove)}
 
 
 def remove_pack(pack_id: str) -> dict[str, Any]:

@@ -354,10 +354,11 @@ export function openReasoningAndContextPopover({
   sid,
   slotIdx,
 }) {
-  const existing = document.querySelector('.kw-ctx-effort-pop');
+  const existing = document.querySelector('.kw-ctx-effort-pop:not(.is-closing)');
   if (existing) {
     const sameAnchor = existing._anchor === anchorBtn;
-    existing.remove();
+    if (typeof existing._kwClose === 'function') existing._kwClose();
+    else existing.remove();
     if (sameAnchor) return;
   }
 
@@ -813,11 +814,17 @@ export function openReasoningAndContextPopover({
     });
   };
 
+  let closed = false;
   const cleanupAndClose = () => {
-    pop.remove();
+    if (closed) return;
+    closed = true;
     document.removeEventListener('pointerdown', onOutsideDown, true);
     document.removeEventListener('keydown', onEscKey, true);
+    if (!pop.isConnected) return;
+    pop.classList.add('is-closing');
+    window.setTimeout(() => pop.remove(), 175);
   };
+  pop._kwClose = cleanupAndClose;
   const onOutsideDown = (ev) => {
     if (!pop.contains(ev.target) && ev.target !== anchorBtn && !anchorBtn.contains(ev.target)) {
       cleanupAndClose();
@@ -835,7 +842,10 @@ export function openReasoningAndContextPopover({
     pop.style.width = `${popW}px`;
     const left = Math.max(8, Math.min(vw - popW - 8, rect.right - popW < 8 ? rect.left : rect.right - popW));
     pop.style.left = `${Math.round(left)}px`;
-    if (rect.top > 240) {
+    const openUp = rect.top > 240;
+    pop.classList.toggle('is-open-up', openUp);
+    pop.classList.toggle('is-open-down', !openUp);
+    if (openUp) {
       // 底部锚定：抽屉展开或收起时仅向上平滑伸缩，彻底消除 offsetHeight 重算导致的上下跳变卡顿
       const bottomPx = Math.max(8, Math.round(vh - rect.top + 8));
       pop.style.top = 'auto';

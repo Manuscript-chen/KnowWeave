@@ -376,10 +376,11 @@ export function toast(msg, sym = 'check', durationMs = 2800, opts = {}) {
   });
  }
  const rawSym = String(sym ?? 'check').trim();
+ const isErrToast = rawSym === '✕' || rawSym === '×' || rawSym === 'err';
  const icoHTML =
   rawSym === 'check' || rawSym === '✓' || rawSym === 'ok'
    ? '<span class="toast-dot is-ok" aria-hidden="true"></span>'
-   : rawSym === '✕' || rawSym === '×' || rawSym === 'err'
+   : isErrToast
      ? '<span class="toast-dot is-err" aria-hidden="true"></span>'
      : rawSym === '△' || rawSym === '!' || rawSym === '⚠' || rawSym === 'warn'
        ? '<span class="toast-dot is-warn" aria-hidden="true"></span>'
@@ -387,25 +388,30 @@ export function toast(msg, sym = 'check', durationMs = 2800, opts = {}) {
  const act = opts && opts.action && opts.action.label && typeof opts.action.onClick === 'function' ? opts.action : null;
  const el = document.createElement('div');
  el.className = 'toast-item';
+ el.dataset.toastKind = isErrToast ? 'error' : 'info';
  el.setAttribute('role', 'status');
  el.innerHTML = `<span class="toast-ico" style="display:inline-grid;place-items:center;color:var(--accent);flex:none">${icoHTML}</span><span class="toast-msg">${esc(translateUiString(msg))}</span>${act ? `<button type="button" class="toast-action-btn">${esc(translateUiString(act.label))}</button>` : ''}`;
  root.appendChild(el);
 
- // 提示浮在内容上方，不挤开布局；悬停暂停倒计时，横滑或上滑超过 40px 即关闭
+ // 提示浮在内容上方，不挤开布局；悬停暂停倒计时但设最大寿命上限，防止永久挂死；横滑或上滑超过 40px 即关闭
  let remaining = Math.max(1500, durationMs);
+ const maxLifetime = Math.max(remaining + 4000, 7000);
  let startedAt = performance.now();
  let timer = 0;
+ let hardTimer = 0;
  let gone = false;
  const dismiss = (dx = 0, dy = 0) => {
   if (gone) return;
   gone = true;
   clearTimeout(timer);
+  clearTimeout(hardTimer);
   el.classList.add('is-leaving');
   const reduceMo = isReducedMotion();
-  if (!reduceMo || dx || dy) el.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : 'translateY(4px)';
+  if (!reduceMo || dx || dy) el.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : 'translateY(-4px)';
   el.style.opacity = '0';
   setTimeout(() => el.remove(), Math.max(100, overlayExitMs() + 20));
  };
+ hardTimer = setTimeout(() => dismiss(), maxLifetime);
  if (act) {
   el.querySelector('.toast-action-btn')?.addEventListener('click', (ev) => {
    ev.stopPropagation();
@@ -465,6 +471,16 @@ export function toast(msg, sym = 'check', durationMs = 2800, opts = {}) {
  arm();
 }
 
+/** 切换主视图时清理普通提示 Toast，防止单页提示跨页跟随遮挡其他工作区；保留明确错误提示。 */
+export function clearTransientToasts() {
+ const root = document.getElementById('toastRoot');
+ if (!root) return;
+ root.querySelectorAll('.toast-item').forEach((el) => {
+  if (el.dataset.toastKind === 'error') return;
+  el.remove();
+ });
+}
+
 /** 锁宽原位瞬态确认：复制/保存等短动作在触发按钮原位确认 1.5s，零 1px 宽度跳动、不打扰 Toast。 */
 const _btnConfirmState = new WeakMap();
 export function flashButtonConfirm(btn, label = '已复制', { durationMs = 1500, icon = ICONS.check } = {}) {
@@ -512,15 +528,135 @@ export function initSmartTruncTooltips() {
    if (!text) return;
    const isOverflow = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 2;
    if (isOverflow) {
-    el.setAttribute('title', text);
+    el.setAttribute('data-kw-tip', text);
     el.dataset.kwAutoTitle = '1';
    } else if (el.dataset.kwAutoTitle === '1') {
-    el.removeAttribute('title');
+    el.removeAttribute('data-kw-tip');
     delete el.dataset.kwAutoTitle;
    }
   },
   { passive: true }
  );
+
+ // 全站键鼠焦点模态区分：点击或冷启动绝不让知络品牌图标等首个按钮挂上丑陋焦点框，仅键盘 Tab 导航时显露焦点环
+ if (typeof window !== 'undefined' && !window.__kwFocusModalityBound) {
+  window.__kwFocusModalityBound = true;
+  document.addEventListener(
+   'keydown',
+   (ev) => {
+    if (ev.key === 'Tab' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+     document.documentElement.classList.add('kw-kbd-nav');
+    }
+   },
+   { capture: true, passive: true }
+  );
+  const clearKbdNav = () => {
+   document.documentElement.classList.remove('kw-kbd-nav');
+  };
+  document.addEventListener('pointerdown', clearKbdNav, { capture: true, passive: true });
+  document.addEventListener('mousedown', clearKbdNav, { capture: true, passive: true });
+  window.addEventListener('blur', clearKbdNav, { passive: true });
+ }
+
+ // 全站暖纸轻气泡：彻底拦截丑陋的系统黑底 title 弹窗；带可见文字的按钮不重复弹废话，仅纯图标/截断项/柱状图显示精简轻气泡
+ if (typeof window !== 'undefined' && !window.__kwWarmTipBound) {
+  window.__kwWarmTipBound = true;
+  // 启动即剥离同时挂载 data-tip 与原生 title 的冲突属性，杜绝首次悬停弹出双提示
+  document.querySelectorAll('[data-tip][title]').forEach((el) => {
+   const t = (el.getAttribute('title') || '').trim();
+   if (t && !el.getAttribute('data-kw-tip')) el.setAttribute('data-kw-tip', t);
+   el.removeAttribute('title');
+  });
+  let tipEl = null;
+  let tipTimer = 0;
+  let tipHost = null;
+  const ensureTip = () => {
+   if (tipEl && tipEl.isConnected) return tipEl;
+   tipEl = document.createElement('div');
+   tipEl.id = 'kwWarmTooltip';
+   tipEl.className = 'kw-warm-tooltip';
+   tipEl.setAttribute('role', 'tooltip');
+   document.body.appendChild(tipEl);
+   return tipEl;
+  };
+  const hideTip = () => {
+   clearTimeout(tipTimer);
+   tipTimer = 0;
+   tipHost = null;
+   if (tipEl) tipEl.classList.remove('is-show', 'is-right');
+  };
+  const shouldShowTip = (el, rawText) => {
+   if (!rawText) return false;
+   if (el.closest('.kw-today-astrolabe, .kw-astrolabe-stage, [data-no-tip="1"]')) return false;
+   if (el.dataset.kwAutoTitle === '1') return true;
+   if (el.classList.contains('daily-bar-col') || el.closest('.kw-mcal-cell')) return true;
+   const isCollapsedRail = Boolean(document.getElementById('shell')?.classList.contains('collapsed') && el.closest('#sidebar'));
+   if (isCollapsedRail) return true;
+   const visText = (el.innerText || '').trim();
+   // 已有明确可读文字的按钮/页签不再弹冗余悬停黑框
+   if (visText && visText.length >= 2 && el.scrollWidth <= el.clientWidth + 2) return false;
+   return true;
+  };
+  const compactTipText = (raw) => {
+   const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+   if (clean.length <= 28) return clean;
+   const cut = clean.split(/[（(：:·]/)[0].trim();
+   return cut.length >= 2 && cut.length <= 28 ? cut : `${clean.slice(0, 26)}…`;
+  };
+  document.addEventListener('pointerover', (ev) => {
+   if (ev.pointerType === 'touch') return;
+   const target = ev.target instanceof Element ? ev.target.closest('[title], [data-kw-tip], [data-tip]') : null;
+   if (!target) {
+    hideTip();
+    return;
+   }
+   const nativeTitle = target.getAttribute('title');
+   if (nativeTitle !== null) {
+    if (nativeTitle.trim()) target.setAttribute('data-kw-tip', nativeTitle.trim());
+    target.removeAttribute('title');
+   }
+   const isCollapsedRail = Boolean(document.getElementById('shell')?.classList.contains('collapsed') && target.closest('#sidebar'));
+   const rawTip = (
+    (isCollapsedRail ? target.getAttribute('data-tip') : '') ||
+    target.getAttribute('data-kw-tip') ||
+    target.getAttribute('data-tip') ||
+    ''
+   ).trim();
+   if (!shouldShowTip(target, rawTip)) {
+    hideTip();
+    return;
+   }
+   if (tipHost === target) return;
+   hideTip();
+   tipHost = target;
+   const delayMs = isCollapsedRail ? 110 : 240;
+   tipTimer = window.setTimeout(() => {
+    if (!tipHost || !tipHost.isConnected) return;
+    const el = ensureTip();
+    el.textContent = compactTipText(rawTip);
+    el.classList.toggle('is-right', isCollapsedRail);
+    const r = tipHost.getBoundingClientRect();
+    const tw = el.offsetWidth || 80;
+    const th = el.offsetHeight || 26;
+    let left;
+    let top;
+    if (isCollapsedRail) {
+     left = Math.min(window.innerWidth - tw - 8, r.right + 10);
+     top = Math.max(8, Math.min(window.innerHeight - th - 8, r.top + r.height / 2 - th / 2));
+    } else {
+     left = Math.max(8, Math.min(window.innerWidth - tw - 8, r.left + r.width / 2 - tw / 2));
+     const preferBelow = r.top < th + 16;
+     top = preferBelow ? Math.min(window.innerHeight - th - 8, r.bottom + 7) : Math.max(8, r.top - th - 7);
+    }
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+    el.classList.add('is-show');
+   }, delayMs);
+  }, { passive: true });
+  document.addEventListener('pointerdown', hideTip, { passive: true });
+  document.addEventListener('scroll', hideTip, { passive: true, capture: true });
+  window.addEventListener('blur', hideTip, { passive: true });
+ }
 }
 
 /** 统一滚动边缘动态渐隐观察器（覆盖全站 [data-edge-fade="x|y"] 与 .messages-scroll 顶边渐隐） */
@@ -661,17 +797,33 @@ export function initGlobalEdgeFades() {
 /* ==================== 自定义浮动选择菜单（零原生 OS 下拉框） ==================== */
 let activePop = null;
 
+function _readSafeAreaPx() {
+ try {
+  const cs = getComputedStyle(document.documentElement);
+  const top = Math.max(0, parseInt(cs.getPropertyValue('--kw-safe-top'), 10) || 0);
+  const bottom = Math.max(0, parseInt(cs.getPropertyValue('--kw-safe-bottom'), 10) || 0);
+  return { top, bottom };
+ } catch {
+  return { top: 0, bottom: 0 };
+ }
+}
+
 export function closePopover({ restoreFocus = false, immediate = false } = {}) {
  if (activePop) {
-  const { el, btn } = activePop;
+  const { el, btn, backdrop } = activePop;
   activePop = null;
-  btn?.classList.remove('open', 'pop-open-up', 'pop-open-down');
+  btn?.classList.remove('open', 'is-pop-open', 'pop-open-up', 'pop-open-down');
   if (immediate || !el?.isConnected) {
    el?.remove?.();
+   backdrop?.remove?.();
   } else {
    el.classList.add('is-closing');
-   const dur = overlayExitMs();
-   window.setTimeout(() => el.remove(), Math.max(80, dur + 16));
+   backdrop?.classList.add('is-closing');
+   const dur = isReducedMotion() ? overlayExitMs() : Math.max(165, scaledMs(165));
+   window.setTimeout(() => {
+    el.remove();
+    backdrop?.remove?.();
+   }, dur + 16);
   }
   if (restoreFocus && btn && btn.isConnected) {
    try { btn.focus({ preventScroll: true }); } catch {}
@@ -690,19 +842,38 @@ export function openPopover(
  options,
  currentValue,
  onSelect,
- { multi = false, preferTop = false, headerTitle = '', footerAction = null, width = 0, maxHeight = 0, compact = false } = {}
+ { multi = false, preferTop = false, headerTitle = '', footerAction = null, width = 0, maxHeight = 0, compact = false, selectMenu = false, alignTo = null, matchAnchorWidth = false } = {}
 ) {
+ if (!anchorBtn || !anchorBtn.isConnected) return;
+ _ensureOverlayKeyListener();
  if (activePop && activePop.btn === anchorBtn) {
   closePopover();
   return;
  }
- closePopover();
- anchorBtn.classList.add('open');
+ closePopover({ immediate: true });
+ document.querySelectorAll('.popover.is-closing, .kw-pop-backdrop.is-closing').forEach((n) => n.remove());
+ anchorBtn.classList.add('open', 'is-pop-open');
 
  const isMob = (window.innerWidth || 1280) <= 860;
+ let backdrop = null;
+ if (isMob) {
+  backdrop = document.createElement('div');
+  backdrop.className = 'kw-pop-backdrop';
+  backdrop.setAttribute('aria-hidden', 'true');
+  backdrop.addEventListener('click', (ev) => {
+   ev.preventDefault();
+   ev.stopPropagation();
+   closePopover();
+  });
+  document.body.appendChild(backdrop);
+ }
  const pop = document.createElement('div');
- pop.className = `popover${compact || isMob ? ' is-compact-pop' : ''}`;
- if (width > 0) pop.style.width = `${Math.min(width, innerWidth - 16)}px`;
+ pop.className = `popover${compact || isMob ? ' is-compact-pop' : ''}${selectMenu ? ' is-select-menu' : ''}`;
+ if (width > 0) {
+  const cappedW = Math.min(width, innerWidth - 16);
+  pop.style.width = `${cappedW}px`;
+  if (selectMenu) pop.style.minWidth = `${cappedW}px`;
+ }
  const selectedSet = new Set(Array.isArray(currentValue) ? currentValue : [currentValue]);
  const rawEmptyText = options?.emptyText || '暂无可选项';
  const normOptions = (Array.isArray(options) ? options : [])
@@ -734,7 +905,7 @@ export function openPopover(
         <div class="p-title-row"><span>${esc(translateUiString(opt.label))}</span>${opt.badge ? `<span class="pop-badge">${esc(translateUiString(opt.badge))}</span>` : ''}</div>
         ${opt.sub ? `<div class="p-sub">${esc(translateUiString(opt.sub))}</div>` : ''}
        </span>
-       <span class="p-check">${isAct ? '<span class="p-active-dot" aria-hidden="true"></span>' : ''}</span>
+       <span class="p-check">${isAct ? ICONS.check : ''}</span>
       </button>`;
      })
      .join('')
@@ -771,13 +942,39 @@ export function openPopover(
 
  document.body.appendChild(pop);
  const r = anchorBtn.getBoundingClientRect();
- const spaceBelow = innerHeight - r.bottom - 12;
- const spaceAbove = r.top - 12;
- const inLowerHalf = r.top > innerHeight * 0.54;
- const capH = maxHeight > 0 ? maxHeight : isMob ? 242 : 360;
- const openUp = (preferTop || inLowerHalf) ? spaceAbove >= Math.min(180, spaceBelow) : spaceBelow < 180 && spaceAbove > spaceBelow;
+ const alignRect = alignTo && typeof alignTo.getBoundingClientRect === 'function' ? alignTo.getBoundingClientRect() : r;
+ const sa = _readSafeAreaPx();
+ if (matchAnchorWidth && alignRect.width > 0) {
+  const targetW = Math.min(innerWidth - 16, Math.round(alignRect.width));
+  pop.style.width = `${targetW}px`;
+  pop.style.minWidth = `${Math.min(targetW, 240)}px`;
+ } else if (selectMenu) {
+  const trigW = Math.round(alignRect.width);
+  if (trigW > 0) {
+   const targetW = Math.min(innerWidth - 16, Math.max(trigW, Math.min(200, innerWidth - 16)));
+   pop.style.width = `${targetW}px`;
+   pop.style.minWidth = `${targetW}px`;
+   pop.style.maxWidth = `${Math.min(innerWidth - 16, Math.max(targetW, 380))}px`;
+  }
+ }
+ const minTop = sa.top + 8;
+ const maxBottom = innerHeight - sa.bottom - 10;
+ const spaceBelow = Math.max(0, maxBottom - alignRect.bottom - 6);
+ const spaceAbove = Math.max(0, alignRect.top - minTop - 6);
+ const inLowerHalf = alignRect.top > innerHeight * 0.56;
+ const capH = maxHeight > 0 ? maxHeight : isMob ? 320 : 520;
+ const estNeedH = Math.min(capH, pop.scrollHeight || 220);
+ const openUp = selectMenu
+  ? preferTop
+    ? spaceAbove >= Math.min(estNeedH, spaceBelow)
+    : spaceBelow < Math.min(estNeedH, 210) && spaceAbove > spaceBelow
+  : (preferTop || inLowerHalf)
+    ? spaceAbove >= Math.min(180, spaceBelow)
+    : spaceBelow < 180 && spaceAbove > spaceBelow;
  anchorBtn.classList.toggle('pop-open-up', openUp);
  anchorBtn.classList.toggle('pop-open-down', !openUp);
+ pop.classList.toggle('is-open-up', openUp);
+ pop.classList.toggle('is-open-down', !openUp);
  const availH = Math.max(136, Math.min(capH, openUp ? spaceAbove : spaceBelow));
  const listEl = pop.querySelector('.pop-list');
  if (listEl) {
@@ -788,18 +985,22 @@ export function openPopover(
 
  const pw = pop.offsetWidth || 240;
  const ph = pop.offsetHeight || 170;
- let left = Math.max(8, Math.min(r.left, innerWidth - pw - 8));
- let top = openUp ? Math.max(8, r.top - ph - 5) : Math.min(innerHeight - ph - 8, r.bottom + 5);
+ let left = Math.max(8, Math.min(alignRect.left, innerWidth - pw - 8));
+ let top = openUp
+  ? Math.max(minTop, alignRect.top - ph - 5)
+  : Math.min(Math.max(minTop, maxBottom - ph), alignRect.bottom + 5);
  pop.style.left = `${Math.round(left)}px`;
  pop.style.top = `${Math.round(top)}px`;
- pop.style.transformOrigin = computePopoverOrigin(r, left, top, pw, ph, openUp);
+ pop.style.transformOrigin = selectMenu
+  ? (openUp ? 'bottom center' : 'top center')
+  : computePopoverOrigin(r, left, top, pw, ph, openUp);
 
  const actEl = pop.querySelector('.pop-item.active');
  if (actEl && listEl) {
   actEl.scrollIntoView({ block: 'nearest' });
  }
 
- activePop = { el: pop, btn: anchorBtn };
+ activePop = { el: pop, btn: anchorBtn, backdrop };
 }
 
 export function openCustomPopover(
@@ -807,14 +1008,29 @@ export function openCustomPopover(
  setupFn,
  { preferTop = false, width = 360, maxHeight = 460, className = '' } = {}
 ) {
+ if (!anchorBtn || !anchorBtn.isConnected) return null;
+ _ensureOverlayKeyListener();
  if (activePop && activePop.btn === anchorBtn) {
   closePopover();
   return null;
  }
- closePopover();
- anchorBtn.classList.add('open');
+ closePopover({ immediate: true });
+ document.querySelectorAll('.popover.is-closing, .kw-pop-backdrop.is-closing').forEach((n) => n.remove());
+ anchorBtn.classList.add('open', 'is-pop-open');
 
  const isMob = (window.innerWidth || 1280) <= 860;
+ let backdrop = null;
+ if (isMob) {
+  backdrop = document.createElement('div');
+  backdrop.className = 'kw-pop-backdrop';
+  backdrop.setAttribute('aria-hidden', 'true');
+  backdrop.addEventListener('click', (ev) => {
+   ev.preventDefault();
+   ev.stopPropagation();
+   closePopover();
+  });
+  document.body.appendChild(backdrop);
+ }
  const pop = document.createElement('div');
  pop.className = `popover${isMob ? ' is-compact-pop' : ''}${className ? ` ${className}` : ''}`;
  if (width > 0) pop.style.width = `${Math.min(width, innerWidth - 16)}px`;
@@ -824,8 +1040,11 @@ export function openCustomPopover(
  const reposition = () => {
   if (!pop.isConnected) return;
   const r = anchorBtn.getBoundingClientRect();
-  const spaceBelow = innerHeight - r.bottom - 12;
-  const spaceAbove = r.top - 12;
+  const sa = _readSafeAreaPx();
+  const minTop = sa.top + 8;
+  const maxBottom = innerHeight - sa.bottom - 10;
+  const spaceBelow = Math.max(0, maxBottom - r.bottom - 6);
+  const spaceAbove = Math.max(0, r.top - minTop - 6);
   const inLowerHalf = r.top > innerHeight * 0.54;
   const capH = maxHeight > 0 ? maxHeight : isMob ? 340 : 450;
   const openUp = preferTop || inLowerHalf
@@ -833,18 +1052,22 @@ export function openCustomPopover(
    : spaceBelow < 220 && spaceAbove > spaceBelow;
   anchorBtn.classList.toggle('pop-open-up', openUp);
   anchorBtn.classList.toggle('pop-open-down', !openUp);
+  pop.classList.toggle('is-open-up', openUp);
+  pop.classList.toggle('is-open-down', !openUp);
   const availH = Math.max(180, Math.min(capH, openUp ? spaceAbove : spaceBelow));
   pop.style.maxHeight = `${Math.round(availH)}px`;
   const pw = pop.offsetWidth || Math.min(width || 340, innerWidth - 16);
   const ph = Math.min(pop.offsetHeight || availH, availH);
   const left = Math.max(8, Math.min(r.left, innerWidth - pw - 8));
-  const top = openUp ? Math.max(8, r.top - ph - 6) : Math.min(innerHeight - ph - 8, r.bottom + 6);
+  const top = openUp
+   ? Math.max(minTop, r.top - ph - 6)
+   : Math.min(Math.max(minTop, maxBottom - ph), r.bottom + 6);
   pop.style.left = `${Math.round(left)}px`;
   pop.style.top = `${Math.round(top)}px`;
   pop.style.transformOrigin = computePopoverOrigin(r, left, top, pw, ph, openUp);
  };
 
- activePop = { el: pop, btn: anchorBtn };
+ activePop = { el: pop, btn: anchorBtn, backdrop };
  setupFn(pop, { close: closePopover, reposition });
  reposition();
  return { el: pop, close: closePopover, reposition };
@@ -942,13 +1165,12 @@ export function enhanceSelects(root = document) {
     const parentGrp = o.parentElement?.tagName === 'OPTGROUP' ? o.parentElement.label : '';
     return {
      value: o.value,
-     icon: ICONS.navHome,
      label,
      sub,
      group: parentGrp,
     };
    });
-   const bw = Math.max(248, Math.round(btn.getBoundingClientRect().width));
+   const bw = Math.round(btn.getBoundingClientRect().width);
    openPopover(
     btn,
     opts,
@@ -958,9 +1180,204 @@ export function enhanceSelects(root = document) {
      syncLabel();
      sel.dispatchEvent(new Event('change', { bubbles: true }));
     },
-    { width: bw }
+    { width: bw, selectMenu: true }
    );
   });
+ });
+ // 统一为所有分段胶囊 (.seg) 与下划线页签栏 (.kw-underline-tabs / .kw-studio-subtabs) 自动挂载丝滑滑动游标
+ root.querySelectorAll('.seg:not([data-no-fluid])').forEach((segEl) => {
+  attachFluidSegSlider(segEl);
+ });
+ root.querySelectorAll('.kw-underline-tabs:not([data-no-fluid]), .kw-studio-subtabs:not([data-no-fluid])').forEach((bar) => {
+  const isSub = bar.classList.contains('kw-studio-subtabs');
+  attachFluidUnderlineTabs(bar, {
+   itemSelector: 'button',
+   activeClass: isSub ? 'active' : 'on',
+   memoryKey: bar.dataset.fluidKey || bar.id || '',
+  });
+ });
+}
+
+/* ==================== 全站 <details> 与内联折叠抽屉平滑开合动效引擎 ==================== */
+export function animatePanelToggle(el, willOpen) {
+ if (!el) return;
+ const liveH = el.classList.contains('hidden') ? 0 : Math.max(0, Math.round(el.getBoundingClientRect().height));
+ if (el._kwPanelAnim) {
+  try { el._kwPanelAnim.cancel(); } catch {}
+  el._kwPanelAnim = null;
+ }
+ if (isReducedMotion() || typeof el.animate !== 'function') {
+  el.style.removeProperty('display');
+  el.classList.toggle('hidden', !willOpen);
+  el.style.height = '';
+  el.style.opacity = '';
+  el.style.overflow = '';
+  return;
+ }
+ if (willOpen) {
+  el.style.removeProperty('display');
+  el.classList.remove('hidden');
+  el.style.overflow = 'hidden';
+  el.style.height = '';
+  const targetH = Math.max(1, Math.round(el.scrollHeight));
+  const startH = Math.min(liveH, targetH);
+  const startOpacity = targetH > 0 ? Math.min(1, Math.max(0, startH / targetH)) : 0;
+  const anim = el.animate(
+   [
+    { height: `${startH}px`, opacity: startOpacity, transform: startH > 2 ? 'scaleY(0.98) translateY(-2px)' : 'scaleY(0.92) translateY(-4px)', transformOrigin: 'top center' },
+    { height: `${targetH}px`, opacity: 1, transform: 'scaleY(1) translateY(0)', transformOrigin: 'top center' },
+   ],
+   { duration: scaledMs(240), easing: 'cubic-bezier(0.22, 1.04, 0.36, 1)' }
+  );
+  el._kwPanelAnim = anim;
+  const cleanupOpen = () => {
+   if (el._kwPanelAnim !== anim) return;
+   el._kwPanelAnim = null;
+   el.style.overflow = '';
+   el.style.height = '';
+  };
+  anim.onfinish = cleanupOpen;
+  anim.oncancel = cleanupOpen;
+ } else {
+  const startH = liveH > 0 ? liveH : Math.round(el.getBoundingClientRect().height);
+  if (startH <= 1) {
+   el.style.removeProperty('display');
+   el.classList.add('hidden');
+   el.style.overflow = '';
+   el.style.height = '';
+   return;
+  }
+  el.style.overflow = 'hidden';
+  const anim = el.animate(
+   [
+    { height: `${startH}px`, opacity: 1, transform: 'scaleY(1) translateY(0)', transformOrigin: 'top center' },
+    { height: '0px', opacity: 0, transform: 'scaleY(0.92) translateY(-4px)', transformOrigin: 'top center' },
+   ],
+   { duration: scaledMs(195), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+  );
+  el._kwPanelAnim = anim;
+  anim.onfinish = () => {
+   if (el._kwPanelAnim !== anim) return;
+   el._kwPanelAnim = null;
+   el.style.removeProperty('display');
+   el.classList.add('hidden');
+   el.style.overflow = '';
+   el.style.height = '';
+  };
+  anim.oncancel = () => {
+   if (el._kwPanelAnim !== anim) return;
+   el._kwPanelAnim = null;
+   el.style.overflow = '';
+   el.style.height = '';
+  };
+ }
+}
+
+export function initSmoothDetails() {
+ if (typeof document === 'undefined' || window.__kwSmoothDetailsBound) return;
+ window.__kwSmoothDetailsBound = true;
+ document.addEventListener('click', (ev) => {
+  const sum = ev.target instanceof Element ? ev.target.closest('details > summary') : null;
+  if (!sum) return;
+  if (ev.target instanceof Element && ev.target.closest('button, a, input, select, label')) return;
+  const details = sum.parentElement;
+  if (!(details instanceof HTMLDetailsElement)) return;
+  if (details.dataset.noSmoothDetails === '1' || isReducedMotion() || typeof details.animate !== 'function') return;
+
+  ev.preventDefault();
+  const liveH = Math.max(24, Math.round(details.getBoundingClientRect().height || details.offsetHeight || 24));
+  const wasClosing = details.classList.contains('is-anim-closing');
+  const prevFold = details._kwFoldAnim;
+  details._kwFoldAnim = null;
+  if (prevFold) {
+   try { prevFold.cancel(); } catch {}
+  }
+  if (Array.isArray(details._kwContentAnims)) {
+   for (const ca of details._kwContentAnims) {
+    try { ca.cancel(); } catch {}
+   }
+   details._kwContentAnims = [];
+  }
+  details.style.overflow = '';
+  details.style.height = '';
+  details.classList.remove('is-anim-closing', 'is-anim-opening');
+
+  const cs = getComputedStyle(details);
+  const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  const contentEls = Array.from(details.children).filter((ch) => ch !== sum);
+  const willOpen = !details.open || wasClosing;
+
+  if (willOpen) {
+   details.classList.add('is-anim-opening');
+   details.style.overflow = 'hidden';
+   details.open = true;
+   const endH = Math.max(liveH, Math.round(details.offsetHeight));
+   const startH = Math.min(liveH, endH);
+   const anim = details.animate(
+    [{ height: `${startH}px` }, { height: `${endH}px` }],
+    { duration: scaledMs(240), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+   );
+   details._kwFoldAnim = anim;
+   details._kwContentAnims = contentEls
+    .filter((el) => typeof el.animate === 'function')
+    .map((el) =>
+     el.animate(
+      [
+       { opacity: 0, transform: 'scaleY(0.94) translateY(-6px)', transformOrigin: 'top center' },
+       { opacity: 1, transform: 'scaleY(1) translateY(0)', transformOrigin: 'top center' },
+      ],
+      { duration: scaledMs(220), easing: 'cubic-bezier(0.22, 1.04, 0.36, 1)' }
+     )
+    );
+   const finishOpen = () => {
+    if (details._kwFoldAnim !== anim) return;
+    details._kwFoldAnim = null;
+    details._kwContentAnims = [];
+    details.style.overflow = '';
+    details.style.height = '';
+    details.classList.remove('is-anim-opening');
+   };
+   anim.onfinish = finishOpen;
+   anim.oncancel = finishOpen;
+  } else {
+   const startH = liveH;
+   const endH = Math.max(24, Math.round(sum.offsetHeight + borderY + padY));
+   details.classList.add('is-anim-closing');
+   details.style.overflow = 'hidden';
+   details._kwContentAnims = contentEls
+    .filter((el) => typeof el.animate === 'function')
+    .map((el) =>
+     el.animate(
+      [
+       { opacity: 1, transform: 'translateY(0)' },
+       { opacity: 0, transform: 'translateY(-4px)' },
+      ],
+      { duration: scaledMs(150), easing: 'ease-out', fill: 'forwards' }
+     )
+    );
+   const anim = details.animate(
+    [{ height: `${startH}px` }, { height: `${endH}px` }],
+    { duration: scaledMs(200), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+   );
+   details._kwFoldAnim = anim;
+   const finishClose = (commitClose) => {
+    if (details._kwFoldAnim !== anim) return;
+    details._kwFoldAnim = null;
+    if (commitClose) details.open = false;
+    details.style.overflow = '';
+    details.style.height = '';
+    details.classList.remove('is-anim-closing');
+    if (Array.isArray(details._kwContentAnims)) {
+     for (const ca of details._kwContentAnims) {
+      try { ca.cancel(); } catch {}
+     }
+     details._kwContentAnims = [];
+    }
+   };
+   anim.onfinish = () => finishClose(true);
+   anim.oncancel = () => finishClose(false);
+  }
  });
 }
 
@@ -1016,14 +1433,117 @@ export function renderTransferBarHTML({ label = '正在下载…', detail = '', 
 export function dismissBootVeil() {
  if (typeof document === 'undefined') return;
  const veil = document.getElementById('kwBootVeil');
- if (!veil || veil.dataset.dismissed === '1') return;
- veil.dataset.dismissed = '1';
- veil.classList.add('is-done');
- if (isReducedMotion()) {
-  veil.classList.add('hidden');
- } else {
-  setTimeout(() => veil.classList.add('hidden'), scaledMs(200));
+ const clearInitialBrandFocus = () => {
+  try {
+   const ae = document.activeElement;
+   if (ae && (ae.id === 'btnRailBrand' || ae.classList?.contains('kw-sb-brand-btn')) && !document.documentElement.classList.contains('kw-kbd-nav')) {
+    ae.blur();
+   }
+  } catch {}
+ };
+ if (!veil || veil.dataset.dismissed === '1') {
+  clearInitialBrandFocus();
+  return;
  }
+ veil.dataset.dismissed = '1';
+ const isAutomated = Boolean(typeof navigator !== 'undefined' && navigator.webdriver);
+ const bootStyle = document.documentElement?.dataset?.bootStyle || 'ring';
+ if (bootStyle === 'off' || isReducedMotion() || isAutomated || veil.dataset.skipBoot === '1') {
+  veil.classList.add('is-done', 'hidden');
+  clearInitialBrandFocus();
+  return;
+ }
+ // 保留约 780ms 完整展示知络 5 层轨道与中心核心开屏动效（可随时点按跳过，绝不拖慢自动化测试）
+ const startTs = Number(window.__kwBootStartTs || 0);
+ const nowTs = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+ const elapsed = startTs > 0 ? Math.max(0, nowTs - startTs) : 800;
+ const minShowMs = scaledMs(780);
+ const waitMs = Math.max(0, Math.min(780, Math.round(minShowMs - elapsed)));
+ const doExit = () => {
+  veil.classList.add('is-done');
+  clearInitialBrandFocus();
+  setTimeout(() => {
+   veil.classList.add('hidden');
+   clearInitialBrandFocus();
+  }, scaledMs(280));
+ };
+ if (waitMs > 24) {
+  setTimeout(doExit, waitMs);
+ } else {
+  doExit();
+ }
+}
+
+let _bootReplayHoldTimer = 0;
+let _bootReplayHideTimer = 0;
+let _bootReplayKeyHandler = null;
+let _bootReplayPtrHandler = null;
+
+export function replayBootVeil(styleOverride = null, { holdMs = 980 } = {}) {
+ if (typeof document === 'undefined') return;
+ const veil = document.getElementById('kwBootVeil');
+ if (!veil) return;
+ clearTimeout(_bootReplayHoldTimer);
+ clearTimeout(_bootReplayHideTimer);
+ if (_bootReplayKeyHandler) {
+  window.removeEventListener('keydown', _bootReplayKeyHandler, true);
+  _bootReplayKeyHandler = null;
+ }
+ if (_bootReplayPtrHandler) {
+  veil.removeEventListener('pointerdown', _bootReplayPtrHandler);
+  _bootReplayPtrHandler = null;
+ }
+
+ const isEn = (document.documentElement?.lang || '').toLowerCase().startsWith('en');
+ const tEl = document.getElementById('kwBootTitle');
+ const sEl = document.getElementById('kwBootSub');
+ if (tEl) tEl.textContent = isEn ? 'KnowWeave' : '知络 KnowWeave';
+ if (sEl) sEl.textContent = isEn ? 'Loading workspace…' : '正在载入工作台…';
+
+ const rawStyle = styleOverride || document.documentElement?.dataset?.bootStyle || 'ring';
+ const effStyle = rawStyle === 'breath' ? 'breath' : 'ring';
+ veil.dataset.previewBoot = effStyle;
+ veil.classList.remove('hidden', 'is-done');
+ veil.classList.add('is-replaying');
+
+ const emblem = veil.querySelector('.kw-brand-emblem');
+ if (emblem) {
+  emblem.classList.remove('is-playing');
+  void emblem.offsetWidth;
+  emblem.classList.add('is-playing');
+ }
+
+ const finishReplay = () => {
+  clearTimeout(_bootReplayHoldTimer);
+  clearTimeout(_bootReplayHideTimer);
+  if (_bootReplayKeyHandler) {
+   window.removeEventListener('keydown', _bootReplayKeyHandler, true);
+   _bootReplayKeyHandler = null;
+  }
+  if (_bootReplayPtrHandler) {
+   veil.removeEventListener('pointerdown', _bootReplayPtrHandler);
+   _bootReplayPtrHandler = null;
+  }
+  veil.classList.add('is-done');
+  _bootReplayHideTimer = window.setTimeout(() => {
+   veil.classList.add('hidden');
+   veil.classList.remove('is-replaying');
+   delete veil.dataset.previewBoot;
+  }, scaledMs(260));
+ };
+
+ _bootReplayPtrHandler = () => finishReplay();
+ _bootReplayKeyHandler = (ev) => {
+  if (ev.key === 'Escape') {
+   ev.preventDefault();
+   ev.stopPropagation();
+   ev.stopImmediatePropagation();
+   finishReplay();
+  }
+ };
+ veil.addEventListener('pointerdown', _bootReplayPtrHandler, { once: true, passive: true });
+ window.addEventListener('keydown', _bootReplayKeyHandler, true);
+ _bootReplayHoldTimer = window.setTimeout(finishReplay, Math.max(320, scaledMs(holdMs)));
 }
 
 /* ==================== 统一浮层/模态栈（Focus Trap、LIFO Esc 逐层关闭、焦点归还与卡片 FLIP 过渡） ==================== */
@@ -1112,6 +1632,19 @@ function _ensureOverlayKeyListener() {
  if (_overlayKeyBound || typeof document === 'undefined') return;
  _overlayKeyBound = true;
  document.addEventListener('keydown', _onUnifiedOverlayKeyDown, true);
+ if (typeof window !== 'undefined') {
+  window.addEventListener('kw:mobile-back', (ev) => {
+   if (activePop) {
+    ev.preventDefault?.();
+    closePopover({ restoreFocus: false });
+   }
+  });
+  window.addEventListener('popstate', () => {
+   if (activePop) {
+    closePopover({ restoreFocus: false });
+   }
+  });
+ }
 }
 
 export function pushOverlayLayer({
@@ -1255,9 +1788,11 @@ export function openModal({
  const safeAriaLabel = esc(translateUiString(ariaLabel || title || '对话框'));
  const titleId = useBaseRoot ? 'modalTitleText' : `modalTitleText_${seq}`;
  const closeBtnId = useBaseRoot ? 'modalCloseBtn' : `modalCloseBtn_${seq}`;
+ const isMob = (window.innerWidth || 1280) <= 860;
  const boxCls = `modal-box${extraBoxClasses.length ? ` ${extraBoxClasses.join(' ')}` : ''}`;
  const ariaAttr = hideHeader ? `aria-label="${safeAriaLabel}"` : `aria-labelledby="${titleId}"`;
- host.innerHTML = `<div class="${boxCls}" role="dialog" aria-modal="true" ${ariaAttr} tabindex="-1" style="width:min(${width}px, 95vw)">
+ host.innerHTML = `<div class="${boxCls}" role="dialog" aria-modal="true" ${ariaAttr} tabindex="-1" style="--kw-modal-w:${width}px">
+  <div class="kw-mob-sheet-grab" aria-hidden="true"><span></span></div>
   ${
    hideHeader
     ? ''
@@ -1268,11 +1803,11 @@ export function openModal({
    </button>
   </div>`
   }
-  <div class="modal-body" data-edge-fade="y">${bodyHTML}</div>
+  <div class="modal-body">${bodyHTML}</div>
   ${footHTML ? `<div class="modal-foot">${footHTML}</div>` : ''}
  </div>`;
  const box = host.querySelector('.modal-box');
- if (box && fromRect && fromRect.width > 20 && fromRect.height > 20) {
+ if (!isMob && box && fromRect && fromRect.width > 20 && fromRect.height > 20) {
   if (reduced) {
    box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: 'ease-out' });
   } else {
@@ -1343,11 +1878,17 @@ export function openModal({
    } catch {}
    // 浮层关闭默认走 100ms 干脆纯淡出，允许组件提供自定义收起时长（如搜索舱原位收起）
    host.classList.add('is-closing');
-   const resolvedDur = Number.isFinite(Number(customDur))
+   const isMobClose = !isReducedMotion() && (window.innerWidth || 1280) <= 860;
+   const defaultExit = isMobClose
+    ? scaledMs(box?.classList.contains('is-mob-dialog') ? 170 : 245)
+    : overlayExitMs();
+   const hasCustomDur = customDur !== null && customDur !== undefined && Number.isFinite(Number(customDur));
+   const hasCloseDur = closeDurationMs !== null && closeDurationMs !== undefined && Number.isFinite(Number(closeDurationMs));
+   const resolvedDur = hasCustomDur
     ? Number(customDur)
-    : Number.isFinite(Number(closeDurationMs))
+    : hasCloseDur
       ? Number(closeDurationMs)
-      : overlayExitMs();
+      : defaultExit;
    closeTimer = setTimeout(finish, Math.max(80, resolvedDur + 16));
    if (useBaseRoot) _rootFinishTimer = closeTimer;
   }
@@ -1396,7 +1937,7 @@ export function mountEpicycleSpinner(canvas) {
  const step = (now) => {
   if (!canvas.isConnected) return;
   const reduced =
-   document.documentElement.dataset.motion === '0' ||
+   document.documentElement.dataset.uiMotion === '0' ||
    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
   const cs = getComputedStyle(document.documentElement);
   const ink = cs.getPropertyValue('--ink-3').trim() || '#888';
@@ -1482,8 +2023,9 @@ export function mountHeroEpicycle(canvas) {
 
  const drawFrame = (now) => {
   if (!canvas.isConnected) return;
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  const reduced = motion === 0 || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  const reduced =
+   document.documentElement.dataset.uiMotion === '0' ||
+   Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
   if (canvas.offsetParent === null) {
    if (!reduced) requestAnimationFrame(drawFrame);
    return;
@@ -1944,10 +2486,130 @@ export function openHsvColorPickerModal({
  });
 }
 
-/* ==================== 流动滑块分段器（为多格分段按钮提供 GPU 跟手滑动游标） ==================== */
+/* ==================== 流动滑块分段器与下划线页签游标（跨重绘连续追踪上一次坐标） ==================== */
+const _SEG_PREV_RECTS = new Map();
+const _UTAB_PREV_RECTS = new Map();
+
+export function animateTabStageSwap(stageEl, dir = 0) {
+ if (!stageEl || isReducedMotion() || typeof stageEl.animate !== 'function') return;
+ const dx = dir === 0 ? 0 : Math.sign(dir) * 18;
+ const dy = dir === 0 ? 8 : 0;
+ try { stageEl._kwTabSwapAnim?.cancel?.(); } catch {}
+ const anim = stageEl.animate(
+  [
+   { opacity: 0, transform: `translate3d(${dx}px, ${dy}px, 0)` },
+   { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+  ],
+  { duration: scaledMs(220), easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }
+ );
+ stageEl._kwTabSwapAnim = anim;
+ anim.onfinish = () => {
+  if (stageEl._kwTabSwapAnim === anim) stageEl._kwTabSwapAnim = null;
+ };
+}
+
+export function attachFluidUnderlineTabs(tabBarEl, { itemSelector = 'button', activeClass = 'on', memoryKey = '' } = {}) {
+ if (!tabBarEl) return;
+ const key = memoryKey || tabBarEl.dataset.fluidKey || tabBarEl.id || '';
+ if (tabBarEl.dataset.kwFluidUtab === '1') {
+  tabBarEl._kwSyncUtab?.(true);
+  return;
+ }
+ tabBarEl.dataset.kwFluidUtab = '1';
+ tabBarEl.classList.add('has-fluid-underline');
+ const bar = document.createElement('span');
+ bar.className = 'kw-utab-glide';
+ bar.setAttribute('aria-hidden', 'true');
+ tabBarEl.appendChild(bar);
+
+ let hydrated = false;
+ let lastBarW = 0;
+
+ const readActiveRect = () => {
+  const active = tabBarEl.querySelector(`${itemSelector}.${activeClass}`) || tabBarEl.querySelector(itemSelector);
+  if (!active || !active.offsetWidth) return null;
+  return { left: active.offsetLeft, width: active.offsetWidth };
+ };
+
+ const applyRect = (r, animate = true) => {
+  if (!r) {
+   bar.style.opacity = '0';
+   return;
+  }
+  if (!animate || isReducedMotion()) {
+   bar.style.transition = 'none';
+   bar.style.opacity = '1';
+   bar.style.width = `${r.width}px`;
+   bar.style.transform = `translate3d(${r.left}px, 0, 0)`;
+   void bar.offsetWidth;
+   bar.style.transition = '';
+   return;
+  }
+  bar.style.transition = '';
+  bar.style.opacity = '1';
+  bar.style.width = `${r.width}px`;
+  bar.style.transform = `translate3d(${r.left}px, 0, 0)`;
+ };
+
+ const sync = (animate = true) => {
+  const cur = readActiveRect();
+  if (!cur) {
+   bar.style.opacity = '0';
+   return;
+  }
+  applyRect(cur, animate);
+  if (key) _UTAB_PREV_RECTS.set(key, cur);
+ };
+
+ tabBarEl._kwSyncUtab = sync;
+ requestAnimationFrame(() => {
+  if (!tabBarEl.isConnected) return;
+  const cur = readActiveRect();
+  lastBarW = tabBarEl.offsetWidth || 0;
+  if (!cur) {
+   hydrated = true;
+   return;
+  }
+  const prev = key ? _UTAB_PREV_RECTS.get(key) : null;
+  if (prev && !isReducedMotion() && (Math.abs(prev.left - cur.left) > 1 || Math.abs(prev.width - cur.width) > 1)) {
+   applyRect(prev, false);
+   requestAnimationFrame(() => {
+    hydrated = true;
+    if (!tabBarEl.isConnected) return;
+    const latest = readActiveRect() || cur;
+    applyRect(latest, true);
+    if (key) _UTAB_PREV_RECTS.set(key, latest);
+   });
+  } else {
+   applyRect(cur, false);
+   if (key) _UTAB_PREV_RECTS.set(key, cur);
+   hydrated = true;
+  }
+ });
+ tabBarEl.addEventListener('click', () => requestAnimationFrame(() => sync(true)));
+ if (typeof ResizeObserver !== 'undefined') {
+  tabBarEl._kwUtabRo?.disconnect?.();
+  const ro = new ResizeObserver(() => {
+   if (!tabBarEl.isConnected) {
+    ro.disconnect();
+    if (tabBarEl._kwUtabRo === ro) tabBarEl._kwUtabRo = null;
+    return;
+   }
+   if (!hydrated) return;
+   const nextW = tabBarEl.offsetWidth || 0;
+   if (Math.abs(nextW - lastBarW) < 1) return;
+   lastBarW = nextW;
+   sync(false);
+  });
+  tabBarEl._kwUtabRo = ro;
+  ro.observe(tabBarEl);
+ }
+}
+
 export function attachFluidSegSlider(segEl, { itemSelector = 'button', activeClass = 'on' } = {}) {
+ const key = segEl?.dataset?.fluidKey || segEl?.id || '';
  if (!segEl || segEl.dataset.kwFluidSeg === '1') {
-  segEl?._kwSyncGlide?.(false);
+  segEl?._kwSyncGlide?.(true);
   return;
  }
  segEl.dataset.kwFluidSeg = '1';
@@ -1957,26 +2619,85 @@ export function attachFluidSegSlider(segEl, { itemSelector = 'button', activeCla
  glide.setAttribute('aria-hidden', 'true');
  segEl.prepend(glide);
 
- const sync = (animate = true) => {
+ let hydrated = false;
+ let lastSegW = 0;
+
+ const readActiveRect = () => {
   const active = segEl.querySelector(`${itemSelector}.${activeClass}`) || segEl.querySelector(itemSelector);
-  if (!active || !active.offsetWidth) {
+  if (!active || !active.offsetWidth) return null;
+  return { left: active.offsetLeft, top: active.offsetTop, width: active.offsetWidth, height: active.offsetHeight };
+ };
+
+ const applyRect = (r, animate = true) => {
+  if (!r) {
    glide.style.opacity = '0';
    return;
   }
-  if (!animate) glide.style.transition = 'none';
-  glide.style.opacity = '1';
-  glide.style.width = `${active.offsetWidth}px`;
-  glide.style.height = `${active.offsetHeight}px`;
-  glide.style.transform = `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`;
-  if (!animate) {
-   requestAnimationFrame(() => {
-    glide.style.transition = '';
-   });
+  if (!animate || isReducedMotion()) {
+   glide.style.transition = 'none';
+   glide.style.opacity = '1';
+   glide.style.width = `${r.width}px`;
+   glide.style.height = `${r.height}px`;
+   glide.style.transform = `translate3d(${r.left}px, ${r.top}px, 0)`;
+   void glide.offsetWidth;
+   glide.style.transition = '';
+   return;
   }
+  glide.style.transition = '';
+  glide.style.opacity = '1';
+  glide.style.width = `${r.width}px`;
+  glide.style.height = `${r.height}px`;
+  glide.style.transform = `translate3d(${r.left}px, ${r.top}px, 0)`;
+ };
+
+ const sync = (animate = true) => {
+  const cur = readActiveRect();
+  if (!cur) {
+   glide.style.opacity = '0';
+   return;
+  }
+  applyRect(cur, animate);
+  if (key) _SEG_PREV_RECTS.set(key, cur);
  };
  segEl._kwSyncGlide = sync;
- requestAnimationFrame(() => sync(false));
+ requestAnimationFrame(() => {
+  if (!segEl.isConnected) return;
+  const cur = readActiveRect();
+  lastSegW = segEl.offsetWidth || 0;
+  if (!cur) {
+   hydrated = true;
+   return;
+  }
+  const prev = key ? _SEG_PREV_RECTS.get(key) : null;
+  if (prev && !isReducedMotion() && (Math.abs(prev.left - cur.left) > 1 || Math.abs(prev.width - cur.width) > 1)) {
+   applyRect(prev, false);
+   requestAnimationFrame(() => {
+    hydrated = true;
+    if (!segEl.isConnected) return;
+    const latest = readActiveRect() || cur;
+    applyRect(latest, true);
+    if (key) _SEG_PREV_RECTS.set(key, latest);
+   });
+  } else {
+   applyRect(cur, false);
+   if (key) _SEG_PREV_RECTS.set(key, cur);
+   hydrated = true;
+  }
+ });
  segEl.addEventListener('click', () => requestAnimationFrame(() => sync(true)));
+ if (typeof MutationObserver !== 'undefined') {
+  segEl._kwSegMo?.disconnect?.();
+  const cmo = new MutationObserver(() => {
+   if (!segEl.isConnected) {
+    cmo.disconnect();
+    if (segEl._kwSegMo === cmo) segEl._kwSegMo = null;
+    return;
+   }
+   requestAnimationFrame(() => sync(true));
+  });
+  segEl._kwSegMo = cmo;
+  cmo.observe(segEl, { attributes: true, attributeFilter: ['class'], subtree: true });
+ }
  if (typeof ResizeObserver !== 'undefined') {
   segEl._kwSegRo?.disconnect?.();
   const ro = new ResizeObserver(() => {
@@ -1985,11 +2706,29 @@ export function attachFluidSegSlider(segEl, { itemSelector = 'button', activeCla
     if (segEl._kwSegRo === ro) segEl._kwSegRo = null;
     return;
    }
+   if (!hydrated) return;
+   const nextW = segEl.offsetWidth || 0;
+   if (Math.abs(nextW - lastSegW) < 1) return;
+   lastSegW = nextW;
    sync(false);
   });
   segEl._kwSegRo = ro;
   ro.observe(segEl);
  }
+}
+
+export function syncAllFluidSegs(root = document) {
+ if (!root || typeof root.querySelectorAll !== 'function') return;
+ root.querySelectorAll('.seg:not([data-kw-fluid-seg="1"]):not(.kw-no-glide)').forEach((el) => {
+  if (el.querySelectorAll(':scope > button').length >= 2) {
+   attachFluidSegSlider(el);
+  }
+ });
+ root.querySelectorAll('.kw-tri-seg:not([data-kw-fluid-seg="1"]):not(.kw-no-glide)').forEach((el) => {
+  if (el.querySelectorAll(':scope > button.kw-tri-stop').length >= 2) {
+   attachFluidSegSlider(el, { itemSelector: 'button.kw-tri-stop', activeClass: 'on' });
+  }
+ });
 }
 
 /* ==================== 统一范围滑块进度轨道同步 (--range-pct) ==================== */
@@ -2039,12 +2778,14 @@ if (typeof document !== 'undefined') {
   _rangeSyncRaf = requestAnimationFrame(() => {
    _rangeSyncRaf = 0;
    syncAllRangeTracks(document);
+   syncAllFluidSegs(document);
   });
  };
  if (typeof MutationObserver !== 'undefined') {
   const _startObs = () => {
    if (!document.body) return;
    syncAllRangeTracks(document);
+   syncAllFluidSegs(document);
    const mo = new MutationObserver((records) => {
     for (const rec of records) {
      if (rec.addedNodes && rec.addedNodes.length) {

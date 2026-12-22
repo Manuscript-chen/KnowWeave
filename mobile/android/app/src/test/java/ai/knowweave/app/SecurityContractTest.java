@@ -2,6 +2,9 @@ package ai.knowweave.app;
 
 import static org.junit.Assert.*;
 
+import android.webkit.JavascriptInterface;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Collections;
@@ -176,5 +179,115 @@ public class SecurityContractTest {
 
         // Main-frame requests are not handled as subframe blocks
         assertFalse(MainActivity.isBlockedSubframeDocumentRequest("http://localhost/", true, Collections.emptyMap()));
+    }
+
+    @Test
+    public void apkUpdateUrlAllowsOnlyHttpsAllowlistedReleaseHostsWithNonEmptyPath() {
+        // All 8 trusted release hosts over HTTPS with real paths must pass
+        assertTrue(MainActivity.isAllowedApkUpdateUrl("https://github.com/owner/knowweave/releases/download/v0.4.1/KnowWeave-0.4.1.apk"));
+        assertTrue(MainActivity.isAllowedApkUpdateUrl("https://api.github.com/repos/owner/knowweave/releases/latest"));
+        assertTrue(MainActivity.isAllowedApkUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset-2e65be/1234/app.apk?X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assertTrue(MainActivity.isAllowedApkUpdateUrl("https://release-assets.githubusercontent.com/github-production-release-asset/1234/KnowWeave.apk"));
+        assertTrue(MainActivity.isAllowedApkUpdateUrl("https://github-releases.githubusercontent.com/1234/KnowWeave.apk"));
+        assertTrue(MainActivity.isAllowedApkUpdateUrl("https://raw.githubusercontent.com/owner/knowweave/main/releases/KnowWeave.apk"));
+        assertTrue(MainActivity.isAllowedApkUpdateUrl("https://cdn.jsdelivr.net/gh/owner/knowweave@v0.4.1/KnowWeave.apk"));
+        assertTrue(MainActivity.isAllowedApkUpdateUrl("https://fastly.jsdelivr.net/gh/owner/knowweave@v0.4.1/KnowWeave.apk"));
+        assertTrue(MainActivity.isAllowedApkUpdateUrl("https://GITHUB.COM:443/owner/knowweave/releases/download/v0.4.1/app.apk"));
+
+        // Cleartext HTTP must be rejected even on allowlisted domains
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("http://github.com/owner/knowweave/releases/download/v0.4.1/app.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("http://cdn.jsdelivr.net/gh/owner/knowweave/app.apk"));
+
+        // IP literals, loopback, private LAN, and localhost must be rejected
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://127.0.0.1/KnowWeave.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://192.168.1.5/KnowWeave.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://10.0.2.2/KnowWeave.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://140.82.114.4/KnowWeave.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://[::1]/KnowWeave.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://localhost/KnowWeave.apk"));
+
+        // Arbitrary, evil, spoofed subdomain, trailing-dot, and non-443 ports must be rejected
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://evil.example/KnowWeave.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://evil.github.com/KnowWeave.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://github.com.evil.example/KnowWeave.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://github.com./owner/repo/app.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://github.com:8443/owner/repo/app.apk"));
+
+        // UserInfo phishing and empty/root paths must be rejected
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://user@github.com/owner/repo/app.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://user:pass@github.com/owner/repo/app.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://github.com@evil.example/app.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://github.com"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("https://github.com/"));
+
+        // Dangerous schemes & null/blank/malformed inputs must be rejected
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("javascript:alert(1)"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("file:///data/local/tmp/KnowWeave.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("data:application/vnd.android.package-archive;base64,AAAA"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("content://ai.knowweave.app.fileprovider/apk_updates/app.apk"));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl(null));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl(""));
+        assertFalse(MainActivity.isAllowedApkUpdateUrl("   "));
+    }
+
+    @Test
+    public void sanitizeApkFileNameBlocksTraversalAndEnforcesApkExtension() {
+        assertEquals("KnowWeave-v0.4.1-release.apk", MainActivity.sanitizeApkFileName("KnowWeave-v0.4.1-release.apk"));
+        assertEquals("KnowWeave-0.4.1.apk", MainActivity.sanitizeApkFileName("KnowWeave-0.4.1"));
+        assertEquals("KnowWeave-0.4.1.apk", MainActivity.sanitizeApkFileName("KnowWeave-0.4.1.APK"));
+
+        // Traversal attempts must never contain "..", "/", or "\\" and must end with ".apk"
+        String unixTrav = MainActivity.sanitizeApkFileName("../../etc/passwd");
+        assertEquals("passwd.apk", unixTrav);
+        assertFalse(unixTrav.contains(".."));
+        assertFalse(unixTrav.contains("/"));
+
+        String winTrav = MainActivity.sanitizeApkFileName("..\\..\\evil.apk");
+        assertEquals("evil.apk", winTrav);
+        assertFalse(winTrav.contains(".."));
+        assertFalse(winTrav.contains("\\"));
+
+        String embeddedDots = MainActivity.sanitizeApkFileName("knowweave..0.4..1.apk");
+        assertFalse(embeddedDots.contains(".."));
+        assertTrue(embeddedDots.endsWith(".apk"));
+        assertTrue(embeddedDots.matches("^[A-Za-z0-9._-]+\\.apk$"));
+
+        String dirtyChars = MainActivity.sanitizeApkFileName("KnowWeave v0.4 (arm64)!.apk");
+        assertTrue(dirtyChars.matches("^[A-Za-z0-9._-]+\\.apk$"));
+        assertTrue(dirtyChars.endsWith(".apk"));
+
+        // Degenerate inputs must fall back to default safe name
+        assertEquals("KnowWeave-update.apk", MainActivity.sanitizeApkFileName(null));
+        assertEquals("KnowWeave-update.apk", MainActivity.sanitizeApkFileName(""));
+        assertEquals("KnowWeave-update.apk", MainActivity.sanitizeApkFileName("   "));
+        assertEquals("KnowWeave-update.apk", MainActivity.sanitizeApkFileName(".."));
+        assertEquals("KnowWeave-update.apk", MainActivity.sanitizeApkFileName("../../../"));
+        assertEquals("KnowWeave-update.apk", MainActivity.sanitizeApkFileName(".apk"));
+        assertEquals("KnowWeave-update.apk", MainActivity.sanitizeApkFileName("..apk"));
+        assertEquals("KnowWeave-update.apk", MainActivity.sanitizeApkFileName("---.apk"));
+        assertEquals("KnowWeave-update.apk", MainActivity.sanitizeApkFileName("中文包.apk"));
+    }
+
+    @Test
+    public void nativeBridgeExposesRequiredApkUpdateJavascriptInterfaces() throws Exception {
+        Class<?> bridgeCls = MainActivity.KnowWeaveNativeBridge.class;
+        Method[] methods = new Method[]{
+            bridgeCls.getDeclaredMethod("getAppVersion"),
+            bridgeCls.getDeclaredMethod("canInstallUnknownApps"),
+            bridgeCls.getDeclaredMethod("openInstallPermissionSettings"),
+            bridgeCls.getDeclaredMethod("cancelApkDownload", String.class),
+            bridgeCls.getDeclaredMethod("downloadAndInstallApk", String.class, String.class, String.class, String.class),
+            bridgeCls.getDeclaredMethod("installStagedApk", String.class)
+        };
+        assertEquals(String.class, methods[0].getReturnType());
+        assertEquals(boolean.class, methods[1].getReturnType());
+        assertEquals(void.class, methods[2].getReturnType());
+        assertEquals(void.class, methods[3].getReturnType());
+        assertEquals(void.class, methods[4].getReturnType());
+        assertEquals(boolean.class, methods[5].getReturnType());
+        for (Method m : methods) {
+            assertTrue("Method must be public: " + m.getName(), Modifier.isPublic(m.getModifiers()));
+            assertTrue("Method must carry @JavascriptInterface: " + m.getName(), m.isAnnotationPresent(JavascriptInterface.class));
+        }
     }
 }

@@ -1,6 +1,6 @@
 /* 工坊子模块：跨设备同步与配对面板（Wi-Fi 局域网配对 / 二维码扫码 / 账号同步 / 云端数据库 / 备份与冲突解决） */
 import { api, getApiBase, isNativeMobileShell, isMobileUnconfigured, isLoopbackUrl, discoverLanDevices, listTrustedLanPeers, isLanCircuitOpen } from './api.js?v=84';
-import { esc, toast, openModal, enhanceSelects, attachFluidSegSlider, composeControllerMethods } from './ui.js?v=84';
+import { esc, toast, openModal, enhanceSelects, attachFluidSegSlider, animateTabStageSwap, composeControllerMethods } from './ui.js?v=84';
 import { renderMarkdown } from './markdown.js?v=84';
 import { openQrScannerModal } from './qr_scanner.js?v=84';
 import {
@@ -242,11 +242,11 @@ class _StudioSyncPanel {
   box.innerHTML = `
    <div class="row-between" style="margin-bottom:14px;gap:10px;flex-wrap:wrap">
     <div>
-     <h2 style="margin:0">${isMobView ? '跨端按需同步' : '多设备连接与同步'}</h2>
-     <div class="tiny" style="margin-top:3px">${
+     <h2 style="margin:0;font-size:17px">${isMobView ? '跨端按需同步' : '资料与同步'}</h2>
+     <div class="tiny" style="margin-top:2px;color:var(--ink-3)">${
       isMobView
-       ? '平时纯本地离线运行零断连；需要传数据时一键按需双向同步（支持局域网瞬连，或 4G/5G 手机直连云端）。'
-       : '二维码常驻可扫，支持同时配对多台手机/平板或重装设备随时重扫接入（绝不同步 API 密钥）。'
+       ? '平时纯本地离线运行；需要传数据时扫码或同 Wi-Fi 一键同步。'
+       : '扫码即可加密直连手机与平板，笔记与题库双向同步（不传 API 密钥）。'
      }</div>
     </div>
     <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -312,12 +312,40 @@ class _StudioSyncPanel {
 
    ${
     activeMode === 'lan'
-     ? `<div class="grid-2" style="margin-bottom:16px">
+     ? `<div style="display:grid;gap:14px;margin-bottom:14px">
        <div class="card" style="display:grid;gap:12px">
         <div class="row-between" style="flex-wrap:wrap;gap:6px">
          <b>${isMobView ? '配对同一 Wi-Fi 或热点下的电脑' : '连接手机与配对手机设备'}</b>
          <span class="chip ${stBadge.cls}">${esc(stBadge.text)}</span>
         </div>
+
+        ${
+         !isMobView && (qrSvgHTML || devicePairCode)
+          ? `<div class="card" id="pcPermanentQrCard" style="padding:14px;background:var(--bg-subtle);display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+              <div id="pcPairQrSvgWrap" class="kw-sync-qr-box" style="flex:none">${qrSvgHTML || `<div class="tiny mono" style="padding:12px;border:1px dashed var(--line);border-radius:10px">二维码渲染兜底：请复制右侧配对码</div>`}</div>
+              <div style="flex:1;min-width:180px;display:grid;gap:8px">
+               <div class="row-between" style="flex-wrap:wrap;gap:6px">
+                <b style="font-size:14px" id="syncFriendlyHostName">${esc(friendlyHostName)}</b>
+                <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
+                 <span class="chip ok" id="syncMdnsBadge">同 Wi-Fi ${esc(mdnsInfo?.status === 'advertising' ? '自动发现中' : '就绪')}</span>
+                 <span class="chip" id="syncAeadBadge" title="${esc(info?.aead_cipher || 'AES-256-GCM')}${pairKeyFp ? ` · ${esc(pairKeyFp)}` : ''}">端到端加密</span>
+                </div>
+               </div>
+               <div class="tiny" style="color:var(--ink-2);line-height:1.5">手机连同一 Wi-Fi，扫码即可加密直连同步笔记、记忆与题库。</div>
+               <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                ${pairPin ? `<span class="kw-sync-pair-code mono" id="syncPairPinChip" title="6 位新设备配对码">${esc(String(pairPin).length === 6 ? `${String(pairPin).slice(0, 3)} ${String(pairPin).slice(3)}` : pairPin)}</span>` : ''}
+                <button type="button" class="btn sm primary" id="btnCopyPairCode" data-pair-code="${esc(devicePairCode || qrPayload)}">复制配对码</button>
+                <button type="button" class="btn sm ghost" id="btnRotatePairPin">刷新验证码</button>
+               </div>
+               <label class="switch" style="font-size:12px" title="开启后首次配对的新手机需核对 6 位验证码（已授权手机不受影响）">
+                <input type="checkbox" id="chkRequirePin" ${info?.pin_required ? 'checked' : ''}>
+                <span class="track"></span>
+                <span>新设备配对需输入 6 位验证码</span>
+               </label>
+              </div>
+             </div>`
+          : ''
+        }
 
         ${
          isMobView
@@ -362,17 +390,19 @@ class _StudioSyncPanel {
                 : ''
               }
              </div>`
-          : `<button type="button" class="btn primary" id="btnAutoDiscoverLan" style="width:100%;justify-content:center;min-height:40px;font-weight:600">
-              ◎ 刷新已配对的手机设备列表
-             </button>`
+          : ''
         }
         <div id="lanDiscoverProgress" class="tiny" style="display:none;color:var(--accent)"></div>
 
-        <!-- 可选设备列表：展示可读名称、端别、最近可见时间、真实连接状态，点击具体设备后再配对连接 -->
+        <!-- 已连接/已配对设备列表（桌面端位于二维码正下方，刷新按钮就近收纳，符合扫码直连直觉） -->
         <div class="card" style="padding:10px 12px;background:var(--bg-subtle);display:grid;gap:8px" id="syncDeviceListCard">
-         <div class="row-between" style="gap:6px">
-          <b style="font-size:12.5px">${isMobView ? '找到的电脑' : '连过这台电脑的手机设备'}</b>
-          <span class="tiny">${isMobView ? '自动隐藏局域网地址' : '界面自动隐藏内网地址'}</span>
+         <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <b style="font-size:12.5px">${isMobView ? '找到的电脑' : '已连接的手机设备'}</b>
+          ${
+           !isMobView
+            ? `<button type="button" class="btn sm ghost" id="btnAutoDiscoverLan">刷新已配对设备列表</button>`
+            : `<span class="tiny">自动隐藏局域网地址</span>`
+          }
          </div>
          <div id="syncDeviceList" style="display:grid;gap:7px">
           ${
@@ -413,10 +443,10 @@ class _StudioSyncPanel {
                  </div>`;
                })
                .join('')
-            : `<div class="tiny" style="padding:6px 2px;line-height:1.6">${
+            : `<div class="tiny" style="padding:4px 2px;line-height:1.5">${
                isMobView
-                ? '现在还没连上电脑。让手机和电脑连同一个 Wi-Fi 或手机热点，点上面的按钮搜一下再点选你的电脑，或者直接把电脑上的配对码贴在下面。'
-                : '现在还没有手机连进来。让你的手机和这台电脑连在同一个 Wi-Fi（或手机热点），打开手机知络的 连接电脑与同步 页搜一下这台电脑，或者直接扫下面的二维码、粘贴配对码就能连上。'
+                ? '同 Wi-Fi 下点击上方按钮寻找电脑，或直接粘贴电脑配对码。'
+                : '暂未连入手机，扫描上方二维码即可开始同步。'
               }</div>`
           }
          </div>
@@ -436,135 +466,50 @@ class _StudioSyncPanel {
           : ''
         }
 
-        ${
-         !isMobView && (qrSvgHTML || devicePairCode)
-          ? `<div class="card" id="pcPermanentQrCard" style="padding:12px;background:var(--bg-subtle);display:flex;gap:14px;align-items:center;flex-wrap:wrap">
-              <div id="pcPairQrSvgWrap" style="flex:none">${qrSvgHTML || `<div class="tiny mono" style="padding:12px;border:1px dashed var(--line);border-radius:10px">二维码渲染兜底：请复制右侧配对码</div>`}</div>
-              <div style="flex:1;min-width:170px;display:grid;gap:6px">
-               <div class="row-between" style="flex-wrap:wrap;gap:6px">
-                <span class="tiny" style="font-weight:600;color:var(--ink)" id="syncFriendlyHostName">本机名称：${esc(friendlyHostName)} · 默认配对就绪</span>
-                ${pairPin ? `<span class="chip accent mono" id="syncPairPinChip">新设备验证码 ${esc(pairPin)}</span>` : ''}
-               </div>
-               <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-                <span class="chip ok" id="syncMdnsBadge">同 Wi-Fi mDNS 自动发现（${esc(mdnsInfo?.status === 'advertising' ? '广播中' : '就绪')}）</span>
-                <span class="chip mono" id="syncAeadBadge">${esc(info?.aead_cipher || 'AES-256-GCM')} · ${esc(info?.relay_protocol_version || 'relay_protocol_v1')}</span>
-                ${pairKeyFp ? `<span class="tiny mono" id="syncKeyFingerprint">指纹 ${esc(pairKeyFp)}</span>` : ''}
-               </div>
-               <div style="font-size:13px;color:var(--ink-2);line-height:1.55">开箱即处于安全配对态，无需数据线。首次扫码即完成 <b>X25519 密钥协商</b> 并签发持久设备令牌，后续同步与远控全部经 <b>AES-256-GCM</b> 防重放加密信封封装，界面与日志零明文内网地址暴露。</div>
-               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;align-items:center">
-                <button type="button" class="btn sm primary" id="btnCopyPairCode" data-pair-code="${esc(devicePairCode || qrPayload)}">复制配对码发给手机</button>
-                <button type="button" class="btn sm ghost" id="btnRotatePairPin">↻ 刷新验证码</button>
-                <label class="switch" style="font-size:12px;margin-left:4px" title="开启后首次配对的新手机需核对 6 位验证码（已授权手机持持久令牌不受影响）">
-                 <input type="checkbox" id="chkRequirePin" ${info?.pin_required ? 'checked' : ''}>
-                 <span class="track"></span>
-                 <span>新设备要求验证码</span>
-                </label>
-               </div>
-              </div>
-             </div>`
-          : ''
-        }
-
         <div class="card" id="syncRemoteTerminalCard" style="padding:10px 12px;background:var(--bg-subtle);display:grid;gap:8px">
          <div class="row-between" style="flex-wrap:wrap;gap:6px">
-          <b style="font-size:12.5px">配对远程终端（Paired Remote Terminal）</b>
-          <span class="chip ${(!isMobView && remoteTermInfo.aead_paired_count > 0) || mobileRemoteReady ? 'ok' : 'accent'}" id="syncRemoteTerminalStatus">
+          <b style="font-size:12.5px">远程伴学终端</b>
+          <span class="chip ${(!isMobView && remoteTermInfo.aead_paired_count > 0) || mobileRemoteReady ? 'ok' : ''}" id="syncRemoteTerminalStatus">
            ${
             isMobView
              ? mobileRemoteReady
-               ? 'AEAD 远控已就绪'
-               : '待扫码配对激活'
+               ? '已就绪'
+               : '待扫码配对'
              : remoteTermInfo.aead_paired_count > 0
-             ? `已接入 ${remoteTermInfo.aead_paired_count} 台加密终端`
-             : '配对就绪 · 零未授权访问'
+             ? `已连 ${remoteTermInfo.aead_paired_count} 台`
+             : '配对后可用'
            }
           </span>
          </div>
-         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <span class="chip ok">白名单调参（外观、时长与切日）</span>
-          <span class="chip ok">隔离代码环境代跑</span>
-          <span class="chip mono">禁止读取密钥、清空或越权访问文件</span>
-         </div>
-         <div class="tiny" style="line-height:1.55">
-          ${
-           isMobView
-            ? '仅通过 AES-256-GCM 加密通道执行白名单偏好调节与隔离代码运行检验，绝不接触电脑明文 API 密钥、整库覆盖或系统命令。'
-            : '离线双端做题、闪卡与行为事件自动无损合并，手标掌握度按最新操作时间收敛，笔记并发修改自动保留同目录 .conflict 副本且不干扰搜索；配对终端仅限白名单调参与隔离代码代跑，越权请求均被拦截。'
-          }
-         </div>
+         <div class="tiny" style="line-height:1.5">仅支持外观设置同步与隔离代码代跑，不读取密钥或系统文件。</div>
          ${
           mobileRemoteReady
            ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-               <button type="button" class="btn sm" id="btnRemoteReadPrefs">读取电脑白名单设置</button>
-               <button type="button" class="btn sm" id="btnRemoteToggleTheme">切换电脑深浅主题</button>
-               <button type="button" class="btn sm primary" id="btnRemoteSandboxTest">▷ 远程沙箱试跑 Python</button>
+               <button type="button" class="btn sm" id="btnRemoteReadPrefs">读取电脑设置</button>
+               <button type="button" class="btn sm" id="btnRemoteToggleTheme">切换深浅主题</button>
+               <button type="button" class="btn sm primary" id="btnRemoteSandboxTest">▷ 远程试跑 Python</button>
               </div>
               <div class="tiny mono" id="remoteTerminalOut" style="display:none;padding:6px 8px;border-radius:8px;background:var(--bg-elev);border:1px solid var(--line);white-space:pre-wrap"></div>`
            : ''
          }
         </div>
 
-        <div class="tiny" style="line-height:1.65;padding:10px 12px;border-radius:10px;background:var(--bg-subtle)">
-         ${
-          isMobView
-           ? `<b>手机使用小贴士：</b><br>
-         1. <b>不连电脑也能直接聊天</b>：去 <button type="button" class="btn sm ghost" id="btnSyncGoDirectModels" style="height:22px;padding:0 7px;display:inline-flex">手机模型设置 →</button> 填好密钥或连本机离线模型，随时都能问；<br>
-         2. 想把电脑里的笔记、PDF 资料同步到手机，或者借电脑跑多语言代码时，连同一个 Wi-Fi 点上面找电脑就行；<br>
-         3. 如果手机或电脑开了代理工具，记得先关掉或放行局域网。`
-           : `<b>这台电脑怎么连手机同步：</b><br>
-         1. 让手机和这台电脑连在同一个 Wi-Fi（或电脑连手机热点），在手机知络里搜一下这台电脑，或者扫上方二维码就能连上；<br>
-         2. 连上以后，这台电脑上的笔记、PDF 资料库、记忆和题库都能双向同步到手机，手机也能借这台电脑的编译器跑多语言代码（两边各自的模型密钥只存在本机，绝不同步外发）；<br>
-         3. 要是手机搜不到这台电脑，看看电脑防火墙或代理软件有没有拦住局域网，或者直接复制上方配对码发到手机粘贴。`
-         }
-        </div>
-       </div>
-
-       <div class="card" style="display:grid;gap:12px;align-content:start">
-        <div class="row-between" style="flex-wrap:wrap;gap:6px">
-         <b>${isMobView ? '同步到手机里的资料（点卡片直接看）' : '这台电脑可同步给手机的内容（点卡片直接看）'}</b>
-         ${status.lastSyncAt ? `<span class="tiny mono">同步于 ${esc(status.lastSyncAt.slice(11, 19))}</span>` : ''}
-        </div>
-        <div class="grid-2" style="gap:10px">
-         <button type="button" class="card" data-jump-synced="notes" style="padding:12px 14px;background:var(--bg-subtle);text-align:left;cursor:pointer">
-          <div class="tiny">笔记文档</div>
-          <b style="font-size:18px;color:var(--accent)">${curCounts.notes ?? 0} 篇</b>
-          <div class="tiny" style="margin-top:2px">打开笔记库 →</div>
-         </button>
-         <button type="button" class="card" data-jump-synced="memories" style="padding:12px 14px;background:var(--bg-subtle);text-align:left;cursor:pointer">
-          <div class="tiny">学习记忆</div>
-          <b style="font-size:18px">${(curCounts.memory_files ?? 0) + (curCounts.memories ?? curCounts.memory_items ?? 0)} 条</b>
-          <div class="tiny" style="margin-top:2px">筛选记忆 →</div>
-         </button>
-         <button type="button" class="card" data-jump-synced="kb" style="padding:12px 14px;background:var(--bg-subtle);text-align:left;cursor:pointer">
-          <div class="tiny">知识库资料</div>
-          <b style="font-size:18px">${curCounts.kb_docs ?? 0} 份</b>
-          <div class="tiny" style="margin-top:2px">浏览资料 →</div>
-         </button>
-         <button type="button" class="card" data-jump-synced="learn" style="padding:12px 14px;background:var(--bg-subtle);text-align:left;cursor:pointer">
-          <div class="tiny">计划、目标与题库</div>
-          <b style="font-size:18px">${(curCounts.plan_blocks ?? 0) + (curCounts.goals ?? 0) + (curCounts.questions ?? curCounts.question_sets ?? 0)} 项</b>
-          <div class="tiny" style="margin-top:2px">打开学习计划与题库 →</div>
-         </button>
-         <button type="button" class="card" data-jump-synced="chats" style="padding:12px 14px;background:var(--bg-subtle);text-align:left;cursor:pointer">
-          <div class="tiny">对话记录</div>
-          <b style="font-size:18px">${curCounts.chat_sessions ?? 0} 段</b>
-          <div class="tiny" style="margin-top:2px">前往对话继续追问 →</div>
-         </button>
-         <button type="button" class="card" data-jump-synced="prefs" style="padding:12px 14px;background:var(--bg-subtle);text-align:left;cursor:pointer">
-          <div class="tiny">学段与专业设置</div>
-          <b style="font-size:14px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(syncedEduTag || '未设置')}</b>
-          <div class="tiny" style="margin-top:2px">${syncedDailyMins ? `每日 ${syncedDailyMins} 分钟` : '点击查看/修改 →'}</div>
-         </button>
-        </div>
-        <div class="tiny" style="line-height:1.6">${
-         isMobView
-          ? '同步好以后，电脑上的对话记录、学习计划、学段与专业设置、笔记、参考资料、记忆和题库都会完整存进手机里，没网也能随时看；手机上的改动下次点同步自动双向合回电脑。'
-          : '同步完成后，电脑上的对话记录、学习计划、学段与专业设置、笔记、参考资料、记忆和题库都会完整同步到手机离线库，手机端的聊天、打卡、专业调整和笔记编辑下次同步时自动双向合回电脑。'
-        }</div>
+        <details class="kw-set-fold" style="margin-top:2px;border-top:1px solid var(--line)">
+         <summary style="padding:10px 4px;font-size:12.5px;color:var(--ink-2)">连接帮助</summary>
+         <div class="kw-set-fold-body" style="padding:6px 4px 4px;background:transparent">
+          <div class="tiny" style="line-height:1.6">
+           ${
+            isMobView
+             ? `不连电脑也能在 <button type="button" class="btn sm ghost" id="btnSyncGoDirectModels" style="height:22px;padding:0 6px;display:inline-flex">手机模型设置 →</button> 填密钥直接提问；需同步资料或借电脑跑代码时连同一 Wi-Fi 并关闭局域网代理即可。`
+             : `手机与电脑连在同一 Wi-Fi（或手机热点）即可扫码直连；如搜不到设备，请检查防火墙或局域网代理设置，或直接复制配对码。`
+           }
+          </div>
+         </div>
+        </details>
        </div>
       </div>`
      : activeMode === 'account'
-     ? `<div class="grid-2" style="margin-bottom:16px">
+     ? `<div style="display:grid;gap:14px;margin-bottom:14px">
        <div class="card">
         <div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:6px">
          <b>${status.username ? `当前已登录学习账号：${esc(status.username)}` : '登录或注册学习同步账号'}</b>
@@ -613,17 +558,6 @@ class _StudioSyncPanel {
            </div>`
         }
        </div>
-
-       <div class="card">
-        <b style="display:block;margin-bottom:12px">当前学习库概览</b>
-        <div class="grid-2" style="gap:10px">
-         <div class="card" style="padding:12px 14px;background:var(--bg-subtle)"><div class="tiny">笔记文档</div><b style="font-size:18px">${curCounts.notes ?? 0} 篇</b></div>
-         <div class="card" style="padding:12px 14px;background:var(--bg-subtle)"><div class="tiny">学习记忆</div><b style="font-size:18px">${(curCounts.memory_files ?? 0) + (curCounts.memories ?? curCounts.memory_items ?? 0)} 条</b></div>
-         <div class="card" style="padding:12px 14px;background:var(--bg-subtle)"><div class="tiny">知识库资料</div><b style="font-size:18px">${curCounts.kb_docs ?? 0} 份</b></div>
-         <div class="card" style="padding:12px 14px;background:var(--bg-subtle)"><div class="tiny">目标与题库</div><b style="font-size:18px">${(curCounts.goals ?? 0) + (curCounts.questions ?? curCounts.question_sets ?? 0)} 项</b></div>
-        </div>
-        <div class="tiny" style="margin-top:12px">不同设备登录同一账号后点击双向同步即可合并，离线冲突自动生成备份副本。</div>
-       </div>
       </div>`
      : activeMode === 'cloud_db'
      ? `<div class="grid-2" style="margin-bottom:16px">
@@ -666,8 +600,8 @@ class _StudioSyncPanel {
           <input type="checkbox" id="chkAllowLanWebdav" ${allowLanWebdav ? 'checked' : ''} ${isMobileDirectCloud ? 'disabled' : ''}>
           <span class="track" style="flex:none;margin-top:2px"></span>
           <span style="min-width:0">
-           <span style="display:block;font-size:12.5px;font-weight:600">允许连接局域网服务（如家庭 NAS WebDAV）</span>
-           <span class="tiny" style="display:block;margin-top:2px">默认严格拦截内网地址；仅勾选后放行受控私网服务，仍永久拦截云元数据链路地址与非 HTTP 协议。</span>
+           <span style="display:block;font-size:12.5px;font-weight:600">允许局域网服务（如家庭 NAS）</span>
+           <span class="tiny" style="display:block;margin-top:2px">默认拦截内网地址，开启后仅放行受控私网。</span>
           </span>
          </label>
           <div style="padding:8px 10px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--line);display:grid;gap:8px">
@@ -675,8 +609,8 @@ class _StudioSyncPanel {
             <input type="checkbox" id="chkCloudEncryptEnvelope" ${dbCfg.encrypt_envelope ? 'checked' : ''}>
             <span class="track" style="flex:none;margin-top:2px"></span>
             <span style="min-width:0">
-             <span style="display:block;font-size:12.5px;font-weight:600">启用云端 AEAD 端到端加密信封（AES-256-GCM · relay_protocol_v1）</span>
-             <span class="tiny" style="display:block;margin-top:2px">推送至 WebDAV / 私有云盘前先经本地端到端密封，第三方存储仅见密文，篡改任一字节立即拒绝导入。</span>
+             <span style="display:block;font-size:12.5px;font-weight:600">启用端到端加密（AES-256-GCM）</span>
+             <span class="tiny" style="display:block;margin-top:2px">上传前在本机加密，第三方网盘仅存密文。</span>
             </span>
            </label>
            <input class="input mono" type="password" id="cdbE2ePassphrase" placeholder="${dbCfg.has_e2e_passphrase ? '端到端加密口令已安全保存（不改请留空）' : '设置至少 6 位端到端加密口令（开启加密信封时必填）'}">
@@ -739,40 +673,63 @@ class _StudioSyncPanel {
       </div>`
    }
 
-   <div class="card" id="syncedBrowserCard">
-    <div style="display:grid;gap:10px;margin-bottom:12px">
-     <div class="row-between" style="flex-wrap:wrap;gap:8px">
-      <b>${
-       isMobView
-        ? `手机里的同步内容（${bundle ? '已存在手机里，没网也能看' : '连电脑同步后就能在这里翻看'}）`
-        : `这台电脑的同步内容预览（${bundle ? '已载入本机快照 · 手机同步后就能离线翻看' : '点右侧载入后即可预览本机待同步内容'}）`
-      }</b>
-      <button type="button" class="btn sm" id="btnRefreshLocalCache">↻ ${isMobView ? '跟电脑同步一下' : '载入本机最新数据'}</button>
+   <details class="card kw-set-fold" id="syncedBrowserCard" style="padding:0;overflow:hidden">
+    <summary style="padding:12px 14px;color:var(--ink)">
+     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1">
+      <b style="font-size:13.5px">${isMobView ? '本机已同步内容' : '本机同步内容概览'}</b>
+      <span class="tiny mono" style="color:var(--ink-3)">笔记 ${curCounts.notes ?? 0} · 记忆 ${(curCounts.memory_files ?? 0) + (curCounts.memories ?? curCounts.memory_items ?? 0)} · 资料 ${curCounts.kb_docs ?? 0} · 题库 ${(curCounts.plan_blocks ?? 0) + (curCounts.goals ?? 0) + (curCounts.questions ?? curCounts.question_sets ?? 0)} · 对话 ${curCounts.chat_sessions ?? 0}</span>
      </div>
-     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;width:100%">
-      <input class="input" id="syncFileSearch" style="flex:1 1 150px;min-width:0;max-width:100%;height:32px;padding:0 10px" placeholder="搜索笔记、资料、记忆或题目…">
+    </summary>
+    <div class="kw-set-fold-body" style="padding:12px 14px 14px;border-top:1px solid var(--line);background:transparent">
+     <div style="display:grid;gap:10px;margin-bottom:12px">
+      <div class="row-between" style="flex-wrap:wrap;gap:8px">
+       <span class="tiny" style="color:var(--ink-3)">${
+        status.lastSyncAt
+         ? `最近同步于 ${esc(status.lastSyncAt.slice(11, 19))}${syncedEduTag ? ` · ${esc(syncedEduTag)}` : ''}`
+         : syncedEduTag
+           ? `当前学段方向：${esc(syncedEduTag)}`
+           : '展开即可检索或刷新当前可同步数据'
+       }</span>
+       <button type="button" class="btn sm" id="btnRefreshLocalCache">↻ ${isMobView ? '跟电脑同步一下' : '载入本机最新数据'}</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;width:100%">
+       <input class="input" id="syncFileSearch" style="flex:1 1 150px;min-width:0;max-width:100%;height:32px;padding:0 10px" placeholder="搜索笔记、资料、记忆或题目…">
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+       <button type="button" class="btn sm primary sync-cat-btn" data-cat="all">全部</button>
+       <button type="button" class="btn sm ghost sync-cat-btn" data-cat="notes">笔记库 (${curCounts.notes ?? 0})</button>
+       <button type="button" class="btn sm ghost sync-cat-btn" data-cat="memories">记忆 (${(curCounts.memory_files ?? 0) + (curCounts.memories ?? curCounts.memory_items ?? 0)})</button>
+       <button type="button" class="btn sm ghost sync-cat-btn" data-cat="kb">资料库 (${curCounts.kb_docs ?? 0})</button>
+       <button type="button" class="btn sm ghost sync-cat-btn" data-cat="chats">对话 (${curCounts.chat_sessions ?? 0})</button>
+       <button type="button" class="btn sm ghost sync-cat-btn" data-cat="learn">计划与题库 (${(curCounts.plan_blocks ?? 0) + (curCounts.goals ?? 0) + (curCounts.questions ?? curCounts.question_sets ?? 0)})</button>
+      </div>
      </div>
-     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-      <button type="button" class="btn sm primary sync-cat-btn" data-cat="all">全部</button>
-      <button type="button" class="btn sm ghost sync-cat-btn" data-cat="notes">笔记库 (${curCounts.notes ?? 0})</button>
-      <button type="button" class="btn sm ghost sync-cat-btn" data-cat="memories">记忆 (${(curCounts.memory_files ?? 0) + (curCounts.memories ?? curCounts.memory_items ?? 0)})</button>
-      <button type="button" class="btn sm ghost sync-cat-btn" data-cat="kb">资料库 (${curCounts.kb_docs ?? 0})</button>
-      <button type="button" class="btn sm ghost sync-cat-btn" data-cat="chats">对话 (${curCounts.chat_sessions ?? 0})</button>
-      <button type="button" class="btn sm ghost sync-cat-btn" data-cat="learn">计划与题库 (${(curCounts.plan_blocks ?? 0) + (curCounts.goals ?? 0) + (curCounts.questions ?? curCounts.question_sets ?? 0)})</button>
-     </div>
+     <div id="syncFilesList" style="display:grid;gap:8px;max-height:440px;overflow:auto"></div>
     </div>
-    <div id="syncFilesList" style="display:grid;gap:8px;max-height:440px;overflow:auto"></div>
-   </div>
+   </details>
   `;
 
   enhanceSelects(box);
   attachFluidSegSlider(box.querySelector('#syncModeSeg'));
   attachFluidSegSlider(box.querySelector('#lanPolicySeg'));
 
+  if (this._pendingSyncModeDir) {
+   const dir = this._pendingSyncModeDir;
+   this._pendingSyncModeDir = 0;
+   const modeStage = box.querySelector('#syncModeSeg')?.nextElementSibling;
+   if (modeStage) animateTabStageSwap(modeStage, dir);
+  }
+
+  const SYNC_MODE_ORDER = ['lan', 'account', 'cloud_db', 'snapshot'];
   box.querySelector('#syncModeSeg')?.addEventListener('click', (e) => {
    const b = e.target.closest('[data-smode]');
    if (!b) return;
-   setSyncMode(b.dataset.smode);
+   const nextMode = b.dataset.smode;
+   if (nextMode === activeMode) return;
+   const prevIdx = SYNC_MODE_ORDER.indexOf(activeMode);
+   const nextIdx = SYNC_MODE_ORDER.indexOf(nextMode);
+   this._pendingSyncModeDir = prevIdx >= 0 && nextIdx >= 0 ? (nextIdx > prevIdx ? 1 : -1) : 1;
+   setSyncMode(nextMode);
    this.renderSync(box);
   });
 

@@ -681,8 +681,8 @@ function replaceInlineDollarMath(text, onMath) {
    const hasSlot = /@@KW(?:SLOT|IM)\d+X@@/.test(inner);
    const startsSpace = /^[ \t]/.test(inner);
    const endsSpace = /[ \t]$/.test(inner);
-   // 屏蔽全大写下划线环境变量名（如 JAVA_HOME / ANDROID_HOME）中的下划线，避免误判为 TeX 下标
-   const innerNoShellIdent = inner.replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g, 'SHELLVAR');
+   // 屏蔽全大写下划线环境变量名（如 JAVA_HOME / ANDROID_HOME / API_KEY）中的下划线，避免误判为 TeX 下标；绝不误伤单字母物理/电路下标如 $V_A, V_B$、$R_1, C_2$
+   const innerNoShellIdent = inner.replace(/\b[A-Z]{2,}[A-Z0-9]*(?:_[A-Z0-9]{2,})+\b/g, 'SHELLVAR');
    const hasStrongTeX = /\\[a-zA-Z]+|[_^][{0-9a-zA-Z]/.test(innerNoShellIdent);
    const hasMathOp = /[=<>+\-*/^_\\]/.test(innerNoShellIdent);
    const hasCJK = /[\u3400-\u9fff]/.test(inner);
@@ -1300,15 +1300,16 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
   });
  }
 
- // 6c. 兼容 CommonMark 中文全角标点紧邻 **加粗** 失配（如 **局部性原理（时间与空间）**是核心 / 见**（重点）**说明）
+ // 6c. 兼容 CommonMark 中文全角标点与引号紧邻 **加粗** 失配（如 **局部性原理（时间与空间）**是核心 / “**加粗**” / **“词”**，）
+ const _CJK_EDGE_PUNCT_RE = /[（(\[《“‘「『【）)\]》”’」』】?!！？。，、：；%％"']/;
  text = text.replace(/\*\*([^\n*]+?)\*\*/g, (full, inner, offset, whole) => {
   if (!inner || /^\s|\s$/.test(inner)) return full;
   const prevCh = offset > 0 ? whole[offset - 1] : '';
   const nextCh = whole[offset + full.length] || '';
   const firstCh = inner[0];
   const lastCh = inner[inner.length - 1];
-  const openPunctIssue = /[\u4e00-\u9fffA-Za-z0-9]/.test(prevCh) && /[（(\[《“‘「『【]/.test(firstCh);
-  const closePunctIssue = /[）)\]》”’」』】?!！？。，、：；%％]/.test(lastCh) && /[\u4e00-\u9fffA-Za-z0-9]/.test(nextCh);
+  const openPunctIssue = Boolean(prevCh && !/\s/.test(prevCh) && (_CJK_EDGE_PUNCT_RE.test(firstCh) || _CJK_EDGE_PUNCT_RE.test(prevCh)));
+  const closePunctIssue = Boolean(nextCh && !/\s/.test(nextCh) && (_CJK_EDGE_PUNCT_RE.test(lastCh) || _CJK_EDGE_PUNCT_RE.test(nextCh)));
   if (!openPunctIssue && !closePunctIssue) return full;
   const safeInner = DOMPurify.sanitize(marked.parseInline(inner), _DOMPURIFY_OPTS);
   return putSlot(`<strong>${safeInner}</strong>`, full);
@@ -1655,6 +1656,7 @@ export function buildSolutionBreakdownHTML({
  explanation = '',
  wrongCause = '',
  wrongReason = '',
+ concept = '',
 } = {}) {
  const badgeHTML =
   statusKind === 'ok'
@@ -1685,10 +1687,12 @@ export function buildSolutionBreakdownHTML({
       </div>`
    : '';
 
+ const conceptTrim = String(concept || '').trim();
  return `
   <div class="qa-answer-head">
    ${badgeHTML}
    <span>标准答案：${renderInlineMath(String(ansDisplay || '见下方解析'))}</span>
+   ${conceptTrim ? `<span class="chip" data-quiz-concept-reveal>考点：${esc(conceptTrim)}</span>` : ''}
   </div>
   <div class="qa-wrong-cause-slot" data-wrong-cause-slot>${wrongCauseHTML}</div>
   ${reasonText ? `<div class="qa-sol-sec"><b>对错原因：</b>${renderInlineMath(reasonText)}</div>` : ''}
@@ -1767,8 +1771,15 @@ export function detectQuestionCodeContext({
   /\b(?:INSERT\s+INTO|UPDATE\s+[a-zA-Z_]\w*\s+SET|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|GROUP\s+BY|ORDER\s+BY)\b/.test(
    combined
   );
+ const hasOptions = Array.isArray(options) && options.length > 0;
  const hasRealCodeSyntax =
-  /[;{}]|\bdef\s+\w+\s*\(|#include\s*[<"]/.test(combined) || hasSqlQuery;
+  /[;{}]|\bdef\s+\w+\s*\(|#include\s*[<"]|\b(?:malloc|free|sizeof|printf|scanf)\s*\(|\bconsole\.log\s*\(|\basync\s+function\b|\bstd::|\bvector<|\bint\s+main\s*\(/.test(
+   combined
+  ) || hasSqlQuery;
+ const hasExplicitCodingTask =
+  /(?:编写|写出|实现|补全).{0,10}(?:代码|程序|函数|算法|SQL|查询语句)|算法题|编程题|写代码|运行结果|输出结果(?:是|为)/.test(
+   stem
+  );
  const isNonCodingHumanitiesOrMath =
   !explicitLang &&
   !starterCode &&
@@ -1777,30 +1788,27 @@ export function detectQuestionCodeContext({
   /(?:阅读理解|长难句|同义替换|完形填空|考研英语|英语[一二]|主谓宾|从句|翻译题|作文|马原|毛中特|史纲|思修|唯物|辩证|主要矛盾|剩余价值|二重积分|微积分|极坐标|积分次序|泰勒展开|中值定理|级数收敛|特征值|矩阵的秩|政治)/.test(
    combined
   );
+ // 有选项的纯概念选择题在无显式语言/模板/代码围栏/真实可执行语句时，严禁因出现 MySQL/SQL/STM32/二叉树 等学科名词误挂代码试运行框
+ const skipConceptualChoice = hasOptions && !explicitLang && !starterCode && !fenceBody && !hasRealCodeSyntax;
  let inferredLang = '';
- if (!isNonCodingHumanitiesOrMath) {
-  if (
-   hasSqlQuery ||
-   /\b(?:SQL|SQLite3?|MySQL|PostgreSQL)\b/i.test(combined) ||
-   /联合索引|最左前缀|事务隔离|数据库查询|关系代数/.test(combined)
-  ) {
+ if (!isNonCodingHumanitiesOrMath && !skipConceptualChoice) {
+  if (hasSqlQuery || (!hasOptions && hasExplicitCodingTask && /\b(?:SQL|SQLite3?|MySQL|PostgreSQL)\b/i.test(combined))) {
    inferredLang = 'sql';
   } else if (
-   /#include|\b(?:std::|vector<|unordered_map|uint32_t|uint8_t|volatile|STM32|GPIO|EXTI|NVIC|UART|I2C|SPI|DMA)\b|寄存器|环形缓冲|链表指针|C\+\+/i.test(
-    combined
-   )
+   /#include\s*[<"]|\b(?:std::|vector<|unordered_map|uint32_t|uint8_t|int\s+main\s*\()/.test(combined) ||
+   (!hasOptions && hasExplicitCodingTask && /\b(?:C\+\+|STM32|GPIO|UART|DMA)\b|环形缓冲|链表指针/i.test(combined))
   ) {
    inferredLang = 'cpp';
-  } else if (/\b(?:malloc|free|sizeof|printf|scanf)\b/.test(combined)) {
+  } else if (/\b(?:malloc|free|sizeof|printf|scanf)\s*\(/.test(combined)) {
    inferredLang = 'c';
   } else if (
-   /\b(?:console\.log|new\s+Promise|Promise\.(?:all|race|resolve|reject)|async\s+function|JavaScript|Node\.js)\b/i.test(combined)
+   /\b(?:console\.log\s*\(|new\s+Promise\s*\(|Promise\.(?:all|race|resolve|reject)|async\s+function)\b/.test(combined) ||
+   (!hasOptions && hasExplicitCodingTask && /\b(?:JavaScript|Node\.js)\b/i.test(combined))
   ) {
    inferredLang = 'javascript';
   } else if (
-   /\b(?:def\s+\w+|Python|BFS|DFS|Dijkstra)\b|列表推导|生成器|装饰器|时间复杂度|空间复杂度|二叉树|最短路|动态规划|哈希表|快排|归并排序|栈与队列|算法题|编程题|写代码/i.test(
-    combined
-   )
+   /\bdef\s+\w+\s*\(/.test(combined) ||
+   (!hasOptions && hasExplicitCodingTask && /\b(?:Python|BFS|DFS|Dijkstra)\b|列表推导|生成器|装饰器|算法题|编程题|写代码/i.test(combined))
   ) {
    inferredLang = 'python';
   }
@@ -1996,9 +2004,25 @@ export function hydrateInteractiveBlocks(
    return;
   }
 
-  let data;
-  try { data = JSON.parse(raw); } catch { return; }
-  if (!data || typeof data !== 'object') return;
+  let data = parseLenientBlockJson(raw);
+  if ((!data || typeof data !== 'object') && kind === 'quiz') {
+   data = extractFallbackQuizData(raw);
+  }
+  if (!data || typeof data !== 'object') {
+   if (kind === 'quiz') {
+    const cleanTxt = String(raw || '').replace(/^\s*```[a-z]*\s*|\s*```\s*$/gi, '').trim();
+    if (cleanTxt) {
+     blk.innerHTML = `<div class="widget-card qa-card is-fallback-quiz">
+      <div class="widget-head">
+       <span style="display:inline-flex;align-items:center;gap:6px;font-weight:600;color:var(--ink)">${ICONS.modeQuiz}<span>随堂题目检测</span></span>
+       <span class="chip">题目格式略有异常，已按原题展示</span>
+      </div>
+      <div class="qa-stem">${renderMarkdown(cleanTxt)}</div>
+     </div>`;
+    }
+   }
+   return;
+  }
 
   try {
   if (kind === 'lesson') {
@@ -2014,14 +2038,18 @@ export function hydrateInteractiveBlocks(
     ${parking ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center"><span class="tiny">暂存进阶：</span>${parking}</div>` : ''}
    </div>`;
   } else if (kind === 'quiz') {
-   const opts = Array.isArray(data.options) ? data.options : [];
-   const ansIdx =
+   const rawOpts = Array.isArray(data.options) ? data.options : [];
+   const opts = rawOpts.map((o) => stripQuizOptionPrefix(o));
+   const rawAnsIdx =
     typeof data.answer === 'number'
      ? data.answer
-     : /^[A-Da-d]$/.test(String(data.answer || '').trim())
+     : /^[A-Ha-h]$/.test(String(data.answer || '').trim())
      ? String(data.answer).trim().toUpperCase().charCodeAt(0) - 65
+     : /^\d+$/.test(String(data.answer || '').trim())
+     ? Number(String(data.answer).trim())
      : 0;
-   const ansLetter = opts.length ? String.fromCharCode(65 + Math.max(0, Math.min(opts.length - 1, ansIdx))) : '';
+   const ansIdx = opts.length ? Math.max(0, Math.min(opts.length - 1, rawAnsIdx)) : 0;
+   const ansLetter = opts.length ? String.fromCharCode(65 + ansIdx) : '';
    const ansDisplay = opts.length
     ? `${ansLetter}. ${String(opts[ansIdx] ?? '')}`
     : String(data.answer_text ?? data.answer ?? '见下方解析');
@@ -2084,7 +2112,7 @@ export function hydrateInteractiveBlocks(
 
    blk.innerHTML = `<div class="widget-card qa-card" data-quiz-key="${esc(quizKey)}">
     <div class="widget-head">
-     <span style="display:inline-flex;align-items:center;gap:6px;font-weight:600;color:var(--ink)">${ICONS.modeQuiz}<span>随堂题目检测${data.concept ? ' · ' + esc(data.concept) : ''}</span></span>
+     <span style="display:inline-flex;align-items:center;gap:6px;font-weight:600;color:var(--ink)">${ICONS.modeQuiz}<span>随堂题目检测</span></span>
      <span class="tiny">${opts.length ? '选择选项并写下思路后提交（未提交前不剧透）' : '在空位作答并提交查看解析'}</span>
     </div>
     <div class="qa-stem">${stemParsed.html}</div>
@@ -2176,7 +2204,7 @@ export function hydrateInteractiveBlocks(
      ? `你选了 ${userAns}${pickedText ? `（${pickedText}）` : ''}，而正确答案是 ${ansLetter}${opts[ansIdx] ? `（${String(opts[ansIdx]).trim()}）` : ''}。${
         localReason || '所选项与题干限定条件或核心概念定义存在偏差，请重点核对下方正确思路与易错点。'
        }`
-     : `你的作答为「${userAns}」，与参考答案「${ansDisplay}」存在差异，请对照下方正确思路逐步检查条件边界与推导。`;
+     : `你填的是“${userAns}”，参考答案是“${ansDisplay}”。可以对照下面的思路，一步步检查条件和推导。`;
 
     if (!onGradeQuiz && !data.question_id && !data.id) {
      renderWrongCauseSlot(localReason ? '易混选项' : '错因提示', fallbackReason);
@@ -2304,6 +2332,7 @@ export function hydrateInteractiveBlocks(
       explanation: data.explanation,
       wrongCause: restoredWrong ? prevSavedSt.gradeCause : '',
       wrongReason: restoredWrong ? prevSavedSt.gradeReason : '',
+      concept: data.concept || '',
      });
      submitBtn.textContent = '重新核对';
      if (bankActions) bankActions.style.display = 'inline-flex';
@@ -2347,6 +2376,7 @@ export function hydrateInteractiveBlocks(
       explanation: data.explanation,
       wrongCause: restoredWrong ? prevSavedSt.gradeCause : '',
       wrongReason: restoredWrong ? prevSavedSt.gradeReason : '',
+      concept: data.concept || '',
      });
      submitBtn.textContent = '已展开解析';
      if (selfGrade) selfGrade.style.display = 'inline-flex';
@@ -3767,7 +3797,7 @@ function mountPlotWidget(blk, spec) {
  })();
 
  if (!compiled.length) {
-  blk.innerHTML = `<div class="widget-card"><div class="widget-head"><span class="mono">∮ 交互函数图解 · ${esc(spec.title || '函数图像')}</span></div><div class="tiny" style="padding:10px 12px;color:var(--ink-2)">当前图解缺少可绘制的函数表达式（请确保提供 <code>functions[].fn</code>，例如 <code>x^2</code> 与 <code>sqrt(x)</code>）。</div></div>`;
+  blk.innerHTML = `<div class="widget-card"><div class="widget-head"><span class="mono">∮ 交互函数图解 · ${renderInlineMath(String(spec.title || '函数图像'))}</span></div><div class="tiny" style="padding:10px 12px;color:var(--ink-2)">当前图解缺少可绘制的函数表达式（请确保提供 <code>functions[].fn</code>，例如 <code>x^2</code> 与 <code>sqrt(x)</code>）。</div></div>`;
   return;
  }
 
@@ -3786,7 +3816,7 @@ function mountPlotWidget(blk, spec) {
   : '';
  blk.innerHTML = `<div class="widget-card kw-plot-card">
   <div class="widget-head">
-   <span class="mono">∮ 交互函数图解 · ${esc(spec.title || '函数图像')}</span>
+   <span class="mono">∮ 交互函数图解 · ${renderInlineMath(String(spec.title || '函数图像'))}</span>
    <span class="tiny mono">${esc(compiled.map((f) => f.label).join(' , '))}</span>
   </div>
   ${errBanner}
@@ -3794,6 +3824,7 @@ function mountPlotWidget(blk, spec) {
    <canvas class="plot-canvas"></canvas>
    <div class="plot-hover-readout mono tiny hidden" data-plot-readout aria-live="polite"></div>
   </div>
+  ${spec.caption || spec.note ? `<div class="tiny" style="margin:6px 2px 4px;color:var(--ink-2);line-height:1.5">${renderInlineMath(String(spec.caption || spec.note))}</div>` : ''}
   ${
    params.length || presets.length
     ? `<div class="plot-meta-bar">
@@ -3998,7 +4029,8 @@ function mountPlotWidget(blk, spec) {
     const tagTxt = mk.label ? `${mk.label}: ${fmtPlotNum(yv)}` : `(${fmtPlotNum(mk.x)}, ${fmtPlotNum(yv)})`;
     ctx.font = '10.5px JetBrains Mono, monospace';
     ctx.fillStyle = col;
-    const tx = Math.min(w - 110, Math.max(32, px + 7));
+    const tw = ctx.measureText(tagTxt).width;
+    const tx = px + 7 + tw <= w - 8 ? Math.max(30, px + 7) : Math.max(30, Math.min(w - tw - 8, px - tw - 7));
     const ty = py > 26 ? py - 7 : py + 15;
     ctx.fillText(tagTxt, tx, ty);
     ctx.restore();
@@ -4151,6 +4183,37 @@ function mountPlotWidget(blk, spec) {
 }
 
 const _VISUAL_CACHE_URL_RE = /^\/api\/media\/visual-cache\/[a-f0-9]{16,64}$/;
+const _TRUSTED_WIKIMEDIA_IMG_RE = /^https:\/\/upload\.wikimedia\.org\/wikipedia\/(?:commons|zh|en)\/[^\s"'<>]+$/i;
+const _VERIFIED_FIG_URLS_KEY = 'kw_verified_fig_urls_v1';
+
+function _getVerifiedDirectFigureSet() {
+ if (typeof window === 'undefined') return null;
+ if (!window.__kwVerifiedDirectFigureUrls) {
+  const s = new Set();
+  try {
+   const saved = JSON.parse(localStorage.getItem(_VERIFIED_FIG_URLS_KEY) || '[]');
+   if (Array.isArray(saved)) {
+    for (const u of saved) {
+     if (typeof u === 'string' && u.startsWith('https://')) s.add(u);
+    }
+   }
+  } catch {}
+  window.__kwVerifiedDirectFigureUrls = s;
+ }
+ return window.__kwVerifiedDirectFigureUrls;
+}
+
+export function registerVerifiedDirectFigureUrl(raw) {
+ const u = safeHttpUrl(raw || '');
+ if (!u || !u.startsWith('https://')) return false;
+ const s = _getVerifiedDirectFigureSet();
+ if (!s) return false;
+ s.add(u);
+ try {
+  localStorage.setItem(_VERIFIED_FIG_URLS_KEY, JSON.stringify(Array.from(s).slice(-120)));
+ } catch {}
+ return true;
+}
 
 export function normalizePlotParams(rawParams) {
  const safePlotNum = (v, fb) => {
@@ -4242,6 +4305,18 @@ export function isValidVisualCacheUrl(raw) {
  return _VISUAL_CACHE_URL_RE.test(String(raw || '').trim());
 }
 
+export function isAllowedFigureUrl(raw) {
+ const s = String(raw || '').trim();
+ if (!s) return false;
+ if (_VISUAL_CACHE_URL_RE.test(s)) return true;
+ if (_TRUSTED_WIKIMEDIA_IMG_RE.test(s)) return true;
+ if (s.startsWith('https://')) {
+  const set = _getVerifiedDirectFigureSet();
+  if (set && set.has(s)) return true;
+ }
+ return false;
+}
+
 function mountFigureWidget(blk, data = {}, { onInsertFigureToNote } = {}) {
  const rawUrl = String(data?.url || '').trim();
  const title = String(data?.title || '事例示意图').trim();
@@ -4251,48 +4326,33 @@ function mountFigureWidget(blk, data = {}, { onInsertFigureToNote } = {}) {
  const safeSrcUrl = safeHttpUrl(data?.source_url || '');
  const hasHttpsSource = Boolean(safeSrcUrl && safeSrcUrl.startsWith('https://'));
 
- if (!isValidVisualCacheUrl(rawUrl)) {
-  blk.innerHTML = `<div class="widget-card kw-figure-card is-blocked">
-   <div class="widget-head">
-    <span class="kw-figure-head-title">${ICONS.image}<span>${esc(title)}</span></span>
-    ${concept ? `<span class="chip">${esc(concept)}</span>` : ''}
-   </div>
-   <div class="tiny kw-figure-fallback">图片地址未通过本地安全校验，已拦截外部直链加载（请使用本机缓存事例图或改用函数/白板图解）。</div>
-  </div>`;
+ if (!isAllowedFigureUrl(rawUrl)) {
+  blk.innerHTML = `<figure class="kw-inline-figure is-blocked" data-kw-figure="1">
+   <div class="tiny kw-figure-fallback">图片地址未通过本地安全校验，已拦截外部直链加载（请使用本机缓存或经工具检索核验的事例图，或改用函数/白板图解）。</div>
+  </figure>`;
   return;
  }
 
- const resolvedUrl = apiUrl(rawUrl);
+ const resolvedUrl = rawUrl.startsWith('https://') ? rawUrl : apiUrl(rawUrl);
  const sourceLinkHtml = hasHttpsSource
-  ? `<a class="kw-figure-src-link" href="${esc(safeHttpUrl(data.source_url))}" target="_blank" rel="noopener noreferrer">${esc(source)} ↗</a>`
-  : `<span class="tiny">${esc(source)}</span>`;
+  ? `<a class="kw-inline-figure-src" href="${esc(safeHttpUrl(data.source_url))}" target="_blank" rel="noopener noreferrer">${esc(source)} ↗</a>`
+  : `<span class="kw-inline-figure-src">${esc(source)}</span>`;
+ const capLabel = caption || title;
 
- blk.innerHTML = `<div class="widget-card kw-figure-card">
-  <div class="widget-head">
-   <div class="kw-figure-head-main">
-    <span class="kw-figure-head-title">${ICONS.image}<span>${esc(title)}</span></span>
-    ${concept ? `<span class="chip">${esc(concept)}</span>` : ''}
-   </div>
-   <div class="kw-figure-head-acts">
-    <button type="button" class="btn sm ghost" data-fig-zoom="1" title="点击放大查看高清原图">${ICONS.expandWin}<span>放大</span></button>
-    ${onInsertFigureToNote ? `<button type="button" class="btn sm ghost" data-fig-insert="1" title="将这张事例图与图注插入笔记">${ICONS.filePlus}<span>插入笔记</span></button>` : ''}
-   </div>
+ blk.innerHTML = `<figure class="kw-inline-figure" data-kw-figure="1">
+  <div class="kw-inline-figure-media is-loading" data-fig-stage>
+   <img class="kw-inline-figure-img" src="${esc(resolvedUrl)}" alt="${esc(title)}" title="${esc(title)}" loading="lazy" decoding="async" referrerpolicy="no-referrer">
+   ${onInsertFigureToNote ? `<button type="button" class="kw-inline-figure-save" data-fig-insert="1" title="存笔记" aria-label="存笔记">${ICONS.filePlus}</button>` : ''}
+   <div class="tiny kw-figure-fallback hidden" data-fig-err>事例图暂不可用，可重新检索或改用白板图解。</div>
   </div>
-  <div class="kw-figure-stage is-loading" data-fig-stage>
-   <img class="kw-figure-img" src="${esc(resolvedUrl)}" alt="${esc(title)}" loading="lazy" decoding="async">
-   <div class="tiny kw-figure-fallback hidden" data-fig-err>本机事例图缓存暂不可用，可重新检索或改用白板图解。</div>
-  </div>
-  <div class="kw-figure-foot">
-   ${caption ? `<div class="kw-figure-caption">${renderInlineMath(caption)}</div>` : ''}
-   <div class="kw-figure-meta">
-    <span class="tiny">来源与许可：</span>
-    ${sourceLinkHtml}
-   </div>
-  </div>
- </div>`;
+  <figcaption class="kw-inline-figure-cap">
+   <span class="kw-inline-figure-cap-txt">${renderInlineMath(capLabel)}</span>
+   ${sourceLinkHtml}
+  </figcaption>
+ </figure>`;
 
  const stage = blk.querySelector('[data-fig-stage]');
- const img = blk.querySelector('.kw-figure-img');
+ const img = blk.querySelector('.kw-inline-figure-img');
  const errEl = blk.querySelector('[data-fig-err]');
 
  const openLightbox = () => {
@@ -4301,7 +4361,7 @@ function mountFigureWidget(blk, data = {}, { onInsertFigureToNote } = {}) {
    width: 820,
    bodyHTML: `
     <div class="kw-figure-lightbox">
-     <img src="${esc(resolvedUrl)}" alt="${esc(title)}">
+     <img src="${esc(resolvedUrl)}" alt="${esc(title)}" referrerpolicy="no-referrer">
      ${caption ? `<div class="kw-figure-caption" style="margin-top:10px">${renderInlineMath(caption)}</div>` : ''}
      <div class="kw-figure-meta" style="margin-top:6px"><span class="tiny">来源与许可：</span>${sourceLinkHtml}</div>
     </div>`,
@@ -4342,8 +4402,9 @@ function mountFigureWidget(blk, data = {}, { onInsertFigureToNote } = {}) {
   }
   img.addEventListener('click', openLightbox);
  }
- blk.querySelector('[data-fig-zoom]')?.addEventListener('click', openLightbox);
- blk.querySelector('[data-fig-insert]')?.addEventListener('click', () => {
+ blk.querySelector('[data-fig-insert]')?.addEventListener('click', (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
   onInsertFigureToNote?.({
    url: rawUrl,
    resolvedUrl,
@@ -4354,6 +4415,263 @@ function mountFigureWidget(blk, data = {}, { onInsertFigureToNote } = {}) {
    concept,
   });
  });
+}
+
+/* ==================== 容错交互块 JSON 解析器（修复单反斜杠 LaTeX / 内部裸双引号 / 换行 / 尾逗号） ==================== */
+export function stripQuizOptionPrefix(rawOpt = '') {
+ return String(rawOpt ?? '')
+  .replace(/^\s*[(（]?[A-Ha-h][)）]?\s*[.．、:：)）]\s*/, '')
+  .trim();
+}
+
+function _extractBalancedJsonObject(raw) {
+ const s = String(raw || '').trim();
+ const start = s.indexOf('{');
+ if (start < 0) return s;
+ let depth = 0;
+ let inStr = false;
+ let escNext = false;
+ for (let i = start; i < s.length; i++) {
+  const ch = s[i];
+  if (escNext) {
+   escNext = false;
+   continue;
+  }
+  if (ch === '\\' && inStr) {
+   escNext = true;
+   continue;
+  }
+  if (ch === '"') {
+   inStr = !inStr;
+   continue;
+  }
+  if (!inStr) {
+   if (ch === '{') depth += 1;
+   else if (ch === '}') {
+    depth -= 1;
+    if (depth === 0) return s.slice(start, i + 1);
+   }
+  }
+ }
+ return s.slice(start);
+}
+
+function _repairJsonForLenientParse(src) {
+ const s = String(src || '');
+ const out = [];
+ const stack = [];
+ let inStr = false;
+ let isKey = false;
+ let expectingKeyOrEnd = false;
+ const LATEX_COLLIDE_RE = /^(?:frac|forall|times|text|to(?![a-zA-Z])|theta|tan(?![a-zA-Z])|tau|tilde|beta|binom|bar|bmod|right|rho|ne(?![a-zA-Z])|nabla|nu(?![a-zA-Z])|not(?![a-zA-Z]))/;
+
+ const peekNonWs = (fromIdx) => {
+  let j = fromIdx;
+  while (j < s.length && /\s/.test(s[j])) j++;
+  return { ch: j < s.length ? s[j] : '', idx: j };
+ };
+
+ for (let i = 0; i < s.length; i++) {
+  const ch = s[i];
+  if (!inStr) {
+   if (ch === '{') {
+    stack.push('{');
+    expectingKeyOrEnd = true;
+    out.push(ch);
+   } else if (ch === '[') {
+    stack.push('[');
+    expectingKeyOrEnd = false;
+    out.push(ch);
+   } else if (ch === '}' || ch === ']') {
+    stack.pop();
+    expectingKeyOrEnd = false;
+    out.push(ch);
+   } else if (ch === ',') {
+    const nxt = peekNonWs(i + 1);
+    if (nxt.ch === '}' || nxt.ch === ']') continue; // strip trailing comma
+    expectingKeyOrEnd = stack[stack.length - 1] === '{';
+    out.push(ch);
+   } else if (ch === ':') {
+    expectingKeyOrEnd = false;
+    out.push(ch);
+   } else if (ch === '"') {
+    inStr = true;
+    isKey = expectingKeyOrEnd;
+    out.push(ch);
+   } else {
+    out.push(ch);
+   }
+   continue;
+  }
+
+  // Inside a JSON string
+  if (ch === '\r') continue;
+  if (ch === '\n') {
+   out.push('\\n');
+   continue;
+  }
+  if (ch === '\t') {
+   out.push('\\t');
+   continue;
+  }
+  if (ch === '\\') {
+   const next = s[i + 1] || '';
+   if (next === '\\') {
+    out.push('\\\\');
+    i += 1;
+    continue;
+   }
+   if (next === '"') {
+    out.push('\\"');
+    i += 1;
+    continue;
+   }
+   if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) {
+    out.push(s.slice(i, i + 6));
+    i += 5;
+    continue;
+   }
+   // Detect single-backslash LaTeX commands colliding with \f \t \b \r \n (e.g. \frac, \times, \text, \to, \beta, \right, \ne)
+   if (LATEX_COLLIDE_RE.test(s.slice(i + 1))) {
+    out.push('\\\\');
+    continue;
+   }
+   if ('/bfnrt'.includes(next)) {
+    out.push('\\', next);
+    i += 1;
+    continue;
+   }
+   // Any other invalid JSON escape (\log, \alpha, \sum, \{, \}, \%, \le, \ge, \sqrt, etc.) -> double escape
+   out.push('\\\\');
+   continue;
+  }
+  if (ch === '"') {
+   const nxt = peekNonWs(i + 1);
+   let isRealClose = false;
+   if (isKey) {
+    isRealClose = nxt.ch === ':';
+   } else {
+    const container = stack[stack.length - 1] || '{';
+    if (!nxt.ch) {
+     isRealClose = true;
+    } else if (nxt.ch === '}' || nxt.ch === ']') {
+     isRealClose = true;
+    } else if (nxt.ch === ',') {
+     const afterComma = peekNonWs(nxt.idx + 1);
+     if (container === '{') {
+      // Must be followed by a JSON object key `"key":` or closing `}`
+      isRealClose = afterComma.ch === '}' || (afterComma.ch === '"' && /^"[^"\r\n]{1,48}"\s*:/.test(s.slice(afterComma.idx)));
+     } else {
+      // Inside array: followed by next JSON value or `]`
+      isRealClose = afterComma.ch === ']' || afterComma.ch === '"' || afterComma.ch === '{' || afterComma.ch === '[' || /[-0-9tfn]/.test(afterComma.ch);
+     }
+    }
+   }
+   if (isRealClose) {
+    inStr = false;
+    isKey = false;
+    out.push('"');
+   } else {
+    out.push('\\"');
+   }
+   continue;
+  }
+  out.push(ch);
+ }
+ return out.join('');
+}
+
+function _hasCorruptedLatexControlChars(obj) {
+ const check = (v) => {
+  if (typeof v === 'string') {
+   return /[\x08\x0c]/.test(v) || /\t(?:imes|ext|o(?![a-zA-Z])|heta|au|an(?![a-zA-Z])|ilde)/.test(v) || /\r(?:ight|ho)/.test(v);
+  }
+  if (Array.isArray(v)) return v.some(check);
+  if (v && typeof v === 'object') return Object.values(v).some(check);
+  return false;
+ };
+ return check(obj);
+}
+
+export function parseLenientBlockJson(raw) {
+ const stripped = String(raw || '')
+  .replace(/^\uFEFF/, '')
+  .replace(/^\s*```[a-zA-Z0-9_-]*[ \t]*\r?\n?/, '')
+  .replace(/\r?\n?\s*```\s*$/, '')
+  .trim();
+ if (!stripped) return null;
+
+ // 1) Fast path: valid JSON without silent \frac/\times control-char corruption
+ try {
+  const direct = JSON.parse(stripped);
+  if (direct && typeof direct === 'object' && !_hasCorruptedLatexControlChars(direct)) {
+   return direct;
+  }
+ } catch {}
+
+ // 2) Lenient state-machine repair on full & balanced `{...}` slice
+ const candidates = [stripped];
+ const balanced = _extractBalancedJsonObject(stripped);
+ if (balanced && balanced !== stripped) candidates.push(balanced);
+ for (const cand of candidates) {
+  try {
+   const repaired = _repairJsonForLenientParse(cand);
+   const parsed = JSON.parse(repaired);
+   if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+ }
+
+ // 3) Last resort: normalize smart quotes outside/around keys & retry
+ try {
+  const deQuoted = _extractBalancedJsonObject(stripped).replace(/[“”]/g, '"');
+  const parsed = JSON.parse(_repairJsonForLenientParse(deQuoted));
+  if (parsed && typeof parsed === 'object') return parsed;
+ } catch {}
+
+ return null;
+}
+
+function extractFallbackQuizData(raw) {
+ const s = String(raw || '').trim();
+ if (!s) return null;
+ const grabStr = (keys) => {
+  for (const k of keys) {
+   const re = new RegExp(`"${k}"\\s*:\\s*"([\\s\\S]*?)"\\s*(?:,\\s*"(?:question|stem|options|answer|answer_text|explanation|concept|difficulty|qtype)"\\s*:|\\s*\\}|$)`);
+   const m = s.match(re);
+   if (m && m[1].trim()) return m[1].replace(/\\"/g, '"').replace(/\\n/g, '\n').trim();
+  }
+  return '';
+ };
+ const question = grabStr(['question', 'stem']);
+ if (!question) return null;
+ let options = [];
+ const optM = s.match(/"options"\s*:\s*\[([\s\S]*?)\]/);
+ if (optM) {
+  const rawArr = optM[1];
+  try {
+   const parsedArr = JSON.parse(`[${_repairJsonForLenientParse(rawArr)}]`);
+   if (Array.isArray(parsedArr)) options = parsedArr.map((x) => String(x || '').trim()).filter(Boolean);
+  } catch {
+   const parts = rawArr.split(/"\s*,\s*"/).map((p) => p.replace(/^[\s"]+|[\s"]+$/g, '').trim()).filter(Boolean);
+   options = parts;
+  }
+ }
+ let answer = 0;
+ const ansNumM = s.match(/"answer"\s*:\s*(\d+)/);
+ const ansStrM = s.match(/"answer"\s*:\s*"([^"\r\n]+)"/);
+ if (ansNumM) answer = Number(ansNumM[1]);
+ else if (ansStrM) answer = ansStrM[1].trim();
+ const answer_text = grabStr(['answer_text']);
+ const explanation = grabStr(['explanation']);
+ const concept = grabStr(['concept']);
+ return {
+  question,
+  ...(options.length ? { options } : {}),
+  answer,
+  ...(answer_text ? { answer_text } : {}),
+  ...(explanation ? { explanation } : {}),
+  ...(concept ? { concept } : {}),
+ };
 }
 
 // 全局事件委托：任何视图（对话、笔记、题目解析、弹窗、同步文件）中的代码块与文件卡片均可一键复制，绝不复制题目标准答案本身

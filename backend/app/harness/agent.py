@@ -232,9 +232,9 @@ def _mock_tutor(req) -> str:
 
     if re.search(r"直接告诉我答案|直接给(?:我)?(?:完整)?答案|别问了直接(?:给|讲)", user):
         return (
-            f"当前处于「引导式教学」模式，我先给你推进「{topic}」最关键的一步提示："
+            f"当前处于“引导式教学”模式，我先给你推进“{topic}”最关键的一步提示："
             "先盯住它的输入前提与每一步维持不变的核心性质，用最小样例手推一步就能看出转折点。\n\n"
-            "如果你现在希望直接查看完整的最终解答或标准代码，我们可以切换到「自由对话」模式，或者你再确认一句“直接给完整答案”，我就立即展开。"
+            "如果你现在希望直接查看完整的最终解答或标准代码，我们可以切换到“自由对话”模式，或者你再确认一句“直接给完整答案”，我就立即展开。"
         )
     if re.search(r"先别给答案|用提问带我|别直接给答案|一步步引导", user):
         if "最短路径" in user or "dijkstra" in user.lower():
@@ -244,7 +244,7 @@ def _mock_tutor(req) -> str:
                 "再想一步：一旦每条边的长度变成不同的正数，原来“先访问到的一定最近”这件事为什么会突然失效？先说说你的直觉就行。"
             )
         return (
-            f"好，这轮先不直接揭晓答案。围绕「{topic}」，你先用自己的话想想：它和你以前学过的哪一个概念最像？"
+            f"好，这轮先不直接揭晓答案。围绕“{topic}”，你先用自己的话想想：它和你以前学过的哪一个概念最像？"
             "如果只改变其中一个前提条件，你觉得哪一步会最先出问题？"
         )
     if "从零巩固前置概念" in user:
@@ -266,7 +266,7 @@ def _mock_tutor(req) -> str:
         )
     if ("精炼脉络" in user or "因果主线" in user) and "追问" in user:
         return (
-            f"我已承接「{topic}」的精炼脉络。这里最核心的因果主线是：**固定位宽下的模运算封闭性决定了减法可以通过加法逆元实现，而符号解释只是在 256 个位模式上贴上的无歧义标签**。\n\n"
+            f"我已承接“{topic}”的精炼脉络。这里最核心的因果主线是：**固定位宽下的模运算封闭性决定了减法可以通过加法逆元实现，而符号解释只是在 256 个位模式上贴上的无歧义标签**。\n\n"
             "还值得深挖两处关键节点：\n"
             "1. 为什么在 8 位有符号整数里，`-(-128)` 会映回自己，造成取负运算在环上局部不封闭？\n"
             "2. 无符号回绕与 C/C++ 有符号溢出（UB）在硬件电路和编译器优化层面的边界在哪里？\n\n"
@@ -277,9 +277,9 @@ def _mock_tutor(req) -> str:
         prereq_obj = {
             "missing": missing_name,
             "current_topic": topic,
-            "reason": f"你在理解「{topic}」时卡在了前置概念「{missing_name}」上，先花 5 分钟把前置补稳，再回到主线会立刻通透。",
+            "reason": f"你在理解“{topic}”时卡在了前置概念“{missing_name}”上，先花 5 分钟把前置补稳，再回到主线会顺畅很多。",
             "estimated_min": 5,
-            "prompt": f"请先带我从零巩固前置概念「{missing_name}」，用直观小例子讲清核心规律并配 1 道小测，巩固完我再回到「{topic}」。",
+            "prompt": f"请先带我从零巩固前置概念“{missing_name}”，用直观小例子讲清核心规律并配 1 道小测，巩固完我再回到“{topic}”。",
         }
         prereq_card = "\n\n```prereq\n" + json.dumps(prereq_obj, ensure_ascii=False) + "\n```"
         if domain == "fourier":
@@ -289,11 +289,11 @@ def _mock_tutor(req) -> str:
             )
         if domain == "ds":
             return (
-                f"换个生活中的比喻来理解「{topic}」：顺序表像一整排带编号的储物柜，知道编号就能一步拿到（$O(1)$），"
+                f"换个生活中的比喻来理解“{topic}”：顺序表像一整排带编号的储物柜，知道编号就能一步拿到（$O(1)$），"
                 "但在中间硬塞一个新柜子得把后面的全挪开；链表像寻宝纸条，每张纸条写着下一张的位置，插拔很快，但要找第 $k$ 张得从头顺着找。" + prereq_card
             )
         return (
-            f"我们把「{topic}」再拆细一层：先只盯住最核心的输入和输出，暂时忽略复杂特例。"
+            f"我们把“{topic}”再拆细一层：先只盯住最核心的输入和输出，暂时忽略复杂特例。"
             "如果你觉得底层的核心前置概念还不够稳，也可以先花几分钟单独把前置补齐再回来：" + prereq_card
         )
     if re.search(r"太简单|讲深", user):
@@ -301,19 +301,19 @@ def _mock_tutor(req) -> str:
             return "好，加快节奏，展开一条支线：在间断点附近，部分和总会出现约 9% 的过冲（吉布斯现象），它不会随项数增加而消失。"
         if domain == "ds":
             return (
-                f"好，往深一层看「{topic}」的工程权衡：除了渐近时间复杂度，现代 CPU 的缓存局部性（Cache Locality）同样关键。"
-                "连续内存的数组/动态数组遍历往往比指针跳转频繁的链表快一个数量级，这也是 B+ 树和分块结构被广泛采用的原因。"
+                f"好，往深一层看“{topic}”的工程权衡：除了渐近时间复杂度，现代 CPU 的缓存局部性（Cache Locality）同样关键。"
+                "连续内存的数组或动态数组遍历往往比指针跳转频繁的链表快一个数量级，这也是 B+ 树和分块结构被广泛采用的原因。"
             )
-        return f"好，我们往深一层推进「{topic}」：试着分析它在边界输入或极端规模下会出现什么退化，以及工程上通常怎样约束前提条件来规避。"
+        return f"好，我们往深一层推进“{topic}”：试着分析它在边界输入或极端规模下会出现什么退化，以及工程上通常怎样约束前提条件来规避。"
     if n_user > 1:
         if domain == "fourier":
             return (
-                f"继续推进「{topic}」：利用三角函数系的正交性，可以从已知推导得出\n\n"
+                f"继续推进“{topic}”：利用三角函数系的正交性，可以从已知推导得出\n\n"
                 "$$a_n = \\frac{1}{\\pi}\\int_{-\\pi}^{\\pi} f(x)\\cos nx\\,dx$$\n\n"
                 "你可以试着说说：为什么乘上 $\\cos nx$ 再积分后，其他频率的项都会消掉？"
             )
         return (
-            f"继续围绕「{topic}」推进：把刚才的结论放到一个具体反例或边界条件里检验一下。\n\n"
+            f"继续围绕“{topic}”推进：把刚才的结论放到一个具体反例或边界条件里检验一下。\n\n"
             "如果输入规模扩大 10 倍，或者其中一个前置条件不再满足，你预计结论会怎样变化？先说说你的判断。"
         )
 
@@ -360,7 +360,7 @@ def _mock_tutor(req) -> str:
         )
         return (
             f"```lesson\n{lesson}\n```\n\n"
-            f"当前处于离线演示模式，先帮你搭起「{topic}」的最小骨架{cite}（配好在线模型后即可展开完整追问与推导）：\n\n"
+            f"当前处于离线演示模式，先帮你搭起“{topic}”的最小骨架{cite}（配好在线模型后即可展开完整追问与推导）：\n\n"
             "1. **两层视角**：学习任何数据结构都先分清**逻辑结构**（元素之间是线性、树形还是图状关系）和**存储结构**（内存里是连续数组还是指针链式存放）。\n"
             "2. **核心权衡**：数组支持 $O(1)$ 下标随机访问，但中间插入删除需要搬移元素，代价 $O(n)$；链表在已知前驱节点时插入删除只需改指针 $O(1)$，但按位置查找需要 $O(n)$。\n"
             "3. **选型思路**：先统计最频繁的操作（查、改、插、删、取最值），再匹配对应结构（顺序表、链表、栈/队列、哈希表、树或图）。\n\n"
@@ -381,7 +381,7 @@ def _mock_tutor(req) -> str:
         )
         return (
             f"```lesson\n{lesson}\n```\n\n"
-            f"当前处于离线演示模式，先围绕「{topic}」理清三条主线{cite}：\n\n"
+            f"当前处于离线演示模式，先围绕“{topic}”理清三条主线{cite}：\n\n"
             "1. **输入规模与复杂度**：先看数据规模 $n$，估算能接受的时间上限（如 $O(n\\log n)$ 还是 $O(n)$），避免直接陷入暴力枚举。\n"
             "2. **不变式与状态转移**：无论二分、双指针、贪心还是动态规划，核心都是写清“每一步维持什么性质不变”，防止边界条件越界。\n"
             "3. **最小样例验证**：手推空输入、单元素、重复元素三类边界，确认算法正确后再写代码。\n\n"
@@ -402,7 +402,7 @@ def _mock_tutor(req) -> str:
         )
         return (
             f"```lesson\n{lesson}\n```\n\n"
-            f"当前处于离线演示模式，先梳理「{topic}」的核心框架{cite}：\n\n"
+            f"当前处于离线演示模式，先梳理“{topic}”的核心框架{cite}：\n\n"
             "1. **抽象边界**：系统软件的核心任务是把有限且易出错的物理资源（CPU、内存、磁盘、网络）包装成稳定、隔离的逻辑接口。\n"
             "2. **核心机制**：重点把握“谁来调度、如何隔离、共享数据怎样同步”这三个问题。\n"
             "3. **性能权衡**：吞吐量、响应延迟与一致性往往不可兼得，理解机制背后的瓶颈比背诵参数更重要。\n\n"
@@ -423,10 +423,10 @@ def _mock_tutor(req) -> str:
         )
         return (
             f"```lesson\n{lesson}\n```\n\n"
-            f"当前处于离线演示模式，先搭起「{topic}」的学习脉络{cite}：\n\n"
-            "1. **原理与时序**：先明确输入信号、内部状态和输出电平/数据之间的时序关系。\n"
+            f"当前处于离线演示模式，先搭起“{topic}”的学习脉络{cite}：\n\n"
+            "1. **原理与时序**：先明确输入信号、内部状态和输出电平或数据之间的时序关系。\n"
             "2. **接口与配置**：结合位运算、寄存器位域与时钟使能顺序，避免只抄初始化代码。\n"
-            "3. **验证排查**：用最小闭环（如点灯、串口回环或波形抓取）逐步定位问题。\n\n"
+            "3. **验证排查**：用最小验证实验（如点灯、串口回环或抓取波形）逐步定位问题。\n\n"
             f"先用一道随堂题检验这一步：\n\n```quiz\n{quiz}\n```"
         )
 
@@ -436,7 +436,7 @@ def _mock_tutor(req) -> str:
         ensure_ascii=False,
     )
     quiz = json.dumps(
-        {"question": f"学习「{topic}」时，检验自己是否真正理解的最有效做法是哪一项？",
+        {"question": f"学习“{topic}”时，检验自己是否真正理解的最有效做法是哪一项？",
          "options": ["能说出它的前提条件、核心机制，并用具体反例判断何时失效", "只背诵定义原文而不看适用范围", "跳过前置概念直接刷难题", "只看结论不核对推导步骤"],
          "answer": 0, "explanation": "真正掌握一个概念需要同时明确定义、因果机制和适用边界。", "concept": topic},
         ensure_ascii=False,
@@ -447,15 +447,15 @@ def _mock_tutor(req) -> str:
         prereq_obj = {
             "missing": missing_name,
             "current_topic": topic,
-            "reason": f"你在推导「{topic}」时卡在了前置概念「{missing_name}」上，先花 5 分钟把前置补稳，再回到主线会立刻通透。",
+            "reason": f"你在推导“{topic}”时卡在了前置概念“{missing_name}”上，先花 5 分钟把前置补稳，再回到主线会顺畅很多。",
             "estimated_min": 5,
-            "prompt": f"请先带我从零巩固前置概念「{missing_name}」，用直观小例子讲清核心规律并配 1 道小测，巩固完后我再回到「{topic}」。",
+            "prompt": f"请先带我从零巩固前置概念“{missing_name}”，用直观小例子讲清核心规律并配 1 道小测，巩固完后我再回到“{topic}”。",
         }
         prereq_block = "\n\n```prereq\n" + json.dumps(prereq_obj, ensure_ascii=False) + "\n```"
     return (
         f"```lesson\n{lesson}\n```\n\n"
-        f"当前处于离线演示模式，先帮你拆开「{topic}」的三步主线{cite}（在「设置 → 模型服务」接入在线模型后，可获得完整针对性推导）：\n\n"
-        f"1. **建立定义**：先用一句话说清「{topic}」解决了什么问题，以及它依赖哪些前置概念。\n"
+        f"当前处于离线演示模式，先帮你拆开“{topic}”的三步主线{cite}（在“设置 → 模型服务”接入在线模型后，可获得完整针对性推导）：\n\n"
+        f"1. **建立定义**：先用一句话说清“{topic}”解决了什么问题，以及它依赖哪些前置概念。\n"
         f"2. **核对机制**：用一个最小具体例子走通完整步骤，标出最关键的转换点。\n"
         f"3. **确认边界**：主动构造一个不满足前提的反例，观察结论为什么会失效。\n\n"
         f"先做一道小题检验理解：\n\n```quiz\n{quiz}\n```{prereq_block}"
@@ -475,10 +475,10 @@ def _mock_feynman(req) -> str:
     topic = extract_topic(first_user, "这个知识点")
     if re.search(r"讲完|结束|就这样", user):
         feyn = json.dumps(
-            {"right": [f"用自己的话梳理了「{topic}」的主线思路"],
+            {"right": [f"用自己的话梳理了“{topic}”的主线思路"],
              "missing": ["还缺少一个具体的正向例子来验证关键步骤"],
              "wrong": ["适用前提和边界条件交代得还不够明确"],
-             "followup": f"如果「{topic}」依赖的一个关键前提不再成立，结论会怎样变化？"},
+             "followup": f"如果“{topic}”依赖的一个关键前提不再成立，结论会怎样变化？"},
             ensure_ascii=False,
         )
         sb = (
@@ -507,12 +507,12 @@ def _mock_feynman(req) -> str:
             '    <text x="494" y="68" text-anchor="middle" font-size="14" font-weight="bold" fill="var(--ink)">最小数值/代码算例</text>\n'
             '    <text x="494" y="92" text-anchor="middle" font-size="12.5" fill="var(--ink-2)">代入特例一眼验对错</text>\n'
             '  </g>\n'
-            '  <g data-say="2"><text x="24" y="192" font-size="14" fill="var(--ink)">② 修正模型：补齐“成立前提”与“最小算例”后，整个推理闭环才真正立得住。</text></g>\n'
+            '  <g data-say="2"><text x="24" y="192" font-size="14" fill="var(--ink)">② 修正模型：补齐“成立前提”与“最小算例”后，整条推理链路才真正站得住。</text></g>\n'
             "</svg>\n"
             "```"
         )
         return f"```feynman\n{feyn}\n```\n\n{sb}"
-    return f"我有点没跟上：你提到「{user[:30]}」，能举一个具体的小例子说明为什么这一步成立吗？"
+    return f"我有点没跟上：你提到“{user[:30]}”，能举一个具体的小例子说明为什么这一步成立吗？"
 
 
 def _mock_quiz(req) -> str:
@@ -531,7 +531,7 @@ def _mock_quiz(req) -> str:
         q = {"question": "归并排序在最坏情况下的时间复杂度是？", "options": ["$O(n\\log n)$", "$O(n^2)$", "$O(n)$", "$O(\\log n)$"],
              "answer": 0, "explanation": "归并排序每层合并代价为 $O(n)$，递归树深度恒为 $\\log_2 n$，最坏仍为 $O(n\\log n)$。", "concept": topic}
     else:
-        q = {"question": f"在检验「{topic}」的结论时，最容易忽略且最需要先核对的是？",
+        q = {"question": f"在检验“{topic}”的结论时，最容易忽略且最需要先核对的是？",
              "options": ["前提假设与边界条件", "题目字数长度", "字体排版格式", "无关背景细节"],
              "answer": 0, "explanation": "多数推导失误都源于忽略了定义或定理的适用边界。", "concept": topic}
     return "```quiz\n" + json.dumps(q, ensure_ascii=False) + "\n```"
@@ -1036,7 +1036,7 @@ def _mock_chat(req) -> str:
     topic = extract_topic(user, "当前问题")
 
     visual_pinned = bool(re.search(r"(?:已启用技能|置顶技能|触发技能)：[^\n]*分步白板", sys_full))
-    visual_requested = bool(visual_pinned or re.search(r"白板|边讲边画|分步图|画图|stepboard|图解", user, re.I))
+    visual_requested = bool(visual_pinned or re.search(r"白板|边讲边画|分步图|画图|画个图|画张图|stepboard|图解|配图|你的图|给图|来张图|示意图|图示|时间轴|原理图|结构图", user, re.I))
     quiz_active = bool(
         re.search(r"(?:已启用技能|置顶技能|触发技能)：[^\n]*(?:出题|错题核对|考研)", sys_full)
         or re.search(r"随堂练习|出(?:一道|个)?题|测验|小测|变式题|quiz", user, re.I)
@@ -1059,7 +1059,7 @@ def _mock_chat(req) -> str:
         if is_twos_comp:
             deep_sections = [
                 (
-                    f"### 深入推导：为什么「{topic}」在有限空间里成立\n\n"
+                    f"### 深入推导：为什么“{topic}”在有限空间里成立\n\n"
                     f"先从底层公理与约束出发{cite}：在固定位宽 $n$ 的有符号整数体系中，所有状态构成一个有限封闭同余环，"
                     "任何减法都不需要单独增加一套减法硬件，而是可以映射到正向循环中的唯一加法逆元。\n\n"
                     "以 8 位模 $2^8 = 256$ 同余环为例，减法运算满足关键恒等式：\n\n"
@@ -1092,20 +1092,20 @@ def _mock_chat(req) -> str:
         else:
             deep_sections = [
                 (
-                    f"### 深入推导：「{topic}」的核心因果链\n\n"
-                    f"先明确「{topic}」成立的前提假设与核心不变量{cite}：把白板中的关键状态节点逐一落成可检验的量化关系，"
+                    f"### 深入推导：“{topic}”的核心因果链\n\n"
+                    f"先明确“{topic}”成立的前提假设与核心不变量{cite}：把白板中的关键状态节点逐一落成可检验的量化关系，"
                     "才能看清为什么每一步变换都不会丢失核心信息。\n\n"
                     "将输入状态记为 $x$、变换算子记为 $T$，稳态或收敛条件要求每一步误差项满足递减约束：\n\n"
                     "$$\\|T(x_{k+1}) - x^*\\| < \\|T(x_k) - x^*\\|$$\n\n"
                     f"结合参考资料的边界说明{cite}，当参数或输入规模跨越临界阈值时，原本成立的近似会迅速放大偏差，"
                     "因此理解推导过程时必须同时记清适用范围与反例触发条件。\n\n"
                     "### 边界检验与常见易错点\n\n"
-                    f"把「{topic}」代入一个最小极端样本手算一遍，最容易暴露隐含前提：不要只背最终结论，"
+                    f"把“{topic}”代入一个最小极端样本手算一遍，最容易暴露隐含前提：不要只背最终结论，"
                     "要核对每一步推导是否依赖线性性、单调性或边界连续性，这样遇到变式题才能一眼定位突破口。"
                 )
             ]
             quiz_obj = {
-                "question": f"在推导「{topic}」时，哪一项最能帮助你在考场上第一时间避免结论误用？",
+                "question": f"在推导“{topic}”时，哪一项最能帮助你在考场上第一时间避免结论误用？",
                 "options": [
                     "核对前提假设、适用范围并代入极值边界反例验证",
                     "只记忆最终公式结果而跳过中间假设条件",
@@ -1113,11 +1113,11 @@ def _mock_chat(req) -> str:
                     "把不同定义域下的结论直接拼接使用",
                 ],
                 "answer": 0,
-                "explanation": f"掌握「{topic}」的关键是同时明确前提条件与边界反例，避免超范围误用。",
+                "explanation": f"掌握“{topic}”的关键是同时明确前提条件与边界反例，避免超范围误用。",
                 "concept": topic,
             }
             code_snippet = (
-                f"你也可以在下方直接展开代码练习卡，用最小样本数值验证「{topic}」的边界变化：\n\n"
+                f"你也可以在下方直接展开代码练习卡，用最小样本数值验证“{topic}”的边界变化：\n\n"
                 "```javascript\n"
                 "const samples = [1, 2, 4, 8];\n"
                 "console.log('边界演进:', samples.map((x) => x * 2));\n"
@@ -1134,7 +1134,7 @@ def _mock_chat(req) -> str:
         cite = "[1]" if has_sources else ""
         if re.search(r"python|py\b", user, re.I) and not re.search(r"javascript|js\b|网页|脚本", user, re.I):
             return (
-                f"围绕「{topic}」的 Python 实现思路如下{cite}：先明确边界条件，再用清晰的数据结构保持时间与空间复杂度可控。\n\n"
+                f"围绕“{topic}”的 Python 实现思路如下{cite}：先明确边界条件，再用清晰的数据结构保持时间与空间复杂度可控。\n\n"
                 "```python\n"
                 "def two_sum(nums, target):\n"
                 "    seen = {}\n"
@@ -1148,7 +1148,7 @@ def _mock_chat(req) -> str:
                 "你可以点开下方随堂代码练习卡修改测试用例并直接运行验证。"
             )
         return (
-            f"围绕「{topic}」的轻量 JavaScript 实现如下{cite}：可以在下方直接展开随堂代码练习卡改写并在隔离沙箱内实跑验证。\n\n"
+            f"围绕“{topic}”的轻量 JavaScript 实现如下{cite}：可以在下方直接展开随堂代码练习卡改写并在隔离沙箱内实跑验证。\n\n"
             "```javascript\n"
             "function sumEvenSquares(nums) {\n"
             "  return nums.filter((x) => x % 2 === 0).reduce((acc, x) => acc + x * x, 0);\n"
@@ -1194,7 +1194,7 @@ async def compact_rows(
     prev_summary: str = "",
     *,
     run_id: str | None = None,
-    timeout: float = 20.0,
+    timeout: float = 45.0,
 ) -> str:
     """统一的历史压缩入口（自动压缩与手动 /compact 共用）：结构化模型摘要 + 本地兜底 + 程序化约束锚定。"""
     from . import plan_state as _plan_state
@@ -1208,12 +1208,14 @@ async def compact_rows(
                 purpose="compact",
                 run_id=run_id,
                 session_id=session_id,
+                max_tokens=1200,
             ),
             timeout=timeout,
         )
         raw_sum = re.sub(r"<think(?:ing)?>[\s\S]*?(?:</think(?:ing)?>|$)", "", (new_sum or ""), flags=re.I).strip()
         summary = raw_sum if raw_sum else _local_extractive_summary(prev_summary, old_rows)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("compact_rows fell back to local summary for session %s: %s", session_id, exc)
         summary = _local_extractive_summary(prev_summary, old_rows)
     return _enforce_summary_anchors(summary, old_rows, prev_summary=prev_summary)
 
@@ -1259,7 +1261,13 @@ def resolve_active_learning_goal(session: dict | None = None) -> str:
             title = str(g0.get("title") or "").strip()
             days = g0.get("days_remaining")
             if title:
-                return f"{title}（距目标日 {days} 天）" if days is not None else title
+                if days is None:
+                    return title
+                if days < 0:
+                    return f"{title}（已过目标日 {abs(days)} 天）"
+                if days == 0:
+                    return f"{title}（目标日就在今天）"
+                return f"{title}（距目标日 {days} 天）"
     except Exception:  # noqa: BLE001
         pass
     return str(s.get("topic") or "").strip()
@@ -1318,10 +1326,14 @@ async def load_history(session: dict, budget: int, hs: dict, run_id: str | None 
     keep_n = int(hs.get("keep_tool_results", 2))
     compact_threshold = float(hs.get("compact_threshold", 0.8))
     compact_budget = eff_budget
-    if model_window >= 96000 and eff_budget >= 4000:
-        # 对 128K+ 大窗口模型放宽首次（32K）及续压（26K）触发线，大幅延长连续多轮稳定前缀寿命
-        win_floor = min(int(model_window * (0.25 if not summary else 0.20)), 32000 if not summary else 26000)
-        compact_budget = max(eff_budget, win_floor)
+    if eff_budget >= 4000:
+        if model_window >= 96000:
+            # 对 128K+ 大窗口模型放宽首次（64K）及续压（56K）触发线，大幅延长连续多轮稳定前缀寿命
+            win_floor = min(int(model_window * (0.50 if not summary else 0.44)), 64000 if not summary else 56000)
+            compact_budget = max(eff_budget, win_floor)
+        elif model_window >= 64000:
+            win_floor = min(int(model_window * (0.45 if not summary else 0.38)), 48000 if not summary else 40000)
+            compact_budget = max(eff_budget, win_floor)
 
     def _apply_latched_pruning(src_rows: list[dict], pruned_ids: set[str]) -> list[dict]:
         """第 1 步（确定性重放既有水位）：对已锁存在 microcompact_pruned_ids 中的消息始终确定性渲染为修剪/脱水形态。"""
@@ -1393,7 +1405,7 @@ async def load_history(session: dict, budget: int, hs: dict, run_id: str | None 
                 old,
                 prev_summary=summary,
                 run_id=run_id,
-                timeout=20.0,
+                timeout=45.0,
             )
             meta["compacted_upto"] = old[-1]["id"]
             alive_ids = {str(r.get("id") or "") for r in rows}
@@ -1903,6 +1915,68 @@ def _bigram_jaccard(a: str, b: str) -> float:
     return (len(sa & sb) / len(union)) if union else 0.0
 
 
+_QUIZ_OPT_PREFIX_RE = re.compile(r"^\s*[A-Ha-h][\.\、\)\）\:\：]\s*")
+
+
+def _is_redundant_rewrite(prev_text: str, final_text: str) -> bool:
+    """判定多步工具循环终步回复是否重述/重写了前步已输出的长正文。"""
+    p_clean = re.sub(r"[\s，,。\.？?！!：:；;（）()\[\]【】「」\"'`$#*_-]+", "", str(prev_text or "")).lower()
+    f_clean = re.sub(r"[\s，,。\.？?！!：:；;（）()\[\]【】「」\"'`$#*_-]+", "", str(final_text or "")).lower()
+    if len(p_clean) < 40 or len(f_clean) < 40:
+        return False
+    if _bigram_jaccard(p_clean, f_clean) >= 0.45:
+        return True
+    sp = {p_clean[i : i + 2] for i in range(len(p_clean) - 1)}
+    sf = {f_clean[i : i + 2] for i in range(len(f_clean) - 1)}
+    if sp and (len(sp & sf) / len(sp)) >= 0.62:
+        return True
+    p_lines = [ln.strip(" #*>-") for ln in str(prev_text or "").splitlines() if len(ln.strip(" #*>-")) >= 12]
+    f_lines = [ln.strip(" #*>-") for ln in str(final_text or "").splitlines() if len(ln.strip(" #*>-")) >= 12]
+    if p_lines and f_lines and p_lines[0].casefold() == f_lines[0].casefold():
+        return True
+    return False
+
+
+def _format_generated_quiz_fence(q: dict[str, Any]) -> str:
+    """将 create_quiz 生成的结构化题目安全序列化为规范三行 ```quiz 块（防吞题卡兜底）。"""
+    question = str(q.get("question") or q.get("stem") or "").strip()
+    if not question:
+        return ""
+    raw_opts = q.get("options")
+    opts = [_QUIZ_OPT_PREFIX_RE.sub("", str(o or "")).strip() for o in raw_opts if str(o or "").strip()] if isinstance(raw_opts, list) else []
+    explanation = str(q.get("explanation") or "").strip()
+    concept = str(q.get("concept") or (q.get("concepts")[0] if isinstance(q.get("concepts"), list) and q.get("concepts") else "") or "").strip()
+    raw_ans = q.get("answer")
+    payload: dict[str, Any] = {"question": question}
+    if opts:
+        ans_idx = 0
+        if isinstance(raw_ans, int) and 0 <= raw_ans < len(opts):
+            ans_idx = raw_ans
+        else:
+            ans_s = str(raw_ans or "").strip()
+            m_let = re.match(r"^([A-Ha-h])\b", ans_s)
+            if m_let:
+                idx_cand = ord(m_let.group(1).upper()) - ord("A")
+                if 0 <= idx_cand < len(opts):
+                    ans_idx = idx_cand
+            elif ans_s.isdigit() and 0 <= int(ans_s) < len(opts):
+                ans_idx = int(ans_s)
+            else:
+                for oi, ov in enumerate(opts):
+                    if ov.casefold() == ans_s.casefold():
+                        ans_idx = oi
+                        break
+        payload["options"] = opts
+        payload["answer"] = ans_idx
+    else:
+        payload["answer_text"] = str(q.get("answer_text") or raw_ans or "").strip()
+    if explanation:
+        payload["explanation"] = explanation
+    if concept:
+        payload["concept"] = concept
+    return "```quiz\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
+
+
 def _dedupe_self_corrected_quizzes(text: str) -> str:
     """若同条回复因模型自我纠偏连贴两张同题干或带纠错语的 ```quiz 块，自动剔除前一张废题，仅保留最后修正版。"""
     if not text or text.lower().count("```quiz") < 2:
@@ -2132,8 +2206,27 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         live_skill_ids = sorted(str(s["id"]) for s in all_sk)
         is_incognito = bool(cur_meta.get("incognito"))
         ts_prefs = config.get_teaching_style_prefs()
+        v_dens = str(ts_prefs.get("visual_density") or "auto").strip().lower()
+        stepboard_on = ts_prefs.get("stepboard_enabled", True) is not False
+        figure_on = ts_prefs.get("figure_cards_enabled", True) is not False
+        if "visual_level" not in sess_settings:
+            if v_dens == "minimal":
+                cur_visual = 0
+            elif v_dens == "rich" and cur_visual == 1:
+                cur_visual = 2
+            elif (not stepboard_on) and (not figure_on) and cur_visual == 1:
+                cur_visual = 0
+        # 精简纯文字模式或用户显式关闭白板时，不自动挂入未手动勾选的 visual 技能
+        if (v_dens == "minimal" or not stepboard_on or cur_visual == 0) and active:
+            explicit_pin_set = set(skills or [])
+            active = [s for s in active if not (s.get("id") == "visual" and "visual" not in explicit_pin_set)]
         mem_enabled = (not is_incognito) and bool(ts_prefs.get("reference_saved_memories", True))
-        cur_ts_block = prompts.build_teaching_style_section(ts_prefs, lang_code=cur_lang_code)
+        cur_ts_block = prompts.build_teaching_style_section(
+            ts_prefs,
+            lang_code=cur_lang_code,
+            mode=mode,
+            visual_level=cur_visual,
+        )
         cur_ts_sig = hashlib.sha1(cur_ts_block.encode("utf-8")).hexdigest()[:12] if cur_ts_block else ""
 
         # 会话级冻结静态配置 v2：首轮冻结 visual_level / strictness / skill_catalog / teaching_style / mounted_kbs；
@@ -2271,25 +2364,32 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             pinned_skill_ids=None,
             frozen_skill_catalog=frozen_skill_catalog if protocol_mode in ("progressive_b", "hybrid_bc") else None,
         )
-        # 稳定前缀分层：会话首轮冻结的个性化教学风格、学习者画像（<learner>）、核心记忆块（<frozen_memory>）与挂载参考库目录（<mounted_kbs>）
-        # 均归入静态系统前缀，整会话 100% 字节不变吃满 KV 提示缓存；承接摘要挪到历史开头作为检查点 user 消息。
+        # 稳定前缀分层：学习者画像（<learner>）、核心记忆块（<study_memory>）、挂载参考库目录（<mounted_kbs>）
+        # 与首轮冻结的个性化教学风格（置于 static 最末尾最大化近因注意力权重）均归入静态系统前缀，整会话 100% 字节不变吃满 KV 提示缓存；
+        # 承接摘要挪到历史开头作为检查点 user 消息。
         from ..util import truncate_tokens
-        if frozen_ts_block:
-            static = static + "\n\n" + frozen_ts_block
         if getattr(ctx, "learner_static", ""):
             static = static + "\n\n" + ctx.learner_static
         if getattr(ctx, "frozen_memory_static", ""):
             static = static + "\n\n" + ctx.frozen_memory_static
         if getattr(ctx, "mounted_kbs_static", ""):
             static = static + "\n\n" + ctx.mounted_kbs_static
+        if frozen_ts_block:
+            static = static + "\n\n" + frozen_ts_block
         ckpt_msg = build_checkpoint_message(conv_summary, session=session)
         if ckpt_msg is not None:
             history = [ckpt_msg, *history]
 
         dynamic = ctx.dynamic
         # 本轮显式勾选/触发的技能注入尾部动态块（未压缩窗口内已下发过的技能正文改发 1 行延续标记，节省 ~1,500 字）
-        visual_active = any(s.get("id") == "visual" for s in (active or [])) or (
-            mode == "feynman" and any(k in (query or "") for k in ("讲完了", "复述", "检验", "对比"))
+        visual_active = (
+            cur_visual > 0
+            and stepboard_on
+            and v_dens != "minimal"
+            and (
+                any(s.get("id") == "visual" for s in (active or []))
+                or (mode == "feynman" and any(k in (query or "") for k in ("讲完了", "复述", "检验", "对比")))
+            )
         )
         has_co_skills = any(s.get("id") != "visual" for s in (active or []))
         has_rag_sources = bool(ctx.sources)
@@ -2360,8 +2460,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 if "visual" not in delivered_skill_ids:
                     sk_lines.append(
                         "<stepboard_synergy>\n"
-                        "多能力协奏要求：分步白板（```stepboard）与深度推导正文、参考资料引用（[n]）及本轮同期勾选的其它技能必须同时完整输出，互不覆盖；"
-                        "严禁将正文压缩至 4 句或屏蔽随堂测验/代码练习。请先完整闭合 ```stepboard 内的 </svg> 与收尾 ```，再顺畅展开多段深度推导与协同内容。\n"
+                        "文图协同提醒：先完整闭合 ` ```stepboard ` 内的 `</svg>` 与收尾 ` ``` `，再照常展开完整推导正文、`[n]` 引用及本轮其他已启技能（不压缩正文，不屏蔽测验或代码）。\n"
                         "</stepboard_synergy>"
                     )
                     newly_delivered_skills.add("visual")
@@ -2572,11 +2671,14 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         # ---------- 4. 循环（含重复工具循环检测 + 代码沙箱失败有限反思闭环）
         usage_total = Usage()
         answer_parts: list[str] = []
+        prior_step_msgs: list[dict[str, Any]] = []
         last_msg_id = None
         max_steps = int(hs.get("max_steps", 6))
         max_code_retries = min(2, max(0, int(sess_settings.get("max_code_reflections", hs.get("max_code_reflections", 2)))))
         code_reflections = 0
         cot_leak_retries = 0
+        empty_answer_retries = 0
+        step_reasoning_override: str | None = None
         leaked_thinking_carry: list[str] = []
         tool_call_counts: dict[str, int] = {}
         for step in range(max_steps):
@@ -2586,6 +2688,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             think_ended_at: float | None = None
             calls = []
             purpose = mode if mode in ("tutor", "feynman", "quiz", "reading") else "chat"
+            cur_step_reasoning = step_reasoning_override if step_reasoning_override is not None else eff_reasoning_effort
+            step_reasoning_override = None
             if step == 0:
                 step_dynamic = turn_dynamic
             else:
@@ -2599,7 +2703,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 tools=tool_specs or None,
                 purpose=purpose,
                 max_tokens=eff_max_output,
-                reasoning_effort=eff_reasoning_effort,
+                reasoning_effort=cur_step_reasoning,
                 context_window_override=eff_window_limit,
                 session_id=session_id,
                 run_id=run_id,
@@ -2648,6 +2752,29 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 thinking_txt = "\n".join([*leaked_thinking_carry, *([thinking_txt] if thinking_txt else [])]).strip()
                 leaked_thinking_carry.clear()
 
+            # P07-4 空正文守卫：模型将全部输出消耗在内部思考链中（剥离后正文为空且未调工具），
+            # 自动关闭思考静默续写 1 步直接输出面向学习者的正式回答，彻底杜绝 476-token 空白气泡。
+            if not calls and not st.cancelled and not text.strip() and thinking_txt:
+                if empty_answer_retries < 1 and (step + 1) < max_steps:
+                    empty_answer_retries += 1
+                    step_reasoning_override = "off"
+                    log.warning(
+                        "Empty visible answer after thinking (%d chars) on session=%s step=%s; retrying with reasoning_effort=off",
+                        len(thinking_txt), session_id, step,
+                    )
+                    leaked_thinking_carry.append(thinking_txt)
+                    yield {"type": "text_replace", "text": ""}
+                    history.append(
+                        Message(
+                            "user",
+                            "[系统续写] 你刚才已完成内部思考但尚未向学习者输出正文回答。"
+                            "请跳过内部思考，直接面向学习者输出清晰、完整、排版规范的正式解答。",
+                        )
+                    )
+                    continue
+                text = "刚才的思考过程未能顺利整理出正文回复，请点击重新生成或再发送一次，我立刻为你直接解答。"
+                yield {"type": "text_replace", "text": text}
+
             # R2-01 思考草稿外泄 / 未闭合围栏守卫：绝不把内部规划草稿落库给学生，静默纠偏重试 1 步
             if not calls and not st.cancelled and text and cot_leak_retries < 1 and (step + 1) < max_steps:
                 is_cot_leak, leak_reason = _looks_like_cot_leak(text)
@@ -2678,6 +2805,15 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                     if deduped_quiz != text:
                         sanitized_changed = True
                         text = deduped_quiz
+            # P07 W4-1 create_quiz 吞题卡兜底：本轮生成了结构化题目但终步正文未包含 ```quiz 交互块时，自动补拼规范三行块
+            if not calls and not st.cancelled and tctx.extra.get("generated_quizzes") and not re.search(r"```quiz\b", text, re.I):
+                gen_qs = [q for q in (tctx.extra.get("generated_quizzes") or []) if isinstance(q, dict)]
+                for q_cand in gen_qs:
+                    quiz_fence = _format_generated_quiz_fence(q_cand)
+                    if quiz_fence:
+                        text = (f"{text.rstrip()}\n\n{quiz_fence}" if text.strip() else quiz_fence)
+                        sanitized_changed = True
+                        break
             if sanitized_changed:
                 yield {"type": "text_replace", "text": text}
 
@@ -2757,6 +2893,22 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                                 "stage": sb_res.get("stage") or "run",
                             }
 
+            # LIVE-1 多步工具循环防重复拼接：终步若完整重写了前步已输出的长正文，给被替代中间步打标并覆盖前端展示
+            if not calls and text.strip() and prior_step_msgs:
+                superseded_any = False
+                for pm in prior_step_msgs:
+                    if _is_redundant_rewrite(pm["text"], text):
+                        pm["superseded"] = True
+                        superseded_any = True
+                        try:
+                            sessions.update_message(pm["id"], {"meta": {**pm["meta"], "superseded_by_final": True}})
+                        except Exception:  # noqa: BLE001
+                            log.debug("Failed marking superseded_by_final on msg %s", pm["id"], exc_info=True)
+                if superseded_any:
+                    answer_parts = [pm["text"] for pm in prior_step_msgs if not pm.get("superseded") and pm.get("text")]
+                    if not sanitized_changed:
+                        yield {"type": "text_replace", "text": text}
+
             answer_parts.append(text)
             if text or calls or thinking_txt:
                 msg_meta: dict[str, Any] = {"step": step, "run_id": run_id}
@@ -2767,6 +2919,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 am = sessions.add_message(session_id, "assistant", text, tool_calls=calls or None,
                                           meta=msg_meta)
                 last_msg_id = am["id"]
+                if calls and text.strip():
+                    prior_step_msgs.append({"id": am["id"], "text": text, "meta": msg_meta, "superseded": False})
             if st.cancelled:
                 yield {"type": "cancelled"}
                 break
@@ -2799,9 +2953,18 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                     policy, deny_reason = tools.get_effective_policy(eff_name, mode=mode, args=eff_args, session_id=session_id)
                 is_incog_blocked = is_incognito and eff_name in _INCOGNITO_BLOCKED_WRITE_TOOLS
                 is_mem_blocked = (not mem_enabled) and eff_name == "memory"
+                is_vis_blocked = (
+                    (eff_name == "search_visual_example" and (not figure_on or v_dens == "minimal" or cur_visual == 0))
+                    or (
+                        eff_name == "load_skill"
+                        and str((eff_args or {}).get("skill_id") or "").strip().lower() == "visual"
+                        and (not stepboard_on or v_dens == "minimal" or cur_visual == 0)
+                    )
+                )
                 can_parallel = (
                     (not is_incog_blocked)
                     and (not is_mem_blocked)
+                    and (not is_vis_blocked)
                     and tools.is_read_only(eff_name)
                     and policy == "auto"
                     and dup_cnt < 3
@@ -2915,6 +3078,14 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                     result = "当前为临时无痕对话模式，不读写长期记忆、学习计划、习惯、停车场或个人技能。"
                 elif (not mem_enabled) and eff_name == "memory":
                     result = "当前已关闭「参考已保存记忆」，暂不读写长期记忆。"
+                elif eff_name == "search_visual_example" and (not figure_on or v_dens == "minimal" or cur_visual == 0):
+                    result = "当前个性化设置已关闭真实事例图片卡或处于精简纯文字模式，请不要插入图片卡，直接用文字与公式讲解。"
+                elif (
+                    eff_name == "load_skill"
+                    and str((eff_args or {}).get("skill_id") or "").strip().lower() == "visual"
+                    and (not stepboard_on or v_dens == "minimal" or cur_visual == 0)
+                ):
+                    result = "当前个性化设置已关闭交互分步白板或处于精简纯文字模式，请不要输出 stepboard 白板代码块，直接用文字与公式讲解。"
                 elif dup_cnt >= 3:
                     result = (
                         f"[循环检测提示：你已使用完全相同的参数连续调用 `{eff_name}` {dup_cnt} 次。"
@@ -3044,6 +3215,14 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             if st.cancelled:
                 yield {"type": "cancelled"}
                 break
+            # LIVE-1：若中间步调用工具前已输出较长正文（>=80 字），在送回模型的最后一条工具结果尾部附禁复述提示，避免终步整段重写
+            if len(text.strip()) >= 80 and history and history[-1].role == "tool":
+                no_repeat_note = (
+                    "\n\n[提示：你在调用工具前已经向学习者输出了一段正文，请仅围绕刚拿到的工具结果做简短补充或收口，"
+                    "严禁把前面已讲过的内容从头重写复述一遍。]"
+                )
+                if no_repeat_note not in (history[-1].content or ""):
+                    history[-1].content = (history[-1].content or "") + no_repeat_note
             # 步间检查学习者插话队列：工具跑完后立刻把最新方向注入下一轮推理
             if st.steer_queue:
                 steered_txt = "\n".join(st.steer_queue)

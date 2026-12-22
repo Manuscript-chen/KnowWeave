@@ -4,7 +4,7 @@ The `知识网` view visualizes concepts and typed relationships in `脉络树`,
 
 ## Sub-features
 
-- `graph-load` mounts `#graphCanvas` and displays the seeded node count and active tier (`三级` / `到分支` / `纯笔记`) in `#graphNodeCountLbl`.
+- `graph-load` mounts `#graphCanvas` cleanly and keeps `#graphNodeCountLbl` hidden/empty (zero `已藏 N 未学` chrome clutter, enforced by `U6_GRAPH_STALE_HIDDEN_TEXT`).
 - `graph-three-tier-topology` projects `L1 学科总节点` → `L2 分支 Tag / 原子概念` → `L3 具体笔记叶节点 / 待创建双链` (auto-expanding all 3 tiers when notes `<= 120`, collapsing to branches on large vaults with click-to-expand, and including untagged notes by default with `#gShowUntaggedChk` / `#gShowUnresolvedChk` / `#gTierSeg` toggles).
 - `graph-layouts` switches between `脉络树` (`tree`), `关联图` (`force`), and `列表` (`list`) modes.
 - `graph-display-toggles` opens `#graphDisplayPanel` (4 collapsible `<details>` groups: `层级与筛选`, `分组着色`, `显示与回放`, `物理引擎（关联图）`) supporting `#gTierSeg`, `#gSubjectFilterSelect`, `1/2/3` hops + `#gScopeDirSeg` (`both/in/out`), `#gShowUnlearnedChk`, `#btnAddColorGroup`, `#btnGraphTimelapse`, and force sliders (`#gForceCenter`, `#gForceRepel`, `#gForceLink`, `#gForceDist`).
@@ -17,7 +17,7 @@ The `知识网` view visualizes concepts and typed relationships in `脉络树`,
 - Click `知识网` (`#mainNav button[data-view="graph"]`) in the desktop sidebar.
 - Press `Ctrl+K` and select `打开知识网`.
 - Navigate directly to `/?view=graph`.
-- On mobile (`<= 860px`), open `#spiroCoreHit` and tap `[data-dial-id="nav_graph"]`.
+- On mobile (`<= 860px`), tap `.kw-mob-menu-btn` and pick `知识网` (`#sidebar.mob-open #mainNav button[data-view="graph"]`).
 
 ## Driving it with kw_verify
 
@@ -26,7 +26,7 @@ Preconditions:
 - Isolated instance launched with `--seed-demo` (`onboarded: true`) and healthy per `kw_verify.py doctor`.
 - Seeded graph contains 14 concepts + 2 idea nodes (including 2 unlearned `new` nodes: `傅里叶变换` and `主成分分析`).
 
-- **Open knowledge graph.** Run `goto "/?lang=zh-CN"`, click `#mainNav button[data-view="graph"]`, and `wait_visible "#graphCanvas"`. `#graphNodeCountLbl` renders a non-empty node summary and `#graphEmptyState` remains hidden.
+- **Open knowledge graph.** Run `goto "/?lang=zh-CN"`, click `#mainNav button[data-view="graph"]`, and `wait_visible "#graphCanvas"`. `#graphEmptyState` remains hidden and `ui_audit` confirms zero `已藏` chrome clutter and healthy `#graphCanvas` dimensions (`U6`/`U11`).
 - **Toggle display popover & unlearned nodes.** Click `#btnGraphDisplayToggle`, `wait_visible "#graphDisplayPanel"`, assert `#gShowUnlearnedChk` is initially unchecked, then run `{"action": "check", "selector": "#gShowUnlearnedChk"}` and capture `graph-unlearned-shown` screenshot. The node count label reflects previously hidden planned nodes.
 - **Switch to list view.** Click `#gLayoutSeg button[data-l="list"]` and wait for seeded concept names (`傅里叶级数`, `欧拉公式`) to render as readable DOM text; capture `graph-list.aria.txt` and `graph-list.png`.
 - **Add a new concept.** Click `#btnAddConcept`, `wait_visible "#gcName"`, fill `#gcName` with `"拉普拉斯变换"`, fill `#gcSubj` with `"数学"`, fill `#gcSum` with `"将微分方程转为代数方程"`, click `#btnConfirmAddConcept`, and wait for `#modalRoot` hidden.

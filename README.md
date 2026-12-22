@@ -1,101 +1,105 @@
-# 知络 KnowWeave · AI 学习 × 知识脉络全栈系统
+# 知络 KnowWeave · 本地优先 AI 学习与知识库工作台
 
-面向公开用户的本地优先 AI 知识库与跨端自适应学习系统（支持完整中英双语），以 **Line & Inversion（线与反演）** 几何纸墨美学为视觉语言，贯通 **今日动态主线**、**多能力协奏对话与 Harness**、**Obsidian 兼容本地笔记库**、**双轨知识脉络网**、**全学段资料商城与自适应练习**、**网课伴学** 及 **双端加密互联**。
+面向大众用户的本地优先 AI 学习与笔记应用（支持完整中英双语），采用简洁细线与纸墨配色，把 **今日计划**、**AI 导师对话**、**Obsidian 兼容本地笔记**、**三级知识网**、**练习与全学段资料商城**、**网课伴学** 和 **桌面手机加密同步** 串在一个工作台里。
 
-> **当前仓库定位（v6.0 公开发行候选）**：[Manuscript-chen/1](https://github.com/Manuscript-chen/1) 托管了知络全栈业务源码（`backend/`、`frontend/`、`mobile/` 原生壳、轻量离线种子包 `knowweave-content-packs/`）、四层自动化预检总门禁（[scripts/preflight.py](./scripts/preflight.py) 及其本地 Git 钩子 [.githooks/pre-commit](./.githooks/pre-commit) 与 CI 工作流 [.github/workflows/preflight.yml](./.github/workflows/preflight.yml)）、代码评审规范（[CODING_STANDARDS.md](./CODING_STANDARDS.md)）、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、架构决策记录（[docs/adr/](./docs/adr/)）、产品与设计宪法（[PRODUCT.md](./PRODUCT.md) / [DESIGN.md](./DESIGN.md)）、`docs/plans/00–21` 蓝图以及 **27 张垂直切片工单（[docs/tickets/](./docs/tickets/)，`01`–`25` 与 `27` 已验收关闭，`26` 已过全部自动化四层门禁、待人工 Release 签名与真机验收）**。本地大型用户库、虚拟环境、移动端派生拷贝 `mobile/www/` 与密钥文件均已通过 `.gitignore` 严格隔离。
+> **快速接手**：先读 [HANDOFF.md](./HANDOFF.md)（5 分钟了解现状、文档权威顺序、最新实测指标与待办）。
+>
+> **当前基线（v0.4.0 / 2026-12-21 核验）**：本仓库托管知络全栈业务代码（`backend/`、`frontend/`、`mobile/` 原生壳、轻量离线种子包 `knowweave-content-packs/`）、四层自动化预检门禁（[scripts/preflight.py](./scripts/preflight.py)、[.githooks/pre-commit](./.githooks/pre-commit)、[.github/workflows/preflight.yml](./.github/workflows/preflight.yml)）、代码评审规范（[CODING_STANDARDS.md](./CODING_STANDARDS.md)）、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、10 份架构决策记录（[docs/adr/0001–0010](./docs/adr/)）、产品与设计规范（[PRODUCT.md](./PRODUCT.md) 与 [DESIGN.md](./DESIGN.md)）、`docs/plans/00–21` 专项设计，以及 **27 张工单（[docs/tickets/](./docs/tickets/)：`01`–`25` 与 `27` 已关闭，`26` 已过全部自动化门禁、仅待人工 Release 签名与安卓真机验收）**。个人数据库、虚拟环境、移动端派生拷贝 `mobile/www/` 与密钥文件均由 `.gitignore` 严格隔离。
 
-## 规划体系索引（Phase 2–4 核心蓝图）
+## 核心文档索引
 
-- **[产品定位与品牌约束](./PRODUCT.md)**：公开发行自适应学习平台边界、7 项一级导航、网课伴学、全学段资料商城、全产物草稿箱审核及隐私红线。
-- **[视觉设计系统与令牌规范](./DESIGN.md)**：书卷 / 纸墨 / 素白 3 套纯令牌皮肤、移动端功能球、桌面双栏、CSS `@layer` 分层治理、动效物理与 8 项外观交互分层布局。
-- **[领域词表](./GLOSSARY.md)**：全站统一业务词根与禁用歧义词对照表。
-- **[架构决策记录（ADR 0001–0008）](./docs/adr/)**：记录加密远程信封与外部公网中继拆分、双轨掌握度与手动覆盖、工程会话红绿对比隔离、V6 记忆隔离、包月配额与后台本地模型锁、分步白板去锁与 `plan_state`、合规资料抓取与草稿箱、零构建 CSS `@layer` 与后端英文错误码改造等不可逆关键取舍。
-- **[总架构与板块规划书](./docs/总架构与板块规划书.md)**：六大子架构分工、7 大一级目的地耦合契约、全局约束红线、实码校准与四层测试门禁。
-- **[专项子方案（`docs/plans/00–21`）](./docs/plans/)**：
-  - `00` 编写模板 · `01–05` 业务资产域（今日动态改道 / 笔记兼容 / 图谱与手标掌握度 / 练习沙箱 / 全学段资料商城）
-  - `06–09` AI 底座域（V6 记忆与缓存 / 轻纯净 RAG / 合规联网与 SSRF 护栏 / 云端主力模型与双轨预算锁）
-  - `10–12` Harness 与多媒体域（`plan_state` 与项目协同 / 分步白板去锁与温和习惯卡 / 合规网课在线伴学）
-  - `13–16` 视觉与双语域（CSS `@layer` 视觉系统 / 门把手交互与 8 项设定 / WebGL2 与图谱动画 / 中英全链路双语错误码架构）
-  - `17–18` 跨端同步域（桌面与 Android 6.0+ 壳 / 端到端加密信封同步与 `.conflict` 防丢）
-  - `19–21` 参数总字典、安全隐私门禁（含脱敏故障包）与 192 条历史问题追踪。
-- **[技术栈清单](./docs/技术栈.md)**：真实核验的后端、C++17 原生加速核、前端 ES Modules、桌面 WebView2 壳与 Android Capacitor 6 组件版本清单。
+- **[项目交接总览](./HANDOFF.md)**：最新实测指标、文档优先级、当前工作区状态与常用命令。
+- **[产品定位与边界](./PRODUCT.md)**：公开版功能范围、七大一级导航、网课伴学、全学段资料商城、草稿箱审核与隐私红线。
+- **[视觉设计系统与令牌规范](./DESIGN.md)**：书卷、纸墨、素白 3 套纯令牌皮肤、桌面左侧栏与手机端 `≡` 统一侧滑抽屉、CSS `@layer` 分层、动效与外观设置规范。
+- **[领域词表](./GLOSSARY.md)**：全站统一业务名词与禁用歧义词对照表。
+- **[架构决策记录（ADR 0001–0010）](./docs/adr/)**：记录加密同步与外部中继拆分、双轨掌握度、单会话工程模式、V6 记忆隔离、双轨配额与本地模型锁、分步白板与 `plan_state`、合规网课与草稿箱、零构建 CSS `@layer` 与英文错误码，以及 KV 缓存 v2、双源事例图热工具、手机端方案 2 抽屉与 `MEMORY.md` 可编辑学习画像等关键决策。
+- **[总架构与板块规划书](./docs/总架构与板块规划书.md)**：四层架构、七大板块分工、核心源码推演、全局约束红线与四层质检体系。
+- **[专项子方案（`docs/plans/00–21`）](./docs/plans/)**：按模块拆分的 22 份详细设计、全站参数字典与历史 192 条问题台账。
+- **[技术栈清单](./docs/技术栈.md)**：经实码核验的后端、C++17 加速核、零构建前端、Windows 桌面壳与 Android Capacitor 6 组件清单。
+- **[更新日志](./CHANGELOG.md)**：Keep a Changelog 格式版本记录，作为 GitHub Releases 与应用内检查更新的统一来源。
 
 ## 一键启动（独立桌面 App）
 
-- **Windows 独立桌面客户端（WebView2 内嵌无边框壳）**：双击项目根目录下的 **`知络 KnowWeave.exe`**。
-  - 统一默认监听本机配置（支持按需在受控加密配对模式下对局域网放行同步与白名单远控），内置 Windows Job Object 随主窗关闭自动清理子进程；
-  - 采用无边框自绘精简顶栏（跟随浅色/深色与 3 套纯令牌皮肤实时变色），支持单实例置顶聚焦、记住窗口位置大小、外链自动交由系统默认浏览器打开；
-  - WebView2 托管接口库已内嵌进 exe；支持 `--devtools` 或 `KW_DEVTOOLS=1` 按需开启 DevTools。
-- **重新编译 Windows 桌面壳**：运行 `backend\native\build_desktop.bat`。
-- **命令行启动**：双击 `start.bat` / `start_lan.bat`，或执行：
+- **Windows 独立桌面客户端（WebView2 无边框壳）**：直接双击仓库根目录下的 **`知络 KnowWeave.exe`**。
+  - 默认仅监听本机回环地址（在配对加密模式下按白名单放行局域网同步与安全远控），内置 Windows Job Object，关闭主窗时自动回收后台进程；
+  - 顶栏随浅色、深色与 3 套皮肤同步变色，支持单实例置顶、记忆窗口位置大小、外链交系统默认浏览器打开；
+  - 支持 `--devtools` 或 `KW_DEVTOOLS=1` 按需开启开发者工具。
+- **重新编译 Windows 桌面壳**：运行 `backend\native\build_desktop.bat`；制作免本机 Python 安装器与便携包见 `scripts/build_embedded_python.ps1` 与 `packaging/windows/installer.iss`。
+- **命令行启动**：双击 `start.bat` 或 `start_lan.bat`，或运行：
 
 ```powershell
 backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8765
 ```
 
-浏览器访问 **http://127.0.0.1:8765/**。
+然后在浏览器打开 **http://127.0.0.1:8765/**。
 
-## Android 手机端适配与双端加密互联
+## Android 手机端适配与双端加密同步
 
-项目集成 Capacitor 6 Android 工程（`mobile/`），`minSdkVersion` 升级要求 **Android 6.0（API 23+）**，共享同一套无构建 `frontend/` 核心与后端能力：
+仓库内置 Capacitor 6 Android 工程（`mobile/`），最低要求 **Android 6.0（API 23+）**，与桌面端共用同一套零构建 `frontend/` 页面：
 
-- **定位与安全互联**：
-  1. **轻量随身端 + 离线直连**：支持断网学习复习、独立云端模型提问与手标进度；
-  2. **配对全能远程终端（同 Wi-Fi mDNS 自动发现 / 扫码配对 / 自建穿透）**：桌面默认处于可配对状态，扫码验证后双方建立**应用层端到端加密信封通道**，自动双向互转数据库并开放白名单桌面设置调整及防爆沙箱教学代码运行（严禁传输明文 API 密钥或任意主机命令；WebDAV 家用 NAS 私网连接采用显式开关校验；**官方公网中继服务端作为独立外部后端工程另行立项**；不再提供过时的 USB `adb reverse` 模式）。
-- **改前端后打包同步**：运行 `mobile\build_apk.bat`（自动同步 `frontend/` 至 `mobile/www/` 并构建 APK；`frontend/` ↔ `mobile/www/` SHA-256 零漂移校验由 `scripts/preflight.py` Layer 3B 执行，可用 `--check-only` 做只读核验）。
+- **两种使用方式**：
+  1. **日常随身学习与离线直连**：出门断网也能复习闪卡、看笔记、记想法、直连云端模型提问与手标掌握度；
+  2. **扫码配对后的远程终端**：同 Wi-Fi 下通过 mDNS 自动发现或扫码配对，建立应用层端到端加密信封（X25519 + AES-256-GCM），自动同步数据库，并开放白名单设置调整与隔离沙箱内的教学代码运行（绝不传明文 API 密钥，不开放任意系统命令；家用 NAS WebDAV 私网连接需显式开启开关；**官方公网中继作为独立外部工程另行立项**；已淘汰旧版 USB `adb reverse`）。
+- **改动前端后同步打包**：运行 `mobile\build_apk.bat`（自动同步 `frontend/` 到 `mobile/www/` 并构建 APK；`scripts/preflight.py` Layer 3B 负责校验 `frontend/`、`mobile/www/` 与 Android 打包资源的 SHA-256 一致性）。
 
 ## 目录结构
 
 ```text
-AGENTS.md / CODING_STANDARDS.md        Agent 导航指针、Rule ↔ Enforcer 表与评审判断规范
-docs/agents/                           工单追踪、分诊标签与领域词根读取规则
-GLOSSARY.md / PRODUCT.md / DESIGN.md   唯一领域词表、公开版产品定位与「线与反演」设计宪法
-docs/总架构与板块规划书.md             全站架构总纲与阶段 2–4 落地收口路线
-docs/新版项目总规划与任务排期_20261213.md  阶段总排期与 01–27 工单映射台账
-docs/adr/                              核心架构决策记录（ADR 0001–0008）
-docs/plans/00–21                       22 份专项规划、参数字典与 192 条历史问题台账
-docs/tickets/                          27 张垂直切片与 Expand–Contract 工单（01–27）
-scripts/preflight.py                   零端口冲突四层发版预检总门禁（支持 --fast 极速内循环与 --check-only 只读核验）
-.githooks/ & .github/workflows/        本地 pre-commit 极速钩子与 GitHub Actions 四层 CI 门禁
-backend/                               Python 3.13 + FastAPI（11 路由域 / 305 OpenAPI 路由）+ C++17 kw_accel + 63 套隔离 pytest 回归套件与 33 项 Harness eval_suite
-frontend/                              零构建原生 ES Modules（47 模块）+ 原生 CSS @layer（frontend/css/tokens.css，150 令牌）+ WebGL2 + WASM
-mobile/                                Capacitor 6 Android 工程（API 23+，`www/` 由 sync_web.mjs 构建派生）
-knowweave-content-packs/               轻量开源合法离线种子内容包（<=8 MB）
+HANDOFF.md                             项目交接总览（最新实测指标、文档优先级与待办）
+AGENTS.md / CODING_STANDARDS.md        Agent 导航指针、Rule ↔ Enforcer 表与代码评审规范
+GLOSSARY.md / PRODUCT.md / DESIGN.md   领域词表、产品边界与视觉设计规范
+CHANGELOG.md / version.json            统一版本真源（v0.4.0）与 Keep a Changelog 更新日志
+docs/agents/                           工单流程、分诊标签与领域文档读取约定
+docs/总架构与板块规划书.md             全站架构总纲与核心源码推演
+docs/新版项目总规划与任务排期_20261213.md  阶段总排期与 01–27 工单映射
+docs/adr/                              10 份核心架构决策记录（ADR 0001–0010）
+docs/plans/00–21                       22 份专项设计、参数字典与历史问题台账
+docs/tickets/                          27 张垂直切片与重构工单（01–27）
+scripts/preflight.py                   四层自动化预检门禁（支持 --fast 与 --check-only）
+.githooks/ & .github/workflows/        本地 pre-commit 钩子、CI 门禁与自动发版流水线
+backend/                               Python 3.13 + FastAPI（105 模块 / 11 路由域 / 315 路由）+ C++17 kw_accel + 71 套 pytest（591 测试）与 33 项 eval_suite
+frontend/                              零构建原生 ES Modules（57 模块）+ 4 份分层 CSS（174 令牌）+ WebGL2 + WASM
+mobile/                                Capacitor 6 Android 工程（API 23+，www/ 由 sync_web.mjs 派生）
+packaging/                             Windows Inno Setup 6 安装器脚本
+knowweave-content-packs/               轻量开源离线种子内容包（<= 8 MB）
 ```
 
-## 核心特性总览
+## 核心能力一览
 
-1. **「今日动态主线 ↔ 多能力协奏对话」闭环**：
-   - 今日主线打破开箱预设专业锁定，根据当天真实在学领域（即使跨学科零基础提问）实时重构剩余计划路径与前置补漏；
-   - 对话支持自由选模型、挂载参考库 RAG、工程项目对话勾选文件“边学边干”（红绿差异预览确认+撤回，锁死密钥目录）、解除 4 句限制的分步白板协奏、内嵌可展开代码题、按需 `plan_state` 多步断点清单、语音与文件上传。
-2. **「7 项统一一级导航 + 三级知识脉络网 + 合规网课伴学 + 资料商城」**：
-   - 桌面左侧栏与手机功能球全面统一为 **`今日 / 对话 / 笔记 / 知识网 / 练习 / 网课 / 设置`**；知识网支持「L1 学科 → L2 分支 Tag / 概念 → L3 具体笔记 / 未创建双链」真实三级拓扑、Obsidian 组合查询/色组/力导向滑块/生长时间轴与双轨掌握度；网课支持本地媒体无缝播放、公开字幕拉取及防盗页面分屏听写伴学、卡点实时问 AI；
-   - 练习与资料商城覆盖幼儿园至考研竞赛开源经典包与基础文献箱，支持公共网页/PDF 抽题与自定义任意目标语言翻译，**所有 AI 产出经草稿箱用户确认后入正式库**。
-3. **Agent Harness 全套可扩展工坊**：
-   - **内置 7 款核心插件**（`⊞` Obsidian 桥接、`∮` 欧拉符号工坊、`⊗` 跨学科同构棱镜、`⧖` FSRS 闪卡导出器、`⇄` 费曼反演镜、`⊢` 公理溯源守卫、`⟐` 逻辑因果链等）及 JSON 自定义清单；支持工具三档审批（自动 / 询问 / 禁止）、正交技能叠加与 6 套三语人格。
-4. **双轨预算、V6 记忆与安全自愈**：
-   - 首屏优先云端模型/包月套餐（无 Key 提供演示兜底）；未选中本地模型严禁后台私自唤醒本地推理；包月限次/Token 进度条与按量参考价上限分轨熔断；V6 独立记忆隔离 `_memories/`；纯本地两连崩自愈及用户自愿导出脱敏故障包。
+1. **今日动态主线与多能力对话联动**
+   - 今日首页不再锁死开箱所选专业，只要在对话、笔记或网课里开始学新方向，当天主线、学习路径、前置补漏与必复习卡片会实时跟着更新，并支持分段 `7:5` Bento 拼图拖拽排版。
+   - 聊天输入栏精简为 3 组核心控件（左侧 `+` 聚合菜单、中间净输入框和可撤销胶囊、右侧语音与发送），支持分步白板（取消 4 句正文字数锁）、参考库引文、双源本地缓存事例实图、互动函数滑块、内嵌可运行代码题、按需 `plan_state` 多步清单、临时无痕对话，以及单会话隔离的工程项目模式（红绿 diff 确认落盘 + 一键撤回 + 敏感路径硬锁）。
+2. **七大统一一级导航、三级知识网、网课伴学与资料商城**
+   - 桌面左侧栏与手机统一顶栏 `≡` 侧滑抽屉（可选悬浮快捷球默认关闭）保持完全一致的七项入口：**`今日`、`对话`、`笔记`、`知识网`、`练习`、`网课`、`设置`**。
+   - 笔记支持文件夹原子重命名与安全删除、外部改盘监听和脏草稿保护；知识网呈现“L1 学科 → L2 分支 Tag 与概念 → L3 具体笔记与未创建双链”三级结构，支持 Obsidian 组合查询、矿物墨色组、力导向滑块、生长时间轴与双轨掌握度。
+   - 网课支持本地音视频播放、公开课程字幕抓取及防盗网页分屏听写伴学；练习顶栏内置全学段资料商城，支持免登录公开网页和 PDF 抽题以及任意目标语言翻译，**所有 AI 生成的笔记、闪卡和题目必须先过草稿箱由用户确认后再入正式库**。
+3. **个性化设置、可编辑 `MEMORY.md` 与可扩展工坊**
+   - 设置页顶部提供“自定义知络”四大分区：个性与讲解风格、本地可编辑 `MEMORY.md` 学习画像（支持直接编辑和自然语言“询问或更新”）、图解与事例配图单源控制，以及技能与扩展管理。
+   - 内置 7 款核心插件与自定义技能清单，支持工具三档审批（自动、询问、禁止）、多技能叠加与 6 套导师人设。
+4. **双轨预算、高命中 KV 缓存与本地安全自愈**
+   - 优先引导云端模型与包月套餐，通用支持 Ollama、LM Studio、llama.cpp、vLLM、SGLang 等 OpenAI 兼容本地服务，且未显式选中本地模型时后台严禁私自唤醒本地推理；包月限次/Token 进度条与按量金额上限分轨控制。
+   - 底层采用只追加前缀 KV 缓存架构 v2，减少多轮对话与笔记重排时的冷计算；V6 记忆独立隔离于 `_memories/`；本地两连崩自动进入安全自愈，仅允许用户手动导出脱敏故障包，不做后台静默上传。
 
-## 自动化四层质量门禁与本地 Git 钩子
+## 自动化四层门禁与 Git 钩子
 
-1. **首次克隆激活本地 pre-commit 钩子**（每次提交前自动运行 `scripts/preflight.py --fast`，约 6 秒覆盖静态卫生、双端 SHA-256、ES 语法、OpenAPI/CSS/i18n/Android 契约、隔离 SQLite `PRAGMA quick_check` 与 Harness `eval_suite`）：
+1. **首次克隆激活本地 pre-commit 钩子**（提交前自动运行 `scripts/preflight.py --fast`）：
 
 ```powershell
 git config core.hooksPath .githooks
 ```
 
-2. **开发内循环（极速门禁 `--fast`）与发版前全量四层门禁**（与 `.github/workflows/preflight.yml` CI 执行完全一致的单一命令，自动隔离临时库、绝不触碰端口 `8765`/`8767`）：
+2. **开发内循环（`--fast`）与发版前全量四层门禁**（自动隔离临时库与端口，绝不触碰 `8765`/`8767`）：
 
 ```powershell
-# 极速内循环（Layers 1A / 2 / 3；加 --check-only 可只读核验 mobile/www SHA-256 不修改工作树）
+# 极速快检（Layers 1A / 2 / 3；加 --check-only 可只读核验 mobile/www SHA-256）
 backend\.venv\Scripts\python.exe scripts\preflight.py --fast
 backend\.venv\Scripts\python.exe scripts\preflight.py --fast --check-only
 
-# 全量四层发版门禁（追加 Layer 1B 全量隔离 pytest + Layer 4 桌面/手机双视口无头浏览器冒烟）
+# 完整四层门禁（追加 Layer 1B 全量隔离 pytest 与 Layer 4 桌面/手机双视口 Chromium 冒烟）
 backend\.venv\Scripts\python.exe scripts\preflight.py
 ```
 
-3. **按需运行单个后端测试集**（需隔离临时目录与 `KW_TESTING=1`）：
+3. **按需运行单个后端测试文件**：
 
 ```powershell
 $env:PYTHONPATH = "backend"; $env:KW_TESTING = "1"; $env:NO_PROXY = "127.0.0.1,localhost"

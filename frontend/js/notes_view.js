@@ -1,10 +1,10 @@
 /* Obsidian 兼容笔记库工作台：文件树 / 全文+语义+混合搜索 / 分栏实时 KaTeX 编辑器 / 反链与未链接提及 / AI 草稿箱 */
-import { api, apiUrl, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { api, apiUrl, isDesktopConnected, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { getUiLang } from './i18n.js?v=84';
 import { esc, toast, flashButtonConfirm, openModal, openPopover, renderMobTopbarHTML } from './ui.js?v=84';
 import { renderMarkdown, renderInlineMath, hydrateInteractiveBlocks } from './markdown.js?v=84';
 import { openUnderstandSynthesisModal } from './note_understand.js?v=84';
-import { getLocalSyncedNotes, saveLocalDraftNoteForSync } from './sync_manager.js?v=84';
+import { getLocalSyncedNotes, saveLocalDraftNoteForSync, enqueueLocalNoteOpForSync } from './sync_manager.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { pruneRecentNoteItems } from './shortcuts.js?v=84';
 import { attachNotesPanels } from './notes_panels.js?v=84';
@@ -164,7 +164,7 @@ export class NotesController {
  }
 
  ensureWatchStream() {
-  if (this._watchEs || this.offline || isMobileUnconfigured()) return;
+  if (this._watchEs || this.offline || !isDesktopConnected()) return;
   if (typeof EventSource === 'undefined') return;
   try {
    const es = new EventSource(apiUrl('/api/notes/events'));
@@ -204,9 +204,105 @@ export class NotesController {
 
  hide() {
   this._snapshotCurrentDraft();
-  if (this.offline || isMobileUnconfigured()) {
+  if (this.offline || !isDesktopConnected()) {
    this.closeWatchStream();
   }
+ }
+
+ _isMobileNotesViewport() {
+  return isNativeMobileShell() || (typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860);
+ }
+
+ _enqueueLocalOp(opPayload) {
+  if (isDesktopConnected() || !opPayload) return;
+  try {
+   const kind = String(opPayload.type || opPayload.op || 'write').toLowerCase();
+   if ((kind === 'folder_rename' || kind === 'folder_delete') && opPayload.pathMap && typeof opPayload.pathMap === 'object') {
+    for (const [oldP, newP] of Object.entries(opPayload.pathMap)) {
+     if (oldP && newP && oldP !== newP) {
+      enqueueLocalNoteOpForSync?.({ type: 'rename', old_path: oldP, path: newP });
+     }
+    }
+    return;
+   }
+   const mappedType = kind === 'upsert' ? 'write' : kind;
+   const targetPath = String(opPayload.path || opPayload.newPath || '').trim();
+   const prevPath = String(opPayload.old_path || opPayload.oldPath || '').trim();
+   if (!targetPath && !prevPath) return;
+   Promise.resolve(
+    enqueueLocalNoteOpForSync?.({
+     type: mappedType,
+     path: targetPath,
+     old_path: prevPath,
+     ...(opPayload.content !== undefined ? { content: opPayload.content } : {}),
+    })
+   ).catch(() => {});
+  } catch {}
+ }
+
+ _focusSourceEditorEnd() {
+  requestAnimationFrame(() => {
+   const ta = this.root?.querySelector?.('#noteSourceArea');
+   if (!ta) return;
+   try {
+    ta.focus();
+    const len = ta.value.length;
+    ta.setSelectionRange(len, len);
+   } catch {}
+  });
+ }
+
+ _extractInlineTagsFromMarkdown(md) {
+  const tags = new Set();
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  let inFence = false;
+  let inFm = lines[0]?.trim() === '---';
+  const C_PREPROC = new Set(['define', 'include', 'ifdef', 'ifndef', 'endif', 'pragma', 'undef', 'else', 'elif', 'error', 'line']);
+  for (let i = 0; i < lines.length; i++) {
+   const ln = lines[i];
+   if (inFm) {
+    if (i > 0 && ln.trim() === '---') inFm = false;
+    continue;
+   }
+   if (/^\s*```/.test(ln)) {
+    inFence = !inFence;
+    continue;
+   }
+   if (inFence || /^\s{4,}/.test(ln)) continue;
+   const stripped = ln.replace(/`[^`]*`/g, ' ');
+   const re = /(?:^|[\s(（,，:：])#([\u4e00-\u9fffA-Za-z0-9_\-/]{1,32})/g;
+   let m;
+   while ((m = re.exec(stripped))) {
+    const t = String(m[1] || '').trim();
+    if (!t || /^\d+$/.test(t) || C_PREPROC.has(t.toLowerCase())) continue;
+    tags.add(t);
+   }
+  }
+  return Array.from(tags);
+ }
+
+ _buildLocalVaultIndex(notes) {
+  const tagCounts = new Map();
+  const headings = {};
+  const allHeadings = [];
+  for (const n of notes || []) {
+   if (!n || !n.path || n.archived) continue;
+   const text = String(n.content || n.body || '');
+   const fmTags = this._parseTagsList(n.frontmatter?.tags ?? n.tags ?? []);
+   const inlineTags = this._extractInlineTagsFromMarkdown(text);
+   for (const t of new Set([...fmTags, ...inlineTags])) {
+    tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+   }
+   const hs = this._extractHeadingsFromText(text);
+   headings[n.path] = hs;
+   for (const h of hs) {
+    allHeadings.push({ ...h, path: n.path, title: n.title || n.path.split('/').pop().replace(/\.md$/i, '') });
+   }
+  }
+  const tags = Array.from(tagCounts.entries())
+   .map(([tag, count]) => ({ tag, count }))
+   .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+  return { tags, headings, all_headings: allHeadings, heading_links: [] };
  }
 
  async _refreshGraphTags() {
@@ -404,7 +500,7 @@ export class NotesController {
  }
 
  async _refreshDraftsSilently() {
-  if (this.offline || isMobileUnconfigured()) return;
+  if (this.offline) return;
   try {
    const [drafts, list] = await Promise.all([
     api.get('/api/chat/drafts?status=pending').catch(() => null),
@@ -620,8 +716,13 @@ export class NotesController {
    this.offline = true;
    this.notes = await getLocalSyncedNotes();
    this.drafts = [];
-   this.folders = [];
-   this.vaultIndex = { tags: [], headings: {}, all_headings: [], heading_links: [] };
+   const derivedFolders = new Set();
+   for (const n of this.notes || []) {
+    const parts = String(n?.path || '').split('/').filter(Boolean);
+    if (parts.length > 1) derivedFolders.add(parts.slice(0, -1).join('/'));
+   }
+   this.folders = Array.from(derivedFolders).sort();
+   this.vaultIndex = this._buildLocalVaultIndex(this.notes);
   }
   const firstActive = this.notes.find((n) => !n.archived && n.pinned) || this.notes.find((n) => !n.archived);
   const pick = targetPath || this.currentPath || firstActive?.path || this.notes[0]?.path || '';
@@ -696,11 +797,14 @@ export class NotesController {
    await this.show(hit.path);
   } else if (rawTarget) {
    const { title: newTitle, folder: targetFolder } = resolvedTarget;
+   const initBody = `# ${newTitle || rawTarget}\n\n${rawAnchor ? `## ${rawAnchor}\n\n` : ''}`;
    const created = await api.post('/api/notes/create', {
     title: newTitle || rawTarget,
-    body: `# ${newTitle || rawTarget}\n\n${rawAnchor ? `## ${rawAnchor}\n\n` : ''}`,
+    body: initBody,
+    content: initBody,
     folder: targetFolder,
    });
+   this._enqueueLocalOp({ op: 'upsert', path: created.path, content: created.content || initBody });
    const lang = (getUiLang?.() || 'zh-CN').toLowerCase();
    const createdMsg = lang.startsWith('en')
     ? `Created linked note: ${created.path}`
@@ -709,7 +813,13 @@ export class NotesController {
     : `已自动新建双链笔记：${created.path}`;
    toast(createdMsg, '□');
    this.app?.graph?.queuePendingAchievement?.({ name: newTitle || rawTarget, note_path: created.path, kind: 'note' });
+   if (this._isMobileNotesViewport()) {
+    this.mode = 'source';
+    this.mobileTreeOpen = false;
+    this.mobileLinksOpen = false;
+   }
    await this.show(created.path);
+   if (this._isMobileNotesViewport()) this._focusSourceEditorEnd();
   }
  }
 
@@ -785,7 +895,17 @@ export class NotesController {
   try {
    this.tagQueryResult = await api.get(`/api/notes/by-tag?tag=${encodeURIComponent(clean)}`);
   } catch {
-   this.tagQueryResult = { tag: clean, count: 0, notes: [], subtags: [] };
+   const low = clean.toLowerCase();
+   const matched = (this.notes || []).filter((n) => {
+    if (!n || n.archived) return false;
+    const fmTags = this._parseTagsList(n.frontmatter?.tags ?? n.tags ?? []);
+    const inlineTags = this._extractInlineTagsFromMarkdown(n.content || n.body || '');
+    return [...fmTags, ...inlineTags].some((t) => {
+     const tl = t.toLowerCase();
+     return tl === low || tl.startsWith(`${low}/`);
+    });
+   });
+   this.tagQueryResult = { tag: clean, count: matched.length, notes: matched, subtags: [] };
   }
   this.render();
  }
@@ -989,7 +1109,7 @@ export class NotesController {
   this.root.innerHTML = `
    <div class="vault-layout ${this.backlinksOpen ? 'with-backlinks' : ''}">
     <div class="vault-drawer-backdrop ${(this.mobileTreeOpen || this.mobileLinksOpen) ? 'show' : ''}" id="vaultBackdrop"></div>
-    <aside class="vault-tree ${this.mobileTreeOpen ? 'mobile-open' : ''}" data-edge-fade="y">
+    <aside class="vault-tree ${this.mobileTreeOpen ? 'mobile-open' : ''}">
      <div class="row-between" style="padding:2px 4px 8px;gap:6px;flex-wrap:nowrap">
       <b style="font-size:13.5px;white-space:nowrap;flex:none">笔记</b>
       <div style="display:flex;gap:4px;align-items:center">
@@ -1087,7 +1207,7 @@ export class NotesController {
      })}
      <div class="vault-bar ${note && this._effectiveMode() === 'source' ? 'is-mob-source' : 'hide-on-mobile'}">
       <button type="button" class="btn sm ghost mobile-bar" id="btnMobileVaultTree" title="笔记目录">目录</button>
-      ${this.offline || note?.offline_synced ? `<span class="chip" style="flex:none">已同步</span>` : ''}
+      ${note?.local_only ? `<span class="chip" style="flex:none">本机</span>` : this.offline || note?.offline_synced ? `<span class="chip" style="flex:none">已同步</span>` : ''}
       <span class="mono tiny vault-path-lbl" style="margin-right:auto" title="${esc(note?.path || '')}">
        <span class="hide-on-mobile">${esc(note?.path || (this.notes.length ? `共 ${this.notes.length} 篇笔记` : '暂无笔记'))}</span>
        <span class="mobile-only-inline" style="font-family:var(--font-sans);font-size:13px;font-weight:600;color:var(--ink)">${esc(
@@ -1117,7 +1237,7 @@ export class NotesController {
        <button type="button" class="btn sm hide-on-mobile" id="btnVaultAiMenu" title="AI 深讲、理解自测与逻辑链提炼">
         ${ICONS.sparkles}<span>AI 助学</span>
        </button>
-       <button type="button" class="btn sm primary" id="btnSaveNote" title="保存修改 (Ctrl+S)">${note._hasUnsavedDraft ? '保存 •' : '保存'}</button>
+       <button type="button" class="btn sm ${note._hasUnsavedDraft ? 'primary' : ''}" id="btnSaveNote" title="保存修改 (Ctrl+S)">${note._hasUnsavedDraft ? '保存 •' : '保存'}</button>
        <button type="button" class="icon-btn" id="btnMobileVaultMore" title="更多笔记操作（脉络叠览、反向链接、移动、复制、删除）" aria-label="更多笔记操作">${ICONS.more}</button>
        <div class="hidden" aria-hidden="true">
         <button type="button" id="btnToggleVaultGraph"></button>
@@ -1291,7 +1411,7 @@ export class NotesController {
      }
     </div>
 
-    <aside class="vault-backlinks ${this.mobileLinksOpen ? 'mobile-open' : ''}" data-edge-fade="y">
+    <aside class="vault-backlinks ${this.mobileLinksOpen ? 'mobile-open' : ''}">
      <div class="row-between" style="margin-bottom:8px;gap:6px">
       <div class="seg kw-ob-tabs" id="vaultRightTabSeg">
        <button type="button" data-rtab="outline" class="${this.rightTab === 'outline' ? 'on' : ''}">大纲 (${curHeadings.length})</button>
@@ -1420,6 +1540,19 @@ export class NotesController {
   `;
 
   this.bindEvents();
+  // 打开或切换文档时给主编辑/阅读区补齐平滑滑入动效（同篇原地刷新不闪烁）
+  if (!prevSamePath && note && document.documentElement.dataset.uiMotion !== '0') {
+   const docStage = this.root.querySelector('.vault-main');
+   if (docStage && typeof docStage.animate === 'function') {
+    docStage.animate(
+     [
+      { opacity: 0.01, transform: 'translate3d(0, 10px, 0)' },
+      { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+     ],
+     { duration: 220, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+    );
+   }
+  }
   if (prevTreeScroll > 0) {
    const nextTree = this.root.querySelector('.vault-tree');
    if (nextTree) nextTree.scrollTop = prevTreeScroll;
@@ -1498,15 +1631,34 @@ export class NotesController {
   };
   this.root.querySelector('#btnNotesOpenStore')?.addEventListener('click', openNotesStore);
   this.root.querySelector('#btnNotesTreeOpenStore')?.addEventListener('click', openNotesStore);
+  let vaultBdTimer = 0;
+  const syncMobileDrawers = () => {
+   const anyOpen = Boolean(this.mobileTreeOpen || this.mobileLinksOpen);
+   this.root.querySelector('.vault-tree')?.classList.toggle('mobile-open', Boolean(this.mobileTreeOpen));
+   this.root.querySelector('.vault-backlinks')?.classList.toggle('mobile-open', Boolean(this.mobileLinksOpen));
+   const bd = this.root.querySelector('#vaultBackdrop');
+   if (!bd) return;
+   clearTimeout(vaultBdTimer);
+   if (anyOpen) {
+    bd.classList.remove('is-closing');
+    bd.classList.add('show');
+   } else if (bd.classList.contains('show')) {
+    bd.classList.remove('show');
+    if (document.documentElement.dataset.uiMotion !== '0') {
+     bd.classList.add('is-closing');
+     vaultBdTimer = setTimeout(() => bd.classList.remove('is-closing'), 250);
+    }
+   }
+  };
   this.root.querySelector('#btnMobileVaultTree')?.addEventListener('click', () => {
    this.mobileTreeOpen = true;
    this.mobileLinksOpen = false;
-   this.render();
+   syncMobileDrawers();
   });
   this.root.querySelector('#btnMobNotesDir')?.addEventListener('click', () => {
    this.mobileTreeOpen = true;
    this.mobileLinksOpen = false;
-   this.render();
+   syncMobileDrawers();
   });
   this.root.querySelector('#btnMobNotesNew')?.addEventListener('click', () => {
    this.root.querySelector('#btnNewNote')?.click();
@@ -1555,7 +1707,7 @@ export class NotesController {
      else if (act === 'links') {
       this.mobileLinksOpen = !this.mobileLinksOpen;
       this.mobileTreeOpen = false;
-      this.render();
+      syncMobileDrawers();
      } else if (act === 'kb') this.root.querySelector('#btnNotesOpenKb')?.click();
      else if (act === 'pin') this.togglePinNote(this.currentPath, !curIsPinned);
      else if (act === 'rename') this.openRenameNoteModal();
@@ -1569,14 +1721,19 @@ export class NotesController {
   this.root.querySelector('#btnMobileVaultLinks')?.addEventListener('click', () => {
    this.mobileLinksOpen = true;
    this.mobileTreeOpen = false;
-   this.render();
+   syncMobileDrawers();
   });
   this.root.querySelector('#btnCloseVaultTree')?.addEventListener('click', () => {
    this.mobileTreeOpen = false;
-   this.render();
+   syncMobileDrawers();
   });
   this.root.querySelector('#btnCloseVaultLinks')?.addEventListener('click', () => {
+   const isMob = (window.innerWidth || 1280) <= 860;
    this.mobileLinksOpen = false;
+   if (isMob) {
+    syncMobileDrawers();
+    return;
+   }
    this.backlinksOpen = false;
    this.render();
   });
@@ -1687,7 +1844,7 @@ export class NotesController {
   this.root.querySelector('#vaultBackdrop')?.addEventListener('click', () => {
    this.mobileTreeOpen = false;
    this.mobileLinksOpen = false;
-   this.render();
+   syncMobileDrawers();
   });
 
   this.root.querySelectorAll('[data-path]').forEach((el) => {
@@ -1823,6 +1980,7 @@ export class NotesController {
    this._recentSelfSave = { path: targetPath, sha256: '', until: Date.now() + 2500 };
    try {
     const saved = await api.put('/api/notes/write', { path: targetPath, content });
+    this._enqueueLocalOp({ op: 'upsert', path: saved.path || targetPath, content });
     this._recentSelfSave = { path: saved.path, sha256: saved.sha256 || '', until: Date.now() + 2500 };
     if (saved.sha256) this._lastExternalShaByPath.set(saved.path, saved.sha256);
     this._pendingExternalConflict = null;
@@ -1979,7 +2137,7 @@ export class NotesController {
        window.dispatchEvent(new CustomEvent('kw:notes-changed'));
        window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'note_subject' } }));
        this.render();
-       toast(nextSubj ? `已更新归属学科为「${nextSubj}」` : '已清空归属学科', '✓');
+       toast(nextSubj ? `已更新归属学科为“${nextSubj}”` : '已清空归属学科', '✓');
       } catch (e) {
        toast(e?.message || '更新学科失败', '✕');
        if (saveBtn) saveBtn.disabled = false;
@@ -2307,6 +2465,7 @@ export class NotesController {
 
    const nextContent = `${fmPart}${dagBlock}${bodyPart.trimStart()}`;
    const saved = await api.put('/api/notes/write', { path: this.currentNote.path, content: nextContent });
+   this._enqueueLocalOp({ op: 'upsert', path: saved.path || this.currentNote.path, content: nextContent });
    this.currentNote = saved;
    if (this.mode === 'source') this.mode = (window.innerWidth || 1280) <= 860 ? 'preview' : 'split';
    toast('已为当前笔记生成并嵌入交互式知识逻辑链', '⑂');
@@ -2333,6 +2492,7 @@ export class NotesController {
    if (!name) return;
    try {
     const res = await api.post('/api/notes/folders', { folder: name });
+    this._enqueueLocalOp({ op: 'folder_create', folder: res.folder || name });
     this.folders = res.folders || [];
     this.inlineNewFolderOpen = false;
     this.collapsedFolders.delete(res.folder);
@@ -2400,15 +2560,24 @@ export class NotesController {
    const title = this.root.querySelector('#inlineNoteTitleInp')?.value?.trim();
    if (!title) return;
    const folder = this.inlineNoteTargetFolder === '根目录' ? '' : (this.inlineNoteTargetFolder || '');
+   const initBody = `# ${title}\n\n`;
    const created = await api.post('/api/notes/create', {
     title,
     folder,
-    body: `# ${title}\n\n`,
+    body: initBody,
+    content: initBody,
    });
+   this._enqueueLocalOp({ op: 'upsert', path: created.path, content: created.content || initBody });
    this.inlineNoteTargetFolder = null;
    this.app?.graph?.queuePendingAchievement?.({ name: title, note_path: created.path, kind: 'note' });
+   if (this._isMobileNotesViewport()) {
+    this.mode = 'source';
+    this.mobileTreeOpen = false;
+    this.mobileLinksOpen = false;
+   }
    toast(`已在 ${folder || '根目录'} 新建笔记`, '✓');
    await this.show(created.path);
+   if (this._isMobileNotesViewport()) this._focusSourceEditorEnd();
   };
   this.root.querySelector('#btnConfirmInlineNote')?.addEventListener('click', createNoteInTargetFolder);
   this.root.querySelector('#inlineNoteTitleInp')?.addEventListener('keydown', (e) => {
@@ -2441,6 +2610,7 @@ export class NotesController {
      });
      const movedPath = res.moved?.[0]?.path || this.currentNote.path;
      if (movedPath && movedPath !== this.currentNote.path) {
+      this._enqueueLocalOp({ op: 'rename', oldPath: this.currentNote.path, newPath: movedPath });
       pruneRecentNoteItems({ pathMap: { [this.currentNote.path]: movedPath } });
      }
      window.dispatchEvent(new CustomEvent('kw:notes-changed'));
@@ -2565,27 +2735,42 @@ export class NotesController {
        return;
       }
       try {
+       const initBody = `# ${title}\n\n`;
        const created = await api.post('/api/notes/create', {
         title,
         folder,
-        body: `# ${title}\n\n`,
+        body: initBody,
+        content: initBody,
        });
+       this._enqueueLocalOp({ op: 'upsert', path: created.path, content: created.content || initBody });
+       const isMobNew = this._isMobileNotesViewport();
+       if (isMobNew) {
+        this.mode = 'source';
+        this.mobileTreeOpen = false;
+        this.mobileLinksOpen = false;
+       }
        close();
        this.app?.graph?.queuePendingAchievement?.({ name: title, note_path: created.path, kind: 'note' });
        await this.show(created.path);
+       if (isMobNew) this._focusSourceEditorEnd();
       } catch {
        const cleanName = title.endsWith('.md') ? title : `${title}.md`;
        const localPath = folder ? `${folder.replace(/\/+$/, '')}/${cleanName}` : cleanName;
-       await saveLocalDraftNoteForSync(localPath, `# ${title}\n\n`);
+       const initBody = `# ${title}\n\n`;
+       await saveLocalDraftNoteForSync(localPath, initBody);
+       this._enqueueLocalOp({ op: 'upsert', path: localPath, content: initBody });
        this.mode = 'source';
+       this.mobileTreeOpen = false;
+       this.mobileLinksOpen = false;
        close();
        toast(
-        isNativeMobileShell() || (window.innerWidth || 1280) <= 860
+        this._isMobileNotesViewport()
          ? '已在手机里建好这篇笔记，下次连上电脑会自动同步过去'
          : '已先在本机缓存创建草稿笔记，后台服务恢复后会自动同步保存',
         '✓'
        );
        await this.show(localPath);
+       if (this._isMobileNotesViewport()) this._focusSourceEditorEnd();
       }
      };
     },
@@ -2626,10 +2811,13 @@ export class NotesController {
      data = await api.get(`/api/notes/search?q=${encodeURIComponent(q)}&mode=fts`, { signal: ctrl.signal });
     } catch (err2) {
      if (ctrl.signal.aborted || err2?.name === 'AbortError') return;
-     if (resBox && mySeq === this._vaultSearchSeq) {
-      resBox.innerHTML = `<div class="card" style="padding:8px;margin-bottom:8px"><div class="tiny">检索暂时失败，请稍后重试</div></div>`;
-     }
-     return;
+     const qLow = q.toLowerCase();
+     const localHits = (this.notes || []).filter((n) => {
+      if (!n || n.archived) return false;
+      const hay = `${n.title || ''} ${n.path || ''} ${n.content || n.body || ''} ${(n.tags || []).join(' ')}`.toLowerCase();
+      return hay.includes(qLow);
+     });
+     data = { results: localHits.slice(0, 30) };
     }
    }
    if (mySeq !== this._vaultSearchSeq || !resBox?.isConnected) return;
@@ -2665,7 +2853,7 @@ export class NotesController {
      value: 'new_note',
      icon: ICONS.plus,
      label: '在此新建笔记',
-     sub: `在「${folder}」内创建新 Markdown 笔记`,
+     sub: `在“${folder}”内创建新 Markdown 笔记`,
     },
     {
      value: 'rename',
@@ -2760,6 +2948,7 @@ export class NotesController {
       this._snapshotCurrentDraft();
       const res = await api.post('/api/notes/folders/rename', { old: folder, new: v.value });
       const pathMap = res?.path_map && typeof res.path_map === 'object' ? res.path_map : {};
+      this._enqueueLocalOp({ op: 'folder_rename', oldFolder: folder, newFolder: v.value, pathMap });
       const remapPath = (rawPath) => {
        const p = String(rawPath || '');
        if (!p) return p;
@@ -2788,7 +2977,7 @@ export class NotesController {
       pruneRecentNoteItems({ pathMap });
       window.dispatchEvent(new CustomEvent('kw:notes-changed'));
       close();
-      toast(`已将文件夹重命名为「${v.value}」`, '✓');
+      toast(`已将文件夹重命名为“${v.value}”`, '✓');
       const refreshTagP = this.activeTagFilter
        ? api
           .get(`/api/notes/by-tag?tag=${encodeURIComponent(this.activeTagFilter)}`)
@@ -2853,9 +3042,10 @@ export class NotesController {
       btn.disabled = true;
       try {
        await api.del(`/api/notes/folders?folder=${encodeURIComponent(folder)}&mode=empty_only`);
+       this._enqueueLocalOp({ op: 'folder_delete', folder, mode: 'empty_only' });
        pruneCollapsedAfterDelete();
        close();
-       toast(`已删除空文件夹「${folder}」`, '✓');
+       toast(`已删除空文件夹“${folder}”`, '✓');
        await this.show(this.currentPath || null);
       } catch (err) {
        const notEmptyErr =
@@ -2916,6 +3106,7 @@ export class NotesController {
       this._snapshotCurrentDraft();
       const res = await api.del(`/api/notes/folders?folder=${encodeURIComponent(folder)}&mode=${encodeURIComponent(mode)}`);
       const pathMap = res?.path_map && typeof res.path_map === 'object' ? res.path_map : {};
+      this._enqueueLocalOp({ op: 'folder_delete', folder, mode, pathMap });
       if (mode === 'move_to_root') {
        if (this.currentPath && pathMap[this.currentPath]) {
         this.currentPath = pathMap[this.currentPath];
@@ -2930,8 +3121,8 @@ export class NotesController {
       close();
       toast(
        mode === 'trash'
-        ? `已将文件夹「${folder}」及内部笔记移入回收站`
-        : `已删除文件夹「${folder}」，内部笔记已安全移回根目录`,
+        ? `已将文件夹“${folder}”及内部笔记移入回收站`
+        : `已删除文件夹“${folder}”，内部笔记已安全移回根目录`,
        '✓'
       );
       await this.show(this.currentPath || null);
@@ -2949,3 +3140,112 @@ export class NotesController {
 }
 
 attachNotesPanels(NotesController.prototype);
+
+// 手机独立模式：放开笔记永久删除与重命名直走 api.* 本地写处理器 + enqueueLocalNoteOpForSync
+const _baseConfirmDeleteNoteByPath = NotesController.prototype.confirmDeleteNoteByPath;
+NotesController.prototype.confirmDeleteNoteByPath = function (targetPath, targetTitle = '') {
+ if (isDesktopConnected()) {
+  return _baseConfirmDeleteNoteByPath.call(this, targetPath, targetTitle);
+ }
+ if (!targetPath) return;
+ const label = targetTitle || targetPath;
+ const item = this.notes.find((n) => n.path === targetPath);
+ const isArch = Boolean(item?.archived || (this.currentPath === targetPath && this.currentNote?.frontmatter?.archived));
+ openModal({
+  title: '确认永久删除此笔记？',
+  width: 440,
+  bodyHTML: `
+   <div style="display:grid;gap:10px;line-height:1.6">
+    <div style="font-size:13.5px;color:var(--ink)">
+     将永久删除笔记 <strong>${esc(label)}</strong> 和对应的本地文件，删掉后无法恢复。
+    </div>
+    ${
+     !isArch
+      ? `<div class="tiny" style="padding:8px 10px;border:1px solid var(--line-2);border-radius:8px;background:var(--bg-subtle);color:var(--ink-2)">
+          如果只是暂时不看，可以先选 <strong>归档保留</strong>——从目录收起并保留所有双链，随时能在侧栏底部的 已归档 里一键找回。
+         </div>`
+      : ''
+    }
+   </div>
+  `,
+  footHTML: `
+   <button type="button" class="btn" id="btnCancelDelNote">取消</button>
+   ${!isArch ? `<button type="button" class="btn accent" id="btnArchiveNoteInstead">${ICONS.archive}<span>改为归档保留</span></button>` : ''}
+   <button type="button" class="btn danger" id="btnConfirmDelNote">确认永久删除</button>
+  `,
+  onMount: (mRoot, close) => {
+   mRoot.querySelector('#btnCancelDelNote').onclick = close;
+   const archBtn = mRoot.querySelector('#btnArchiveNoteInstead');
+   if (archBtn) {
+    archBtn.onclick = async () => {
+     close();
+     await this.toggleArchiveNote(targetPath, true);
+    };
+   }
+   mRoot.querySelector('#btnConfirmDelNote').onclick = async () => {
+    try {
+     await api.del(`/api/notes?path=${encodeURIComponent(targetPath)}`);
+     this._enqueueLocalOp({ op: 'delete', path: targetPath });
+     close();
+     toast('已在本机删除笔记，下次同步会自动同步到电脑/云端', '✓', 2400);
+     if (this.currentPath === targetPath) {
+      this.currentPath = '';
+      this.currentNote = null;
+     }
+     pruneRecentNoteItems({ removedPaths: [targetPath] });
+     window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+     await this.show(this.currentPath || null);
+    } catch (err) {
+     toast(err?.message || '删除笔记失败', '✕');
+    }
+   };
+  },
+ });
+};
+
+const _baseOpenRenameNoteModal = NotesController.prototype.openRenameNoteModal;
+NotesController.prototype.openRenameNoteModal = function (pathOverride = null) {
+ if (isDesktopConnected()) {
+  return _baseOpenRenameNoteModal.call(this, pathOverride);
+ }
+ const oldPath = pathOverride || this.currentNote?.path;
+ if (!oldPath) return;
+ const baseName = oldPath.split('/').pop().replace(/\.md$/i, '');
+ const folder = oldPath.includes('/') ? oldPath.slice(0, oldPath.lastIndexOf('/')) : '';
+ openModal({
+  title: '重命名笔记',
+  width: 440,
+  bodyHTML: `
+   <div style="display:grid;gap:10px">
+    <div class="tiny">原路径：<span class="mono">${esc(oldPath)}</span></div>
+    <input class="input" id="renameNoteInp" value="${esc(baseName)}" placeholder="输入新笔记名称…">
+   </div>`,
+  footHTML: `<button type="button" class="btn ghost" id="btnCancelRenameNote">取消</button><button type="button" class="btn primary" id="btnConfirmRenameNote">确认重命名</button>`,
+  onMount: (mRoot, close) => {
+   const inp = mRoot.querySelector('#renameNoteInp');
+   inp?.focus();
+   inp?.select();
+   mRoot.querySelector('#btnCancelRenameNote').onclick = close;
+   mRoot.querySelector('#btnConfirmRenameNote').onclick = async () => {
+    const nextName = (inp?.value || '').trim().replace(/[\\/:*?"<>|]/g, '_');
+    if (!nextName || nextName === baseName) {
+     close();
+     return;
+    }
+    const nextPath = folder ? `${folder}/${nextName}.md` : `${nextName}.md`;
+    try {
+     const res = await api.post('/api/notes/rename', { old: oldPath, new: nextPath });
+     const targetAfter = res?.path || nextPath;
+     this._enqueueLocalOp({ op: 'rename', oldPath, newPath: targetAfter });
+     close();
+     pruneRecentNoteItems({ pathMap: { [oldPath]: targetAfter } });
+     window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+     toast(`已重命名为 ${targetAfter}`, '✓');
+     await this.show(this.currentPath === oldPath ? targetAfter : this.currentPath || targetAfter);
+    } catch (err) {
+     toast(err?.message || '重命名失败', '✕');
+    }
+   };
+  },
+ });
+};

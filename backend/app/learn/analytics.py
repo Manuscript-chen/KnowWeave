@@ -302,8 +302,11 @@ _DISCIPLINE_FAMILY: dict[str, str] = {
     "操作系统": "cs",
     "计算机网络": "cs",
     "数据库系统": "cs",
+    "分布式与后端": "cs",
     "编程语言机理": "cs",
     "数字逻辑电路": "ee",
+    "模拟电路": "ee",
+    "信号处理": "ee",
     "嵌入式系统": "ee",
     "电子": "ee",
     "自动化": "control",
@@ -397,6 +400,33 @@ _STRUCTURAL_ARCHETYPES: tuple[tuple[str, frozenset[str], re.Pattern[str], frozen
         re.compile(r"B\+?\s*树|复合索引|联合索引|哈希表|散列表|前缀树", re.I),
         0.79,
         "同属以多级树状或分段索引压缩海量地址空间的查找深度，兼顾稀疏存储与快速定位，可用“{a}”对照“{b}”",
+    ),
+    (
+        "backpressure_lowpass_smoothing",
+        frozenset({"分布式与后端", "计算机网络", "数据库系统"}),
+        re.compile(r"限流|令牌桶|漏桶|背压|泄洪|削峰|消息队列|(?<![A-Za-z])Kafka(?![A-Za-z])|拥塞控制|滑动窗口", re.I),
+        frozenset({"信号处理", "模拟电路", "嵌入式系统", "物理"}),
+        re.compile(r"低通滤波|抗混叠|滤波|平滑|采样|Sallen-?Key|RC滤波|阻尼|积分器", re.I),
+        0.82,
+        "同属削峰填谷与高频毛刺平滑机制：后端用消息队列与令牌桶吸收突发流量，电路与信号处理用低通滤波滤除高频抖动，可用“{a}”的稳态吞吐直觉对照“{b}”",
+    ),
+    (
+        "tiered_cache_locality_backend",
+        frozenset({"数据库系统", "分布式与后端"}),
+        re.compile(r"(?<![A-Za-z])Redis(?![A-Za-z])|缓存穿透|缓存击穿|缓存雪崩|多级缓存|热点数据|布隆过滤器|Buffer\s*Pool|聚簇索引", re.I),
+        frozenset({"操作系统", "计算机组成原理"}),
+        re.compile(r"(?<![A-Za-z])(?:Cache|TLB)(?![A-Za-z])|快表|虚拟内存|多级页表|局部性|写回|脏位", re.I),
+        0.81,
+        "跨越硬件与后端软件栈的同一套多级缓存思想：用低延迟热层拦截高频访问，并防范冷穿透与写回一致性失衡，可用“{a}”对照“{b}”",
+    ),
+    (
+        "sampling_aliasing_and_windowing",
+        frozenset({"信号处理", "嵌入式系统", "模拟电路"}),
+        re.compile(r"采样定理|奈奎斯特|混叠|抗混叠|(?<![A-Za-z])(?:ADC|FFT|DFT)(?![A-Za-z])|量化误差|采样率|采样频率", re.I),
+        frozenset({"操作系统", "计算机网络", "分布式与后端", "数据库系统"}),
+        re.compile(r"心跳|探活|轮询|时间窗口|指标采集|快照|(?<![A-Za-z])MVCC(?![A-Za-z])|检查点|超时|(?<![A-Za-z])(?:CLOSE_WAIT|TIME_WAIT)(?![A-Za-z])", re.I),
+        0.79,
+        "同属离散观测间隔与系统状态失真的权衡：采样或巡检周期过粗会漏掉瞬态变化导致失真，过密则消耗带宽与算力，可用“{a}”对照“{b}”",
     ),
 )
 
@@ -679,6 +709,43 @@ def cross_insights(limit: int = 4, *, require_known: bool = True) -> list[dict[s
     return out[:limit]
 
 
+_REL_CONCEPT_TOK_RE = re.compile(r"[A-Za-z0-9_]{3,}|[\u4e00-\u9fff]{2,}")
+
+
+def _extract_relevant_excerpt(summary: str | None, concept_name: str) -> str:
+    """按目标概念关键词筛选简介段落，杜绝多话题长笔记首段串台到不相关概念卡。"""
+    raw = str(summary or "").strip()
+    if not raw or raw.startswith(("记录于笔记《", "关联笔记《", "知识标签 #", "层级标签 #")):
+        return ""
+    cname = str(concept_name or "").strip()
+    if not cname:
+        return raw
+    tokens: list[str] = []
+    for tk in _REL_CONCEPT_TOK_RE.findall(cname):
+        tl = tk.casefold()
+        if tl not in tokens:
+            tokens.append(tl)
+        if re.fullmatch(r"[\u4e00-\u9fff]{4,}", tk):
+            for i in range(0, len(tk) - 1, 2):
+                sub = tk[i : i + 2]
+                if len(sub) == 2 and sub not in tokens:
+                    tokens.append(sub)
+    if not tokens:
+        return raw
+
+    parts = [p.strip() for p in re.split(r"[\n。！？!?；;]+", raw) if len(p.strip()) >= 6]
+    best_p = ""
+    best_s = 0
+    c_low = cname.casefold()
+    for p in (parts or [raw]):
+        pl = p.casefold()
+        sc = (10 if len(c_low) >= 2 and c_low in pl else 0) + sum(2 for tk in tokens if tk in pl)
+        if sc > best_s:
+            best_s = sc
+            best_p = p
+    return best_p if best_s >= 2 else ""
+
+
 def vertical_extensions(limit: int = 6) -> list[dict[str, Any]]:
     """纵向延伸切入专题（ZPD 1 跳外沿 · 确定性算法）：
     从用户已掌握/在学概念出发，沿 extend / apply / 出向 prereq 寻找 1 跳下游延伸专题，
@@ -746,15 +813,17 @@ def vertical_extensions(limit: int = 6) -> list[dict[str, Any]]:
             anc_name = _concise_concept_label(anc.get("name") or "")
             tgt_name = _concise_concept_label(tc.get("name") or "")
             rel = str(lk.get("type") or "extend")
-            reason_txt = str(lk.get("reason") or "").strip() or (tc.get("summary") or f"在「{anc_name}」基础上进一步展开")
+            raw_lk_reason = str(lk.get("reason") or "").strip()
+            rel_summary = _extract_relevant_excerpt(tc.get("summary"), tgt_name)
+            reason_txt = raw_lk_reason or rel_summary or f"在“{anc_name}”基础上进一步深入“{tgt_name}”"
             raw_sub = str(tc.get("subject") or "").strip()
             subj = (raw_sub if (raw_sub and not _NON_DISCIPLINE_SUBJ_RE.search(raw_sub) and len(raw_sub) <= 10) else "") or _infer_discipline(tc.get("name") or "", raw_sub) or "延伸专题"
             if anc_engaged:
-                cut_reason = f"承接你已学的「{anc_name}」· {reason_txt[:72]}"
-                entry_p = f"请从我已经学过的「{anc_name}」出发搭桥，带我循序切入「{tgt_name}」，讲清它解决了什么新问题以及两者怎么衔接。"
+                cut_reason = f"承接你已学的“{anc_name}” · {reason_txt[:72]}"
+                entry_p = f"请从我已经学过的“{anc_name}”出发搭桥，带我循序切入“{tgt_name}”，讲清它解决了什么新问题以及两者怎么衔接。"
             else:
-                cut_reason = f"关联前置「{anc_name}」· {reason_txt[:72]}"
-                entry_p = f"请先简短铺垫「{anc_name}」，再带我循序切入「{tgt_name}」，讲清它解决了什么新问题。"
+                cut_reason = f"关联前置“{anc_name}” · {reason_txt[:72]}"
+                entry_p = f"请先简短铺垫“{anc_name}”，再带我循序切入“{tgt_name}”，讲清它解决了什么新问题。"
             item = {
                 "id": f"ext:{tid}",
                 "anchor_id": anc["id"],

@@ -36,7 +36,7 @@ Judgement-call standards for KnowWeave code reviews (`/code-review` Standards ax
 - **Chip-vs-pill semantics**: render static metadata, counters, and non-interactive tags as neutral rectangular chips (avoid `999px` pill capsules or fake `pointer-events: none` buttons); reserve status dots strictly for live connection, execution, or mastery states.
 - **Single-border surfaces**: apply at most one outer `1px` border per block, separating inner regions with `border-top` hairlines or `--bg-subtle` tonal fills.
 - **No-Side-Tab Rule**: indicate active or semantic state with a full `1px` border, subtle `--accent-soft` tint, status dot, or fixed `8px` horizontal dash rather than a thick `border-left: 3px` accent bar.
-- **Mobile Function Ball clearance & tabular counters**: maintain `>= 96px + env(safe-area-inset-bottom)` bottom clearance on every mobile sheet/drawer so the circular Function Ball stays unobstructed, and apply `font-variant-numeric: tabular-nums` to live counters and numbered indices.
+- **Mobile navigation clearance & tabular counters**: keep the unified `48px` mobile topbar with top-left `≡` drawer trigger as the default mobile navigation (`interaction.floating_ball` defaults off, with hidden ball controls strictly `pointer-events: none; visibility: hidden;`), maintain `>= 96px + env(safe-area-inset-bottom)` bottom clearance on mobile sheets/drawers when the optional floating ball is enabled, and apply `font-variant-numeric: tabular-nums` to live counters and numbered indices.
 
 ## 5. Test Hygiene
 

@@ -2,10 +2,11 @@
 name: verify-knowweave
 description: >-
   Drive a live isolated KnowWeave desktop or mobile web instance and FastAPI backend
-  end-to-end with Playwright and HTTP checks to prove UI, API, and vault behavior
-  with screenshots, ARIA snapshots, and side-effect evidence. Use when verifying
-  KnowWeave features, checking ticket acceptance criteria, reproducing visual or
-  runtime bugs, or confirming regressions before finishing work.
+  end-to-end with Playwright, perceptual UI/UX probes (U1-U12), and HTTP checks to prove
+  UI quality, visual ergonomics, API, and vault behavior with screenshots, ARIA snapshots,
+  and side-effect evidence. Use when verifying KnowWeave features, patrolling UI regressions,
+  checking ticket acceptance criteria, reproducing visual or runtime bugs, or confirming
+  regressions before finishing work.
 ---
 
 # Verify KnowWeave
@@ -13,6 +14,8 @@ description: >-
 Drive a real, isolated **KnowWeave** instance (FastAPI backend + zero-build ES Modules web frontend) the way a learner uses it on desktop (`1440x900`) and mobile (`390x844`), and capture surviving proof artifacts.
 
 **Always read the maintained feature map first:** [`features/README.md`](./features/README.md) indexes every mapped user-facing feature (`daily-and-onboarding`, `chat-workbench`, `notes-vault`, `knowledge-graph`, `practice-and-store`, `settings-and-media`), preconditions, and gotchas.
+
+**For any UI, layout, CSS, motion, or visual regression check**, also read [`ui-audit-rubric.md`](./ui-audit-rubric.md) (`U1`–`U12` human-eye observation checklist + screenshot review protocol) and run `kw_verify.py ui-patrol`.
 
 ## Surface & Isolation
 
@@ -106,11 +109,25 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 ```
 
 Supported step actions in `drive`:
-- Navigation & input: `goto`, `reload`, `click`, `fill`, `type`, `press`, `check`, `uncheck`.
+- Navigation & input: `goto`, `reload`, `click`, `hover`, `fill`, `type`, `press`, `check`, `uncheck`.
 - Waiting: `wait_visible`, `wait_hidden`, `wait_text`, `wait_not_text`, `wait_value`, `wait_ms` (prefer state/text/value waits over `wait_ms`).
 - Assertions: `assert_visible`, `assert_hidden`, `assert_text`, `assert_not_text`, `assert_value`, `assert_attr`, `assert_count`.
+- Perceptual UI probes (`U1`–`U12`): `ui_audit` (`view`, optional `checks`, `fail_on: "error"|"warn"|"none"`), `check_tab_jump` (`selector`, `max_shift_px`), `check_multiline`, `check_chevron` (`selector`), plus `--auto-ui-audit` on `drive` to run `U1`–`U12` automatically at the end of a journey.
 - Evidence & side effects: `aria_snapshot`, `screenshot`, `api_check`, `vault_check`.
 - Locator keys: `role` + `name` (preferred when accessible names exist), `label`, `placeholder`, `selector` (stable IDs / `data-*` handles), `text`, plus optional `within` and `nth`.
+
+## Perceptual UI Patrol (Human-Simulating Eyes)
+
+Functional pass (`console_errors == 0`) misses clipped subtabs, wrapped mobile toggles, raw native `<select>`, dual tooltips, static chevrons, multiline blank rows, click-jumping tabs, and visual text walls. Run the built-in dual-viewport patrol on a `--seed-demo` instance whenever UI, CSS, copy, or interaction code changed:
+
+```powershell
+backend\.venv\Scripts\python.exe .agents\skills\verify-knowweave\scripts\kw_verify.py ui-patrol `
+  --run-id $runId --viewport both --lang zh-CN
+```
+
+Completion criterion for UI verification:
+1. `ui-patrol` exits `0` (`error_count == 0`, `runtime_error_count == 0`) and writes `.scratch/verify-knowweave/<run-id>/ui-patrol/ui-patrol-report.json`.
+2. Open the captured desktop and mobile screenshots with `read_file` and audit them against [`ui-audit-rubric.md`](./ui-audit-rubric.md) (`U1`–`U12`), reporting any warnings or visual flaws honestly in the rubric's defect table. Never mark a visual check passed without inspecting the rendered images.
 
 Use `api` for standalone read-only inspection against the running instance:
 
@@ -157,6 +174,8 @@ backend\.venv\Scripts\python.exe .agents\skills\verify-knowweave\scripts\kw_veri
 
 | File | Purpose | Invocation |
 | --- | --- | --- |
-| [`scripts/kw_verify.py`](./scripts/kw_verify.py) | Launch, doctor, Playwright drive, API probe, cleanup, list | `backend\.venv\Scripts\python.exe .agents\skills\verify-knowweave\scripts\kw_verify.py <subcommand> ...` |
+| [`scripts/kw_verify.py`](./scripts/kw_verify.py) | Launch, doctor, Playwright drive, `ui-patrol`, API probe, cleanup, list | `backend\.venv\Scripts\python.exe .agents\skills\verify-knowweave\scripts\kw_verify.py <subcommand> ...` |
+| [`scripts/ui_probes.py`](./scripts/ui_probes.py) | Shared `U1`–`U12` perceptual DOM/geometry/motion/ergonomics probes | Imported by `kw_verify.py` (`ui_audit` / `ui-patrol`) and `scripts/preflight.py` Layer 4 |
+| [`ui-audit-rubric.md`](./ui-audit-rubric.md) | 12-dimension human-eye visual audit checklist & defect report table | Read before visually inspecting patrol screenshots |
 | [`features/README.md`](./features/README.md) | Maintained verification feature map index & contract | Read before choosing recipes; update `features/*.md` when entry points or gotchas change |
 | [`scripts/preflight.py`](../../../scripts/preflight.py) | 4-layer release gate (layer definitions live in [`AGENTS.md`](../../../AGENTS.md)) | `backend\.venv\Scripts\python.exe scripts\preflight.py` (supports `--fast` / `--check-only`) |

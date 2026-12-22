@@ -22,12 +22,12 @@
 ### 2. 全站 7 页双端视觉与直觉设计宪法、渐进披露与聊天栏 13→3 减负
 
 - **全站统一视觉底线**：任何一级页首屏核心内容占比 `>= 75%`；严禁卡片套卡片的双层描边套娃；单屏可见区域至多保留 1 颗实心主色按钮；清除普通学习者界面的开发黑话（如“有界预算”“写前校验”“raw tools”“media:ml_...”）；默认折叠 0 条空学科胶囊墙、就绪态影音环境横幅、笔记只读态 `#Tag` 与 YAML 属性区、笔记目录标签云与资料商城多排筛选条。
-- **统一空间动效与触控规范**：二级子页统一采用水平平滑推入/退出（`transform: translateX(...)`, `240ms var(--ease-out)`），移动弹出面板（逻辑链抽屉 `76dvh`、迷你资料商城、知识网筛选/图例）统一采用贴底全宽 Bottom Sheet（`bottom: 0`, `border-radius: 16px 16px 0 0`, `translateY`, `220ms var(--ease-out)`）；移动端所有可编辑 `<input>/<textarea>/<select>` 强制 `font-size >= 16px` 杜绝自动缩放；非焦点态 `:hover` 统一包入 `@media (hover: hover) and (pointer: fine)` 消除触屏粘滞；监听 `visualViewport` 在软键盘态通过 `.is-kb-open` 自动收起辅助横条；Markdown 表格统一包 `.kw-table-wrap` 横向滚动防中文竖排崩溃；知识网移动端大库默认采用 `force` 布局折叠学科枢纽配安全 `fitCamera` 根治全白，并移除 `#graphDrawer` 外壳 `mask-image`（仅作用于内部滚动体 `.graph-drawer-body`）根治底缘透字。
+- **统一空间动效与触控规范**：二级子页统一采用水平平滑推入/退出（`transform: translateX(...)`, `240ms var(--ease-out)`），移动弹出面板（逻辑链抽屉 `76dvh`、迷你资料商城、知识网筛选/图例）统一采用贴底全宽 Bottom Sheet（`bottom: 0`, `border-radius: 16px 16px 0 0`, `translateY`, `220ms var(--ease-out)`）；移动端所有可编辑 `<input>/<textarea>/<select>` 强制 `font-size >= 16px` 杜绝自动缩放；非焦点态 `:hover` 统一包入 `@media (hover: hover) and (pointer: fine)` 消除触屏粘滞；监听 `visualViewport` 在软键盘态通过 `.is-kb-open` 自动收起辅助横条；Markdown 表格统一包 `.kw-table-wrap` 横向滚动防中文竖排崩溃；知识网移动端大库默认采用 `force` 布局折叠学科枢纽配安全 `fitCamera` 根治全白，并移除 `#graphDrawer` 外壳 `mask-image`（仅作用于内部滚动体 `.graph-drawer-body`）根治底缘透字。（2026-12-22 修订注记：手机端共享侧滑抽屉切页改为同步瞬切消除关闭拖影；桌面端 Toast 改为右上角防遮挡浮层，避开顶部居中搜索与页面核心按钮。）
 - **双端聊天栏 13→3 减负与桌面红线守卫**：双端聊天输入栏统一收敛为 3 组核心控件（左侧圆形 `+` 聚合菜单/抽屉、中间净输入框配按需可撤除的活跃轻胶囊、右侧语音与发送/停止），清除外挂在输入栏上的 3 个冲突图解开关；同时严格保留桌面端浮空微透明渐变 `.composer-dock`、`.messages-scroll` 底部渐隐、`#shaderBg` 位于 `#mainStage` 内的 L 型素雅外框与今日首页分段 `7:5` Bento `9px` 紧致间距。
 
 ### 3. ChatGPT 级设置架构与可对话更新的散文式“我的学习画像” API
 
-- **清爽设置信息架构**：设置首页重构为顶部醒目的“自定义知络”入口卡 + 54px 分组单行列表（图标 + 标题 + 当前生效值摘要 + `›`，点击推入专属子页，彻底收拢原来 5 屏外观大卡，底层工具权限/钩子/诊断隔离进“高级选项”）+ 底部悬浮“搜索设置”胶囊（纯实色微影，0 `backdrop-filter`）。
+- **清爽设置信息架构**：设置首页重构为顶部醒目的“自定义知络”入口卡 + 54px 分组单行列表（图标 + 标题 + 当前生效值摘要 + `›`，点击推入专属子页，彻底收拢原来 5 屏外观大卡，底层工具权限、钩子与诊断隔离进“高级选项”）+ 底部悬浮“搜索设置”胶囊（纯实色微影，0 `backdrop-filter`）。
 - **“自定义知络” 4 大分区**：
   1. **个性与讲解风格**：基础语气 + 绝对等宽对齐的 4 根三档滑杆（`.kw-tri-seg`：语气温度、引导深度、标题和列表、事例图与类比）+ 4000 字全局自定义指令 + 折叠态且仅含真实数据的多行自适应分学科习惯；
   2. **我的学习画像与记忆档案（`MEMORY.md`）**：新增领域模块 `backend/app/learn/profile_summary.py` 与路由 `GET /api/learn/profile-summary`、`PUT /api/learn/profile-summary/markdown`、`POST /api/learn/profile-summary/update`（配套英文错误码 `ERR_LEARN_SUMMARY_INPUT_EMPTY`、`ERR_LEARN_SUMMARY_INPUT_TOO_LONG`）。学习画像升级为真正落盘本机的可编辑 Markdown 档案 **`MEMORY.md`**（“我的记忆档案”）：默认以 5 段自然散文（总览、学习方式与节奏、当前科目与目标、讲解与写作偏好、最近薄弱与关注点）呈现并带指纹缓存、离线确定性拼装与可选润色；支持前端 `[阅读 | 编辑 .md]` 直接手改落盘，用户手改版享有最高优先级、刷新绝不覆盖，并通过动态 `<user_memory_archive>` 块零 KV 缓存开销实时注入 T1 教学对话；严守 `reference_saved_memories` 隐私开关，底部保留“询问或更新”悬浮胶囊在写前自动保存画像快照，将日常口语联动分流为目标变更、习惯增改、记忆增忘或纯问答答复；
@@ -37,7 +37,7 @@
 ### 4. 真事例图提升为固定静态热工具 + 双源本地缓存兜底 + P02 后台一致性修复
 
 - **固定静态热工具不破 KV 缓存**：在 `backend/app/harness/protocol.py` 新增静态规格 `_spec_search_visual_example()`（仅 `query`、`en_query`、`limit`，0 动态 `enum`），将 `search_visual_example` 从冷门目录提升至核心固定热工具集（固定 11 个热工具，每轮 `tools` JSON 逐字节恒定不变），提示词直接引导按需调用，不再绕行 `discover_extra_tools` 两跳发现。
-- **Wikimedia 合规主源 + Bing CN 国内直连兜底**：升级 `visual_examples.py` 为符合 Wikimedia Robot Policy 的联系式 User-Agent；仅当 Wikimedia / Wikipedia 主源返回 0 张可用真图或网络超时不可达时，自动触发 `_fetch_bing_cn_candidates`（`https://cn.bing.com/images/async`）国内直连兜底。双源下载一律强制走 `net_guard.safe_request(allow_lan=False, allow_loopback=False, max_redirects=3, check_airgapped=True)`、仅允许 `https://`、严格限制 `<= 6 MB` 与安全图片魔数/SVG 清零校验，落盘至 `data_dir()/visual_cache/` 并只向前端暴露 `/api/media/visual-cache/{cache_id}`；开启 `airgapped_offline` 时零外联短路回退至互动 `plot`（补齐 `markers` 关键点、滑块实时读数与触屏滑动）或分步白板。
+- **Wikimedia 合规主源 + Bing CN 国内直连兜底**：升级 `visual_examples.py` 为符合 Wikimedia Robot Policy 的联系式 User-Agent；仅当 Wikimedia / Wikipedia 主源返回 0 张可用真图或网络超时不可达时，自动触发 `_fetch_bing_cn_candidates`（`https://cn.bing.com/images/async`）国内直连兜底。双源下载一律强制走 `net_guard.safe_request(allow_lan=False, allow_loopback=False, max_redirects=3, check_airgapped=True)`、仅允许 `https://`、严格限制 `<= 6 MB` 与安全图片魔数/SVG 清零校验，落盘至 `data_dir()/visual_cache/` 并只向前端暴露 `/api/media/visual-cache/{cache_id}`；开启 `airgapped_offline` 时零外联短路回退至互动 `plot`（补齐 `markers` 关键点、滑块实时读数与触屏滑动）或分步白板。（2026-12-22 修订注记：`visual_examples` 补充长查询自动缩词重试，显著提升复合工科/理科学术词条实图命中率。）
 - **P02 四项后端一致性打包修复**：`_manage_skill` 在直调与代理路径均标记 `skills_mutated` 并由 `agent.py` 推送 SSE `{"type": "skills_updated"}`，`GET /api/harness/skills` 默认过滤已归档技能；`vault/parser.py` 升级缩进与引用嵌套围栏识别并过滤 C/C++ 预处理指令标签与 6/8 位十六进制色码；`graph/curator.py` 清洗 AI 推荐标签粘连的 `(学科)` 后缀；`media/lessons.py` 规范化网课笔记学科且 `learn/drafts.py` 批量输出人类可读 `source_label`。
 
 ## 曾考虑方案
@@ -55,5 +55,5 @@
 
 ## 后果与回退护栏
 
-- **移动端体验与双端一致性**：46 张手机体检暴露的 27 项问题全部闭环清零，全站 7 页在桌面宽屏与手机竖屏上拥有统一克制的视觉语言与无阉割全功能导航；习惯旧悬浮球的用户仍可在设置中随时打开 `interaction.floating_ball`。
+- **移动端体验与双端一致性**：46 张手机体检暴露的 27 项问题全部逐一清零，全站 7 页在桌面宽屏与手机竖屏上拥有统一清爽的视觉语言与完整导航；习惯旧悬浮球的用户仍可在设置中随时打开 `interaction.floating_ball`。
 - **可回退与离线韧性**：`GET /api/learn/profile-summary` 内置确定性本地拼装器，离线或无在线模型时立即可用；`POST /api/learn/profile-summary/update` 写前自动保存画像快照可随时回退；真事例图双源均无果或处于纯断网模式时平滑回退至内置可交互 `plot` 与分步白板，绝不报错或编造外部链接。

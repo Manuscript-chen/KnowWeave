@@ -1,9 +1,12 @@
 """Fail-Closed SSRF 防护与纯断网/私密目录隐私策略读取工具。"""
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import ipaddress
 import logging
 import socket
+import sys
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -367,5 +370,109 @@ async def safe_request(
                     req_kwargs.pop(body_key, None)
             continue
         return resp
+
+    raise UnsafeOutboundUrlError("ERR_SSRF_TOO_MANY_REDIRECTS")
+
+
+@asynccontextmanager
+async def safe_stream(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    allow_lan: bool = False,
+    allow_loopback: bool = False,
+    allow_tun_fake_ip: bool = True,
+    max_redirects: int = 5,
+    check_airgapped: bool = True,
+    **kwargs: Any,
+) -> AsyncIterator[httpx.Response]:
+    """带逐跳 Fail-Closed SSRF 校验的异步流式 HTTP 网关（跨源重定向自动剥离认证凭据并关闭中间跳流）。"""
+    airgap_active = bool(check_airgapped and get_privacy_flags()["airgapped"])
+    cur_url = str(url or "").strip()
+    orig_origin = url_origin(cur_url)
+    cur_method = method.upper()
+    req_kwargs = dict(kwargs)
+    req_kwargs["follow_redirects"] = False
+
+    if not hasattr(client, "stream"):
+        resp = await safe_request(
+            client,
+            method,
+            url,
+            allow_lan=allow_lan,
+            allow_loopback=allow_loopback,
+            allow_tun_fake_ip=allow_tun_fake_ip,
+            max_redirects=max_redirects,
+            check_airgapped=check_airgapped,
+            **kwargs,
+        )
+        yield resp
+        return
+
+    for _hop in range(max_redirects + 1):
+        if airgap_active and not (allow_loopback and _is_loopback_url(cur_url)):
+            raise AirgappedBlockedError("ERR_AIRGAPPED_OFFLINE")
+
+        ok, code, params = validate_outbound_url_detail(
+            cur_url,
+            allow_lan=allow_lan,
+            allow_loopback=allow_loopback,
+            resolve_dns=True,
+            allow_tun_fake_ip=allow_tun_fake_ip,
+        )
+        if not ok:
+            raise UnsafeOutboundUrlError(code, params=params)
+
+        stream_cm = client.stream(cur_method, cur_url, **req_kwargs)
+        resp = await stream_cm.__aenter__()
+        is_redirect = False
+        next_loc: str | None = None
+        status_code = 0
+        try:
+            headers = getattr(resp, "headers", None)
+            loc = headers.get("location") if headers is not None and hasattr(headers, "get") else None
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            if status_code in _REDIRECT_CODES and loc:
+                is_redirect = True
+                next_loc = str(loc)
+        except BaseException:
+            await stream_cm.__aexit__(*sys.exc_info())
+            raise
+
+        if is_redirect and next_loc:
+            await stream_cm.__aexit__(None, None, None)
+            next_url = urljoin(cur_url, next_loc)
+            next_origin = _url_origin(next_url)
+            cross_origin = next_origin != _url_origin(cur_url) or next_origin != orig_origin
+            if cross_origin:
+                _strip_redirect_credentials(req_kwargs)
+                jar = getattr(client, "cookies", None)
+                if jar is not None and hasattr(jar, "clear"):
+                    jar.clear()
+                if status_code in (307, 308) and (
+                    cur_method not in ("GET", "HEAD")
+                    or any(req_kwargs.get(bk) is not None for bk in ("json", "content", "data", "files"))
+                ):
+                    raise UnsafeOutboundUrlError(
+                        "ERR_SSRF_REDIRECT_BLOCKED",
+                        params={"reason": f"cross_origin_{status_code}_body_blocked"},
+                    )
+            req_kwargs.pop("params", None)
+            cur_url = next_url
+            if status_code in (301, 302, 303) and cur_method not in ("GET", "HEAD"):
+                cur_method = "GET"
+                for body_key in ("json", "content", "data", "files"):
+                    req_kwargs.pop(body_key, None)
+            continue
+
+        try:
+            yield resp
+        except BaseException:
+            await stream_cm.__aexit__(*sys.exc_info())
+            raise
+        else:
+            await stream_cm.__aexit__(None, None, None)
+        return
 
     raise UnsafeOutboundUrlError("ERR_SSRF_TOO_MANY_REDIRECTS")

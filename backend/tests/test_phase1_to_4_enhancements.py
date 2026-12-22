@@ -355,11 +355,13 @@ def test_updater_stage_package_sha256_and_zipslip(tmp_path):
 
 
 def test_system_about_and_notes_assets_api(client):
+    from app import config
+
     about = client.get("/api/system/about")
     assert about.status_code == 200
     data = about.json()
     assert data["ok"] is True
-    assert data["version"] == "0.4.0"
+    assert data["version"] == config.APP_VERSION
     assert "python_version" in data
 
     # Valid PNG upload + retrieval

@@ -225,12 +225,12 @@ jobs:
           ls -lh
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create Draft GitHub Release
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: "知络 KnowWeave ${{ needs.prepare.outputs.tag }}"
-          draft: true
+          draft: false
           prerelease: ${{ needs.prepare.outputs.prerelease }}
           body_path: ${{ steps.notes.outputs.found == 'true' && 'release-notes.md' || '' }}
           generate_release_notes: ${{ steps.notes.outputs.found != 'true' }}

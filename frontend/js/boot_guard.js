@@ -8,7 +8,7 @@
  * 3. 脱敏故障包（Sanitized Crash Bundle）仅在用户自愿手动触发时于本机回环打包导出 .zip，
  *    自动擦除笔记正文、对话正文、API 密钥令牌、系统用户名/路径与局域网私网 IP，全程零静默遥测上报。
  */
-import { api, apiUrl, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { api, apiUrl, cacheGet, getApiBase, isMobileUnconfigured, isNativeMobileShell, listTrustedLanPeers } from './api.js?v=84';
 import { nativeStorageGet, nativeStorageSet, setActiveDirectModelId } from './mobile_direct_llm.js?v=84';
 import { esc, toast, openModal } from './ui.js?v=84';
 
@@ -725,48 +725,72 @@ export function openRepairModeModal(app) {
             }
           </div>
         </div>
-        <div style="display:grid;gap:8px">
-          <button type="button" class="btn primary" id="btnRepOneClickHeal" style="justify-content:flex-start">
-            ${
+        <div class="kw-modal-action-list">
+          <button type="button" class="btn primary kw-msb-btn" id="btnRepOneClickHeal">
+            <span class="kw-msb-title">${en ? '0. One-Click Safe Self-Heal' : '0. 一键安全自愈'}</span>
+            <span class="kw-msb-sub">${
               en
-                ? '0. One-Click Safe Self-Heal (reset appearance & motion, keep faulty plugins paused, zero data/key loss)'
-                : '0. 一键安全自愈（复位外观与动效、保持异常插件停用，零损笔记与密钥）'
-            }
+                ? 'Reset appearance & motion, keep faulty plugins paused, zero data or key loss'
+                : '复位外观与动效、保持异常插件停用，零损笔记与密钥'
+            }</span>
           </button>
-          <button type="button" class="btn" id="btnRepResetUi" style="justify-content:flex-start">${
-            en
-              ? '1. Reset layout & floating dial positions (notes & chats untouched)'
-              : isMob
-                ? '1. 恢复底部圆环与页面默认位置（不动笔记和聊天）'
-                : '1. 恢复默认窗口与浮盘位置（不会动任何笔记和对话）'
-          }</button>
-          <button type="button" class="btn" id="btnRepDisableRecent" style="justify-content:flex-start">${
-            en
-              ? '2. Pause recent default model & third-party custom plugins (enter Safe Mode)'
-              : '2. 暂停最近默认模型与第三方自定义插件（排查异常卡顿）'
-          }</button>
-          <button type="button" class="btn" id="btnRepBackupPrefs" style="justify-content:flex-start">${
-            en
-              ? '3. Backup & reset local appearance preferences'
-              : '3. 备份并恢复默认界面外观（颜色或主题显示异常时用）'
-          }</button>
-          <button type="button" class="btn" id="btnRepExportDiag" style="justify-content:flex-start">
-            ${
+          <button type="button" class="btn kw-msb-btn" id="btnRepResetUi">
+            <span class="kw-msb-title">${
               en
-                ? '4. Export Sanitized Crash Bundle (.zip) — local only, scrubs notes/chats/keys/paths/LAN IPs'
-                : '4. 手动导出脱敏故障包 (.zip)（纯本地导出、自动清除笔记/对话/密钥/路径/内网 IP）'
-            }
+                ? '1. Reset layout & floating dial positions'
+                : isMob
+                  ? '1. 恢复底部圆环与页面默认位置'
+                  : '1. 恢复默认窗口与浮盘位置'
+            }</span>
+            <span class="kw-msb-sub">${
+              en ? 'Notes & chats stay untouched' : '不动任何笔记和聊天记录'
+            }</span>
           </button>
-          <button type="button" class="btn" id="btnRepToggleSafe" style="justify-content:flex-start">
-            ${
+          <button type="button" class="btn kw-msb-btn" id="btnRepDisableRecent">
+            <span class="kw-msb-title">${
+              en ? '2. Pause recent default model & custom plugins' : '2. 暂停最近默认模型与第三方自定义插件'
+            }</span>
+            <span class="kw-msb-sub">${
+              en ? 'Enter Safe Mode to isolate crashes or freezes' : '切入安全模式排查异常卡顿'
+            }</span>
+          </button>
+          <button type="button" class="btn kw-msb-btn" id="btnRepBackupPrefs">
+            <span class="kw-msb-title">${
+              en ? '3. Backup & reset local appearance preferences' : '3. 备份并恢复默认界面外观'
+            }</span>
+            <span class="kw-msb-sub">${
+              en ? 'Use when theme or colors render abnormally' : '颜色或主题显示异常时使用'
+            }</span>
+          </button>
+          <button type="button" class="btn kw-msb-btn" id="btnRepExportDiag">
+            <span class="kw-msb-title">${
+              en ? '4. Export Sanitized Crash Bundle (.zip)' : '4. 手动导出脱敏故障包 (.zip)'
+            }</span>
+            <span class="kw-msb-sub">${
+              en
+                ? 'Local only — automatically scrubs notes, chats, keys, paths & LAN IPs'
+                : '纯本地导出，自动清除笔记、对话、密钥、路径与内网 IP'
+            }</span>
+          </button>
+          <button type="button" class="btn kw-msb-btn" id="btnRepToggleSafe">
+            <span class="kw-msb-title">${
               en
                 ? st.safeMode
-                  ? '5. Exit Safe Recovery Mode & resume normal startup'
+                  ? '5. Exit Safe Recovery Mode'
                   : '5. Enter Safe Recovery Mode manually'
                 : st.safeMode
-                  ? '5. 退出安全修复模式，恢复正常启动'
-                  : '5. 手动切入安全修复模式排查问题'
-            }
+                  ? '5. 退出安全修复模式'
+                  : '5. 手动切入安全修复模式'
+            }</span>
+            <span class="kw-msb-sub">${
+              en
+                ? st.safeMode
+                  ? 'Resume normal startup & plugins'
+                  : 'Silence shaders & custom plugins for diagnosis'
+                : st.safeMode
+                  ? '恢复正常启动与扩展加载'
+                  : '静置动效与第三方插件排查问题'
+            }</span>
           </button>
         </div>
       </div>
@@ -819,6 +843,60 @@ export function openRepairModeModal(app) {
   });
 }
 
+const PERSIST_BANNER_DISMISS_MS = 7 * 24 * 60 * 60 * 1000;
+
+function _isStorageWarnDismissed() {
+  try {
+    const raw = localStorage.getItem(PERSIST_BANNER_DISMISSED_KEY);
+    if (!raw) return false;
+    const ts = Number(raw);
+    if (Number.isFinite(ts) && ts > 1e11) {
+      return Date.now() - ts < PERSIST_BANNER_DISMISS_MS;
+    }
+  } catch {
+    // ignore storage read error
+  }
+  return false;
+}
+
+function _markStorageWarnDismissed() {
+  try {
+    localStorage.setItem(PERSIST_BANNER_DISMISSED_KEY, String(Date.now()));
+  } catch {
+    // ignore storage write error
+  }
+}
+
+function _countLocalArrayKey(key) {
+  try {
+    const raw = nativeStorageGet(key) || localStorage.getItem(key);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function _hasBackupWorthyLocalData() {
+  try {
+    if (!isMobileUnconfigured() || getApiBase() || listTrustedLanPeers().length > 0) {
+      return true;
+    }
+  } catch {
+    // ignore peer lookup error
+  }
+  const cachedSessions = cacheGet('/api/chat/sessions');
+  const sessionCount = Array.isArray(cachedSessions) ? cachedSessions.length : 0;
+  const total =
+    _countLocalArrayKey('kw_local_notes_v1') +
+    _countLocalArrayKey('kw_study_drafts_v1') +
+    _countLocalArrayKey('kw_local_cards_v1') +
+    _countLocalArrayKey('kw_local_goals_v1') +
+    sessionCount;
+  return total >= 3;
+}
+
 export async function requestPersistentStorageAndWarn(app) {
   if (!navigator?.storage?.persist) return;
   try {
@@ -828,7 +906,7 @@ export async function requestPersistentStorageAndWarn(app) {
       granted = Boolean(await navigator.storage.persist());
     }
     _bootState.storagePersisted = granted;
-    if (!granted && isNativeMobileShell() && !sessionStorage.getItem(PERSIST_BANNER_DISMISSED_KEY)) {
+    if (!granted && isNativeMobileShell() && !_isStorageWarnDismissed() && _hasBackupWorthyLocalData()) {
       mountStorageWarnBanner(app);
     }
   } catch {
@@ -844,25 +922,26 @@ function mountStorageWarnBanner(app) {
   bar.className = 'kw-guard-banner is-warn';
   bar.innerHTML = `
     <div class="kw-gb-main">
-      <b>${en ? 'Offline Storage Notice' : '手机离线缓存提醒'}</b>
+      <b>${en ? 'Offline Cache Notice' : '离线缓存提醒'}</b>
       <span>${
         en
-          ? 'When device storage runs low, the OS may clear browser cache. Sync with PC or export a backup regularly.'
-          : '手机空间快满时，系统可能会清掉离线缓存，记得常连电脑同步或导出一份备份包。'
+          ? 'When device storage runs low, the OS may clear local cache. Export a backup or sync regularly.'
+          : '空间紧张时系统可能清理本地缓存，建议定期导出备份或同步。'
       }</span>
     </div>
     <div class="kw-gb-acts">
-      <button type="button" class="btn sm primary" id="btnSwGoSync">${en ? 'Sync & Backup' : '去同步备份'}</button>
-      <button type="button" class="icon-btn" id="btnSwDismiss" aria-label="${en ? 'Dismiss notice' : '关闭提醒'}" style="min-width:36px;min-height:36px;width:36px;height:36px">×</button>
+      <button type="button" class="btn sm primary" id="btnSwGoSync">${en ? 'Backup' : '去备份'}</button>
+      <button type="button" class="icon-btn" id="btnSwDismiss" aria-label="${en ? 'Dismiss notice' : '关闭提醒'}" style="min-width:32px;min-height:32px;width:32px;height:32px">×</button>
     </div>
   `;
   document.body.prepend(bar);
   bar.querySelector('#btnSwGoSync')?.addEventListener('click', () => {
+    _markStorageWarnDismissed();
     bar.remove();
     app?.switchView?.('studio', 'sync', null, { fast: true });
   });
   bar.querySelector('#btnSwDismiss')?.addEventListener('click', () => {
-    sessionStorage.setItem(PERSIST_BANNER_DISMISSED_KEY, '1');
+    _markStorageWarnDismissed();
     bar.remove();
   });
 }

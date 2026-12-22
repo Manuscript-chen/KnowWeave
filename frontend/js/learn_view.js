@@ -1,9 +1,23 @@
 /* 学习与题库中心：每日规划 / FSRS 3D 镜像翻转卡片 / 习题集导入+AI出题+经典题检索+SymPy判分 / 错题本 / 停车场 */
-import { api, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { api, isDesktopConnected, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
 import { getSyncedBundle, recordLocalCardReviewForSync, recordLocalPlanCompletionForSync } from './sync_manager.js?v=84';
+import {
+ hasDirectModels,
+ completeDirectJsonTurn,
+ loadLocalQuestionSets,
+ upsertLocalQuestionSet,
+ loadLocalWrongBook,
+ saveLocalWrongBook,
+ recordLocalGradeOutcome,
+ loadLocalFlashcards,
+ addLocalFlashcards,
+ upsertLocalNote,
+ parseLocalMarkdownQuestions,
+ gradeLocalRuleQuestion,
+} from './mobile_direct_llm.js?v=84';
 import { getUiLang, t } from './i18n.js?v=84';
 import { ICONS } from './icons.js?v=84';
-import { esc, toast, openModal, openPopover, enhanceSelects, CHEV_SVG, renderMobTopbarHTML } from './ui.js?v=84';
+import { esc, toast, openModal, openPopover, enhanceSelects, animateTabStageSwap, CHEV_SVG, renderMobTopbarHTML } from './ui.js?v=84';
 import {
  renderMarkdown,
  renderInlineMath,
@@ -39,6 +53,84 @@ const NOTE_DRAFT_STYLES = [
   this._translatingQids = new Set();
   this._draftKindFilter = 'all'; // all | note | card | question
   this._selectedDraftIds = new Set();
+  this._boundExternalRefresh = () => this._handleExternalDraftOrLearningEvent();
+  if (typeof window !== 'undefined') {
+   window.addEventListener('kw:drafts-changed', this._boundExternalRefresh);
+   window.addEventListener('kw:draft-status-changed', this._boundExternalRefresh);
+   window.addEventListener('kw:learning-updated', this._boundExternalRefresh);
+  }
+ }
+
+ _handleExternalDraftOrLearningEvent() {
+  if (this._suppressExternalRefresh) return;
+  if (this._extRefreshTimer) clearTimeout(this._extRefreshTimer);
+  this._extRefreshTimer = setTimeout(async () => {
+   this._extRefreshTimer = 0;
+   await this._syncLearnNavBadge();
+   if (this.app?.currentView === 'learn' && this.root?.classList.contains('active')) {
+    // 仅在不在打字编辑草稿时刷新列表，避免打断输入
+    const active = document.activeElement;
+    const isEditingDraft = Boolean(
+     active &&
+      this.root.contains(active) &&
+      active.matches('textarea, input[type="text"], input:not([type])')
+    );
+    if (!isEditingDraft) {
+     await this.show();
+    }
+   }
+  }, 180);
+ }
+
+ async _syncLearnNavBadge() {
+  try {
+   const badge = document.getElementById('navLearnDueBadge');
+   let dueCount = 0;
+   let draftCount = 0;
+   const localDrafts = this._loadLocalDrafts();
+   if (isDesktopConnected()) {
+    const [cardsRes, draftsRes] = await Promise.all([
+     api.get('/api/learn/cards/due?limit=50').catch(() => []),
+     api.get('/api/learn/drafts?status=pending').catch(() => []),
+    ]);
+    dueCount = Array.isArray(cardsRes) ? cardsRes.length : 0;
+    const sIds = new Set((Array.isArray(draftsRes) ? draftsRes : []).map((d) => String(d?.id || '')));
+    draftCount = sIds.size + localDrafts.filter((d) => !sIds.has(String(d?.id || ''))).length;
+   } else {
+    const [cardsRes, draftsRes] = await Promise.all([
+     api.get('/api/learn/cards/due?limit=50').catch(() => []),
+     api.get('/api/learn/drafts?status=pending').catch(() => []),
+    ]);
+    dueCount = Array.isArray(cardsRes) ? cardsRes.length : 0;
+    const sIds = new Set((Array.isArray(draftsRes) ? draftsRes : []).map((d) => String(d?.id || '')));
+    draftCount = sIds.size + localDrafts.filter((d) => !sIds.has(String(d?.id || ''))).length;
+   }
+   const totalBadge = dueCount + draftCount;
+   if (badge) {
+    if (totalBadge > 0) {
+     badge.textContent = totalBadge > 99 ? '99+' : String(totalBadge);
+     badge.classList.remove('hidden');
+    } else {
+     badge.textContent = '';
+     badge.classList.add('hidden');
+    }
+   }
+   const draftsTab = this.root?.querySelector('#learnTabSeg [data-t="drafts"]');
+   if (draftsTab) {
+    let cntEl = draftsTab.querySelector('.kw-utab-cnt');
+    if (draftCount > 0) {
+     if (!cntEl) {
+      cntEl = document.createElement('span');
+      cntEl.className = 'kw-utab-cnt is-accent';
+      draftsTab.appendChild(document.createTextNode(' '));
+      draftsTab.appendChild(cntEl);
+     }
+     cntEl.textContent = String(draftCount);
+    } else if (cntEl) {
+     cntEl.remove();
+    }
+   }
+  } catch {}
  }
 
  _renderConceptUpdatesHTML(updates = []) {
@@ -121,6 +213,8 @@ const NOTE_DRAFT_STYLES = [
    this.offline = false;
    if (mySeq !== this._showSeq) return;
    const localDrafts = this._loadLocalDrafts();
+   const serverDraftIds = new Set((draftsRes || []).map((d) => String(d?.id || '')));
+   const uniqueLocalDrafts = localDrafts.filter((d) => !serverDraftIds.has(String(d?.id || '')));
    this.data = {
     plan,
     cards,
@@ -130,7 +224,7 @@ const NOTE_DRAFT_STYLES = [
     goals,
     recs,
     banks: banksRes?.banks || [],
-    drafts: [...(draftsRes || []), ...localDrafts],
+    drafts: [...(draftsRes || []), ...uniqueLocalDrafts],
     cardIdx: 0,
    };
   } catch {
@@ -138,23 +232,40 @@ const NOTE_DRAFT_STYLES = [
    if (mySeq !== this._showSeq) return;
    const lrn = bundle?.learn || {};
    this.offline = true;
-   this._offlineQuestions = lrn.questions || [];
+   const localSets = loadLocalQuestionSets();
+   const localWrong = loadLocalWrongBook();
+   const localCards = loadLocalFlashcards();
+   const mergedSetsMap = new Map();
+   for (const s of lrn.question_sets || []) if (s?.id) mergedSetsMap.set(String(s.id), s);
+   for (const s of localSets) if (s?.id) mergedSetsMap.set(String(s.id), s);
+   const mergedWrongMap = new Map();
+   for (const w of lrn.wrong_book || []) if (w?.question_id) mergedWrongMap.set(String(w.question_id), w);
+   for (const w of localWrong) if (w?.question_id) mergedWrongMap.set(String(w.question_id), w);
+   const mergedCardsMap = new Map();
+   for (const c of lrn.cards || []) if (c?.id) mergedCardsMap.set(String(c.id), c);
+   for (const c of localCards) if (c?.id) mergedCardsMap.set(String(c.id), c);
+   this._offlineQuestions = [
+    ...localSets.flatMap((s) => (Array.isArray(s.questions) ? s.questions : [])),
+    ...(lrn.questions || []),
+   ];
    this.data = {
     plan: lrn.plan && Array.isArray(lrn.plan.blocks)
      ? lrn.plan
      : { total_minutes: lrn.profile?.daily_minutes || 60, blocks: [], progress: { done: 0, total: 0, ratio: 0 } },
-    cards: lrn.cards || [],
-    wrong: lrn.wrong_book || [],
-    sets: lrn.question_sets || [],
+    cards: [...mergedCardsMap.values()],
+    wrong: [...mergedWrongMap.values()],
+    sets: [...mergedSetsMap.values()],
     parking: lrn.parking || [],
     goals: lrn.goals || [],
     recs: lrn.recommendations || [],
+    banks: [],
     drafts: this._loadLocalDrafts(),
     cardIdx: 0,
    };
   }
   if (mySeq !== this._showSeq || !this.root?.isConnected) return;
   this.render();
+  this._syncLearnNavBadge();
   if (this.tab === 'practice') {
    const sets = this.data?.sets || [];
    const validCur = sets.find((s) => String(s.id) === String(this.activeSetId));
@@ -166,9 +277,11 @@ const NOTE_DRAFT_STYLES = [
   }
  }
 
- render() {
+ render({ tabDir = 0 } = {}) {
   const prevScrollTop = this._lastRenderedLearnTab === this.tab ? this.root.querySelector('.scroll-page')?.scrollTop || 0 : 0;
   this._lastRenderedLearnTab = this.tab;
+  const effectiveDir = tabDir || this._pendingTabDir || 0;
+  this._pendingTabDir = 0;
   const { plan, cards, wrong, sets, parking, goals, recs, drafts = [], cardIdx } = this.data;
   const activeGoals = (goals || []).filter((g) => g && g.active !== false);
   const curCard = cards[cardIdx];
@@ -183,7 +296,7 @@ const NOTE_DRAFT_STYLES = [
    <div class="kw-page-topbar">
     <div class="kw-page-topbar-left" data-edge-fade="x">
      <span class="kw-page-title hide-on-mobile">${esc(t('learn.title'))}</span>
-     <div class="kw-underline-tabs" id="learnTabSeg" role="tablist">
+     <div class="kw-underline-tabs" id="learnTabSeg" data-fluid-key="kw_learn_store_tabs" role="tablist">
       <button type="button" class="kw-utab ${this.tab === 'practice' ? 'on' : ''}" data-t="practice">${esc(t('learn.tab_sets'))} <span class="kw-utab-cnt">${sets.length}</span></button>
       <button type="button" class="kw-utab ${this.tab === 'overview' ? 'on' : ''}" data-t="overview">${esc(t('learn.tab_plan'))} ${dueCardsRemain ? `<span class="kw-utab-cnt">${dueCardsRemain}</span>` : ''}</button>
       <button type="button" class="kw-utab ${this.tab === 'wrong' ? 'on' : ''}" data-t="wrong">${esc(t('learn.tab_wrong'))} ${wrong.length ? `<span class="kw-utab-cnt">${wrong.length}</span>` : ''}</button>
@@ -230,6 +343,10 @@ const NOTE_DRAFT_STYLES = [
   `;
   enhanceSelects(this.root);
   this.bindEvents();
+  if (effectiveDir) {
+   const wrapEl = this.root.querySelector('.kw-learn-wrap');
+   if (wrapEl) animateTabStageSwap(wrapEl, effectiveDir);
+  }
   if (prevScrollTop > 0) {
    const nextScroller = this.root.querySelector('.scroll-page');
    if (nextScroller) nextScroller.scrollTop = prevScrollTop;
@@ -256,8 +373,8 @@ const NOTE_DRAFT_STYLES = [
    <div class="card" style="padding:16px">
     <div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:10px">
      <div>
-      <b style="font-size:15.5px">统一 AI 待审草稿箱 (${drafts.length})</b>
-      <div class="tiny" style="margin-top:3px">所有 AI 生成的笔记、复习闪卡与练习题都先暂存在此；未经你批准不会写入正式笔记库、复习卡表或题库。</div>
+      <b style="font-size:15.5px">待审草稿箱 (${drafts.length})</b>
+      <div class="tiny" style="margin-top:3px">AI 生成内容先暂存于此，确认后入库。</div>
      </div>
      ${
       drafts.length
@@ -278,11 +395,11 @@ const NOTE_DRAFT_STYLES = [
      }
     </div>
     <div class="kw-draft-filter-bar" id="draftKindFilterBar">
-     <button type="button" class="btn sm ${filter === 'all' ? 'primary' : 'ghost'}" data-draft-filter="all">全部 (${drafts.length})</button>
-     <button type="button" class="btn sm ${filter === 'note' ? 'primary' : 'ghost'}" data-draft-filter="note">笔记 (${nNote})</button>
-     <button type="button" class="btn sm ${filter === 'card' ? 'primary' : 'ghost'}" data-draft-filter="card">闪卡 (${nCard})</button>
-     <button type="button" class="btn sm ${filter === 'question' ? 'primary' : 'ghost'}" data-draft-filter="question">题目 (${nQ})</button>
-     ${nPatch > 0 || filter === 'graph_patch' ? `<button type="button" class="btn sm ${filter === 'graph_patch' ? 'primary' : 'ghost'}" data-draft-filter="graph_patch">图谱提案 (${nPatch})</button>` : ''}
+     <button type="button" class="btn sm ${filter === 'all' ? 'on' : 'ghost'}" data-draft-filter="all">全部 (${drafts.length})</button>
+     <button type="button" class="btn sm ${filter === 'note' ? 'on' : 'ghost'}" data-draft-filter="note">笔记 (${nNote})</button>
+     <button type="button" class="btn sm ${filter === 'card' ? 'on' : 'ghost'}" data-draft-filter="card">闪卡 (${nCard})</button>
+     <button type="button" class="btn sm ${filter === 'question' ? 'on' : 'ghost'}" data-draft-filter="question">题目 (${nQ})</button>
+     ${nPatch > 0 || filter === 'graph_patch' ? `<button type="button" class="btn sm ${filter === 'graph_patch' ? 'on' : 'ghost'}" data-draft-filter="graph_patch">图谱提案 (${nPatch})</button>` : ''}
     </div>
     ${
      visible.length
@@ -339,7 +456,7 @@ const NOTE_DRAFT_STYLES = [
                ${srcBtn}
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
-               <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">批准并应用到图谱</button>
+               <button type="button" class="btn sm" data-draft-commit="${esc(idStr)}">批准并应用到图谱</button>
                <button type="button" class="btn sm ghost danger" data-draft-del="${esc(idStr)}">丢弃</button>
               </div>
              </div>
@@ -366,7 +483,7 @@ const NOTE_DRAFT_STYLES = [
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                <input type="checkbox" data-draft-sel="${esc(idStr)}" ${checked ? 'checked' : ''} aria-label="选择此草稿">
                <span class="chip accent">笔记草稿</span>
-               <span class="chip ${isDeep ? 'ok' : ''}" data-draft-style-chip="${esc(idStr)}">${esc(`${curStyleMeta.label} (${rawStyle})`)}</span>
+               <span class="chip ${isDeep ? 'ok' : ''}" data-draft-style-chip="${esc(idStr)}">${esc(curStyleMeta.label)}</span>
                ${Array.isArray(pl.cards) && pl.cards.length ? `<span class="chip">附带 ${pl.cards.length} 张随文闪卡</span>` : ''}
                ${srcBtn}
               </div>
@@ -379,7 +496,7 @@ const NOTE_DRAFT_STYLES = [
                <button type="button" class="btn sm ghost ${isOtherStyle ? 'on' : ''}" data-draft-style-more="${esc(idStr)}" data-cur-style="${esc(rawStyle)}" title="选择康奈尔笔记、原子卡片、问答式等完整体裁"><span>${esc(isOtherStyle ? curStyleMeta.label : '更多体裁')}</span>${CHEV_SVG}</button>
                <button type="button" class="btn sm ghost" data-draft-save="${esc(idStr)}">保存修改</button>
                <button type="button" class="btn sm ghost" data-draft-modal="${esc(idStr)}">知识网关联</button>
-               <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">批准入库</button>
+               <button type="button" class="btn sm" data-draft-commit="${esc(idStr)}">批准入库</button>
                <button type="button" class="btn sm ghost danger" data-draft-del="${esc(idStr)}">丢弃</button>
               </div>
              </div>
@@ -417,7 +534,7 @@ const NOTE_DRAFT_STYLES = [
              </div>
              <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button type="button" class="btn sm ghost" data-draft-save="${esc(idStr)}">保存修改</button>
-              <button type="button" class="btn sm primary" data-draft-commit="${esc(idStr)}">批准入库</button>
+              <button type="button" class="btn sm" data-draft-commit="${esc(idStr)}">批准入库</button>
               <button type="button" class="btn sm ghost danger" data-draft-del="${esc(idStr)}">丢弃</button>
              </div>
             </div>
@@ -532,7 +649,7 @@ const NOTE_DRAFT_STYLES = [
           </div>`
           )
           .join('')
-        : `<div class="tiny" style="line-height:1.55">对话中遇到超纲或暂缓展开的支线概念时，可一键加入此处，避免打断当前主线推导。</div>`
+        : `<div class="tiny" style="line-height:1.5">暂存支线概念，稍后专注攻克。</div>`
       }
      </div>
     </div>
@@ -589,8 +706,7 @@ const NOTE_DRAFT_STYLES = [
 
      <div class="card">
       <div class="row-between" style="margin-bottom:10px">
-       <b>结构化学习建议</b>
-       <span class="tiny">点击条目直接切入对话</span>
+       <b>学习建议</b>
       </div>
       ${
        (recs || []).length
@@ -606,7 +722,7 @@ const NOTE_DRAFT_STYLES = [
            </button>`;
           })
           .join('')
-        : `<div class="tiny">当前前置基础稳固，可继续按左侧今日计划推进主线概念。</div>`
+        : `<div class="tiny">${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '当前前置基础稳固，可继续按上方今日计划推进主线概念。' : '当前前置基础稳固，可继续按左侧今日计划推进主线概念。'}</div>`
       }
      </div>
     </div>
@@ -618,10 +734,10 @@ const NOTE_DRAFT_STYLES = [
   const out = [];
   const push = (t) => {
    let clean = String(t || '').trim();
-   clean = clean.replace(/^(?:学习新概念|温故复习|复习|补短板|专攻|精学|今日主线)[：:\s·-]+/u, '').trim();
-   if (!clean || clean.length < 2 || clean.length > 18) return;
-   if (/^(?:练习|刷题|完成|到期|复习卡|\d+\s*道题)/.test(clean)) return;
-   if (/(?:学习计划|到期卡|\d+\s*道题)/.test(clean)) return;
+   clean = clean.replace(/^(?:学习新概念|温故复习|复习|补短板|专攻|精学|今日主线|重做|复盘|攻克|巩固|学习|串联|请用分步带学梳理|我正在学习)[：:\s·-]+/u, '').trim();
+   if (!clean || clean.length < 2 || clean.length > 20) return;
+   if (/^(?:新对话|练习|刷题|完成|到期|复习卡|重做|复盘|待复习|前置|\d+\s*[道张题项个])/.test(clean)) return;
+   if (/(?:学习计划|到期卡|道错题|张闪卡|\d+\s*道题)/.test(clean)) return;
    if (!out.includes(clean)) out.push(clean);
   };
   (this.data?.plan?.blocks || []).forEach((b) => push(b.concept || b.title));
@@ -631,9 +747,113 @@ const NOTE_DRAFT_STYLES = [
     push(g.subject);
     (g.concepts || []).slice(0, 4).forEach((c) => push(typeof c === 'string' ? c : c?.title || c?.name));
    });
+  (this.app?.chat?.sessions || []).slice(0, 8).forEach((s) => {
+   push(s?.topic);
+   push(s?.title);
+  });
   (this.app?.userTracks || []).forEach((t) => push(t));
-  ['数据结构基础', '二叉树与图遍历', 'STM32 中断与外设', 'SQL 联合查询'].forEach(push);
+  if (!out.length) {
+   const uiLang = getUiLang();
+   const starters = uiLang === 'en'
+    ? ['Ideal Gas Law', 'Calculus & Series', 'Data Structures', 'Circuit Analysis']
+    : uiLang === 'ja'
+    ? ['理想気体の状態方程式', '微積分と級数', 'データ構造とアルゴリズム', '電気回路の基礎']
+    : ['数据结构基础', '二叉树与图遍历', 'STM32 中断与外设', 'SQL 联合查询'];
+   starters.forEach(push);
+  }
   return out.slice(0, 5);
+ }
+
+ _commitLocalDraftItem(d, edits = null) {
+  if (!d) return;
+  const pl = { ...(d.payload || {}), ...(edits?.payload || {}) };
+  if (d.kind === 'question') {
+   const setName = String(pl.set_name || d.source_label || '手机 AI 练习题集').trim();
+   upsertLocalQuestionSet({
+    name: setName,
+    source: d.source_type || 'ai_direct',
+    questions: [
+     {
+      stem: pl.stem || d.title || '',
+      qtype: pl.qtype || (Array.isArray(pl.options) && pl.options.length ? 'choice' : 'short'),
+      options: Array.isArray(pl.options) ? pl.options : [],
+      answer: pl.answer ?? '',
+      explanation: pl.explanation || '',
+      concepts: Array.isArray(pl.concepts) ? pl.concepts : (pl.concept ? [pl.concept] : []),
+      difficulty: pl.difficulty ?? 0.5,
+      source: pl.origin || d.source_type || 'ai_direct',
+     },
+    ],
+   });
+  } else if (d.kind === 'card') {
+   addLocalFlashcards([
+    {
+     kind: 'concept',
+     ref_id: d.source_ref || 'draft',
+     front: pl.front || d.title || '复习卡',
+     back: pl.back || '（待补充）',
+    },
+   ]);
+  } else if (d.kind === 'note') {
+   upsertLocalNote({
+    title: edits?.title || pl.title || d.title || '学习笔记',
+    folder: pl.folder || pl.subject || '',
+    content: pl.body || pl.content || '',
+   });
+   window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+  } else if (d.kind === 'graph_patch' && Array.isArray(pl.ops) && pl.ops.length) {
+   api.post('/api/graph/patches/apply', { ops: pl.ops }).catch(() => {});
+  }
+ }
+
+ async _gradeQuestionLocallyOrAi(q, ans, reasoning = '') {
+  const ruleRes = gradeLocalRuleQuestion(q, ans);
+  let correct = ruleRes.correct;
+  let score = ruleRes.score;
+  let feedback = ruleRes.feedback;
+  let cause = ruleRes.cause;
+  let causeReason = '';
+  const expected = ruleRes.expected || String(q?.answer || '');
+  if (!ruleRes.decided) {
+   if (hasDirectModels()) {
+    try {
+     const { json } = await completeDirectJsonTurn({
+      systemPrompt: '你是耐心严谨的阅卷老师，只输出合法 JSON。',
+      userPrompt: `请根据参考答案评判学生作答，只输出 JSON：{"score":0到1小数,"correct":true或false,"feedback":"1-2句直白反馈","cause":"概念不清|方法不会|计算失误|审题错误|粗心"}\n\n题型：${q?.qtype || 'short'}\n题目：${q?.stem || ''}\n参考答案：${expected}\n学生答案：${ans}${reasoning ? `\n学生思路：${reasoning}` : ''}`,
+      maxTokens: 600,
+     });
+     if (json && typeof json === 'object') {
+      correct = Boolean(json.correct ?? Number(json.score || 0) >= 0.6);
+      score = Number(json.score ?? (correct ? 1 : 0));
+      feedback = String(json.feedback || (correct ? '思路与核心要点正确' : '答案尚有偏差，请对照解析复核'));
+      cause = correct ? '' : String(json.cause || '概念不清');
+      causeReason = correct ? '' : feedback;
+     }
+    } catch {}
+   }
+   if (!feedback) {
+    feedback = expected ? `已记录作答，请对照标准答案（${expected}）与下方解析自检。` : '已记录作答，请对照下方解析自检。';
+   }
+  }
+  recordLocalGradeOutcome({
+   question: q,
+   answer: ans,
+   reasoning,
+   correct,
+   cause,
+   reason: causeReason || feedback,
+   expected,
+  });
+  return {
+   correct,
+   score,
+   expected,
+   feedback,
+   explanation: q?.explanation || '',
+   cause: correct ? '' : cause || '概念不清',
+   cause_reason: causeReason,
+   concept_updates: [],
+  };
  }
 
  _askAiAboutPracticeCode({ language, code, lastResult, questionContext }) {
@@ -653,8 +873,9 @@ const NOTE_DRAFT_STYLES = [
   const banks = this.data?.banks || [];
   const notInstalledCount = banks.filter((b) => !b.installed).length;
   const topics = this._collectSuggestedTopics();
-  const cleanLast = String(this._lastPracticeTopic || '').replace(/^(?:学习新概念|温故复习|复习)[：:\s·-]+/u, '').trim();
-  const defaultTopic = cleanLast || topics[0] || '二叉树与图遍历';
+  const cleanLast = String(this._lastPracticeTopic || '').replace(/^(?:学习新概念|温故复习|复习|重做|复盘)[：:\s·-]+/u, '').trim();
+  const validLast = cleanLast && !/^(?:\d+\s*[道张题]|道错题|重做)/.test(cleanLast) && !/(?:道错题|张闪卡|到期卡)/.test(cleanLast) ? cleanLast : '';
+  const defaultTopic = validLast;
 
   return `
    <div class="kw-learn-workbench">
@@ -712,10 +933,10 @@ const NOTE_DRAFT_STYLES = [
              )
              .join('')}
            </div>
-           <button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;margin-top:8px;justify-content:center">${ICONS.archive}<span>浏览资料商城（35+ 套题库与讲义）→</span></button>
+           <button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;margin-top:8px;justify-content:center">${ICONS.archive}<span>资料商城 →</span></button>
           </details>`
        : `<div class="kw-lside-section">
-           <button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;justify-content:center">${ICONS.archive}<span>浏览资料商城（35+ 套题库与讲义）→</span></button>
+           <button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;justify-content:center">${ICONS.archive}<span>资料商城 →</span></button>
           </div>`
      }
     </aside>
@@ -746,7 +967,7 @@ const NOTE_DRAFT_STYLES = [
 
      <div class="kw-question-arena" id="questionArena">
       <div class="kw-arena-empty">
-       <div class="muted">${sets.length ? '从左侧选择题集，或在上方输入主题由 AI 即时出题' : '点击左侧导入官方题库，或在上方输入主题直接开始练习'}</div>
+       <div class="muted">${sets.length ? (isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '点选上方题集，或在上方输入主题出题' : '选择左侧题集，或在上方输入主题出题') : '导入题库，或在上方输入主题开始练习'}</div>
       </div>
      </div>
     </section>
@@ -759,7 +980,6 @@ const NOTE_DRAFT_STYLES = [
    <div class="card">
     <div class="row-between" style="margin-bottom:12px">
      <b>${esc(t('learn.wrong_title'))}</b>
-     <span class="tiny">${esc(t('learn.wrong_hint'))}</span>
     </div>
     ${
      wrong.length
@@ -800,10 +1020,10 @@ const NOTE_DRAFT_STYLES = [
                 }
                 ${diagReason ? `<div><b>错因诊断：</b>${renderInlineMath(diagReason)}</div>` : ''}
                </div>`
-            : `<div class="tiny" style="margin-top:6px;color:var(--ink-3)">暂无保存的错因说明，点击下方「看看错在哪 + 练一题」可生成针对性剖析。</div>`
+            : ''
           }
           <div class="kw-wrong-card-acts">
-           <button type="button" class="btn sm ghost" data-analyze-w="${w.question_id}">看看错在哪 + 练一题</button>
+           <button type="button" class="btn sm ghost" data-analyze-w="${w.question_id}">错因诊断</button>
            <button type="button" class="btn sm" data-redo-w="${w.question_id}">再做一遍</button>
           </div>
           <div id="wana-${w.question_id}"></div>
@@ -842,21 +1062,30 @@ const NOTE_DRAFT_STYLES = [
     { headerTitle: '练习工具', width: 256 }
    );
   });
-  const goFullStore = (e) => {
-   this.app.switchView?.('store', { fullView: true, tab: 'all', returnView: 'learn' }, e);
+  const goFullStore = (e, { fromSiblingTab = false } = {}) => {
+   if (fromSiblingTab && this.app.store) {
+    this.app.store._pendingTabDir = 1;
+   }
+   this.app.switchView?.('store', { fullView: true, tab: 'all', returnView: 'learn' }, e, fromSiblingTab ? { fast: true } : {});
   };
-  this.root.querySelector('#btnSidebarGoStore')?.addEventListener('click', goFullStore);
+  this.root.querySelector('#btnSidebarGoStore')?.addEventListener('click', (e) => goFullStore(e));
   this.root.querySelector('#btnCardEditGoal')?.addEventListener('click', openGoals);
 
+  const LEARN_TAB_ORDER = ['practice', 'overview', 'wrong', 'drafts', 'store'];
   this.root.querySelector('#learnTabSeg')?.addEventListener('click', (e) => {
    const b = e.target.closest('[data-t]');
    if (!b) return;
-   if (b.dataset.t === 'store') {
-    goFullStore(e);
+   const nextTab = b.dataset.t;
+   if (nextTab === 'store') {
+    goFullStore(e, { fromSiblingTab: true });
     return;
    }
-   this.tab = b.dataset.t;
-   this.render();
+   if (nextTab === this.tab) return;
+   const prevIdx = LEARN_TAB_ORDER.indexOf(this.tab);
+   const nextIdx = LEARN_TAB_ORDER.indexOf(nextTab);
+   const dir = prevIdx >= 0 && nextIdx >= 0 ? (nextIdx > prevIdx ? 1 : -1) : 1;
+   this.tab = nextTab;
+   this.render({ tabDir: dir });
    if (this.tab === 'practice') {
     const sets = this.data?.sets || [];
     const pick = sets.find((s) => String(s.id) === String(this.activeSetId)) || sets.find((s) => Number(s.question_count ?? s.count ?? 0) > 0) || sets[0];
@@ -900,9 +1129,19 @@ const NOTE_DRAFT_STYLES = [
     const titleVal = (titleEl ? titleEl.value : String(target.payload?.title || target.title || '')).trim();
     const folderVal = (folderEl ? folderEl.value : String(target.payload?.folder || '')).trim();
     const bodyVal = bodyEl ? bodyEl.value : String(target.payload?.body || '');
+    const origFolder = String(target.payload?.folder || '').trim();
+    const nextPayload = {
+     ...(target.payload || {}),
+     title: titleVal || target.title || '学习笔记',
+     folder: folderVal,
+     body: bodyVal,
+    };
+    if (folderVal && folderVal !== origFolder) {
+     nextPayload.subject = folderVal;
+    }
     return {
      title: titleVal || target.title || '学习笔记',
-     payload: { ...(target.payload || {}), title: titleVal || target.title || '学习笔记', folder: folderVal, body: bodyVal },
+     payload: nextPayload,
     };
    }
    const qEl = this.root.querySelector(`[data-draft-edit-q="${selId}"]`);
@@ -955,11 +1194,28 @@ const NOTE_DRAFT_STYLES = [
    return Array.from(this._selectedDraftIds || []).filter((id) => visibleIds.has(id));
   };
 
+  this.root.querySelectorAll('[data-draft-preview]').forEach((prevEl) => {
+   hydrateInteractiveBlocks(prevEl, {
+    onOpenNote: (title, anchor) => this.app?.openNoteByTitle?.(title, anchor),
+   });
+  });
+
   this.root.querySelectorAll('[data-draft-edit-body]').forEach((ta) => {
+   let hydTimer = 0;
    ta.oninput = () => {
     const id = ta.dataset.draftEditBody;
     const prev = this.root.querySelector(`[data-draft-preview="${CSS.escape(id)}"]`);
-    if (prev) prev.innerHTML = renderMarkdown(ta.value);
+    if (prev) {
+     prev.innerHTML = renderMarkdown(ta.value);
+     if (hydTimer) clearTimeout(hydTimer);
+     hydTimer = setTimeout(() => {
+      if (prev.isConnected) {
+       hydrateInteractiveBlocks(prev, {
+        onOpenNote: (title, anchor) => this.app?.openNoteByTitle?.(title, anchor),
+       });
+      }
+     }, 220);
+    }
    };
   });
 
@@ -1008,25 +1264,37 @@ const NOTE_DRAFT_STYLES = [
      const anyNote = (this.data.drafts || []).find((x) => x.kind === 'note');
      if (anyNote) lastNoteDraft = { name: anyNote.payload?.title || anyNote.title };
     }
-    await api.post('/api/learn/drafts/commit-all', {}).catch(() => {});
+    if (isDesktopConnected()) {
+     await api.post('/api/learn/drafts/commit-all', {}).catch(() => {});
+    } else {
+     await api.post('/api/learn/drafts/commit-all', {}).catch(() => {});
+    }
     if (lastNoteDraft?.name) {
      this.app?.graph?.queuePendingAchievement?.({ name: lastNoteDraft.name, kind: 'note' });
     }
     const local = this._loadLocalDrafts();
     for (const d of local) {
-     if (d.kind === 'card') {
-      const edits = collectDraftEdits(d.id, d);
+     const edits = collectDraftEdits(d.id, d);
+     if (!isDesktopConnected() || this.offline) {
+      this._commitLocalDraftItem(d, edits);
+     } else if (d.kind === 'card') {
       await api.post('/api/learn/cards', {
        kind: 'concept',
        ref_id: d.source_ref || 'draft',
        front: edits?.payload?.front || d.payload?.front || d.title,
        back: edits?.payload?.back || d.payload?.back || '（待补充）',
       }).catch(() => {});
+     } else {
+      this._commitLocalDraftItem(d, edits);
      }
     }
     this._saveLocalDrafts([]);
     this._selectedDraftIds.clear();
+    this._suppressExternalRefresh = true;
     window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+    window.dispatchEvent(new CustomEvent('kw:draft-status-changed', { detail: { status: 'accepted' } }));
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'learn_draft_commit_all' } }));
+    this._suppressExternalRefresh = false;
     toast('已将全部待审草稿批准写入对应正式库', '✓');
     await this.show();
    } finally {
@@ -1067,8 +1335,11 @@ const NOTE_DRAFT_STYLES = [
     if (localIds.size) {
      const curLocal = this._loadLocalDrafts();
      for (const d of curLocal) {
-      if (localIds.has(d.id) && d.kind === 'card') {
-       const edits = collectDraftEdits(d.id, d);
+      if (!localIds.has(d.id)) continue;
+      const edits = collectDraftEdits(d.id, d);
+      if (!isDesktopConnected() || this.offline || d.kind !== 'card') {
+       this._commitLocalDraftItem(d, edits);
+      } else {
        await api.post('/api/learn/cards', {
         kind: 'concept',
         ref_id: d.source_ref || 'draft',
@@ -1115,11 +1386,45 @@ const NOTE_DRAFT_STYLES = [
    if (triggerBtn) triggerBtn.disabled = true;
    try {
     const target = (this.data.drafts || []).find((x) => String(x.id) === String(id));
-    if (target) {
-     const edits = collectDraftEdits(id, target);
-     if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
+    const edits = target ? collectDraftEdits(id, target) : null;
+    if (target && edits && !String(id).startsWith('ldr_')) {
+     await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
     }
-    const updated = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/restyle`, { style: cleanStyle });
+    let updated = null;
+    const tryDirectRestyle = async () => {
+     if (!hasDirectModels()) {
+      throw new Error('请先在设置中配置一个手机直连模型以切换笔记体裁');
+     }
+     const curBody = String(edits?.payload?.body ?? target?.payload?.body ?? target?.payload?.content ?? '').trim();
+     const curTitle = String(edits?.title ?? target?.payload?.title ?? target?.title ?? '学习笔记').trim();
+     const { json, text } = await completeDirectJsonTurn({
+      systemPrompt: `你是知络 Markdown 笔记排版导师。请将用户提供的学习笔记改写为「${styleLbl}」（${styleMeta?.sub || ''}）体裁，保留全部核心概念、公式与 [[双链]]，结构清晰易读。严格返回 JSON：{"title":"笔记标题","body":"改写后的完整 Markdown 正文"}。`,
+      userPrompt: `原笔记标题：${curTitle}\n\n原笔记正文：\n${curBody.slice(0, 5000)}\n\n请按「${styleLbl}」重新组织并返回严格 JSON。`,
+      maxTokens: 3200,
+     });
+     const nextBody = String(json?.body || text || curBody).trim();
+     const nextTitle = String(json?.title || curTitle).trim() || curTitle;
+     const nextPayload = { ...(target?.payload || {}), ...(edits?.payload || {}), title: nextTitle, body: nextBody, style: cleanStyle };
+     const nextDraft = { ...(target || { id }), title: nextTitle, payload: nextPayload };
+     if (String(id).startsWith('ldr_')) {
+      const nextLocal = this._loadLocalDrafts().map((x) => (String(x.id) === String(id) ? nextDraft : x));
+      this._saveLocalDrafts(nextLocal);
+     } else {
+      await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, { title: nextTitle, payload: nextPayload }).catch(() => {});
+     }
+     return nextDraft;
+    };
+
+    if (!isDesktopConnected() || String(id).startsWith('ldr_')) {
+     updated = await tryDirectRestyle();
+    } else {
+     try {
+      updated = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/restyle`, { style: cleanStyle });
+     } catch (e) {
+      if (hasDirectModels()) updated = await tryDirectRestyle();
+      else throw e;
+     }
+    }
     const idx = (this.data.drafts || []).findIndex((x) => String(x.id) === String(id));
     if (idx >= 0 && updated) this.data.drafts[idx] = updated;
     toast(`已切换为 ${styleLbl} 体裁`, '✓');
@@ -1159,8 +1464,10 @@ const NOTE_DRAFT_STYLES = [
     const edits = collectDraftEdits(id, target);
     if (!edits) return;
     if (String(id).startsWith('ldr_')) {
-     const nextLocal = this._loadLocalDrafts().map((x) => (x.id === id ? { ...x, ...edits } : x));
+     const nextLocal = this._loadLocalDrafts().map((x) => (x.id === id ? { ...x, ...edits, payload: { ...(x.payload || {}), ...(edits.payload || {}) } } : x));
      this._saveLocalDrafts(nextLocal);
+     const idx = (this.data.drafts || []).findIndex((x) => String(x.id) === String(id));
+     if (idx >= 0) this.data.drafts[idx] = { ...target, ...edits, payload: { ...(target.payload || {}), ...(edits.payload || {}) } };
     } else {
      const res = await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits);
      const idx = (this.data.drafts || []).findIndex((x) => String(x.id) === String(id));
@@ -1199,7 +1506,9 @@ const NOTE_DRAFT_STYLES = [
      if (String(id).startsWith('ldr_')) {
       const rest = this._loadLocalDrafts().filter((x) => x.id !== id);
       this._saveLocalDrafts(rest);
-      if (!this.offline && target.kind === 'card') {
+      if (!isDesktopConnected() || this.offline || target.kind !== 'card') {
+       this._commitLocalDraftItem(target, edits);
+      } else {
        await api.post('/api/learn/cards', {
         kind: 'concept',
         ref_id: target.source_ref || 'draft',
@@ -1209,7 +1518,14 @@ const NOTE_DRAFT_STYLES = [
       }
      } else {
       if (edits) await api.put(`/api/learn/drafts/${encodeURIComponent(id)}`, edits).catch(() => {});
-      const committed = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/commit`, {});
+      const commitBody = {};
+      if (target.kind === 'note') {
+       const finalFolder = String(edits?.payload?.folder ?? target.payload?.folder ?? '').trim();
+       const finalSubject = String(edits?.payload?.subject ?? target.payload?.subject ?? '').trim();
+       if (finalFolder) commitBody.folder = finalFolder;
+       if (finalSubject) commitBody.subject = finalSubject;
+      }
+      const committed = await api.post(`/api/learn/drafts/${encodeURIComponent(id)}/commit`, commitBody);
       const notePath = committed?.result?.path || committed?.result?.note || committed?.path || committed?.note || '';
       window.dispatchEvent(new CustomEvent('kw:draft-status-changed', {
        detail: { id, status: 'accepted', notePath, title: edits?.title || target.payload?.title || target.title || '' },
@@ -1340,21 +1656,29 @@ const NOTE_DRAFT_STYLES = [
     if (!card) return;
     const rating = Number(btn.dataset.rate);
     let r;
-    if (isMobileUnconfigured()) {
-     r = await recordLocalCardReviewForSync(card.id, rating);
-    } else {
-     try {
-      r = await api.post(`/api/learn/cards/${card.id}/review`, { rating });
-     } catch (revErr) {
-      if (revErr?.isOffline) r = await recordLocalCardReviewForSync(card.id, rating);
-      else throw revErr;
+    try {
+     r = await api.post(`/api/learn/cards/${encodeURIComponent(card.id)}/review`, { rating });
+     if (!isDesktopConnected()) {
+      recordLocalCardReviewForSync(card.id, rating).catch(() => {});
+     }
+    } catch (revErr) {
+     if (!isDesktopConnected() || revErr?.isOffline) {
+      r = await recordLocalCardReviewForSync(card.id, rating);
+     } else {
+      throw revErr;
      }
     }
     if (rating === 1) {
      this.data.cards.push({ ...card, _requeued: true });
      toast('没想起来没关系，已排到本轮末尾再考一次', '↻', 2400);
     } else {
-     toast(r?.offline_queued ? '复习进度已暂存本机，下次同步自动更新到电脑' : `复习进度已更新 · 下次复习 ${(r?.due || '').slice(0, 10)}`, '✓');
+     const dueStr = String(r?.due || '').slice(0, 10);
+     toast(
+      dueStr
+       ? `复习进度已更新 · 下次复习 ${dueStr}`
+       : '复习进度已暂存本机，下次同步自动更新到电脑',
+      '✓'
+     );
     }
     this.data.cardIdx++;
     window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
@@ -1399,13 +1723,49 @@ const NOTE_DRAFT_STYLES = [
    btn.disabled = true;
    toast('正在根据在学主题提炼复习闪卡草稿…', '◎');
    try {
+    if (isMobileUnconfigured()) {
+     if (!hasDirectModels()) {
+      toast('请先去设置配置一个手机直连模型，即可直接生成复习闪卡', '△', 2600);
+      return;
+     }
+     const topics = this._collectSuggestedTopics().slice(0, 4).join('、') || '核心基础概念';
+     const { json } = await completeDirectJsonTurn({
+      systemPrompt: '你是擅长主动回忆记忆卡设计的导师，只输出严格 JSON。',
+      userPrompt: `请围绕当前在学主题（${topics}）提炼 4 张高价值复习闪卡（正反面清晰，公式用 LaTeX $...$），只输出 JSON：{"cards":[{"front":"具体提问或概念辨析","back":"简明核心答案与边界要点"}]}`,
+      maxTokens: 1600,
+     });
+     const cards = Array.isArray(json?.cards) ? json.cards : [];
+     if (!cards.length) throw new Error('模型未返回有效闪卡 JSON，请重试');
+     const existing = this._loadLocalDrafts();
+     const nowIso = new Date().toISOString();
+     for (let i = 0; i < cards.length; i++) {
+      const c = cards[i];
+      if (!c?.front) continue;
+      existing.unshift({
+       id: `ldr_card_${Date.now().toString(36)}_${i}`,
+       kind: 'card',
+       status: 'pending',
+       title: String(c.front).slice(0, 60),
+       source_type: 'ai_review',
+       source_label: '手机直连 AI 闪卡',
+       created: nowIso,
+       payload: { front: String(c.front).trim(), back: String(c.back || '').trim() },
+      });
+     }
+     this._saveLocalDrafts(existing);
+     window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
+     await this.show();
+     toast(`已将 ${cards.length} 张 AI 复习闪卡暂存至草稿箱，审阅确认后入库`, '□', 3600);
+     return;
+    }
     const res = await api.post('/api/learn/ai-arrange', { kind: 'review' });
     await this.show();
     const cnt = res?.drafts_created ?? res?.drafts?.length ?? 0;
     toast(`已将 ${cnt} 张 AI 复习闪卡暂存至草稿箱，审阅确认后正式入库`, '□', 3800);
    } catch (err) {
     toast(err?.message || '生成失败', '✕');
-    btn.disabled = false;
+   } finally {
+    if (btn.isConnected) btn.disabled = false;
    }
   });
   this.root.querySelectorAll('[data-done-pk]').forEach((btn) => {
@@ -1457,15 +1817,39 @@ const NOTE_DRAFT_STYLES = [
     return;
    }
    this._lastPracticeTopic = concept;
-   const n = Number(this.root.querySelector('#practiceTopicCount')?.value || 3);
+   const n = Number(this.root.querySelector('#practiceTopicCount')?.value || 4);
    const btn = e.currentTarget;
    btn.disabled = true;
-   toast(`正在围绕 ${concept} 生成 ${n} 道练习题草稿…`, '◎');
+   toast(`正在围绕 ${concept} 生成 ${n} 道练习题…`, '◎');
    try {
+    if (isMobileUnconfigured()) {
+     if (!hasDirectModels()) {
+      toast('请先去设置配好一个手机直连模型，即可直接在手机上 AI 出题', '△', 2800);
+      return;
+     }
+     const { json } = await completeDirectJsonTurn({
+      systemPrompt: '你是严谨的学科命题老师，只输出合法 JSON，不带多余说明文字。',
+      userPrompt: `请围绕概念“${concept}”出 ${n} 道高质量练习题，题干与解析像老师课堂口述一样清晰自然，公式用 LaTeX $...$，选择题干扰项对应真实易混误区。只输出 JSON：{"questions":[{"stem":"题干","qtype":"choice|judge|blank|numeric|short","options":["A. 选项1","B. 选项2","C. 选项3","D. 选项4"],"answer":"选择题用单个大写字母如 A；判断题用 正确 或 错误；其余填准确标准答案","explanation":"清晰解析","difficulty":0.5,"concept":"${concept}"}]}`,
+      maxTokens: 2800,
+     });
+     const qs = Array.isArray(json?.questions) ? json.questions.filter((x) => x && (x.stem || x.question)) : [];
+     if (!qs.length) throw new Error('模型未返回有效题目 JSON，请重试');
+     const createdSet = upsertLocalQuestionSet({
+      name: `${concept} · AI 练习`,
+      source: 'ai_generate',
+      questions: qs,
+     });
+     this.activeSetId = createdSet.id;
+     await this.show({ tab: 'practice', setId: createdSet.id });
+     toast(`已生成 ${qs.length} 道练习题，直接开始作答吧`, '✓', 3000);
+     return;
+    }
     const res = await api.post('/api/learn/generate', { concept, n });
     const stagedCnt = res?.drafts_created ?? res?.drafts?.length ?? 0;
     await this.show();
     toast(`已将 ${stagedCnt || n} 道 AI 练习题暂存至草稿箱，请先审阅确认入库`, '□', 4000);
+   } catch (err) {
+    toast(err?.message || 'AI 出题失败，请检查模型配置后重试', '✕', 3200);
    } finally {
     btn.disabled = false;
    }
@@ -1483,12 +1867,36 @@ const NOTE_DRAFT_STYLES = [
    const n = Number(this.root.querySelector('#practiceTopicCount')?.value || 4);
    const btn = e.currentTarget;
    btn.disabled = true;
-   toast(`正在检索整理 ${concept} 经典考题至草稿箱…`, '◎');
+   toast(`正在整理 ${concept} 经典考题…`, '◎');
    try {
+    if (isMobileUnconfigured()) {
+     if (!hasDirectModels()) {
+      toast('请先去设置配好一个手机直连模型，即可在手机上整理经典考题', '△', 2800);
+      return;
+     }
+     const { json } = await completeDirectJsonTurn({
+      systemPrompt: '你是熟悉经典教材与考试真题的导师，只输出合法 JSON，不确定出处写“经典教材/真题改编”绝不编造年份。',
+      userPrompt: `请整理 ${n} 道与“${concept}”高度相关的经典考题或教材例题（公式用 LaTeX $...$），只输出 JSON：{"questions":[{"stem":"题干","qtype":"choice|judge|blank|numeric|short|proof","options":["A. ...","B. ...","C. ...","D. ..."],"answer":"答案","explanation":"解析","origin":"出处说明","difficulty":0.6,"concept":"${concept}"}]}`,
+      maxTokens: 2800,
+     });
+     const qs = Array.isArray(json?.questions) ? json.questions.filter((x) => x && (x.stem || x.question)) : [];
+     if (!qs.length) throw new Error('模型未返回有效经典题 JSON，请重试');
+     const createdSet = upsertLocalQuestionSet({
+      name: `${concept} · 经典考题`,
+      source: 'classic_recall',
+      questions: qs,
+     });
+     this.activeSetId = createdSet.id;
+     await this.show({ tab: 'practice', setId: createdSet.id });
+     toast(`已整理 ${qs.length} 道经典考题，可直接作答`, '✓', 3000);
+     return;
+    }
     const res = await api.post('/api/learn/search-classic', { concept, n });
     const stagedCnt = res?.drafts_created ?? res?.drafts?.length ?? 0;
     await this.show();
     toast(`已将 ${stagedCnt} 道经典考题暂存至草稿箱，请先审阅确认入库`, '□', 4000);
+   } catch (err) {
+    toast(err?.message || '检索经典题失败，请重试', '✕', 3200);
    } finally {
     btn.disabled = false;
    }
@@ -1505,10 +1913,25 @@ const NOTE_DRAFT_STYLES = [
     footHTML: `<button type="button" class="btn primary" id="confirmImpQ">导入题库 →</button>`,
     onMount: (mRoot, close) => {
      mRoot.querySelector('#confirmImpQ').onclick = async () => {
-      const set = await api.post('/api/learn/sets', { name: mRoot.querySelector('#impSetName').value.trim() });
+      const setName = mRoot.querySelector('#impSetName').value.trim() || '自定义导入题集';
+      const rawText = mRoot.querySelector('#impMdText').value;
+      if (isMobileUnconfigured()) {
+       const parsed = parseLocalMarkdownQuestions(rawText);
+       if (!parsed.length) {
+        toast('未识别到有效题目，请按 ## 1. 题干 / 答案: / 解析: 格式粘贴', '△', 2600);
+        return;
+       }
+       const createdSet = upsertLocalQuestionSet({ name: setName, source: 'markdown_import', questions: parsed });
+       this.activeSetId = createdSet.id;
+       close();
+       toast(`已在本机导入 ${parsed.length} 道题`, '✓');
+       await this.show({ tab: 'practice', setId: createdSet.id });
+       return;
+      }
+      const set = await api.post('/api/learn/sets', { name: setName });
       const r = await api.post('/api/learn/questions/import', {
        set_id: set.id,
-       text: mRoot.querySelector('#impMdText').value,
+       text: rawText,
        fmt: 'markdown',
       });
       close();
@@ -1525,7 +1948,43 @@ const NOTE_DRAFT_STYLES = [
     const qid = btn.dataset.analyzeW;
     const box = this.root.querySelector(`#wana-${qid}`);
     box.innerHTML = `<div class="tiny" style="margin-top:8px">正在分析错因并生成同考点变式题…</div>`;
-    const ana = await api.post(`/api/learn/wrong/${qid}/analyze`, {});
+    let ana;
+    const runDirectWrongAnalyze = async () => {
+     if (!hasDirectModels()) {
+      box.innerHTML = `<div class="tiny" style="margin-top:8px;color:var(--warn)">请先配置手机直连模型后再进行 AI 错因诊断。</div>`;
+      return null;
+     }
+     const wItem = (this.data.wrong || []).find((x) => String(x.question_id) === String(qid));
+     const qObj = wItem?.question || {};
+     const { json } = await completeDirectJsonTurn({
+      systemPrompt: '你是面对面讲错题的老师，只输出严格 JSON。',
+      userPrompt: `请剖析下面这道错题并出 1 道同考点变式题，只输出 JSON：{"cause":"概念不清|方法不会|计算失误|审题错误|粗心","analysis":"直说错在哪一步及迷思原因","approach":"下次如何一步步下手","variant":{"stem":"同考点变式题","answer":"答案","explanation":"解析"}}\n\n题目：${qObj.stem || wItem?.stem || ''}\n${(qObj.options || []).length ? `选项：${qObj.options.join(' | ')}\n` : ''}参考答案：${qObj.answer || wItem?.expected_text || ''}\n学生上次作答：${wItem?.last_given_text || ''}`,
+      maxTokens: 1400,
+     });
+     const out = json || { cause: wItem?.cause || '概念不清', analysis: '请对照标准解析逐步核对。' };
+     const wb = loadLocalWrongBook();
+     const wi = wb.findIndex((x) => String(x.question_id) === String(qid));
+     if (wi >= 0) {
+      wb[wi] = { ...wb[wi], cause: out.cause || wb[wi].cause, reason: out.analysis || wb[wi].reason, analysis: out };
+      saveLocalWrongBook(wb);
+     }
+     return out;
+    };
+    if (!isDesktopConnected()) {
+     ana = await runDirectWrongAnalyze();
+     if (!ana) return;
+    } else {
+     try {
+      ana = await api.post(`/api/learn/wrong/${qid}/analyze`, {});
+     } catch (e) {
+      if (hasDirectModels()) {
+       ana = await runDirectWrongAnalyze();
+       if (!ana) return;
+      } else {
+       throw e;
+      }
+     }
+    }
     const variantStr = ana.variant
      ? typeof ana.variant === 'string'
       ? ana.variant
@@ -1634,7 +2093,10 @@ const NOTE_DRAFT_STYLES = [
         toast('请先填写答案或选择选项', '△');
         return;
        }
-       const res = await api.post('/api/learn/grade', { question_id: qid, answer: ans, reasoning: thought });
+       const submitBtn = mRoot.querySelector('#btnSubmitRedo');
+       const res = !isDesktopConnected()
+        ? await this._gradeQuestionLocallyOrAi({ ...q, id: qid, stem: rawRedoStem }, ans, thought)
+        : await api.post('/api/learn/grade', { question_id: qid, answer: ans, reasoning: thought });
        const fb = mRoot.querySelector('#redoFbBox');
        fb.className = `qa-answer-box ${res.correct ? 'is-ok' : 'is-warn'}`;
        fb.innerHTML =
@@ -1650,6 +2112,13 @@ const NOTE_DRAFT_STYLES = [
          wrongCause: res.correct ? '' : res.cause || '',
          wrongReason: res.correct ? '' : res.cause_reason || res.reason || '',
         }) + this._renderConceptUpdatesHTML(res.concept_updates);
+       hydrateInteractiveBlocks(fb, {
+        onOpenNote: (title, anchor) => this.app?.openNoteByTitle?.(title, anchor),
+       });
+       if (submitBtn) submitBtn.textContent = '已提交 · 再做一次';
+       requestAnimationFrame(() => {
+        fb.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+       });
        window.dispatchEvent(new CustomEvent('kw:daily-dirty'));
        window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'learn_redo' } }));
        toast(res.correct ? '回答正确，连对进度 +1' : `仍需巩固（${res.cause || '再检查一下'}）`, res.correct ? '✓' : '△');
@@ -1706,7 +2175,9 @@ const NOTE_DRAFT_STYLES = [
   const trBtnLabel = trTarget === 'en' ? t('btn.translate_en') : trTarget === 'ja' ? t('btn.translate_ja') : t('btn.translate_zh');
   const setMeta = data.meta && typeof data.meta === 'object' ? data.meta : {};
   const setLic = setMeta.license || (allQs[0]?.source?.match(/CC BY[^）)]*|MIT/i)?.[0] || '');
-  const setAttr = setMeta.attribution || allQs[0]?.source || '';
+  const INTERNAL_SRC_CODES = new Set(['ai_generate', 'ai_direct', 'classic_recall', 'markdown_import', 'custom']);
+  const rawQSrc = String(allQs[0]?.source || '').trim();
+  const setAttr = setMeta.attribution || (rawQSrc && !INTERNAL_SRC_CODES.has(rawQSrc) ? rawQSrc : '');
   const translatableQs = qs.filter((q) => this._needsTranslation(q.stem || '', trTarget));
   const hasTranslatableInSet = translatableQs.length > 0;
   const allVisibleTranslated =
@@ -2001,7 +2472,9 @@ const NOTE_DRAFT_STYLES = [
     toast('请先填写答案或选择选项后再提交判分', '△');
     return;
    }
-   const res = await api.post('/api/learn/grade', { question_id: qid, answer: ans, reasoning });
+   const res = isMobileUnconfigured() || String(qid).startsWith('lq_')
+    ? await this._gradeQuestionLocallyOrAi(q, ans, reasoning)
+    : await api.post('/api/learn/grade', { question_id: qid, answer: ans, reasoning });
    if (isChoice) {
     const expLetter = String(res.expected || q.answer || '').trim().toUpperCase();
     arena.querySelectorAll(`[data-pick-q="${qid}"]`).forEach((b) => {

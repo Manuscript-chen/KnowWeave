@@ -17,13 +17,16 @@ export const ICONS = {
   </g>
  </svg>`,
 
- // 主导航五枚等视觉权重几何图标（严格对齐 (10,10) 光学中心；今日推荐采用晨光太阳纹与导视罗盘清晰区分）
- navHome: S('<circle cx="10" cy="10" r="3.4"/><path d="M10 2.4v2.1M10 15.5v2.1M2.4 10h2.1M15.5 10h2.1M4.6 4.6l1.5 1.5M13.9 13.9l1.5 1.5M15.4 4.6l-1.5 1.5M6.1 13.9l-1.5 1.5"/>'),
+ // 知络专属原子轨道导师徽标（3 条交叉轨道 + 核心点，16–20px 光学清晰）
+ tutorMark: S('<ellipse cx="10" cy="10" rx="7.2" ry="3.0"/><ellipse cx="10" cy="10" rx="7.2" ry="3.0" transform="rotate(60 10 10)"/><ellipse cx="10" cy="10" rx="7.2" ry="3.0" transform="rotate(120 10 10)"/><circle cx="10" cy="10" r="1.75" fill="currentColor" stroke="none"/>'),
+
+ // 主导航等视觉权重 20x20 几何图标（1.5px 均衡线宽 · 严格对齐 (10,10) 光学中心）
+ navHome: S('<rect x="3.2" y="4.2" width="13.6" height="12.6" rx="2.2"/><line x1="3.2" y1="8.2" x2="16.8" y2="8.2"/><line x1="7" y1="2.8" x2="7" y2="5.6"/><line x1="13" y1="2.8" x2="13" y2="5.6"/><circle cx="10" cy="12.4" r="1.4" fill="currentColor" stroke="none"/>'),
  navNotes: S('<rect x="3.6" y="2.8" width="12.8" height="14.4" rx="2.2"/><line x1="7" y1="7" x2="13" y2="7"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="7" y1="13" x2="10.8" y2="13"/>'),
  navGraph: S('<circle cx="10" cy="5" r="2.1"/><circle cx="4.4" cy="14.8" r="2.1"/><circle cx="15.6" cy="14.8" r="2.1"/><path d="M8.8 6.8L5.6 13M11.2 6.8L14.4 13M6.6 14.8h6.8"/>'),
- navLearn: S('<path d="M10 2.9L16.8 6.7 10 10.5 3.2 6.7 10 2.9Z"/><path d="M3.2 10.1L10 13.9l6.8-3.8" stroke-opacity="0.82"/><path d="M3.2 13.3L10 17.1l6.8-3.8" stroke-opacity="0.62"/>'),
+ navLearn: S('<rect x="5.4" y="3.4" width="10.8" height="11" rx="2"/><path d="M3.8 6.6v8a2 2 0 0 0 2 2h7.6"/><path d="M8.5 9l1.7 1.7 3.1-3.2"/>'),
  navMedia: S('<rect x="2.8" y="4.2" width="14.4" height="11.6" rx="2.4"/><polygon points="8.4,7.4 13.4,10 8.4,12.6" fill="currentColor" fill-opacity="0.22"/>'),
- navStudio: S('<line x1="3.5" y1="5.8" x2="16.5" y2="5.8"/><circle cx="7.5" cy="5.8" r="1.9" fill="var(--bg-elev)"/><line x1="3.5" y1="10" x2="16.5" y2="10"/><circle cx="13" cy="10" r="1.9" fill="var(--bg-elev)"/><line x1="3.5" y1="14.2" x2="16.5" y2="14.2"/><circle cx="8.8" cy="14.2" r="1.9" fill="var(--bg-elev)"/>'),
+ navStudio: S('<polygon points="10,3 16,6.5 16,13.5 10,17 4,13.5 4,6.5"/><circle cx="10" cy="10" r="2.6"/>'),
 
  // 全局外观、风格切换、更多菜单与编辑器工具统一矢量图标（彻底告别怪异 Unicode 符号与彩色 Emoji）
  sparkles: S('<path d="M9.5 2.5L11.2 7L15.7 8.7L11.2 10.4L9.5 14.9L7.8 10.4L3.3 8.7L7.8 7Z"/><path d="M15.2 13.2v3.2M13.6 14.8h3.2"/>'),
@@ -33,6 +36,7 @@ export const ICONS = {
  sidebarToggle: S('<rect x="2.6" y="3.6" width="14.8" height="12.8" rx="2.2"/><line x1="7.4" y1="3.6" x2="7.4" y2="16.4"/>'),
  search: S('<circle cx="8.8" cy="8.8" r="5.2"/><path d="M12.7 12.7L16.6 16.6"/>'),
  more: S('<circle cx="5" cy="10" r="1.25" fill="currentColor" stroke="none"/><circle cx="10" cy="10" r="1.25" fill="currentColor" stroke="none"/><circle cx="15" cy="10" r="1.25" fill="currentColor" stroke="none"/>'),
+ edit: S('<path d="M13.6 3.6l2.8 2.8L7.2 15.6H4.4v-2.8L13.6 3.6Z"/>'),
  folder: S('<path d="M2.8 5.6a1.6 1.6 0 0 1 1.6-1.6h3.6l1.7 1.8h5.9a1.6 1.6 0 0 1 1.6 1.6v7.2a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6V5.6Z"/>'),
  copy: S('<rect x="6.8" y="6.8" width="9.6" height="9.6" rx="1.8"/><path d="M4.6 13.2H4a1.6 1.6 0 0 1-1.6-1.6V4.4A1.6 1.6 0 0 1 4 2.8h7.2a1.6 1.6 0 0 1 1.6 1.6v.6"/>'),
  trash: S('<path d="M4.2 5.8h11.6"/><path d="M7.6 5.8V4.2a1.2 1.2 0 0 1 1.2-1.2h2.4a1.2 1.2 0 0 1 1.2 1.2v1.6"/><path d="M5.8 5.8l.7 10a1.5 1.5 0 0 0 1.5 1.4h4a1.5 1.5 0 0 0 1.5-1.4l.7-10"/>'),
@@ -74,7 +78,7 @@ export const ICONS = {
  archive: S('<rect x="3" y="4" width="14" height="3.6" rx="1.2"/><path d="M4.4 7.6v7.4a1.6 1.6 0 0 0 1.6 1.6h8a1.6 1.6 0 0 0 1.6-1.6V7.6"/><line x1="8" y1="11.4" x2="12" y2="11.4"/>'),
  branch: S('<circle cx="6" cy="5.2" r="1.9"/><circle cx="6" cy="14.8" r="1.9"/><circle cx="14.2" cy="8.2" r="1.9"/><path d="M6 7.1v5.8M6 11.2c0-2.2 8.2-0.8 8.2-1.1"/>'),
  think: S('<circle cx="10" cy="9.2" r="5.6"/><path d="M8 16.6h4"/><circle cx="10" cy="9.2" r="1.4" fill="currentColor" stroke="none"/>'),
- send: S('<path d="M3.6 10h12"/><path d="M11.2 5.6L15.8 10l-4.6 4.4"/>'),
+ send: S('<path d="M10 15.6V4.4"/><path d="M5.6 8.8L10 4.4l4.4 4.4"/>'),
  down: S('<path d="M10 4.2v11"/><path d="M5.8 11l4.2 4.4 4.2-4.4"/>'),
  check: S('<path d="M4.2 10.4l3.8 3.8 7.8-8.2"/>'),
  alert: S('<circle cx="10" cy="10" r="7"/><line x1="10" y1="6.5" x2="10" y2="10.5"/><circle cx="10" cy="13.5" r="0.9" fill="currentColor" stroke="none"/>'),

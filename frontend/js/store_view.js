@@ -4,9 +4,10 @@
  * - 一键下载导入：题包直入学习页题库（去重），讲义/PDF直入工坊知识库（去重），支持纯净移除
  * - 跨包按需挑题（select）与用户自有题库/资料导入，并预留远程目录索引地址扩展
  */
-import { api, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
-import { t, translateUiString } from './i18n.js?v=84';
-import { esc, safeHttpUrl, toast, flashButtonConfirm, openModal, enhanceSelects, renderLoadingCardHTML, renderLoadingInlineHTML, renderTransferBarHTML, renderSpinnerHTML, renderMobTopbarHTML } from './ui.js?v=84';
+import { api, isDesktopConnected, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { upsertLocalQuestionSet, createLocalKbOffline, addLocalKbDocOffline } from './mobile_direct_llm.js?v=84';
+import { formatApiError, getUiLang, t, translateUiString } from './i18n.js?v=84';
+import { esc, safeHttpUrl, toast, flashButtonConfirm, openModal, openPopover, enhanceSelects, animateTabStageSwap, renderLoadingCardHTML, renderLoadingInlineHTML, renderTransferBarHTML, renderSpinnerHTML, renderMobTopbarHTML } from './ui.js?v=84';
 import { isReducedMotion } from './motion.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { renderMarkdown, renderInlineMath } from './markdown.js?v=84';
@@ -50,6 +51,64 @@ function fmtSize(bytes) {
  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export function fmtSpeed(bps) {
+ const n = Number(bps || 0);
+ if (!Number.isFinite(n) || n <= 0) return '';
+ if (n < 1024) return `${Math.round(n)} B/s`;
+ if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 102400 ? 1 : 0)} KB/s`;
+ return `${(n / (1024 * 1024)).toFixed(2)} MB/s`;
+}
+
+export function fmtEta(sec) {
+ if (sec === null || sec === undefined || !Number.isFinite(Number(sec)) || Number(sec) < 0) return '';
+ const s = Math.max(1, Math.round(Number(sec)));
+ const isEn = getUiLang() === 'en';
+ if (s < 60) return isEn ? `~${s}s left` : `约 ${s} 秒`;
+ const m = Math.floor(s / 60);
+ const rem = s % 60;
+ return isEn ? `~${m}m ${rem}s left` : `约 ${m} 分 ${rem} 秒`;
+}
+
+const ACTIVE_DL_STATUSES = new Set(['queued', 'downloading', 'indexing']);
+
+function isActiveDownloadStatus(status) {
+ return ACTIVE_DL_STATUSES.has(String(status || ''));
+}
+
+function formatDownloadPhaseLabel(job) {
+ const isEn = getUiLang() === 'en';
+ const st = String(job?.phase || job?.status || '');
+ const fDone = Math.max(0, Number(job?.files_done || 0));
+ const fTot = Math.max(0, Number(job?.files_total || 0));
+ if (st === 'queued') return isEn ? 'Queued' : '排队中';
+ if (st === 'downloading') {
+  if (fTot > 1) return isEn ? `Downloading ${fDone}/${fTot}` : `下载中 ${fDone}/${fTot} 篇`;
+  return isEn ? 'Downloading' : '下载中';
+ }
+ if (st === 'indexing') {
+  if (fTot > 1) return isEn ? `Indexing ${fDone}/${fTot}` : `写入索引 ${fDone}/${fTot}`;
+  return isEn ? 'Indexing' : '写入索引';
+ }
+ if (st === 'done') return isEn ? 'Completed' : '已完成';
+ if (st === 'cancelled') return isEn ? 'Cancelled' : '已取消';
+ if (st === 'error') return isEn ? 'Failed' : '下载失败';
+ return isEn ? 'Processing' : '处理中';
+}
+
+function formatDownloadJobNote(job, { isCancel = false } = {}) {
+ const isEn = getUiLang() === 'en';
+ if (isCancel) return isEn ? 'Download cancelled' : '已取消该资源包的下载';
+ const rawMsg = String(job?.error_message || '').trim();
+ const rawCode = String(job?.error_code || (/^err_[a-z0-9_]+$/i.test(rawMsg) ? rawMsg : '')).trim();
+ if (rawCode || rawMsg) {
+  const formatted = formatApiError({ error_code: rawCode || undefined, detail: rawMsg });
+  if (formatted && !/^err_[a-z0-9_]+$/i.test(formatted)) return formatted;
+ }
+ return isEn ? 'Download failed' : '下载失败，请稍后重试';
+}
+
+const DL_TRAY_SVG = `<svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.6v8.6"/><path d="M6.4 8.8L10 12.4l3.6-3.6"/><path d="M3.8 13.4v1.6a1.4 1.4 0 0 0 1.4 1.4h9.6a1.4 1.4 0 0 0 1.4-1.4v-1.6"/></svg>`;
+
 export class StoreController {
  constructor(app) {
   this.app = app;
@@ -70,6 +129,17 @@ export class StoreController {
   this.data = null;
   this.loading = false;
   this.busyPackIds = new Set();
+  this.downloadJobs = new Map();
+  this._dlPollTimer = 0;
+  this._dlPollInFlight = false;
+  this._dlPanelOpen = false;
+  this._dlOutsideHandler = null;
+  this._dlKeyHandler = null;
+  this._dlActiveCount = 0;
+  this._dlTotalSpeedBps = 0;
+  this._dlPrevStatusById = new Map();
+  this._dlNotifiedDoneIds = new Set();
+  this._dlCallbacksByPack = new Map();
   this._mobFilterOpen = false;
   this._searchTimer = null;
   this._isComposing = false;
@@ -306,7 +376,439 @@ export class StoreController {
   if (opts?.tab) this.tab = opts.tab;
   if (opts?.subject !== undefined) this.filters.subject = opts.subject;
   if (opts?.kind) this.tab = opts.kind === 'notes' || opts.kind === 'worksheet' ? 'docs' : opts.kind;
+  const seedKnownDone = this._dlPrevStatusById.size === 0;
   await this.loadCatalog();
+  if (isDesktopConnected()) {
+   await this._syncDownloadJobs({ seedKnownDone });
+  }
+ }
+
+ _isStoreVisible() {
+  return Boolean(this.root?.closest('.view.active') || this._miniHost?.classList.contains('is-open'));
+ }
+
+ _getActiveJobForPack(packId) {
+  if (!packId || !(this.downloadJobs instanceof Map)) return null;
+  for (const job of this.downloadJobs.values()) {
+   if (job?.pack_id === packId && isActiveDownloadStatus(job.status)) return job;
+  }
+  return null;
+ }
+
+ _startDownloadPolling() {
+  if (this._dlPollTimer || !isDesktopConnected()) return;
+  this._dlPollTimer = window.setInterval(() => {
+   if (!this._isStoreVisible() || !isDesktopConnected()) {
+    this._stopDownloadPolling();
+    this._closeDownloadQueuePanel();
+    return;
+   }
+   this._syncDownloadJobs();
+  }, 450);
+ }
+
+ _stopDownloadPolling() {
+  if (this._dlPollTimer) {
+   clearInterval(this._dlPollTimer);
+   this._dlPollTimer = 0;
+  }
+ }
+
+ async _syncDownloadJobs({ seedKnownDone = false } = {}) {
+  if (!isDesktopConnected() || this._dlPollInFlight) return;
+  this._dlPollInFlight = true;
+  try {
+   const res = await api.get('/api/store/downloads');
+   const jobs = Array.isArray(res?.jobs) ? res.jobs : [];
+   const nextMap = new Map();
+   const nextBusy = new Set();
+   let activeCnt = 0;
+   let totalSpeed = 0;
+   const newlyDoneJobs = [];
+   const newlyErrJobs = [];
+
+   for (const job of jobs) {
+    if (!job?.job_id) continue;
+    nextMap.set(job.job_id, job);
+    const active = isActiveDownloadStatus(job.status);
+    if (active) {
+     activeCnt += 1;
+     totalSpeed += Number(job.speed_bps || 0);
+     if (job.pack_id) nextBusy.add(job.pack_id);
+    }
+    const prevSt = this._dlPrevStatusById.get(job.job_id);
+    if (seedKnownDone && !prevSt && !active) {
+     this._dlNotifiedDoneIds.add(job.job_id);
+    } else if (prevSt && isActiveDownloadStatus(prevSt) && !active && !this._dlNotifiedDoneIds.has(job.job_id)) {
+     this._dlNotifiedDoneIds.add(job.job_id);
+     if (job.status === 'done') newlyDoneJobs.push(job);
+     else if (job.status === 'error') newlyErrJobs.push(job);
+    }
+    this._dlPrevStatusById.set(job.job_id, job.status);
+   }
+
+   this.downloadJobs = nextMap;
+   this.busyPackIds = nextBusy;
+   this._dlActiveCount = Number.isFinite(Number(res?.active_count)) ? Number(res.active_count) : activeCnt;
+   this._dlTotalSpeedBps = Number.isFinite(Number(res?.total_speed_bps)) ? Number(res.total_speed_bps) : totalSpeed;
+
+   this._patchDownloadUIInPlace();
+
+   if (newlyErrJobs.length) {
+    for (const j of newlyErrJobs) {
+     toast(formatDownloadJobNote(j, { isCancel: false }) || `${j.title || j.pack_id} 下载失败，可点击重试`, '✕', 4600);
+     this._dlCallbacksByPack.delete(j.pack_id);
+    }
+   }
+
+   if (newlyDoneJobs.length) {
+    for (const j of newlyDoneJobs) {
+     const r = j.result || {};
+     const isKb = r.target_type === 'kb' || ['notes', 'worksheet', 'reference'].includes(j.kind);
+     const outcome = this._evaluateImportResult(r, {
+      unit: isKb ? '篇资料' : '道题',
+      dest: isKb ? '参考资料库' : '练习题库',
+      targetName: r.target_name || j.title || '',
+     });
+     toast(outcome.message, outcome.sym, 4400);
+     const cb = this._dlCallbacksByPack.get(j.pack_id);
+     this._dlCallbacksByPack.delete(j.pack_id);
+     if (cb && (outcome.hasImported || outcome.skipped > 0)) {
+      try {
+       cb(r);
+      } catch {}
+     }
+    }
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'store_async_install' } }));
+    await this.app.chat?.refreshMeta?.().catch(() => {});
+    await this.loadCatalog({ preserveShell: true });
+   }
+
+   if (this._dlActiveCount > 0 && this._isStoreVisible()) {
+    this._startDownloadPolling();
+   } else {
+    this._stopDownloadPolling();
+   }
+  } catch {
+   // 后台暂不支持队列路由或网络瞬断时静默降级
+   if (this._dlActiveCount <= 0) this._stopDownloadPolling();
+  } finally {
+   this._dlPollInFlight = false;
+  }
+ }
+
+ async _cancelDownloadJob(jobId) {
+  if (!jobId) return;
+  try {
+   const res = await api.post(`/api/store/downloads/${encodeURIComponent(jobId)}/cancel`, {});
+   const job = res?.job || null;
+   if (job?.job_id) {
+    this.downloadJobs.set(job.job_id, job);
+    this._dlPrevStatusById.set(job.job_id, job.status);
+    this._dlNotifiedDoneIds.add(job.job_id);
+    if (job.pack_id) {
+     this.busyPackIds.delete(job.pack_id);
+     this._dlCallbacksByPack.delete(job.pack_id);
+    }
+   }
+   toast('已取消下载任务', '·', 2400);
+   await this._syncDownloadJobs();
+  } catch (err) {
+   toast(err?.message || '取消下载失败', '✕', 3200);
+  }
+ }
+
+ async _clearFinishedDownloadJobs() {
+  try {
+   await api.post('/api/store/downloads/clear', {});
+   await this._syncDownloadJobs();
+  } catch (err) {
+   toast(err?.message || '清空记录失败', '✕', 3000);
+  }
+ }
+
+ _buildDownloadQueueBtnInnerHTML() {
+  const isEn = getUiLang() === 'en';
+  const activeCnt = this._dlActiveCount;
+  if (activeCnt > 0) {
+   const spd = fmtSpeed(this._dlTotalSpeedBps);
+   const lbl = isEn ? `Downloading ${activeCnt}` : `下载中 ${activeCnt}`;
+   return `<span class="kw-dl-dot" aria-hidden="true"></span><span class="kw-num">${esc(lbl)}${spd ? ` · ${esc(spd)}` : ''}</span>`;
+  }
+  return `${DL_TRAY_SVG}<span>${isEn ? 'Downloads' : '下载任务'}</span>`;
+ }
+
+ _buildDownloadQueuePanelHTML() {
+  const isEn = getUiLang() === 'en';
+  const allJobs = this.downloadJobs instanceof Map ? Array.from(this.downloadJobs.values()) : [];
+  const activeJobs = allJobs.filter((j) => isActiveDownloadStatus(j.status));
+  const doneJobs = allJobs.filter((j) => j.status === 'done');
+  const otherJobs = allJobs.filter((j) => j.status === 'error' || j.status === 'cancelled');
+  const hasFinished = doneJobs.length + otherJobs.length > 0;
+  const totalSpd = fmtSpeed(this._dlTotalSpeedBps);
+
+  const renderJobRow = (job) => {
+   const active = isActiveDownloadStatus(job.status);
+   const isDone = job.status === 'done';
+   const isErr = job.status === 'error';
+   const isCancel = job.status === 'cancelled';
+   const pct = isDone ? 100 : Math.max(0, Math.min(100, Math.round(Number(job.pct || 0))));
+   const phaseTxt = formatDownloadPhaseLabel(job);
+   const mirrorTxt = String(job.mirror_label || '').trim();
+   const bDone = fmtSize(job.bytes_done);
+   const bTot = fmtSize(job.bytes_total);
+   const sizeTxt = bDone && bTot ? `${bDone} / ${bTot}` : bDone || bTot || '';
+   const spdTxt = active ? fmtSpeed(job.speed_bps) : '';
+   const etaTxt = active ? fmtEta(job.eta_sec) : '';
+   const metrics = [sizeTxt, spdTxt, etaTxt].filter(Boolean);
+   const isQuiz = job.kind === 'quiz' || job.kind === 'code-practice';
+   const targetType = job.result?.target_type || (isQuiz ? 'question_set' : 'kb');
+   const targetId = job.result?.target_id || '';
+   const importedNum = Number(job.result?.imported ?? job.result?.imported_count ?? 0);
+
+   return `<div class="kw-dl-q-item ${isDone ? 'is-done' : isErr ? 'is-err' : isCancel ? 'is-cancelled' : 'is-active'}" data-q-job="${esc(job.job_id)}">
+    <div class="kw-dl-q-top">
+     <b class="kw-dl-q-title">${esc(job.title || job.pack_id)}</b>
+     <span class="kw-dl-q-pct kw-num">${active ? `${pct}%` : esc(phaseTxt)}</span>
+    </div>
+    <div class="kw-dl-q-sub">
+     <span>${esc(phaseTxt)}${active && job.current_file ? ` · ${esc(String(job.current_file).slice(0, 18))}` : ''}</span>
+     ${mirrorTxt ? `<span class="kw-dl-mirror-pill">${esc(mirrorTxt)}</span>` : ''}
+    </div>
+    ${
+     active
+      ? `<div class="kw-dl-rail" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="kw-dl-bar" style="width:${pct}%"></div></div>
+         <div class="kw-dl-q-foot">
+          <div class="kw-dl-metrics kw-num">${metrics.length ? metrics.map((m) => `<span>${esc(m)}</span>`).join('<span class="kw-dl-sep">·</span>') : `<span>${esc(phaseTxt)}</span>`}</div>
+          <button type="button" class="kw-dl-cancel-link" data-dl-cancel="${esc(job.job_id)}">${isEn ? 'Cancel' : '取消'}</button>
+         </div>`
+      : isDone
+      ? `<div class="kw-dl-q-foot">
+          <span class="tiny">${importedNum > 0 ? (isEn ? `Imported ${importedNum}` : `已导入 ${importedNum} ${targetType === 'kb' ? '篇' : '题'}`) : isEn ? 'Ready to use' : '已导入本地库'}</span>
+          <button type="button" class="btn sm ghost" data-jump-target="${esc(job.pack_id)}" data-target-type="${esc(targetType)}" data-target-id="${esc(targetId)}">${isEn ? 'Open →' : '去使用 →'}</button>
+         </div>`
+      : `<div class="kw-dl-q-foot">
+          <span class="tiny" style="color:${isErr ? 'var(--err)' : 'var(--ink-3)'}">${esc(formatDownloadJobNote(job, { isCancel }))}</span>
+          <button type="button" class="btn sm ghost" data-dl-retry-pack="${esc(job.pack_id)}">${isEn ? 'Retry' : '重试'}</button>
+         </div>`
+    }
+   </div>`;
+  };
+
+  return `
+   <div class="kw-dl-queue-hd">
+    <div class="kw-dl-queue-hd-left">
+     <b>${isEn ? 'Download Queue' : '下载队列'}</b>
+     ${activeJobs.length ? `<span class="tiny kw-num">${isEn ? `${activeJobs.length} active` : `进行中 ${activeJobs.length}`}${totalSpd ? ` · ${esc(totalSpd)}` : ''}</span>` : ''}
+    </div>
+    <div class="kw-dl-queue-hd-acts">
+     ${hasFinished ? `<button type="button" class="btn sm ghost" id="btnStoreDlClearDone">${isEn ? 'Clear finished' : '清空已完成'}</button>` : ''}
+     <button type="button" class="icon-btn" id="btnStoreDlClose" aria-label="${isEn ? 'Close download queue' : '关闭下载队列'}" title="${isEn ? 'Close' : '关闭'}">${ICONS.close}</button>
+    </div>
+   </div>
+   <div class="kw-dl-queue-body" data-edge-fade="y">
+    ${
+     !allJobs.length
+      ? `<div class="kw-dl-queue-empty">${isEn ? 'No download tasks yet. Start installing any resource pack to track live progress here.' : '暂无下载任务，点击任意资源包即可高速并发下载并实时查看进度。'}</div>`
+      : `
+       ${activeJobs.length ? `<div class="kw-dl-q-group-lbl">${isEn ? 'In Progress' : '进行中'} (${activeJobs.length})</div>${activeJobs.map(renderJobRow).join('')}` : ''}
+       ${doneJobs.length ? `<div class="kw-dl-q-group-lbl">${isEn ? 'Completed' : '已完成'} (${doneJobs.length})</div>${doneJobs.map(renderJobRow).join('')}` : ''}
+       ${otherJobs.length ? `<div class="kw-dl-q-group-lbl">${isEn ? 'Failed & Cancelled' : '失败与已取消'} (${otherJobs.length})</div>${otherJobs.map(renderJobRow).join('')}` : ''}
+      `
+    }
+   </div>`;
+ }
+
+ _bindDownloadQueuePanelEvents(panel) {
+  if (!panel) return;
+  panel.querySelector('#btnStoreDlClose')?.addEventListener('click', () => this._closeDownloadQueuePanel());
+  panel.querySelector('#btnStoreDlClearDone')?.addEventListener('click', () => this._clearFinishedDownloadJobs());
+  panel.querySelectorAll('[data-dl-cancel]').forEach((btn) => {
+   btn.onclick = (ev) => {
+    ev.stopPropagation();
+    btn.disabled = true;
+    this._cancelDownloadJob(btn.dataset.dlCancel);
+   };
+  });
+  panel.querySelectorAll('[data-dl-retry-pack]').forEach((btn) => {
+   btn.onclick = (ev) => {
+    ev.stopPropagation();
+    this.handleInstallPack(btn.dataset.dlRetryPack);
+   };
+  });
+  this._bindResultCardEvents(panel);
+ }
+
+ _toggleDownloadQueuePanel() {
+  if (this._dlPanelOpen) this._closeDownloadQueuePanel();
+  else this._openDownloadQueuePanel();
+ }
+
+ _openDownloadQueuePanel() {
+  this._dlPanelOpen = true;
+  const btn = this.root?.querySelector('#btnStoreDownloadQueue');
+  const panel = this.root?.querySelector('#storeDownloadQueuePanel');
+  if (btn) btn.setAttribute('aria-expanded', 'true');
+  if (panel) {
+   panel.classList.remove('hidden');
+   panel.innerHTML = this._buildDownloadQueuePanelHTML();
+   this._bindDownloadQueuePanelEvents(panel);
+  }
+  this._bindDlQueueOutsideListeners();
+  if (isDesktopConnected()) this._syncDownloadJobs();
+ }
+
+ _closeDownloadQueuePanel() {
+  this._dlPanelOpen = false;
+  const btn = this.root?.querySelector('#btnStoreDownloadQueue');
+  const panel = this.root?.querySelector('#storeDownloadQueuePanel');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+  if (panel) panel.classList.add('hidden');
+  this._unbindDlQueueOutsideListeners();
+ }
+
+ _bindDlQueueOutsideListeners() {
+  this._unbindDlQueueOutsideListeners();
+  this._dlOutsideHandler = (ev) => {
+   const wrap = this.root?.querySelector('#storeDownloadQueueWrap');
+   if (!wrap || !wrap.contains(ev.target)) {
+    this._closeDownloadQueuePanel();
+   }
+  };
+  this._dlKeyHandler = (ev) => {
+   if (ev.key === 'Escape' && this._dlPanelOpen) {
+    ev.stopPropagation();
+    this._closeDownloadQueuePanel();
+   }
+  };
+  document.addEventListener('pointerdown', this._dlOutsideHandler, true);
+  document.addEventListener('keydown', this._dlKeyHandler, true);
+ }
+
+ _unbindDlQueueOutsideListeners() {
+  if (this._dlOutsideHandler) {
+   document.removeEventListener('pointerdown', this._dlOutsideHandler, true);
+   this._dlOutsideHandler = null;
+  }
+  if (this._dlKeyHandler) {
+   document.removeEventListener('keydown', this._dlKeyHandler, true);
+   this._dlKeyHandler = null;
+  }
+ }
+
+ _buildCardDownloadSlotHTML(it, activeJob = null) {
+  const isEn = getUiLang() === 'en';
+  if (activeJob) {
+   const pct = Math.max(0, Math.min(100, Math.round(Number(activeJob.pct || 0))));
+   const phaseTxt = formatDownloadPhaseLabel(activeJob);
+   const mirrorTxt = String(activeJob.mirror_label || '').trim();
+   const bDone = fmtSize(activeJob.bytes_done);
+   const bTot = fmtSize(activeJob.bytes_total);
+   const sizePair = bDone && bTot ? `${bDone} / ${bTot}` : bDone || bTot || '';
+   const speedTxt = fmtSpeed(activeJob.speed_bps);
+   const etaTxt = fmtEta(activeJob.eta_sec);
+   const metrics = [sizePair, speedTxt, etaTxt].filter(Boolean);
+   if (!metrics.length && activeJob.current_file) {
+    metrics.push(String(activeJob.current_file).slice(0, 22));
+   }
+   return `<div class="kw-dl-card-prog" data-job-id="${esc(activeJob.job_id)}">
+    <div class="kw-dl-card-row">
+     <div class="kw-dl-card-phase">
+      <span>${esc(phaseTxt)}</span>
+      ${mirrorTxt ? `<span class="kw-dl-mirror-pill">${esc(mirrorTxt)}</span>` : ''}
+     </div>
+     <span class="kw-dl-card-pct kw-num">${pct}%</span>
+    </div>
+    <div class="kw-dl-rail" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+     <div class="kw-dl-bar" style="width:${pct}%"></div>
+    </div>
+    <div class="kw-dl-card-foot">
+     <div class="kw-dl-metrics kw-num">${metrics.length ? metrics.map((m) => `<span>${esc(m)}</span>`).join('<span class="kw-dl-sep">·</span>') : `<span>${esc(phaseTxt)}</span>`}</div>
+     <button type="button" class="kw-dl-cancel-link" data-dl-cancel="${esc(activeJob.job_id)}">${isEn ? 'Cancel' : '取消'}</button>
+    </div>
+   </div>`;
+  }
+  if (it && this.busyPackIds?.has?.(it.id)) {
+   const isQuiz = it.kind === 'quiz' || it.kind === 'code-practice';
+   const countTxt = isQuiz ? (it.question_count ? `${it.question_count} 题` : '远程题库') : it.doc_count ? `${it.doc_count} 篇` : '开放资料';
+   const sizeTxt = fmtSize(it.size_bytes);
+   return renderTransferBarHTML({
+    label: it.installed ? '正在同步更新资源包…' : '正在下载并写入本地库…',
+    detail: sizeTxt || countTxt,
+   });
+  }
+  return '';
+ }
+
+ _patchDownloadUIInPlace() {
+  // 1) 顶栏下载队列胶囊
+  const qBtn = this.root?.querySelector('#btnStoreDownloadQueue');
+  if (qBtn) {
+   qBtn.classList.toggle('is-active', this._dlActiveCount > 0);
+   qBtn.innerHTML = this._buildDownloadQueueBtnInnerHTML();
+  }
+  // 2) 若队列面板处于展开状态，原地刷新队列列表（保持滚动位置）
+  const qPanel = this.root?.querySelector('#storeDownloadQueuePanel');
+  if (qPanel && this._dlPanelOpen && !qPanel.classList.contains('hidden')) {
+   const prevScroll = qPanel.querySelector('.kw-dl-queue-body')?.scrollTop || 0;
+   qPanel.innerHTML = this._buildDownloadQueuePanelHTML();
+   this._bindDownloadQueuePanelEvents(qPanel);
+   const nextBody = qPanel.querySelector('.kw-dl-queue-body');
+   if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
+  }
+  // 3) 仅原地刷新每张卡片的 [data-pack-dl-slot] 与按钮禁用态，不重绘整页防抖动
+  const itemsById = new Map((this.data?.items || []).map((x) => [x.id, x]));
+  this.root?.querySelectorAll('[data-pack-dl-slot]').forEach((slot) => {
+   const pid = slot.dataset.packDlSlot;
+   if (!pid) return;
+   const it = itemsById.get(pid);
+   const activeJob = this._getActiveJobForPack(pid);
+   const html = this._buildCardDownloadSlotHTML(it, activeJob);
+   if (slot.innerHTML !== html) {
+    slot.innerHTML = html;
+    slot.querySelectorAll('[data-dl-cancel]').forEach((btn) => {
+     btn.onclick = (ev) => {
+      ev.stopPropagation();
+      btn.disabled = true;
+      this._cancelDownloadJob(btn.dataset.dlCancel);
+     };
+    });
+   }
+   const card = slot.closest('[data-pack-card]');
+   if (card) {
+    const busy = Boolean(activeJob || this.busyPackIds.has(pid));
+    const instBtn = card.querySelector('[data-install-pack]');
+    const rmBtn = card.querySelector('[data-remove-pack]');
+    if (instBtn) {
+     instBtn.disabled = busy;
+     if (activeJob) {
+      const pct = Math.max(0, Math.min(100, Math.round(Number(activeJob.pct || 0))));
+      instBtn.innerHTML = `${renderSpinnerHTML('sm', '下载中')}<span class="kw-num">${pct}%</span>`;
+     } else if (!busy && it) {
+      const isQuiz = it.kind === 'quiz' || it.kind === 'code-practice';
+      const instCount = it.installed_info?.current_count ?? it.installed_info?.imported_count ?? it.installed_info?.item_count ?? it.installed_info?.imported;
+      const isEmptyInstall = Boolean(it.installed && instCount !== undefined && Number(instCount) <= 0);
+      const hasValidInstall = Boolean(it.installed && !isEmptyInstall);
+      instBtn.textContent = hasValidInstall ? t('btn.sync_pack') : isEmptyInstall ? '重新下载导入' : isQuiz ? t('btn.download_quiz') : t('btn.download_kb');
+     }
+    }
+    if (rmBtn) rmBtn.disabled = busy;
+   }
+  });
+  // 4) 若迷你商城打开，同步更新右侧行内实时百分比
+  if (this._miniHost?.classList.contains('is-open')) {
+   this._miniHost.querySelectorAll('[data-mini-dl-pct]').forEach((el) => {
+    const pid = el.dataset.miniDlPct;
+    const job = this._getActiveJobForPack(pid);
+    if (job) {
+     el.textContent = `${Math.max(0, Math.min(100, Math.round(Number(job.pct || 0))))}%`;
+     el.classList.remove('hidden');
+    } else {
+     el.textContent = '';
+     el.classList.add('hidden');
+    }
+   });
+  }
  }
 
  _buildUnifiedTopbarHTML() {
@@ -333,7 +835,7 @@ export class StoreController {
    <div class="kw-page-topbar">
     <div class="kw-page-topbar-left" data-edge-fade="x">
      <span class="kw-page-title hide-on-mobile">${esc(t('learn.title'))}</span>
-     <div class="kw-underline-tabs" id="storeLearnTabSeg" role="tablist">
+     <div class="kw-underline-tabs" id="storeLearnTabSeg" data-fluid-key="kw_learn_store_tabs" role="tablist">
       <button type="button" class="kw-utab" data-lt="practice">${esc(t('learn.tab_sets'))}${setsCnt ? ` <span class="kw-utab-cnt">${setsCnt}</span>` : ''}</button>
       <button type="button" class="kw-utab" data-lt="overview">${esc(t('learn.tab_plan'))}${cardsCnt ? ` <span class="kw-utab-cnt">${cardsCnt}</span>` : ''}</button>
       <button type="button" class="kw-utab" data-lt="wrong">${esc(t('learn.tab_wrong'))}${wrongCnt ? ` <span class="kw-utab-cnt">${wrongCnt}</span>` : ''}</button>
@@ -353,8 +855,11 @@ export class StoreController {
    const b = e.target.closest('[data-lt]');
    if (!b || b.dataset.lt === 'store') return;
    const targetTab = b.dataset.lt;
-   if (this.app.learn) this.app.learn.tab = targetTab;
-   this.app.switchView('learn', targetTab, e);
+   if (this.app.learn) {
+    this.app.learn.tab = targetTab;
+    this.app.learn._pendingTabDir = -1;
+   }
+   this.app.switchView('learn', targetTab, e, { fast: true });
   });
   this.root.querySelector('#btnStoreMobTopFilter')?.addEventListener('click', () => {
    this._mobFilterOpen = !this._mobFilterOpen;
@@ -373,12 +878,128 @@ export class StoreController {
   });
  }
 
- async loadCatalog({ preserveShell = false } = {}) {
-  if (isMobileUnconfigured()) {
-   this.data = { offlineMobile: true, items: [], facets: {}, stats: {} };
-   this.render();
-   return;
+ _readLocalStoreInstalledMap() {
+  try {
+   const raw = JSON.parse(localStorage.getItem('kw_mobile_store_installed_v1') || '{}');
+   return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+   return {};
   }
+ }
+
+ _writeLocalStoreInstalledMap(map) {
+  try {
+   localStorage.setItem('kw_mobile_store_installed_v1', JSON.stringify(map || {}));
+  } catch {}
+ }
+
+ async _fetchOfflineSeedCatalogRaw() {
+  if (this._seedCatalogCache && Array.isArray(this._seedCatalogCache.items)) {
+   return this._seedCatalogCache;
+  }
+  const urls = isNativeMobileShell()
+   ? ['./data/mobile_seed_catalog.json', '/assets/data/mobile_seed_catalog.json']
+   : ['/assets/data/mobile_seed_catalog.json', './data/mobile_seed_catalog.json'];
+  for (const url of urls) {
+   try {
+    const resp = await fetch(url, { cache: 'no-cache' });
+    if (resp.ok) {
+     const data = await resp.json();
+     if (data && Array.isArray(data.items)) {
+      this._seedCatalogCache = data;
+      return data;
+     }
+    }
+   } catch {}
+  }
+  try {
+   const fallback = await api.get('/api/store/catalog');
+   if (fallback && Array.isArray(fallback.items)) {
+    this._seedCatalogCache = fallback;
+    return fallback;
+   }
+  } catch {}
+  return { items: [], facets: {}, stats: {} };
+ }
+
+ _filterOfflineSeedCatalog(rawCatalog) {
+  const instMap = this._readLocalStoreInstalledMap();
+  const baseItems = (rawCatalog?.items || []).map((it) => {
+   const info = instMap[it.id] || it.installed_info || null;
+   return {
+    ...it,
+    installed: Boolean(info || it.installed),
+    installed_info: info || undefined,
+   };
+  });
+  const q = String(this.filters.q || '').trim().toLowerCase();
+  const filtered = baseItems.filter((it) => {
+   if (this.tab === 'quiz' && it.kind !== 'quiz') return false;
+   if (this.tab === 'code-practice' && it.kind !== 'code-practice') return false;
+   if (this.tab === 'docs' && !['notes', 'worksheet', 'reference'].includes(it.kind)) return false;
+   if (this.tab === 'link-only' && it.kind !== 'link-only' && it.delivery !== 'link-only') return false;
+   if (this.tab === 'installed' && !it.installed) return false;
+   if (this.filters.stage && !(it.stages || []).includes(this.filters.stage)) return false;
+   if (this.filters.subject && !(it.subjects || []).includes(this.filters.subject)) return false;
+   if (this.filters.difficulty && !(it.difficulty || []).includes(this.filters.difficulty)) return false;
+   if (this.filters.qtype && !(it.question_types || []).includes(this.filters.qtype)) return false;
+   if (this.filters.language && String(it.language || '') !== this.filters.language) return false;
+   if (this.filters.origin && String(it.origin || '') !== this.filters.origin) return false;
+   if (this.filters.license && String(it.license || '') !== this.filters.license) return false;
+   if (q) {
+    const hay = `${it.title || ''} ${it.description || ''} ${(it.subjects || []).join(' ')} ${(it.stages || []).join(' ')} ${(it.tags || []).join(' ')}`.toLowerCase();
+    if (!hay.includes(q)) return false;
+   }
+   return true;
+  });
+  if (this.filters.sort === 'questions') {
+   filtered.sort((a, b) => Number(b.question_count || b.doc_count || 0) - Number(a.question_count || a.doc_count || 0));
+  } else if (this.filters.sort === 'installed') {
+   filtered.sort((a, b) => Number(Boolean(b.installed)) - Number(Boolean(a.installed)));
+  }
+  const stages = Array.from(new Set(baseItems.flatMap((x) => x.stages || [])));
+  const subjects = Array.from(new Set(baseItems.flatMap((x) => x.subjects || [])));
+  const licenses = Array.from(new Set(baseItems.map((x) => x.license).filter(Boolean)));
+  const installedCount = baseItems.filter((x) => x.installed).length;
+  return {
+   offlineSeedMode: true,
+   items: filtered,
+   total_catalog: baseItems.length,
+   filtered_count: filtered.length,
+   installed_count: installedCount,
+   facets: {
+    stages: rawCatalog?.facets?.stages?.length ? rawCatalog.facets.stages : stages,
+    subjects: rawCatalog?.facets?.subjects?.length ? rawCatalog.facets.subjects : subjects,
+    question_types: rawCatalog?.facets?.question_types || [
+     { id: 'choice', label: '选择题' },
+     { id: 'blank', label: '填空题' },
+     { id: 'short', label: '简答题' },
+     { id: 'programming', label: '编程题' },
+    ],
+    difficulties: rawCatalog?.facets?.difficulties || [
+     { id: 'easy', label: '基础入门' },
+     { id: 'medium', label: '进阶提升' },
+     { id: 'hard', label: '挑战/竞赛' },
+    ],
+    languages: rawCatalog?.facets?.languages || [
+     { id: 'zh', label: '中文' },
+     { id: 'en', label: 'English' },
+     { id: 'ja', label: '日本語' },
+    ],
+    origins: rawCatalog?.facets?.origins || [
+     { id: 'authored', label: '知络整理' },
+     { id: 'imported', label: '开源引入' },
+    ],
+    licenses,
+   },
+   stats: {
+    total_questions: baseItems.reduce((s, x) => s + Number(x.question_count || 0), 0),
+    total_docs: baseItems.reduce((s, x) => s + Number(x.doc_count || 0), 0),
+   },
+  };
+ }
+
+ async loadCatalog({ preserveShell = false } = {}) {
   const seq = ++this._reqSeq;
   this.loading = true;
   if (!this.data) {
@@ -388,50 +1009,61 @@ export class StoreController {
    if (statCntEl) statCntEl.innerHTML = `当前显示 <b>${(this.data.items || []).length}</b> 项 · 刷新中…`;
   }
   try {
-   const qs = new URLSearchParams();
-   if (this.filters.q.trim()) qs.set('q', this.filters.q.trim());
-   if (this.tab === 'quiz') qs.set('kind', 'quiz');
-   else if (this.tab === 'code-practice') qs.set('kind', 'code-practice');
-   else if (this.tab === 'link-only') qs.set('kind', 'link-only');
-   else if (this.tab === 'installed') qs.set('installed_only', 'true');
-   if (this.filters.stage) qs.set('stage', this.filters.stage);
-   if (this.filters.subject) qs.set('subject', this.filters.subject);
-   if (this.filters.difficulty) qs.set('difficulty', this.filters.difficulty);
-   if (this.filters.qtype) qs.set('qtype', this.filters.qtype);
-   if (this.filters.language) qs.set('language', this.filters.language);
-   if (this.filters.origin) qs.set('origin', this.filters.origin);
-   if (this.filters.license) qs.set('license', this.filters.license);
-   if (this.filters.sort) qs.set('sort', this.filters.sort);
+   if (!isDesktopConnected()) {
+    const rawSeed = await this._fetchOfflineSeedCatalogRaw();
+    if (seq !== this._reqSeq) return;
+    this.data = this._filterOfflineSeedCatalog(rawSeed);
+   } else {
+    const qs = new URLSearchParams();
+    if (this.filters.q.trim()) qs.set('q', this.filters.q.trim());
+    if (this.tab === 'quiz') qs.set('kind', 'quiz');
+    else if (this.tab === 'code-practice') qs.set('kind', 'code-practice');
+    else if (this.tab === 'link-only') qs.set('kind', 'link-only');
+    else if (this.tab === 'installed') qs.set('installed_only', 'true');
+    if (this.filters.stage) qs.set('stage', this.filters.stage);
+    if (this.filters.subject) qs.set('subject', this.filters.subject);
+    if (this.filters.difficulty) qs.set('difficulty', this.filters.difficulty);
+    if (this.filters.qtype) qs.set('qtype', this.filters.qtype);
+    if (this.filters.language) qs.set('language', this.filters.language);
+    if (this.filters.origin) qs.set('origin', this.filters.origin);
+    if (this.filters.license) qs.set('license', this.filters.license);
+    if (this.filters.sort) qs.set('sort', this.filters.sort);
 
-   const res = await api.get(`/api/store/catalog?${qs.toString()}`);
-   if (seq !== this._reqSeq) return;
-   if (this.tab === 'docs' && Array.isArray(res?.items)) {
-    res.items = res.items.filter((x) => x.kind === 'notes' || x.kind === 'worksheet' || x.kind === 'reference');
-    res.filtered_count = res.items.length;
-   }
-   this.data = res;
-   if (!preserveShell) {
-    api.get('/api/store/packs/upgrade-status').then((upSt) => {
-     this._upgradeStatus = upSt || null;
-     const bh = this.root?.querySelector('#storeBannersHost');
-     if (bh && this.data && (upSt?.pending_upgrades || []).length) {
-      bh.innerHTML = this._buildBannersHTML(this.data);
-      this._bindUpgradeBannerEvents();
-     }
-    }).catch(() => {});
+    const res = await api.get(`/api/store/catalog?${qs.toString()}`);
+    if (seq !== this._reqSeq) return;
+    if (this.tab === 'docs' && Array.isArray(res?.items)) {
+     res.items = res.items.filter((x) => x.kind === 'notes' || x.kind === 'worksheet' || x.kind === 'reference');
+     res.filtered_count = res.items.length;
+    }
+    this.data = res;
+    if (!preserveShell) {
+     api.get('/api/store/packs/upgrade-status').then((upSt) => {
+      this._upgradeStatus = upSt || null;
+      const bh = this.root?.querySelector('#storeBannersHost');
+      if (bh && this.data && (upSt?.pending_upgrades || []).length) {
+       bh.innerHTML = this._buildBannersHTML(this.data);
+       this._bindUpgradeBannerEvents();
+      }
+     }).catch(() => {});
+    }
    }
   } catch (err) {
    if (seq !== this._reqSeq) return;
-   this.data = {
-    error: err?.message || '暂时打不开资料商城目录，看看本地后台有没有运行，或刷新再试',
-    items: [],
-    facets: {},
-    stats: {},
-   };
+   const rawSeed = await this._fetchOfflineSeedCatalogRaw().catch(() => null);
+   if (rawSeed && Array.isArray(rawSeed.items) && rawSeed.items.length) {
+    this.data = this._filterOfflineSeedCatalog(rawSeed);
+   } else {
+    this.data = {
+     error: err?.message || '暂时打不开资料商城目录，看看本地后台有没有运行，或刷新再试',
+     items: [],
+     facets: {},
+     stats: {},
+    };
+   }
   } finally {
    if (seq === this._reqSeq) {
     this.loading = false;
-    if (preserveShell && this.root?.querySelector('#storeSearchInp') && this.root?.querySelector('#storeResultsHost') && !this.data?.offlineMobile) {
+    if (preserveShell && this.root?.querySelector('#storeSearchInp') && this.root?.querySelector('#storeResultsHost')) {
      this._patchResultsInPlace();
     } else if (this.root?.closest('.view.active')) {
      this.render();
@@ -522,20 +1154,11 @@ export class StoreController {
   const activeCnt = this._activeFilterCount();
   const hasAnyFilter = activeCnt > 0 || Boolean(this.filters.q.trim());
   return `
-   ${
-    d.profile_hint && this.filters.sort === 'recommended' && !hasAnyFilter && this.tab === 'all'
-     ? `<div class="kw-store-rec-note">
-         <span class="chip accent">为你推荐优先</span>
-         <span class="tiny">已结合你的背景（${esc(d.profile_hint)}）将相关学科排在前面；其余所有学段与学科均开放可见、可搜可下。</span>
-        </div>`
-     : ''
-   }
-
    <div class="kw-store-result-bar">
-    <span class="tiny" id="storeResultStatTxt">当前显示 <b>${items.length}</b> 项${this.loading ? ' · 刷新中…' : ''}</span>
+    <span class="tiny" id="storeResultStatTxt"><b class="kw-num">${items.length}</b> 项${this.loading ? ' · 刷新中…' : ''}</span>
     ${
      hasAnyFilter
-      ? `<span class="tiny">筛选已开启${this.filters.q.trim() ? ` · 关键词:${esc(this.filters.q.trim())}` : ''}${this.filters.stage ? ` · 学段:${esc(this.filters.stage)}` : ''}${this.filters.subject ? ` · 学科:${esc(this.filters.subject)}` : ''}${this.filters.qtype ? ` · 题型:${esc(this.filters.qtype)}` : ''}</span>`
+      ? `<span class="tiny">${[this.filters.q.trim() && `“${esc(this.filters.q.trim())}”`, this.filters.stage && esc(this.filters.stage), this.filters.subject && esc(this.filters.subject), this.filters.qtype && esc(this.filters.qtype)].filter(Boolean).join(' · ')}</span>`
       : ''
     }
    </div>
@@ -571,6 +1194,9 @@ export class StoreController {
   const resultsHost = this.root.querySelector('#storeResultsHost');
   if (resultsHost) {
    resultsHost.innerHTML = this._buildResultsAreaHTML(d);
+   resultsHost.classList.remove('kw-tab-enter');
+   void resultsHost.offsetWidth;
+   resultsHost.classList.add('kw-tab-enter');
    this._bindResultCardEvents(resultsHost);
   }
  }
@@ -591,27 +1217,6 @@ export class StoreController {
     showSkeleton: true,
    })}</div></div>`;
    this._bindTopbarNavEvents();
-   return;
-  }
-
-  if (d.offlineMobile) {
-   this.root.innerHTML = `
-    ${this._buildUnifiedTopbarHTML()}
-    <div class="scroll-page kw-learn-page" data-edge-fade="y">
-     <div class="page-wrap">
-      <div class="card" style="padding:28px 20px;text-align:center;display:grid;gap:12px">
-       <h2 style="margin:0">${esc(t('store.title'))}</h2>
-       <div class="muted" style="font-size:13.5px;line-height:1.65">当前手机处于独立离线模式。连上电脑端知络后，即可一键下载全部开放题库、竞赛题与开放讲义，并同步到手机随身刷题。</div>
-       <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
-        <button type="button" class="btn primary" id="btnStoreGoSync">去连接电脑 →</button>
-        <button type="button" class="btn" id="btnStoreGoLearn">返回练习页</button>
-       </div>
-      </div>
-     </div>
-    </div>`;
-   this._bindTopbarNavEvents();
-   this.root.querySelector('#btnStoreGoSync')?.addEventListener('click', () => this.app.switchView('studio', 'sync'));
-   this.root.querySelector('#btnStoreGoLearn')?.addEventListener('click', () => this.app.switchView('learn'));
    return;
   }
 
@@ -721,26 +1326,24 @@ export class StoreController {
    <div class="scroll-page kw-learn-page" data-edge-fade="y">
     <div class="page-wrap kw-store-wrap">
      <div class="kw-store-head">
-      <div style="min-width:0;flex:1 1 280px">
+      <div style="min-width:0;flex:1 1 240px">
        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        <h1 style="margin:0;font-size:${isMob ? '20px' : '23px'};line-height:1.25">${esc(t('store.title'))}</h1>
+        <h1 class="hide-on-mobile" style="margin:0;font-size:22px;line-height:1.25">${esc(t('store.title'))}</h1>
         <span id="storeHeadBadges" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">${this._buildHeadBadgesHTML(d, items, stats)}</span>
-       </div>
-       <div class="tiny" style="margin-top:5px;line-height:1.55">
-        ${esc(t('store.subtitle').includes('覆盖高中、大学') ? '收录幼儿园至考研竞赛全学段离线种子、开源题库讲义与基础文献参考箱，一键下载导入并完整保留许可证与署名。' : t('store.subtitle'))}
        </div>
       </div>
       <div class="kw-store-head-acts">
        ${
-        (d.items || []).some((p) => !p.installed && p.kind !== 'link-only' && p.delivery !== 'link-only' && (p.recommended || p.offline_ready))
-         ? `<button type="button" class="btn sm" id="btnInstallRecommendedPack" title="一键安装推荐离线种子包（最多 3 个）">推荐包一键装配</button>`
+        isDesktopConnected() && !isMob
+         ? `<div class="kw-dl-queue-wrap hide-on-mobile" id="storeDownloadQueueWrap">
+             <button type="button" class="btn sm kw-dl-queue-btn ${this._dlActiveCount > 0 ? 'is-active' : ''}" id="btnStoreDownloadQueue" aria-expanded="${this._dlPanelOpen ? 'true' : 'false'}" aria-haspopup="dialog">${this._buildDownloadQueueBtnInnerHTML()}</button>
+             <div class="kw-dl-queue-panel ${this._dlPanelOpen ? '' : 'hidden'}" id="storeDownloadQueuePanel" role="dialog" aria-label="下载队列">${this._dlPanelOpen ? this._buildDownloadQueuePanelHTML() : ''}</div>
+            </div>`
          : ''
        }
-       <button type="button" class="btn sm ghost" id="btnOpenMiniStore" title="打开紧凑悬浮小窗快速浏览与下载">紧凑小窗</button>
-       <button type="button" class="btn sm" id="btnOpenPublicExtract" title="从免登录公开教育网页或公开 PDF 合法抽题送入草稿箱">公开网页/PDF 抽题</button>
-       <button type="button" class="btn sm" id="btnOpenSelectPicker" title="跨包按学科、难度、题型挑题合成一份题库">${esc(t('store.pick_questions'))}</button>
+       <button type="button" class="btn sm" id="btnOpenSelectPicker">${esc(t('store.pick_questions'))}</button>
        <button type="button" class="btn sm primary" id="btnOpenUserImport">${esc(t('store.import_mine'))}</button>
-       <button type="button" class="btn sm ghost" id="btnOpenRemoteCfg" title="配置远程目录索引 JSON 地址以扩展商城">${esc(t('store.remote_cfg'))}${(d.remote_indexes || []).length ? ` (${d.remote_indexes.length})` : ''}</button>
+       <button type="button" class="icon-btn" id="btnStoreMoreMenu" title="更多资料操作" aria-label="更多资料操作">${ICONS.more}</button>
       </div>
      </div>
 
@@ -758,7 +1361,7 @@ export class StoreController {
 
       <div class="kw-store-search-bar">
        <input class="input" id="storeSearchInp" value="${esc(this.filters.q)}" placeholder="${esc(t('store.search_ph'))}" autocomplete="off">
-       <button type="button" class="btn sm kw-store-filter-toggle-btn ${activeCnt || this._mobFilterOpen ? 'on' : ''}" id="btnToggleMobFilter">${ICONS.filter}<span>筛选${activeCnt ? ` (${activeCnt})` : ''}</span></button>
+       ${!isMob ? `<button type="button" class="btn sm kw-store-filter-toggle-btn hide-on-mobile ${activeCnt || this._mobFilterOpen ? 'on' : ''}" id="btnToggleMobFilter">${ICONS.filter}<span>筛选${activeCnt ? ` (${activeCnt})` : ''}</span></button>` : ''}
        <div class="kw-store-sort-desktop hide-on-mobile">
         <select class="input" id="sfSort">
          <option value="recommended" ${this.filters.sort === 'recommended' ? 'selected' : ''}>${esc(t('store.sort_rec'))}</option>
@@ -780,6 +1383,12 @@ export class StoreController {
 
   enhanceSelects(this.root);
   this.bindEvents();
+  if (this._pendingTabDir) {
+   const dir = this._pendingTabDir;
+   this._pendingTabDir = 0;
+   const wrapEl = this.root.querySelector('.kw-store-wrap');
+   if (wrapEl) animateTabStageSwap(wrapEl, dir);
+  }
   if (prevScrollTop > 0) {
    const nextScroller = this.root.querySelector('.scroll-page');
    if (nextScroller) nextScroller.scrollTop = prevScrollTop;
@@ -802,7 +1411,8 @@ export class StoreController {
   const isLink = it.kind === 'link-only' || it.delivery === 'link-only';
   const isQuiz = it.kind === 'quiz' || it.kind === 'code-practice';
   const canTranslate = !isLink && (it.delivery === 'builtin-seed' || it.delivery === 'builtin-app' || it.installed);
-  const busy = this.busyPackIds.has(it.id);
+  const activeJob = this._getActiveJobForPack(it.id);
+  const busy = Boolean(activeJob || this.busyPackIds?.has?.(it.id));
   const countTxt = isQuiz
    ? it.question_count
      ? `${it.question_count} 题`
@@ -819,40 +1429,29 @@ export class StoreController {
   const instCount = it.installed_info?.current_count ?? it.installed_info?.imported_count ?? it.installed_info?.item_count ?? it.installed_info?.imported;
   const isEmptyInstall = Boolean(it.installed && instCount !== undefined && Number(instCount) <= 0);
   const hasValidInstall = Boolean(it.installed && !isEmptyInstall);
+  const activePct = activeJob ? Math.max(0, Math.min(100, Math.round(Number(activeJob.pct || 0)))) : null;
 
   return `<article class="card kw-store-card ${hasValidInstall ? 'is-installed' : ''} ${isLink ? 'is-link-only' : ''}" data-pack-card="${esc(it.id)}">
    <div class="kw-sc-top">
     <div class="kw-sc-badges">
      <span class="chip ${KIND_TONES[it.kind] || ''}">${esc(KIND_LABELS[it.kind] || it.kind)}</span>
-     ${it.recommended ? `<span class="chip accent">推荐</span>` : ''}
-     ${hasValidInstall ? `<span class="chip ok">已下载</span>` : isEmptyInstall ? `<span class="chip warn">空记录待重导</span>` : ''}
-     <span class="chip">${esc(ORIGIN_LABELS[it.origin] || it.origin)}</span>
-     ${it.offline_ready ? `<span class="chip" title="随软件预置在本地，断网也可立即导入">离线可用</span>` : !isLink ? `<span class="chip" title="点击后从开放源站实时拉取">联网拉取</span>` : ''}
-     ${it.sha256 ? `<span class="chip mono" title="已启用 SHA-256 完整性校验">SHA-256</span>` : ''}
+     ${!isLink ? `<span class="chip kw-sc-delivery ${it.offline_ready ? 'is-offline' : 'is-online'}">${it.offline_ready ? '离线秒装' : '在线拉取'}</span>` : ''}
+     ${hasValidInstall ? `<span class="chip ok">已下载</span>` : isEmptyInstall ? `<span class="chip warn">待重导</span>` : it.recommended ? `<span class="chip accent">推荐</span>` : ''}
     </div>
    </div>
 
-   <h3 class="kw-sc-title" data-open-detail="${esc(it.id)}" title="点击查看详情、许可证与样例预览">${esc(it.title)}</h3>
+   <h3 class="kw-sc-title" data-open-detail="${esc(it.id)}">${esc(it.title)}</h3>
    <p class="muted kw-sc-desc">${esc(it.description || '')}</p>
 
    <div class="kw-sc-tags">
-    ${(it.stages || []).slice(0, 3).map((s) => `<span class="kw-sc-tag is-stage">${esc(s)}</span>`).join('')}
-    ${(it.subjects || []).slice(0, 3).map((s) => `<span class="kw-sc-tag is-subj">${esc(s)}</span>`).join('')}
-    ${(it.tags || []).slice(0, 2).map((t) => `<span class="kw-sc-tag">${esc(t)}</span>`).join('')}
+    ${(it.stages || []).slice(0, 1).map((s) => `<span class="kw-sc-tag is-stage">${esc(s)}</span>`).join('')}
+    ${(it.subjects || []).slice(0, 2).map((s) => `<span class="kw-sc-tag is-subj">${esc(s)}</span>`).join('')}
    </div>
 
    <div class="kw-sc-meta">
-    <span class="mono">${esc(countTxt)}${sizeTxt ? ` · ${esc(sizeTxt)}` : ''} · ${esc(LANG_LABELS[it.language] || it.language || '中文')}</span>
-    <span class="kw-sc-lic" title="${esc(`${translateUiString(it.license || '')}${it.attribution ? ` · ${translateUiString(it.attribution)}` : ''}`)}">${esc(translateUiString(licShort))}${it.attribution ? ` · ${esc(translateUiString(String(it.attribution)).slice(0, 32))}` : ''}</span>
+    <span class="mono">${esc(countTxt)}${sizeTxt ? ` · ${esc(sizeTxt)}` : ''}${licShort ? ` · ${esc(translateUiString(licShort))}` : ''}</span>
    </div>
-   ${
-    busy
-     ? renderTransferBarHTML({
-        label: hasValidInstall ? '正在同步更新资源包…' : '正在下载并写入本地库…',
-        detail: sizeTxt || countTxt,
-       })
-     : ''
-   }
+   <div class="kw-dl-card-slot" data-pack-dl-slot="${esc(it.id)}">${this._buildCardDownloadSlotHTML(it, activeJob)}</div>
 
    <div class="kw-sc-acts">
     <button type="button" class="btn sm ghost" data-open-detail="${esc(it.id)}">${esc(t('btn.details'))}</button>
@@ -863,14 +1462,14 @@ export class StoreController {
        ? (() => {
           const safeUrl = safeHttpUrl(it.source_url);
           return safeUrl
-           ? `<a class="btn sm primary" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('btn.visit_site'))}</a>`
+           ? `<a class="btn sm" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('btn.visit_site'))}</a>`
            : `<button type="button" class="btn sm ghost" disabled>${esc(t('btn.visit_site'))}</button>`;
          })()
        : hasValidInstall
        ? `<button type="button" class="btn sm kw-store-act-slot" data-jump-target="${esc(it.id)}" data-target-type="${esc(it.installed_info?.target_type || (isQuiz ? 'question_set' : 'kb'))}" data-target-id="${esc(it.installed_info?.target_id || '')}">${esc(t('btn.use_now'))}</button>
-          <button type="button" class="btn sm ghost kw-store-act-slot" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? `${renderSpinnerHTML('sm', '同步中')}<span>同步中…</span>` : esc(t('btn.sync_pack'))}</button>
+          <button type="button" class="btn sm ghost kw-store-act-slot" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${activeJob ? `${renderSpinnerHTML('sm', '同步中')}<span class="kw-num">${activePct}%</span>` : busy ? `${renderSpinnerHTML('sm', '同步中')}<span>同步中…</span>` : esc(t('btn.sync_pack'))}</button>
           <button type="button" class="btn sm ghost danger" data-remove-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${esc(t('btn.remove'))}</button>`
-       : `<button type="button" class="btn sm primary kw-store-act-slot" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? `${renderSpinnerHTML('sm', '下载导入中')}<span>下载导入中…</span>` : isEmptyInstall ? '重新下载导入' : isQuiz ? esc(t('btn.download_quiz')) : esc(t('btn.download_kb'))}</button>
+       : `<button type="button" class="btn sm kw-store-act-slot" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${activeJob ? `${renderSpinnerHTML('sm', '下载中')}<span class="kw-num">${activePct}%</span>` : busy ? `${renderSpinnerHTML('sm', '下载导入中')}<span>下载导入中…</span>` : isEmptyInstall ? '重新下载导入' : isQuiz ? esc(t('btn.download_quiz')) : esc(t('btn.download_kb'))}</button>
           ${isEmptyInstall ? `<button type="button" class="btn sm ghost danger" data-remove-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>清理</button>` : ''}`
      }
     </div>
@@ -902,12 +1501,21 @@ export class StoreController {
    btn.onclick = () => this.handleInstallPack(btn.dataset.installPack, this._miniCallbacks?.onInstalled || null);
   });
 
+  scope.querySelectorAll('[data-dl-cancel]').forEach((btn) => {
+   btn.onclick = (ev) => {
+    ev.stopPropagation();
+    btn.disabled = true;
+    this._cancelDownloadJob(btn.dataset.dlCancel);
+   };
+  });
+
   scope.querySelectorAll('[data-remove-pack]').forEach((btn) => {
    btn.onclick = () => this.openRemoveConfirmModal(btn.dataset.removePack);
   });
 
   scope.querySelectorAll('[data-jump-target]').forEach((btn) => {
    btn.onclick = async () => {
+    this._closeDownloadQueuePanel();
     const ttype = btn.dataset.targetType;
     const tid = btn.dataset.targetId || '';
     const inMini = Boolean(this._miniHost?.classList.contains('is-open') && this._miniHost.contains(btn));
@@ -951,6 +1559,9 @@ export class StoreController {
   this._bindMiniGlobalListeners();
   await this.loadCatalog({ preserveShell: true });
   this._patchMiniWindowInPlace();
+  if (isDesktopConnected()) {
+   this._syncDownloadJobs({ seedKnownDone: this._dlPrevStatusById.size === 0 });
+  }
  }
 
  closeMiniWindow() {
@@ -960,6 +1571,7 @@ export class StoreController {
   const reduced = isReducedMotion();
   host.classList.add('is-closing');
   clearTimeout(this._miniCloseTimer);
+  const isMobMini = (window.innerWidth || 1280) <= 860;
   this._miniCloseTimer = setTimeout(() => {
    host.classList.remove('is-open', 'is-closing', 'is-fullscreen');
    const panel = host.querySelector('#miniStorePanel');
@@ -967,7 +1579,7 @@ export class StoreController {
     panel.style.removeProperty('transform');
     panel.style.removeProperty('--mini-store-h');
    }
-  }, reduced ? 120 : 180);
+  }, reduced ? 120 : isMobMini ? 250 : 175);
  }
 
  _bindMiniGlobalListeners() {
@@ -1103,7 +1715,9 @@ export class StoreController {
  _renderMiniRowHTML(it, idx, animateEnter) {
   const isLink = it.kind === 'link-only' || it.delivery === 'link-only';
   const isQuiz = it.kind === 'quiz' || it.kind === 'code-practice';
-  const busy = this.busyPackIds.has(it.id);
+  const activeJob = this._getActiveJobForPack(it.id);
+  const busy = Boolean(activeJob || this.busyPackIds?.has?.(it.id));
+  const activePct = activeJob ? Math.max(0, Math.min(100, Math.round(Number(activeJob.pct || 0)))) : null;
   const instCount = it.installed_info?.current_count ?? it.installed_info?.imported_count ?? it.installed_info?.item_count ?? it.installed_info?.imported;
   const isEmptyInstall = Boolean(it.installed && instCount !== undefined && Number(instCount) <= 0);
   const hasValidInstall = Boolean(it.installed && !isEmptyInstall);
@@ -1137,6 +1751,7 @@ export class StoreController {
      <span class="kw-ms-meta">${esc(KIND_LABELS[it.kind] || it.kind)} · <span class="kw-num">${esc(countTxt)}</span>${originTxt ? ` · ${esc(originTxt)}` : ''}</span>
     </span>
     <span class="kw-ms-right">
+     <span class="kw-ms-dl-pct kw-num${activeJob ? '' : ' hidden'}" data-mini-dl-pct="${esc(it.id)}">${activeJob ? `${activePct}%` : ''}</span>
      ${this._statusMarkHTML(statusState, busy ? '下载导入中' : hasValidInstall ? '已下载' : isLink ? '外部站点' : '未下载')}
      <span class="kw-ms-chev" aria-hidden="true">${ICONS.chevDown || ''}</span>
     </span>
@@ -1161,14 +1776,14 @@ export class StoreController {
         ? (() => {
            const safeUrl = safeHttpUrl(it.source_url);
            return safeUrl
-            ? `<a class="btn sm primary" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">前往原站 ↗</a>`
+            ? `<a class="btn sm" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">前往原站 ↗</a>`
             : `<button type="button" class="btn sm ghost" disabled>前往原站 ↗</button>`;
           })()
         : hasValidInstall
-        ? `<button type="button" class="btn sm primary" data-jump-target="${esc(it.id)}" data-target-type="${esc(it.installed_info?.target_type || (isQuiz ? 'question_set' : 'kb'))}" data-target-id="${esc(it.installed_info?.target_id || '')}">去练习 →</button>
+        ? `<button type="button" class="btn sm" data-jump-target="${esc(it.id)}" data-target-type="${esc(it.installed_info?.target_type || (isQuiz ? 'question_set' : 'kb'))}" data-target-id="${esc(it.installed_info?.target_id || '')}">去练习 →</button>
            <button type="button" class="btn sm ghost" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? '同步中…' : '同步'}</button>
            <button type="button" class="btn sm ghost danger" data-remove-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>移除</button>`
-        : `<button type="button" class="btn sm primary" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? '下载中…' : isQuiz ? '加入练习' : '加入知识库'}</button>`
+        : `<button type="button" class="btn sm" data-install-pack="${esc(it.id)}" ${busy ? 'disabled' : ''}>${busy ? '下载中…' : isQuiz ? '加入练习' : '加入知识库'}</button>`
       }
       <button type="button" class="btn sm ghost" data-open-detail="${esc(it.id)}" style="margin-left:auto">详情</button>
      </div>
@@ -1274,7 +1889,7 @@ export class StoreController {
 
     <div class="kw-mini-store-quickbar">
      <button type="button" class="btn sm ghost" id="btnMiniStoreExtract" title="免登录公开网页或公开 PDF 抽题入草稿箱">网页/PDF抽题</button>
-     <button type="button" class="btn sm ghost" id="btnMiniStoreSelect" title="跨包按学科/题型/难度挑题">${esc(t('store.pick_questions'))}</button>
+     <button type="button" class="btn sm ghost" id="btnMiniStoreSelect" title="跨包按学科、题型和难度挑题">${esc(t('store.pick_questions'))}</button>
      <button type="button" class="btn sm ghost" id="btnMiniStoreUserImp" title="导入本地题库或讲义">${esc(t('learn.import_q'))}</button>
      <button type="button" class="btn sm ghost" id="btnMiniStoreRemote" title="配置远程目录地址">${esc(t('store.remote_cfg'))}</button>
     </div>
@@ -1323,21 +1938,6 @@ export class StoreController {
    return;
   }
   const d = this.data || { items: [], facets: {}, stats: {} };
-  if (d.offlineMobile) {
-   const resBox = host.querySelector('#miniStoreResultsHost');
-   if (resBox) {
-    resBox.innerHTML = `<div class="kw-ms-empty">
-     <b>当前手机处于离线模式</b>
-     <div class="tiny" style="margin-top:4px">连上电脑端知络后，可一键导入开放题库。</div>
-     <button type="button" class="btn sm primary" id="btnMiniGoSync" style="margin-top:10px">去连接电脑 →</button>
-    </div>`;
-    resBox.querySelector('#btnMiniGoSync')?.addEventListener('click', () => {
-     this.closeMiniWindow();
-     this.app.switchView('studio', 'sync');
-    });
-   }
-   return;
-  }
   const cntTxt = host.querySelector('#miniStoreCountTxt');
   if (cntTxt) cntTxt.textContent = (d.items || []).length ? `${(d.items || []).length} 项` : '';
   const instBtn = host.querySelector('#miniStoreTabSeg [data-mst="installed"]');
@@ -1540,7 +2140,12 @@ export class StoreController {
   this.root.querySelector('#storeTabSeg')?.addEventListener('click', (e) => {
    const b = e.target.closest('[data-st]');
    if (!b) return;
-   this.tab = b.dataset.st;
+   const nextTab = b.dataset.st;
+   if (nextTab === this.tab) return;
+   this.tab = nextTab;
+   this.root.querySelectorAll('#storeTabSeg [data-st]').forEach((x) => {
+    x.classList.toggle('on', x === b);
+   });
    this.loadCatalog({ preserveShell: true });
   });
 
@@ -1613,16 +2218,38 @@ export class StoreController {
 
   this.root.querySelector('#btnResetStoreFilters')?.addEventListener('click', () => this._resetStoreFilters());
 
-  this.root.querySelector('#btnInstallRecommendedPack')?.addEventListener('click', (e) => {
-   this.handleInstallRecommendedPacks(e.currentTarget);
+  this.root.querySelector('#btnStoreDownloadQueue')?.addEventListener('click', (e) => {
+   e.stopPropagation();
+   this._toggleDownloadQueuePanel();
   });
-  this.root.querySelector('#btnOpenMiniStore')?.addEventListener('click', (e) => {
-   this.openMiniWindow({ initialTab: this.tab || 'all', anchorEl: e.currentTarget });
-  });
-  this.root.querySelector('#btnOpenPublicExtract')?.addEventListener('click', () => this.openPublicExtractModal());
+  if (this._dlPanelOpen) {
+   const panel = this.root.querySelector('#storeDownloadQueuePanel');
+   if (panel) this._bindDownloadQueuePanelEvents(panel);
+  }
   this.root.querySelector('#btnOpenSelectPicker')?.addEventListener('click', () => this.openSelectModal());
   this.root.querySelector('#btnOpenUserImport')?.addEventListener('click', () => this.openUserImportModal());
-  this.root.querySelector('#btnOpenRemoteCfg')?.addEventListener('click', () => this.openRemoteConfigModal());
+  this.root.querySelector('#btnStoreMoreMenu')?.addEventListener('click', (e) => {
+   const btn = e.currentTarget;
+   const d = this.data || {};
+   const hasRec = (d.items || []).some((p) => !p.installed && p.kind !== 'link-only' && p.delivery !== 'link-only' && (p.recommended || p.offline_ready));
+   const opts = [];
+   if (hasRec) opts.push({ value: 'rec', icon: ICONS.check, label: '一键装配推荐包' });
+   opts.push(
+    { value: 'extract', icon: ICONS.link, label: '网页 / PDF 抽题' },
+    { value: 'mini', icon: ICONS.archive, label: '紧凑悬浮小窗' },
+    { value: 'remote', icon: ICONS.cloud, label: `${t('store.remote_cfg')}${(d.remote_indexes || []).length ? ` (${d.remote_indexes.length})` : ''}` }
+   );
+   openPopover(btn, {
+    width: 210,
+    options: opts,
+    onSelect: (val) => {
+     if (val === 'rec') this.handleInstallRecommendedPacks(btn);
+     else if (val === 'extract') this.openPublicExtractModal();
+     else if (val === 'mini') this.openMiniWindow({ initialTab: this.tab || 'all', anchorEl: btn });
+     else if (val === 'remote') this.openRemoteConfigModal();
+    },
+   });
+  });
   this._bindUpgradeBannerEvents();
 
   this._bindResultCardEvents(this.root.querySelector('#storeResultsHost') || this.root);
@@ -1635,6 +2262,32 @@ export class StoreController {
    .slice(0, 3);
   if (!candidates.length) {
    toast('推荐资源包均已装配完成', '✓', 2600);
+   return;
+  }
+  if (isDesktopConnected()) {
+   let queued = 0;
+   for (const pack of candidates) {
+    if (this.busyPackIds.has(pack.id)) continue;
+    try {
+     const res = await api.post(`/api/store/packs/${encodeURIComponent(pack.id)}/install/start`, {});
+     const job = res?.job || null;
+     if (job?.job_id) {
+      this.downloadJobs.set(job.job_id, job);
+      this._dlPrevStatusById.set(job.job_id, job.status);
+      if (isActiveDownloadStatus(job.status)) this.busyPackIds.add(pack.id);
+      queued += 1;
+     }
+    } catch {
+     // ignore single pack queue failure and continue others
+    }
+   }
+   if (queued > 0) {
+    toast(`已将 ${queued} 个推荐资源包加入下载队列`, '✓', 3200);
+    await this._syncDownloadJobs();
+    this._startDownloadPolling();
+   } else {
+    toast('推荐包装配未成功，请稍后单独重试', '△', 3600);
+   }
    return;
   }
   if (btn) {
@@ -1650,7 +2303,7 @@ export class StoreController {
     if (this.busyPackIds.has(pack.id)) continue;
     this.busyPackIds.add(pack.id);
     try {
-     await api.post(`/api/store/packs/${encodeURIComponent(pack.id)}/install`, {});
+     await this._installOfflineSeedPack(pack.id);
      okCount += 1;
     } catch {
      // Continue remaining packs even if one fails.
@@ -1670,13 +2323,132 @@ export class StoreController {
   }
  }
 
+ async _installOfflineSeedPack(packId) {
+  const rawSeed = await this._fetchOfflineSeedCatalogRaw();
+  const pack = (rawSeed?.items || []).find((x) => x.id === packId) || (this.data?.items || []).find((x) => x.id === packId);
+  if (!pack) {
+   throw new Error('未在离线种子目录中找到该资料包');
+  }
+  const isQuiz = pack.kind === 'quiz' || pack.kind === 'code-practice';
+  const instMap = this._readLocalStoreInstalledMap();
+  if (isQuiz) {
+   const qs = Array.isArray(pack.seed_questions) && pack.seed_questions.length
+    ? pack.seed_questions
+    : (pack.sample_questions || []).map((sq) => ({
+       stem: sq.stem || sq.question || '',
+       qtype: sq.qtype || (Array.isArray(sq.options) && sq.options.length ? 'choice' : 'short'),
+       options: Array.isArray(sq.options) ? sq.options : [],
+       answer: sq.answer ?? '',
+       explanation: sq.explanation || '',
+       concepts: Array.isArray(sq.concepts) ? sq.concepts : (pack.subjects || []),
+       difficulty: sq.difficulty ?? 0.5,
+       source: pack.attribution || '离线种子包',
+      }));
+   const savedSet = upsertLocalQuestionSet({
+    id: `store_${pack.id}`,
+    name: pack.title,
+    source: 'store_seed',
+    description: pack.description || '',
+    questions: qs,
+   });
+   const cnt = qs.length;
+   instMap[pack.id] = { target_type: 'set', target_id: savedSet?.id || `store_${pack.id}`, target_name: pack.title, imported_count: cnt, current_count: cnt };
+   this._writeLocalStoreInstalledMap(instMap);
+   window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'store_seed_install' } }));
+   return { ok: true, target_type: 'set', target_id: savedSet?.id || `store_${pack.id}`, target_name: pack.title, imported: cnt, imported_count: cnt, skipped: 0 };
+  }
+  const kb = await createLocalKbOffline(pack.title, pack.description || '');
+  const docs = Array.isArray(pack.builtin_docs) && pack.builtin_docs.length
+   ? pack.builtin_docs
+   : (pack.sample_docs || []).map((sd, idx) =>
+      typeof sd === 'string'
+       ? { title: `${pack.title} · 精选 ${idx + 1}`, text: `# ${pack.title}\n\n${sd}\n\n${pack.description || ''}`, source: `store:${pack.id}/sample_${idx + 1}.md` }
+       : sd
+     );
+  let imported = 0;
+  for (const doc of docs) {
+   if (!doc || !String(doc.text || doc.title || '').trim()) continue;
+   await addLocalKbDocOffline(kb.id, kb.name, {
+    title: doc.title || pack.title,
+    text: doc.text || doc.title,
+    source: doc.source || `store:${pack.id}`,
+   });
+   imported += 1;
+  }
+  instMap[pack.id] = { target_type: 'kb', target_id: kb.id, target_name: kb.name, imported_count: imported, current_count: imported };
+  this._writeLocalStoreInstalledMap(instMap);
+  window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'store_seed_install' } }));
+  return { ok: true, target_type: 'kb', target_id: kb.id, target_name: kb.name, imported, imported_count: imported, skipped: 0 };
+ }
+
  async handleInstallPack(packId, onDone = null) {
   if (!packId || this.busyPackIds.has(packId)) return;
+  if (isDesktopConnected()) {
+   this.busyPackIds.add(packId);
+   if (typeof onDone === 'function') this._dlCallbacksByPack.set(packId, onDone);
+   this._patchDownloadUIInPlace();
+   try {
+    const startRes = await api.post(`/api/store/packs/${encodeURIComponent(packId)}/install/start`, {});
+    const job = startRes?.job || null;
+    if (job?.job_id) {
+     this.downloadJobs.set(job.job_id, job);
+     this._dlPrevStatusById.set(job.job_id, job.status);
+     this._dlActiveCount = Math.max(this._dlActiveCount, isActiveDownloadStatus(job.status) ? 1 : 0);
+     this._patchDownloadUIInPlace();
+     await this._syncDownloadJobs();
+     if (isActiveDownloadStatus(job.status)) this._startDownloadPolling();
+     return;
+    }
+    throw new Error('empty_download_job');
+   } catch (err) {
+    // 兼容旧版未重启后端（404/405 回退同步 install）
+    if (err?.status === 404 || err?.status === 405) {
+     try {
+      const res = await api.post(`/api/store/packs/${encodeURIComponent(packId)}/install`, {});
+      const unit = res.target_type === 'kb' ? '篇资料' : '道题';
+      const dest = res.target_type === 'kb' ? '参考资料库' : '练习题库';
+      const outcome = this._evaluateImportResult(res, { unit, dest, targetName: res.target_name || '' });
+      toast(outcome.message, outcome.sym, 4400);
+      await this.app.chat?.refreshMeta?.().catch(() => {});
+      if (onDone && (outcome.hasImported || outcome.skipped > 0)) onDone(res);
+     } catch (legacyErr) {
+      toast(legacyErr?.message || '下载导入失败，请稍后重试', '✕', 4600);
+     } finally {
+      this.busyPackIds.delete(packId);
+      this._dlCallbacksByPack.delete(packId);
+      await this.loadCatalog({ preserveShell: true });
+     }
+     return;
+    }
+    this.busyPackIds.delete(packId);
+    this._dlCallbacksByPack.delete(packId);
+    this._patchDownloadUIInPlace();
+    toast(err?.message || '启动下载任务失败，请稍后重试', '✕', 4600);
+    return;
+   }
+  }
+
   this.busyPackIds.add(packId);
   if (this.root?.querySelector('#storeResultsHost')) this._patchResultsInPlace();
   else this.render();
   try {
-   const res = await api.post(`/api/store/packs/${encodeURIComponent(packId)}/install`, {});
+   let res = null;
+   try {
+    res = await api.post(`/api/store/packs/${encodeURIComponent(packId)}/install`, {});
+   } catch {}
+   if (!res || (!res.imported && !res.imported_count && !res.ok)) {
+    res = await this._installOfflineSeedPack(packId);
+   } else {
+    const instMap = this._readLocalStoreInstalledMap();
+    instMap[packId] = {
+     target_type: res.target_type || 'set',
+     target_id: res.target_id || `store_${packId}`,
+     target_name: res.target_name || '',
+     imported_count: res.imported ?? res.imported_count ?? 1,
+     current_count: res.imported ?? res.imported_count ?? 1,
+    };
+    this._writeLocalStoreInstalledMap(instMap);
+   }
    const unit = res.target_type === 'kb' ? '篇资料' : '道题';
    const dest = res.target_type === 'kb' ? '参考资料库' : '练习题库';
    const outcome = this._evaluateImportResult(res, {
@@ -1716,7 +2488,15 @@ export class StoreController {
     mRoot.querySelector('#btnRmCancel').onclick = close;
     mRoot.querySelector('#btnRmOk').onclick = async () => {
      try {
-      const res = await api.del(`/api/store/packs/${encodeURIComponent(packId)}/install`);
+      let res = { removed_items: 0 };
+      if (isDesktopConnected()) {
+       res = await api.del(`/api/store/packs/${encodeURIComponent(packId)}/install`);
+      } else {
+       res = await api.del(`/api/store/packs/${encodeURIComponent(packId)}/install`).catch(() => ({ removed_items: 1 }));
+       const instMap = this._readLocalStoreInstalledMap();
+       delete instMap[packId];
+       this._writeLocalStoreInstalledMap(instMap);
+      }
       close();
       toast(`已移除 ${title.slice(0, 22)}（清理 ${res.removed_items || 0} 条）`, '✓');
       await this.app.chat?.refreshMeta?.().catch(() => {});
@@ -1732,11 +2512,25 @@ export class StoreController {
 
  async openPackDetailModal(packId) {
   let detail;
-  try {
-   detail = await api.get(`/api/store/packs/${encodeURIComponent(packId)}`);
-  } catch (err) {
-   toast(err?.message || '加载详情失败', '✕');
-   return;
+  if (!isDesktopConnected()) {
+   const rawSeed = await this._fetchOfflineSeedCatalogRaw();
+   const instMap = this._readLocalStoreInstalledMap();
+   const hit = (rawSeed?.items || []).find((x) => x.id === packId) || (this.data?.items || []).find((x) => x.id === packId);
+   if (hit) {
+    detail = { ...hit, installed: Boolean(instMap[hit.id] || hit.installed), installed_info: instMap[hit.id] || hit.installed_info };
+   }
+  }
+  if (!detail) {
+   try {
+    detail = await api.get(`/api/store/packs/${encodeURIComponent(packId)}`);
+   } catch (err) {
+    const hit = (this.data?.items || []).find((x) => x.id === packId);
+    if (hit) detail = hit;
+    else {
+     toast(err?.message || '加载详情失败', '✕');
+     return;
+    }
+   }
   }
   const isLink = detail.kind === 'link-only' || detail.delivery === 'link-only';
   const isQuiz = detail.kind === 'quiz' || detail.kind === 'code-practice';
@@ -1835,6 +2629,11 @@ export class StoreController {
      this.openTranslatePackModal(packId, detail.title);
     });
     mRoot.querySelector('#btnDetInstall')?.addEventListener('click', async () => {
+     if (isDesktopConnected()) {
+      close();
+      await this.handleInstallPack(packId);
+      return;
+     }
      const btn = mRoot.querySelector('#btnDetInstall');
      if (btn) {
       btn.disabled = true;
@@ -2394,7 +3193,7 @@ export class StoreController {
     const renderEstimateSummary = (est) => {
      const trackTxt = est.show_usd
       ? `按量计费轨 · 预估参考费用 ~$${Number(est.estimated_cost_usd || 0).toFixed(4)} USD`
-      : `配额/免费/演示轨（${esc(est.billing_mode || 'quota')}，无虚拟美元账单）`;
+      : `配额、免费或演示模式（${esc(est.billing_mode || 'quota')}，无虚拟美元账单）`;
      const blockHtml = est.budget_blocked
       ? `<div style="color:var(--err);margin-top:4px;font-weight:600">已达每日预算上限（已暂停）：${esc(est.budget_reason || '已触达今日配额上限')}</div>`
       : '';

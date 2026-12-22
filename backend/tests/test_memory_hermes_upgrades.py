@@ -98,7 +98,8 @@ def test_frozen_session_prefix_immutable_mid_session_and_delta_emitted(monkeypat
     assert len(cap.captured_requests) == 1
     sys_t1 = cap.captured_requests[0].system or ""
     assert "<learner>" in sys_t1
-    assert "<frozen_memory>" in sys_t1
+    assert "<study_memory>" in sys_t1
+    assert "<frozen_memory>" not in sys_t1
     assert "换元积分" in sys_t1
     # 已冻结进静态前缀的核心记忆不应重复塞进第 1 轮尾部动态 <memory>
     assert "用户 卡住 换元积分" not in (cap.captured_requests[0].system_dynamic or "")

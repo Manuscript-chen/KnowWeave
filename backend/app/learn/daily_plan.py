@@ -74,7 +74,7 @@ def _check_date(d: str | None) -> str:
 
 
 def days_remaining_to(target_date: str | None, today: _date | None = None) -> int | None:
-    """统一的目标倒计时口径：按逻辑自然日直接相减，同一天各处严格一致。"""
+    """统一的目标倒计时口径：按逻辑自然日直接相减（未来 > 0、今日 == 0、已过期 < 0），各处严格一致。"""
     if not target_date:
         return None
     try:
@@ -82,7 +82,7 @@ def days_remaining_to(target_date: str | None, today: _date | None = None) -> in
     except ValueError:
         return None
     base = today or config.logical_today()
-    return max(0, (d - base).days)
+    return (d - base).days
 
 
 
@@ -106,12 +106,154 @@ def _is_isolated_note_path(path: str | None) -> bool:
 
 
 # ================================================================ 目标
-def _goal_out(r: dict | None) -> dict | None:
+_GOAL_NAME_NORM_RE = re.compile(r"[\s_\-·/\\()（）\[\]【】,，:：]+")
+_GOAL_TOKEN_RE = re.compile(r"[A-Za-z0-9]{2,}|[\u4e00-\u9fff]{2,}")
+
+
+def _norm_goal_concept_key(text: str | None) -> str:
+    return _GOAL_NAME_NORM_RE.sub("", str(text or "")).casefold()
+
+
+def _load_goal_progress_concepts() -> list[dict[str, Any]]:
+    try:
+        return db.q(
+            "SELECT id, name, subject, mastery, status FROM concepts "
+            "WHERE COALESCE(kind, 'concept') != 'idea'"
+        )
+    except Exception:  # noqa: BLE001
+        log.debug("Failed loading concepts for goal_progress computation", exc_info=True)
+        return []
+
+
+def _compute_goal_progress(
+    goal_row: dict[str, Any],
+    concepts_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """确定性计算长期目标的累计概念掌握进度（0 LLM，支持目标拆解长名与实学短名同科对齐）。"""
+    from ..graph import subjects as _subjects
+
+    all_c = _load_goal_progress_concepts() if concepts_rows is None else concepts_rows
+    title = str(goal_row.get("title") or "").strip()
+    raw_refs = [str(x).strip() for x in (goal_row.get("concepts") or []) if str(x).strip()]
+    goal_subj = _subjects.normalize_subject("", title)
+
+    by_id: dict[str, dict[str, Any]] = {}
+    by_norm: dict[str, dict[str, Any]] = {}
+    enriched: list[tuple[dict[str, Any], str, str, set[str]]] = []
+    for c in all_c:
+        cid = str(c.get("id") or "").strip()
+        cname = str(c.get("name") or "").strip()
+        if not cid or not cname:
+            continue
+        cnorm = _norm_goal_concept_key(cname)
+        csubj = _subjects.normalize_subject(str(c.get("subject") or ""), cname)
+        ctoks = {t.casefold() for t in _GOAL_TOKEN_RE.findall(cname) if len(t) >= 2}
+        by_id[cid] = c
+        prev = by_norm.get(cnorm)
+        if prev is None or float(c.get("mastery") or 0.0) > float(prev.get("mastery") or 0.0):
+            by_norm[cnorm] = c
+        enriched.append((c, cnorm, csubj, ctoks))
+
+    def _same_track(subj_a: str, subj_b: str) -> bool:
+        if not subj_a or not subj_b:
+            return True
+        if subj_a == subj_b:
+            return True
+        return _subjects.are_subjects_same_track(subj_a, subj_b)
+
+    def _match_ref(ref: str) -> dict[str, Any] | None:
+        exact = by_id.get(ref) or by_norm.get(_norm_goal_concept_key(ref))
+        ref_name = str(exact.get("name") or ref) if exact else ref
+        ref_norm = _norm_goal_concept_key(ref_name)
+        ref_subj = (
+            _subjects.normalize_subject(str(exact.get("subject") or ""), ref_name)
+            if exact
+            else (_subjects.normalize_subject("", ref_name) or goal_subj)
+        )
+        exact_m = float(exact.get("mastery") or 0.0) if exact else -1.0
+        # 精确命中且已有真实掌握进展时直接采用；若精确命中的概念仍为 0% 或未命中，
+        # 在同科内寻找规范子串 / 共享技术词的实学短名概念对齐最高掌握度
+        if exact is not None and exact_m > 0.0:
+            return exact
+        if len(ref_norm) < 2:
+            return exact
+        ref_toks = {t.casefold() for t in _GOAL_TOKEN_RE.findall(ref_name) if len(t) >= 2}
+        best: dict[str, Any] | None = exact
+        best_m = exact_m
+        for cand, cnorm, csubj, ctoks in enriched:
+            if not cnorm or len(cnorm) < 2:
+                continue
+            cand_m = float(cand.get("mastery") or 0.0)
+            if cand_m <= best_m:
+                continue
+            if ref_subj and csubj and not _same_track(ref_subj, csubj):
+                continue
+            sub_hit = (cnorm in ref_norm) or (ref_norm in cnorm)
+            tok_overlap = len(ref_toks & ctoks) if (ref_toks and ctoks) else 0
+            if sub_hit or tok_overlap >= 2:
+                best = cand
+                best_m = cand_m
+        return best
+
+    evaluated: list[dict[str, Any] | None] = []
+    if raw_refs:
+        for ref in raw_refs:
+            evaluated.append(_match_ref(ref))
+    elif goal_subj and goal_subj not in _subjects.GENERIC_SUBJECTS:
+        evaluated = [c for c, _cn, csubj, _ct in enriched if csubj and _same_track(goal_subj, csubj)]
+
+    total = len(evaluated)
+    if total == 0:
+        return {
+            "ratio": 0.0,
+            "pct": 0,
+            "mastered": 0,
+            "learning": 0,
+            "total": 0,
+            "avg_mastery": 0.0,
+        }
+
+    mastered = 0
+    learning = 0
+    mastery_sum = 0.0
+    credit_sum = 0.0
+    for c in evaluated:
+        if not c:
+            continue
+        m = max(0.0, min(1.0, float(c.get("mastery") or 0.0)))
+        st = str(c.get("status") or "new").strip().lower()
+        mastery_sum += m
+        if st == "mastered" or m >= 0.78:
+            mastered += 1
+            credit_sum += 1.0
+        else:
+            if st in ("learning", "review") or m > 0.0:
+                learning += 1
+            credit_sum += m
+
+    avg_mastery = round(mastery_sum / total, 4)
+    ratio = round(max(0.0, min(1.0, credit_sum / total)), 4)
+    return {
+        "ratio": ratio,
+        "pct": int(round(ratio * 100)),
+        "mastered": mastered,
+        "learning": learning,
+        "total": total,
+        "avg_mastery": avg_mastery,
+    }
+
+
+def _goal_out(r: dict | None, *, concepts_rows: list[dict[str, Any]] | None = None) -> dict | None:
     if r is None:
         return None
     r["concepts"] = config.loads(r.get("concepts"), []) or []
     r["active"] = bool(r.get("active"))
-    r["days_remaining"] = days_remaining_to(r.get("target_date"))
+    rem = days_remaining_to(r.get("target_date"))
+    r["days_remaining"] = rem
+    r["is_overdue"] = bool(rem is not None and rem < 0)
+    r["overdue_days"] = abs(rem) if (rem is not None and rem < 0) else 0
+    r["is_due_today"] = bool(rem == 0)
+    r["goal_progress"] = _compute_goal_progress(r, concepts_rows=concepts_rows)
     return r
 
 
@@ -301,7 +443,11 @@ def get_goal(goal_id: str) -> dict | None:
 def list_goals(active_only: bool = False) -> list[dict]:
     dedupe_active_goals()
     sql = "SELECT * FROM goals" + (" WHERE active=1" if active_only else "") + " ORDER BY created"
-    return [_goal_out(r) for r in db.q(sql)]  # type: ignore[misc]
+    rows = db.q(sql)
+    if not rows:
+        return []
+    concepts_rows = _load_goal_progress_concepts()
+    return [_goal_out(r, concepts_rows=concepts_rows) for r in rows]  # type: ignore[misc]
 
 
 def update_goal(goal_id: str, fields: dict) -> dict:
@@ -432,7 +578,7 @@ def starter_concepts_for_identity(stage: str = "", major: str = "", title: str =
     return subj, [
         {
             "name": clean_title,
-            "summary": f"围绕「{clean_title}」的具体学习起点（开始聊天或打 #Tag 后将按实际内容自动长出原子路径）。",
+            "summary": f"围绕“{clean_title}”的具体学习起点（开始聊天或打 #Tag 后将按实际内容自动长出学习路径）。",
         },
     ]
 
@@ -1302,7 +1448,7 @@ def _build_plan(d: str) -> dict:
             blocks.append({
                 "kind": "prereq",
                 "title": f"前置补漏：{clean_pn}",
-                "detail": (f"学「{anchor_name}」前建议先补 · " if anchor_name else "前置薄弱预警 · ") + pn["reason"],
+                "detail": (f"学“{anchor_name}”前建议先补 · " if anchor_name else "前置薄弱预警 · ") + pn["reason"],
                 "minutes": m,
                 "refs": [pn["id"]],
                 "concept_id": pn["id"],
@@ -2026,7 +2172,7 @@ def insert_prereq_block(concept_ref: str, anchor_name: str = "", date: str | Non
     ret_map = _concept_retrievability_map([c]) if c else {}
     r_val = round(float(ret_map.get(cid, 0.0)), 3)
     clean_cname = _concise_concept_label(_clean_topic_label(cname)) or cname
-    detail_prefix = f"学「{_concise_concept_label(anchor_name)}」前先补 · " if anchor_name else "前置补漏 · "
+    detail_prefix = f"学“{_concise_concept_label(anchor_name)}”前先补 · " if anchor_name else "前置补漏 · "
     new_blk = {
         "kind": "prereq",
         "title": f"前置补漏：{clean_cname}",
@@ -2120,7 +2266,7 @@ def _reroute_plan_to_focus(
             new_blocks.append({
                 "kind": "prereq",
                 "title": f"前置补漏：{clean_pn}",
-                "detail": (f"学「{anchor_name}」前建议先补 · " if anchor_name else "前置薄弱预警 · ") + pn["reason"],
+                "detail": (f"学“{anchor_name}”前建议先补 · " if anchor_name else "前置薄弱预警 · ") + pn["reason"],
                 "minutes": m,
                 "refs": [pid],
                 "concept_id": pid,
@@ -2226,7 +2372,7 @@ def _reroute_plan_to_focus(
         new_blocks.append({
             "kind": "new",
             "title": f"学习新概念：{rc_name}",
-            "detail": (rc.get("summary") or f"围绕「{topic}」的同主题延伸节点")[:120],
+            "detail": (rc.get("summary") or f"围绕“{topic}”的同主题延伸节点")[:120],
             "minutes": m,
             "refs": [rc_id or rc_name],
             "concept_id": rc_id,
@@ -2268,7 +2414,7 @@ def _reroute_plan_to_focus(
         new_blocks.append({
             "kind": "new",
             "title": f"复述与巩固：{topic}",
-            "detail": f"用自己的话梳理「{topic}」的核心步骤与易错点，并完成 1–2 题自测",
+            "detail": f"用自己的话梳理“{topic}”的核心步骤与易错点，并完成 1–2 题自测",
             "minutes": cons_m,
             "refs": [focus_cid or topic],
             "concept_id": focus_cid,
@@ -2485,7 +2631,7 @@ def adjust_plan(
         if not tgt:
             raise DomainValueError("ERR_LEARN_PLAN_TARGET_REQUIRED", params={"action": act})
         updated = insert_prereq_block(tgt, anchor_name=reason, date=d, auto=False)
-        return {"ok": True, "action": act, "summary": f"已将前置补漏「{tgt}」插入今日计划首位。", "plan": updated}
+        return {"ok": True, "action": act, "summary": f"已将前置补漏“{tgt}”插入今日计划首位。", "plan": updated}
 
     if act == "add_parking":
         if not tgt:
@@ -2493,7 +2639,7 @@ def adjust_plan(
         add_parking(tgt, reason or "来自今日计划暂存", session_id)
         _hydrate_plan_metrics(plan)
         _save_plan(plan)
-        return {"ok": True, "action": act, "summary": f"已将「{tgt}」放入今日计划底部的稍后查抽屉。", "plan": plan}
+        return {"ok": True, "action": act, "summary": f"已将“{tgt}”放入今日计划底部的稍后查抽屉。", "plan": plan}
 
     if act == "set_budget":
         if minutes is None:
@@ -2524,7 +2670,7 @@ def adjust_plan(
                 blk["minutes"] = max(10, min(min(90, budget_cap), int(minutes)))
             blk["pinned_today"] = True
             blocks.insert(0, blk)
-            msg = f"已将「{blk.get('title')}」置顶到今日计划首位。"
+            msg = f"已将“{blk.get('title')}”置顶到今日计划首位。"
         else:
             c = _resolve(tgt)
             m = max(10, min(min(90, budget_cap), int(minutes or MIN_PER_NEW)))
@@ -2544,7 +2690,7 @@ def adjust_plan(
             }
             blocks.insert(0, new_blk)
             plan["empty"] = False
-            msg = f"已将「{tgt}」新增并置顶到今日计划首位。"
+            msg = f"已将“{tgt}”新增并置顶到今日计划首位。"
         plan["blocks"] = blocks
         _dedupe_and_enforce_budget(plan, defer_overflow=True)
         _hydrate_plan_metrics(plan)
@@ -2562,7 +2708,7 @@ def adjust_plan(
                 found_idx = i
                 break
         if found_idx < 0:
-            return {"ok": False, "action": act, "summary": f"今日计划中未找到与「{tgt}」匹配的任务。", "plan": plan}
+            return {"ok": False, "action": act, "summary": f"今日计划中未找到与“{tgt}”匹配的任务。", "plan": plan}
         removed = blocks.pop(found_idx)
         deferred = list(plan.get("deferred_blocks") or [])
         deferred.insert(0, removed)
@@ -2570,7 +2716,7 @@ def adjust_plan(
         plan["deferred_blocks"] = deferred[:6]
         _hydrate_plan_metrics(plan)
         _save_plan(plan)
-        return {"ok": True, "action": act, "summary": f"已将「{removed.get('title')}」顺延至今日计划底部抽屉。", "plan": plan}
+        return {"ok": True, "action": act, "summary": f"已将“{removed.get('title')}”顺延至今日计划底部抽屉。", "plan": plan}
 
     if act == "promote_drawer":
         if not tgt:
@@ -2592,7 +2738,7 @@ def adjust_plan(
             plan["dismissed_rollover"] = dismissed
             _save_plan(plan)
             return adjust_plan("prioritize", target=hit_r.get("concept_name") or hit_r["title"], minutes=hit_r.get("minutes"), reason=hit_r.get("detail") or "", date=d)
-        return {"ok": False, "action": act, "summary": f"抽屉中未找到「{tgt}」。", "plan": plan}
+        return {"ok": False, "action": act, "summary": f"抽屉中未找到“{tgt}”。", "plan": plan}
 
     if act == "dismiss_rollover":
         if not tgt:
@@ -2608,7 +2754,7 @@ def adjust_plan(
         ]
         _hydrate_plan_metrics(plan)
         _save_plan(plan)
-        return {"ok": True, "action": act, "summary": f"已清除顺延项「{tgt}」。", "plan": plan}
+        return {"ok": True, "action": act, "summary": f"已清除顺延项“{tgt}”。", "plan": plan}
 
     raise DomainValueError("ERR_LEARN_PLAN_ACTION_UNSUPPORTED", params={"action": act})
 
@@ -2808,12 +2954,14 @@ _DISCIPLINE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"卡诺图|布尔代数|德摩根|触发器|锁存器|状态机|\bFSM\b|Moore|Mealy|组合逻辑|时序约束|建立时间|保持时间|竞争.?冒险|格雷码|数字电路", re.I), "数字逻辑电路"),
     (re.compile(r"虚拟内存|虚存|多级页表|页表|缺页|Belady|页面置换|(?<![A-Za-z])LRU(?![A-Za-z])|改进型\s*CLOCK|(?<![A-Za-z])CLOCK(?![A-Za-z])|访问位|修改位|有效访问时间|(?<![A-Za-z])EAT(?![A-Za-z])|(?<![A-Za-z])TLB(?![A-Za-z])|快表|物理地址|物理页框|物理内存|逻辑地址|进程调度|进程状态|互斥同步|死锁|信号量|操作系统", re.I), "操作系统"),
     (re.compile(r"计算机组成|计组|Cache\s*命中率|二维数组|行列遍历|脏位|Dirty\s*Bit|写回法?|写直达|局部性原理|组相联|直接映射|全相联|块内偏移|主存地址|(?<![A-Za-z])Cache(?![A-Za-z])|流水线|指令系统|总线|主存|微程序|寻址方式|定点数|浮点数|IEEE\s*754|补码|原码|反码", re.I), "计算机组成原理"),
-    (re.compile(r"\bTCP\b|\bUDP\b|\bHTTP\b|\bIP\b|拥塞控制|可靠传输|滑动窗口|三次握手|路由协议|OSPF|计算机网络", re.I), "计算机网络"),
-    (re.compile(r"B\+?\s*树|复合索引|最左前缀|\bSQL\b|MVCC|WAL|事务\s*ACID|崩溃恢复|数据库", re.I), "数据库系统"),
+    (re.compile(r"抗混叠|奈奎斯特|采样定理|数字信号处理|信号采样|(?<![A-Za-z])(?:FFT|DFT|FIR|IIR|DSP)(?![A-Za-z])|混叠|频谱泄漏", re.I), "信号处理"),
+    (re.compile(r"\bTCP\b|\bUDP\b|\bHTTP\b|\bIP\b|CLOSE_WAIT|TIME_WAIT|拥塞控制|可靠传输|滑动窗口|三次握手|路由协议|OSPF|计算机网络", re.I), "计算机网络"),
+    (re.compile(r"B\+?\s*树|复合索引|联合索引|最左前缀|\bSQL\b|MySQL|InnoDB|Redis|缓存穿透|缓存击穿|缓存雪崩|MVCC|WAL|事务\s*ACID|崩溃恢复|数据库", re.I), "数据库系统"),
+    (re.compile(r"Kafka|RabbitMQ|RocketMQ|消息队列|泄洪|削峰|背压|限流|令牌桶|漏桶|熔断|微服务|分布式|后端架构|后端工程", re.I), "分布式与后端"),
     (re.compile(r"数据结构|链表|栈|队列|哈希表|散列表|Dijkstra|迪杰斯特拉|Kruskal|Prim|AOV|拓扑排序|最短路|\bBFS\b|\bDFS\b|图的遍历|邻接表|邻接矩阵|二叉树|红黑树|二分查找|动态规划|贪心|分治|堆排序|快排|归并排序", re.I), "算法与图论"),
     (re.compile(r"离散数学|二元关系|命题逻辑|谓词|群论|等价关系|偏序|布尔格", re.I), "离散数学"),
     (re.compile(r"vptr|vtable|虚函数|多态|封装|继承|SOLID|面向对象|RAII|智能指针|asyncio|协程|生成器|装饰器|指针内存", re.I), "编程语言机理"),
-    (re.compile(r"政治|马原|马克思主义|毛中特|思修|史纲|近代史|辩证法|辩证否定|扬弃|主要矛盾|次要矛盾|矛盾关系|矛盾|唯物论|政经|肖秀荣", re.I), "政治"),
+    (re.compile(r"政治|马原|马克思主义|毛中特|思修|史纲|近代史|辩证法|辩证否定|扬弃|主要矛盾|次要矛盾|基本矛盾|阶级矛盾|社会矛盾|矛盾关系|矛盾论|对立统一|唯物论|政经|肖秀荣", re.I), "政治"),
     (re.compile(r"英语|英文|阅读理解|长难句|主谓宾|句法骨架|同义替换|完形填空|主旨题|指代回溯|雅思|托福|CET-?[46]|四级|六级|英文写作", re.I), "英语"),
     (re.compile(r"日语|法语|德语|西班牙语|韩语|外语|假名|五段动词|一段动词|て形|助词|时态|虚拟语气|从句|词汇|语法|JLPT|N[1-5]\b", re.I), "外语学习"),
     (re.compile(r"物理(?!地址|页|块|内存|层|化学)|力学|电磁|麦克斯韦|热力学|光学|量子|相对论|牛顿|拉格朗日|哈密顿", re.I), "物理"),

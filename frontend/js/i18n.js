@@ -667,7 +667,7 @@ function _isProtectedNode(el, selector) {
  }
 }
 
-const I18N_ATTRS = ['placeholder', 'title', 'aria-label', 'data-tip'];
+const I18N_ATTRS = ['placeholder', 'title', 'aria-label', 'data-tip', 'data-kw-tip'];
 
 export function translateUiSubtree(root = typeof document !== 'undefined' ? document.body : null, lang = getUiLang()) {
  if (!root || typeof document === 'undefined') return;
@@ -712,7 +712,7 @@ export function translateUiSubtree(root = typeof document !== 'undefined' ? docu
  };
 
  if (targetEl.nodeType === 1) processElementAttrs(targetEl);
- const elems = targetEl.querySelectorAll ? targetEl.querySelectorAll('[placeholder],[title],[aria-label],[data-tip]') : [];
+ const elems = targetEl.querySelectorAll ? targetEl.querySelectorAll('[placeholder],[title],[aria-label],[data-tip],[data-kw-tip]') : [];
  for (let i = 0; i < elems.length; i++) processElementAttrs(elems[i]);
 
  // 2. 翻译/还原文本节点（跳过正文、代码、公式、题干、用户会话/笔记标题）
@@ -829,7 +829,14 @@ export function applyStaticI18n(root = document) {
   });
   root.querySelectorAll('[data-i18n-title]').forEach((el) => {
     const k = el.getAttribute('data-i18n-title');
-    if (k) el.setAttribute('title', t(k, el.getAttribute('title') || ''));
+    if (!k) return;
+    const translated = t(k, el.getAttribute('data-kw-tip') || el.getAttribute('title') || '');
+    if (el.hasAttribute('data-tip') || el.hasAttribute('data-kw-tip')) {
+      el.setAttribute('data-kw-tip', translated);
+      el.removeAttribute('title');
+    } else {
+      el.setAttribute('title', translated);
+    }
   });
   startI18nObserver();
   translateUiSubtree(root === document ? document.body : root, lang);

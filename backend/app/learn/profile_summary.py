@@ -415,20 +415,31 @@ def _build_structured_markdown_zh(snap: dict[str, Any]) -> str:
     # 2) 学习节奏与习惯
     lines.append("## 学习节奏与习惯")
     p = snap["prefs"]
+    ts = snap["ts_prefs"]
     order_txt = learner.PREF_OPTIONS["order"].get(str(p.get("order") or "inductive"), "先例子后定义")
-    way_txt = learner.PREF_OPTIONS["way"].get(str(p.get("way") or "lecture"), "直接讲授")
+    raw_way = str(p.get("way") or "lecture")
+    base_style_key = str(ts.get("base_style") or "guided")
+    # 默认 way=lecture 与默认 base_style=guided 在档案内部口径对齐，避免同页自相矛盾
+    way_txt = "" if (raw_way == "lecture" and base_style_key == "guided") else learner.PREF_OPTIONS["way"].get(raw_way, "")
     form_txt = learner.PREF_OPTIONS["form"].get(str(p.get("form") or "text"), "文字为主")
     pace_map = {"slow": "偏细致从容", "normal": "张弛适中", "fast": "紧凑高效"}
     pace_txt = pace_map.get(str(p.get("pace") or "normal"), "张弛适中")
     lines.append(f"- **每日投入**：约 {snap['daily_minutes']} 分钟（{pace_txt}）")
-    lines.append(f"- **理解方式**：偏好{order_txt}，{way_txt}、{form_txt}")
+    style_bits = [b for b in (order_txt, way_txt, form_txt) if b]
+    lines.append(f"- **理解方式**：偏好{'、'.join(style_bits)}")
     lines.append("")
 
     # 3) 讲解与写作偏好
     lines.append("## 讲解与写作偏好")
-    ts = snap["ts_prefs"]
-    base_txt = _BASE_STYLE_ZH.get(str(ts.get("base_style") or "guided"), _BASE_STYLE_ZH["guided"])
+    base_txt = _BASE_STYLE_ZH.get(base_style_key, _BASE_STYLE_ZH["guided"])
     lines.append(f"- **沟通基调**：{base_txt}")
+    covered_cores: list[str] = []
+    for g in snap["goals"][:4]:
+        gt = str(g.get("title") or "").strip()
+        if gt:
+            covered_cores.append(learner._norm_rule_text_core(gt))
+    if snap["goal_text"]:
+        covered_cores.append(learner._norm_rule_text_core(snap["goal_text"]))
     for h in snap["habits"][:6]:
         txt = _strip_corner_quotes(str(h.get("text") or ""))
         if not txt:
@@ -436,23 +447,57 @@ def _build_structured_markdown_zh(snap: dict[str, Any]) -> str:
         subj = _strip_corner_quotes(str(h.get("subject") or "global"))
         label = "通用习惯" if subj == "global" else f"{subj}习惯"
         lines.append(f"- **{label}**：{txt}")
+        covered_cores.append(learner._norm_rule_text_core(txt))
     if snap["custom_instructions"]:
         lines.append(f"- **额外叮嘱**：{_strip_corner_quotes(snap['custom_instructions'][:140])}")
+        covered_cores.append(learner._norm_rule_text_core(snap["custom_instructions"]))
     lines.append("")
 
-    # 4) 长期记住的要点
+    # 4) 长期记住的要点（自动格式化为自然人话，并跳过上方目标与习惯已覆盖的重复条目）
     lines.append("## 长期记住的要点")
     if not snap["mem_enabled"]:
         lines.append("- **已暂停参考**：当前关闭了参考已保存记忆，AI 对话暂不读取自动记忆与本档案")
     elif snap["memories"]:
         seen_mem: set[str] = set()
         added_mem = 0
+        pred_prefix_map = {
+            "卡住": "易卡点：",
+            "掌握": "已掌握：",
+            "擅长": "熟悉方向：",
+            "偏好": "个人偏好：",
+            "目标": "",
+            "背景": "",
+            "关注": "",
+            "事实": "",
+            "学习": "正在学习：",
+            "记录": "",
+            "复习": "近期复习：",
+            "实践": "实践方向：",
+            "使用": "常用工具：",
+            "遇到": "遇到的问题：",
+            "准备": "备考与准备：",
+            "完成": "已完成：",
+        }
         for m in snap["memories"]:
-            c_txt = re.sub(r"^用户\s*(?:目标|背景|偏好|关注|事实)\s*", "", str(m.get("content") or "").strip())
-            c_txt = _strip_corner_quotes(c_txt)
+            raw_c = _strip_corner_quotes(str(m.get("content") or "").strip())
+            m_tr = re.match(
+                r"^用户\s*(卡住|掌握|擅长|偏好|目标|背景|关注|事实|学习|记录|复习|实践|使用|遇到|准备|完成)\s+(.+)$",
+                raw_c,
+            )
+            if m_tr:
+                pred_k, obj_txt = m_tr.group(1), m_tr.group(2).strip()
+                c_txt = f"{pred_prefix_map.get(pred_k, '')}{obj_txt}"
+            else:
+                c_txt = raw_c
             if len(c_txt) < 3:
                 continue
-            key_norm = c_txt.casefold()
+            obj_core = learner._norm_rule_text_core(m_tr.group(2) if m_tr else c_txt)
+            if obj_core and len(obj_core) >= 4 and any(
+                c and (obj_core == c or obj_core in c or c in obj_core)
+                for c in covered_cores
+            ):
+                continue
+            key_norm = obj_core or c_txt.casefold()
             if key_norm in seen_mem:
                 continue
             seen_mem.add(key_norm)
@@ -461,7 +506,7 @@ def _build_structured_markdown_zh(snap: dict[str, Any]) -> str:
             if added_mem >= 8:
                 break
         if added_mem == 0:
-            lines.append("- 暂无沉淀要点，你也可以直接在这里写下希望 AI 长期记住的学习背景")
+            lines.append("- 暂无额外沉淀要点，上方目标与习惯已覆盖当前记录，也可随时直接补充")
     else:
         lines.append("- 暂无沉淀要点，随着对话与练习会自动积累，也可随时直接编辑补充")
     lines.append("")
@@ -538,8 +583,65 @@ def _build_structured_markdown_en(snap: dict[str, Any]) -> str:
     elif snap["memories"]:
         seen_mem: set[str] = set()
         added_mem = 0
+        en_pred_map = {
+            "learn": "Studying: ",
+            "learns": "Studying: ",
+            "record": "",
+            "records": "",
+            "review": "Reviewing: ",
+            "reviews": "Reviewing: ",
+            "practice": "Practicing: ",
+            "practices": "Practicing: ",
+            "use": "Using: ",
+            "uses": "Using: ",
+            "encounter": "Issue noted: ",
+            "encounters": "Issue noted: ",
+            "prepare": "Preparing for: ",
+            "prepares": "Preparing for: ",
+            "complete": "Completed: ",
+            "completes": "Completed: ",
+            "master": "Mastered: ",
+            "masters": "Mastered: ",
+            "prefer": "Preference: ",
+            "prefers": "Preference: ",
+            "struggle": "Sticking point: ",
+            "struggles": "Sticking point: ",
+        }
+        zh_to_en_pred_map = {
+            "卡住": "Sticking point: ",
+            "掌握": "Mastered: ",
+            "擅长": "Strength: ",
+            "偏好": "Preference: ",
+            "目标": "",
+            "背景": "",
+            "关注": "",
+            "事实": "",
+            "学习": "Studying: ",
+            "记录": "",
+            "复习": "Reviewing: ",
+            "实践": "Practicing: ",
+            "使用": "Using: ",
+            "遇到": "Issue noted: ",
+            "准备": "Preparing for: ",
+            "完成": "Completed: ",
+        }
         for m in snap["memories"]:
-            c_txt = _strip_corner_quotes(str(m.get("content") or ""))
+            raw_c = _strip_corner_quotes(str(m.get("content") or ""))
+            m_en = re.match(
+                r"^(?:User|Learner)\s+(learns?|records?|reviews?|practices?|uses?|encounters?|prepares?|completes?|masters?|prefers?|struggles?)(?:\s+(?:for|with|on))?\s+(.+)$",
+                raw_c,
+                re.I,
+            )
+            m_zh = re.match(
+                r"^用户\s*(卡住|掌握|擅长|偏好|目标|背景|关注|事实|学习|记录|复习|实践|使用|遇到|准备|完成)\s+(.+)$",
+                raw_c,
+            )
+            if m_en:
+                c_txt = f"{en_pred_map.get(m_en.group(1).lower(), '')}{m_en.group(2).strip()}"
+            elif m_zh:
+                c_txt = f"{zh_to_en_pred_map.get(m_zh.group(1), '')}{m_zh.group(2).strip()}"
+            else:
+                c_txt = raw_c
             if len(c_txt) < 3:
                 continue
             key_norm = c_txt.casefold()
@@ -751,10 +853,10 @@ async def _polish_sections_with_llm(
     lang_hint = "English" if lang_norm == "en" else ("日本語" if lang_norm == "ja" else "自然温暖的简体中文")
     draft_json = json.dumps(local_sections, ensure_ascii=False)
     prompt = (
-        f"请将下面这份学习者个人画像草稿润色为流畅、真诚、杂志编辑感的自然段落（语言：{lang_hint}）。\n"
+        f"请将下面这份学习者个人画像草稿润色为平实、真诚、像熟悉这位学生的老师写的自然档案段落（语言：{lang_hint}）。\n"
         "严格要求：\n"
         "1. 绝不编造草稿之外的事实、成绩或科目；\n"
-        "2. 严禁出现任何程序开发黑话（如 JSON、数据库、槽位、钩子、V6、三元组）和直角引号；\n"
+        "2. 严禁出现任何程序开发黑话（如 JSON、数据库、槽位、钩子、V6、三元组）、广告/杂志腔、空泛夸奖和直角引号；\n"
         "3. 每段保持 1 至 2 句精炼自然的话；\n"
         '4. 严格输出 JSON：{"overview": "...", "study_style": "...", "current_focus": "...", "explanation_prefs": "...", "weak_spots": "..."}\n\n'
         f"画像草稿：{draft_json}"
@@ -1122,7 +1224,7 @@ async def _parse_update_intent_with_llm(
     from ..providers.registry import llm_for
 
     prompt = (
-        "你是知络学习画像助手。请分析学习者在画像页底部输入框发来的这句话，判断它是纯询问画像内容，还是包含对学习目标/讲解习惯/长期记忆的更新要求。\n"
+        "你是知络学习画像助手。请分析学习者在画像页底部输入框发来的这句话，判断它是纯询问画像内容，还是包含对学习目标、讲解习惯或长期记忆的更新要求。\n"
         f"当前学习画像摘要：{json.dumps(current_summary.get('sections') or {}, ensure_ascii=False)}\n"
         f"学习者输入：{instruction}\n\n"
         "请严格输出 JSON：\n"
@@ -1134,7 +1236,7 @@ async def _parse_update_intent_with_llm(
         '{"kind": "memory_upsert", "content": "要记住的个人学习事实"}, '
         '{"kind": "memory_forget", "keyword": "要淡化或遗忘的旧背景/科目关键词"}'
         "]}\n"
-        "注意：若仅是提问（例如问自己哪块最弱），mutations 必须为空数组 []；严禁使用直角引号或技术术语。"
+        "注意：1) 纯提问时 mutations 必须为空数组 []；2) 讲解方式或回复偏好一律归入 habit_upsert/habit_disable，客观学习背景与学情事实才归入 memory_upsert/memory_forget，避免两边重复存；3) 严禁使用直角引号或技术术语。"
     )
     try:
         llm = llm_for("summarize")

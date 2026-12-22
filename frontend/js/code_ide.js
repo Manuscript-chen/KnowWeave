@@ -15,7 +15,8 @@ import xml from '../vendor/hljs/languages/xml.js';
 import css from '../vendor/hljs/languages/css.js';
 import plaintext from '../vendor/hljs/languages/plaintext.js';
 import { api, isNativeMobileShell, isMobileUnconfigured } from './api.js?v=84';
-import { esc, toast, openPopover } from './ui.js?v=84';
+import { esc, toast, openPopover, animatePanelToggle } from './ui.js?v=84';
+import { isReducedMotion, scaledMs } from './motion.js?v=84';
 import { ICONS } from './icons.js?v=84';
 import { renderResultRingHTML } from './result_ring.js?v=84';
 import { hasPairedRemoteTerminal, runRemoteSandboxedCodeCheck } from './sync_manager.js?v=84';
@@ -603,6 +604,8 @@ export function mountVSCodeIDE(
     ? files.find((f) => f.path === activePath) || { path: activePath || 'practice/main.py', label: activePath || 'practice/main.py' }
     : null;
 
+  const initIoMode = (window.innerWidth || 1280) <= 860 ? 'stdout' : 'split';
+  const initIoIdx = initIoMode === 'stdout' ? 2 : 0;
   hostEl.innerHTML = `
     <div class="vsc-ide-card vsc-shell ${compact ? 'is-compact' : ''}" data-vsc-card>
       <div class="vsc-titlebar" data-vsc-drag-bar>
@@ -662,15 +665,15 @@ export function mountVSCodeIDE(
       <div class="vsc-io-shell" data-vsc-io-shell>
         <div class="vsc-io-modebar">
           <span class="vsc-io-bar-lbl">输入与终端视图</span>
-          <div class="kw-glide-seg" data-vsc-io-seg style="--glide-count:3;--glide-idx:0">
+          <div class="kw-glide-seg" data-vsc-io-seg style="--glide-count:3;--glide-idx:${initIoIdx}">
             <span class="kw-glide-pill" aria-hidden="true"></span>
-            <button type="button" class="is-on" data-io-mode-btn="split" data-gidx="0">上下分块</button>
-            <button type="button" data-io-mode-btn="stdin" data-gidx="1">标准输入</button>
-            <button type="button" data-io-mode-btn="stdout" data-gidx="2">运行输出</button>
+            <button type="button" class="${initIoMode === 'split' ? 'is-on' : ''}" data-io-mode-btn="split" data-gidx="0">上下分块</button>
+            <button type="button" class="${initIoMode === 'stdin' ? 'is-on' : ''}" data-io-mode-btn="stdin" data-gidx="1">标准输入</button>
+            <button type="button" class="${initIoMode === 'stdout' ? 'is-on' : ''}" data-io-mode-btn="stdout" data-gidx="2">运行输出</button>
           </div>
         </div>
 
-        <div class="vsc-io-viewport" data-vsc-io-vp data-io-mode="split" style="--vsc-col-ratio:0.45">
+        <div class="vsc-io-viewport" data-vsc-io-vp data-io-mode="${initIoMode}" style="--vsc-col-ratio:0.45">
           <div class="vsc-io-track" data-vsc-io-track>
             <div class="vsc-io-pane vsc-stdin-pane">
               <div class="vsc-io-head">
@@ -846,7 +849,7 @@ export function mountVSCodeIDE(
   const ioSeg = hostEl.querySelector('[data-vsc-io-seg]');
   const ioVp = hostEl.querySelector('[data-vsc-io-vp]');
   const colSplit = hostEl.querySelector('[data-vsc-col-split]');
-  let curIoMode = 'split';
+  let curIoMode = initIoMode;
   const setIoMode = (mode) => {
     curIoMode = mode;
     const idxMap = { split: 0, stdin: 1, stdout: 2 };
@@ -861,9 +864,6 @@ export function mountVSCodeIDE(
       ioVp.dataset.ioMode = mode;
     }
   };
-  if ((window.innerWidth || 1280) <= 860) {
-    setIoMode('stdout');
-  }
   ioSeg?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-io-mode-btn]');
     if (!btn) return;
@@ -1025,6 +1025,15 @@ export function mountVSCodeIDE(
           top: Math.max(24, Math.round((vh - defH) * 0.46)),
         };
       applyFloatRectDOM(targetRect);
+      if (!isReducedMotion() && typeof ideCard.animate === 'function') {
+        ideCard.animate(
+          [
+            { opacity: 0.45, transform: 'scale(0.96) translate3d(0, 10px, 0)' },
+            { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)' },
+          ],
+          { duration: scaledMs(220), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+        );
+      }
 
       stopHostWatch();
       hostWatchTimer = setInterval(() => {
@@ -1319,9 +1328,10 @@ export function mountVSCodeIDE(
   const newInp = hostEl.querySelector('[data-vsc-new-inp]');
   const toggleNewDrawer = (forceOpen) => {
     if (!newDrawer) return;
-    const show = forceOpen !== undefined ? forceOpen : newDrawer.style.display === 'none';
-    newDrawer.style.display = show ? 'flex' : 'none';
-    if (show) newInp?.focus();
+    const isCurrentlyHidden = newDrawer.style.display === 'none' || getComputedStyle(newDrawer).display === 'none';
+    const show = forceOpen !== undefined ? forceOpen : isCurrentlyHidden;
+    animatePanelToggle(newDrawer, show);
+    if (show) requestAnimationFrame(() => newInp?.focus());
   };
 
   hostEl.querySelector('[data-vsc-toggle-new]')?.addEventListener('click', () => toggleNewDrawer());

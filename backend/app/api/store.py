@@ -128,6 +128,43 @@ async def install_store_pack(pack_id: str, body: InstallPackIn | None = None) ->
         reraise_app_error(e, status_code=503, default_code="ERR_INTERNAL")
 
 
+@router.post("/packs/{pack_id}/install/start")
+async def start_install_store_pack(pack_id: str, body: InstallPackIn | None = None) -> dict[str, Any]:
+    b = body or InstallPackIn()
+    try:
+        return await catalog_store.start_install_job(
+            pack_id,
+            target_set_id=b.target_set_id,
+            target_kb_id=b.target_kb_id,
+        )
+    except KeyError as e:
+        reraise_app_error(e, status_code=404, default_code="ERR_STORE_PACK_NOT_FOUND")
+    except ValueError as e:
+        reraise_app_error(e, status_code=400)
+    except catalog_store.RemoteFetchError as e:
+        reraise_app_error(e, status_code=e.status_code)
+    except RuntimeError as e:
+        reraise_app_error(e, status_code=503, default_code="ERR_INTERNAL")
+
+
+@router.get("/downloads")
+def list_store_downloads() -> dict[str, Any]:
+    return catalog_store.list_download_jobs()
+
+
+@router.post("/downloads/clear")
+def clear_store_downloads() -> dict[str, Any]:
+    return catalog_store.clear_finished_download_jobs()
+
+
+@router.post("/downloads/{job_id}/cancel")
+def cancel_store_download(job_id: str) -> dict[str, Any]:
+    try:
+        return catalog_store.cancel_download_job(job_id)
+    except KeyError as e:
+        reraise_app_error(e, status_code=404, default_code="ERR_STORE_DOWNLOAD_NOT_FOUND")
+
+
 @router.delete("/packs/{pack_id}/install")
 def remove_store_pack(pack_id: str) -> dict[str, Any]:
     try:

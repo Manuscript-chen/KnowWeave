@@ -57,7 +57,7 @@ def test_three_tier_tag_hierarchy_note_nodes_and_unresolved_wikilinks(client):
     assert branch["has_active_descendant"] is True
     assert any(l["type"] == "part" and l["src"] == leaf["id"] and l["dst"] == branch["id"] for l in links)
 
-    # 2. 无 Tag 笔记未污染 concepts，但在 note_nodes 中完整可见且自动归属目录学科“嵌入式”
+    # 2. 无 Tag 笔记未污染 concepts，但在 note_nodes 中完整可见且自动归并到规范学科“嵌入式系统”
     assert all(n["name"] != "STM32时钟树速记" for n in nodes)
     nn_by_path = {nt["path"]: nt for nt in note_nodes}
     assert set(nn_by_path.keys()) >= {p1, p2, p3}
@@ -65,7 +65,7 @@ def test_three_tier_tag_hierarchy_note_nodes_and_unresolved_wikilinks(client):
     assert leaf["id"] in nn_by_path[p1]["concept_ids"]
     assert nn_by_path[p1]["has_knowledge_tags"] is True
     assert set(nn_by_path[p2]["concept_ids"]) >= {leaf["id"], series["id"]}
-    assert nn_by_path[p3]["subject"] == "嵌入式"
+    assert nn_by_path[p3]["subject"] == "嵌入式系统"
     assert nn_by_path[p3]["has_knowledge_tags"] is False
     assert nn_by_path[p3]["concept_ids"] == []
 
@@ -188,7 +188,7 @@ const raw = {
 const pAuto = buildGraphProjection(raw, { tierMode: 'auto' });
 const nodeIds = pAuto.nodes.map((n) => n.id);
 if (pAuto.effectiveTier !== 'full') throw new Error('expected full tier for <=120 notes');
-if (!nodeIds.includes('subj_数学') || !nodeIds.includes('subj_嵌入式')) throw new Error('missing L1 subject hubs');
+if (!nodeIds.includes('subj_数学') || !nodeIds.includes('subj_嵌入式系统')) throw new Error('missing L1 subject hubs');
 if (!nodeIds.includes('c_br')) throw new Error('active tag_group branch must stay visible');
 if (nodeIds.includes('c_plan')) throw new Error('unlearned concept should stay hidden by default');
 if (!nodeIds.includes('note_1') || !nodeIds.includes('note_2')) throw new Error('expected tagged and untagged note leaves');

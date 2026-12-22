@@ -31,6 +31,7 @@ import {
   nativeSecretSet,
   saveLocalLearnRules,
 } from './mobile_direct_llm.js?v=84';
+import { registerSyncNoteOpHook } from './offline_api.js?v=84';
 import { nativeSafeFetch, nativeStorageGet, nativeStorageSet } from './native_bridge.js?v=84';
 
 const SYNC_META_KEY = 'kw_sync_meta_v2';
@@ -758,9 +759,19 @@ function hydrateIncomingChatSessions(sessionsList = []) {
 
 export async function getPendingOutboxCount() {
   const bundle = await getSyncedBundle();
-  const dirtyNotes = (bundle?.notes || []).filter((n) => n?.dirty).length;
+  const dirtyNotePaths = new Set((bundle?.notes || []).filter((n) => n?.dirty && n?.path).map((n) => n.path));
+  const locNotes = _readLocalJsonSync('kw_local_notes_v1', []);
+  for (const n of Array.isArray(locNotes) ? locNotes : []) {
+    if (n?.path && !/(?:^|\/)_private(?:\/|$)/i.test(String(n.path).replace(/\\/g, '/'))) dirtyNotePaths.add(n.path);
+  }
+  const dirtyNotes = dirtyNotePaths.size;
   const ob = loadOutbox();
-  const deletedNotes = ob.deleted_notes.length;
+  const locDelNotes = _readLocalJsonSync('kw_local_notes_deleted_v1', []);
+  const delPaths = new Set([
+    ...(ob.deleted_notes || []).map((d) => d?.path),
+    ...(Array.isArray(locDelNotes) ? locDelNotes.map((d) => d?.path) : []),
+  ].filter(Boolean));
+  const deletedNotes = delPaths.size;
   const revKeySet = new Set();
   for (const cr of ob.card_reviews || []) {
     revKeySet.add(String(cr?.id || `${cr?.card_id || ''}|${cr?.rating || ''}|${cr?.reviewed_at || ''}`));
@@ -771,7 +782,8 @@ export async function getPendingOutboxCount() {
   const cardReviews = revKeySet.size;
   const attempts = (ob.attempts || []).length;
   const conceptEvents = (ob.concept_behavior_events || []).length;
-  const goals = (ob.goals || []).length;
+  const locGoals = _readLocalJsonSync('kw_local_goals_v1', []);
+  const goals = Math.max((ob.goals || []).length, Array.isArray(locGoals) ? locGoals.length : 0);
   const planCompletions = (ob.plan_completions || []).length;
   const prefsDirty = ob.prefs_dirty ? 1 : 0;
   return {
@@ -786,6 +798,88 @@ export async function getPendingOutboxCount() {
     prefsDirty,
   };
 }
+
+function _readLocalJsonSync(key, fallback) {
+  try {
+    const raw = nativeStorageGet(key) || (typeof localStorage !== 'undefined' ? localStorage.getItem(key) : '') || '';
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function _collectAllDirtyNotesForSync(localBundle, effDevName) {
+  const byPath = new Map();
+  for (const n of localBundle?.notes || []) {
+    if (!n?.path || !n.dirty) continue;
+    if (/(?:^|\/)_private(?:\/|$)/i.test(String(n.path).replace(/\\/g, '/'))) continue;
+    byPath.set(n.path, {
+      path: n.path,
+      content: n.content,
+      base_sha256: n.base_sha256 || n.sha256 || '',
+      base_hash: n.base_hash || n.hash || '',
+      ...(n.base_mtime != null ? { base_mtime: n.base_mtime } : n.mtime != null ? { base_mtime: n.mtime } : {}),
+      updated_at: n.updated || new Date().toISOString(),
+      device_name: effDevName,
+    });
+  }
+  const localNotes = _readLocalJsonSync('kw_local_notes_v1', []);
+  for (const n of Array.isArray(localNotes) ? localNotes : []) {
+    if (!n?.path || /(?:^|\/)_private(?:\/|$)/i.test(String(n.path).replace(/\\/g, '/'))) continue;
+    const prev = byPath.get(n.path);
+    if (!prev || String(n.updated || '') >= String(prev.updated_at || '')) {
+      byPath.set(n.path, {
+        path: n.path,
+        content: String(n.content ?? n.body ?? ''),
+        base_sha256: prev?.base_sha256 || '',
+        base_hash: prev?.base_hash || '',
+        updated_at: n.updated || new Date().toISOString(),
+        device_name: effDevName,
+      });
+    }
+  }
+  return [...byPath.values()];
+}
+
+function _collectMergedDeletedNotesForSync(outbox) {
+  const byPath = new Map();
+  for (const d of outbox?.deleted_notes || []) {
+    if (d?.path) byPath.set(d.path, { path: d.path, deleted_at: d.deleted_at || new Date().toISOString() });
+  }
+  const localDel = _readLocalJsonSync('kw_local_notes_deleted_v1', []);
+  for (const d of Array.isArray(localDel) ? localDel : []) {
+    if (!d?.path) continue;
+    const prev = byPath.get(d.path);
+    if (!prev || String(d.deleted_at || '') > String(prev.deleted_at || '')) {
+      byPath.set(d.path, { path: d.path, deleted_at: d.deleted_at || new Date().toISOString() });
+    }
+  }
+  return [...byPath.values()].slice(-200);
+}
+
+export function enqueueLocalNoteOpForSync(op = {}) {
+  const type = String(op?.type || '').toLowerCase();
+  const path = String(op?.path || '').trim();
+  const oldPath = String(op?.old_path || '').trim();
+  const now = op?.deleted_at || new Date().toISOString();
+  if (!path && !oldPath) return null;
+
+  if (type === 'delete') {
+    recordLocalDeletedNoteForSync(path || oldPath).catch(() => {});
+    return { type: 'delete', path: path || oldPath, deleted_at: now };
+  }
+  if (type === 'rename' && oldPath && oldPath !== path) {
+    recordLocalDeletedNoteForSync(oldPath).catch(() => {});
+  }
+  if (path && op?.content !== undefined) {
+    saveLocalDraftNoteForSync(path, String(op.content)).catch(() => {});
+  }
+  return { type: type || 'write', path, old_path: oldPath, updated_at: now };
+}
+
+registerSyncNoteOpHook(enqueueLocalNoteOpForSync);
 
 export async function recordLocalPlanCompletionForSync(index, done = true, dateStr = '') {
   const idx = Number(index);
@@ -833,6 +927,197 @@ export async function recordLocalGoalForSync(goal) {
   return g;
 }
 
+export async function recordLocalStudyPlanForSync({
+  title,
+  target_date = null,
+  daily_minutes = 60,
+  major = '',
+  concepts = [],
+  blocks = [],
+} = {}) {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) return null;
+  const nowIso = new Date().toISOString();
+  const todayIso = nowIso.slice(0, 10);
+  const ts = Date.now().toString(36);
+  const safeMinutes = Math.max(10, Math.min(720, Math.round(Number(daily_minutes) || 60)));
+
+  const normConcepts = (Array.isArray(concepts) ? concepts : [])
+    .map((c, idx) => {
+      const name = String(c?.name || c?.title || '').trim();
+      if (!name) return null;
+      return {
+        id: c?.id || `mob_c_${ts}_${idx}`,
+        name,
+        subject: String(c?.subject || major || '综合学习').trim(),
+        summary: String(c?.summary || c?.detail || '').trim(),
+        status: idx === 0 ? 'learning' : 'new',
+        mastery: idx === 0 ? 0.15 : 0,
+        kind: 'concept',
+      };
+    })
+    .filter(Boolean);
+
+  const g = {
+    id: `mob_goal_${ts}`,
+    title: cleanTitle,
+    target_date: target_date || null,
+    daily_minutes: safeMinutes,
+    concepts: normConcepts.map((c) => c.name),
+    active: 1,
+    is_primary: true,
+    created: nowIso,
+  };
+
+  const ob = loadOutbox();
+  ob.goals = [g, ...(ob.goals || []).filter((x) => x.id !== g.id)];
+  saveOutbox(ob);
+
+  const bundle = (await getSyncedBundle()) || { notes: [], memories: [], kb_docs: [], learn: {}, graph: { nodes: [], links: [] } };
+  bundle.learn = bundle.learn || {};
+  bundle.graph = bundle.graph || { nodes: [], links: [] };
+
+  const curGoals = Array.isArray(bundle.learn.goals) ? bundle.learn.goals : [];
+  bundle.learn.goals = [g, ...curGoals.filter((x) => x.id !== g.id)];
+
+  const existingNodes = Array.isArray(bundle.graph.nodes) ? [...bundle.graph.nodes] : [];
+  const byName = new Map(existingNodes.map((n) => [String(n?.name || '').trim().toLowerCase(), n]));
+  const linkedIds = [];
+  for (const nc of normConcepts) {
+    const key = nc.name.toLowerCase();
+    const hit = byName.get(key);
+    if (hit) {
+      linkedIds.push(hit.id);
+    } else {
+      existingNodes.push(nc);
+      byName.set(key, nc);
+      linkedIds.push(nc.id);
+    }
+  }
+  bundle.graph.nodes = existingNodes;
+
+  const existingLinks = Array.isArray(bundle.graph.links)
+    ? [...bundle.graph.links]
+    : Array.isArray(bundle.graph.edges)
+      ? [...bundle.graph.edges]
+      : [];
+  const linkKey = (s, t) => `${s}-->${t}`;
+  const seenLinks = new Set(existingLinks.map((e) => linkKey(e.source, e.target)));
+  for (let i = 0; i < linkedIds.length - 1; i++) {
+    const k = linkKey(linkedIds[i], linkedIds[i + 1]);
+    if (!seenLinks.has(k)) {
+      existingLinks.push({ source: linkedIds[i], target: linkedIds[i + 1], relation: 'prerequisite' });
+      seenLinks.add(k);
+    }
+  }
+  bundle.graph.links = existingLinks;
+  bundle.graph.edges = existingLinks;
+  bundle.graph.subjects = [...new Set(existingNodes.map((n) => String(n?.subject || '').trim()).filter(Boolean))];
+
+  const normBlocks = (Array.isArray(blocks) && blocks.length
+    ? blocks
+    : normConcepts.slice(0, 4).map((c, idx) => ({
+        kind: idx === 0 ? 'study' : 'practice',
+        title: c.name,
+        concept_id: linkedIds[idx] || c.id,
+        concept_name: c.name,
+        subject: c.subject,
+        detail: c.summary || `围绕「${c.name}」完成直觉理解与例题检验`,
+        minutes: Math.max(10, Math.round(safeMinutes / Math.max(1, Math.min(4, normConcepts.length)))),
+        done: false,
+      }))
+  ).map((b, idx) => ({
+    kind: b?.kind || 'study',
+    title: String(b?.title || normConcepts[idx]?.name || cleanTitle).trim(),
+    concept_id: b?.concept_id || linkedIds[idx] || '',
+    concept_name: String(b?.concept_name || normConcepts[idx]?.name || b?.title || '').trim(),
+    subject: String(b?.subject || normConcepts[idx]?.subject || major || '').trim(),
+    detail: String(b?.detail || normConcepts[idx]?.summary || '').trim(),
+    minutes: Math.max(5, Math.min(180, Math.round(Number(b?.minutes) || 20))),
+    done: Boolean(b?.done),
+  }));
+
+  const minutesTotal = normBlocks.reduce((acc, b) => acc + Number(b.minutes || 0), 0) || safeMinutes;
+  const firstNode = normConcepts[0] || null;
+  const planObj = {
+    date: todayIso,
+    total_minutes: minutesTotal,
+    blocks: normBlocks,
+    progress: { done: 0, total: normBlocks.length, ratio: 0, minutes_total: minutesTotal },
+    mainline: firstNode
+      ? {
+          topic: firstNode.name,
+          concept_id: linkedIds[0] || firstNode.id,
+          subject: firstNode.subject,
+          summary: firstNode.summary || `围绕「${cleanTitle}」稳步推进今日主线`,
+          source: 'goal',
+        }
+      : null,
+  };
+  bundle.learn.plan = planObj;
+
+  await idbSet('latest', bundle);
+  cacheSet('/api/learn/goals', bundle.learn.goals);
+  cacheSet('/api/learn/plan', planObj);
+  cacheSet('/api/graph', { nodes: bundle.graph.nodes, edges: existingLinks, links: existingLinks, subjects: bundle.graph.subjects });
+  cacheSet('/api/graph/concepts', bundle.graph.nodes);
+  cacheSet('daily_bundle', null);
+
+  return {
+    goal: g,
+    concepts: normConcepts,
+    plan: planObj,
+    drafts_created: 0,
+  };
+}
+
+export async function toggleLocalGoalForSync(goalId, active) {
+  const gid = String(goalId || '').trim();
+  if (!gid) return null;
+  const bundle = (await getSyncedBundle()) || { notes: [], memories: [], kb_docs: [], learn: {} };
+  bundle.learn = bundle.learn || {};
+  const curGoals = Array.isArray(bundle.learn.goals) ? [...bundle.learn.goals] : [];
+  let updated = null;
+  bundle.learn.goals = curGoals.map((g) => {
+    if (String(g?.id) !== gid) return g;
+    updated = { ...g, active: active ? 1 : 0 };
+    return updated;
+  });
+  const ob = loadOutbox();
+  if (updated) {
+    ob.goals = [updated, ...(ob.goals || []).filter((x) => String(x?.id) !== gid)];
+    saveOutbox(ob);
+  }
+  await idbSet('latest', bundle);
+  cacheSet('/api/learn/goals', bundle.learn.goals);
+  cacheSet('daily_bundle', null);
+  return updated;
+}
+
+export async function deleteLocalGoalForSync(goalId) {
+  const gid = String(goalId || '').trim();
+  if (!gid) return false;
+  const bundle = (await getSyncedBundle()) || { notes: [], memories: [], kb_docs: [], learn: {} };
+  bundle.learn = bundle.learn || {};
+  bundle.learn.goals = (Array.isArray(bundle.learn.goals) ? bundle.learn.goals : []).filter((g) => String(g?.id) !== gid);
+  if (!bundle.learn.goals.some((g) => g && g.active !== false)) {
+    bundle.learn.plan = {
+      date: new Date().toISOString().slice(0, 10),
+      total_minutes: Number(bundle.learn.profile?.daily_minutes || 60),
+      blocks: [],
+      progress: { done: 0, total: 0, ratio: 0 },
+    };
+  }
+  const ob = loadOutbox();
+  ob.goals = (ob.goals || []).filter((x) => String(x?.id) !== gid);
+  saveOutbox(ob);
+  await idbSet('latest', bundle);
+  cacheSet('/api/learn/goals', bundle.learn.goals);
+  cacheSet('/api/learn/plan', bundle.learn.plan);
+  cacheSet('daily_bundle', null);
+  return true;
+}
+
 export async function saveLocalUserPreferencesForSync(patch = {}) {
   let cur = {};
   try {
@@ -858,7 +1143,10 @@ export async function saveLocalUserPreferencesForSync(patch = {}) {
     bundle.learn = bundle.learn || {};
     bundle.learn.profile = {
       ...(bundle.learn.profile || {}),
-      name: next.profile?.display_name || bundle.learn.profile?.name,
+      name:
+        patch.profile.display_name !== undefined
+          ? String(next.profile?.display_name || '').trim()
+          : bundle.learn.profile?.name,
       stage: next.profile?.stage ?? bundle.learn.profile?.stage,
       grade: next.profile?.grade ?? bundle.learn.profile?.grade,
       major: next.profile?.major ?? bundle.learn.profile?.major,
@@ -1477,19 +1765,17 @@ export async function connectAndSyncLan(targetInput, { deviceName = '', pin = ''
   const savedDevTok = getPeerDeviceToken(resolvedServerName) || getPeerDeviceToken(cleanUrl);
   const localBundle = await getSyncedBundle();
   const outbox = loadOutbox();
-  const dirtyNotes = (localBundle?.notes || [])
-    .filter((n) => n.dirty)
-    .map((n) => ({
-      path: n.path,
-      content: n.content,
-      base_sha256: n.base_sha256 || n.sha256 || '',
-      base_hash: n.base_hash || n.hash || '',
-      ...(n.base_mtime != null ? { base_mtime: n.base_mtime } : n.mtime != null ? { base_mtime: n.mtime } : {}),
-      updated_at: n.updated || new Date().toISOString(),
-      device_name: effDevName,
-    }));
+  const dirtyNotes = _collectAllDirtyNotesForSync(localBundle, effDevName);
+  const mergedDeletedNotes = _collectMergedDeletedNotesForSync(outbox);
   const learnRules = loadLocalLearnRules();
   const localChats = collectLocalChatSessionsForSync();
+  const localGoals = _readLocalJsonSync('kw_local_goals_v1', []);
+  const mergedGoals = [
+    ...(outbox.goals || []),
+    ...(Array.isArray(localGoals) ? localGoals.filter((g) => g && g.id && !g._deleted) : []),
+  ];
+  const localCustomSkills = _readLocalJsonSync('kw_local_skills_v1', []);
+  const localActivity = _readLocalJsonSync('kw_local_activity_v1', {});
   let localUserPrefs = null;
   if (outbox.prefs_dirty) {
     try {
@@ -1507,7 +1793,7 @@ export async function connectAndSyncLan(targetInput, { deviceName = '', pin = ''
   try {
     const syncPayload = {
       notes: dirtyNotes,
-      deleted_notes: outbox.deleted_notes,
+      deleted_notes: mergedDeletedNotes,
       card_reviews: outbox.card_reviews,
       attempts: outbox.attempts || [],
       review_logs: outbox.review_logs || [],
@@ -1515,8 +1801,11 @@ export async function connectAndSyncLan(targetInput, { deviceName = '', pin = ''
       learn_rules: learnRules,
       chat_sessions: localChats,
       ...(localUserPrefs ? { user_preferences: localUserPrefs } : {}),
-      goals: outbox.goals || [],
+      goals: mergedGoals,
       plan_completions: outbox.plan_completions || [],
+      ...(Array.isArray(localCustomSkills) && localCustomSkills.length ? { custom_skills: localCustomSkills.filter((s) => s && !s._deleted) } : {}),
+      ...(localActivity && typeof localActivity === 'object' && Object.keys(localActivity).length ? { local_activity: localActivity } : {}),
+      ...(Array.isArray(localBundle?.kbs) && localBundle.kbs.some((k) => k?.local_only) ? { kbs: localBundle.kbs.filter((k) => k?.local_only), kb_docs: (localBundle.kb_docs || []).filter((d) => d?.source === 'mobile_local') } : {}),
     };
 
     // 优先通过扫码密钥协商 + relay_protocol_v1 AES-256-GCM AEAD 加密信封执行双向同步（拒绝静默降级明文）
@@ -2058,22 +2347,28 @@ export function mergeBundlesClientSide(localBundle, remoteBundle, outbox = { del
   const now = new Date().toISOString();
   const conflicts = [];
 
-  // 1. 删除墓碑映射（本地删除 + 远端已有墓碑）
+  // 1. 删除墓碑映射（本地删除 + 远端已有墓碑 + 离线本地删除列表）
+  const locDelNotes = _readLocalJsonSync('kw_local_notes_deleted_v1', []);
   const tombMap = new Map();
-  for (const d of [...(rem.deleted_notes || []), ...(outbox.deleted_notes || [])]) {
+  for (const d of [...(rem.deleted_notes || []), ...(outbox.deleted_notes || []), ...(Array.isArray(locDelNotes) ? locDelNotes : [])]) {
     if (!d?.path) continue;
     const prev = tombMap.get(d.path);
     if (!prev || String(d.deleted_at || '') > String(prev)) tombMap.set(d.path, String(d.deleted_at || now));
   }
 
-  // 2. 合并笔记（LWW + 冲突保留）
+  // 2. 合并笔记（LWW + 冲突保留，含 kw_local_notes_v1 本机新增/编辑笔记）
   const noteMap = new Map();
   for (const n of rem.notes || []) {
     if (n?.path && !/(?:^|\/)_private(?:\/|$)/i.test(String(n.path).replace(/\\/g, '/'))) {
       noteMap.set(n.path, { ...n, dirty: false });
     }
   }
-  for (const ln of loc.notes || []) {
+  const extraLocNotes = _readLocalJsonSync('kw_local_notes_v1', []);
+  const combinedLocNotes = [
+    ...(loc.notes || []),
+    ...(Array.isArray(extraLocNotes) ? extraLocNotes.map((n) => ({ ...n, dirty: true })) : []),
+  ];
+  for (const ln of combinedLocNotes) {
     if (!ln?.path || /(?:^|\/)_private(?:\/|$)/i.test(String(ln.path).replace(/\\/g, '/'))) continue;
     const rn = noteMap.get(ln.path);
     if (!rn) {
@@ -2425,30 +2720,28 @@ export async function runAccountSync({ deviceName = '' } = {}) {
   try {
     const localBundle = await getSyncedBundle();
     const outbox = loadOutbox();
-    const dirtyNotes = (localBundle?.notes || [])
-      .filter((n) => n.dirty)
-      .map((n) => ({
-        path: n.path,
-        content: n.content,
-        base_sha256: n.base_sha256 || n.sha256 || '',
-        base_hash: n.base_hash || n.hash || '',
-        ...(n.base_mtime != null ? { base_mtime: n.base_mtime } : n.mtime != null ? { base_mtime: n.mtime } : {}),
-        updated_at: n.updated || new Date().toISOString(),
-        device_name: deviceName || getLocalDeviceIdentity().deviceName,
-      }));
+    const effDev = deviceName || getLocalDeviceIdentity().deviceName;
+    const dirtyNotes = _collectAllDirtyNotesForSync(localBundle, effDev);
+    const mergedDeletedNotes = _collectMergedDeletedNotesForSync(outbox);
 
     let fullLocalBundle = null;
     if (!isNativeMobileShell() && base && base !== location.origin) {
       fullLocalBundle = await api.get('/api/sync/pull').catch(() => localBundle);
     } else if (isNativeMobileShell()) {
+      const localGoals = _readLocalJsonSync('kw_local_goals_v1', []);
+      const localSkills = _readLocalJsonSync('kw_local_skills_v1', []);
+      const localAct = _readLocalJsonSync('kw_local_activity_v1', {});
       fullLocalBundle = {
-        deleted_notes: outbox.deleted_notes,
+        deleted_notes: mergedDeletedNotes,
         card_reviews: outbox.card_reviews,
         attempts: outbox.attempts || [],
         review_logs: outbox.review_logs || [],
         concept_behavior_events: outbox.concept_behavior_events || [],
         learn_rules: loadLocalLearnRules(),
         chat_sessions: collectLocalChatSessionsForSync(),
+        goals: [...(outbox.goals || []), ...(Array.isArray(localGoals) ? localGoals.filter((g) => g && !g._deleted) : [])],
+        custom_skills: Array.isArray(localSkills) ? localSkills.filter((s) => s && !s._deleted) : [],
+        local_activity: localAct && typeof localAct === 'object' ? localAct : {},
       };
     }
 
@@ -2489,7 +2782,7 @@ export async function runAccountSync({ deviceName = '' } = {}) {
   }
 }
 
-export async function runFullSync() {
+export async function runFullSync({ allowLanScan = false } = {}) {
   const meta = loadMeta();
   const syncToken = getAccountSyncToken();
   if (isNativeMobileShell()) {
@@ -2503,11 +2796,19 @@ export async function runFullSync() {
     if (target) {
       try {
         return await connectAndSyncLan(target);
-      } catch {
-        return await autoDiscoverAndSyncLan();
+      } catch (err) {
+        if (allowLanScan) {
+          return await autoDiscoverAndSyncLan();
+        }
+        throw err;
       }
     }
-    return await autoDiscoverAndSyncLan();
+    if (allowLanScan) {
+      return await autoDiscoverAndSyncLan();
+    }
+    const msg = '尚未配对电脑端，请先到“设置 → 同步与备份”主动点击“查找同 Wi-Fi 电脑”连接。';
+    saveMeta({ status: 'idle', lastError: '' });
+    throw new Error(msg);
   }
   if (meta.mode === 'cloud_db') {
     return await runCloudDbSync('both');

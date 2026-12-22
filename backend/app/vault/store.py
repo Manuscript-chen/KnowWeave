@@ -1249,8 +1249,55 @@ def rename_folder(old_folder: str, new_folder: str) -> dict:
         _notify_self_write(new_p, data_b if data_b is not None else b"")
 
     if path_map:
+        from ..graph import subjects as _subjects
         from ..graph.auto_link import reconcile_note_rename
+
+        old_top = old_rel.split("/", 1)[0].strip()
+        new_top = new_rel.split("/", 1)[0].strip()
+        old_norm_subj = _subjects.normalize_subject(old_top, old_top)
+        new_norm_subj = _subjects.normalize_subject(new_top, new_top)
+        new_subj = new_norm_subj or new_top
+        old_subj_matches = {
+            s.casefold()
+            for s in (old_rel, old_top, old_norm_subj)
+            if s and str(s).strip()
+        }
+        subj_changed = bool(new_subj and new_subj.casefold() not in old_subj_matches)
+
+        # 同步改写目录内笔记 frontmatter 中等于旧目录/旧规范学科的 subject 字段（无旧鬼影残留）
+        if subj_changed:
+            for old_p, new_p in path_map.items():
+                raw_b = moved_bytes_map.get(old_p)
+                if raw_b is None:
+                    continue
+                try:
+                    raw_txt = raw_b.decode("utf-8", errors="replace")
+                    parsed_n = P.parse_markdown(raw_txt, path=new_p)
+                    fm = dict(parsed_n.get("frontmatter") or {})
+                    cur_fm_subj = str(fm.get("subject") or "").strip()
+                    if cur_fm_subj and cur_fm_subj.casefold() in old_subj_matches:
+                        fm["subject"] = new_subj
+                        updated_txt = P.render_note(fm, parsed_n.get("body") or "")
+                        updated_b = updated_txt.encode("utf-8")
+                        _notify_self_write(new_p, updated_b)
+                        _atomic_write(_abs(new_p), updated_b)
+                        _notify_self_write(new_p, updated_b)
+                        moved_bytes_map[old_p] = updated_b
+                        if old_p in plans:
+                            # 同步刷新计划待改写文本，避免后序双链改写覆盖掉刚更新的 frontmatter
+                            _, old_spans = plans[old_p]
+                            new_spans = [
+                                (sp, res_old)
+                                for sp in P.iter_link_spans(updated_txt)
+                                for res_old in (before.resolve(sp["target"], old_p)[0],)
+                                if res_old in path_map and before.resolve(sp["target"], old_p)[1] in ("path", "name")
+                            ]
+                            plans[old_p] = (updated_txt, new_spans)
+                except Exception:  # noqa: BLE001
+                    log.debug("Failed updating frontmatter subject on folder rename %s -> %s", old_p, new_p, exc_info=True)
+
         with db.tx():
+            now_ts = db.now()
             for old_p, new_p in path_map.items():
                 db.exec("DELETE FROM note_embeddings WHERE path=?", (new_p,))
                 db.exec("UPDATE note_embeddings SET path=? WHERE path=?", (new_p, old_p))
@@ -1259,6 +1306,21 @@ def rename_folder(old_folder: str, new_folder: str) -> dict:
                 db.exec("DELETE FROM notes_fts WHERE path=?", (old_p,))
                 _index_file(new_p, origin=old_origins.get(old_p), data=moved_bytes_map.get(old_p))
                 reconcile_note_rename(old_p, new_p)
+                if subj_changed:
+                    # 同一事务内同步刷新绑定至已移动笔记的概念 subject，彻底清除旧目录名鬼影
+                    bound_rows = db.q(
+                        "SELECT DISTINCT c.id, c.subject FROM concepts c "
+                        "WHERE lower(c.note_path)=lower(?) "
+                        "UNION "
+                        "SELECT DISTINCT c.id, c.subject FROM concepts c "
+                        "JOIN concept_notes cn ON cn.concept_id = c.id "
+                        "WHERE lower(cn.note_path)=lower(?)",
+                        (new_p, new_p),
+                    )
+                    for cr in bound_rows:
+                        c_sub = str(cr.get("subject") or "").strip()
+                        if not c_sub or c_sub.casefold() in old_subj_matches:
+                            db.update("concepts", "id", cr["id"], {"subject": new_subj, "updated": now_ts})
             _sync_note_path_refs_in_tx(path_map)
 
         after = _Resolver.load()

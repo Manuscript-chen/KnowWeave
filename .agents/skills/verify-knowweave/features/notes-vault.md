@@ -17,7 +17,7 @@ The `笔记` workbench provides an Obsidian-compatible local Markdown vault with
 - Click `笔记` (`#mainNav button[data-view="notes"]`) in the desktop sidebar.
 - Press `Ctrl+K` and choose `打开笔记`.
 - Navigate directly to `/?view=notes`.
-- On mobile (`<= 860px`), open `#spiroCoreHit` and tap `[data-dial-id="nav_notes"]`.
+- On mobile (`<= 860px`), tap `.kw-mob-menu-btn` and pick `笔记` (`#sidebar.mob-open #mainNav button[data-view="notes"]`).
 
 ## Driving it with kw_verify
 

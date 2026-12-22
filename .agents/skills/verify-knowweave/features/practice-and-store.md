@@ -20,7 +20,7 @@ The `练习` center combines question sets with grading feedback, spaced-repetit
 - Click `练习` (`#mainNav button[data-view="learn"]`) in the desktop sidebar.
 - Inside `练习`, click `#btnLearnOpenStore` (`资料商城`) in the topbar tab strip (`#learnTabSeg`).
 - Press `Ctrl+K` and choose `打开练习` or `打开资料商城（开放题库与讲义下载）`.
-- On mobile (`<= 860px`), open `#spiroCoreHit` and tap `[data-dial-id="nav_learn"]`.
+- On mobile (`<= 860px`), tap `.kw-mob-menu-btn` and pick `练习` (`#sidebar.mob-open #mainNav button[data-view="learn"]`).
 
 ## Driving it with kw_verify
 
@@ -39,6 +39,7 @@ Preconditions:
 ## Gotchas
 
 - `store_view.js` supports both full-screen `#view-store` and compact mini-window (`{ mini: true }`). Check which mode `#btnLearnOpenStore` opens on the current checkout before choosing `#storeSearchInp` vs `#miniStoreSearchInp`.
+- Perceptual invariants (`U1`/`U6`/`U7`/`U9`): `#learnTabSeg` and `#storeCatSeg` clicks must not jump sibling tabs (`check_tab_jump`, `<= 1.5px`); `.kw-utab-cnt.is-accent` (`草稿箱` count) stays a clean unclipped accent number; `#practiceTopicInp` must not prefill raw daily task strings; mobile `#storeCatSeg` must not orphan-wrap onto a second row.
 - Question grading for math blanks uses SymPy equivalence; invalid syntax or blank submission returns feedback rather than throwing an error.
 - Only lightweight seed packs (`<= 8 MB`, marked `"on_box": true` in `knowweave-content-packs/MANIFEST.json`) work fully offline; remote catalog indexes require internet access and must not be assumed available in isolated offline runs.
 - Ticket `08-staging-drafts-box-gate-and-deep-logic-notes.md` enforces the Staging Drafts Box gate: clicking `#btnAiGenQ` (`/api/learn/generate`), `#btnClassicQ` (`/api/learn/search-classic`), or `#btnOverviewAiFlash` (`/api/learn/ai-arrange {kind: "review"}`) stages items into `study_drafts` with `0` formal writes until approved in `#learnTabSeg button[data-t="drafts"]` (`[data-draft-commit]`, `#btnDraftCommitSelected`, `#btnDraftCommitAll`).

@@ -1,22 +1,34 @@
 /* 工坊与设置中心：用户与数学美学设置 / 插件 / 工具与沙箱 / 技能 / 人格 / 模板与命令 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG / 模型路由 / 多语言异构内核 */
-import { api, getApiBase, cacheSet, isNativeMobileShell, isMobileUnconfigured, isLoopbackUrl, mergeUserPreferencesLww } from './api.js?v=84';
-import { LANG_OPTIONS, getUiLang, t } from './i18n.js?v=84';
-import { UI_SKINS, ACCENT_PALETTES, COLOR_MOOD_PRESETS, CHEV_SVG, esc, toast, flashButtonConfirm, playSoundCue, openModal, openHsvColorPickerModal, openPopover, pushOverlayLayer, GEOMETRIC_EMBLEMS, renderAvatarEmblemHTML, renderMobTopbarHTML, enhanceSelects, attachFluidSegSlider, syncRangeTrack, renderLoadingCardHTML } from './ui.js?v=84';
+import { api, getApiBase, cacheSet, isDesktopConnected, isNativeMobileShell, isMobileUnconfigured, isLoopbackUrl, mergeUserPreferencesLww } from './api.js?v=84';
+import { LANG_OPTIONS, formatApiError, getUiLang, t } from './i18n.js?v=84';
+import { UI_SKINS, ACCENT_PALETTES, COLOR_MOOD_PRESETS, CHEV_SVG, esc, safeHttpUrl, toast, flashButtonConfirm, playSoundCue, openModal, openHsvColorPickerModal, openPopover, pushOverlayLayer, GEOMETRIC_EMBLEMS, renderAvatarEmblemHTML, renderMobTopbarHTML, enhanceSelects, attachFluidSegSlider, attachFluidUnderlineTabs, animateTabStageSwap, syncRangeTrack, renderLoadingCardHTML, replayBootVeil } from './ui.js?v=84';
 import { isReducedMotion, isSystemReducedMotion } from './motion.js?v=84';
 import { mountBrandIntro, renderLayeredBrandSVG } from './brand_emblem.js?v=84';
 import { openShortcutsModal, renderShortcutsListHTML } from './shortcuts.js?v=84';
 import {
  buildDiagnosticSummaryText,
+ cancelAndroidApkUpdate,
+ cancelDesktopUpdateStage,
  checkForUpdates,
  fetchAboutInfo,
  formatRuntimeModeBadge,
  getActiveUpdateChannel,
+ getActiveUpdateStageJob,
+ getActiveUpdateStageMeta,
  getCachedUpdateInfo,
+ getCurrentAppVersion,
+ installStagedAndroidApk,
+ isNativeAndroidApkUpdaterAvailable,
+ openAndroidInstallSettings,
+ pollDesktopUpdateStage,
  readUpdaterPrefs,
  renderChangelogNotesHTML,
  resolveSafeReleaseHref,
  setPreviewUpdateChannel,
  stageDesktopUpdate,
+ startAndroidApkUpdate,
+ startDesktopUpdateStage,
+ subscribeUpdateStageJob,
 } from './updater.js?v=84';
 import { openOnboardingModal, validatePositiveIntMinutes } from './onboarding_goals.js?v=84';
 import { getSyncStatus, autoDiscoverAndSyncLan, getPendingSyncConflicts, saveLocalUserPreferencesForSync } from './sync_manager.js?v=84';
@@ -28,7 +40,7 @@ import {
  oneClickSelfHeal,
  exitSafeMode,
 } from './boot_guard.js?v=84';
-import { getActiveDirectModel, hasDirectModels, loadLocalLearnRules, saveLocalLearnRules, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
+import { getActiveDirectModel, hasDirectModels, loadLocalLearnRules, saveLocalLearnRules, loadLocalSkillsOffline, saveLocalSkillsOffline, nativeStorageGet, nativeStorageSet, completeDirectJsonTurn, loadLocalMemoryArchive, saveLocalMemoryArchive } from './mobile_direct_llm.js?v=84';
 import { GUIDE_STYLES } from './spiro_engine.js?v=84';
 import {
  HOME_LAYOUT_MODULES,
@@ -111,7 +123,7 @@ const SECTIONS = [
  { group: '自定义知络', id: 'custom_visuals', tone: 'emerald', icon: ICONS.image, label: '图解与事例配图', hint: '图解丰富度、分步白板与真实事例图卡' },
  { group: '自定义知络', id: 'custom_skills', tone: 'cyan', icon: ICONS.skill, label: '技能与扩展', hint: '已启用教学技能与学习扩展包' },
  { group: '外观与布局', id: 'prefs', tone: 'indigo', icon: ICONS.persona, label: '外观与通用', hint: '明暗主题、字号密度与常用交互' },
- { group: '外观与布局', id: 'set_theme', tone: 'indigo', icon: ICONS.themeInvert, label: '皮肤与主题', hint: '纸墨/素白/书卷、深浅色与强调色' },
+ { group: '外观与布局', id: 'set_theme', tone: 'indigo', icon: ICONS.themeInvert, label: '皮肤与主题', hint: '纸墨、素白、书卷，以及深浅色和强调色' },
  { group: '外观与布局', id: 'set_font', tone: 'slate', icon: ICONS.navNotes, label: '阅读字体与字号', hint: '7 套离线字体预设与字号公式比例' },
  { group: '外观与布局', id: 'set_bg', tone: 'cyan', icon: ICONS.skinClassic, label: '背景纹理与动效', hint: '几何底纹与页面微交互动效' },
  { group: '外观与布局', id: 'set_feel', tone: 'emerald', icon: ICONS.tune, label: '按钮手感与界面密度', hint: '按键触感、留白密度与悬浮快捷球' },
@@ -121,7 +133,6 @@ const SECTIONS = [
  { group: '学习与偏好', id: 'habits', tone: 'indigo', icon: ICONS.modeTutor, label: '讲解习惯', hint: '分学科切入顺序与追问方式' },
  { group: '学习与偏好', id: 'personas', tone: 'indigo', icon: ICONS.modeChat, label: '导师角色', hint: '导师人格设定' },
  { group: '学习与偏好', id: 'templates', tone: 'rose', icon: ICONS.navNotes, label: '笔记与指令', hint: '整理风格与常用指令' },
- { group: '学习与偏好', id: 'context', tone: 'amber', icon: ICONS.strict, label: '上下文护栏', hint: '对话预算与资料核对' },
  { group: '学习与资料', id: 'kb', tone: 'amber', icon: ICONS.kb, label: '参考资料库', hint: '关键词检索与讲义管理' },
  { group: '学习与资料', id: 'memlab', tone: 'violet', icon: ICONS.memory, label: '原始记忆管理', hint: '查看与管理长期记忆条目' },
  { group: '数据与连接', id: 'set_privacy', tone: 'amber', icon: ICONS.strict, label: '隐私与离线模式', hint: '私密隔离、纯断网与联网检索源' },
@@ -137,12 +148,13 @@ const SECTIONS = [
 
 const STUDIO_NAV_GROUPS = [
  { id: 'g_customize', icon: ICONS.sparkles, label: '自定义知络', tabs: ['custom_style', 'custom_profile', 'custom_visuals', 'custom_skills'], hero: true },
- { id: 'g_prefs', icon: ICONS.persona, label: '外观与通用', tabs: ['prefs', 'set_theme', 'set_font', 'set_bg', 'set_feel', 'set_home', 'set_lang', 'set_privacy'] },
+ { id: 'g_prefs', icon: ICONS.persona, label: '外观与通用', tabs: ['prefs', 'set_theme', 'set_font', 'set_bg', 'set_feel', 'set_home', 'set_lang'] },
  { id: 'g_models', icon: ICONS.model, label: '模型服务', tabs: ['models'] },
- { id: 'g_teach', icon: ICONS.modeTutor, label: 'AI 教学偏好', tabs: ['habits', 'personas', 'templates', 'context'] },
- { id: 'g_data', icon: ICONS.kb, label: '资料与记忆', tabs: ['kb', 'memlab'] },
- { id: 'g_ext', icon: ICONS.skill, label: '扩展能力', tabs: ['plugins', 'skills', 'tools', 'hooks'] },
- { id: 'g_sys', icon: ICONS.branch, label: '同步与状态', tabs: ['sync', 'stack'] },
+ { id: 'g_data', icon: ICONS.kb, label: '资料与原始记忆', tabs: ['kb', 'memlab'] },
+ { id: 'g_sys', icon: ICONS.branch, label: '同步与诊断', tabs: ['sync', 'stack'] },
+ { id: 'g_privacy', icon: ICONS.strict, label: '隐私与联网', tabs: ['set_privacy'] },
+ { id: 'g_teach', icon: ICONS.modeTutor, label: '模板与分科习惯', tabs: ['habits', 'personas', 'templates'], separated: true },
+ { id: 'g_ext', icon: ICONS.skill, label: '插件与协议', tabs: ['plugins', 'skills', 'tools', 'hooks'] },
  { id: 'g_shortcuts', icon: ICONS.keyboard, label: '快捷键', tabs: ['shortcuts'], separated: true },
  { id: 'g_about', icon: ICONS.info, label: '关于', tabs: ['about'] },
 ];
@@ -414,26 +426,27 @@ function mountBgLivePreviewCanvas(canvas, getState) {
   const fy = ptr.y * h;
 
   if (motif !== 'none') {
+   const minSide = Math.max(80, Math.min(w, h));
    ctx.lineWidth = 1;
    ctx.strokeStyle = ink;
-   ctx.globalAlpha = isDark ? 0.22 : 0.17;
-   const followAmp = allowFollowNow ? 1.0 : motion > 0 ? 0.28 : 0.0;
+   ctx.globalAlpha = isDark ? 0.24 : 0.18;
+   const followAmp = allowFollowNow ? 1.0 : motion > 0 ? 0.30 : 0.0;
    const warpPt = (px, py) => {
     if (followAmp <= 0.001) return [px, py];
     const dx = px - fx;
     const dy = py - fy;
     const r2 = dx * dx + dy * dy;
-    const sigma = Math.min(w, h) * 0.26;
+    const sigma = minSide * 0.28;
     const gauss = Math.exp(-r2 / (2 * sigma * sigma));
-    const lens = 0.28 * followAmp * gauss;
-    const shear = 0.08 * followAmp * gauss * (1 - gauss);
+    const lens = 0.30 * followAmp * gauss;
+    const shear = 0.085 * followAmp * gauss * (1 - gauss);
     return [px + dx * lens - dy * shear, py + dy * lens + dx * shear];
    };
 
    if (motif === 'inversion_grid') {
-    const step = 18;
-    const driftX = motion > 0 ? Math.sin(t * 0.8) * 5 : 0;
-    const driftY = motion > 0 ? Math.cos(t * 0.65) * 4 : 0;
+    const step = Math.max(18, Math.round(minSide * 0.145));
+    const driftX = motion > 0 ? Math.sin(t * 0.68) * 6 : 0;
+    const driftY = motion > 0 ? Math.cos(t * 0.56) * 5 : 0;
     for (let x = -step; x <= w + step; x += step) {
      ctx.beginPath();
      for (let y = 0; y <= h; y += 5) {
@@ -443,7 +456,7 @@ function mountBgLivePreviewCanvas(canvas, getState) {
      }
      ctx.stroke();
     }
-    for (let y = 0; y <= h + step; y += step) {
+    for (let y = -step; y <= h + step; y += step) {
      ctx.beginPath();
      for (let x = 0; x <= w; x += 6) {
       const [wx, wy] = warpPt(x + driftX, y + driftY);
@@ -452,66 +465,79 @@ function mountBgLivePreviewCanvas(canvas, getState) {
      }
      ctx.stroke();
     }
-    if (followAmp > 0.35) {
+    // 网格交点粒子微光（近域跟随指针点亮强调色）
+    const sigmaNode = minSide * 0.34;
+    for (let x = 0; x <= w + step; x += step) {
+     for (let y = 0; y <= h + step; y += step) {
+      const [wx, wy] = warpPt(x + driftX, y + driftY);
+      const d2 = (wx - fx) * (wx - fx) + (wy - fy) * (wy - fy);
+      const g = Math.exp(-d2 / (2 * sigmaNode * sigmaNode));
+      const pulse = 0.55 + 0.45 * Math.sin(t * 1.6 + x * 0.05 + y * 0.07);
+      ctx.fillStyle = g > 0.25 && followAmp > 0.2 ? accent : ink;
+      ctx.globalAlpha = g > 0.25 && followAmp > 0.2 ? (isDark ? 0.68 : 0.56) * g : (isDark ? 0.24 : 0.17) * pulse;
+      ctx.beginPath();
+      ctx.arc(wx, wy, g > 0.25 && followAmp > 0.2 ? 1.85 : 1.15, 0, Math.PI * 2);
+      ctx.fill();
+     }
+    }
+    if (followAmp > 0.25) {
      ctx.strokeStyle = accent;
-     ctx.globalAlpha = isDark ? 0.42 : 0.32;
+     ctx.globalAlpha = isDark ? 0.46 : 0.36;
      ctx.beginPath();
-     ctx.arc(fx, fy, 15, 0, Math.PI * 2);
+     ctx.arc(fx, fy, minSide * 0.15, 0, Math.PI * 2);
      ctx.stroke();
     }
    } else if (motif === 'golden_spiral') {
-    // 极点固定于黄金分割点：3 条清晰等角旋臂 + 黄金比例参照圆；跟随鼠标时牵引旋臂相位并沿臂点亮近域弧光
     const ax = w * 0.618;
     const ay = h * 0.5;
     const followOn = motion >= 3 && !st.isMob;
     const fDx = fx - ax;
     const fDy = fy - ay;
     const fDist = Math.hypot(fDx, fDy);
-    const fDenom = fDist + Math.min(w, h) * 0.1;
-    const fDistNorm = fDist / Math.max(Math.min(w, h), 1);
+    const fDenom = fDist + minSide * 0.1;
+    const fDistNorm = fDist / Math.max(minSide, 1);
     const phaseShift = followOn ? 0.72 * (fDy / fDenom) + 0.50 * (fDx / fDenom) + 0.85 * fDistNorm : 0;
-    const spiralSigma = Math.min(w, h) * 0.34;
+    const spiralSigma = minSide * 0.36;
     const bendSpiral = (px, py) => {
      if (!followOn) return [px, py];
      const dx = px - fx;
      const dy = py - fy;
      const g = Math.exp(-(dx * dx + dy * dy) / (2 * spiralSigma * spiralSigma));
-     return [px + dy * 0.16 * g + dx * 0.08 * g, py - dx * 0.16 * g + dy * 0.08 * g];
+     return [px + dy * 0.15 * g + dx * 0.08 * g, py - dx * 0.15 * g + dy * 0.08 * g];
     };
-    // 黄金比例同心参照弧
+    const rScale = minSide / 110;
     ctx.strokeStyle = ink;
-    ctx.globalAlpha = isDark ? 0.11 : 0.09;
-    [9, 14.6, 23.6, 38.2, 61.8].forEach((rr) => {
+    ctx.globalAlpha = isDark ? 0.14 : 0.11;
+    [10, 16.2, 26.2, 42.4, 68.5].forEach((rr) => {
      ctx.beginPath();
-     ctx.arc(ax, ay, rr, 0, Math.PI * 2);
+     ctx.arc(ax, ay, rr * rScale, 0, Math.PI * 2);
      ctx.stroke();
     });
-    // 3 条主等角黄金旋臂
     for (let arm = 0; arm < 3; arm++) {
      ctx.strokeStyle = ink;
-     ctx.globalAlpha = isDark ? 0.24 : 0.19;
+     ctx.globalAlpha = isDark ? 0.28 : 0.22;
+     ctx.lineWidth = 1.1;
      ctx.beginPath();
      const pts = [];
-     for (let i = 0; i <= 96; i++) {
-      const ang = i * 0.115 + t * 0.45 + phaseShift + (arm * Math.PI * 2) / 3;
-      const r = 4.2 * Math.exp(0.3063489 * i * 0.115);
+     for (let i = 0; i <= 108; i++) {
+      const ang = i * 0.11 + t * 0.42 + phaseShift + (arm * Math.PI * 2) / 3;
+      const r = 4.0 * rScale * Math.exp(0.3063489 * i * 0.11);
       const [wx, wy] = bendSpiral(ax + Math.cos(ang) * r, ay + Math.sin(ang) * r);
       pts.push([wx, wy]);
       if (i === 0) ctx.moveTo(wx, wy);
       else ctx.lineTo(wx, wy);
      }
      ctx.stroke();
-     // 跟随鼠标时沿靠近光标的旋臂段落点亮强调色弧光
      if (followOn) {
       ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.35;
+      ctx.lineWidth = 1.45;
       for (let i = 1; i < pts.length; i++) {
        const mx = (pts[i - 1][0] + pts[i][0]) * 0.5;
        const my = (pts[i - 1][1] + pts[i][1]) * 0.5;
        const d2 = (mx - fx) * (mx - fx) + (my - fy) * (my - fy);
        const g = Math.exp(-d2 / (2 * spiralSigma * spiralSigma));
-       if (g > 0.16) {
-        ctx.globalAlpha = (isDark ? 0.65 : 0.55) * g;
+       if (g > 0.14) {
+        ctx.globalAlpha = (isDark ? 0.72 : 0.60) * g;
         ctx.beginPath();
         ctx.moveTo(pts[i - 1][0], pts[i - 1][1]);
         ctx.lineTo(pts[i][0], pts[i][1]);
@@ -522,27 +548,31 @@ function mountBgLivePreviewCanvas(canvas, getState) {
      }
     }
     ctx.strokeStyle = accent;
-    ctx.globalAlpha = 0.36;
+    ctx.globalAlpha = 0.46;
     ctx.beginPath();
-    ctx.arc(ax, ay, 8.5, 0, Math.PI * 2);
+    ctx.arc(ax, ay, 8.5 * rScale, 0, Math.PI * 2);
     ctx.stroke();
    } else if (motif === 'lissajous') {
-    // 谐振波纹：耦合驻波曲线 + 跟随鼠标化作谐振波源叠加实时干涉涟漪
     const followOn = motion >= 3 && !st.isMob;
-    const waveSigma = Math.min(w, h) * 0.38;
-    const rows = 5;
+    const waveSigma = minSide * 0.42;
+    const rows = 6;
     for (let row = 0; row < rows; row++) {
-     const baseY = h * (0.14 + (row / (rows - 1)) * 0.72);
-     ctx.strokeStyle = ink;
-     ctx.globalAlpha = isDark ? 0.23 : 0.18;
+     const baseY = h * (0.12 + (row / (rows - 1)) * 0.76);
+     const isMain = row === 2 || row === 3;
+     ctx.strokeStyle = isMain ? accent : ink;
+     ctx.lineWidth = isMain ? 1.2 : 0.95;
+     ctx.globalAlpha = isMain ? (isDark ? 0.36 : 0.28) : (isDark ? 0.24 : 0.18);
      ctx.beginPath();
-     for (let x = 0; x <= w; x += 3) {
-      const ph = (x / Math.max(w, 1)) * 6.6;
-      let y0 = baseY + Math.sin(ph * 1.35 + t * 0.95 + row * 0.75) * 5.8 + Math.cos(ph * 0.7 - t * 0.68 - row * 0.4) * 2.6;
+     for (let x = 0; x <= w; x += 2.5) {
+      const ph = (x / Math.max(w, 1)) * 7.2;
+      let y0 =
+       baseY +
+       Math.sin(ph * 1.35 + t * 0.92 + row * 0.72) * (minSide * 0.058) +
+       Math.cos(ph * 0.75 - t * 0.65 - row * 0.42) * (minSide * 0.026);
       if (followOn) {
        const dist = Math.hypot(x - fx, y0 - fy);
        const env = Math.exp(-(dist * dist) / (2 * waveSigma * waveSigma));
-       y0 += Math.cos(dist * 0.34 - t * 3.4) * 6.5 * env;
+       y0 += Math.cos(dist * 0.26 - t * 3.2) * (minSide * 0.068) * env;
       }
       if (x === 0) ctx.moveTo(x, y0);
       else ctx.lineTo(x, y0);
@@ -550,58 +580,85 @@ function mountBgLivePreviewCanvas(canvas, getState) {
      ctx.stroke();
     }
     if (followOn) {
-     // 扩散中的谐振干涉涟漪圈（强调色）
      for (let k = 0; k < 3; k++) {
-      const rr = ((t * 22 + k * 14) % 42) + 5;
-      const env = Math.max(0, 1 - rr / 46);
+      const maxR = minSide * 0.42;
+      const rr = ((t * 24 + k * (maxR / 3)) % maxR) + 6;
+      const env = Math.max(0, 1 - rr / maxR);
       ctx.strokeStyle = accent;
-      ctx.globalAlpha = (isDark ? 0.52 : 0.42) * env;
+      ctx.lineWidth = 1.2;
+      ctx.globalAlpha = (isDark ? 0.56 : 0.46) * env;
       ctx.beginPath();
       ctx.arc(fx, fy, rr, 0, Math.PI * 2);
       ctx.stroke();
      }
     }
    } else if (motif === 'polar') {
-    // 极坐标星环：严格同心对称与缓慢天体巡航（不跟随鼠标扭曲）
     const ox = w * 0.5;
     const oy = h * 0.5;
-    [13, 25, 38, 52].forEach((r, idx) => {
+    const rUnit = minSide * 0.46;
+    [0.24, 0.46, 0.70, 0.96].forEach((ratio, idx) => {
+     const r = rUnit * ratio;
      ctx.strokeStyle = ink;
-     ctx.globalAlpha = isDark ? 0.21 : 0.17;
-     const rr = r + (motion > 0 ? Math.sin(t * 0.85 - idx * 0.65) * 1.1 : 0);
+     ctx.lineWidth = 1;
+     ctx.globalAlpha = isDark ? 0.24 : 0.19;
+     const rr = r + (motion > 0 ? Math.sin(t * 0.8 - idx * 0.65) * 1.2 : 0);
      ctx.beginPath();
      ctx.arc(ox, oy, rr, 0, Math.PI * 2);
      ctx.stroke();
     });
+    // 12 主子午线 + 外圈 36 格游标刻度
     ctx.strokeStyle = ink;
-    ctx.globalAlpha = isDark ? 0.14 : 0.11;
+    ctx.globalAlpha = isDark ? 0.16 : 0.12;
     for (let k = 0; k < 6; k++) {
-     const a = (k * Math.PI) / 6 + t * 0.12;
+     const a = (k * Math.PI) / 6 + t * 0.11;
      const len = Math.max(w, h) * 0.65;
+     const inner = rUnit * 0.18;
      ctx.beginPath();
-     ctx.moveTo(ox + Math.cos(a) * 9, oy + Math.sin(a) * 9);
+     ctx.moveTo(ox + Math.cos(a) * inner, oy + Math.sin(a) * inner);
      ctx.lineTo(ox + Math.cos(a) * len, oy + Math.sin(a) * len);
-     ctx.moveTo(ox - Math.cos(a) * 9, oy - Math.sin(a) * 9);
+     ctx.moveTo(ox - Math.cos(a) * inner, oy - Math.sin(a) * inner);
      ctx.lineTo(ox - Math.cos(a) * len, oy - Math.sin(a) * len);
      ctx.stroke();
     }
-    // 双轨反向巡航强调色星弧
+    ctx.globalAlpha = isDark ? 0.22 : 0.16;
+    for (let k = 0; k < 36; k++) {
+     const a = (k * Math.PI * 2) / 36 - t * 0.06;
+     const rIn = rUnit * 0.64;
+     const rOut = rUnit * (k % 3 === 0 ? 0.75 : 0.71);
+     ctx.beginPath();
+     ctx.moveTo(ox + Math.cos(a) * rIn, oy + Math.sin(a) * rIn);
+     ctx.lineTo(ox + Math.cos(a) * rOut, oy + Math.sin(a) * rOut);
+     ctx.stroke();
+    }
+    // 双轨反向巡航强调色星弧 + 轨道星点
+    const r1 = rUnit * 0.46;
+    const r2 = rUnit * 0.70;
+    const a1 = t * 0.52;
+    const a2 = -t * 0.36;
     ctx.strokeStyle = accent;
-    ctx.lineWidth = 1.4;
-    ctx.globalAlpha = isDark ? 0.52 : 0.42;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = isDark ? 0.62 : 0.52;
     ctx.beginPath();
-    ctx.arc(ox, oy, 25, t * 0.45, t * 0.45 + Math.PI * 0.58);
+    ctx.arc(ox, oy, r1, a1, a1 + Math.PI * 0.62);
     ctx.stroke();
-    ctx.globalAlpha = isDark ? 0.38 : 0.30;
+    ctx.fillStyle = accent;
     ctx.beginPath();
-    ctx.arc(ox, oy, 38, -t * 0.32, -t * 0.32 + Math.PI * 0.48);
+    ctx.arc(ox + Math.cos(a1 + Math.PI * 0.62) * r1, oy + Math.sin(a1 + Math.PI * 0.62) * r1, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = isDark ? 0.46 : 0.36;
+    ctx.beginPath();
+    ctx.arc(ox, oy, r2, a2, a2 + Math.PI * 0.50);
     ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(ox + Math.cos(a2 + Math.PI * 0.50) * r2, oy + Math.sin(a2 + Math.PI * 0.50) * r2, 2.0, 0, Math.PI * 2);
+    ctx.fill();
     ctx.lineWidth = 1;
    }
 
    if (allowFollowNow) {
     ctx.strokeStyle = accent;
-    ctx.globalAlpha = 0.65;
+    ctx.globalAlpha = 0.68;
     ctx.beginPath();
     ctx.arc(fx, fy, 3.2, 0, Math.PI * 2);
     ctx.stroke();
@@ -685,13 +742,18 @@ export class StudioController {
    this.app.closeStudioOverlay();
    return;
   }
-  if (this.app?.chat) {
-   if (!this.app.chat.activeSid && this.app.chat.sessions?.length) {
-    this.app.chat.activeSid = this.app.chat.sessions[0].id;
+  const retView = this.app?._studioReturnView;
+  const retHomeMode = this.app?._studioReturnHomeMode;
+  const validViews = new Set(['daily', 'chat', 'notes', 'graph', 'learn', 'media', 'store']);
+  const targetView = retView && validViews.has(retView) ? retView : 'daily';
+  if (targetView === 'chat' && this.app?.chat) {
+   this.app.chat.homeMode = retHomeMode || (this.app.chat.activeSid ? 'chat' : 'daily');
+   if (this._isMobileTarget()) {
+    this.app.chat.inspectorOpen = false;
+    this.app.chat.inspectorMobileCollapsed = true;
    }
-   this.app.chat.homeMode = this.app.chat.activeSid ? 'chat' : 'daily';
   }
-  this.app?.switchView('chat', null, null, { fast: true });
+  this.app?.switchView(targetView, null, null, { fast: true });
  }
 
  _isMobileTarget() {
@@ -716,7 +778,7 @@ export class StudioController {
     set_lang: '界面语言与个人资料',
     set_privacy: '隐私与离线模式',
     models: '模型服务与路由',
-    sync: '连接电脑与双向同步',
+    sync: '连接电脑与同步',
     kb: '参考资料库',
     memlab: '原始记忆条目管理',
     templates: '笔记体裁与常用指令',
@@ -843,7 +905,6 @@ export class StudioController {
     rows: [
      { id: 'tools', kw: '高级 工具 权限 沙箱 tools sandbox permission' },
      { id: 'hooks', kw: '高级 自动化 触发 钩子 hooks automation' },
-     { id: 'context', kw: '高级 上下文 护栏 预算 资料核对 context budget' },
      { id: 'stack', kw: '高级 运行 状态 诊断 日志 崩溃 导出 diagnostics logs status' },
      { id: 'shortcuts', kw: '快捷键 键盘 shortcuts keyboard' },
      { id: 'about', kw: '关于 版本 更新 开源 许可 about version update license' },
@@ -874,7 +935,7 @@ export class StudioController {
   return `
    <div class="st-mob-index-page kw-cg-settings-home">
     ${renderMobTopbarHTML({ title: t('set.title'), rightHTML })}
-    <div class="st-mob-index-scroll kw-cg-settings-scroll" id="mobSettingsScroll" data-edge-fade="y">
+    <div class="st-mob-index-scroll kw-cg-settings-scroll" id="mobSettingsScroll">
      <button type="button" class="kw-cg-hero-card" id="btnMobCustomizeHero" data-open-st-tab="custom_style" data-st-search="自定义知络 个性 讲解风格 语气 温度 引导 标题 列表 自定义指令 学习画像 记忆摘要 询问 更新 图解 事例配图 白板 技能 扩展 customize personality profile memory visuals skills">
       <span class="kw-cg-hero-ico" aria-hidden="true">${ICONS.sparkles}</span>
       <span class="kw-cg-hero-body">
@@ -887,7 +948,6 @@ export class StudioController {
      ${groups
       .map(
        (grp) => `<section class="kw-cg-list-group" data-st-group>
-         <div class="kw-cg-group-title">${esc(grp.title)}</div>
          <div class="kw-cg-list-card">
           ${grp.rows.map(renderRow).join('')}
          </div>
@@ -965,17 +1025,19 @@ export class StudioController {
   const curSecLabel = this._getSectionLabel(curSec);
 
   const grpLabel = (g) => {
+   const isEn = getUiLang() === 'en';
    const keyMap = {
     g_prefs: 'set.grp_prefs',
     g_models: 'set.grp_models',
-    g_teach: 'set.grp_teach',
-    g_data: 'set.grp_data',
-    g_ext: 'set.grp_ext',
-    g_sys: 'set.grp_sys',
    };
-   if (g.id === 'g_customize') return getUiLang() === 'en' ? 'Customize KnowWeave' : '自定义知络';
-   if (g.id === 'g_shortcuts') return getUiLang() === 'en' ? 'Shortcuts' : '快捷键';
-   if (g.id === 'g_about') return getUiLang() === 'en' ? 'About' : '关于';
+   if (g.id === 'g_customize') return isEn ? 'Customize KnowWeave' : '自定义知络';
+   if (g.id === 'g_data') return isEn ? 'Libraries & Raw Memory' : '资料与原始记忆';
+   if (g.id === 'g_sys') return isEn ? 'Sync & Diagnostics' : '同步与诊断';
+   if (g.id === 'g_privacy') return isEn ? 'Privacy & Network' : '隐私与联网';
+   if (g.id === 'g_teach') return isEn ? 'Templates & Habits' : '模板与分科习惯';
+   if (g.id === 'g_ext') return isEn ? 'Plugins & Protocol' : '插件与协议';
+   if (g.id === 'g_shortcuts') return isEn ? 'Shortcuts' : '快捷键';
+   if (g.id === 'g_about') return isEn ? 'About' : '关于';
    return keyMap[g.id] ? t(keyMap[g.id]) : g.label;
   };
 
@@ -987,13 +1049,35 @@ export class StudioController {
    </button>`;
   }).join('');
 
+  const SUBTAB_SHORT_ZH = {
+   prefs: '总览',
+   set_theme: '皮肤主题',
+   set_font: '字体字号',
+   set_bg: '背景动效',
+   set_feel: '手感密度',
+   set_home: '今日布局',
+   set_lang: '语言资料',
+   set_privacy: '隐私联网',
+  };
+  const SUBTAB_SHORT_EN = {
+   prefs: 'Overview',
+   set_theme: 'Theme',
+   set_font: 'Fonts',
+   set_bg: 'Background',
+   set_feel: 'Feel',
+   set_home: 'Home',
+   set_lang: 'Language',
+   set_privacy: 'Privacy',
+  };
   const buildSubTabsHTML = (grp, activeTid) => {
    if (!grp || grp.tabs.length <= 1) return '';
-   return `<div class="kw-studio-subtabs" id="studioSubTabs" data-edge-fade="x">
+   const isEnSub = getUiLang() === 'en';
+   return `<div class="kw-studio-subtabs" id="studioSubTabs" data-fluid-key="kw_studio_sub_${esc(grp.id)}" data-edge-fade="x">
     ${grp.tabs
      .map((tid) => {
       const sObj = SECTIONS.find((x) => x.id === tid);
-      return `<button type="button" class="kw-subtab-btn ${tid === activeTid ? 'on active' : ''}" data-st-subtab="${esc(tid)}">${esc(this._getSectionLabel(sObj) || tid)}</button>`;
+      const shortLbl = (isEnSub ? SUBTAB_SHORT_EN[tid] : SUBTAB_SHORT_ZH[tid]) || this._getSectionLabel(sObj) || tid;
+      return `<button type="button" class="kw-subtab-btn ${tid === activeTid ? 'on active' : ''}" data-st-subtab="${esc(tid)}">${esc(shortLbl)}</button>`;
      })
      .join('')}
    </div>`;
@@ -1020,7 +1104,7 @@ export class StudioController {
       <button type="button" class="btn sm ghost" id="btnStDeskRepair" style="width:100%;justify-content:flex-start">${ICONS.tune}<span>${esc(t('set.repair'))}</span></button>
      </div>
     </nav>
-    <div class="studio-main" id="studioMainScroll" data-edge-fade="y">
+    <div class="studio-main" id="studioMainScroll">
      <header class="st-mob-subbar kw-cg-subbar mobile-bar" id="studioMobileSubbar">
       <button type="button" class="icon-btn kw-mob-circle-btn" id="btnStudioMobBack" title="${esc(t('set.title'))}" aria-label="返回设置">
        ${ICONS.arrowLeft}
@@ -1034,7 +1118,7 @@ export class StudioController {
       </div>
      </header>
      <div id="mobCustomizeSubHost">${isCustomizeTab ? buildMobCustomSwitcher(this.activeTab) : ''}</div>
-     <div class="studio-desk-crumb hide-on-mobile ${curGrp.tabs.length <= 1 ? 'is-minimal' : ''}" id="studioDeskCrumb">
+     <div class="studio-desk-crumb hide-on-mobile ${curGrp.tabs.length <= 1 ? 'is-minimal' : ''}" id="studioDeskCrumb" data-cur-grp-id="${esc(curGrp.id)}">
       ${curGrp.tabs.length > 1 ? `<div id="studioSubTabsHost" class="kw-studio-subtabs-inline">${buildSubTabsHTML(curGrp, this.activeTab)}</div>` : `<span class="kw-studio-head-title is-quiet">${curGrp.id === 'g_about' ? '' : esc(grpLabel(curGrp))}</span><div id="studioSubTabsHost" class="hidden"></div>`}
       <button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)" aria-label="关闭设置 (Esc)">${ICONS.close}</button>
      </div>
@@ -1059,16 +1143,35 @@ export class StudioController {
   requestAnimationFrame(() => syncStudioIndicator(false));
 
   const bindSubTabClicks = () => {
+   const subBar = this.root.querySelector('#studioSubTabs');
+   if (subBar) {
+    attachFluidUnderlineTabs(subBar, {
+     itemSelector: 'button',
+     activeClass: 'active',
+     memoryKey: subBar.dataset.fluidKey || 'studioSubTabs',
+    });
+   }
    this.root.querySelectorAll('#studioSubTabsHost [data-st-subtab]').forEach((sb) => {
     sb.onclick = async () => {
-     syncNavSelection(sb.dataset.stSubtab);
-     await this.loadTab(this.activeTab);
+     const nextId = sb.dataset.stSubtab;
+     if (!nextId || nextId === this.activeTab) return;
+     const grp = findGroupForTab(this.activeTab);
+     const prevIdx = grp ? grp.tabs.indexOf(this.activeTab) : -1;
+     const nextIdx = grp ? grp.tabs.indexOf(nextId) : -1;
+     const dir = prevIdx >= 0 && nextIdx >= 0 && prevIdx !== nextIdx ? (nextIdx > prevIdx ? 1 : -1) : 0;
+     syncNavSelection(nextId);
+     await this.loadTab(this.activeTab, { dir });
     };
    });
    this.root.querySelectorAll('#mobCustomizeSubHost [data-mob-custom-tab]').forEach((mb) => {
     mb.onclick = async () => {
-     syncNavSelection(mb.dataset.mobCustomTab);
-     await this.loadTab(this.activeTab);
+     const nextId = mb.dataset.mobCustomTab;
+     if (!nextId || nextId === this.activeTab) return;
+     const prevIdx = CUSTOMIZE_TABS.findIndex((c) => c.id === this.activeTab);
+     const nextIdx = CUSTOMIZE_TABS.findIndex((c) => c.id === nextId);
+     const dir = prevIdx >= 0 && nextIdx >= 0 && prevIdx !== nextIdx ? (nextIdx > prevIdx ? 1 : -1) : 0;
+     syncNavSelection(nextId);
+     await this.loadTab(this.activeTab, { dir });
     };
    });
   };
@@ -1091,18 +1194,43 @@ export class StudioController {
    }
    const mobCustHost = this.root.querySelector('#mobCustomizeSubHost');
    if (mobCustHost) {
-    mobCustHost.innerHTML = buildMobCustomSwitcher(tabId);
+    const nextIsCust = CUSTOMIZE_TABS.some((c) => c.id === tabId);
+    const curBar = mobCustHost.querySelector('#mobCustomizeSubBar');
+    if (nextIsCust && curBar) {
+     curBar.querySelectorAll('[data-mob-custom-tab]').forEach((btn) => {
+      const on = btn.dataset.mobCustomTab === tabId;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-selected', String(on));
+      if (on) btn.scrollIntoView?.({ inline: 'nearest', block: 'nearest', behavior: isReducedMotion() ? 'auto' : 'smooth' });
+     });
+    } else {
+     mobCustHost.innerHTML = buildMobCustomSwitcher(tabId);
+    }
    }
    const deskCrumb = this.root.querySelector('#studioDeskCrumb');
    if (deskCrumb) {
-    deskCrumb.classList.toggle('is-minimal', grp.tabs.length <= 1);
-    deskCrumb.innerHTML = `${
-     grp.tabs.length > 1
-      ? `<div id="studioSubTabsHost" class="kw-studio-subtabs-inline">${buildSubTabsHTML(grp, tabId)}</div>`
-      : `<span class="kw-studio-head-title is-quiet">${grp.id === 'g_about' ? '' : esc(grpLabel(grp))}</span><div id="studioSubTabsHost" class="hidden"></div>`
-    }<button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)" aria-label="关闭设置 (Esc)">${ICONS.close}</button>`;
+    const existingSubBar = deskCrumb.querySelector('#studioSubTabs');
+    const sameMultiGrp = deskCrumb.dataset.curGrpId === grp.id && grp.tabs.length > 1 && Boolean(existingSubBar);
+    if (sameMultiGrp) {
+     // 同分组切换子页签：原地切换激活态并驱动下划线平滑滑移，绝不销毁重建 DOM 造成跳闪与竞态
+     existingSubBar.querySelectorAll('[data-st-subtab]').forEach((btn) => {
+      const isAct = btn.dataset.stSubtab === tabId;
+      btn.classList.toggle('active', isAct);
+      btn.classList.toggle('on', isAct);
+      if (isAct) btn.scrollIntoView?.({ inline: 'nearest', block: 'nearest', behavior: isReducedMotion() ? 'auto' : 'smooth' });
+     });
+     existingSubBar._kwSyncUtab?.(true);
+    } else {
+     deskCrumb.dataset.curGrpId = grp.id;
+     deskCrumb.classList.toggle('is-minimal', grp.tabs.length <= 1);
+     deskCrumb.innerHTML = `${
+      grp.tabs.length > 1
+       ? `<div id="studioSubTabsHost" class="kw-studio-subtabs-inline">${buildSubTabsHTML(grp, tabId)}</div>`
+       : `<span class="kw-studio-head-title is-quiet">${grp.id === 'g_about' ? '' : esc(grpLabel(grp))}</span><div id="studioSubTabsHost" class="hidden"></div>`
+     }<button type="button" class="icon-btn" id="btnStudioDeskExitChat" style="margin-left:auto" title="关闭设置 (Esc)" aria-label="关闭设置 (Esc)">${ICONS.close}</button>`;
+     bindSubTabClicks();
+    }
    }
-   bindSubTabClicks();
    const mainSc = this.root.querySelector('#studioMainScroll');
    if (mainSc) mainSc.scrollTop = 0;
   };
@@ -1143,8 +1271,10 @@ export class StudioController {
   });
  }
 
- async loadTab(tab) {
+ async loadTab(tab, { dir = null } = {}) {
   const seq = (this._loadTabSeq = (this._loadTabSeq || 0) + 1);
+  const resolvedDir = dir !== null && dir !== undefined ? dir : (this._pendingSubDir || 0);
+  this._pendingSubDir = 0;
   const box = this.root.querySelector('#studioContent');
   if (!box) return;
   const existingStage = box.querySelector('.studio-tab-stage');
@@ -1157,6 +1287,7 @@ export class StudioController {
   if (isSameTab && existingStage) {
    stageBox = existingStage;
   } else {
+   try { existingStage?._kwTabSwapAnim?.cancel?.(); } catch {}
    stageBox = document.createElement('div');
    stageBox.className = 'studio-tab-stage';
    stageBox.innerHTML = renderLoadingCardHTML({
@@ -1183,7 +1314,7 @@ export class StudioController {
    else if (tab === 'personas') await this.renderPersonas(stageBox);
    else if (tab === 'templates') await this.renderTemplates(stageBox);
    else if (tab === 'hooks') await this.renderHooks(stageBox);
-   else if (tab === 'context') await this.renderContextSettings(stageBox);
+   else if (tab === 'context') await this.renderModels(stageBox);
    else if (tab === 'memlab') await this.renderMemLab(stageBox);
    else if (tab === 'kb') await this.renderKB(stageBox);
    else if (tab === 'models') await this.renderModels(stageBox);
@@ -1192,6 +1323,9 @@ export class StudioController {
    else if (tab === 'about') await this.renderAbout(stageBox);
    if (seq !== this._loadTabSeq || !stageBox.isConnected) return;
    this._lastLoadedTab = tab;
+   if (!isSameTab) {
+    animateTabStageSwap(stageBox, resolvedDir);
+   }
    enhanceSelects(stageBox);
    if (tab === 'prefs' && this._pendingFocusSection === 'home-layout') {
     this._pendingFocusSection = '';
@@ -1205,7 +1339,19 @@ export class StudioController {
    }
 
    // 手机端未连接电脑且非纯本机配置页时，展示无内网地址暴露的简洁互联引导条
-   const localReadyTab = tab === 'sync' || tab === 'prefs' || tab === 'kb' || (tab === 'models' && hasDirectModels());
+   const localReadyTab =
+    tab === 'sync' ||
+    tab === 'prefs' ||
+    tab === 'kb' ||
+    tab === 'custom_style' ||
+    tab === 'custom_visuals' ||
+    tab === 'custom_profile' ||
+    tab === 'custom_skills' ||
+    tab === 'habits' ||
+    tab === 'skills' ||
+    tab === 'personas' ||
+    tab === 'memlab' ||
+    (tab === 'models' && hasDirectModels());
    if (isMobileUnconfigured() && !localReadyTab && sessionStorage.getItem('kw_hide_studio_offline') !== '1') {
     const strip = document.createElement('div');
     strip.className = 'kw-slim-banner info';
@@ -1311,7 +1457,7 @@ export class StudioController {
    return !v || v === 'global' || v === '_global' || v === '通用' || v === '通用底线' ? 'global' : v;
   };
   const subjLabel = (s) => (normSubj(s) === 'global' ? '通用底线' : normSubj(s));
-  let habitRules = !isMobileUnconfigured() && Array.isArray(lp.rules) && lp.rules.length
+  let habitRules = isDesktopConnected() && Array.isArray(lp.rules) && lp.rules.length
    ? saveLocalLearnRules(lp.rules)
    : loadLocalLearnRules();
   habitRules = habitRules.map((r) => ({ ...r, subject: normSubj(r.subject), pinned: Boolean(r.pinned), origin: r.origin || 'manual' }));
@@ -1360,22 +1506,13 @@ export class StudioController {
      </div>
     </section>
 
-    <details class="kw-set-fold kw-custom-habits-fold" id="kwCustomHabitsFold">
-     <summary>
-      <span>分学科讲解习惯</span>
-      <span class="tiny" id="csHabitSummaryMeta" style="margin-left:auto">已启用 ${enabledHabitsCnt} 条 · 点击管理</span>
-     </summary>
-     <div class="kw-set-fold-body">
-      <div class="kw-cs-habit-tabs" id="csHabitTabs"></div>
-      <div class="kw-cs-habit-list" id="csHabitList"></div>
-      <div class="kw-cs-habit-add">
-       <input class="input" id="csHabitNewSubj" style="width:108px;flex:none" placeholder="学科(选填)" list="csHabitSubjList">
-       <datalist id="csHabitSubjList">${Array.from(new Set([...(Array.isArray(subjRes?.subjects) ? subjRes.subjects : []), ...habitRules.map((r) => r.subject).filter((s) => s !== 'global')])).map((s) => `<option value="${esc(s)}">`).join('')}</datalist>
-       <input class="input" id="csHabitNewText" style="flex:1 1 160px;min-width:0" placeholder="新增一条该学科的讲解习惯…">
-       <button type="button" class="btn sm primary" id="btnCsAddHabit">添加</button>
-      </div>
-     </div>
-    </details>
+    <div class="kw-cg-list-card">
+     <button type="button" class="kw-cg-row" id="btnCustomJumpHabits">
+      <span class="kw-cg-row-lbl">分学科讲解习惯</span>
+      <span class="kw-cg-row-val" id="csHabitSummaryMeta">已启用 ${enabledHabitsCnt} 条 · 管理</span>
+      <span class="kw-cg-row-chev" aria-hidden="true">${ICONS.chevRight}</span>
+     </button>
+    </div>
    </div>
   `;
 
@@ -1389,6 +1526,7 @@ export class StudioController {
   });
 
   box.querySelectorAll('.kw-tri-seg[data-ts-tri]').forEach((seg) => {
+   attachFluidSegSlider(seg, { itemSelector: 'button.kw-tri-stop', activeClass: 'on' });
    const dim = seg.dataset.tsTri;
    seg.querySelectorAll('.kw-tri-stop').forEach((btn, idx) => {
     btn.addEventListener('click', () => {
@@ -1399,6 +1537,7 @@ export class StudioController {
       x.classList.toggle('on', xi === idx);
       x.setAttribute('aria-checked', String(xi === idx));
      });
+     seg._kwSyncGlide?.(true);
      const patch = { [dim]: val };
      if (dim === 'visual_examples') {
       patch.visual_density = val === 'less' ? 'minimal' : val === 'more' ? 'rich' : 'auto';
@@ -1437,129 +1576,8 @@ export class StudioController {
    });
   });
 
-  // 折叠分学科讲解习惯：只展示有数据的学科 + 通用底线，使用自适应多行 textarea
-  let activeSubj = 'all';
-  const persistCustomHabits = async () => {
-   habitRules = saveLocalLearnRules(habitRules);
-   const enList = habitRules.filter((r) => r.enabled !== false && String(r.text || '').trim());
-   const metaEl = box.querySelector('#csHabitSummaryMeta');
-   if (metaEl) metaEl.textContent = `已启用 ${enList.length} 条 · 点击管理`;
-   const mergedNote = enList.map((r, i) => `${i + 1}. ${r.category || '习惯'}：${r.text}`).join('；');
-   const payload = {
-    name: profile?.name || '学习者',
-    prefs: {
-     ...(lp || {}),
-     order: 'custom',
-     way: 'custom',
-     form: 'custom',
-     custom_note: mergedNote,
-     rules: habitRules,
-    },
-   };
-   cacheSet('/api/learn/profile', { ...profile, ...payload });
-   if (!isMobileUnconfigured()) {
-    await api.put('/api/learn/profile', payload).catch(() => {});
-   }
-  };
-  const autoGrowTa = (el) => {
-   if (!el) return;
-   el.style.height = 'auto';
-   el.style.height = `${Math.max(44, el.scrollHeight)}px`;
-  };
-  const renderNestedHabits = () => {
-   const nonEmptySubjs = Array.from(new Set(habitRules.map((r) => normSubj(r.subject)))).filter((s) => s !== 'global');
-   const subjTabs = ['all', 'global', ...nonEmptySubjs];
-   if (!subjTabs.includes(activeSubj)) activeSubj = 'all';
-   const tabsEl = box.querySelector('#csHabitTabs');
-   if (tabsEl) {
-    tabsEl.innerHTML = subjTabs
-     .map((s) => {
-      const cnt = s === 'all' ? habitRules.length : habitRules.filter((r) => normSubj(r.subject) === s).length;
-      if (s !== 'all' && s !== 'global' && cnt === 0) return '';
-      return `<button type="button" class="kw-habit-subj-tab ${activeSubj === s ? 'is-active' : ''}" data-cs-subj="${esc(s)}">${esc(s === 'all' ? '全部' : subjLabel(s))} <span class="mono">${cnt}</span></button>`;
-     })
-     .join('');
-    tabsEl.querySelectorAll('[data-cs-subj]').forEach((b) => {
-     b.onclick = () => {
-      activeSubj = b.dataset.csSubj || 'all';
-      renderNestedHabits();
-     };
-    });
-   }
-   const listEl = box.querySelector('#csHabitList');
-   if (!listEl) return;
-   const rows = habitRules
-    .map((r, idx) => ({ r, idx }))
-    .filter(({ r }) => activeSubj === 'all' || normSubj(r.subject) === activeSubj);
-   if (!rows.length) {
-    listEl.innerHTML = `<div class="tiny" style="padding:10px 4px;color:var(--ink-3)">暂无对应习惯，可在下方直接添加一条专属要求。</div>`;
-    return;
-   }
-   listEl.innerHTML = rows
-    .map(
-     ({ r, idx }) => `<div class="kw-cs-habit-row ${r.enabled === false ? 'is-off' : ''}">
-       <div class="kw-cs-habit-row-hd">
-        <span class="chip">${esc(subjLabel(r.subject))}</span>
-        <div class="kw-cs-habit-row-acts">
-         <label class="switch" title="启用或暂停"><input type="checkbox" data-cs-en="${idx}" ${r.enabled !== false ? 'checked' : ''}><span class="track"></span></label>
-         <button type="button" class="icon-btn sm danger" data-cs-del="${idx}" title="删除" aria-label="删除">${ICONS.close}</button>
-        </div>
-       </div>
-       <textarea class="textarea kw-habit-ta" rows="2" data-cs-txt="${idx}" placeholder="输入具体讲解习惯…">${esc(r.text || '')}</textarea>
-      </div>`
-    )
-    .join('');
-   listEl.querySelectorAll('.kw-habit-ta').forEach((ta) => {
-    autoGrowTa(ta);
-    let tmr = 0;
-    ta.addEventListener('input', () => {
-     autoGrowTa(ta);
-     const i = Number(ta.dataset.csTxt);
-     if (habitRules[i]) habitRules[i].text = ta.value;
-     clearTimeout(tmr);
-     tmr = setTimeout(() => persistCustomHabits(), 450);
-    });
-    ta.addEventListener('blur', () => {
-     clearTimeout(tmr);
-     const i = Number(ta.dataset.csTxt);
-     if (habitRules[i]) habitRules[i].text = ta.value.trim();
-     persistCustomHabits();
-    });
-   });
-   listEl.querySelectorAll('[data-cs-en]').forEach((cb) => {
-    cb.onchange = () => {
-     const i = Number(cb.dataset.csEn);
-     if (habitRules[i]) {
-      habitRules[i].enabled = cb.checked;
-      renderNestedHabits();
-      persistCustomHabits();
-     }
-    };
-   });
-   listEl.querySelectorAll('[data-cs-del]').forEach((btn) => {
-    btn.onclick = () => {
-     const i = Number(btn.dataset.csDel);
-     habitRules.splice(i, 1);
-     renderNestedHabits();
-     persistCustomHabits();
-    };
-   });
-  };
-  renderNestedHabits();
-  box.querySelector('#btnCsAddHabit')?.addEventListener('click', () => {
-   const sInp = box.querySelector('#csHabitNewSubj');
-   const tInp = box.querySelector('#csHabitNewText');
-   const txt = String(tInp?.value || '').trim();
-   if (!txt) {
-    toast('请输入一条讲解习惯', '△', 1800);
-    return;
-   }
-   const sVal = normSubj(sInp?.value || (activeSubj === 'all' ? 'global' : activeSubj));
-   habitRules.push({ id: `h_${Date.now()}`, subject: sVal, category: '专属习惯', text: txt, enabled: true, origin: 'manual', pinned: false });
-   if (tInp) tInp.value = '';
-   renderNestedHabits();
-   persistCustomHabits();
-   toast('已添加分学科讲解习惯', '✓', 1600);
+  box.querySelector('#btnCustomJumpHabits')?.addEventListener('click', () => {
+   this.show('habits');
   });
  }
 
@@ -1580,17 +1598,19 @@ export class StudioController {
   let summaryData = null;
   let memViewMode = 'read'; // read | edit
   const fetchSummary = async (refresh = false) => {
-   if (isMobileUnconfigured()) {
+   if (!isDesktopConnected()) {
+    const locMem = loadLocalMemoryArchive();
+    const mdText = String(locMem.markdown || '').trim();
     return {
      ok: true,
-     mode: 'offline',
+     mode: hasDirectModels() ? 'mobile_direct' : 'offline',
      file_name: 'MEMORY.md',
-     is_user_edited: false,
-     markdown: '',
-     updated_at: new Date().toISOString(),
+     is_user_edited: Boolean(locMem.is_user_edited),
+     markdown: mdText,
+     updated_at: locMem.updated_at || new Date().toISOString(),
      memory_enabled: ts.reference_saved_memories !== false,
      chat_history_enabled: ts.reference_chat_history !== false,
-     is_empty: true,
+     is_empty: !mdText,
      sections: {},
      weak_concepts: [],
     };
@@ -1727,9 +1747,19 @@ export class StudioController {
 
     <div class="kw-profile-prose" id="kwProfileProseHost">${renderReadHTML(summaryData)}</div>
 
-    <div class="kw-profile-reply hidden" id="kwProfileReplyBox" aria-live="polite"></div>
+    <div class="kw-cg-card kw-profile-memlab-bridge">
+     <button type="button" class="kw-cg-row" id="btnProfileOpenMemLab">
+      <span class="kw-cg-row-ico" aria-hidden="true">${ICONS.memory}</span>
+      <span class="kw-cg-ctrl-meta">
+       <span class="kw-cg-ctrl-lbl">原始记忆条目与策略实验室</span>
+       <span class="kw-cg-ctrl-sub">查看底层长期记忆条目、检索权重与记忆策略对照</span>
+      </span>
+      <span class="kw-cg-row-chev" aria-hidden="true">${ICONS.chevRight}</span>
+     </button>
+    </div>
 
     <div class="kw-profile-ask-dock" id="kwProfileAskDock">
+     <div class="kw-profile-reply hidden" id="kwProfileReplyBox" aria-live="polite"></div>
      <form class="kw-profile-ask-pill" id="kwProfileAskForm">
       <input type="text" class="kw-profile-ask-input" id="kwProfileAskInp" maxlength="1000" autocomplete="off" placeholder="询问或更新，如：下周改考数二…">
       <button type="submit" class="icon-btn kw-profile-ask-send" id="btnProfileAskSend" title="发送询问或更新" aria-label="发送询问或更新">${ICONS.arrowUp}</button>
@@ -1738,6 +1768,9 @@ export class StudioController {
    </div>
   `;
   syncHeaderStatus(summaryData);
+  box.querySelector('#btnProfileOpenMemLab')?.addEventListener('click', () => {
+   this.show('memlab');
+  });
 
   const bindWeakChips = () => {
    box.querySelectorAll('[data-profile-weak]').forEach((btn) => {
@@ -1750,15 +1783,17 @@ export class StudioController {
    });
   };
 
-  const renderBodyByMode = () => {
+  const renderBodyByMode = (dir = 0) => {
    const host = box.querySelector('#kwProfileProseHost');
    const dock = box.querySelector('#kwProfileAskDock');
+   const segEl = box.querySelector('#kwMemoryModeSeg');
    if (!host) return;
    box.querySelectorAll('#kwMemoryModeSeg [data-mem-mode]').forEach((b) => {
     const on = b.dataset.memMode === memViewMode;
     b.classList.toggle('on', on);
     b.setAttribute('aria-selected', String(on));
    });
+   segEl?._kwSyncGlide?.(true);
    if (memViewMode === 'edit') {
     host.innerHTML = renderEditHTML(summaryData);
     dock?.classList.add('hidden');
@@ -1768,11 +1803,39 @@ export class StudioController {
     dock?.classList.remove('hidden');
     bindWeakChips();
    }
+   if (dir) {
+    animateTabStageSwap(host, dir);
+   }
   };
 
   const resetToAutoSummary = async () => {
    if (isMobileUnconfigured()) {
-    toast('当前处于离线模式，连接电脑后端后可恢复自动汇总', '△', 2200);
+    if (!hasDirectModels()) {
+     saveLocalMemoryArchive({ markdown: '', is_user_edited: false });
+     summaryData = await fetchSummary(true);
+     memViewMode = 'read';
+     renderBodyByMode();
+     syncHeaderStatus(summaryData);
+     toast('已清空本机手改记忆档案（配置直连模型后可自动汇总）', '✓', 2200);
+     return;
+    }
+    try {
+     const recentTitles = (this.app?.chat?.sessions || []).slice(0, 10).map((s) => s.title || s.topic).filter(Boolean);
+     const rules = loadLocalLearnRules().filter((r) => r.enabled !== false && r.text).map((r) => `[${r.subject || 'global'}] ${r.text}`);
+     const { text } = await completeDirectJsonTurn({
+      systemPrompt: '你是学习记忆整理助手，直接输出简洁清晰的中文 Markdown 记忆档案（含 ## 当前科目与目标、## 讲解与写作偏好、## 最近关注点 三个小节），不要输出代码块围栏。',
+      userPrompt: `请根据以下手机本地学习记录整理 MEMORY.md：\n最近对话主题：${recentTitles.join('、') || '暂无'}\n分学科讲解习惯：${rules.join('；') || '暂无'}`,
+      maxTokens: 1200,
+     });
+     saveLocalMemoryArchive({ markdown: text || '', is_user_edited: false });
+     summaryData = await fetchSummary(true);
+     memViewMode = 'read';
+     renderBodyByMode();
+     syncHeaderStatus(summaryData);
+     toast('已使用手机直连模型重新汇总记忆档案', '✓', 2000);
+    } catch (err) {
+     toast(err?.message || '自动汇总记忆档案失败', '△', 2400);
+    }
     return;
    }
    try {
@@ -1815,13 +1878,19 @@ export class StudioController {
     });
    });
    saveBtn?.addEventListener('click', async () => {
-    if (isMobileUnconfigured()) {
-     toast('当前处于离线模式，连接电脑后端后可保存 MEMORY.md', '△', 2200);
-     return;
-    }
     const content = String(ed?.value || '').trim();
     if (!content) {
      toast('档案内容不能为空，如需清空请点击“重置为自动汇总”', '△', 2200);
+     return;
+    }
+    if (isMobileUnconfigured()) {
+     const saved = saveLocalMemoryArchive({ markdown: content, is_user_edited: true });
+     summaryData = { ...(summaryData || {}), markdown: saved.markdown, is_user_edited: true, is_empty: false, updated_at: saved.updated_at };
+     memViewMode = 'read';
+     renderBodyByMode();
+     syncHeaderStatus(summaryData);
+     toast('已保存本机 MEMORY.md（后续手机直连对话立即生效）', '✓', 2200);
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'profile_summary' } }));
      return;
     }
     saveBtn.disabled = true;
@@ -1847,14 +1916,16 @@ export class StudioController {
   };
 
   bindWeakChips();
+  attachFluidSegSlider(box.querySelector('#kwMemoryModeSeg'));
 
   box.querySelector('#kwMemoryModeSeg')?.addEventListener('click', (e) => {
    const b = e.target.closest('[data-mem-mode]');
    if (!b) return;
    const nextMode = b.dataset.memMode === 'edit' ? 'edit' : 'read';
    if (nextMode === memViewMode) return;
+   const dir = nextMode === 'edit' ? 1 : -1;
    memViewMode = nextMode;
-   renderBodyByMode();
+   renderBodyByMode(dir);
   });
 
   box.querySelector('#btnProfileRefresh')?.addEventListener('click', async (ev) => {
@@ -1959,7 +2030,45 @@ export class StudioController {
     return;
    }
    if (isMobileUnconfigured()) {
-    toast('当前处于离线模式，连接电脑后端后可直接对话更新记忆档案', '△', 2400);
+    if (!hasDirectModels()) {
+     toast('请先去设置配好一个手机直连模型，即可直接对话更新记忆档案', '△', 2400);
+     return;
+    }
+    if (askBtn) askBtn.disabled = true;
+    if (askInp) askInp.disabled = true;
+    try {
+     const curMd = String(summaryData?.markdown || loadLocalMemoryArchive().markdown || '').trim();
+     const { json } = await completeDirectJsonTurn({
+      systemPrompt: '你是学习记忆档案管家。根据用户的询问或更新指令，更新 Markdown 记忆档案并给出简短答复。只输出严格 JSON：{"reply":"1-2句自然答复","updated_markdown":"完整更新后的 Markdown 记忆档案（如仅询问无需修改则原样返回）","changes":["变更简述1"]}',
+      userPrompt: `当前 MEMORY.md：\n${curMd || '（当前为空）'}\n\n用户指令：${txt}`,
+      maxTokens: 1800,
+     });
+     if (askInp) askInp.value = '';
+     const nextMd = String(json?.updated_markdown ?? curMd).trim();
+     const saved = saveLocalMemoryArchive({ markdown: nextMd, is_user_edited: true });
+     summaryData = { ...(summaryData || {}), markdown: saved.markdown, is_user_edited: true, is_empty: !saved.markdown, updated_at: saved.updated_at };
+     renderBodyByMode();
+     syncHeaderStatus(summaryData);
+     const changes = Array.isArray(json?.changes) ? json.changes.filter(Boolean) : [];
+     if (replyBox) {
+      replyBox.classList.remove('hidden');
+      replyBox.innerHTML = `
+       <div class="kw-profile-reply-head">
+        <span>${changes.length ? `已同步更新 ${changes.length} 项` : '记忆档案答复'}</span>
+        <button type="button" class="icon-btn sm" id="btnCloseProfileReply" aria-label="收起提示">${ICONS.close}</button>
+       </div>
+       <div class="kw-profile-reply-body">${esc(json?.reply || '已按你的要求更新本机记忆档案。')}</div>
+       ${changes.length ? `<div class="kw-profile-change-chips">${changes.map((c) => `<span class="chip ok">${esc(String(c))}</span>`).join('')}</div>` : ''}
+      `;
+      replyBox.querySelector('#btnCloseProfileReply')?.addEventListener('click', () => replyBox.classList.add('hidden'));
+     }
+     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'profile_summary' } }));
+    } catch (err) {
+     toast(err?.message || '更新本机记忆档案失败', '△', 2600);
+    } finally {
+     if (askBtn) askBtn.disabled = false;
+     if (askInp) askInp.disabled = false;
+    }
     return;
    }
    if (askBtn) askBtn.disabled = true;
@@ -1984,6 +2093,11 @@ export class StudioController {
       ${changes.length ? `<div class="kw-profile-change-chips">${changes.map((c) => `<span class="chip ok">${esc(c.summary || c.kind || '')}</span>`).join('')}</div>` : ''}
      `;
      replyBox.querySelector('#btnCloseProfileReply')?.addEventListener('click', () => replyBox.classList.add('hidden'));
+     requestAnimationFrame(() => {
+      try {
+       replyBox.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      } catch {}
+     });
     }
     window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'profile_summary' } }));
    } catch (err) {
@@ -2077,16 +2191,39 @@ export class StudioController {
    api.get('/api/harness/skills').catch(() => []),
    api.get('/api/harness/plugins').catch(() => []),
   ]);
-  const skills = Array.isArray(skillsRes) ? skillsRes.filter((s) => s && s.status !== 'archived') : [];
+  const rawSkills = Array.isArray(skillsRes) ? skillsRes.filter((s) => s && s.status !== 'archived') : [];
+  let skills = rawSkills;
+  if (!isDesktopConnected()) {
+   const localSkills = loadLocalSkillsOffline() || [];
+   const byId = new Map();
+   for (const s of rawSkills) if (s?.id) byId.set(String(s.id), s);
+   for (const s of localSkills) if (s?.id) byId.set(String(s.id), { ...(byId.get(String(s.id)) || {}), ...s });
+   skills = Array.from(byId.values()).filter((s) => s && s.status !== 'archived');
+  }
   const plugins = Array.isArray(pluginsRes) ? pluginsRes : [];
   const cleanName = (s) => String(s || '').replace(/^[∮⇄✦◈◎○□△\s]+/, '').trim();
+  const pickSkillIcon = (id = '', name = '', kind = 'skill') => {
+   const k = `${id} ${name}`.toLowerCase();
+   if (k.includes('visual') || k.includes('白板') || k.includes('图解') || k.includes('stepboard')) return ICONS.stepboard;
+   if (k.includes('socratic') || k.includes('苏格拉底') || k.includes('引导') || k.includes('tutor')) return ICONS.modeTutor;
+   if (k.includes('math') || k.includes('公式') || k.includes('数学') || k.includes('euler') || k.includes('推导')) return ICONS.pluginEuler;
+   if (k.includes('code') || k.includes('编程') || k.includes('代码') || k.includes('debug')) return ICONS.code;
+   if (k.includes('quiz') || k.includes('exam') || k.includes('出题') || k.includes('刷题') || k.includes('测验')) return ICONS.modeQuiz;
+   if (k.includes('read') || k.includes('research') || k.includes('伴读') || k.includes('文献') || k.includes('检索')) return ICONS.modeReading;
+   if (k.includes('logic') || k.includes('outline') || k.includes('summary') || k.includes('大纲') || k.includes('逻辑')) return ICONS.pluginLogicDag;
+   if (k.includes('note') || k.includes('vault') || k.includes('笔记')) return ICONS.navNotes;
+   if (k.includes('graph') || k.includes('图谱') || k.includes('知识网')) return ICONS.navGraph;
+   if (k.includes('media') || k.includes('网课') || k.includes('视频')) return ICONS.navMedia;
+   if (k.includes('flash') || k.includes('闪卡') || k.includes('复习')) return ICONS.navLearn;
+   return kind === 'plugin' ? ICONS.pluginDefault : ICONS.skill;
+  };
 
   const renderAll = (q = '') => {
    const needle = String(q || '').trim().toLowerCase();
    const matchIt = (name, desc) => !needle || `${name} ${desc}`.toLowerCase().includes(needle);
    const enabledItems = [
-    ...skills.filter((s) => s.enabled !== 0).map((s) => ({ kind: 'skill', id: s.id, name: cleanName(s.name || s.id), icon: ICONS.skill })),
-    ...plugins.filter((p) => p.enabled !== false && p.enabled !== 0).map((p) => ({ kind: 'plugin', id: p.id, name: cleanName(p.name || p.id), icon: ICONS.pluginDefault })),
+    ...skills.filter((s) => s.enabled !== 0).map((s) => ({ kind: 'skill', id: s.id, name: cleanName(s.name || s.id), icon: pickSkillIcon(s.id, s.name, 'skill') })),
+    ...plugins.filter((p) => p.enabled !== false && p.enabled !== 0).map((p) => ({ kind: 'plugin', id: p.id, name: cleanName(p.name || p.id), icon: pickSkillIcon(p.id, p.name, 'plugin') })),
    ];
    const isBuiltinSkill = (s) => Boolean(s.builtin || s.is_builtin || s.origin === 'builtin');
    const personalSkills = skills.filter((s) => !isBuiltinSkill(s)).filter((s) => matchIt(s.name, s.description));
@@ -2096,7 +2233,7 @@ export class StudioController {
    const renderSkillRow = (sk) => {
     const on = sk.enabled !== 0;
     return `<div class="kw-ext-row">
-     <span class="kw-ext-row-ico">${ICONS.skill}</span>
+     <span class="kw-ext-row-ico">${pickSkillIcon(sk.id, sk.name, 'skill')}</span>
      <div class="kw-ext-row-body">
       <div class="kw-ext-row-name">${esc(cleanName(sk.name || sk.id))}</div>
       <div class="kw-ext-row-desc">${esc(sk.description || '按需自动协助拆解与辅导')}</div>
@@ -2107,7 +2244,7 @@ export class StudioController {
    const renderPluginRow = (pl) => {
     const on = pl.enabled !== false && pl.enabled !== 0;
     return `<div class="kw-ext-row">
-     <span class="kw-ext-row-ico">${ICONS.pluginDefault}</span>
+     <span class="kw-ext-row-ico">${pickSkillIcon(pl.id, pl.name, 'plugin')}</span>
      <div class="kw-ext-row-body">
       <div class="kw-ext-row-name">${esc(cleanName(pl.name || pl.id))}</div>
       <div class="kw-ext-row-desc">${esc(pl.description || '学习工作台增强扩展')}</div>
@@ -2124,18 +2261,18 @@ export class StudioController {
       <span class="kw-cg-sec-lbl">已启用</span>
       <span class="tiny mono">${enabledItems.length}</span>
      </div>
-     <div class="kw-ext-enabled-strip" data-edge-fade="x">
+     <div class="kw-ext-enabled-pills">
       ${
        enabledItems.length
         ? enabledItems
            .map(
-            (it) => `<div class="kw-ext-tile" title="${esc(it.name)}">
-              <span class="kw-ext-tile-ico">${it.icon}</span>
-              <span class="kw-ext-tile-lbl">${esc(it.name)}</span>
-             </div>`
+            (it) => `<span class="kw-ext-flat-pill">
+              <span class="kw-ext-flat-ico" aria-hidden="true">${it.icon}</span>
+              <span>${esc(it.name)}</span>
+             </span>`
            )
            .join('')
-        : `<span class="tiny" style="color:var(--ink-3)">暂无已启用项，可在下方一键开启</span>`
+        : `<span class="tiny" style="color:var(--ink-3)">暂无已启用项，可在下方开启</span>`
       }
      </div>
     </section>
@@ -2180,6 +2317,16 @@ export class StudioController {
      const target = skills.find((x) => x.id === id);
      if (target) target.enabled = cb.checked ? 1 : 0;
      await api.put(`/api/harness/skills/${encodeURIComponent(id)}`, { enabled: cb.checked ? 1 : 0 }).catch(() => {});
+     if (!isDesktopConnected()) {
+      const localList = loadLocalSkillsOffline() || [];
+      const idx = localList.findIndex((x) => String(x.id) === String(id));
+      if (idx >= 0) {
+       localList[idx] = { ...localList[idx], enabled: cb.checked ? 1 : 0 };
+      } else if (target) {
+       localList.push({ ...target, enabled: cb.checked ? 1 : 0 });
+      }
+      saveLocalSkillsOffline(localList);
+     }
      this.app.chat?.refreshMeta?.();
      renderAll(box.querySelector('#kwCustomSkillsSearch')?.value || '');
     };
@@ -2291,7 +2438,7 @@ export class StudioController {
   const isAllScope = scope === 'all';
   const showLang = isAllScope || scope === 'set_lang';
   const showPrimary4 = isAllScope;
-  const showTheme = scope === 'set_theme';
+  const showTheme = isAllScope || scope === 'set_theme';
   const showFont = scope === 'set_font';
   const showFeel = scope === 'set_feel';
   const showBg = isAllScope || scope === 'set_bg';
@@ -2317,9 +2464,6 @@ export class StudioController {
     ${
      showLang || showPrimary4 || showTheme || showFont || showFeel || showBg
       ? `<section class="kw-set-group">
-     <div class="kw-set-group-hd">
-      <b>${esc(showTheme ? '皮肤与主题' : showFont ? '阅读字体与字号' : showFeel ? '按钮手感与界面密度' : showBg && !isAllScope ? '背景纹理与动效' : t('set.appearance'))}</b>
-     </div>
      <div class="kw-set-card">
       ${
        showLang
@@ -2488,23 +2632,6 @@ export class StudioController {
        </div>
       </div>
 
-      <div class="kw-set-block">
-       <div class="kw-set-label-row">
-        <span class="kw-set-lbl">${esc(t('set.skin'))}</span>
-        <span class="tiny">${esc(t('set.skin_hint'))}</span>
-       </div>
-       <div class="kw-skin-picker-grid is-compact" id="apSkinGrid">
-        ${UI_SKINS.map(
-         (sk) => `<button type="button" class="kw-skin-tile ${curSk === sk.id ? 'on' : ''}" data-skin="${esc(sk.id)}" title="${esc(sk.sub)}">
-          <div class="kw-skin-tile-head">
-           <span class="kw-skin-tile-title"><span class="kw-skin-ico">${sk.icon || ''}</span><span>${esc(sk.label)}</span></span>
-           <span class="kw-skin-swatches">${(sk.colors || []).map((c) => `<i style="background:${esc(c)}"></i>`).join('')}</span>
-          </div>
-         </button>`
-        ).join('')}
-       </div>
-      </div>
-
       <div class="kw-set-row">
        <div class="kw-set-meta">
         <span class="kw-set-lbl">${esc(t('set.palette'))}</span>
@@ -2611,7 +2738,7 @@ export class StudioController {
         ? `<div class="kw-set-block">
        <div class="kw-set-label-row">
         <span class="kw-set-lbl">${esc(t('set.bg_motif'))}</span>
-        <span class="tiny">${esc(t('set.bg_motif_hint'))}</span>
+        <span class="tiny">${isEnLang ? 'Move cursor over the canvas to preview motion' : '移入下方画布可实时预览动效'}</span>
        </div>
        <div class="kw-bg-set-clean">
         <div class="kw-motif-tile-grid" id="apMotifGrid">
@@ -2622,6 +2749,11 @@ export class StudioController {
            <span class="kw-motif-name">${esc(m.label)}</span>
           </button>`;
          }).join('')}
+        </div>
+        <div class="kw-bg-live-stage" id="apBgLiveCard" aria-label="${isEnLang ? 'Live background motif preview' : '背景纹理与动效实时预览'}">
+         <canvas class="kw-bg-live-canvas" id="apBgLiveCanvas"></canvas>
+         <span class="kw-bg-live-badge" id="apBgStatusBadge">${esc(describeBgMotionStatus(ap.canvas_motif || 'inversion_grid', this._isMobileTarget() ? (ap.mobile_motion ?? 0) : ap.motion, this._isMobileTarget()).text)}</span>
+         <span class="kw-bg-live-hint" id="apBgHintBadge">${isEnLang ? 'Interactive live preview' : '支持指针跟随与呼吸动态预览'}</span>
         </div>
         <div class="kw-bg-motion-row">
          <span class="tiny" style="color:var(--ink-2);font-weight:500">${esc(t('set.bg_motion'))}</span>
@@ -2642,7 +2774,7 @@ export class StudioController {
            <span>${
             isEnLang
              ? 'Your OS currently has "Reduce Motion / Animation Effects" enabled. KnowWeave follows this accessibility preference and softens transitions. Re-enable OS animations to preview full transitions.'
-             : '当前操作系统已开启「减少动态效果 / 关闭系统动画」，应用遵循无障碍规范已自动收敛界面动效。如需体验完整转场与微交互，请在系统设置中重新开启「动画效果」。'
+             : '系统已开启“减少动态效果”，应用会自动减弱界面动画。如果想看完整转场效果，可以在系统设置里重新打开“动画效果”。'
            }</span>
           </div>`
         : ''
@@ -2650,7 +2782,7 @@ export class StudioController {
       <div class="kw-set-row">
        <div class="kw-set-meta">
         <span class="kw-set-lbl">${isEnLang ? 'Circular View Switch Transition' : '页面切换圆反演转场'}</span>
-        <span class="tiny">${isEnLang ? 'Play the signature circular reveal & elastic settle when switching pages' : '切换一级页面时播放知络标志性「化圆 → 扩散揭示 → 弹性回落」三拍转场'}</span>
+        <span class="tiny">${isEnLang ? 'Play the signature circular reveal & elastic settle when switching pages' : '切换一级页面时，播放知络的圆形展开转场动画'}</span>
        </div>
        <label class="switch"><input type="checkbox" id="apAnimViewMorph" ${this.app?.interactionPrefs?.anim_view_morph !== false ? 'checked' : ''}><span class="track"></span></label>
       </div>
@@ -2667,6 +2799,34 @@ export class StudioController {
         <span class="tiny">${isEnLang ? 'Enable tactile button press & spring dialog entrance (off = minimal fade)' : '开启后保留按钮弹性按压与浮层舒展动效；关闭则切为极简克制纯淡出风格'}</span>
        </div>
        <label class="switch"><input type="checkbox" id="apAnimUiExpressive" ${this.app?.interactionPrefs?.anim_ui_expressive !== false ? 'checked' : ''}><span class="track"></span></label>
+      </div>
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">${isEnLang ? 'Launch Screen' : '启动载入幕'}</span>
+        <span class="tiny">${isEnLang ? 'Choose cold-start emblem ring, minimal breath, or skip straight into workspace' : '选择冷启动时的星环载入、极简呼吸或直接跳过进入工作台'}</span>
+       </div>
+       <div class="kw-boot-ctrl-wrap">
+        <div class="seg" id="apBootStyleSeg">
+         ${(() => {
+          const curBoot = ['ring', 'breath', 'off'].includes(this.app?.interactionPrefs?.boot_style)
+           ? this.app.interactionPrefs.boot_style
+           : (document.documentElement.dataset.bootStyle || 'ring');
+          const opts = isEnLang
+           ? [
+              { id: 'ring', lbl: 'Star Ring' },
+              { id: 'breath', lbl: 'Breath' },
+              { id: 'off', lbl: 'Skip' },
+             ]
+           : [
+              { id: 'ring', lbl: '星环' },
+              { id: 'breath', lbl: '呼吸' },
+              { id: 'off', lbl: '直接进入' },
+             ];
+          return opts.map((o) => `<button type="button" data-v="${o.id}" class="${curBoot === o.id ? 'on' : ''}">${o.lbl}</button>`).join('');
+         })()}
+        </div>
+        <button type="button" class="btn sm ghost" id="btnPreviewBootVeil">${isEnLang ? 'Preview' : '试播'}</button>
+       </div>
       </div>`
         : ''
       }
@@ -2680,7 +2840,7 @@ export class StudioController {
       ? `<section class="kw-set-group">
           <div class="kw-set-group-hd"><b>更多外观与常规选项</b></div>
           <div class="kw-cg-list-card">
-           ${['set_theme', 'set_font', 'set_feel', 'set_home', 'set_lang', 'set_privacy']
+           ${['set_theme', 'set_font', 'set_feel', 'set_home', 'set_lang']
             .map((sid) => {
              const s = SECTIONS.find((x) => x.id === sid);
              if (!s) return '';
@@ -2789,29 +2949,47 @@ export class StudioController {
 
     ${
      showPrivacy
-      ? `<section class="kw-set-group">
-     <div class="kw-set-group-hd">
-      <b>免费联网检索与网页精读</b>
-     </div>
+      ? `${(pr.airgapped_offline ?? pr.local_only) ? `<div class="card" style="padding:10px 14px;border-color:var(--warn);background:var(--warn-soft);color:var(--warn);font-size:12.5px;font-weight:600">当前处于纯离线断网保护状态：全部云端模型与外网检索均已拦截</div>` : ''}
+    <section class="kw-set-group">
      <div class="kw-set-card">
       <div class="kw-set-row">
        <div class="kw-set-meta">
-        <span class="kw-set-lbl">联网模式</span>
-        <span class="tiny">${isMobPrefs ? '由已连接的电脑端执行多源免费联网，手机直接用，免配密钥' : '默认免费多源并发可用，免配密钥；有填自建 SearXNG 时自动优先'}</span>
+        <span class="kw-set-lbl">一键纯断网保护</span>
+        <span class="tiny">拦截全部外网请求，仅使用本地笔记、复习与离线资料</span>
+       </div>
+       <label class="switch"><input type="checkbox" id="prAirgappedOffline" ${(pr.airgapped_offline ?? pr.local_only) ? 'checked' : ''}><span class="track"></span></label>
+      </div>
+
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">私密目录隔离保护</span>
+        <span class="tiny">_private/ 目录永不进入检索索引、云端模型与跨端同步</span>
+       </div>
+       <label class="switch"><input type="checkbox" id="prPrivateVaultEnabled" ${pr.private_vault_enabled !== false ? 'checked' : ''}><span class="track"></span></label>
+      </div>
+     </div>
+    </section>
+
+    <section class="kw-set-group">
+     <div class="kw-set-card">
+      <div class="kw-set-row">
+       <div class="kw-set-meta">
+        <span class="kw-set-lbl">联网搜索引擎</span>
+        <span class="tiny">${isMobPrefs ? '由已连接电脑免费执行，免配密钥' : '默认免费多源可用；填自建地址后自动优先'}</span>
        </div>
        <div class="seg" id="wsModeSeg">
         <button type="button" data-v="auto" class="${wsMode === 'auto' ? 'on' : ''}">自动</button>
         <button type="button" data-v="free" class="${wsMode === 'free' ? 'on' : ''}">免费多源</button>
-        <button type="button" data-v="searxng" class="${wsMode === 'searxng' ? 'on' : ''}">自建 SearXNG</button>
-        <button type="button" data-v="tavily" class="${wsMode === 'tavily' ? 'on' : ''}">仅 Tavily</button>
+        <button type="button" data-v="searxng" class="${wsMode === 'searxng' ? 'on' : ''}">SearXNG</button>
+        <button type="button" data-v="tavily" class="${wsMode === 'tavily' ? 'on' : ''}">Tavily</button>
         <button type="button" data-v="off" class="${wsMode === 'off' ? 'on' : ''}">关闭</button>
        </div>
       </div>
 
       <div class="kw-set-row">
        <div class="kw-set-meta">
-        <span class="kw-set-lbl">检索返回篇幅</span>
-        <span class="tiny">控制单次塞进对话的网页摘录长度，内置 15 分钟本地缓存</span>
+        <span class="kw-set-lbl">网页摘录篇幅</span>
+        <span class="tiny">控制单次注入对话的网页摘要长度</span>
        </div>
        <div class="seg" id="wsBudgetSeg">
         <button type="button" data-v="low" class="${wsBudget === 'low' ? 'on' : ''}">精简</button>
@@ -2823,7 +3001,7 @@ export class StudioController {
       <div class="kw-set-row">
        <div class="kw-set-meta">
         <span class="kw-set-lbl">长网页按问题提纯</span>
-        <span class="tiny">调用网页精读遇到长文时，先按本次问题摘出要点，减少无关内容占上下文</span>
+        <span class="tiny">优先摘出与当前问题相关的段落，节省上下文</span>
        </div>
        <label class="switch"><input type="checkbox" id="wsFetchCompress" ${wsCompress ? 'checked' : ''}><span class="track"></span></label>
       </div>
@@ -2831,11 +3009,11 @@ export class StudioController {
       <div class="kw-set-row">
        <div class="kw-set-meta">
         <span class="kw-set-lbl">自建 SearXNG 地址</span>
-        <span class="tiny">${isMobPrefs ? '选填电脑端可达的 SearXNG 地址，不填则用默认免费多源' : '选填本地或自建地址（项目 deploy/searxng 目录附带一键 Docker 模板）'}</span>
+        <span class="tiny">选填，留空则走默认免费多源</span>
        </div>
        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-        <input class="input" type="url" id="wsSearxngUrl" style="width:210px" value="${esc(wsSearxng)}" placeholder="如 http://127.0.0.1:8088">
-        <button type="button" class="btn sm" id="btnTestWebSearch">测试联网</button>
+        <input class="input" type="url" id="wsSearxngUrl" style="width:200px" value="${esc(wsSearxng)}" placeholder="http://127.0.0.1:8088">
+        <button type="button" class="btn sm" id="btnTestWebSearch">测试连通</button>
         <button type="button" class="btn sm ghost" id="btnClearWebCache">清缓存</button>
        </div>
       </div>
@@ -2844,43 +3022,24 @@ export class StudioController {
       <div class="kw-set-row">
        <div class="kw-set-meta">
         <span class="kw-set-lbl">Tavily 备选密钥</span>
-        <span class="tiny">选填 Tavily API Key，作为自动兜底或仅 Tavily 模式的专用源</span>
+        <span class="tiny">选填，作为兜底或专用检索源</span>
        </div>
-       <input class="input" type="password" id="pfTavily" style="width:210px" placeholder="${prefs.has_tavily_key ? '已保存（输入新值覆盖）' : '选填，粘贴 Tavily Key'}">
+       <input class="input" type="password" id="pfTavily" style="width:200px" placeholder="${prefs.has_tavily_key ? '已保存（输入覆盖）' : '选填 Tavily Key'}">
       </div>
      </div>
     </section>
 
     <section class="kw-set-group">
-     <div class="kw-set-group-hd">
-      <b>隐私与数据</b>
-     </div>
      <div class="kw-set-card">
       <div class="kw-set-row">
        <div class="kw-set-meta">
-        <span class="kw-set-lbl">私密目录隔离保护</span>
-        <span class="tiny">开启后，_private/ 私密目录及冲突副本在全文检索、向量索引、AI 上下文、云端模型与同步通道中强制隔离</span>
-       </div>
-       <label class="switch"><input type="checkbox" id="prPrivateVaultEnabled" ${pr.private_vault_enabled !== false ? 'checked' : ''}><span class="track"></span></label>
-      </div>
-
-      <div class="kw-set-row">
-       <div class="kw-set-meta">
-        <span class="kw-set-lbl">纯断网模式</span>
-        <span class="tiny">开启后，立即切断全应用联网检索与云端模型请求，本地笔记、复习与离线资料仍可正常使用</span>
-       </div>
-       <label class="switch"><input type="checkbox" id="prAirgappedOffline" ${(pr.airgapped_offline ?? pr.local_only) ? 'checked' : ''}><span class="track"></span></label>
-      </div>
-
-      <div class="kw-set-row">
-       <div class="kw-set-meta">
-        <span class="kw-set-lbl">配置备份与恢复默认</span>
-        <span class="tiny">恢复默认会清空学习数据、登出同步并重置界面，完整保留 Token Plan 与 API 密钥</span>
+        <span class="kw-set-lbl">配置备份与安全重置</span>
+        <span class="tiny">备份外观与偏好（自动剔除密钥）；重置保留 API 密钥</span>
        </div>
        <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button type="button" class="btn sm" id="btnExportCfg">导出配置</button>
-        <button type="button" class="btn sm" id="btnImportCfg">导入恢复</button>
-        <button type="button" class="btn sm ghost danger" id="btnResetUserData">恢复默认状态（保留 API）</button>
+        <button type="button" class="btn sm" id="btnImportCfg">导入配置</button>
+        <button type="button" class="btn sm ghost danger" id="btnResetUserData">重置数据…</button>
        </div>
       </div>
      </div>
@@ -2995,10 +3154,44 @@ export class StudioController {
    this.app?.openDailyLayoutEditor?.(ev);
   });
 
-  const applyAndSaveHomeLayout = (nextLayout, toastMsg = '') => {
+  const updateHomeLayoutPreviewInPlace = () => {
+   if (!hlHost) return;
+   const { visible, visibleCount } = splitHomeLayout(pickedHomeLayout);
+   const countSpan = hlHost.querySelector('#kwHlPreviewCount');
+   if (countSpan) {
+    countSpan.textContent = `实时拼图预览（已开启 ${visibleCount} / ${HOME_LAYOUT_MODULES.length} 个模块${pickedHomeLayout.preset === 'custom' ? ' · 自定义方案' : ''}）`;
+   }
+   hlHost.querySelectorAll('[data-hl-preset]').forEach((card) => {
+    const on = pickedHomeLayout.preset === card.dataset.hlPreset;
+    card.classList.toggle('on', on);
+    card.setAttribute('aria-pressed', on ? 'true' : 'false');
+    card.querySelector('.chip')?.classList.toggle('accent', on);
+   });
+   const bentoHost = hlHost.querySelector('.kw-hl-mini-bento');
+   if (bentoHost) {
+    bentoHost.innerHTML = visible.length
+     ? visible
+        .map((it) => {
+         const meta = moduleMetaById.get(it.id) || { shortLabel: it.id };
+         const szMeta = HOME_LAYOUT_SIZE_MAP[it.size] || { label: it.size };
+         return `<div class="kw-hl-mini-brick is-size-${esc(it.size)}">
+           <span class="kw-hl-mini-brick-name">${esc(meta.shortLabel)}</span>
+           <span class="kw-hl-mini-brick-sz">${esc(szMeta.label)}</span>
+          </div>`;
+        })
+        .join('')
+     : `<div class="tiny kw-hl-mini-empty">当前已隐藏所有首页模块</div>`;
+   }
+  };
+
+  const applyAndSaveHomeLayout = (nextLayout, toastMsg = '', { rebuild = true } = {}) => {
    pickedHomeLayout = normalizeHomeLayout(nextLayout);
    this.app?.applyHomeLayout?.(pickedHomeLayout, { persist: true });
-   renderHomeLayoutEditor();
+   if (rebuild) {
+    renderHomeLayoutEditor();
+   } else {
+    updateHomeLayoutPreviewInPlace();
+   }
    if (toastMsg) toast(toastMsg, '✓', 1800);
   };
 
@@ -3012,7 +3205,7 @@ export class StudioController {
      const bounds = getHomeLayoutFlatBounds(pickedHomeLayout, it.id, { visibleOnly: false });
      const sizeCtrlHTML =
       meta.allowedSizes.length > 1
-       ? `<div class="seg kw-hl-size-seg" role="group" aria-label="模块规格">
+       ? `<div class="seg kw-hl-size-seg" data-fluid-key="hl-size-${esc(it.id)}" role="group" aria-label="模块规格">
            ${meta.allowedSizes
             .map((szId) => {
              const szMeta = HOME_LAYOUT_SIZE_MAP[szId] || { label: szId, hint: '' };
@@ -3021,7 +3214,7 @@ export class StudioController {
             .join('')}
           </div>`
        : `<span class="tiny kw-hl-size-fixed">${esc(HOME_LAYOUT_SIZE_MAP[it.size]?.label || it.size)}</span>`;
-     return `<div class="kw-hl-row ${it.visible ? '' : 'is-hidden-mod'}">
+     return `<div class="kw-hl-row ${it.visible ? '' : 'is-hidden-mod'}" data-hl-row="${esc(it.id)}">
        <label class="switch" title="${it.visible ? '点击隐藏该模块' : '点击显示该模块'}">
         <input type="checkbox" data-hl-toggle="${esc(it.id)}" ${it.visible ? 'checked' : ''} aria-label="${esc(meta.label)}">
         <span class="track"></span>
@@ -3056,7 +3249,7 @@ export class StudioController {
       }).join('')}
      </div>
      <div class="row-between" style="gap:8px;flex-wrap:wrap">
-      <span class="tiny">实时拼图预览（已开启 ${visibleCount} / ${HOME_LAYOUT_MODULES.length} 个模块${pickedHomeLayout.preset === 'custom' ? ' · 自定义方案' : ''}）</span>
+      <span class="tiny" id="kwHlPreviewCount">实时拼图预览（已开启 ${visibleCount} / ${HOME_LAYOUT_MODULES.length} 个模块${pickedHomeLayout.preset === 'custom' ? ' · 自定义方案' : ''}）</span>
       <button type="button" class="btn sm ghost" id="btnHomeLayoutReset">恢复默认</button>
      </div>
     </div>
@@ -3081,29 +3274,41 @@ export class StudioController {
     <div class="kw-hl-list">${rowsHTML}</div>
    `;
 
+   hlHost.querySelectorAll('.kw-hl-size-seg').forEach((segEl) => attachFluidSegSlider(segEl));
+
    hlHost.querySelectorAll('[data-hl-preset]').forEach((btn) => {
     btn.onclick = () => {
      const pid = btn.dataset.hlPreset || 'balanced';
      const found = HOME_LAYOUT_PRESETS.find((x) => x.id === pid);
-     applyAndSaveHomeLayout(getHomeLayoutPreset(pid), `已切换为「${found?.label || pid}」首页布局`);
+     applyAndSaveHomeLayout(getHomeLayoutPreset(pid), `已切换为“${found?.label || pid}”首页布局`, { rebuild: true });
     };
    });
    hlHost.querySelector('#btnHomeLayoutReset')?.addEventListener('click', () => {
-    applyAndSaveHomeLayout(cloneDefaultHomeLayout(), '已恢复默认均衡拼图布局');
+    applyAndSaveHomeLayout(cloneDefaultHomeLayout(), '已恢复默认均衡拼图布局', { rebuild: true });
    });
    hlHost.querySelectorAll('[data-hl-toggle]').forEach((cb) => {
     cb.onchange = () => {
-     applyAndSaveHomeLayout(toggleHomeLayoutItem(pickedHomeLayout, cb.dataset.hlToggle, cb.checked));
+     const modId = cb.dataset.hlToggle;
+     const row = cb.closest('.kw-hl-row');
+     row?.classList.toggle('is-hidden-mod', !cb.checked);
+     const lbl = cb.closest('label.switch');
+     if (lbl) lbl.title = cb.checked ? '点击隐藏该模块' : '点击显示该模块';
+     applyAndSaveHomeLayout(toggleHomeLayoutItem(pickedHomeLayout, modId, cb.checked), '', { rebuild: false });
     };
    });
    hlHost.querySelectorAll('[data-hl-size-id]').forEach((btn) => {
     btn.onclick = () => {
-     applyAndSaveHomeLayout(setHomeLayoutSize(pickedHomeLayout, btn.dataset.hlSizeId, btn.dataset.hlSize));
+     const modId = btn.dataset.hlSizeId;
+     const nextSz = btn.dataset.hlSize;
+     const seg = btn.closest('.kw-hl-size-seg');
+     seg?.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === btn));
+     seg?._kwSyncGlide?.(true);
+     applyAndSaveHomeLayout(setHomeLayoutSize(pickedHomeLayout, modId, nextSz), '', { rebuild: false });
     };
    });
    hlHost.querySelectorAll('[data-hl-move]').forEach((btn) => {
     btn.onclick = () => {
-     applyAndSaveHomeLayout(moveHomeLayoutItemFlat(pickedHomeLayout, btn.dataset.hlMove, Number(btn.dataset.hlDir || -1), { visibleOnly: false }));
+     applyAndSaveHomeLayout(moveHomeLayoutItemFlat(pickedHomeLayout, btn.dataset.hlMove, Number(btn.dataset.hlDir || -1), { visibleOnly: false }), '', { rebuild: true });
     };
    });
   };
@@ -3172,6 +3377,7 @@ export class StudioController {
      anim_view_morph: box.querySelector('#apAnimViewMorph') ? Boolean(box.querySelector('#apAnimViewMorph').checked) : inter.anim_view_morph !== false,
      anim_sidebar_slide: box.querySelector('#apAnimSidebarSlide') ? Boolean(box.querySelector('#apAnimSidebarSlide').checked) : inter.anim_sidebar_slide !== false,
      anim_ui_expressive: box.querySelector('#apAnimUiExpressive') ? Boolean(box.querySelector('#apAnimUiExpressive').checked) : inter.anim_ui_expressive !== false,
+     boot_style: box.querySelector('#apBootStyleSeg .on')?.dataset?.v || this.app?.interactionPrefs?.boot_style || inter.boot_style || 'ring',
      floating_ball: box.querySelector('#apFloatingBall') ? Boolean(box.querySelector('#apFloatingBall').checked) : Boolean(inter.floating_ball),
     },
     teaching_style: {
@@ -3415,7 +3621,6 @@ export class StudioController {
    this.app.persistAppearancePatch?.({ theme: mp.theme, ui_skin: mp.skin, palette: mp.palette, custom_accent: '' });
    box.querySelectorAll('#apThemeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === mp.theme));
    attachFluidSegSlider(box.querySelector('#apThemeSeg'));
-   box.querySelectorAll('#apSkinGrid .kw-skin-tile').forEach((x) => x.classList.toggle('on', x.dataset.skin === mp.skin));
    box.querySelectorAll('#apPaletteGrid .palette-swatch-btn').forEach((x) => x.classList.toggle('on', x.dataset.pal === mp.palette));
    box.querySelector('#apCustomColorBtn')?.classList.remove('on');
    syncDeskCustomPreview(mp.palette, '', mp.theme);
@@ -3506,16 +3711,15 @@ export class StudioController {
    this.app.persistInteractionPatch?.({ anim_ui_expressive: on });
    toast(isEnLang ? (on ? 'Expressive micro-animations enabled' : 'Minimalist micro-animations enabled') : (on ? '已开启界面弹性微交互动画' : '已切换为极简克制微交互'), '✓', 1400);
   });
-  box.querySelector('#apSkinGrid')?.addEventListener('click', (e) => {
-   const tile = e.target.closest('[data-skin]');
-   if (!tile) return;
-   pickedSkin = tile.dataset.skin;
-   box.querySelectorAll('#apSkinGrid .kw-skin-tile').forEach((x) => x.classList.toggle('on', x === tile));
-   this.app.applySkin(pickedSkin, { persist: true, interactive: true, clientX: e.clientX, clientY: e.clientY });
-   pickedTheme = document.documentElement.dataset.themePref || pickedTheme;
-   box.querySelectorAll('#apThemeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === pickedTheme));
-   attachFluidSegSlider(box.querySelector('#apThemeSeg'));
-   syncDeskMoodHighlight();
+  bindSeg('#apBootStyleSeg', (v) => {
+   const nextStyle = ['ring', 'breath', 'off'].includes(v) ? v : 'ring';
+   this.app.persistInteractionPatch?.({ boot_style: nextStyle });
+   if (nextStyle !== 'off') replayBootVeil(nextStyle, { holdMs: 860 });
+  });
+  attachFluidSegSlider(box.querySelector('#apBootStyleSeg'));
+  box.querySelector('#btnPreviewBootVeil')?.addEventListener('click', () => {
+   const cur = box.querySelector('#apBootStyleSeg .on')?.dataset?.v || this.app?.interactionPrefs?.boot_style || 'ring';
+   replayBootVeil(cur === 'off' ? 'ring' : cur, { holdMs: 960 });
   });
 
   const applyPickedCustomColor = (hex) => {
@@ -3577,10 +3781,31 @@ export class StudioController {
 
   const syncDeskBgStatus = () => {
    const badge = box.querySelector('#apBgStatusBadge');
+   const hint = box.querySelector('#apBgHintBadge');
    const card = box.querySelector('#apBgLiveCard');
    const st = describeBgMotionStatus(pickedMotif, pickedMotion, this._isMobileTarget());
    if (badge) badge.textContent = st.text;
+   if (hint) {
+    hint.textContent =
+     pickedMotif === 'none'
+      ? isEnLang ? 'Solid quiet paper' : '纯色静谧纸面'
+      : pickedMotion >= 3
+      ? isEnLang ? 'Move cursor to bend field' : '移入指针试玩实时跟随'
+      : pickedMotion === 0
+      ? isEnLang ? 'Static geometric lines' : '静止数学线稿'
+      : isEnLang ? 'Live ambient motion' : '轻柔动态实时预览';
+   }
    if (card) card.classList.toggle('is-follow', st.state === 'follow');
+  };
+
+  const mountBgLiveStage = () => {
+   const cv = box.querySelector('#apBgLiveCanvas');
+   if (!cv) return null;
+   return mountBgLivePreviewCanvas(cv, () => ({
+    motif: pickedMotif || 'inversion_grid',
+    motion: pickedMotion,
+    isMob: this._isMobileTarget(),
+   }));
   };
 
   const bindDeskMotionSeg = () => {
@@ -3614,7 +3839,8 @@ export class StudioController {
   bindDeskMotionSeg();
 
   this._cleanupDeskBgPreview?.();
-  this._cleanupDeskBgPreview = null;
+  this._cleanupDeskBgPreview = mountBgLiveStage();
+  syncDeskBgStatus();
 
   box.querySelector('#apMotifGrid')?.addEventListener('click', (e) => {
    const tile = e.target.closest('[data-motif]');
@@ -3722,8 +3948,9 @@ export class StudioController {
      <strong>完整保留：</strong>你已配置的全部 AI 模型、Token Plan、任务路由与 API 密钥（含加密保险箱）都不会被删。
     </div>
    </div>`,
-   footHTML: `<button type="button" class="btn danger primary" id="confirmResetBtn">确认恢复默认状态</button>`,
+   footHTML: `<button type="button" class="btn ghost" id="cancelResetBtn">取消</button><button type="button" class="btn danger primary" id="confirmResetBtn">确认恢复默认状态</button>`,
    onMount: (mRoot, close) => {
+    mRoot.querySelector('#cancelResetBtn')?.addEventListener('click', () => close());
     mRoot.querySelector('#confirmResetBtn').onclick = async () => {
      const btn = mRoot.querySelector('#confirmResetBtn');
      if (btn) {
@@ -3807,7 +4034,7 @@ export class StudioController {
 
   // 后端为唯一真相源（SSOT），离线时回退本地缓存
   let habitRules = [];
-  if (!isMobileUnconfigured() && Array.isArray(lp.rules) && lp.rules.length) {
+  if (isDesktopConnected() && Array.isArray(lp.rules) && lp.rules.length) {
    habitRules = saveLocalLearnRules(lp.rules);
   } else {
    habitRules = loadLocalLearnRules();
@@ -3853,7 +4080,6 @@ export class StudioController {
     <div class="row-between" style="flex-wrap:wrap;gap:8px">
      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <b style="font-size:15px">AI 分学科讲解习惯清单</b>
-      <span class="chip accent" id="lpEnabledCountBadge">已启用</span>
      </div>
      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <label class="kw-habit-auto-toggle" title="开启后，AI 在对话中识别到你对某门课的稳定偏好时，可自动记入对应学科（绝不改动你锁定的条目）">
@@ -3866,20 +4092,6 @@ export class StudioController {
       <button type="button" class="btn sm ghost" id="btnHabitDedupe" title="合并同一学科下语义重复的习惯，省上下文预算">去重整理</button>
       <button type="button" class="btn sm ghost" id="btnProfileRollback">历史版本</button>
      </div>
-    </div>
-
-    <div class="tiny" style="color:var(--ink-3);line-height:1.5;margin-top:-2px">
-     按学科分组生效：聊哪门课只带入“通用底线 + 该学科”习惯，互不串味；点行末锁头可禁止 AI 自动修改。
-    </div>
-
-    <div class="card" id="lpHabitStatsCard" style="padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:12.5px">
-      <span>近 30 天活跃 <b class="mono">${Number(lStats.active_days || 0)}</b> 天</span>
-      <span>连续坚持 <b class="mono">${Number(lStats.streak_days || 0)}</b> 天</span>
-      <span>有效笔记 <b class="mono">${Number(lStats.note_cnt || 0)}</b> 篇</span>
-      <span>近 30 天复习 <b class="mono">${Number(lStats.rev_cnt || 0)}</b> 次</span>
-     </div>
-     <div class="tiny mono" id="lpHabitBudgetMeter" style="color:var(--ink-2)">已启用 ${habitRules.filter((r) => r.enabled !== false && String(r.text || '').trim()).length} 条习惯</div>
     </div>
 
     <div id="lpSubjectTabs" class="kw-habit-subj-tabs" role="tablist" aria-label="按学科筛选习惯"></div>
@@ -4028,13 +4240,11 @@ export class StudioController {
     },
    };
    cacheSet('/api/learn/profile', { ...profile, ...payload });
-   if (!isMobileUnconfigured()) {
-    const saved = await api.put('/api/learn/profile', payload).catch(() => null);
-    if (saved?.prefs?.rules && Array.isArray(saved.prefs.rules)) {
-     habitRules = saveLocalLearnRules(saved.prefs.rules);
-     renderSubjectControls();
-     renderHabitRules();
-    }
+   const saved = await api.put('/api/learn/profile', payload).catch(() => null);
+   if (isDesktopConnected() && saved?.prefs?.rules && Array.isArray(saved.prefs.rules)) {
+    habitRules = saveLocalLearnRules(saved.prefs.rules);
+    renderSubjectControls();
+    renderHabitRules();
    }
    if (!quiet) toast(`已生效 ${enabledList.length} 条讲解习惯`, '✓');
   };
@@ -4204,7 +4414,26 @@ export class StudioController {
   });
 
   box.querySelector('#btnHabitDedupe')?.addEventListener('click', async () => {
-   if (isMobileUnconfigured()) return;
+   if (!isDesktopConnected()) {
+    const seen = new Set();
+    const deduped = [];
+    let removed = 0;
+    for (const r of habitRules) {
+     const k = `${normSubj(r.subject)}::${String(r.text || '').trim().toLowerCase().replace(/[\s，。、；;！!？?]+/g, '')}`;
+     if (seen.has(k) && !r.pinned) {
+      removed += 1;
+      continue;
+     }
+     seen.add(k);
+     deduped.push(r);
+    }
+    habitRules = saveLocalLearnRules(deduped);
+    await syncHabitsToBackend(true);
+    renderSubjectControls();
+    renderHabitRules();
+    toast(removed > 0 ? `已合并去重 ${removed} 条重复习惯` : '当前习惯清单已经很精炼，无重复项', '✓');
+    return;
+   }
    try {
     const res = await api.post('/api/learn/habits/dedupe', {});
     if (Array.isArray(res?.profile?.prefs?.rules)) {
@@ -4350,100 +4579,105 @@ export class StudioController {
   const isMobStack = this._isMobileTarget();
   const isEn = getUiLang() === 'en';
   box.innerHTML = `
-   <div class="row-between" style="margin-bottom:18px;flex-wrap:wrap;gap:10px">
+   <div class="row-between" style="margin-bottom:14px;flex-wrap:wrap;gap:10px">
     <div>
-     <div class="tiny mono">${isMobStack ? (getUiLang() === 'en' ? 'Mobile Runtime · Pair with PC for local acceleration & compilers' : '手机运行状态 · 连上电脑后由电脑提供加速与代码编译') : '多语言协同加速 · C++17 SIMD + C/Java 编译缓存 + SQLite MMAP + WASM + GLSL'}</div>
-     <h2 style="margin:4px 0 0">${isMobStack ? '手机运行状态与诊断修复' : '运行状态、诊断修复与调用追踪'}</h2>
+     <h2 style="margin:0;font-size:17px">${isMobStack ? '运行状态与诊断' : '系统状态与诊断'}</h2>
+     <div class="tiny" style="margin-top:2px;color:var(--ink-3)">${isMobStack ? '连上电脑后自动启用本机加速与代码编译' : '本地引擎状态、用量统计与脱敏故障诊断'}</div>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
-     <button type="button" class="btn sm ghost" id="btnStackOpenAbout">${isEn ? 'About & Updates →' : '关于与版本更新 →'}</button>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+     <button type="button" class="btn sm ghost" id="btnStackOpenAbout">${isEn ? 'About & Updates →' : '关于与更新 →'}</button>
      <button type="button" class="btn sm" id="btnStackOpenRepair">${isEn ? 'Repair Center' : '修复中心'}</button>
-     <button type="button" class="btn sm" id="btnStackExportDiag">${isEn ? 'Export Diagnostics' : '导出诊断包'}</button>
-     <button type="button" class="btn sm" id="btnRerunBench">${isEn ? 'Re-run Benchmark' : '重新运行基准'}</button>
+     <button type="button" class="btn sm" id="btnStackExportDiag">${isEn ? 'Export Diagnostics' : '导出诊断'}</button>
+     <button type="button" class="btn sm" id="btnRerunBench">${isEn ? 'Re-run Benchmark' : '重测基准'}</button>
     </div>
    </div>
 
-   <div class="card" id="kwDiagCrashBundleCard" style="margin-bottom:14px;display:grid;gap:10px">
+   <div class="grid-3" style="margin-bottom:14px">
+    <div class="card" style="padding:12px 14px">
+     <div class="tiny">累计调用与估算</div>
+     <div style="font-size:19px;font-weight:650;margin-top:4px" class="mono">${usage.total?.calls || 0} 次 · $${Number(usage.total?.cost || 0).toFixed(4)}</div>
+     <div class="tiny mono" style="margin-top:4px;color:var(--ink-3)">今日 $${Number(usage.today?.today_cost || 0).toFixed(4)} · 入 ${(usage.total?.tin || 0).toLocaleString()} / 出 ${(usage.total?.tout || 0).toLocaleString()}</div>
+    </div>
+    <div class="card" style="padding:12px 14px">
+     <div class="tiny">本地向量检索核</div>
+     <div style="font-size:19px;font-weight:650;margin-top:4px;color:var(--ok)">${bench.native_loaded ? `${bench.speedup_vs_py}× 加速` : '兼容模式'}</div>
+     <div class="tiny mono" style="margin-top:4px;color:var(--ink-3)">检索耗时 <b>${bench.kernel_ms} ms</b> · SQLite v${esc(String(schemaVer))}</div>
+    </div>
+    <div class="card" style="padding:12px 14px">
+     <div class="tiny">分词与预算内核</div>
+     <div style="font-size:19px;font-weight:650;margin-top:4px;color:var(--accent)">${bench.token_speedup_vs_py || 45}× 加速</div>
+     <div class="tiny mono" style="margin-top:4px;color:var(--ink-3)">扫描 <b>${bench.token_scan_ms ?? 0.05} ms</b> · 完整性 ${esc(String(quickCheck))}</div>
+    </div>
+   </div>
+
+   <div class="card" id="kwDiagCrashBundleCard" style="margin-bottom:14px;padding:13px 15px;display:grid;gap:10px">
     <div class="row-between" style="flex-wrap:wrap;gap:8px">
      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <b style="font-size:14px">${isEn ? 'Diagnostics & Recovery · Sanitized Crash Bundle' : '诊断与修复 · 脱敏故障包（Sanitized Crash Bundle）'}</b>
+      <b style="font-size:14px">${isEn ? 'Diagnostics & Recovery' : '脱敏诊断包与自愈'}</b>
       <span class="chip ${safeActive ? 'warn' : 'ok'}" id="kwDiagSafeModeBadge">${
-       isEn ? (safeActive ? 'Safe Recovery Mode' : 'Healthy') : safeActive ? '安全修复模式中' : '运行正常'
+       isEn ? (safeActive ? 'Safe Recovery Mode' : 'Healthy') : safeActive ? '安全修复模式' : '运行正常'
       }</span>
-      <span class="chip">${isEn ? 'Zero Silent Telemetry' : '零静默后台遥测'}</span>
+      <span class="chip">${isEn ? 'Zero Telemetry' : '零后台遥测'}</span>
      </div>
-     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button type="button" class="btn sm primary" id="btnExportCrashBundle">${isEn ? 'Export Sanitized Crash Bundle (.zip)' : '导出脱敏故障包 (.zip)'}</button>
-      <button type="button" class="btn sm" id="btnDiagOpenRepair">${isEn ? 'Open Repair Tools' : '打开修复工具'}</button>
+     <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <button type="button" class="btn sm primary" id="btnExportCrashBundle">${isEn ? 'Export Crash Bundle (.zip)' : '导出脱敏故障包 (.zip)'}</button>
+      <button type="button" class="btn sm" id="btnDiagOpenRepair">${isEn ? 'Repair Tools' : '修复工具'}</button>
       ${
        safeActive
-        ? `<button type="button" class="btn sm" id="btnDiagOneClickHeal">${isEn ? 'One-Click Self-Heal' : '一键安全自愈'}</button>
+        ? `<button type="button" class="btn sm" id="btnDiagOneClickHeal">${isEn ? 'One-Click Self-Heal' : '一键自愈'}</button>
            <button type="button" class="btn sm" id="btnDiagExitSafe">${isEn ? 'Exit Safe Mode' : '退出安全模式'}</button>`
         : ''
       }
      </div>
     </div>
-    <div class="tiny" style="color:var(--ink-2);line-height:1.6">
+    <div class="tiny" style="color:var(--ink-2);line-height:1.55">
      ${
       isEn
-       ? '<b>Local manual export only, never uploaded automatically:</b> Generates a local <code>.zip</code> bundle only when you click Export; strips note bodies (including Private Vault), chat messages, API keys/tokens, OS username paths, and private LAN IPs before packaging. Background telemetry requests are always <code>0</code>.'
-       : '<b>纯本地导出、绝不自动上传：</b>仅在你亲自点击导出时于本机打包生成 <code>.zip</code> 诊断归档；打包前自动清除笔记正文（含私密目录）、对话记录、API 密钥与令牌、操作系统用户名路径以及局域网私网 IP，应用运行期后台自动遥测请求恒为 <code>0</code>。'
+       ? 'Manual local export only: strips note contents, private vault, chat logs, API keys, and local paths before zipping.'
+       : '仅手动点击时纯本地导出，自动剔除笔记、对话、API 密钥与本机路径，绝不自动上传。'
      }
     </div>
     <div class="tiny mono" style="color:var(--ink-3)">
      ${
       isEn
-       ? `Unready boots: ${Number(bgState.consecutiveFailures || 0)} · Paused third-party plugins: ${pausedCustomCnt} · SQLite schema v${esc(String(schemaVer))} · Integrity: ${esc(String(quickCheck))}`
-       : `连续未就绪启动：${Number(bgState.consecutiveFailures || 0)} 次 · 暂停第三方插件：${pausedCustomCnt} 个 · SQLite 架构 v${esc(String(schemaVer))} · 完整性：${esc(String(quickCheck))}`
+       ? `Unready boots: ${Number(bgState.consecutiveFailures || 0)} · Paused plugins: ${pausedCustomCnt} · SQLite v${esc(String(schemaVer))}`
+       : `未就绪启动 ${Number(bgState.consecutiveFailures || 0)} 次 · 暂停插件 ${pausedCustomCnt} 个 · 轨迹 ${Array.isArray(traces) ? traces.length : 0} 条`
      }
     </div>
    </div>
 
-   <div class="grid-3" style="margin-bottom:14px">
-    <div class="card">
-     <div class="tiny">C++17 SIMD 向量检索核（已脱敏路径）</div>
-     <div style="font-size:21px;font-weight:650;margin-top:4px;color:var(--ok)">${bench.native_loaded ? `${bench.speedup_vs_py}× 提速 · 运行中` : '回退模式'}</div>
-     <div class="tiny mono" style="margin-top:4px">${bench.vectors} × ${bench.dim} 维余弦检索：<b>${bench.kernel_ms} ms</b>（纯 Python ${bench.pure_python_est_ms} ms）</div>
+   <details class="card kw-set-fold" style="margin-bottom:14px;padding:0;overflow:hidden">
+    <summary>
+     <b style="font-size:13.5px;color:var(--ink)">底层加速引擎明细</b>
+     <span class="tiny" style="margin-left:auto">${(bench.stack || []).length} 层引擎 · 点击查看</span>
+    </summary>
+    <div class="kw-set-fold-body" style="padding:4px 14px 12px">
+     <div class="kw-table-wrap" style="margin:6px 0 0">
+      <table class="kw-table">
+       <thead>
+        <tr>
+         <th>语言与引擎层</th>
+         <th>职责</th>
+         <th>实测指标</th>
+         <th align="center">状态</th>
+        </tr>
+       </thead>
+       <tbody>
+        ${(bench.stack || [])
+         .map(
+          (s) => `<tr>
+           <td><b class="mono" style="font-size:12.3px">${esc(s.lang)}</b></td>
+           <td>${esc(s.role)}</td>
+           <td class="mono tiny">${esc(s.metric || '已就绪')}</td>
+           <td align="center"><span class="chip ${s.active ? 'ok' : ''}">${s.active ? '运行中' : '兼容'}</span></td>
+          </tr>`
+         )
+         .join('')}
+       </tbody>
+      </table>
+     </div>
     </div>
-    <div class="card">
-     <div class="tiny">C++17 单趟 UTF-8 分词与预算核</div>
-     <div style="font-size:21px;font-weight:650;margin-top:4px;color:var(--accent)">${bench.token_speedup_vs_py || 45}× 提速 · 零分配</div>
-     <div class="tiny mono" style="margin-top:4px">64KB 双语+代码扫描：<b>${bench.token_scan_ms ?? 0.05} ms</b>（正则 ${bench.token_py_ms ?? 2.8} ms）</div>
-    </div>
-    <div class="card">
-     <div class="tiny">累计模型调度与估算费用</div>
-     <div style="font-size:21px;font-weight:650;margin-top:4px">${usage.total?.calls || 0} 次 · $${Number(usage.total?.cost || 0).toFixed(4)}</div>
-     <div class="tiny mono" style="margin-top:4px">今日 $${Number(usage.today?.today_cost || 0).toFixed(4)}（后台 ${usage.today?.today_aux_calls || 0} 次）· 累计入 ${(usage.total?.tin || 0).toLocaleString()} / 出 ${(usage.total?.tout || 0).toLocaleString()}</div>
-    </div>
-   </div>
-
-   <div class="card" style="margin-bottom:14px">
-    <b style="display:block;margin-bottom:4px">六层多语言协同加速矩阵</b>
-    <div class="kw-table-wrap" style="margin:8px 0 0">
-     <table class="kw-table">
-      <thead>
-       <tr>
-        <th>语言与引擎层</th>
-        <th>承担的高频性能职责</th>
-        <th>实测性能指标</th>
-        <th align="center">状态</th>
-       </tr>
-      </thead>
-      <tbody>
-       ${(bench.stack || [])
-        .map(
-         (s) => `<tr>
-          <td><b class="mono" style="font-size:12.3px">${esc(s.lang)}</b></td>
-          <td>${esc(s.role)}</td>
-          <td class="mono tiny">${esc(s.metric || '原生加速已就绪')}</td>
-          <td align="center"><span class="chip ${s.active ? 'ok' : ''}">${s.active ? '运行中' : '回退模式'}</span></td>
-         </tr>`
-        )
-        .join('')}
-      </tbody>
-     </table>
-    </div>
-   </div>
+   </details>
 
    <div class="card">
     <b style="display:block;margin-bottom:4px">最近调用追踪记录 (${traces.length})</b>
@@ -4565,13 +4799,26 @@ export class StudioController {
   ]);
 
   const isEn = getUiLang() === 'en';
+  const isMobileUpdateEnv = isNativeMobileShell() || isMobileUnconfigured();
   const updaterPrefs = readUpdaterPrefs();
   const cachedUpdate = getCachedUpdateInfo();
-  const curVersion = aboutInfo?.version || '0.4.0';
-  const runtimeModeLabel = formatRuntimeModeBadge(aboutInfo?.python_mode || (aboutInfo?.is_dev ? 'dev' : ''));
+  const curVersion = getCurrentAppVersion(aboutInfo);
+  const runtimeModeLabel =
+   aboutInfo?.python_mode || aboutInfo?.is_dev
+    ? formatRuntimeModeBadge(aboutInfo?.python_mode || 'dev')
+    : isMobileUpdateEnv
+    ? isEn
+      ? 'Mobile Standalone'
+      : '手机独立运行'
+    : formatRuntimeModeBadge('');
   const releaseHref = resolveSafeReleaseHref(cachedUpdate, aboutInfo);
   const versionLine = `v${curVersion}${runtimeModeLabel ? ` · ${runtimeModeLabel}` : ''}`;
-  const envSummary = `${aboutInfo?.platform || (typeof navigator !== 'undefined' ? navigator.platform : 'Desktop')} · Python ${aboutInfo?.python_version || '-'} · SQLite v${diagStatus?.sqlite_user_version ?? '-'}`;
+  const envSummary =
+   aboutInfo
+    ? `${aboutInfo.platform || (typeof navigator !== 'undefined' ? navigator.platform : 'Desktop')} · Python ${aboutInfo.python_version || '-'} · SQLite v${diagStatus?.sqlite_user_version ?? '-'}`
+    : isMobileUpdateEnv
+    ? `${isEn ? 'Android / Mobile Standalone' : '手机端独立运行'} · v${curVersion}`
+    : `${typeof navigator !== 'undefined' ? navigator.platform : 'Desktop'} · v${curVersion}`;
 
   box.innerHTML = `
    <div class="kw-about-page" id="kwAboutUpdateCard">
@@ -4591,7 +4838,11 @@ export class StudioController {
       <div class="kw-about-row-main">
        <div class="kw-about-row-title">${isEn ? 'Software Update' : '检查更新'}</div>
        <div class="kw-about-row-desc">${
-        isEn
+        isMobileUpdateEnv
+         ? isEn
+           ? 'Checks official GitHub Releases directly; supports in-app Android APK install and stays silent in airgapped offline mode.'
+           : '直接查询 GitHub 官方版本发布；支持应用内下载 Android 安装包，纯断网模式自动零外发。'
+         : isEn
          ? 'Signed Ed25519 manifest check; respects airgapped offline mode.'
          : '支持 Ed25519 清单验签；纯断网模式下自动零外发。'
        }</div>
@@ -4622,7 +4873,7 @@ export class StudioController {
        <div class="kw-about-row-desc">${
         isEn
          ? 'Play the 5-layer KnowWeave vector orbital showcase without disturbing your workspace.'
-         : '全屏静谧重播 5 层矢量知络「线与反演」品牌动效，不打断当前学习状态。'
+         : '全屏重播一次知络开场动画，不会打断当前页面内容。'
        }</div>
       </div>
       <div class="kw-about-row-act">
@@ -4666,7 +4917,7 @@ export class StudioController {
     </div>
 
     <div class="kw-about-dedication">
-     ${isEn ? 'Woven for deep understanding and lasting knowledge · Local-first, yours to keep.' : '为深度理解与长久积累而织 · 本地优先，知识归你所有。'}
+     ${isEn ? 'Built for deep understanding and lasting knowledge · Local-first, yours to keep.' : '为真正学懂和长期积累而做 · 本地优先，资料留在你自己的设备里。'}
     </div>
    </div>
   `;
@@ -4686,8 +4937,379 @@ export class StudioController {
   });
 
   const updBox = box.querySelector('#kwUpdateResultBox');
+  if (this._aboutUpdatePollTimer) {
+   clearInterval(this._aboutUpdatePollTimer);
+   this._aboutUpdatePollTimer = 0;
+  }
+  if (typeof this._aboutUpdateUnsub === 'function') {
+   this._aboutUpdateUnsub();
+   this._aboutUpdateUnsub = null;
+  }
+  const _fmtUpdSize = (bytes) => {
+   const n = Number(bytes || 0);
+   if (!n || n <= 0) return '';
+   if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 102400 ? 1 : 0)} KB`;
+   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  };
+  const _fmtUpdSpeed = (bps) => {
+   const n = Number(bps || 0);
+   if (!n || n <= 0) return '';
+   if (n < 1024) return `${Math.round(n)} B/s`;
+   if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 102400 ? 1 : 0)} KB/s`;
+   return `${(n / (1024 * 1024)).toFixed(2)} MB/s`;
+  };
+  const _fmtUpdEta = (sec) => {
+   if (sec === null || sec === undefined || !Number.isFinite(Number(sec)) || Number(sec) < 0) return '';
+   const s = Math.max(1, Math.round(Number(sec)));
+   if (s < 60) return isEn ? `~${s}s left` : `约 ${s} 秒`;
+   const m = Math.floor(s / 60);
+   const rem = s % 60;
+   return isEn ? `~${m}m ${rem}s left` : `约 ${m} 分 ${rem} 秒`;
+  };
+  const _isUpdJobActive = (job) => Boolean(job && ['queued', 'downloading', 'verifying', 'preparing', 'installing'].includes(job.status));
+  const _stopUpdPoll = () => {
+   if (this._aboutUpdatePollTimer) {
+    clearInterval(this._aboutUpdatePollTimer);
+    this._aboutUpdatePollTimer = 0;
+   }
+  };
+  let _activeInfoForPanel = null;
+
+  const _syncStageBtnState = (job) => {
+   const stageBtn = updBox?.querySelector('#btnStageDesktopUpdate');
+   const apkBtn = updBox?.querySelector('#btnStageAndroidApk');
+   const targetBtn = job?.is_apk ? apkBtn || stageBtn : stageBtn || apkBtn;
+   if (!targetBtn) return;
+   const isApkBtn = targetBtn.id === 'btnStageAndroidApk';
+   if (!job) {
+    targetBtn.disabled = false;
+    targetBtn.textContent = isApkBtn ? (isEn ? 'Download & Install (.apk)' : '下载并安装新版 (.apk)') : isEn ? 'Download & Stage Update' : '下载并准备更新';
+    return;
+   }
+   if (_isUpdJobActive(job)) {
+    targetBtn.disabled = true;
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.pct || 0))));
+    targetBtn.textContent =
+     job.phase === 'verifying'
+      ? isEn ? 'Verifying…' : '正在校验…'
+      : job.phase === 'installing'
+      ? isEn ? 'Installing…' : '唤起安装…'
+      : job.phase === 'preparing'
+      ? isEn ? 'Preparing…' : '生成脚本…'
+      : isEn ? `Downloading ${pct}%` : `下载中 ${pct}%`;
+   } else if (job.status === 'done' || job.status === 'ready') {
+    targetBtn.disabled = false;
+    targetBtn.textContent = isApkBtn ? (isEn ? 'Install Now' : '立即安装') : isEn ? 'Update Staged' : '已准备就绪';
+   } else if (job.status === 'permission_required') {
+    targetBtn.disabled = false;
+    targetBtn.textContent = isEn ? 'Install Now' : '立即安装';
+   } else {
+    targetBtn.disabled = false;
+    targetBtn.textContent = isEn ? 'Retry Download' : '重试下载';
+   }
+  };
+
+  const renderTransferCard = (job, info) => {
+   const host = updBox?.querySelector('#kwUpdateTransferHost');
+   if (!host) return;
+   if (!job) {
+    host.innerHTML = '';
+    _syncStageBtnState(null);
+    return;
+   }
+   const isApk = Boolean(job.is_apk);
+   const active = _isUpdJobActive(job);
+   const isPermReq = job.status === 'permission_required' || job.phase === 'permission_required';
+   const isReady = job.status === 'ready' || job.phase === 'ready';
+   const isDone = job.status === 'done' || isReady;
+   const isErr = job.status === 'error';
+   const isCancelled = job.status === 'cancelled';
+   const pct = isDone || isPermReq ? 100 : Math.max(0, Math.min(100, Math.round(Number(job.pct || 0))));
+   const phaseMap = {
+    queued: isEn ? 'Queued for download' : '正在排队准备下载',
+    downloading: isApk
+     ? isEn ? 'Downloading Android package (.apk)' : '正在下载 Android 安装包 (.apk)'
+     : isEn ? 'Downloading update package' : '正在下载更新包',
+    verifying: isApk
+     ? isEn ? 'Verifying APK integrity (SHA-256)' : '正在校验安装包完整性（SHA-256）'
+     : isEn ? 'Verifying SHA-256 integrity' : '正在校验完整性（SHA-256）',
+    preparing: isEn ? 'Generating safe apply script' : '正在生成安全更新脚本',
+    installing: isEn ? 'Launching system installer' : '正在唤起系统安装器',
+    permission_required: isEn ? 'Install permission required' : '需要开启“安装未知应用”权限',
+    ready: isEn ? 'APK ready to install' : '安装包已准备就绪',
+    done: isApk
+     ? isEn ? 'APK ready to install' : '安装包已准备就绪'
+     : isEn ? 'Update ready to apply' : '更新包已准备就绪',
+    cancelled: isEn ? 'Download cancelled' : '下载已取消',
+    error: isEn ? 'Update download failed' : '更新下载失败',
+   };
+   const stageTitle = phaseMap[job.phase || job.status] || phaseMap[job.status] || (isEn ? 'Processing update' : '正在处理更新');
+   const doneTxt = _fmtUpdSize(job.bytes_done);
+   const totalTxt = _fmtUpdSize(job.bytes_total);
+   const sizePair = doneTxt && totalTxt ? `${doneTxt} / ${totalTxt}` : doneTxt || totalTxt || '';
+   const speedTxt = active && job.phase === 'downloading' ? _fmtUpdSpeed(job.speed_bps) : '';
+   const etaTxt = active && job.phase === 'downloading' ? _fmtUpdEta(job.eta_sec) : '';
+   const mirrorTxt = String(job.mirror_label || '').trim();
+   const shaFull = String(job.sha256 || job.result?.sha256 || info?.android_sha256 || info?.sha256 || '').trim();
+   const shaShort = shaFull ? shaFull.slice(0, 12) : '';
+   const metricsParts = [];
+   if (sizePair) metricsParts.push(sizePair);
+   if (speedTxt) metricsParts.push(speedTxt);
+   if (etaTxt) metricsParts.push(etaTxt);
+   if (job.phase === 'verifying') {
+    metricsParts.push(isApk ? (isEn ? 'Checking APK SHA-256…' : '正在核验安装包 SHA-256…') : isEn ? 'Checking SHA-256 & archive safety…' : '正在核验 SHA-256 与压缩包安全路径…');
+   }
+   const cardTone = isDone ? 'is-done' : isErr ? 'is-err' : isCancelled ? 'is-cancelled' : '';
+   const barTone = isDone ? 'is-done' : isErr ? 'is-err' : '';
+
+   host.innerHTML = `
+    <div class="kw-update-transfer-card ${cardTone}" id="kwUpdateTransferCard">
+     <div class="kw-upd-tc-hd">
+      <div class="kw-upd-tc-title-wrap">
+       <b class="kw-upd-tc-title">${esc(stageTitle)}</b>
+       ${mirrorTxt ? `<span class="kw-dl-mirror-pill">${esc(mirrorTxt)}</span>` : ''}
+      </div>
+      <span class="kw-upd-tc-pct kw-num">${pct}%</span>
+     </div>
+     <div class="kw-dl-rail" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+      <div class="kw-dl-bar ${barTone}" style="width:${pct}%"></div>
+     </div>
+     ${
+      metricsParts.length
+       ? `<div class="kw-dl-metrics kw-num">${metricsParts.map((p) => `<span>${esc(p)}</span>`).join('<span class="kw-dl-sep">·</span>')}</div>`
+       : ''
+     }
+     ${
+      isPermReq
+       ? `<div class="tiny" style="color:var(--warn)">${
+          isEn
+           ? 'Allow KnowWeave to install unknown apps first, then return here and tap Install Now.'
+           : '请先允许知络安装未知来源应用，授权后回来点“立即安装”。'
+         }</div>`
+       : ''
+     }
+     ${
+      isDone
+       ? `<div class="kw-upd-tc-done-note">
+           ${shaShort ? `<span class="chip ok kw-upd-tc-sha">SHA-256 ${esc(shaShort)}…</span>` : ''}
+           <span class="tiny">${
+            isApk
+             ? isEn
+               ? 'APK downloaded and verified. Tap Install Now if the Android installer did not open automatically.'
+               : '安装包已下载完成，若系统安装界面未自动弹出，点击下方“立即安装”即可升级。'
+             : isEn
+             ? 'Verified and staged safely. Close KnowWeave and run the staged apply script to finish upgrading.'
+             : '已完成 SHA-256 校验并安全暂存；退出知络后运行暂存目录中的更新脚本即可完成升级。'
+           }</span>
+          </div>`
+       : ''
+     }
+     ${
+      isErr || isCancelled
+       ? (() => {
+          const rawMsg = String(job.error_message || '').trim();
+          const rawCode = String(job.error_code || (/^err_[a-z0-9_]+$/i.test(rawMsg) ? rawMsg : '')).trim();
+          const noteText = isCancelled
+           ? isEn
+             ? 'Download was cancelled and temporary files were removed.'
+             : '已取消下载并清理临时文件。'
+           : (rawCode || rawMsg
+              ? formatApiError({ error_code: rawCode || undefined, detail: rawMsg })
+              : '') || (isEn ? 'Failed to download update package.' : '下载更新包失败，请重试或前往发布页手动下载。');
+          return `<div class="tiny" style="color:${isErr ? 'var(--err)' : 'var(--ink-2)'}">${esc(noteText)}</div>`;
+         })()
+       : ''
+     }
+     <div class="kw-upd-tc-acts">
+      ${
+       active && job.phase !== 'installing'
+        ? `<button type="button" class="btn sm ghost" id="btnCancelDesktopUpdate">${isEn ? 'Cancel Download' : '取消下载'}</button>`
+        : ''
+      }
+      ${
+       isPermReq
+        ? `<button type="button" class="btn sm primary" id="btnOpenAndroidInstallPerm">${isEn ? 'Open Permission Settings' : '去开启权限'}</button>
+           <button type="button" class="btn sm" id="btnInstallStagedApk">${isEn ? 'Install Now' : '立即安装'}</button>`
+        : ''
+      }
+      ${
+       isApk && (isDone || job.phase === 'installing')
+        ? `<button type="button" class="btn sm primary" id="btnInstallStagedApk">${isEn ? 'Install Now' : '立即安装'}</button>`
+        : ''
+      }
+      ${
+       isErr || isCancelled
+        ? `<button type="button" class="btn sm primary" id="btnRetryDesktopUpdate">${isEn ? 'Retry Download' : '重试下载'}</button>`
+        : ''
+      }
+     </div>
+    </div>`;
+
+   _syncStageBtnState(job);
+
+   host.querySelector('#btnCancelDesktopUpdate')?.addEventListener('click', async (ev) => {
+    const cbtn = ev.currentTarget;
+    cbtn.disabled = true;
+    try {
+     const cancelled = isApk ? cancelAndroidApkUpdate(job.job_id) : await cancelDesktopUpdateStage(job.job_id);
+     _stopUpdPoll();
+     renderTransferCard(cancelled || { ...job, status: 'cancelled', phase: 'cancelled' }, info);
+     toast(isEn ? 'Update download cancelled' : '已取消本次更新包下载', '·', 2800);
+    } catch (err) {
+     cbtn.disabled = false;
+     toast(err?.message || (isEn ? 'Failed to cancel update download' : '取消下载失败'), '✕', 3200);
+    }
+   });
+   host.querySelector('#btnOpenAndroidInstallPerm')?.addEventListener('click', () => {
+    openAndroidInstallSettings();
+   });
+   host.querySelector('#btnInstallStagedApk')?.addEventListener('click', () => {
+    const ok = installStagedAndroidApk(job.apk_file || info?.apk_name || '');
+    if (!ok) {
+     toast(isEn ? 'Please enable install permission first and try again' : '请先允许“安装未知应用”权限后再点安装', '△', 3400);
+    }
+   });
+   host.querySelector('#btnRetryDesktopUpdate')?.addEventListener('click', () => {
+    if (!info) return;
+    if (isApk) startAndroidApkTransfer(info);
+    else startUpdateTransfer(info);
+   });
+  };
+
+  const startAndroidApkTransfer = (info) => {
+   if (!info) return;
+   try {
+    const job = startAndroidApkUpdate(info);
+    if (job) renderTransferCard(job, info);
+   } catch (err) {
+    toast(err?.message || (isEn ? 'Failed to start Android APK download' : '启动 Android 安装包下载失败，可点击前往发布页手动下载'), '✕', 4600);
+   }
+  };
+
+  this._aboutUpdateUnsub = subscribeUpdateStageJob((job, meta) => {
+   if (!updBox || !updBox.isConnected) {
+    if (typeof this._aboutUpdateUnsub === 'function') {
+     this._aboutUpdateUnsub();
+     this._aboutUpdateUnsub = null;
+    }
+    return;
+   }
+   if (job?.is_apk) {
+    renderTransferCard(job, _activeInfoForPanel || meta);
+   }
+  });
+
+  const _startUpdPolling = (jobId, info) => {
+   _stopUpdPoll();
+   let inFlight = false;
+   const tick = async () => {
+    const host = updBox?.querySelector('#kwUpdateTransferHost');
+    if (!host || !host.isConnected) {
+     _stopUpdPoll();
+     return;
+    }
+    if (inFlight) return;
+    inFlight = true;
+    try {
+     const nextJob = await pollDesktopUpdateStage(jobId);
+     if (!host.isConnected) {
+      _stopUpdPoll();
+      return;
+     }
+     if (nextJob) {
+      renderTransferCard(nextJob, info);
+      if (!_isUpdJobActive(nextJob)) {
+       _stopUpdPoll();
+       if (nextJob.status === 'done' && this._lastNotifiedUpdateJobId !== nextJob.job_id) {
+        this._lastNotifiedUpdateJobId = nextJob.job_id;
+        const stageBtn = updBox?.querySelector('#btnStageDesktopUpdate');
+        if (stageBtn) flashButtonConfirm(stageBtn, isEn ? 'Staged' : '已准备就绪', { durationMs: 2600 });
+        toast(
+         isEn
+          ? `Update v${nextJob.version || info?.latest_version || ''} verified (SHA-256) and staged. Run the apply script after closing KnowWeave.`
+          : `新版本 v${nextJob.version || info?.latest_version || ''} 已完成 SHA-256 校验并暂存，退出软件后运行暂存目录中的更新脚本即可完成升级。`,
+         '✓',
+         5600
+        );
+       }
+      }
+     }
+    } catch (err) {
+     // 遇到 404 任务丢失等终态错误时停止轮询
+     if (err?.status === 404) {
+      _stopUpdPoll();
+     }
+    } finally {
+     inFlight = false;
+    }
+   };
+   this._aboutUpdatePollTimer = window.setInterval(tick, 400);
+  };
+
+  const startUpdateTransfer = async (info) => {
+   if (!info) return;
+   const stageBtn = updBox?.querySelector('#btnStageDesktopUpdate');
+   if (stageBtn) {
+    const prevW = stageBtn.getBoundingClientRect().width;
+    if (prevW > 0) stageBtn.style.minWidth = `${Math.ceil(prevW)}px`;
+    stageBtn.disabled = true;
+    stageBtn.textContent = isEn ? 'Starting…' : '准备下载…';
+   }
+   try {
+    const job = await startDesktopUpdateStage(info);
+    if (job && job.job_id) {
+     renderTransferCard(job, info);
+     if (_isUpdJobActive(job)) {
+      _startUpdPolling(job.job_id, info);
+     } else if (job.status === 'done') {
+      this._lastNotifiedUpdateJobId = job.job_id;
+      if (stageBtn) flashButtonConfirm(stageBtn, isEn ? 'Staged' : '已准备就绪', { durationMs: 2600 });
+      toast(
+       isEn
+        ? `Update v${job.version || info.latest_version} verified (SHA-256) and staged.`
+        : `新版本 v${job.version || info.latest_version} 已完成 SHA-256 校验并暂存。`,
+       '✓',
+       5200
+      );
+     }
+     return;
+    }
+    throw new Error('empty_update_job');
+   } catch (err) {
+    // 兼容旧版未重启后端（404/405 回退同步 stageDesktopUpdate）
+    if (err?.status === 404 || err?.status === 405) {
+     try {
+      const res = await stageDesktopUpdate(info);
+      renderTransferCard(
+       {
+        job_id: `legacy_${Date.now()}`,
+        version: res.version || info.latest_version,
+        status: 'done',
+        phase: 'done',
+        pct: 100,
+        mirror_label: 'GitHub Releases',
+        result: res,
+       },
+       info
+      );
+      if (stageBtn) flashButtonConfirm(stageBtn, isEn ? 'Staged' : '已准备就绪', { durationMs: 2600 });
+      return;
+     } catch (legacyErr) {
+      err = legacyErr;
+     }
+    }
+    _stopUpdPoll();
+    if (stageBtn) {
+     stageBtn.disabled = false;
+     stageBtn.textContent = isEn ? 'Download & Stage Update' : '下载并准备更新';
+    }
+    toast(err?.message || (isEn ? 'Failed to download update package' : '下载更新包失败，请前往发布页手动更新'), '✕', 4600);
+   }
+  };
+
   const renderUpdatePanel = (info, errMsg = '') => {
    if (!updBox) return;
+   _activeInfoForPanel = info || null;
    if (errMsg) {
     const href = resolveSafeReleaseHref(info, aboutInfo);
     updBox.innerHTML = `
@@ -4706,8 +5328,8 @@ export class StudioController {
    if (info.status === 'skipped') {
     const reasonMap = {
      airgapped_offline: isEn ? 'Airgapped offline mode is enabled — automatic checks are skipped.' : '已开启纯断网离线模式，自动跳过联网检查。',
-     dev_checkout: isEn ? 'Running from source checkout — use git pull or click Check Now to force a query.' : '当前为源码开发态，启动自动跳过联网检查；点击「检查更新」可强制查询。',
-     dev_mode: isEn ? 'Running from source checkout — use git pull or click Check Now to force a query.' : '当前为源码开发态，启动自动跳过联网检查；点击「检查更新」可强制查询。',
+     dev_checkout: isEn ? 'Running from source checkout — use git pull or click Check Now to force a query.' : '当前是源码开发模式，启动时不会自动联网检查；点“检查更新”可以手动查一次。',
+     dev_mode: isEn ? 'Running from source checkout — use git pull or click Check Now to force a query.' : '当前是源码开发模式，启动时不会自动联网检查；点“检查更新”可以手动查一次。',
      mobile_offline: isEn ? 'Connect to your desktop server or visit GitHub Releases to download updates.' : '移动端未连接电脑端服务，请前往 GitHub Releases 获取安装包。',
     };
     updBox.innerHTML = `
@@ -4731,57 +5353,73 @@ export class StudioController {
     return;
    }
    const notesHTML = renderChangelogNotesHTML(info.notes);
+   const isMobileTarget = isNativeMobileShell() || info.platform_key === 'android-apk' || Boolean(info.is_mobile_direct);
+   const apkUrl = safeHttpUrl(info.android_download_url || (/\.apk$/i.test(String(info.download_url || '')) ? info.download_url : ''));
+   const apkSizeTxt = _fmtUpdSize(info.android_size_bytes || (isMobileTarget ? info.size_bytes : 0));
+   const canInstallApk = Boolean(apkUrl && (info.can_install_apk || isNativeAndroidApkUpdaterAvailable()));
+   const actionButtonsHTML = isMobileTarget
+    ? canInstallApk
+      ? `<button type="button" class="btn sm primary" id="btnStageAndroidApk">${isEn ? 'Download & Install (.apk)' : '下载并安装新版 (.apk)'}</button>
+         <a class="btn sm ghost" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${isEn ? 'Releases ↗' : '前往发布页 ↗'}</a>`
+      : apkUrl
+      ? `<a class="btn sm primary" href="${esc(apkUrl)}" target="_blank" rel="noopener noreferrer">${
+          isEn
+           ? `Download APK${apkSizeTxt ? ` (${apkSizeTxt})` : ''} ↗`
+           : `直接下载 APK${apkSizeTxt ? ` (${apkSizeTxt})` : ''} ↗`
+        }</a>
+         <a class="btn sm ghost" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${isEn ? 'Releases ↗' : '前往发布页 ↗'}</a>`
+      : `<a class="btn sm primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${isEn ? 'Open Release Page ↗' : '前往发布页下载 ↗'}</a>`
+    : `${
+        info.can_install
+         ? `<button type="button" class="btn sm primary" id="btnStageDesktopUpdate">${isEn ? 'Download & Stage Update' : '下载并准备更新'}</button>`
+         : ''
+       }
+       <a class="btn sm ${info.can_install ? 'ghost' : 'primary'}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${isEn ? 'Open Release Page ↗' : '前往发布页下载 ↗'}</a>`;
+
    updBox.innerHTML = `
     <div class="kw-update-status-row">
      <span class="chip accent">${isEn ? `New v${esc(info.latest_version)}` : `发现新版本 v${esc(info.latest_version)}`}</span>
      ${info.verified || info.signed ? `<span class="chip ok">Ed25519</span>` : ''}
      ${info.channel === 'preview' ? `<span class="chip warn">${isEn ? 'Preview' : '预览版'}</span>` : ''}
      <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
-      ${
-       info.can_install
-        ? `<button type="button" class="btn sm primary" id="btnStageDesktopUpdate">${isEn ? 'Download & Stage Update' : '下载并准备更新'}</button>`
-        : ''
-      }
-      <a class="btn sm ${info.can_install ? 'ghost' : 'primary'}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${isEn ? 'Open Release Page ↗' : '前往发布页下载 ↗'}</a>
+      ${actionButtonsHTML}
      </div>
     </div>
     ${
-     !info.can_install && info.install_block_reason
+     !isMobileTarget && !info.can_install && info.install_block_reason
       ? `<div class="tiny" style="color:var(--ink-3)">${
          isEn
           ? 'Automatic in-place staging is disabled for this install directory (read-only or dev); please download from the release page.'
-          : '当前安装目录不支持原位自动更新（只读或开发态），请点击「前往发布页下载」获取最新安装包。'
+          : '当前安装目录不支持直接覆盖更新（只读或开发模式），请点“前往发布页下载”获取最新安装包。'
         }</div>`
       : ''
     }
+    <div id="kwUpdateTransferHost"></div>
     ${notesHTML ? `<div class="kw-changelog-box">${notesHTML}</div>` : ''}`;
 
-   updBox.querySelector('#btnStageDesktopUpdate')?.addEventListener('click', async (ev) => {
-    const btn = ev.currentTarget;
-    const prevW = btn.getBoundingClientRect().width;
-    if (prevW > 0) btn.style.minWidth = `${Math.ceil(prevW)}px`;
-    btn.disabled = true;
-    const origTxt = btn.textContent;
-    btn.textContent = isEn ? 'Downloading…' : '正在校验并下载…';
-    try {
-     const res = await stageDesktopUpdate(info);
-     flashButtonConfirm(btn, isEn ? 'Staged' : '已准备就绪', { durationMs: 2600 });
-     toast(
-      isEn
-       ? `Update v${res.version} verified (SHA-256) and staged. Run the apply script after closing KnowWeave.`
-       : `新版本 v${res.version} 已完成 SHA-256 校验并暂存，退出软件后运行暂存目录中的更新脚本即可完成升级。`,
-      '✓',
-      5600
-     );
-    } catch (err) {
-     btn.textContent = origTxt;
-     btn.disabled = false;
-     toast(err?.message || (isEn ? 'Failed to download update package' : '下载更新包失败，请前往发布页手动更新'), '✕', 4600);
-    }
+   updBox.querySelector('#btnStageDesktopUpdate')?.addEventListener('click', () => {
+    startUpdateTransfer(info);
    });
+   updBox.querySelector('#btnStageAndroidApk')?.addEventListener('click', () => {
+    const curJob = getActiveUpdateStageJob();
+    if (curJob?.is_apk && (curJob.status === 'ready' || curJob.status === 'done' || curJob.status === 'permission_required')) {
+     installStagedAndroidApk(curJob.apk_file || info.apk_name || '');
+     return;
+    }
+    startAndroidApkTransfer(info);
+   });
+
+   const existingJob = getActiveUpdateStageJob();
+   if (existingJob && (!existingJob.version || !info.latest_version || existingJob.version === info.latest_version)) {
+    renderTransferCard(existingJob, info);
+    if (!existingJob.is_apk && _isUpdJobActive(existingJob) && existingJob.job_id) {
+     _startUpdPolling(existingJob.job_id, info);
+    }
+   }
   };
 
-  if (cachedUpdate) renderUpdatePanel(cachedUpdate);
+  const resumeInfo = cachedUpdate || getActiveUpdateStageMeta();
+  if (resumeInfo) renderUpdatePanel(resumeInfo);
 
   box.querySelector('#chkPreviewUpdates')?.addEventListener('change', (ev) => {
    const enabled = Boolean(ev.currentTarget.checked);

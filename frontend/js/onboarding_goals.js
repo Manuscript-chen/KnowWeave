@@ -3,12 +3,18 @@
  * - 自动根据学段调整 AI 导师默认讲授方式（低学段重生活直观类比，高学段结合专业推导与实战）
  * - 全程不使用任何彩色 Emoji，不使用方头括号、直角引号或弯引号等特殊标点
  */
-import { api, cacheSet, isMobileUnconfigured } from './api.js?v=84';
+import { api, cacheSet, isDesktopConnected, isMobileUnconfigured } from './api.js?v=84';
 import { COLOR_MOOD_PRESETS, esc, openModal, toast } from './ui.js?v=84';
 import { mountBrandIntro, renderLayeredBrandSVG } from './brand_emblem.js?v=84';
 import { getUiLang, setUiLang } from './i18n.js?v=84';
-import { saveLocalUserPreferencesForSync, recordLocalGoalForSync } from './sync_manager.js?v=84';
-import { hasConfiguredDirectModel } from './mobile_direct_llm.js?v=84';
+import {
+ saveLocalUserPreferencesForSync,
+ recordLocalGoalForSync,
+ recordLocalStudyPlanForSync,
+ toggleLocalGoalForSync,
+ deleteLocalGoalForSync,
+} from './sync_manager.js?v=84';
+import { getActiveDirectModel, hasConfiguredDirectModel, completeDirectJsonTurn } from './mobile_direct_llm.js?v=84';
 
 const ONBOARDING_CLOUD_PRESETS = [
  {
@@ -111,17 +117,19 @@ function _renderDemoChrome() {
    'No cloud API key configured yet — running in honest Offline Demo Mode (zero errors). Click to connect a model.',
    'クラウドAPIキー未設定のためオフラインデモモードで動作中。クリックしてモデルを設定。'
   );
-  sbBtn.title = fullTip;
+  sbBtn.setAttribute('data-kw-tip', fullTip);
+  sbBtn.removeAttribute('title');
   sbBtn.setAttribute('aria-label', tx('离线演示模式 · 配置云端模型', 'Offline Demo Mode · Setup Model', 'オフラインデモ · モデル設定'));
   const renderKey = `${lang}|${isDesktopCollapsed ? 'col' : 'exp'}`;
   if (sbBtn.dataset.demoRenderKey !== renderKey) {
    sbBtn.dataset.demoRenderKey = renderKey;
    if (isDesktopCollapsed) {
     sbBtn.style.cssText =
-     'margin:6px auto 4px;padding:0;width:42px;height:42px;border-radius:10px;border:1px solid var(--warn);' +
+     'margin:6px auto 4px;padding:0;width:38px;height:38px;border-radius:999px;border:1px solid var(--warn);' +
      'background:color-mix(in srgb, var(--warn) 10%, var(--bg-elev));color:var(--warn);' +
      'display:flex;align-items:center;justify-content:center;cursor:pointer;' +
-     'font-size:15px;font-weight:700;line-height:1;flex:none;';
+     'font-size:15px;font-weight:700;line-height:1;flex:none;transition:background var(--dur-micro) ease,transform var(--dur-micro) ease;';
+    sbBtn.setAttribute('data-tip', tx('离线演示模式 · 配置云端模型', 'Offline Demo Mode · Setup Model', 'オフラインデモ · モデル設定'));
     sbBtn.innerHTML = '<span aria-hidden="true">◇</span>';
    } else {
     sbBtn.style.cssText =
@@ -139,35 +147,8 @@ function _renderDemoChrome() {
   sbBtn.onclick = () => app?.switchView?.('studio', 'models');
  }
 
- // 2) 手机端：在当前激活的非模态一级目的地视图顶部挂载轻量 1 行标识条（flex:none 绝不压字）
- const activeView = document.querySelector('#mainStage > .view.active');
- const canMountStrip = isMobileViewport && Boolean(activeView) && !activeView.classList.contains('is-modal-overlay');
- document.querySelectorAll('[data-kw-demo-strip="1"]').forEach((el) => {
-  if (!canMountStrip || el.parentElement !== activeView) el.remove();
- });
- if (canMountStrip && activeView && !activeView.querySelector(':scope > [data-kw-demo-strip="1"]')) {
-  const strip = document.createElement('div');
-  strip.setAttribute('data-kw-demo-strip', '1');
-  strip.setAttribute('role', 'status');
-  strip.style.cssText =
-   'flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;' +
-   'padding:5px 12px;font-size:12px;line-height:1.35;' +
-   'background:color-mix(in srgb, var(--warn) 11%, var(--bg-elev));' +
-   'border-bottom:1px solid color-mix(in srgb, var(--warn) 38%, var(--line));color:var(--ink);';
-  strip.innerHTML = `<span style="display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden">
-   <span style="color:var(--warn);font-weight:700;flex:none">◇</span>
-   <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
-    tx('离线演示模式 · 未配密钥也可零报错体验', 'Offline Demo Mode · Zero-error preview', 'オフラインデモモード · エラーなし体験')
-   )}</span>
-  </span>
-  <button type="button" class="btn sm ghost" data-demo-setup-btn="1" style="padding:2px 8px;height:24px;font-size:11.5px;flex:none;color:var(--accent)">${esc(
-   tx('配置云端模型 →', 'Setup Model →', 'モデル設定 →')
-  )}</button>`;
-  strip.querySelector('[data-demo-setup-btn]')?.addEventListener('click', () => {
-   app?.switchView?.('studio', 'models');
-  });
-  activeView.prepend(strip);
- }
+ // 2) 手机端不再在顶栏下方硬插黄色警告横幅（保留侧栏抽屉内的轻量演示状态卡，不抢占首屏空间）
+ document.querySelectorAll('[data-kw-demo-strip="1"]').forEach((el) => el.remove());
 }
 
 export async function syncGlobalDemoModeIndicator(app, modelsMeta = null) {
@@ -526,34 +507,282 @@ function getLocalizedTracks(lang) {
  return lang === 'en' ? CROSS_DISCIPLINE_TRACKS_EN : lang === 'ja' ? CROSS_DISCIPLINE_TRACKS_JA : CROSS_DISCIPLINE_TRACKS;
 }
 
-/* ==================== 1. 学段背景与多元并行学习任务设置面板 ==================== */
-export async function openOnboardingModal(app, onFinished) {
- let savedProfile = {};
- let modelsInfo = null;
+/* ==================== 本地 / 手机直连 AI 学习计划生成引擎（离线零报错兜底） ==================== */
+function _extractFirstJsonObject(raw) {
+ const txt = String(raw || '').replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
+ const start = txt.indexOf('{');
+ const end = txt.lastIndexOf('}');
+ if (start < 0 || end <= start) return null;
  try {
-  const [cur, mRes] = await Promise.all([
-   api.get('/api/system/preferences').catch(() => ({})),
-   isMobileUnconfigured() ? Promise.resolve(null) : api.get('/api/system/models').catch(() => null),
-  ]);
-  savedProfile = cur?.profile || {};
-  modelsInfo = mRes;
+  return JSON.parse(txt.slice(start, end + 1));
+ } catch {
+  return null;
+ }
+}
+
+function buildDeterministicLocalPlan({
+ title,
+ daily_minutes = 60,
+ stage = '',
+ grade = '',
+ major = '',
+ tracks = [],
+ background = '',
+ approved_concepts = null,
+}) {
+ const safeMin = Math.max(15, Math.min(720, Math.round(Number(daily_minutes) || 60)));
+ const cleanTitle = String(title || '').trim() || `${grade || ''}${major || '综合学习'}核心计划`;
+ const extraSubjs = String(background || '')
+  .split(/[,，、;；\n]+/)
+  .map((s) => s.trim())
+  .filter((s) => s.length >= 2 && s.length <= 24 && !/学生当前为|Learner is at|学習者は/.test(s));
+ const subjectPool = [...new Set([major, ...(Array.isArray(tracks) ? tracks : []), ...extraSubjs].map((s) => String(s || '').trim()).filter(Boolean))];
+ const primarySubj = subjectPool[0] || cleanTitle.slice(0, 12) || '综合学习';
+
+ let concepts = [];
+ if (Array.isArray(approved_concepts) && approved_concepts.length) {
+  concepts = approved_concepts
+   .map((c) => ({
+    name: String(c?.name || '').trim(),
+    subject: String(c?.subject || primarySubj).trim(),
+    summary: String(c?.summary || '').trim(),
+   }))
+   .filter((c) => c.name);
+ } else if (subjectPool.length >= 2) {
+  concepts = subjectPool.slice(0, 4).map((subj, idx) => ({
+   name: idx === 0 ? `${subj} · 核心概念与框架` : idx === 1 ? `${subj} · 关键原理推导` : idx === 2 ? `${subj} · 典型例题实战` : `${subj} · 综合巩固复盘`,
+   subject: subj,
+   summary: `围绕${stage || ''}${grade || ''}阶段「${subj}」建立清晰脉络并完成针对性练习。`,
+  }));
+ } else {
+  const stem = major || cleanTitle.replace(/核心学习计划|学习计划|Core Study Plan/gi, '').trim() || primarySubj;
+  concepts = [
+   { name: `${stem} · 核心概念与直觉`, subject: primarySubj, summary: `梳理「${stem}」的基础定义、适用前提与直观模型。` },
+   { name: `${stem} · 关键机制与推导`, subject: primarySubj, summary: `拆解核心公式或运行机制的因果链条与关键假设。` },
+   { name: `${stem} · 典型题型拆解`, subject: primarySubj, summary: `结合代表性例题完成分步演练，形成稳定解题动作。` },
+   { name: `${stem} · 易错边界与复盘`, subject: primarySubj, summary: `排查高频混淆点与边界反例，沉淀成长期复习卡。` },
+  ];
+ }
+
+ const blockCount = Math.min(Math.max(2, concepts.length), safeMin <= 30 ? 2 : safeMin <= 75 ? 3 : 4);
+ const weights = blockCount === 2 ? [0.55, 0.45] : blockCount === 3 ? [0.42, 0.33, 0.25] : [0.32, 0.28, 0.22, 0.18];
+ const blocks = concepts.slice(0, blockCount).map((c, idx) => {
+  const mins = Math.max(8, Math.round((safeMin * (weights[idx] || 1 / blockCount)) / 5) * 5);
+  return {
+   kind: idx === 0 ? 'study' : idx === blockCount - 1 ? 'review' : 'practice',
+   title: c.name,
+   concept_name: c.name,
+   subject: c.subject,
+   detail: c.summary || `按今日节奏推进「${c.name}」`,
+   minutes: mins,
+   done: false,
+  };
+ });
+
+ return { concepts, blocks };
+}
+
+async function askDirectLlmForPlan({ title, daily_minutes, stage, grade, major, tracks, background, tutorName }) {
+ if (!hasConfiguredDirectModel()) return null;
+ const modelEntry = getActiveDirectModel();
+ if (!modelEntry) return null;
+ const subjText = [major, ...(Array.isArray(tracks) ? tracks : [])].filter(Boolean).join('、') || title;
+ const prompt = [
+  '请根据以下学习者信息，拆解原子级可检验的递进知识点路径，严格只输出一个合法 JSON 对象（不要任何解释或 Markdown 围栏）：',
+  `目标：${title}`,
+  `学段与年级：${[stage, grade].filter(Boolean).join(' ') || '通用'}`,
+  `重点学科：${subjText}`,
+  `每日学习时长：${daily_minutes} 分钟`,
+  background ? `补充要求：${background}` : '',
+  'JSON 格式严格如下：',
+  '{"concepts":[{"name":"原子知识点名(<=16字)","subject":"所属学科","summary":"一句话学习要点(<=36字)"}],"blocks":[{"title":"今日任务标题","subject":"所属学科","detail":"具体执行步骤(<=36字)","minutes":20,"kind":"study"}]}',
+  '要求：concepts 返回 5 个由浅入深的递进原子知识点（前者为后者前置基础）；blocks 返回 3 个今日学习块，总分钟数接近每日学习时长。',
+ ]
+  .filter(Boolean)
+  .join('\n');
+
+ const ctrl = new AbortController();
+ const timer = setTimeout(() => ctrl.abort(), 24000);
+ let parsed = null;
+ try {
+  const { json, text } = await completeDirectJsonTurn({
+   systemPrompt: `你是知络学习路径规划导师（${tutorName || 'AI 导师'}），只返回严格 JSON 对象。`,
+   userPrompt: prompt,
+   modelEntry,
+   maxTokens: 1600,
+   signal: ctrl.signal,
+  });
+  parsed = json || _extractFirstJsonObject(text || '');
+ } catch {
+  return null;
+ } finally {
+  clearTimeout(timer);
+ }
+
+ if (!parsed || !Array.isArray(parsed.concepts) || !parsed.concepts.length) return null;
+ const concepts = parsed.concepts
+  .map((c) => ({
+   name: String(c?.name || c?.title || '').trim(),
+   subject: String(c?.subject || major || '综合学习').trim(),
+   summary: String(c?.summary || c?.detail || '').trim(),
+  }))
+  .filter((c) => c.name)
+  .slice(0, 8);
+ if (!concepts.length) return null;
+ const blocks = Array.isArray(parsed.blocks)
+  ? parsed.blocks
+     .map((b, idx) => ({
+      kind: b?.kind === 'review' || b?.kind === 'practice' ? b.kind : 'study',
+      title: String(b?.title || concepts[idx]?.name || '').trim(),
+      concept_name: String(b?.concept_name || concepts[idx]?.name || b?.title || '').trim(),
+      subject: String(b?.subject || concepts[idx]?.subject || major || '').trim(),
+      detail: String(b?.detail || concepts[idx]?.summary || '').trim(),
+      minutes: Math.max(5, Math.min(180, Math.round(Number(b?.minutes) || Math.round(daily_minutes / Math.max(1, parsed.blocks.length))))),
+      done: false,
+     }))
+     .filter((b) => b.title)
+     .slice(0, 5)
+  : [];
+ return { concepts, blocks };
+}
+
+async function previewStudyPlanSmart({ title, target_date, daily_minutes, stage, grade, major, tracks, background, tutorName }) {
+ if (isDesktopConnected()) {
+  try {
+   return await api.post('/api/learn/goals/preview-plan', { title, target_date, daily_minutes, background });
+  } catch (err) {
+   if (!err?.isOffline && !hasConfiguredDirectModel()) throw err;
+  }
+ }
+ const directRes = await askDirectLlmForPlan({ title, daily_minutes, stage, grade, major, tracks, background, tutorName });
+ if (directRes?.concepts?.length) return { concepts: directRes.concepts, source: 'direct_llm' };
+ const localRes = buildDeterministicLocalPlan({ title, daily_minutes, stage, grade, major, tracks, background });
+ return { concepts: localRes.concepts, source: 'local_plan' };
+}
+
+async function _writeAtomicPathToLocalGraph(concepts = [], major = '') {
+ if (!Array.isArray(concepts) || !concepts.length) return;
+ try {
+  const createdIds = [];
+  for (const c of concepts) {
+   const name = String(c?.name || '').trim();
+   if (!name) continue;
+   const res = await api
+    .post('/api/graph/concepts', {
+     name,
+     subject: String(c?.subject || major || '核心主线').trim(),
+     summary: String(c?.summary || '').trim(),
+     status: 'new',
+    })
+    .catch(() => null);
+   if (res?.id) createdIds.push(res.id);
+  }
+  for (let i = 0; i < createdIds.length - 1; i++) {
+   await api
+    .post('/api/graph/links', {
+     src: createdIds[i],
+     dst: createdIds[i + 1],
+     type: 'prereq',
+     reason: '目标学习路径前置递进',
+    })
+    .catch(() => {});
+  }
  } catch {}
- const isDemoNow = modelsInfo ? Boolean(modelsInfo.demo_mode) : !hasConfiguredDirectModel();
- let pickedCloudPresetId = ONBOARDING_CLOUD_PRESETS[0].id;
- let cloudSetupOpen = false;
+}
+
+async function commitStudyPlanSmart({
+ title,
+ target_date,
+ daily_minutes,
+ stage = '',
+ grade = '',
+ major = '',
+ tracks = [],
+ background = '',
+ approved_concepts = null,
+ draft_cards = true,
+ tutorName = 'AI 导师',
+}) {
+ if (isDesktopConnected()) {
+  try {
+   return await api.post('/api/learn/goals/ai-plan', {
+    title,
+    target_date,
+    daily_minutes,
+    stage,
+    grade,
+    major,
+    background,
+    ...(Array.isArray(approved_concepts) ? { approved_concepts, draft_cards } : {}),
+   });
+  } catch (err) {
+   if (!err?.isOffline) throw err;
+  }
+ }
+ let concepts = null;
+ let blocks = null;
+ let source = 'local_plan';
+ if (Array.isArray(approved_concepts) && approved_concepts.length) {
+  const localPlan = buildDeterministicLocalPlan({ title, daily_minutes, stage, grade, major, tracks, background, approved_concepts });
+  concepts = localPlan.concepts;
+  blocks = localPlan.blocks;
+ } else {
+  const directRes = await askDirectLlmForPlan({ title, daily_minutes, stage, grade, major, tracks, background, tutorName });
+  if (directRes?.concepts?.length) {
+   concepts = directRes.concepts;
+   blocks = directRes.blocks;
+   source = 'direct_llm';
+  } else {
+   const localPlan = buildDeterministicLocalPlan({ title, daily_minutes, stage, grade, major, tracks, background });
+   concepts = localPlan.concepts;
+   blocks = localPlan.blocks;
+  }
+ }
+ await api
+  .post('/api/learn/goals', {
+   title,
+   target_date,
+   daily_minutes,
+   background,
+   concepts: concepts.map((c) => c.name),
+  })
+  .catch(() => null);
+ await _writeAtomicPathToLocalGraph(concepts, major);
+ const saved = await recordLocalStudyPlanForSync({ title, target_date, daily_minutes, major, concepts, blocks });
+ window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'goal_ai_plan' } }));
+ return { ...saved, concepts, blocks, source };
+}
+
+/* ==================== 1. 学段入口（统一跳转至融合面板的「学段与时长」页签） ==================== */
+export async function openOnboardingModal(app, onFinished) {
+ return openGoalPlannerModal(app, onFinished, { initialTab: 'profile' });
+}
+
+/* ==================== 2. 目标与学习计划统一面板（融合：制定目标 + 学段与每日时长） ==================== */
+export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals' } = {}) {
+ let goals = [];
+ let learnerProf = {};
+ let savedProfile = {};
+ try {
+  const [gRes, lpRes, prefRes] = await Promise.all([
+   api.get('/api/learn/goals?active_only=false').catch(() => []),
+   api.get('/api/learn/profile').catch(() => ({})),
+   api.get('/api/system/preferences').catch(() => ({})),
+  ]);
+  goals = Array.isArray(gRes) ? gRes : [];
+  learnerProf = lpRes && typeof lpRes === 'object' ? lpRes : {};
+  savedProfile = prefRes?.profile || app?.userPrefs?.profile || {};
+ } catch {
+  savedProfile = app?.userPrefs?.profile || {};
+ }
 
  const uiLang = getUiLang();
  const isEn = uiLang === 'en';
  const isJa = uiLang === 'ja';
  const tx = (zh, en, ja) => (isEn ? en : isJa ? ja : zh);
  const localizedTracks = getLocalizedTracks(uiLang);
- const curTheme = document.documentElement.dataset.theme || 'light';
- const curSkin = document.documentElement.dataset.skin || 'atelier';
- const curPal = document.documentElement.dataset.palette || 'amber';
- const activeMoodId =
-  COLOR_MOOD_PRESETS.find((m) => m.theme === curTheme && m.skin === curSkin && m.palette === curPal)?.id || '';
 
- const rawSavedStage = String(savedProfile.stage || '').trim();
+ const rawSavedStage = String(savedProfile.stage || learnerProf.stage || '').trim();
  const matchedStage = EDUCATION_TAXONOMY.find(
   (s) => s.id === rawSavedStage || s.label === rawSavedStage || s.label_en === rawSavedStage || s.label_ja === rawSavedStage
  );
@@ -561,364 +790,216 @@ export async function openOnboardingModal(app, onFinished) {
  const getStageObj = () => getLocalizedStageView(EDUCATION_TAXONOMY.find((s) => s.id === pickedStage) || EDUCATION_TAXONOMY[3], uiLang);
 
  const initSt = getStageObj();
- let pickedGrade = savedProfile.grade && initSt.grades.includes(savedProfile.grade) ? savedProfile.grade : initSt.grades[1] || initSt.grades[0];
- let pickedMajor = savedProfile.major && initSt.majors.includes(savedProfile.major) ? savedProfile.major : initSt.majors[0];
- let pickedMin = Number(savedProfile.daily_minutes) || 60;
- const selectedTracks = new Set(Array.isArray(savedProfile.learning_tracks) ? savedProfile.learning_tracks : []);
+ const rawSavedGrade = savedProfile.grade || learnerProf.grade || '';
+ let pickedGrade = rawSavedGrade && initSt.grades.includes(rawSavedGrade) ? rawSavedGrade : initSt.grades[1] || initSt.grades[0];
+ let pickedMin = Number(savedProfile.daily_minutes || learnerProf.daily_minutes) || 60;
+ const selectedSubjects = new Set();
+ const rawSavedMajor = String(savedProfile.major || learnerProf.major || '').trim();
+ if (rawSavedMajor) selectedSubjects.add(rawSavedMajor);
+ const rawTracks = Array.isArray(savedProfile.learning_tracks) ? savedProfile.learning_tracks : learnerProf.learning_tracks;
+ if (Array.isArray(rawTracks)) {
+  rawTracks.forEach((tr) => {
+   const s = String(tr || '').trim();
+   if (s) selectedSubjects.add(s);
+  });
+ }
+ if (!selectedSubjects.size && initSt.majors[0]) selectedSubjects.add(initSt.majors[0]);
+
+ let activeTab = initialTab === 'profile' ? 'profile' : 'goals';
  let actionCommitted = false;
+ const activeGoalsCnt = (goals || []).filter((g) => g && g.active !== false).length;
+ const savedEduTag = [savedProfile.grade || learnerProf.grade, savedProfile.major || learnerProf.major].filter(Boolean).join(' · ');
+ const initialNickVal = (() => {
+  const dn = String(savedProfile.display_name || '').trim();
+  return dn && dn !== savedEduTag ? dn : '';
+ })();
 
  openModal({
-  title: tx('填一下你的学习阶段与在学方向', 'Tell us your study stage & focus', '学習段階と専攻・テーマを設定'),
-  width: 680,
+  title: tx('目标与学习计划', 'Goals & Study Plan', '目標と学習計画'),
+  width: 580,
+  backdropClass: 'is-mob-dialog-backdrop',
+  boxClass: 'is-mob-dialog',
   bodyHTML: `
    <div style="display:grid;gap:14px">
-    <div class="row-between" style="flex-wrap:wrap;gap:12px;align-items:center">
-     <div style="display:flex;align-items:center;gap:12px;flex:1;min-width:240px">
-      <div id="obBrandEmblemHost" style="flex:none">${renderLayeredBrandSVG({ size: 46, animated: savedProfile.onboarded === false, interactive: true, title: '知络 KnowWeave' })}</div>
-      <p class="muted" style="margin:0;font-size:13px;line-height:1.65;flex:1;min-width:180px">
-       ${esc(tx(
-        '优先接入云端大模型或常见包月套餐账号（百炼 Token Plan / 千问 / 智谱 Coding Plan / DeepSeek 等）；暂未准备密钥也可直接以离线演示模式零报错体验全部功能。',
-        'Start by connecting a cloud LLM or subscription plan (Bailian Token Plan, Zhipu Coding Plan, DeepSeek, OpenAI, Claude) — or skip keys to explore every section in honest zero-error Offline Demo Mode.',
-        'まずはクラウドLLMや月額プラン（Token Plan / Coding Plan / DeepSeek 等）を接続しましょう。キー未設定でもオフラインデモモードで全機能をエラーなく試せます。'
-       ))}
-      </p>
+    <div class="kw-goal-modal-tabs">
+     <div class="seg" id="goalUnifiedSeg" role="tablist" aria-label="${esc(tx('目标与学段切换', 'Goals and study stage tabs', '目標と学習段階の切替'))}">
+      <button type="button" role="tab" data-goal-tab="goals" aria-selected="${activeTab === 'goals' ? 'true' : 'false'}" class="${activeTab === 'goals' ? 'on' : ''}">${esc(tx('制定目标', 'Study Goals', '学習目標'))}</button>
+      <button type="button" role="tab" data-goal-tab="profile" aria-selected="${activeTab === 'profile' ? 'true' : 'false'}" class="${activeTab === 'profile' ? 'on' : ''}">${esc(tx('学段与时长', 'Stage & Pace', '学段・学習時間'))}</button>
      </div>
-     <div class="seg" id="obLangSeg" aria-label="Interface language" style="flex:none">
-      <button type="button" data-ob-lang="zh-CN" class="${uiLang === 'zh-CN' ? 'on' : ''}">中文</button>
-      <button type="button" data-ob-lang="en" class="${uiLang === 'en' ? 'on' : ''}">EN</button>
-      <button type="button" data-ob-lang="ja" class="${uiLang === 'ja' ? 'on' : ''}">日本語</button>
-     </div>
+     <span class="tiny" id="goalUnifiedBadge" style="color:var(--ink-3)">${esc(savedEduTag || tx('每日 ' + pickedMin + ' 分钟', pickedMin + ' min/day', '1日 ' + pickedMin + ' 分'))}</span>
     </div>
 
-    <details class="card" id="obCloudGuideCard" ${isDemoNow ? 'open' : ''} style="padding:11px 15px;border-color:${isDemoNow ? 'var(--accent)' : 'var(--line)'}">
-     <summary class="row-between" style="flex-wrap:wrap;gap:8px;cursor:pointer;list-style:none">
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-       <b style="font-size:13.5px">${esc(tx('0. 云端大模型与包月套餐', '0. Cloud LLM & Plan Setup', '0. クラウドLLM設定'))}</b>
-       <span class="chip ${isDemoNow ? 'warn' : 'ok'}" id="obDemoModeBadge">${
-        isDemoNow
-         ? esc(tx('当前：离线演示模式（未配密钥，可无报错体验）', 'Offline Demo Mode (No key, zero-error)', 'オフラインデモモード（キー未設定）'))
-         : esc(tx('已接入实时 AI 模型（点此可展开切换）', 'Live AI Model Active (click to switch)', 'オンラインモデル接続済み'))
-       }</span>
-      </div>
-      <button type="button" class="btn sm ghost" id="btnObJumpModels">${esc(tx('进入完整模型工坊 →', 'Open Models Studio →', 'モデル設定へ →'))}</button>
-     </summary>
-     <div style="display:grid;gap:10px;margin-top:10px">
-     <div style="display:grid;gap:6px">
-      <div class="tiny">${esc(tx('包月与套餐轨（按每日次数与 Token 额度管理，不显示虚构美元）：', 'Subscription / Plan Track (daily call & token quotas, no phantom USD):', '月額プラン（回数・トークン上限管理）：'))}</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px" id="obPlanPresetRow">
-       ${ONBOARDING_CLOUD_PRESETS.filter((p) => p.billing_mode === 'subscription')
-        .map((p) => `<button type="button" class="btn sm kw-ob-chip" data-ob-cloud-preset="${esc(p.id)}">${esc(p.label)}</button>`)
-        .join('')}
-      </div>
-      <div class="tiny" style="margin-top:2px">${esc(tx('按量计费轨（可编辑参考单价与每日金额红线）：', 'Pay-As-You-Go Track (editable reference pricing & daily USD cap):', '従量課金（編集可能な参考単価・日次上限）：'))}</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px" id="obPaygPresetRow">
-       ${ONBOARDING_CLOUD_PRESETS.filter((p) => p.billing_mode === 'payg')
-        .map((p) => `<button type="button" class="btn sm kw-ob-chip" data-ob-cloud-preset="${esc(p.id)}">${esc(p.label)}</button>`)
-        .join('')}
-      </div>
+    <section id="goalPaneGoals" class="kw-goal-pane ${activeTab === 'goals' ? '' : 'hidden'}">
+     <div class="row-between" style="flex-wrap:wrap;gap:8px">
+      <b style="font-size:13.5px" id="goalModalCountTitle">${esc(tx(`当前进行中 (${activeGoalsCnt})`, `Active Goals (${activeGoalsCnt})`, `進行中の目標 (${activeGoalsCnt})`))}</b>
      </div>
-     <div id="obQuickModelBox" class="kw-u-grid hidden" style="padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--line);gap:8px">
-      <div class="row-between" style="flex-wrap:wrap;gap:6px">
-       <span class="tiny" id="obQuickPresetMeta" style="color:var(--ink-2)"></span>
-       <a id="obQuickConsoleLink" class="btn sm ghost" href="#" target="_blank" rel="noopener noreferrer">${esc(tx('去控制台获取 Key ↗', 'Get API Key ↗', 'キー取得 ↗'))}</a>
+
+     <div id="goalListBox" style="display:grid;gap:8px"></div>
+
+     <div class="divider" style="margin:2px 0"></div>
+
+     <div class="card" style="padding:14px 16px">
+      <div class="row-between" style="margin-bottom:10px">
+       <b style="font-size:14px">${esc(tx('新增学习目标', 'New Study Goal', '新しい学習目標'))}</b>
       </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(190px, 1fr));gap:8px">
-       <input class="input mono" type="password" id="obQuickApiKey" autocomplete="off" placeholder="${esc(tx('粘贴 API 密钥（仅加密保存在本机）', 'Paste API key (stored securely on device)', 'APIキーを貼り付け（端末内に暗号化保存）'))}">
-       <div style="display:flex;gap:6px">
-        <input class="input mono" id="obQuickModelId" style="flex:1;min-width:0" placeholder="${esc(tx('输入模型 ID 或点发现', 'Model ID or click Discover', 'モデルIDを入力または取得'))}">
-        <button type="button" class="btn sm" id="btnObQuickDiscover">${esc(tx('发现模型', 'Discover', '取得'))}</button>
+      <div style="display:grid;gap:10px">
+       <div>
+        <div class="tiny" style="margin-bottom:4px;color:var(--ink-2)">${esc(tx('目标名称', 'Goal Title', '目標名'))}</div>
+        <input class="input" id="ngTitle" placeholder="${esc(tx('例如：期末微积分冲刺、掌握 FreeRTOS 内核与驱动', 'e.g. Calculus finals prep, Master FreeRTOS kernel', '例：微積分期末対策、FreeRTOS 習得'))}">
+       </div>
+       <div class="kw-goal-two-col">
+        <div>
+         <div class="tiny" style="margin-bottom:4px;color:var(--ink-2)">${esc(tx('目标日期（选填）', 'Target Date (optional)', '目標日（任意）'))}</div>
+         <input class="input" type="date" id="ngDate" value="${defaultTargetDate(45)}">
+        </div>
+        <div>
+         <div class="tiny" style="margin-bottom:4px;color:var(--ink-2)">${esc(tx('每日时长（分钟）', 'Daily Minutes', '1日の時間（分）'))}</div>
+         <input class="input" type="number" id="ngMinutes" value="${pickedMin}" min="1" max="720" step="1">
+         <div class="field-err hidden" id="ngMinErr"></div>
+        </div>
+       </div>
+       <div>
+        <div class="tiny" style="margin-bottom:4px;color:var(--ink-2)">${esc(tx('涉及学科或补充要求（选填，支持多科逗号分隔）', 'Subjects or preferences (optional, comma-separated)', '対象科目・要望（任意・カンマ区切り可）'))}</div>
+        <input class="input" id="ngExtra" placeholder="${esc(tx('例如：高等数学, 模拟电子；先机制推导再刷题', 'e.g. Calculus, Analog Circuits; derivations before drills', '例：微積分, 回路理論；原理優先'))}">
+       </div>
+       <div class="tiny" id="ngStatus" style="color:var(--accent)"></div>
+       <div id="ngPostSavePrompt" class="kw-u-flex hidden" style="padding:10px 12px;border-radius:10px;border:1px solid var(--accent);background:var(--accent-soft);align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <span style="font-size:13px">${esc(tx('目标已保存，是否让 AI 拆成今日任务？', 'Goal saved — break it into today’s tasks?', '目標を保存しました。今日のタスクに分解しますか？'))}</span>
+        <button type="button" class="btn sm primary" id="btnNgQuickAiSplit">${esc(tx('立即拆解 →', 'Break Down →', '今すぐ分解 →'))}</button>
        </div>
       </div>
-      <div class="row-between" style="flex-wrap:wrap;gap:8px">
-       <span class="tiny" id="obQuickCloudStatus" style="color:var(--accent)"></span>
-       <button type="button" class="btn sm primary" id="btnObQuickSaveModel">${esc(tx('保存并设为默认模型', 'Save & Activate Model', '保存して有効化'))}</button>
-      </div>
      </div>
-     <div class="tiny" style="color:var(--ink-3)">${esc(tx('后台任务不调用本地模型已开启：未手动选中本地模型时，绝不会在后台私自唤醒本地模型服务（Ollama / LM Studio / llama.cpp / vLLM 等）占用算力。', 'Background Local-Model Lock active: local model services (Ollama / LM Studio / llama.cpp / vLLM, etc.) are never contacted unless explicitly selected.', 'ローカルモデル自動起動防止ロック有効：明示選択しない限りローカル推論は起動しません。'))}</div>
-     </div>
-    </details>
+    </section>
 
-    <div class="card" style="padding:14px 16px;display:grid;gap:13px">
+    <section id="goalPaneProfile" class="kw-goal-pane is-profile ${activeTab === 'profile' ? '' : 'hidden'}">
      <div>
-      <div class="row-between" style="margin-bottom:6px;gap:8px;flex-wrap:wrap">
-       <div class="tiny">${esc(tx('初始界面配色（点击即时预览，之后可随时在设置微调）', 'Initial Color Theme (live preview, tweak anytime in Settings)', '初期配色（タップで即時切替・後から設定で調整可能）'))}</div>
-      </div>
-      <div class="kw-mood-grid" id="obMoodGrid">
-       ${COLOR_MOOD_PRESETS.map((mp) => {
-        const lbl = isEn ? mp.label_en : isJa ? mp.label_ja : mp.label;
-        const sub = isEn ? mp.sub_en : isJa ? mp.sub_ja : mp.sub;
-        return `<button type="button" class="kw-mood-card ${mp.id === activeMoodId ? 'on' : ''}" data-ob-mood="${esc(mp.id)}" aria-pressed="${mp.id === activeMoodId ? 'true' : 'false'}">
-         <span class="kw-mood-bar" aria-hidden="true">${mp.swatches.map((c) => `<i style="background:${esc(c)}"></i>`).join('')}</span>
-         <span class="kw-mood-meta">
-          <span class="kw-mood-name">${esc(lbl)}</span>
-          <span class="kw-mood-sub">${esc(sub)}</span>
-         </span>
-        </button>`;
-       }).join('')}
-      </div>
-     </div>
-
-     <div>
-      <div class="tiny" style="margin-bottom:6px">${esc(tx('1. 当前阶段', '1. Current Stage', '1. 現在の学習段階'))}</div>
+      <div class="tiny" style="margin-bottom:6px;color:var(--ink-2)">${esc(tx('学习阶段', 'Stage', '学習段階'))}</div>
       <div style="display:flex;flex-wrap:wrap;gap:6px" id="obStageBox"></div>
      </div>
 
      <div>
-      <div class="tiny" style="margin-bottom:6px">${esc(tx('2. 所在年级或进度', '2. Grade / Level', '2. 学年・レベル'))}</div>
+      <div class="tiny" style="margin-bottom:6px;color:var(--ink-2)">${esc(tx('年级 / 进度', 'Grade / Level', '学年・レベル'))}</div>
       <div style="display:flex;flex-wrap:wrap;gap:6px" id="obGradeBox"></div>
      </div>
 
      <div>
-      <div class="row-between" style="margin-bottom:6px">
-       <div class="tiny">${esc(tx('3. 主修背景或当前主线方向', '3. Major or Main Study Focus', '3. 専攻・メイン学習テーマ'))}</div>
-       <span class="tiny kw-u-inline hidden" id="obCustomMajorHint" style="color:var(--accent)">${esc(tx('当前使用自定义主方向', 'Using custom focus', 'カスタム設定中'))}</span>
+      <div class="row-between" style="margin-bottom:6px;gap:8px">
+       <div class="tiny" style="color:var(--ink-2)">${esc(tx('在学学科（可多选，支持同时添加多个）', 'Subjects (multi-select & custom)', '学習科目（複数選択・自由追加可）'))}</div>
+       <span class="tiny kw-num" id="obSelectedCountLbl" style="color:var(--accent)"></span>
       </div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px" id="obMajorBox"></div>
-      <input class="input" id="obCustomMajor" placeholder="${esc(tx('也可直接填写任意主线方向，如通信工程、数学建模、前端开发、自由探索', 'Or type any custom focus, e.g. Computer Science, Embedded Systems, Calculus', '自由入力も可能（例：情報工学、微積分、組み込み開発）'))}" autocomplete="off">
+      <div class="kw-ob-sel-bar" id="obSelectedSubjectsBar"></div>
+      <div style="display:flex;gap:6px;margin:8px 0">
+       <input class="input" id="obCustomSubjectInp" style="flex:1;min-width:0" placeholder="${esc(tx('输入学科按回车添加，支持逗号一次输多个（如：高等数学, 模拟电子）', 'Type subjects separated by commas, press Enter to add', '科目を入力してEnterで追加（カンマ区切りで複数可）'))}" autocomplete="off">
+       <button type="button" class="btn sm" id="btnObAddSubject">${esc(tx('+ 添加', '+ Add', '+ 追加'))}</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px" id="obSubjectBox"></div>
      </div>
 
-     <div>
-      <div class="tiny" style="margin-bottom:6px">${esc(tx('4. 同时在学的跨学科方向或支线任务（可多选，不限专业）', '4. Parallel / Cross-disciplinary Tracks (optional, multi-select)', '4. 並行して学ぶ他分野・サブテーマ（複数選択可）'))}</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px" id="obTracksBox"></div>
-      <input class="input" id="obCustomTracks" placeholder="${esc(tx('补充其他想学的任务（用逗号分隔，例如：英语六级, 摄影光学, Rust编程）', 'Add other tracks separated by commas (e.g. Rust, Linear Algebra, Japanese)', '他のテーマをカンマ区切りで追加（例：Rust, 線形代数）'))}" autocomplete="off">
-     </div>
-
-     <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:12px;align-items:start">
+     <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));gap:12px;align-items:start">
       <div>
-       <div class="tiny" style="margin-bottom:4px">${esc(tx('你的称呼（选填）', 'Your Display Name (optional)', 'お名前・ニックネーム（任意）'))}</div>
-       <input class="input" id="obName" value="${esc(savedProfile.display_name || '')}" placeholder="${esc(tx('留空默认显示年级与主方向', 'Leave blank to use level & focus', '空欄の場合は学年と専攻を表示'))}" autocomplete="off">
-      </div>
-      <div>
-       <div class="tiny" style="margin-bottom:4px">${esc(tx('每日总学习时长（可点选或输入任意正整数分钟）', 'Daily Study Goal (minutes)', '1日の学習時間目安（分）'))}</div>
+       <div class="tiny" style="margin-bottom:5px;color:var(--ink-2)">${esc(tx('每日学习时长', 'Daily Study Goal', '1日の学習時間'))}</div>
        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
         <div class="seg" id="obMinSeg">
-         ${[30, 60, 90, 120, 180]
-          .map((m) => `<button type="button" data-min="${m}" class="${m === pickedMin ? 'on' : ''}">${m} ${esc(tx('分', 'm', '分'))}</button>`)
+         ${[30, 60, 90, 120]
+          .map((m) => `<button type="button" data-min="${m}" class="${m === pickedMin ? 'on' : ''}">${m}${esc(tx('分', 'm', '分'))}</button>`)
           .join('')}
         </div>
         <div style="display:flex;align-items:center;gap:4px">
          <input class="input" type="number" id="obCustomMinutes" min="1" max="720" step="1"
-             value="${pickedMin}" style="width:76px;height:30px;text-align:center" aria-label="${esc(tx('自定义每日学习时长（分钟）', 'Custom daily study minutes', 'カスタム学習時間（分）'))}">
+             value="${pickedMin}" style="width:68px;height:30px;text-align:center" aria-label="${esc(tx('自定义每日学习时长（分钟）', 'Custom daily study minutes', 'カスタム学習時間（分）'))}">
          <span class="tiny">${esc(tx('分钟', 'min', '分'))}</span>
         </div>
        </div>
        <div class="field-err hidden" id="obMinErr"></div>
       </div>
+      <div>
+       <div class="tiny" style="margin-bottom:5px;color:var(--ink-2)">${esc(tx('称呼（选填）', 'Display Name (optional)', 'ニックネーム（任意）'))}</div>
+       <input class="input" id="obName" value="${esc(initialNickVal)}" placeholder="${esc(tx('留空默认显示年级与主科', 'Optional', '任意'))}" autocomplete="off">
+      </div>
      </div>
 
      <div class="tiny" id="obStatusMsg" style="color:var(--accent)"></div>
-    </div>
+    </section>
    </div>
   `,
   footHTML: `
-   <button type="button" class="btn sm ghost" id="btnObSkip" title="${esc(tx('不填学段与专业，直接以纯净空白工作台开始', 'Start with a clean neutral workspace without setting a profile', '未設定のままクリーンな学習画面から開始'))}">${esc(tx('先跳过，直接开始', 'Skip for Now', 'スキップして開始'))}</button>
-   <button type="button" class="btn sm ghost" id="btnObDemo">${esc(tx('顺手导入基础题库', 'Import Starter Pack & Demo', '基礎問題集とサンプルを導入'))}</button>
-   <div style="display:flex;gap:8px;margin-left:auto;flex-wrap:wrap">
-    <button type="button" class="btn" id="btnObBlank">${esc(tx('先保存设置', 'Save & Start Clean', '設定を保存して開始'))}</button>
-    <button type="button" class="btn primary" id="btnObAiStart">${esc(tx('保存并让 AI 排好今天计划', 'Save & Build AI Study Plan', '保存してAI学習計画を作成'))}</button>
+   <div id="goalFootGoals" class="kw-ob-foot-wrap ${activeTab === 'goals' ? '' : 'hidden'}">
+    <div class="kw-ob-foot-primary" style="width:100%;justify-content:flex-end">
+     <button type="button" class="btn ghost" id="btnManualCreateGoal">${esc(tx('仅保存目标', 'Save Goal Only', '目標のみ保存'))}</button>
+     <button type="button" class="btn primary" id="btnAiCreateGoal">${esc(tx('AI 拆解并排入计划', 'Build Study Plan', '学習計画を作成'))}</button>
+    </div>
+   </div>
+   <div id="goalFootProfile" class="kw-ob-foot-wrap ${activeTab === 'profile' ? '' : 'hidden'}">
+    <div class="kw-ob-foot-secondary">
+     <button type="button" class="btn sm ghost" id="btnObSkip">${esc(tx('暂不设置', 'Skip', 'スキップ'))}</button>
+     <button type="button" class="btn sm ghost" id="btnObDemo">${esc(tx('导入基础题库', 'Starter Pack', '基礎問題集'))}</button>
+    </div>
+    <div class="kw-ob-foot-primary">
+     <button type="button" class="btn" id="btnObBlank">${esc(tx('保存', 'Save', '保存'))}</button>
+     <button type="button" class="btn primary" id="btnObAiStart">${esc(tx('保存并生成计划', 'Save & Build Plan', '保存して計画作成'))}</button>
+    </div>
    </div>
   `,
   onClose: () => {
    if (savedProfile.onboarded === false && !actionCommitted) {
-    api.put('/api/system/preferences', { profile: { onboarded: true } }).catch(() => {});
+    if (isMobileUnconfigured()) {
+     saveLocalUserPreferencesForSync({ profile: { onboarded: true } }).catch(() => {});
+    } else {
+     api.put('/api/system/preferences', { profile: { onboarded: true } }).catch(() => {});
+    }
    }
   },
   onMount: (mRoot, close) => {
-   const brandHost = mRoot.querySelector('#obBrandEmblemHost');
-   if (brandHost) {
-    mountBrandIntro(brandHost, { autoPlay: savedProfile.onboarded === false, replayOnClick: true, fastForwardScope: mRoot });
-   }
-   const quickBox = mRoot.querySelector('#obQuickModelBox');
-   const quickMeta = mRoot.querySelector('#obQuickPresetMeta');
-   const quickConsole = mRoot.querySelector('#obQuickConsoleLink');
-   const quickKeyInp = mRoot.querySelector('#obQuickApiKey');
-   const quickMidInp = mRoot.querySelector('#obQuickModelId');
-   const quickStatus = mRoot.querySelector('#obQuickCloudStatus');
-   const syncQuickPreset = (pid) => {
-    const pr = ONBOARDING_CLOUD_PRESETS.find((x) => x.id === pid) || ONBOARDING_CLOUD_PRESETS[0];
-    pickedCloudPresetId = pr.id;
-    mRoot.querySelectorAll('[data-ob-cloud-preset]').forEach((b) => {
-     b.classList.toggle('on', cloudSetupOpen && b.dataset.obCloudPreset === pr.id);
+   const paneGoals = mRoot.querySelector('#goalPaneGoals');
+   const paneProfile = mRoot.querySelector('#goalPaneProfile');
+   const footGoals = mRoot.querySelector('#goalFootGoals');
+   const footProfile = mRoot.querySelector('#goalFootProfile');
+   const tabSeg = mRoot.querySelector('#goalUnifiedSeg');
+   const modalBody = mRoot.closest('.modal-box')?.querySelector('.modal-body');
+
+   const switchUnifiedTab = (tab) => {
+    activeTab = tab === 'profile' ? 'profile' : 'goals';
+    paneGoals?.classList.toggle('hidden', activeTab !== 'goals');
+    paneProfile?.classList.toggle('hidden', activeTab !== 'profile');
+    footGoals?.classList.toggle('hidden', activeTab !== 'goals');
+    footProfile?.classList.toggle('hidden', activeTab !== 'profile');
+    tabSeg?.querySelectorAll('[data-goal-tab]').forEach((b) => {
+     const isOn = b.dataset.goalTab === activeTab;
+     b.classList.toggle('on', isOn);
+     b.setAttribute('aria-selected', isOn ? 'true' : 'false');
     });
-    quickBox?.classList.toggle('hidden', !cloudSetupOpen);
-    if (quickMeta) quickMeta.textContent = `${pr.label} · ${pr.hint}`;
-    if (quickConsole) quickConsole.href = pr.console_url;
+    if (modalBody) modalBody.scrollTop = 0;
    };
-   mRoot.querySelectorAll('[data-ob-cloud-preset]').forEach((btn) => {
-    btn.onclick = () => {
-     const pid = btn.dataset.obCloudPreset;
-     if (cloudSetupOpen && pickedCloudPresetId === pid) {
-      cloudSetupOpen = false;
-     } else {
-      cloudSetupOpen = true;
-      pickedCloudPresetId = pid;
-     }
-     syncQuickPreset(pickedCloudPresetId);
-     if (cloudSetupOpen) quickKeyInp?.focus();
-    };
-   });
-   mRoot.querySelector('#btnObJumpModels')?.addEventListener('click', () => {
-    close();
-    app?.switchView?.('studio', 'models');
-   });
-   mRoot.querySelector('#btnObQuickDiscover')?.addEventListener('click', async (ev) => {
-    const pr = ONBOARDING_CLOUD_PRESETS.find((x) => x.id === pickedCloudPresetId) || ONBOARDING_CLOUD_PRESETS[0];
-    const kVal = (quickKeyInp?.value || '').trim();
-    if (!kVal) {
-     if (quickStatus) quickStatus.textContent = tx('请先粘贴 API 密钥再自动发现可用模型', 'Paste your API key first to discover models', '先にAPIキーを貼り付けてください');
-     quickKeyInp?.focus();
-     return;
-    }
-    const b = ev.currentTarget;
-    const orig = b.textContent;
-    b.disabled = true;
-    b.textContent = tx('探测中…', 'Probing…', '取得中…');
-    try {
-     const res = await api.post('/api/system/models/discover', {
-      provider_id: pr.id,
-      protocol: pr.provider,
-      base_url: pr.base_url,
-      api_key: kVal,
-     });
-     if (res.ok && Array.isArray(res.models) && res.models.length) {
-      const firstId = res.models[0]?.id || '';
-      if (quickMidInp && firstId) quickMidInp.value = firstId;
-      if (quickStatus) {
-       quickStatus.style.color = 'var(--ok)';
-       quickStatus.textContent = tx(`已发现 ${res.models.length} 个模型，已预填 ${firstId}`, `Found ${res.models.length} models (prefilled ${firstId})`, `${res.models.length}件取得（${firstId}）`);
-      }
-     } else if (quickStatus) {
-      quickStatus.style.color = 'var(--err)';
-      quickStatus.textContent = res.warning || tx('未能拉取模型目录，可直接手动输入模型 ID', 'Could not list models; enter model ID manually', '一覧取得不可。モデルIDを手入力してください');
-     }
-    } catch (err) {
-     if (quickStatus) {
-      quickStatus.style.color = 'var(--err)';
-      quickStatus.textContent = err?.message || tx('发现失败', 'Discovery failed', '取得に失敗しました');
-     }
-    } finally {
-     b.disabled = false;
-     b.textContent = orig;
-    }
-   });
-   mRoot.querySelector('#btnObQuickSaveModel')?.addEventListener('click', async (ev) => {
-    const pr = ONBOARDING_CLOUD_PRESETS.find((x) => x.id === pickedCloudPresetId) || ONBOARDING_CLOUD_PRESETS[0];
-    const kVal = (quickKeyInp?.value || '').trim();
-    const midVal = (quickMidInp?.value || '').trim();
-    if (!kVal) {
-     if (quickStatus) {
-      quickStatus.style.color = 'var(--err)';
-      quickStatus.textContent = tx('请先粘贴 API 密钥', 'Please paste an API key first', 'APIキーを入力してください');
-     }
-     quickKeyInp?.focus();
-     return;
-    }
-    if (!midVal) {
-     if (quickStatus) {
-      quickStatus.style.color = 'var(--err)';
-      quickStatus.textContent = tx('请填写模型 ID 或先点“发现模型”', 'Enter a model ID or click Discover first', 'モデルIDを入力してください');
-     }
-     quickMidInp?.focus();
-     return;
-    }
-    const b = ev.currentTarget;
-    b.disabled = true;
-    try {
-     const saved = await api.post('/api/system/models', {
-      name: midVal,
-      provider: pr.provider,
-      base_url: pr.base_url,
-      model: midVal,
-      api_key: kVal,
-      extra: {
-       provider_id: pr.id,
-       provider_label: pr.label,
-       source_kind: 'third_party',
-       billing_mode: pr.billing_mode,
-      },
-     });
-     if (saved?.id) {
-      await api.put('/api/system/routes', {
-       routes: {
-        chat: saved.id,
-        tutor: saved.id,
-        quiz: saved.id,
-        summarize: saved.id,
-        extract: saved.id,
-        title: saved.id,
-        verify: saved.id,
-       },
-      });
-     }
-     await app?.chat?.refreshMeta?.();
-     await syncGlobalDemoModeIndicator(app);
-     const badge = mRoot.querySelector('#obDemoModeBadge');
-     if (badge) {
-      badge.className = 'chip ok';
-      badge.textContent = tx(`已启用 ${midVal}`, `Active: ${midVal}`, `有効：${midVal}`);
-     }
-     if (quickStatus) {
-      quickStatus.style.color = 'var(--ok)';
-      quickStatus.textContent = tx(`已保存并切换默认模型为 ${midVal}`, `Saved and activated ${midVal}`, `${midVal} を保存して有効化しました`);
-     }
-     toast(tx(`已接入模型 ${midVal}`, `Connected model ${midVal}`, `${midVal} を接続しました`), '✓');
-    } catch (err) {
-     if (quickStatus) {
-      quickStatus.style.color = 'var(--err)';
-      quickStatus.textContent = err?.message || tx('保存模型失败', 'Failed to save model', '保存に失敗しました');
-     }
-    } finally {
-     b.disabled = false;
-    }
+
+   tabSeg?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-goal-tab]');
+    if (!b) return;
+    switchUnifiedTab(b.dataset.goalTab);
    });
 
-   mRoot.querySelector('#obMoodGrid')?.addEventListener('click', (ev) => {
-    const card = ev.target.closest('[data-ob-mood]');
-    if (!card) return;
-    const preset = COLOR_MOOD_PRESETS.find((m) => m.id === card.dataset.obMood);
-    if (!preset) return;
-    mRoot.querySelectorAll('#obMoodGrid .kw-mood-card').forEach((x) => {
-     const on = x === card;
-     x.classList.toggle('on', on);
-     x.setAttribute('aria-pressed', on ? 'true' : 'false');
-    });
-    app?.applySkin?.(preset.skin, { persist: false });
-    app?.applyTheme?.(preset.theme, ev.clientX, ev.clientY, { persist: false });
-    app?.applyPalette?.(preset.palette, '', { persist: false });
-    app?.persistAppearancePatch?.({
-     theme: preset.theme,
-     ui_skin: preset.skin,
-     palette: preset.palette,
-     custom_accent: '',
-    });
-   });
-   mRoot.querySelector('#obLangSeg')?.addEventListener('click', async (ev) => {
-    const b = ev.target.closest('[data-ob-lang]');
-    if (!b) return;
-    const nextLang = b.dataset.obLang;
-    setUiLang(nextLang);
-    try {
-     await api.put('/api/system/preferences', { appearance: { language: nextLang } });
-    } catch {}
-    app?.applyLanguage?.(nextLang);
-    close();
-    openOnboardingModal(app, onFinished);
-   });
+   /* ---------- Tab 2: 学段、多学科与每日时长 ---------- */
    const stageBox = mRoot.querySelector('#obStageBox');
    const gradeBox = mRoot.querySelector('#obGradeBox');
-   const majorBox = mRoot.querySelector('#obMajorBox');
-   const customMajorInp = mRoot.querySelector('#obCustomMajor');
+   const subjectBox = mRoot.querySelector('#obSubjectBox');
+   const selectedBar = mRoot.querySelector('#obSelectedSubjectsBar');
+   const countLbl = mRoot.querySelector('#obSelectedCountLbl');
+   const customSubjInp = mRoot.querySelector('#obCustomSubjectInp');
 
-   if (savedProfile.major && !getStageObj().majors.includes(savedProfile.major)) {
-    customMajorInp.value = savedProfile.major;
-   }
+   const addTypedSubjects = () => {
+    const raw = (customSubjInp?.value || '').trim();
+    if (!raw) return;
+    raw
+     .split(/[,，、;；\n]+/)
+     .map((x) => x.trim())
+     .filter(Boolean)
+     .forEach((s) => selectedSubjects.add(s));
+    if (customSubjInp) customSubjInp.value = '';
+    renderSelectors();
+   };
 
    const renderSelectors = () => {
     const stObj = getStageObj();
     if (!stObj.grades.includes(pickedGrade)) pickedGrade = stObj.grades[0];
-    if (!stObj.majors.includes(pickedMajor) && !customMajorInp.value.trim()) {
-     pickedMajor = stObj.majors[0];
-    }
 
     stageBox.innerHTML = EDUCATION_TAXONOMY.map((s) => {
      const sv = getLocalizedStageView(s, uiLang);
@@ -932,24 +1013,45 @@ export async function openOnboardingModal(app, onFinished) {
      )
      .join('');
 
-    const typed = customMajorInp.value.trim();
-    const customHint = mRoot.querySelector('#obCustomMajorHint');
-    customHint?.classList.toggle('hidden', !typed);
-    customMajorInp.style.borderColor = typed ? 'var(--accent)' : '';
-    majorBox.innerHTML = stObj.majors
+    const selList = Array.from(selectedSubjects);
+    if (countLbl) {
+     countLbl.textContent = selList.length
+      ? tx(`已选 ${selList.length} 科`, `${selList.length} selected`, `${selList.length}科目選択`)
+      : '';
+    }
+    if (selectedBar) {
+     selectedBar.classList.toggle('hidden', !selList.length);
+     selectedBar.innerHTML = selList
+      .map(
+       (s, i) => `<button type="button" class="kw-ob-sel-pill ${i === 0 ? 'is-primary' : ''}" data-rm-subj="${esc(s)}"><span>${esc(s)}</span><span class="kw-ob-sel-x" aria-hidden="true">×</span></button>`
+      )
+      .join('');
+     selectedBar.querySelectorAll('[data-rm-subj]').forEach((b) => {
+      b.onclick = () => {
+       selectedSubjects.delete(b.dataset.rmSubj);
+       renderSelectors();
+      };
+     });
+    }
+
+    const presetPool = Array.from(new Set([...(stObj.majors || []), ...localizedTracks]));
+    subjectBox.innerHTML = presetPool
      .map(
       (mj) =>
-       `<button type="button" class="btn sm kw-ob-chip ${!typed && mj === pickedMajor ? 'on' : 'chip-dimmed'}" data-pick-major="${esc(mj)}">${esc(mj)}</button>`
+       `<button type="button" class="btn sm kw-ob-chip ${selectedSubjects.has(mj) ? 'on' : ''}" data-toggle-subj="${esc(mj)}">${esc(mj)}</button>`
      )
      .join('');
 
     stageBox.querySelectorAll('[data-pick-stage]').forEach((b) => {
      b.onclick = () => {
+      const prevSt = getStageObj();
       pickedStage = b.dataset.pickStage;
       const nextObj = getStageObj();
       pickedGrade = nextObj.grades[0];
-      pickedMajor = nextObj.majors[0];
-      customMajorInp.value = '';
+      if (selectedSubjects.size === 1 && prevSt.majors.includes(Array.from(selectedSubjects)[0])) {
+       selectedSubjects.clear();
+       if (nextObj.majors[0]) selectedSubjects.add(nextObj.majors[0]);
+      }
       renderSelectors();
      };
     });
@@ -961,58 +1063,46 @@ export async function openOnboardingModal(app, onFinished) {
      };
     });
 
-    majorBox.querySelectorAll('[data-pick-major]').forEach((b) => {
+    subjectBox.querySelectorAll('[data-toggle-subj]').forEach((b) => {
      b.onclick = () => {
-      pickedMajor = b.dataset.pickMajor;
-      customMajorInp.value = '';
+      const s = b.dataset.toggleSubj;
+      if (selectedSubjects.has(s)) selectedSubjects.delete(s);
+      else selectedSubjects.add(s);
       renderSelectors();
      };
     });
    };
 
-   const tracksBox = mRoot.querySelector('#obTracksBox');
-   const customTracksInp = mRoot.querySelector('#obCustomTracks');
-   const extraSavedTracks = Array.from(selectedTracks).filter((t) => !localizedTracks.includes(t));
-   if (extraSavedTracks.length && customTracksInp) {
-    customTracksInp.value = extraSavedTracks.join(', ');
-   }
-   const renderTrackChips = () => {
-    if (!tracksBox) return;
-    tracksBox.innerHTML = localizedTracks.map(
-     (tr) => `<button type="button" class="btn sm kw-ob-chip ${selectedTracks.has(tr) ? 'on' : ''}" data-pick-track="${esc(tr)}">${esc(tr)}</button>`
-    ).join('');
-    tracksBox.querySelectorAll('[data-pick-track]').forEach((b) => {
-     b.onclick = () => {
-      const tr = b.dataset.pickTrack;
-      if (selectedTracks.has(tr)) selectedTracks.delete(tr);
-      else selectedTracks.add(tr);
-      renderTrackChips();
-     };
-    });
-   };
-   renderTrackChips();
-
-   customMajorInp.addEventListener('input', () => renderSelectors());
+   mRoot.querySelector('#btnObAddSubject')?.addEventListener('click', addTypedSubjects);
+   customSubjInp?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+     e.preventDefault();
+     addTypedSubjects();
+    }
+   });
    renderSelectors();
 
    const minInp = mRoot.querySelector('#obCustomMinutes');
    const minErr = mRoot.querySelector('#obMinErr');
-   let minValid = true;
+   const ngMinInp = mRoot.querySelector('#ngMinutes');
+   const ngMinErr = mRoot.querySelector('#ngMinErr');
 
    const syncMinuteUI = (valStr, fromChip = false) => {
     const res = validatePositiveIntMinutes(valStr);
-    minValid = res.ok;
     if (res.ok) {
      pickedMin = res.value;
-     minErr.classList.add('hidden');
-     minInp.style.borderColor = '';
+     minErr?.classList.add('hidden');
+     if (minInp) minInp.style.borderColor = '';
+     if (ngMinInp) ngMinInp.value = String(pickedMin);
      mRoot.querySelectorAll('#obMinSeg button').forEach((x) => {
       x.classList.toggle('on', Number(x.dataset.min) === pickedMin);
      });
     } else {
-     minErr.textContent = res.error;
-     minErr.classList.remove('hidden');
-     minInp.style.borderColor = 'var(--err)';
+     if (minErr) {
+      minErr.textContent = res.error;
+      minErr.classList.remove('hidden');
+     }
+     if (minInp) minInp.style.borderColor = 'var(--err)';
      if (!fromChip) {
       mRoot.querySelectorAll('#obMinSeg button').forEach((x) => x.classList.remove('on'));
      }
@@ -1031,22 +1121,20 @@ export async function openOnboardingModal(app, onFinished) {
    minInp?.addEventListener('input', () => syncMinuteUI(minInp.value, false));
 
    const persistIdentity = async ({ seedStarter = true } = {}) => {
+    addTypedSubjects();
     if (!syncMinuteUI(minInp?.value ?? pickedMin)) {
      throw new Error(minErr?.textContent || '请输入有效的每日学习时长');
     }
-    const finalMajor = customMajorInp.value.trim() || pickedMajor;
-    const rawName = mRoot.querySelector('#obName').value.trim();
-    const displayLabel = rawName || `${pickedGrade} · ${finalMajor}`;
     const stObj = getStageObj();
+    const allSubjs = Array.from(selectedSubjects);
+    const finalMajor = allSubjs[0] || stObj.majors[0] || '综合学习';
+    const allTracks = allSubjs.slice(1);
+    const rawName = (mRoot.querySelector('#obName')?.value || '').trim();
+    const displayLabel = rawName || `${pickedGrade} · ${finalMajor}`;
     const stageLabel = stObj.label;
-    const typedTracks = (customTracksInp?.value || '')
-     .split(/[,，、;；]+/)
-     .map((x) => x.trim())
-     .filter(Boolean);
-    const allTracks = Array.from(new Set([...Array.from(selectedTracks).filter((t) => localizedTracks.includes(t)), ...typedTracks]));
 
     const profilePatch = {
-     display_name: displayLabel,
+     display_name: rawName,
      stage: stageLabel,
      grade: pickedGrade,
      major: finalMajor,
@@ -1095,16 +1183,15 @@ export async function openOnboardingModal(app, onFinished) {
     }
 
     actionCommitted = true;
-    app.applyUserPreferences(prefs, { persist: true });
-    return { finalMajor, displayLabel, stageLabel };
+    app?.applyUserPreferences?.(prefs, { persist: true });
+    return { finalMajor, allTracks, displayLabel, stageLabel };
    };
 
-   // 什么都不填，直接以纯净中立工作台进入（绝不暗中套用大学本科/电子与嵌入式默认身份）
    mRoot.querySelector('#btnObSkip').onclick = async () => {
     try {
      actionCommitted = true;
      const skipProf = {
-      display_name: savedProfile.display_name || '',
+      display_name: initialNickVal,
       stage: '',
       grade: '',
       major: '',
@@ -1126,14 +1213,13 @@ export async function openOnboardingModal(app, onFinished) {
      cacheSet('daily_bundle', null);
      app?.applyUserPreferences?.(prefs, { persist: true });
      close();
-     toast(tx('已跳过身份填写，你可以直接开始提问、写笔记或随时在左上角设置方向', 'Skipped setup — start chatting or writing notes anytime', '設定をスキップしました。いつでも自由に始められます'), '✓', 3400);
-     await onFinished?.();
+     toast(tx('已跳过学段填写，随时可点右上角进度环设置目标与学段', 'Skipped setup — tap the top-right goal ring anytime', '設定をスキップしました。右上の目標リングからいつでも変更できます'), '✓', 3400);
+     await onChanged?.();
     } catch (err) {
      toast(err.message || '跳过失败', '△');
     }
    };
 
-   // 直接保存身份进入（不自动塞入默认起步主线，保持全新用户干净起点）
    mRoot.querySelector('#btnObBlank').onclick = async () => {
     try {
      const { finalMajor } = await persistIdentity({ seedStarter: false });
@@ -1141,20 +1227,19 @@ export async function openOnboardingModal(app, onFinished) {
      close();
      toast(
       tx(
-       `已按 ${pickedGrade} · ${finalMajor}（每日 ${pickedMin} 分钟）调整导师深度与起步任务；如需完整知识树，可点击 制定目标 或让 AI 生成首轮计划。`,
-       `Saved profile: ${pickedGrade} · ${finalMajor} (${pickedMin} min/day). Use Set Goal anytime to build a full knowledge plan.`,
-       `${pickedGrade}・${finalMajor}（1日${pickedMin}分）で設定を保存しました。必要に応じて目標設定からAI学習計画を作成できます。`
+       `已保存 ${pickedGrade} · ${finalMajor}（每日 ${pickedMin} 分钟），随时可在右上角圆环生成学习计划`,
+       `Saved ${pickedGrade} · ${finalMajor} (${pickedMin} min/day). Open the goal ring anytime to generate a plan.`,
+       `${pickedGrade}・${finalMajor}（1日${pickedMin}分）で保存しました。`
       ),
       '✓',
-      5200
+      4200
      );
-     await onFinished?.();
+     await onChanged?.();
     } catch (err) {
      toast(err.message || tx('请检查输入项', 'Please check your input', '入力内容を確認してください'), '△');
     }
    };
 
-   // 保存并由 AI 按学段年级专业生成首轮计划
    mRoot.querySelector('#btnObAiStart').onclick = async (e) => {
     const btn = e.currentTarget;
     const statusEl = mRoot.querySelector('#obStatusMsg');
@@ -1163,167 +1248,96 @@ export async function openOnboardingModal(app, onFinished) {
      return;
     }
     btn.disabled = true;
-    btn.textContent = tx('正在按学段与专业生成计划…', 'Building your AI study plan…', 'AI学習計画を作成中…');
+    btn.textContent = tx('正在排好今天计划…', 'Building your plan…', '今日の計画を作成中…');
     try {
-     const { finalMajor, stageLabel } = await persistIdentity();
-     statusEl.textContent = tx(
-      `正在根据 ${stageLabel} ${pickedGrade} ${finalMajor} 拆解核心知识脉络与今日计划…`,
-      `Mapping core concepts and today's plan for ${stageLabel} · ${pickedGrade} · ${finalMajor}…`,
-      `${stageLabel} ${pickedGrade} ${finalMajor} に合わせて概念マップと今日の計画を生成中…`
-     );
+     const { finalMajor, allTracks, stageLabel } = await persistIdentity({ seedStarter: false });
+     if (statusEl) {
+      statusEl.textContent = hasConfiguredDirectModel() || !isMobileUnconfigured()
+       ? tx(`正在根据 ${stageLabel} · ${pickedGrade} · ${finalMajor} 拆解核心脉络与今日计划…`, `Mapping concepts and today's plan for ${stageLabel} · ${pickedGrade} · ${finalMajor}…`, `${stageLabel}・${pickedGrade}・${finalMajor}の計画を生成中…`)
+       : tx(`正在按 ${pickedGrade} · ${finalMajor}（每日 ${pickedMin} 分钟）离线排布起步计划…`, `Building your offline starter plan for ${pickedGrade} · ${finalMajor} (${pickedMin} min/day)…`, `オフライン起步計画を作成中…`);
+     }
      const goalTitle = isEn
       ? `${pickedGrade} ${finalMajor} Core Study Plan`
       : isJa
       ? `${pickedGrade} ${finalMajor} コア学習計画`
       : `${pickedGrade}${finalMajor}核心学习计划`;
-     const bgText = isEn
-      ? `Learner is at ${stageLabel} (${pickedGrade}), focusing on ${finalMajor}. Match syllabus rigor and depth accordingly.`
-      : isJa
-      ? `学習者は${stageLabel}（${pickedGrade}）、専攻・テーマは${finalMajor}です。対応する難易度とカリキュラムに合わせてください。`
-      : `学生当前为${stageLabel}${pickedGrade}，专业或学科方向为${finalMajor}，请匹配对应教学大纲与难度。`;
-     const res = await api.post('/api/learn/goals/ai-plan', {
+     const bgText = [finalMajor, ...allTracks].filter(Boolean).join(', ');
+     const res = await commitStudyPlanSmart({
       title: goalTitle,
       target_date: defaultTargetDate(60),
       daily_minutes: pickedMin,
       stage: stageLabel,
       grade: pickedGrade,
       major: finalMajor,
+      tracks: allTracks,
       background: bgText,
+      tutorName: app?.tutorName || 'AI 导师',
      });
      cacheSet('daily_bundle', null);
      close();
+     const nodeCnt = res?.concepts?.length || 0;
+     const blockCnt = res?.plan?.blocks?.length || 0;
      toast(
-      tx(
-       `已为 ${pickedGrade} ${finalMajor} 生成 ${res.concepts?.length || 0} 个知识节点与今日计划`,
-       `Generated ${res.concepts?.length || 0} concept nodes and today's plan for ${pickedGrade} ${finalMajor}`,
-       `${pickedGrade} ${finalMajor} 向けに ${res.concepts?.length || 0} 件のノードと今日の計画を作成しました`
-      )
+      res?.source === 'local_plan'
+       ? tx(`已离线排好 ${nodeCnt} 个知识节点与 ${blockCnt} 项今日任务（连电脑或配模型后可继续深化）`, `Built ${nodeCnt} study nodes & ${blockCnt} tasks offline`, `${nodeCnt}件のノードと${blockCnt}件の今日のタスクを作成しました`)
+       : tx(`已为 ${pickedGrade} ${finalMajor} 排好 ${nodeCnt} 个知识节点与今日计划`, `Generated ${nodeCnt} concept nodes and today's plan for ${pickedGrade} ${finalMajor}`, `${pickedGrade} ${finalMajor} 向けに ${nodeCnt} 件のノードと今日の計画を作成しました`),
+      '✓',
+      4000
      );
-     await onFinished?.();
+     await onChanged?.();
     } catch (err) {
      btn.disabled = false;
-     btn.textContent = tx('保存并让 AI 排好今天计划', 'Save & Build AI Study Plan', '保存してAI学習計画を作成');
-     statusEl.textContent = tx(
-      `生成提示：${err.message || '可先点击保存直接进入'}`,
-      `Note: ${err.message || 'You can save and start clean instead'}`,
-      `ヒント：${err.message || '先に設定を保存して開始できます'}`
-     );
+     btn.textContent = tx('保存并生成计划', 'Save & Build Plan', '保存して計画作成');
+     if (statusEl) {
+      statusEl.textContent = tx(
+       `生成提示：${err.message || '可先点击保存直接进入'}`,
+       `Note: ${err.message || 'You can save and start clean instead'}`,
+       `ヒント：${err.message || '先に設定を保存して開始できます'}`
+      );
+     }
+     await onChanged?.();
     }
    };
 
-   // 加载多学科基础题库与示例数据体验
    mRoot.querySelector('#btnObDemo').onclick = async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
     btn.textContent = tx('正在导入题库…', 'Importing starter packs…', '問題集を導入中…');
     try {
      await persistIdentity({ seedStarter: false });
-     await Promise.all([
-      api.post('/api/learn/question-banks/install', { bank_id: 'all' }).catch(() => {}),
-      api.post('/api/system/seed-demo', {}).catch(() => {}),
-     ]);
-     await persistIdentity({ seedStarter: false });
+     if (!isMobileUnconfigured()) {
+      await Promise.all([
+       api.post('/api/learn/question-banks/install', { bank_id: 'all' }).catch(() => {}),
+       api.post('/api/system/seed-demo', {}).catch(() => {}),
+      ]);
+      await persistIdentity({ seedStarter: false });
+     }
      cacheSet('daily_bundle', null);
      close();
-     toast(tx('已导入 5 科精选基础题库与示例笔记', 'Imported 5 starter question banks & sample notes', '5教科の基礎問題集とサンプルノートを導入しました'), '✓');
-     await onFinished?.();
+     toast(
+      isMobileUnconfigured()
+       ? tx('已保存学段配置；连电脑同步或进入资料库可离线导入精选基础题库', 'Saved profile — browse Library or sync with PC to import starter packs', '設定を保存しました')
+       : tx('已导入 5 科精选基础题库与示例笔记', 'Imported 5 starter question banks & sample notes', '5教科の基礎問題集とサンプルノートを導入しました'),
+      '✓'
+     );
+     await onChanged?.();
     } catch (err) {
      btn.disabled = false;
-     btn.textContent = tx('顺手导入基础题库', 'Import Starter Pack & Demo', '基礎問題集とサンプルを導入');
+     btn.textContent = tx('导入基础题库', 'Starter Pack', '基礎問題集');
      toast(err.message || tx('导入失败，请稍后重试', 'Import failed, please retry', '導入に失敗しました'), '△');
     }
    };
-  },
- });
-}
 
-/* ==================== 2. 学习目标制定与管理面板 ==================== */
-export async function openGoalPlannerModal(app, onChanged) {
- let goals = [];
- let learnerProf = {};
- try {
-  [goals, learnerProf] = await Promise.all([
-   api.get('/api/learn/goals?active_only=false'),
-   api.get('/api/learn/profile').catch(() => ({})),
-  ]);
- } catch {}
-
- const identityBadge = [learnerProf.stage, learnerProf.grade, learnerProf.major].filter(Boolean).join(' · ');
-
- const activeGoalsCnt = (goals || []).filter((g) => g && g.active !== false).length;
-
- openModal({
-  title: '多任务学习总安排与目标管理',
-  width: 660,
-  bodyHTML: `
-   <div style="display:grid;gap:14px">
-    <div class="row-between" style="flex-wrap:wrap;gap:8px">
-     <div>
-      <b style="font-size:13.5px" id="goalModalCountTitle">当前并行学习任务 (${activeGoalsCnt})</b>
-      <div class="tiny">可同时保持多个跨学科任务进行中，系统会统筹分配你的每日学习计划</div>
-     </div>
-     <button type="button" class="btn sm kw-goal-identity-btn" id="btnSwitchEduIdentity">
-      ${identityBadge ? `背景：${esc(identityBadge)}（修改多元方向）` : '设置学段与多元方向'}
-     </button>
-    </div>
-
-    <div id="goalListBox" style="display:grid;gap:8px"></div>
-
-    <div class="divider" style="margin:2px 0"></div>
-
-    <div class="card" style="padding:14px 16px">
-     <div class="row-between" style="margin-bottom:10px">
-      <b style="font-size:14px">新增一项学习任务 / 目标</b>
-      <span class="chip accent">支持跨学科自由添加 · AI 自动拆解路径</span>
-     </div>
-     <div style="display:grid;gap:10px">
-      <div>
-       <div class="tiny" style="margin-bottom:4px">目标名称</div>
-       <input class="input" id="ngTitle" placeholder="例如：期末微积分冲刺、掌握 FreeRTOS 内核与驱动、中考物理力学专项">
-      </div>
-      <div class="kw-goal-two-col">
-       <div>
-        <div class="tiny" style="margin-bottom:4px">目标日期（可选）</div>
-        <input class="input" type="date" id="ngDate" value="${defaultTargetDate(45)}">
-       </div>
-       <div>
-        <div class="tiny" style="margin-bottom:4px">每日计划时长（分钟）</div>
-        <input class="input" type="number" id="ngMinutes" value="${learnerProf.daily_minutes || 60}" min="1" max="720" step="1">
-        <div class="field-err hidden" id="ngMinErr"></div>
-       </div>
-      </div>
-      <div>
-       <div class="tiny" style="margin-bottom:4px">补充说明、学习偏好或指定知识点（选填）</div>
-       <input class="input" id="ngExtra" placeholder="例如：先机制推导再刷题；重点突破定时器与中断管理">
-      </div>
-      <div class="tiny" id="ngStatus" style="color:var(--accent)"></div>
-      <div id="ngPostSavePrompt" class="kw-u-flex hidden" style="padding:10px 12px;border-radius:10px;border:1px solid var(--accent);background:var(--accent-soft);align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-       <span style="font-size:13px">目标已记下。要不要现在让 AI 拆成今日任务与前置节点？</span>
-       <button type="button" class="btn sm primary" id="btnNgQuickAiSplit">立即让 AI 拆解 →</button>
-      </div>
-     </div>
-    </div>
-   </div>
-  `,
-  footHTML: `
-   <button type="button" class="btn ghost" id="btnManualCreateGoal">仅保存目标</button>
-   <button type="button" class="btn primary" id="btnAiCreateGoal">AI 拆解路径并排入今日计划</button>
-  `,
-  onMount: (mRoot, close) => {
+   /* ---------- Tab 1: 制定目标与计划管理 ---------- */
    const listBox = mRoot.querySelector('#goalListBox');
-
-   mRoot.querySelector('#btnSwitchEduIdentity').onclick = () => {
-    close();
-    openOnboardingModal(app, onChanged);
-   };
 
    const renderGoals = () => {
     const activeCnt = (goals || []).filter((g) => g && g.active !== false).length;
     const cntEl = mRoot.querySelector('#goalModalCountTitle');
-    if (cntEl) cntEl.textContent = `当前并行学习任务 (${activeCnt})`;
+    if (cntEl) cntEl.textContent = tx(`当前进行中 (${activeCnt})`, `Active Goals (${activeCnt})`, `進行中の目標 (${activeCnt})`);
     if (!goals.length) {
      listBox.innerHTML = `<div class="card" style="padding:14px;text-align:center">
-      <span class="tiny">目前还没定学习目标。在下面写上你想学的课或备考方向，AI 会结合你的时间自动排好每天该学什么、该复习什么。</span>
+      <span class="tiny">${esc(tx('还没有设定学习目标，在下方新增一个，或切到「学段与时长」按学科一键排好今日计划。', 'No study goals yet — add one below or switch to Stage & Pace to auto-build today’s plan.', 'まだ学習目標がありません。下で追加するか「学段・学習時間」から自動作成できます。'))}</span>
      </div>`;
      return;
     }
@@ -1336,14 +1350,15 @@ export async function openGoalPlannerModal(app, onChanged) {
          <div>
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
            <b>${esc(g.title)}</b>
-           <span class="chip ${g.active ? 'ok' : ''}">${g.active ? '进行中' : '已暂停'}</span>
-           <span class="tiny mono">每日 ${g.daily_minutes || 60} 分钟 · 截止 ${esc(g.target_date || '长期')}</span>
+           <span class="chip ${g.active ? 'ok' : ''}">${g.active ? tx('进行中', 'Active', '進行中') : tx('已暂停', 'Paused', '一時停止')}</span>
+           <span class="tiny mono">${tx(`每日 ${g.daily_minutes || 60} 分钟 · 截止 ${esc(g.target_date || '长期')}`, `${g.daily_minutes || 60} min/day · Due ${esc(g.target_date || 'Open')}`, `1日${g.daily_minutes || 60}分 · 期限 ${esc(g.target_date || '無期限')}`)}</span>
           </div>
-          ${cList ? `<div class="tiny" style="margin-top:4px">核心节点：${esc(cList)}${(g.concepts || []).length > 6 ? ' 等' : ''}</div>` : ''}
+          ${cList ? `<div class="tiny" style="margin-top:4px">${tx('核心节点：', 'Key nodes: ', '主要ノード：')}${esc(cList)}${(g.concepts || []).length > 6 ? ' …' : ''}</div>` : ''}
          </div>
          <div style="display:flex;gap:6px;align-items:center">
-          <button type="button" class="btn sm ghost" data-toggle-g="${esc(g.id)}">${g.active ? '暂停' : '启用'}</button>
-          <button type="button" class="btn sm danger ghost" data-del-g="${esc(g.id)}">删除</button>
+          <button type="button" class="btn sm ghost" data-edit-g="${esc(g.id)}">${tx('编辑', 'Edit', '編集')}</button>
+          <button type="button" class="btn sm ghost" data-toggle-g="${esc(g.id)}">${g.active ? tx('暂停', 'Pause', '停止') : tx('启用', 'Resume', '再開')}</button>
+          <button type="button" class="btn sm danger ghost" data-del-g="${esc(g.id)}">${tx('删除', 'Delete', '削除')}</button>
          </div>
         </div>
        </div>
@@ -1351,16 +1366,92 @@ export async function openGoalPlannerModal(app, onChanged) {
      })
      .join('');
 
+    listBox.querySelectorAll('[data-edit-g]').forEach((b) => {
+     b.onclick = () => {
+      const gid = b.dataset.editG;
+      const cur = goals.find((x) => String(x.id) === String(gid));
+      if (!cur) return;
+      openModal({
+       title: tx('编辑目标与延期', 'Edit Goal & Target Date', '目標を編集・延期'),
+       width: 440,
+       backdropClass: 'is-mob-dialog-backdrop',
+       boxClass: 'is-mob-dialog',
+       bodyHTML: `
+        <div style="display:grid;gap:10px">
+         <div>
+          <div class="tiny" style="margin-bottom:4px">${esc(tx('目标名称', 'Goal Title', '目標名'))}</div>
+          <input class="input" id="editGoalTitle" value="${esc(cur.title || '')}">
+         </div>
+         <div class="grid-2" style="gap:8px">
+          <div>
+           <div class="tiny" style="margin-bottom:4px">${esc(tx('目标日期（可延期）', 'Target Date', '目標日'))}</div>
+           <input type="date" class="input" id="editGoalDate" value="${esc(cur.target_date || '')}">
+          </div>
+          <div>
+           <div class="tiny" style="margin-bottom:4px">${esc(tx('每日分钟数', 'Daily Minutes', '1日あたり（分）'))}</div>
+           <input type="number" min="5" max="480" class="input" id="editGoalMins" value="${esc(cur.daily_minutes || 60)}">
+          </div>
+         </div>
+        </div>`,
+       footHTML: `
+        <button type="button" class="btn ghost" id="btnCancelEditGoal">${esc(tx('取消', 'Cancel', 'キャンセル'))}</button>
+        <button type="button" class="btn primary" id="btnSaveEditGoal">${esc(tx('保存修改', 'Save Changes', '変更を保存'))}</button>`,
+       onMount: (eRoot, eClose) => {
+        eRoot.querySelector('#btnCancelEditGoal').onclick = eClose;
+        eRoot.querySelector('#btnSaveEditGoal').onclick = async () => {
+         const nextTitle = (eRoot.querySelector('#editGoalTitle')?.value || '').trim();
+         const nextDate = (eRoot.querySelector('#editGoalDate')?.value || '').trim() || null;
+         const minsRes = validatePositiveIntMinutes(eRoot.querySelector('#editGoalMins')?.value);
+         if (!nextTitle) {
+          toast(tx('请填写目标名称', 'Please enter a goal title', '目標名を入力してください'), '△');
+          return;
+         }
+         if (!minsRes.ok) {
+          toast(minsRes.error, '△');
+          return;
+         }
+         const patch = { title: nextTitle, target_date: nextDate, daily_minutes: minsRes.value };
+         await api.put(`/api/learn/goals/${encodeURIComponent(gid)}`, patch).catch(() => {});
+         if (isDesktopConnected()) {
+          await api.get('/api/learn/plan?regenerate=true').catch(() => {});
+         }
+         goals = await api.get('/api/learn/goals?active_only=false').catch(() =>
+          goals.map((x) => (String(x.id) === String(gid) ? { ...x, ...patch } : x))
+         );
+         eClose();
+         renderGoals();
+         cacheSet('daily_bundle', null);
+         window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'goal_edit' } }));
+         toast(tx('已更新目标与日期', 'Goal updated', '目標を更新しました'), '✓');
+         await onChanged?.();
+        };
+       },
+      });
+     };
+    });
+
     listBox.querySelectorAll('[data-toggle-g]').forEach((b) => {
      b.onclick = async () => {
       const gid = b.dataset.toggleG;
-      const cur = goals.find((x) => x.id === gid);
+      const cur = goals.find((x) => String(x.id) === String(gid));
       if (!cur) return;
-      await api.put(`/api/learn/goals/${gid}`, { active: !cur.active });
-      await api.get('/api/learn/plan?regenerate=true').catch(() => {});
-      goals = await api.get('/api/learn/goals?active_only=false');
+      try {
+       await api.put(`/api/learn/goals/${encodeURIComponent(gid)}`, { active: !cur.active });
+       if (isDesktopConnected()) {
+        await api.get('/api/learn/plan?regenerate=true').catch(() => {});
+       } else {
+        await toggleLocalGoalForSync(gid, !cur.active).catch(() => {});
+       }
+      } catch (e) {
+       if (!isDesktopConnected() || e?.isOffline) await toggleLocalGoalForSync(gid, !cur.active);
+       else throw e;
+      }
+      goals = await api.get('/api/learn/goals?active_only=false').catch(() =>
+       goals.map((x) => (String(x.id) === String(gid) ? { ...x, active: !cur.active } : x))
+      );
       renderGoals();
       cacheSet('daily_bundle', null);
+      window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'goal_toggle' } }));
       await onChanged?.();
      };
     });
@@ -1368,12 +1459,22 @@ export async function openGoalPlannerModal(app, onChanged) {
     listBox.querySelectorAll('[data-del-g]').forEach((b) => {
      b.onclick = async () => {
       const gid = b.dataset.delG;
-      await api.del(`/api/learn/goals/${gid}`);
-      await api.get('/api/learn/plan?regenerate=true').catch(() => {});
-      goals = await api.get('/api/learn/goals?active_only=false');
+      try {
+       await api.del(`/api/learn/goals/${encodeURIComponent(gid)}`);
+       if (isDesktopConnected()) {
+        await api.get('/api/learn/plan?regenerate=true').catch(() => {});
+       } else {
+        await deleteLocalGoalForSync(gid).catch(() => {});
+       }
+      } catch (e) {
+       if (!isDesktopConnected() || e?.isOffline) await deleteLocalGoalForSync(gid);
+       else throw e;
+      }
+      goals = await api.get('/api/learn/goals?active_only=false').catch(() => goals.filter((x) => String(x.id) !== String(gid)));
       renderGoals();
       cacheSet('daily_bundle', null);
-      toast('已删除目标并更新今日计划');
+      window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'goal_delete' } }));
+      toast(tx('已删除目标并更新今日计划', 'Deleted goal and updated today’s plan', '目標を削除しました'));
       await onChanged?.();
      };
     });
@@ -1381,8 +1482,6 @@ export async function openGoalPlannerModal(app, onChanged) {
 
    renderGoals();
 
-   const ngMinInp = mRoot.querySelector('#ngMinutes');
-   const ngMinErr = mRoot.querySelector('#ngMinErr');
    const checkNgMinutes = () => {
     const res = validatePositiveIntMinutes(ngMinInp?.value);
     if (ngMinErr) {
@@ -1401,31 +1500,40 @@ export async function openGoalPlannerModal(app, onChanged) {
     const aiBtn = mRoot.querySelector('#btnAiCreateGoal');
     const stEl = mRoot.querySelector('#ngStatus');
     aiBtn.disabled = true;
-    aiBtn.textContent = '正在生成学习计划预览…';
-    stEl.textContent = '先为你生成可编辑的阶段学习计划，确认无误后再写入图谱与待确认草稿箱…';
+    aiBtn.textContent = tx('正在生成学习计划预览…', 'Generating plan preview…', '計画プレビューを作成中…');
+    if (stEl) stEl.textContent = tx('先为你生成可编辑的阶段学习计划，确认无误后再写入今日队列与知识网…', 'Generating editable milestones for review before adding to Today…', '編集可能なマイルストーンを生成中…');
     try {
-     const prev = await api.post('/api/learn/goals/preview-plan', {
+     const stObj = getStageObj();
+     const allSubjs = Array.from(selectedSubjects);
+     const prev = await previewStudyPlanSmart({
       title,
       target_date,
       daily_minutes,
+      stage: stObj.label,
+      grade: pickedGrade,
+      major: allSubjs[0] || '',
+      tracks: allSubjs.slice(1),
       background,
+      tutorName: app?.tutorName || 'AI 导师',
      });
      let draftConcepts = Array.isArray(prev?.concepts) ? prev.concepts.map((c) => ({ ...c })) : [];
      openModal({
-      title: `生成前学习计划确认 · ${esc(title)}`,
-      width: 620,
+      title: `${tx('确认学习计划', 'Confirm Study Plan', '学習計画の確認')} · ${esc(title)}`,
+      width: 600,
+      backdropClass: 'is-mob-dialog-backdrop',
+      boxClass: 'is-mob-dialog',
       bodyHTML: `
        <div style="display:grid;gap:10px">
-        <div class="tiny">先审阅并调整以下阶段节点（可改名、删减、调序或补充），确认后再真正生成知识图谱与待确认复习卡草稿：</div>
+        <div class="tiny">${esc(tx('先审阅并调整以下阶段节点（可改名、删减、调序或补充），确认后再写入今日计划与知识网：', 'Review or reorder milestones below before committing to Today and your graph:', '以下のノードを確認・編集してから反映します：'))}</div>
         <div id="planPreviewList" style="display:grid;gap:7px;max-height:48vh;overflow:auto"></div>
         <div style="display:flex;gap:6px">
-         <input class="input" id="planPreviewAddName" placeholder="补充阶段节点名称（可选）…" style="flex:1">
-         <button type="button" class="btn sm" id="btnPlanPreviewAdd">+ 添加节点</button>
+         <input class="input" id="planPreviewAddName" placeholder="${esc(tx('补充阶段节点名称（可选）…', 'Add milestone name (optional)…', 'ノード名を追加（任意）…'))}" style="flex:1">
+         <button type="button" class="btn sm" id="btnPlanPreviewAdd">${esc(tx('+ 添加节点', '+ Add Node', '+ 追加'))}</button>
         </div>
        </div>`,
       footHTML: `
-       <button type="button" class="btn ghost" id="btnPlanPreviewCancel">返回修改</button>
-       <button type="button" class="btn primary" id="btnPlanPreviewConfirm">确认计划并写入图谱 →</button>
+       <button type="button" class="btn ghost" id="btnPlanPreviewCancel">${esc(tx('返回修改', 'Back', '戻る'))}</button>
+       <button type="button" class="btn primary" id="btnPlanPreviewConfirm">${esc(tx('确认计划并排入今日 →', 'Confirm & Schedule →', '確定して反映 →'))}</button>
       `,
       onMount: (pRoot, pClose) => {
        const listHost = pRoot.querySelector('#planPreviewList');
@@ -1440,7 +1548,7 @@ export async function openGoalPlannerModal(app, onChanged) {
             <button type="button" class="icon-btn sm" data-pv-dn="${i}" ${i === draftConcepts.length - 1 ? 'disabled' : ''} aria-label="下移节点" title="下移节点">↓</button>
             <button type="button" class="icon-btn sm danger" data-pv-del="${i}" aria-label="删除节点" title="删除节点">×</button>
            </div>
-           <input class="input" data-pv-sum="${i}" value="${esc(c.summary || '')}" placeholder="一句话说明（选填）" style="height:28px;font-size:12px">
+           <input class="input" data-pv-sum="${i}" value="${esc(c.summary || '')}" placeholder="${esc(tx('一句话说明（选填）', 'Short summary (optional)', '一言メモ（任意）'))}" style="height:28px;font-size:12px">
           </div>`
          )
          .join('');
@@ -1492,48 +1600,48 @@ export async function openGoalPlannerModal(app, onChanged) {
        pRoot.querySelector('#btnPlanPreviewConfirm').onclick = async (ev) => {
         const cBtn = ev.currentTarget;
         cBtn.disabled = true;
-        cBtn.textContent = '正在写入图谱…';
+        cBtn.textContent = tx('正在写入计划…', 'Scheduling…', '反映中…');
         try {
          const cleanList = draftConcepts.filter((c) => String(c.name || '').trim());
-         const res = await api.post('/api/learn/goals/ai-plan', {
+         const res = await commitStudyPlanSmart({
           title,
           target_date,
           daily_minutes,
+          stage: stObj.label,
+          grade: pickedGrade,
+          major: allSubjs[0] || '',
+          tracks: allSubjs.slice(1),
           background,
           approved_concepts: cleanList,
           draft_cards: true,
+          tutorName: app?.tutorName || 'AI 导师',
          });
          pClose();
-         mRoot.querySelector('#ngTitle').value = '';
-         mRoot.querySelector('#ngExtra').value = '';
-         postPromptEl?.classList.add('hidden');
-         const prefNote = res.applied_prefs?.length ? ` · 已映射教法：${res.applied_prefs.join('、')}` : '';
-         stEl.textContent = `已确认写入 ${res.concepts?.length || 0} 个知识节点，${res.drafts_created || 0} 张复习卡已送入待确认草稿箱${prefNote}`;
-         goals = await api.get('/api/learn/goals?active_only=false');
-         renderGoals();
+         close();
          cacheSet('daily_bundle', null);
-         toast(`学习计划已确认：${res.concepts?.length || 0} 个节点入图，${res.drafts_created || 0} 张草稿卡待审阅`, '✓');
+         const cnt = res?.concepts?.length || cleanList.length;
+         toast(tx(`学习计划已确认：${cnt} 个节点入图并排入今日队列`, `Plan confirmed: ${cnt} nodes added to Today`, `${cnt}件のノードを今日の計画に反映しました`), '✓');
          await onChanged?.();
         } catch (err) {
          toast(`写入失败：${err.message}`, '✕');
          cBtn.disabled = false;
-         cBtn.textContent = '确认计划并写入图谱 →';
+         cBtn.textContent = tx('确认计划并排入今日 →', 'Confirm & Schedule →', '確定して反映 →');
         }
        };
       },
      });
     } catch (err) {
-     stEl.textContent = `生成计划预览失败：${err.message || '请检查网络或模型配置'}`;
+     if (stEl) stEl.textContent = tx(`生成计划预览失败：${err.message || '请检查网络或模型配置'}`, `Preview failed: ${err.message || 'Check network or model'}`, `プレビュー生成失敗：${err.message || ''}`);
     } finally {
      aiBtn.disabled = false;
-     aiBtn.textContent = 'AI 拆解路径并排入今日计划';
+     aiBtn.textContent = tx('AI 拆解并排入计划', 'Build Study Plan', '学習計画を作成');
     }
    };
 
    mRoot.querySelector('#btnManualCreateGoal').onclick = async () => {
     const title = mRoot.querySelector('#ngTitle').value.trim();
     if (!title) {
-     toast('请先填写目标名称');
+     toast(tx('请先填写目标名称', 'Please enter a goal title', '目標名を入力してください'));
      return;
     }
     const mRes = checkNgMinutes();
@@ -1545,27 +1653,26 @@ export async function openGoalPlannerModal(app, onChanged) {
     const daily_minutes = mRes.value;
     const rawExtra = mRoot.querySelector('#ngExtra').value.trim();
     let res = {};
-    let savedOffline = false;
-    if (isMobileUnconfigured()) {
-     res = (await recordLocalGoalForSync({ title, target_date, daily_minutes })) || {};
-     savedOffline = true;
-    } else {
-     try {
-      res = await api.post('/api/learn/goals', {
-       title,
-       target_date,
-       daily_minutes,
-       background: rawExtra,
-      });
-     } catch (e) {
-      if (e?.isOffline) {
-       res = (await recordLocalGoalForSync({ title, target_date, daily_minutes })) || {};
-       savedOffline = true;
-      } else {
-       throw e;
-      }
+    let savedOffline = !isDesktopConnected();
+    try {
+     res = (await api.post('/api/learn/goals', {
+      title,
+      target_date,
+      daily_minutes,
+      background: rawExtra,
+     })) || {};
+     if (!isDesktopConnected()) {
+      await recordLocalGoalForSync({ title, target_date, daily_minutes }).catch(() => {});
+     }
+    } catch (e) {
+     if (!isDesktopConnected() || e?.isOffline) {
+      res = (await recordLocalGoalForSync({ title, target_date, daily_minutes })) || {};
+      savedOffline = true;
+     } else {
+      throw e;
      }
     }
+    window.dispatchEvent(new CustomEvent('kw:learning-updated', { detail: { source: 'goal_create' } }));
     lastSavedGoalDraft = { title, target_date, daily_minutes, background: rawExtra };
     mRoot.querySelector('#ngTitle').value = '';
     mRoot.querySelector('#ngExtra').value = '';
@@ -1577,11 +1684,11 @@ export async function openGoalPlannerModal(app, onChanged) {
     const skelCnt = res.skeleton_concepts?.length || 0;
     if (stEl) {
      stEl.textContent = savedOffline
-      ? '学习目标已保存在本机，下次点击同步时会自动合并到电脑并更新今日计划。'
+      ? tx('学习目标已保存在本机，随时可点下方「立即拆解」排入今日队列。', 'Goal saved locally — tap Break Down below to schedule today’s blocks.', '目標を端末に保存しました。')
       : `${prefHint}已为知识树预生成 ${skelCnt} 个骨架节点并更新今日计划。`;
     }
-    if (postPromptEl && !savedOffline) postPromptEl.classList.remove('hidden');
-    toast(savedOffline ? '目标已暂存本机，下次同步自动合并到电脑' : '目标已记下，已预生成知识树骨架', '✓');
+    if (postPromptEl) postPromptEl.classList.remove('hidden');
+    toast(savedOffline ? tx('目标已保存本机，已更新今日计划', 'Goal saved locally', '目標を保存しました') : '目标已记下，已预生成知识树骨架', '✓');
     await onChanged?.();
    };
 
@@ -1593,7 +1700,7 @@ export async function openGoalPlannerModal(app, onChanged) {
    mRoot.querySelector('#btnAiCreateGoal').onclick = async () => {
     const title = mRoot.querySelector('#ngTitle').value.trim();
     if (!title) {
-     toast('请先填写目标名称');
+     toast(tx('请先填写目标名称', 'Please enter a goal title', '目標名を入力してください'));
      return;
     }
     const mRes = checkNgMinutes();

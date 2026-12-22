@@ -257,17 +257,116 @@ class ReviewIn(BaseModel):
     rating: int
 
 
+_CARD_REF_PREFIX_RE = re.compile(r"^(?:draft|session|media|note|card|concept)\s*:\s*", re.I)
+
+
+def _resolve_card_concept_ids(card: dict[str, Any]) -> list[str]:
+    """将 FSRS 复习卡反查为关联概念 ID 列表（兼容 concept UUID、.md 笔记路径与 card/front 标题匹配）。"""
+    from ..graph import graph as g
+
+    ref_id = str(card.get("ref_id") or "").strip()
+    kind = str(card.get("kind") or "").strip().lower()
+    front = str(card.get("front") or "").strip()
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cid: str | None) -> None:
+        s = str(cid or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            found.append(s)
+
+    # 1) 直接命中 concepts.id
+    if ref_id:
+        direct = g.get_concept(ref_id)
+        if direct:
+            _add(direct["id"])
+            return found
+
+    # 2) ref_id 为 Markdown 笔记路径（经 concept_notes、concepts.note_path 与笔记 tags 反查）
+    if ref_id and (".md" in ref_id.lower() or "/" in ref_id or "\\" in ref_id):
+        norm_p = ref_id.replace("\\", "/").lstrip("/")
+        for row in db.q(
+            "SELECT DISTINCT concept_id FROM concept_notes WHERE lower(note_path)=lower(?)",
+            (norm_p,),
+        ):
+            _add(row.get("concept_id"))
+        for row in db.q(
+            "SELECT id FROM concepts WHERE lower(note_path)=lower(?)",
+            (norm_p,),
+        ):
+            _add(row.get("id"))
+        if not found:
+            nrow = db.q1("SELECT tags, title FROM notes WHERE lower(path)=lower(?)", (norm_p,))
+            if nrow:
+                for tg in (config.loads(nrow.get("tags"), []) or []):
+                    t_clean = str(tg or "").strip().lstrip("#")
+                    if t_clean:
+                        hc = g.find_concept(t_clean)
+                        if hc:
+                            _add(hc["id"])
+                if not found and nrow.get("title"):
+                    hc = g.find_concept(str(nrow["title"]))
+                    if hc:
+                        _add(hc["id"])
+        if found:
+            return found[:6]
+
+    # 3) 对 concept/card/note 类卡片，清洗 ref_id 前缀与 front 正文匹配最多 2 个核心概念
+    if kind in ("concept", "card", "note"):
+        cleaned_ref = _CARD_REF_PREFIX_RE.sub("", ref_id).strip() if ref_id else ""
+        if cleaned_ref and not (".md" in cleaned_ref.lower() or "/" in cleaned_ref):
+            hc = g.find_concept(cleaned_ref)
+            if hc:
+                _add(hc["id"])
+                return found
+        if front:
+            hc_front = g.find_concept(front)
+            if hc_front:
+                _add(hc_front["id"])
+                return found
+            front_low = front.casefold()
+            front_compact = re.sub(r"[\s_\-·/()（）\[\]【】?？:：，,。.]+", "", front_low)
+            candidates: list[tuple[int, str]] = []
+            for crow in db.q("SELECT id, name FROM concepts WHERE COALESCE(kind, 'concept') != 'idea'"):
+                cname = str(crow.get("name") or "").strip()
+                if len(cname) < 2:
+                    continue
+                c_low = cname.casefold()
+                c_compact = re.sub(r"[\s_\-·/()（）\[\]【】]+", "", c_low)
+                if (len(c_low) >= 2 and c_low in front_low) or (len(c_compact) >= 2 and c_compact in front_compact):
+                    candidates.append((len(c_compact), str(crow["id"])))
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            for _ln, cid in candidates[:2]:
+                _add(cid)
+
+    return found[:6]
+
+
 @router.post("/cards/{card_id}/review")
 def card_review(card_id: str, body: ReviewIn):
     try:
         card = fsrs.review(card_id, body.rating)
     except NotFound as e:
         raise _nf(e) from None
-    # FSRS 复习结果同步回写概念掌握度信号，统一卡片复习与知识网掌握口径
+    # FSRS 复习结果全路径反查关联概念并回写掌握度信号，统一闪卡复习与知识网掌握口径
+    linked_cids: list[str] = []
     try:
-        if card.get("kind") == "concept" and card.get("ref_id"):
-            sig = "recall_good" if int(body.rating) >= 3 else "recall_bad"
-            learner.record_signal(sig, concept_id=str(card["ref_id"]))
+        from ..graph import graph as g
+
+        linked_cids = _resolve_card_concept_ids(card)
+        rating_int = int(body.rating)
+        sig = "recall_good" if rating_int >= 3 else "recall_bad"
+        ev_type = "card_recalled" if rating_int >= 3 else "deferred"
+        ev_payload = {
+            "card_id": card_id,
+            "rating": rating_int,
+            "reps": int(card.get("reps") or 0),
+            "source": "flashcard_recall",
+        }
+        for cid in linked_cids:
+            g.record_concept_event(cid, ev_type, ev_payload)
+            learner.record_signal(sig, concept_id=cid, emit_graph_event=False)
     except Exception:  # noqa: BLE001
         log.warning("Failed to record learner signal after FSRS review for card %s", card_id, exc_info=True)
     # 立即同步今日已复习计数、review 计划块状态与顶部计划进度
@@ -275,6 +374,7 @@ def card_review(card_id: str, body: ReviewIn):
         updated_plan = daily_plan.sync_plan_after_card_review()
         card = {
             **card,
+            "linked_concept_ids": linked_cids,
             "today_reviews": int(updated_plan.get("today_reviews") or 0),
             "plan_progress": updated_plan.get("progress") or {},
             "plan": updated_plan,

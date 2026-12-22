@@ -12,12 +12,12 @@ export function renderLayeredBrandSVG({ size = 64, animated = false, interactive
     <svg viewBox="0 0 64 64" width="${s}" height="${s}" fill="none">
       <rect class="kw-be-plate" x="3.5" y="3.5" width="57" height="57" rx="16" fill="#121626" stroke="#2D3552" stroke-width="2.4" />
       <g transform="translate(32 32)" stroke="#F4F6FB" stroke-linecap="round" stroke-linejoin="round">
-        <ellipse class="kw-be-orbit kw-be-orbit-1" rx="19.2" ry="8.4" stroke-width="3.6" pathLength="100" />
-        <ellipse class="kw-be-orbit kw-be-orbit-2" rx="19.2" ry="8.4" transform="rotate(60)" stroke-width="3.6" stroke-opacity="0.92" pathLength="100" />
-        <ellipse class="kw-be-orbit kw-be-orbit-3" rx="19.2" ry="8.4" transform="rotate(120)" stroke-width="3.6" stroke-opacity="0.92" pathLength="100" />
-        <circle class="kw-be-core" r="5.8" fill="#5B6CF2" stroke="none" />
-        <circle class="kw-be-core-inner" r="2.8" fill="#F8FAFF" stroke="none" />
+        <ellipse class="kw-be-orbit kw-be-orbit-1" cx="0" cy="0" rx="19.2" ry="8.4" stroke-width="3.6" pathLength="100" />
+        <ellipse class="kw-be-orbit kw-be-orbit-2" cx="0" cy="0" rx="19.2" ry="8.4" transform="rotate(60)" stroke-width="3.6" stroke-opacity="0.92" pathLength="100" />
+        <ellipse class="kw-be-orbit kw-be-orbit-3" cx="0" cy="0" rx="19.2" ry="8.4" transform="rotate(120)" stroke-width="3.6" stroke-opacity="0.92" pathLength="100" />
       </g>
+      <circle class="kw-be-core" cx="32" cy="32" r="5.8" fill="#5B6CF2" stroke="none" />
+      <circle class="kw-be-core-inner" cx="32" cy="32" r="2.8" fill="#F8FAFF" stroke="none" />
     </svg>
   </div>`;
 }

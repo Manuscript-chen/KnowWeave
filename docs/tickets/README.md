@@ -1,18 +1,18 @@
 # 知络 KnowWeave v6.0 · 垂直切片与宽重构工单总表
 
-本目录承载知络 v6.0 公开发行版的全套可执行工单（共 **27 张主仓工单 `01`–`27`** + **1 项解耦外部中继子工程 `EXT-01`**），严格对齐 [GLOSSARY.md](../../GLOSSARY.md)、[PRODUCT.md](../../PRODUCT.md)、[DESIGN.md](../../DESIGN.md) 与 [docs/adr/0001–0008](../adr/0001-client-first-remote-envelope-and-external-relay.md)。
+本目录承载知络 v6.0 公开发行版的全套可执行工单（共 **27 张主仓工单 `01`–`27`** + **1 项解耦外部中继子工程 `EXT-01`**），严格对齐 [GLOSSARY.md](../../GLOSSARY.md)、[PRODUCT.md](../../PRODUCT.md)、[DESIGN.md](../../DESIGN.md) 与 [docs/adr/0001–0010](../adr/0001-client-first-remote-envelope-and-external-relay.md)。
 
 ## 已锁定的五项工程与治理基准
 
 1. **工单纳管（D1=A）**：单票单文件存放于 `docs/tickets/issues/<NN>-<slug>.md`，随 Git 主仓同步至 GitHub。
 2. **移动端派生资产（D2=A）**：`mobile/www/` 与 `mobile/android/app/src/main/assets/public/` 作为纯构建派生目录加入 `.gitignore`，统一由 `node mobile/scripts/sync_web.mjs` 与 `scripts/preflight.py` 生成并校验 SHA-256 一致性。
 3. **内容包分仓边界（D3=A）**：主仓 `knowweave-content-packs/` 仅保留 `<=8 MB` 基础离线种子包；全学段（幼儿园至考研竞赛及开放文献参考箱）大规模扩充包拆入独立开放内容仓库，通过目录索引与 SHA-256 校验按需拉取。
-4. **一级目的地顺序（D4=A）**：桌面侧栏与手机底部圆形功能球 7 枚花瓣统一固定为 **`今日 → 对话 → 笔记 → 知识网 → 练习 → 网课 → 设置`**。
+4. **一级目的地顺序（D4=A）**：桌面侧栏、手机统一顶栏 `≡` 侧滑主导航抽屉（[ADR-0010](../adr/0010-whole-app-visual-consistency-mobile-drawer-and-interactive-learning-profile.md) 现行默认）以及可选悬浮球 7 枚花瓣统一固定为 **`今日 → 对话 → 笔记 → 知识网 → 练习 → 网课 → 设置`**。
 5. **基线入库策略（D5=A）**：首票 `01` 完成后立即将全栈源码安全入库并标记 `v0.4.0-baseline` 推送至 `origin/main`。
 
 ## 六条工程轨道与工单索引
 
-> **当前总进度（2026-12-14 核验）**：主仓 `01`–`25` 及 `27` 全部 **`resolved`**；发版收官票 `26` 已全绿通关四层自动化预检门禁、Android Debug 构建/原生单测及 Windows 启动/装卸校验，依治理策略 A5（当前开发机无正式发布 `.jks` 签名密钥库且未连接实体 Android 真机）置为 **`ready-for-human`**，待人工完成最终 Release 签名与真机安装冒烟。
+> **当前总进度（2026-12-21 核验）**：主仓 `01`–`25` 及 `27` 全部 **`resolved`**；发版收官票 `26` 已全绿通关四层自动化预检门禁、Android Debug 构建与原生单测及 Windows 启动与装卸校验，依治理策略 A5（当前开发机无正式发布 `.jks` 签名密钥库且未连接实体 Android 真机）置为 **`ready-for-human`**，待人工完成最终 Release 签名与真机安装冒烟。后续在 2026-12-20 至 12-21 完成的 v0.4.0 独立打包/更新器及 ADR-0009/0010 升级详见 [HANDOFF.md](../../HANDOFF.md)。
 
 | 编号 | 轨道 | 类型 | 状态 | 工单文件 | Blocked by |
 |---|---|---|---|---|---|
@@ -29,9 +29,9 @@
 | `11` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [11-external-file-watch-dirty-draft-protection-and-obsidian-compat.md](./issues/11-external-file-watch-dirty-draft-protection-and-obsidian-compat.md) | `05` |
 | `12` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [12-all-stage-content-store-custom-translation-and-pack-split.md](./issues/12-all-stage-content-store-custom-translation-and-pack-split.md) | `05`, `08` |
 | `13` | 轨道 C · 学习商城网课 | 垂直切片 | `resolved` | [13-unified-seven-destinations-and-media-course-companion.md](./issues/13-unified-seven-destinations-and-media-course-companion.md) | `05`, `08` |
-| `14` | 轨道 D · 协奏对话与Harness | 垂直切片 | `resolved` | [14-stepboard-synergy-faithful-logic-dag-and-inline-code-cards.md](./issues/14-stepboard-synergy-faithful-logic-dag-and-inline-code-cards.md) | `06`, `08` |
-| `15` | 轨道 D · 协奏对话与Harness | 垂直切片 | `resolved` | [15-plan-state-tail-anchoring-and-harness-eval-expansion.md](./issues/15-plan-state-tail-anchoring-and-harness-eval-expansion.md) | `14` |
-| `16` | 轨道 D · 协奏对话与Harness | 垂直切片 | `resolved` | [16-per-session-project-mode-diff-approval-and-rollback.md](./issues/16-per-session-project-mode-diff-approval-and-rollback.md) | `15` |
+| `14` | 轨道 D · 对话与 Harness | 垂直切片 | `resolved` | [14-stepboard-synergy-faithful-logic-dag-and-inline-code-cards.md](./issues/14-stepboard-synergy-faithful-logic-dag-and-inline-code-cards.md) | `06`, `08` |
+| `15` | 轨道 D · 对话与 Harness | 垂直切片 | `resolved` | [15-plan-state-tail-anchoring-and-harness-eval-expansion.md](./issues/15-plan-state-tail-anchoring-and-harness-eval-expansion.md) | `14` |
+| `16` | 轨道 D · 对话与 Harness | 垂直切片 | `resolved` | [16-per-session-project-mode-diff-approval-and-rollback.md](./issues/16-per-session-project-mode-diff-approval-and-rollback.md) | `15` |
 | `17` | 轨道 E · 视觉分层与双语 | Expand | `resolved` | [17-dtcg-tokens-and-unified-css-layer-expand.md](./issues/17-dtcg-tokens-and-unified-css-layer-expand.md) | `01`, `13` |
 | `18` | 轨道 E · 视觉分层与双语 | Contract | `resolved` | [18-css-important-and-backdrop-blur-zero-contract.md](./issues/18-css-important-and-backdrop-blur-zero-contract.md) | `17` |
 | `19` | 轨道 E · 视觉分层与双语 | 垂直切片 | `resolved` | [19-eight-appearance-interaction-prefs-hsv-picker-and-mobile-static-bg.md](./issues/19-eight-appearance-interaction-prefs-hsv-picker-and-mobile-static-bg.md) | `02`, `18` |

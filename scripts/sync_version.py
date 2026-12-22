@@ -69,6 +69,10 @@ def _specs(ver: str, android_code: int) -> list[tuple[Path, list[tuple[str, str]
                 (r'(versionName\s+")([^"]+)(")', rf'\g<1>{ver}\g<3>'),
             ],
         ),
+        (
+            ROOT / "frontend" / "js" / "updater.js",
+            [(r"""(export\s+const\s+APP_VERSION\s*=\s*['"])([^'"]+)(['"])""", rf"\g<1>{ver}\g<3>")],
+        ),
     ]
 
 

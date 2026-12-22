@@ -346,8 +346,11 @@ def update_draft(
     ed = dict(fields or {})
     pl = dict(existing.get("payload") or {})
     prev_body = pl.get("body")
-    if isinstance(ed.get("payload"), dict):
-        pl.update(ed["payload"])
+    orig_folder = str(pl.get("folder") or "").strip()
+    orig_subject = str(pl.get("subject") or "").strip()
+    ed_payload = ed.get("payload") if isinstance(ed.get("payload"), dict) else {}
+    if ed_payload:
+        pl.update(ed_payload)
     for k in (
         "body", "folder", "subject", "style", "style_id", "style_name",
         "front", "back", "stem", "answer", "explanation", "options",
@@ -362,6 +365,25 @@ def update_draft(
     )[:120]
     if existing["kind"] == "note":
         pl["title"] = title
+        # 修改草稿目标 folder 且未显式指定新 subject（或 subject 仍等于旧值）时，同步修正 subject 及归属旧学科的概念项
+        new_folder = str(pl.get("folder") or "").strip()
+        explicit_subj = str(ed.get("subject") if "subject" in ed else ed_payload.get("subject") or "").strip()
+        if new_folder and new_folder != orig_folder and (not explicit_subj or explicit_subj == orig_subject):
+            from ..graph import subjects as _subjects
+            synced_subj = _subjects.normalize_subject(new_folder, new_folder) or new_folder
+            pl["subject"] = synced_subj
+            if isinstance(pl.get("concepts"), list):
+                synced_concepts: list[Any] = []
+                for c_item in pl["concepts"]:
+                    if isinstance(c_item, dict):
+                        c_sub = str(c_item.get("subject") or "").strip()
+                        if not c_sub or c_sub == orig_subject or c_sub == orig_folder:
+                            synced_concepts.append({**c_item, "subject": synced_subj})
+                        else:
+                            synced_concepts.append(c_item)
+                    else:
+                        synced_concepts.append(c_item)
+                pl["concepts"] = synced_concepts
         if pl.get("body") != prev_body:
             pl["raw_source_body"] = pl.get("body") or ""
             pl["body_edited_by_user"] = True

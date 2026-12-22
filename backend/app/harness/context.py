@@ -224,6 +224,94 @@ async def _seed_concepts(query: str, qvec: np.ndarray, limit: int = 4) -> list[d
     return hits[:limit]
 
 
+def _norm_dedupe_core(text: str) -> str:
+    """标准化单行记忆/画像事实用于跨块去重（剥离标签、三元组壳与标点，保留核心语义）。"""
+    s = str(text or "").strip()
+    s = re.sub(r"^\s*[-*+]\s*", "", s)
+    s = re.sub(r"^\[\d{4}-\d{2}-\d{2}\]\s*", "", s)
+    s = re.sub(r"^\((.+)\)\s*\[[^\]]+\]\s*$", r"\1", s)
+    s = re.sub(r"^(?:用户\s*(?:目标|卡住|掌握|擅长|偏好|背景|关注|事实|学习)\s+|易卡点：|已掌握：|熟悉方向：|个人偏好：|#目标\s+|#强项\s+|#弱项\s+)", "", s)
+    s = re.sub(r"\*\*[^*]{1,20}\*\*[：:]\s*", "", s)
+    return re.sub(r"[\s，。、；;：:！？!?\-—_·()（）\[\]「」\"'“”*`]+", "", s).casefold()
+
+
+def _dedupe_memory_block(block_text: str, covered_blocks: list[str]) -> str:
+    """剔除已在 <learner> 或手改 MEMORY.md（<user_memory_archive>）中出现的重复记忆行，减少冗余 Token 且保留非重叠学情事实。"""
+    if not block_text or not any(b and b.strip() for b in covered_blocks):
+        return block_text
+    covered_cores: list[str] = []
+    for cb in covered_blocks:
+        if not cb or not cb.strip():
+            continue
+        for ln in cb.splitlines():
+            core = _norm_dedupe_core(ln)
+            if len(core) >= 4:
+                covered_cores.append(core)
+    if not covered_cores:
+        return block_text
+
+    out_lines: list[str] = []
+    pending_header: str | None = None
+    for raw_ln in block_text.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if (s.startswith("[") and s.endswith("]")) or s.startswith("### "):
+            pending_header = raw_ln
+            continue
+        if s.startswith("- "):
+            core = _norm_dedupe_core(s)
+            if len(core) >= 4 and any(core == c or core in c or c in core for c in covered_cores):
+                continue
+        if pending_header is not None:
+            out_lines.append(pending_header)
+            pending_header = None
+        out_lines.append(raw_ln)
+    return "\n".join(out_lines).strip()
+
+
+def _filter_user_archive_for_mode(
+    archive_md: str,
+    *,
+    mode: str | None = None,
+    visual_level: int | None = None,
+) -> str:
+    """只读注入侧过滤：不改动磁盘上的 MEMORY.md，仅在拼装进模型上下文时裁掉与当前 L1 模式或关图解档位直接矛盾的习惯/基调行。"""
+    if not archive_md or not archive_md.strip():
+        return archive_md
+    m = str(mode or "").strip().lower()
+    visuals_off = visual_level is not None and int(visual_level) == 0
+    if not m and not visuals_off:
+        return archive_md
+    try:
+        from ..learn import learner as _lr
+        tutor_re = _lr._TUTOR_SPOIL_RE
+        vis_re = _lr._VISUAL_DEMAND_RE
+        div_read_re = _lr._DIVERGENT_READING_RE
+    except Exception:  # noqa: BLE001
+        return archive_md
+
+    out: list[str] = []
+    for raw_ln in archive_md.splitlines():
+        s = raw_ln.strip()
+        if s.startswith(("- ", "* ", "+ ")):
+            if visuals_off and vis_re.search(s):
+                continue
+            if m in ("tutor", "feynman", "quiz") and (
+                re.search(r"\*\*(?:沟通基调|Default tone)\*\*[：:]", s, re.I)
+                or (re.search(r"\*\*(?:理解方式)\*\*[：:]", s) and "直接讲授" in s)
+            ):
+                continue
+            if m == "tutor" and tutor_re.search(s):
+                continue
+            if m == "feynman" and re.search(r"\*\*(?:通用习惯|[^*]{1,16}习惯|General habit|[^*]{1,24} habit)\*\*[：:]", s, re.I):
+                continue
+            if m == "reading" and div_read_re.search(s):
+                continue
+        out.append(raw_ln)
+    return "\n".join(out).strip()
+
+
 def _compute_learner_delta(frozen_txt: str, live_txt: str) -> str:
     """比较会话内实时画像与首轮冻结快照，仅在节奏/目标/习惯发生实质变化时返回极短增量行。"""
     if not live_txt or live_txt.strip() == (frozen_txt or "").strip():
@@ -267,39 +355,31 @@ def _build_prereq_recency_cue(
     if lang_code == "en":
         if has_graph_context:
             return (
-                "<prereq_check>Learning-path link (omit on chitchat, plan edits, or habit updates): Check the graph/mastery above. "
-                "If this topic relies on 1–2 foundational prerequisites NOT yet mastered (>=75%), append ONE 3-line ```prereq block "
-                "at the very end: {\"missing\":\"Immediate Prereq\",\"prereqs\":[\"Unmastered Prereq\"],\"current_topic\":\"Current Topic\","
-                "\"reason\":\"short reason\",\"estimated_min\":6,\"prompt\":\"short starter\"} (never include mastered >=75% concepts).</prereq_check>"
+                "<prereq_check>Learning-path cue (skip on chitchat/plan/habit turns): Check mastery above; "
+                "if this topic relies on 1–2 atomic prerequisites still <75%, append ONE 3-line ```prereq card at the end per the system spec (exclude >=75% concepts).</prereq_check>"
             )
         return (
-            "<prereq_check>Learning-path link (omit on chitchat, plan edits, or habit updates): No mastered concepts matched yet. "
-            "If this concept, theorem, or mechanism builds on 1–2 foundational prerequisites, you MUST append ONE 3-line ```prereq block "
-            "at the very end: {\"missing\":\"Immediate Prereq\",\"prereqs\":[\"Foundation\",\"Immediate Prereq\"],\"current_topic\":\"Current Topic\","
-            "\"reason\":\"short reason\",\"estimated_min\":6,\"prompt\":\"short starter\"} (keep concept names concise).</prereq_check>"
+            "<prereq_check>Learning-path cue (skip on chitchat/plan/habit turns): No mastered concepts matched yet; "
+            "if this concept/theorem relies on 1–2 foundational atomic prerequisites, append ONE 3-line ```prereq card at the end per the system spec.</prereq_check>"
         )
     if lang_code == "ja":
         if has_graph_context:
             return (
-                "<prereq_check>学習パス連携（雑談・予定/習慣変更時は不要）：上記の習得度を確認し、本トピックが未習得（<75%）の前提1〜2件に依存する場合、"
-                "回答末尾に3行の ```prereq ブロックを必ず1つ添えてください：{\"missing\":\"直接前提\",\"prereqs\":[\"未習得前提\"],\"current_topic\":\"本テーマ\","
-                "\"reason\":\"簡潔な理由\",\"estimated_min\":6,\"prompt\":\"復習開始プロンプト\"}（習得済みは除外）。</prereq_check>"
+                "<prereq_check>学習パス連携（雑談・予定/習慣変更時は不要）：上の習得度を確認し、未習得（<75%）の前提1〜2件に依存する場合、"
+                "末尾にシステム仕様どおりの3行 ```prereq カードを1つ添える（習得済みは除外）。</prereq_check>"
             )
         return (
-            "<prereq_check>学習パス連携（雑談・予定/習慣変更時は不要）：一致する習得済み概念はまだありません。前提基礎に依存する発展概念・定理・仕組みであれば、"
-            "回答末尾に3行の ```prereq ブロックを必ず1つ添えてください：{\"missing\":\"直接前提\",\"prereqs\":[\"基礎前提1\",\"直接前提2\"],\"current_topic\":\"本テーマ\","
-            "\"reason\":\"簡潔な理由\",\"estimated_min\":6,\"prompt\":\"復習開始プロンプト\"}。</prereq_check>"
+            "<prereq_check>学習パス連携（雑談・予定/習慣変更時は不要）：一致する習得済み概念はまだないため、前提基礎に依存する発展概念であれば、"
+            "末尾にシステム仕様どおりの3行 ```prereq カードを1つ添える。</prereq_check>"
         )
     if has_graph_context:
         return (
-            "<prereq_check>学习路径联动（非闲聊/非调计划/非改习惯时）：对照上方图谱与掌握度，若本轮概念依赖 1–2 个尚未掌握（<75%）的关键前置，"
-            "正常答完后务必在回答最末尾附 1 个三行 ```prereq 块：{\"missing\":\"直接前置\",\"prereqs\":[\"未掌握前置\"],\"current_topic\":\"本轮概念\","
-            "\"reason\":\"简短理由\",\"estimated_min\":6,\"prompt\":\"巩固前置的开场问句\"}（已掌握≥75%的绝不放入 prereqs，全已掌握则省略）。</prereq_check>"
+            "<prereq_check>学习路径联动（非闲聊/计划/习惯轮）：对照上方掌握度，若本轮概念依赖 1–2 个未掌握（<75%）的具体原子前置，"
+            "正常答完后按系统规范在最末尾附 1 个三行 ```prereq 卡（已掌握 ≥75% 绝不列入，全已掌握则省略）。</prereq_check>"
         )
     return (
-        "<prereq_check>学习路径联动（非闲聊/非调计划/非改习惯时）：当前问题尚未命中学习者已掌握概念。若本轮讲解的概念、定理或机制依赖 1–2 个更基础的前置概念，"
-        "正常答完后务必在回答最末尾附 1 个三行 ```prereq 块：{\"missing\":\"直接前置\",\"prereqs\":[\"基础前置1\",\"直接前置2\"],\"current_topic\":\"本轮概念\","
-        "\"reason\":\"简短理由\",\"estimated_min\":6,\"prompt\":\"巩固前置的开场问句\"}（概念名保持 2–12 字干净术语）。</prereq_check>"
+        "<prereq_check>学习路径联动（非闲聊/计划/习惯轮）：当前未命中已掌握概念；若本轮概念或定理依赖 1–2 个基础原子前置，"
+        "正常答完后按系统规范在最末尾附 1 个三行 ```prereq 卡（概念名用 2–12 字具体术语）。</prereq_check>"
     )
 
 
@@ -359,6 +439,7 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     except Exception:
         _priv_folders_key = ("_private",)
     strict_mode = ((session.get("settings") or {}).get("strictness") or hs.get("strictness")) == "strict"
+    cur_visual = int(sess_cfg.get("visual_level", hs.get("visual_level", 1)))
     deep_reading = bool(mode == "reading" or sess_cfg.get("deep_reading") or hs.get("deep_reading"))
     enable_ai_filter = bool(deep_reading or hs.get("ai_filter", False))
     enable_ai_compress = bool(deep_reading or hs.get("ai_compress", False))
@@ -378,6 +459,7 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             log.debug("Failed reading user MEMORY.md in context.build", exc_info=True)
     cache_scope = (
         mode,
+        cur_visual,
         tuple(sorted(kb_ids)),
         use_all_kb,
         mem_sid,
@@ -701,8 +783,19 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
                 cand_topic = re.sub(r"^(?:学习|补短板|巩固|复习|跨科)\s*[·：:]\s*", "", str(session.get("topic") or session.get("title") or "")).strip()
                 if cand_topic and not re.match(r"^(?:新对话|学习会话|导师会话|费曼会话|出题会话|精读会话|AI\s*对话|对话|临时无痕对话)$", cand_topic, re.I):
                     resolved_subject = _clean_graph_subject_name(cand_topic) or cand_topic[:24]
-            learner_txt = learner.teaching_instruction(resolved_subject, task_kind="teach", mode=mode, lang=lang_code)
-            applied_habits = learner.select_active_habits(resolved_subject, mode=mode, task_kind="teach")
+            learner_txt = learner.teaching_instruction(
+                resolved_subject,
+                task_kind="teach",
+                mode=mode,
+                lang=lang_code,
+                visual_level=cur_visual,
+            )
+            applied_habits = learner.select_active_habits(
+                resolved_subject,
+                mode=mode,
+                task_kind="teach",
+                visual_level=cur_visual,
+            )
             protected.append({"title": f"学习者画像（{resolved_subject or '通用'} · {mode}）", "kind": "learner"})
         except Exception:  # noqa: BLE001
             log.debug("Failed building learner instruction/habits in context", exc_info=True)
@@ -832,7 +925,8 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
                 frozen_learner_txt = truncate_tokens(learner_txt, slots["learner"]) if learner_txt else ""
                 max_fp_chars = int(hs.get("frozen_memory_chars", 1800) or 1800)
                 try:
-                    frozen_mem_txt, frozen_id_list = strat.frozen_snapshot(max_chars=max_fp_chars)
+                    raw_frozen_mem, frozen_id_list = strat.frozen_snapshot(max_chars=max_fp_chars)
+                    frozen_mem_txt = _dedupe_memory_block(raw_frozen_mem, [frozen_learner_txt, user_memory_md])
                 except Exception:  # noqa: BLE001
                     frozen_mem_txt, frozen_id_list = "", []
                 frozen_ids = {str(x) for x in frozen_id_list if x}
@@ -924,10 +1018,10 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             ev_lines.append(f"[{n}] {role_tag} {c['title']}：{clean_txt}")
             used_ev += t
     # 分层前缀 + Hermes 会话级冻结快照：
-    # 1) 冻结的学习者画像（<learner>）与核心记忆块（<frozen_memory>）归入静态系统前缀，整会话字节 100% 不变、吃满 KV 缓存；
+    # 1) 冻结的学习者画像（<learner>）与核心记忆块（<study_memory>）归入静态系统前缀，整会话字节 100% 不变、吃满 KV 缓存；
     # 2) 会话内画像变化（<learner_delta>）与本轮新增/话题相关动态上下文留作尾部增量块，同主题追问时自动做增量瘦身。
     learner_static = f"<learner>\n{truncate_tokens(frozen_learner_txt, slots['learner'])}\n</learner>" if frozen_learner_txt else ""
-    frozen_memory_static = f"<frozen_memory>\n{frozen_mem_txt}\n</frozen_memory>" if frozen_mem_txt else ""
+    frozen_memory_static = f"<study_memory>\n{frozen_mem_txt}\n</study_memory>" if frozen_mem_txt else ""
     mounted_kbs_static = frozen_mounted_kbs_block
 
     # 结构化短状态注入（仅含状态与缺失条件，绝不塞全文）
@@ -948,15 +1042,18 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         full_parts.append(f"<learner_delta>\n{truncate_tokens(learner_delta, 120)}\n</learner_delta>")
     user_md_block = ""
     if user_memory_md:
-        if lang_code == "en":
-            umd_hdr = "Highest-priority learner-maintained study memory archive (MEMORY.md; takes precedence over auto-captured memories):"
-        elif lang_code == "ja":
-            umd_hdr = "最優先・学習者自身が編集した学習記憶アーカイブ（MEMORY.md・自動抽出記憶より優先）："
-        else:
-            umd_hdr = "最高优先级：学习者亲手维护的学习记忆档案（MEMORY.md，若与自动捕获记忆冲突请以本档案为准）："
-        user_md_block = f"<user_memory_archive>\n{umd_hdr}\n{user_memory_md}\n</user_memory_archive>"
-        full_parts.append(user_md_block)
-    mem_block = f"<memory>\n{truncate_tokens(mem_txt, slots['memory'])}\n</memory>" if mem_txt else ""
+        eff_user_md = _filter_user_archive_for_mode(user_memory_md, mode=mode, visual_level=cur_visual)
+        if eff_user_md:
+            if lang_code == "en":
+                umd_hdr = "Learner-maintained study memory archive (MEMORY.md; highest priority for personal facts/background, while active L1 mode rules and safety guardrails always take precedence over tone):"
+            elif lang_code == "ja":
+                umd_hdr = "学習者自身が編集した学習記憶アーカイブ（MEMORY.md・個人背景と事実は最優先。ただし進行手順は L1 モードと安全制約が優先されます）："
+            else:
+                umd_hdr = "学习者亲手维护的学习记忆档案（MEMORY.md；个人背景与长期事实以本档案为最高优先级，但语气偏好不覆盖当前 L1 教学模式与安全边界）："
+            user_md_block = f"<user_memory_archive>\n{umd_hdr}\n{eff_user_md}\n</user_memory_archive>"
+            full_parts.append(user_md_block)
+    deduped_mem_txt = _dedupe_memory_block(mem_txt, [frozen_learner_txt, frozen_mem_txt, user_memory_md]) if mem_txt else ""
+    mem_block = f"<memory>\n{truncate_tokens(deduped_mem_txt, slots['memory'])}\n</memory>" if deduped_mem_txt else ""
     if mem_block:
         full_parts.append(mem_block)
     cs_block = ("<concept_state>\n" + "\n".join(concept_state_lines) + "\n</concept_state>") if concept_state_lines else ""
@@ -1082,9 +1179,25 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
             else:
                 delta_applied = True
         if src_block:
-            if src_refs and src_refs == prev_deliv.get("source_refs") and compact_src_block and count_tokens(compact_src_block) < count_tokens(src_block):
+            prev_seen_refs = set(prev_deliv.get("seen_source_refs") or prev_deliv.get("source_refs") or [])
+            if src_refs and prev_seen_refs and all(r in prev_seen_refs for r in src_refs) and compact_src_block and count_tokens(compact_src_block) < count_tokens(src_block):
                 delta_parts.append(compact_src_block)
                 delta_applied = True
+            elif src_refs and prev_seen_refs and any(r in prev_seen_refs for r in src_refs):
+                mixed_lines = [
+                    (
+                        f"[{s['n']}] {s['title']}（前轮已提供，如需原文细节请调 read_note/search_kb）"
+                        if str(s["ref"]) in prev_seen_refs
+                        else ev_lines[idx]
+                    )
+                    for idx, s in enumerate(sources)
+                ]
+                mixed_src_block = "<sources>\n" + "\n".join(mixed_lines) + "\n</sources>"
+                if count_tokens(mixed_src_block) < count_tokens(src_block):
+                    delta_parts.append(mixed_src_block)
+                    delta_applied = True
+                else:
+                    delta_parts.append(src_block)
             else:
                 delta_parts.append(src_block)
         if more_block and not delta_applied:
@@ -1118,6 +1231,12 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
     delta_saved_tokens = max(0, full_dyn_tokens - eff_dyn_tokens) if delta_applied else 0
     cache_slim_saved = max(0, full_dyn_tokens - count_tokens(slim_dynamic_cache))
 
+    prev_seen_for_persist = (
+        list(prev_deliv.get("seen_source_refs") or prev_deliv.get("source_refs") or [])
+        if (prev_deliv and prev_deliv.get("compacted_upto") == cur_compacted)
+        else []
+    )
+    merged_seen_refs = list(dict.fromkeys([*prev_seen_for_persist, *src_refs]))[-48:]
     deliv_sigs_persist = {
         "user_md_sig": user_md_sig,
         "mem_sig": mem_sig,
@@ -1129,6 +1248,7 @@ async def build(session: dict, query: str, *, mode: str, hs: dict, model_window:
         "seed_sig": seed_sig,
         "prereq_cue_emitted": bool(prereq_emitted_this_turn or (prev_deliv and prev_deliv.get("prereq_cue_emitted") and prev_deliv.get("compacted_upto") == cur_compacted)),
         "source_refs": src_refs,
+        "seen_source_refs": merged_seen_refs,
         "compacted_upto": cur_compacted,
     }
     _DELIVERED[sid] = {

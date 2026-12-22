@@ -25,6 +25,24 @@ from typing import Any
 
 import httpx
 
+try:
+    from ui_probes import (
+        probe_chevron_flip,
+        probe_collapsed_sidebar_tooltip,
+        probe_multiline_composer,
+        probe_tab_click_stability,
+        run_ui_audit,
+    )
+except ImportError:  # pragma: no cover - fallback when imported as package
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from ui_probes import (
+        probe_chevron_flip,
+        probe_collapsed_sidebar_tooltip,
+        probe_multiline_composer,
+        probe_tab_click_stability,
+        run_ui_audit,
+    )
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 if hasattr(sys.stderr, "reconfigure"):
@@ -510,6 +528,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
     http_errors: list[dict[str, Any]] = []
     step_logs: list[dict[str, Any]] = []
     saved_artifacts: list[str] = []
+    ui_audit_findings: list[dict[str, Any]] = []
     allow_http_current = False
 
     with sync_playwright() as pw:
@@ -565,6 +584,10 @@ def cmd_drive(args: argparse.Namespace) -> int:
                     loc = _resolve_locator(page, step)
                     loc.wait_for(state="visible", timeout=step_timeout)
                     loc.click(force=bool(step.get("force", False)), timeout=step_timeout)
+                elif action == "hover":
+                    loc = _resolve_locator(page, step)
+                    loc.wait_for(state="visible", timeout=step_timeout)
+                    loc.hover(timeout=step_timeout)
                 elif action == "fill":
                     loc = _resolve_locator(page, step)
                     loc.wait_for(state="visible", timeout=step_timeout)
@@ -732,11 +755,58 @@ def cmd_drive(args: argparse.Namespace) -> int:
                         if str(step["contains"]) not in txt:
                             raise AssertionError(f"Vault file {rel_path} missing {step['contains']!r}")
                     note = str(target)
+                elif action == "ui_audit":
+                    res = run_ui_audit(
+                        page,
+                        view=str(step.get("view") or args.feature or ""),
+                        checks=step.get("checks"),
+                    )
+                    findings = res.get("findings") or []
+                    ui_audit_findings.extend(findings)
+                    fail_on = str(step.get("fail_on", "error")).lower()
+                    note = f"errors={res['error_count']} warns={res['warn_count']}"
+                    if fail_on == "warn" and (res["error_count"] > 0 or res["warn_count"] > 0):
+                        raise AssertionError(f"ui_audit found {res['error_count']} errors / {res['warn_count']} warns: {findings[:4]}")
+                    if fail_on == "error" and res["error_count"] > 0:
+                        errs_only = [f for f in findings if f.get("severity") == "error"]
+                        raise AssertionError(f"ui_audit found {res['error_count']} errors: {errs_only[:4]}")
+                elif action == "check_tab_jump":
+                    bar_sel = str(step["selector"])
+                    j_findings = probe_tab_click_stability(
+                        page,
+                        bar_sel,
+                        view=str(step.get("view") or args.feature or ""),
+                        max_shift_px=float(step.get("max_shift_px", 1.5)),
+                    )
+                    ui_audit_findings.extend(j_findings)
+                    note = f"findings={len(j_findings)}"
+                    if j_findings and str(step.get("fail_on", "error")).lower() != "none":
+                        raise AssertionError(f"check_tab_jump failed: {j_findings}")
+                elif action == "check_multiline":
+                    m_findings = probe_multiline_composer(page, view=str(step.get("view") or "chat"))
+                    ui_audit_findings.extend(m_findings)
+                    note = f"findings={len(m_findings)}"
+                    if m_findings and str(step.get("fail_on", "error")).lower() != "none":
+                        raise AssertionError(f"check_multiline failed: {m_findings}")
+                elif action == "check_chevron":
+                    c_findings = probe_chevron_flip(page, str(step["selector"]), view=str(step.get("view") or args.feature or ""))
+                    ui_audit_findings.extend(c_findings)
+                    note = f"findings={len(c_findings)}"
+                    if c_findings and str(step.get("fail_on", "error")).lower() != "none":
+                        raise AssertionError(f"check_chevron failed: {c_findings}")
                 else:
                     raise ValueError(f"Unknown step action: {action}")
 
                 ms = int((time.perf_counter() - t0) * 1000)
                 step_logs.append({"index": idx, "label": label, "action": action, "ok": True, "ms": ms, "note": note})
+            if ok and getattr(args, "auto_ui_audit", False):
+                auto_res = run_ui_audit(page, view=args.feature or "end-of-drive")
+                auto_findings = auto_res.get("findings") or []
+                ui_audit_findings.extend(auto_findings)
+                if auto_res["error_count"] > 0:
+                    ok = False
+                    errs_only = [f for f in auto_findings if f.get("severity") == "error"]
+                    failure_detail = f"auto_ui_audit failed ({auto_res['error_count']} errors): {errs_only[:4]}"
         except Exception as exc:
             ok = False
             failure_detail = f"Step {len(step_logs) + 1} failed: {type(exc).__name__}: {exc}"
@@ -780,6 +850,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
         "console_errors": console_errors,
         "page_errors": page_errors,
         "http_errors": http_errors,
+        "ui_audit_findings": ui_audit_findings,
         "artifacts": saved_artifacts,
         "error": failure_detail,
         "recorded_at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -870,6 +941,295 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 0 if out["ok"] else 1
 
 
+def _open_mobile_destination(page: Any, dest: str) -> None:
+    """Open KnowWeave Scheme 2 unified mobile drawer (≡) and navigate to `dest`."""
+    active_menu_sel = (
+        "#view-chat.active #homeDailyLayer.active .kw-mob-menu-btn, "
+        "#view-chat.active #homeChatLayer.active .kw-mob-menu-btn, "
+        "#view-notes.active .kw-mob-menu-btn, "
+        "#view-graph.active .kw-mob-menu-btn, "
+        "#view-learn.active .kw-mob-menu-btn, "
+        "#view-store.active .kw-mob-menu-btn, "
+        "#view-media.active .kw-mob-menu-btn, "
+        "#view-studio.active .kw-mob-menu-btn"
+    )
+    menu_btn = page.locator(active_menu_sel).locator("visible=true").first
+    if menu_btn.count():
+        menu_btn.click(timeout=6000)
+        page.wait_for_selector("#sidebar.mob-open", state="visible", timeout=6000)
+    else:
+        page.evaluate(
+            """() => {
+              const sb = document.getElementById('sidebar');
+              if (sb && sb.classList.contains('mob-open')) return;
+              const b = Array.from(document.querySelectorAll('button')).find(x => {
+                const r = x.getBoundingClientRect();
+                return r.left >= 0 && r.left < 60 && r.top >= 0 && r.top < 70 && r.width >= 28 && x.offsetParent !== null;
+              });
+              if (b) b.click();
+            }"""
+        )
+        page.wait_for_timeout(320)
+    nav_btn = page.locator(f'#sidebar.mob-open #mainNav button[data-view="{dest}"]').first
+    nav_btn.wait_for(state="visible", timeout=6000)
+    nav_btn.click()
+    page.wait_for_timeout(460)
+
+
+def cmd_ui_patrol(args: argparse.Namespace) -> int:
+    """Human-simulating perceptual UI patrol across desktop (1440x900) and/or mobile (390x844)."""
+    from playwright.sync_api import sync_playwright
+
+    st = _load_state(args.run_id)
+    base_url = st["base_url"]
+    artifacts_dir = pathlib.Path(st["artifacts_dir"]) / "ui-patrol"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    vp_arg = str(args.viewport or "both").strip().lower()
+    if vp_arg == "both":
+        targets = [("desktop", 1440, 900, False), ("mobile", 390, 844, True)]
+    elif vp_arg == "desktop":
+        targets = [("desktop", 1440, 900, False)]
+    elif vp_arg == "mobile":
+        targets = [("mobile", 390, 844, True)]
+    else:
+        w, h = _parse_viewport(vp_arg)
+        targets = [(vp_arg, w, h, w <= 860)]
+
+    all_findings: list[dict[str, Any]] = []
+    runtime_errors: list[str] = []
+    screenshots: list[dict[str, str]] = []
+    stops_visited: list[str] = []
+
+    with sync_playwright() as pw:
+        browser, browser_channel = _launch_browser(pw)
+        try:
+            for tag, vw, vh, is_mob in targets:
+                ctx = browser.new_context(
+                    viewport={"width": vw, "height": vh},
+                    locale=args.lang,
+                    is_mobile=is_mob,
+                    has_touch=is_mob,
+                )
+                ctx.set_default_timeout(10000)
+                page = ctx.new_page()
+                page.on("console", lambda m, t=tag: runtime_errors.append(f"{t}:console:{m.text}") if m.type == "error" else None)
+                page.on("pageerror", lambda e, t=tag: runtime_errors.append(f"{t}:pageerror:{e}"))
+                page.on("response", lambda r, t=tag: runtime_errors.append(f"{t}:http:{r.status}:{r.url}") if r.status >= 400 else None)
+
+                def _snap_and_audit(stop_id: str, *, checks: list[str] | None = None) -> None:
+                    stops_visited.append(f"{tag}:{stop_id}")
+                    res = run_ui_audit(page, view=stop_id, checks=checks)
+                    all_findings.extend(res.get("findings") or [])
+                    if not args.no_screenshots:
+                        p_out = artifacts_dir / f"{tag}_{stop_id}.png"
+                        page.screenshot(path=str(p_out))
+                        screenshots.append({"stop": f"{tag}:{stop_id}", "path": str(p_out)})
+
+                def _goto_dest(dest: str) -> None:
+                    if not is_mob:
+                        if page.evaluate('() => Boolean(document.getElementById("view-studio")?.classList.contains("is-modal-overlay"))'):
+                            page.keyboard.press("Escape")
+                            page.wait_for_timeout(160)
+                        page.click(f'#mainNav button[data-view="{dest}"]')
+                        page.wait_for_timeout(460)
+                    else:
+                        _open_mobile_destination(page, dest)
+
+                # Boot & dismiss onboarding if clean
+                page.goto(f"{base_url}/?lang={args.lang}", wait_until="networkidle")
+                page.locator("#shell").wait_for(state="visible", timeout=12000)
+                page.wait_for_timeout(500)
+                if page.locator("#btnObSkip").is_visible():
+                    page.click("#btnObSkip")
+                    page.wait_for_timeout(300)
+
+                # 1. Daily Home + collapsed rail (desktop)
+                _snap_and_audit("01_daily")
+                if not is_mob:
+                    all_findings.extend(probe_collapsed_sidebar_tooltip(page, view="01_daily"))
+
+                # 2. Chat Workbench: multiline blank-row, '+' menu, KB popover, topbar '⋯' overlap, model chevron
+                _goto_dest("chat")
+                all_findings.extend(probe_multiline_composer(page, view="02_chat"))
+                plus_btn = page.locator("[data-composer-plus='0']").first
+                plus_labels: list[str] = []
+                if plus_btn.count() and plus_btn.is_visible():
+                    plus_btn.click()
+                    page.wait_for_timeout(240)
+                    plus_labels = page.evaluate(
+                        """() => Array.from(document.querySelectorAll('.popover .pop-item')).map(x => (x.innerText || '').split('\\n')[0].trim()).filter(Boolean)"""
+                    )
+                    _snap_and_audit("02_chat_plus")
+                    # Open KB popover from '+' menu
+                    kb_item = page.locator(".popover .pop-item", has_text="参考资料库").first
+                    if kb_item.count() and kb_item.is_visible():
+                        kb_item.click()
+                        page.wait_for_timeout(300)
+                        _snap_and_audit("02_chat_kb")
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(160)
+                else:
+                    _snap_and_audit("02_chat")
+
+                # Check topbar '⋯' menu vs '+' menu duplication
+                top_more = page.locator("#btnChatTopMore").first
+                if top_more.count() and top_more.is_visible():
+                    top_more.click()
+                    page.wait_for_timeout(220)
+                    more_labels = page.evaluate(
+                        """() => Array.from(document.querySelectorAll('.popover .pop-item')).map(x => (x.innerText || '').split('\\n')[0].trim()).filter(Boolean)"""
+                    )
+                    overlap = sorted(set(plus_labels) & set(more_labels))
+                    if overlap:
+                        all_findings.append(
+                            {
+                                "code": "U5_MENU_SIBLING_OVERLAP",
+                                "category": "U5",
+                                "severity": "error",
+                                "view": "02_chat",
+                                "viewport": f"{vw}x{vh}",
+                                "selector": "#btnChatTopMore vs [data-composer-plus='0']",
+                                "summary": f"对话顶栏「⋯」菜单与底部「+」菜单存在重复项：{overlap}",
+                                "evidence": {"overlap": overlap, "plus": plus_labels, "more": more_labels},
+                            }
+                        )
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(160)
+
+                if not is_mob:
+                    all_findings.extend(probe_chevron_flip(page, ".composer-model-subtle", view="02_chat"))
+
+                # 3. Knowledge Graph
+                _goto_dest("graph")
+                page.wait_for_timeout(350)
+                _snap_and_audit("03_graph")
+
+                # 4. Practice & Content Store (with click-jump CLS probe)
+                _goto_dest("learn")
+                _snap_and_audit("04_practice")
+                all_findings.extend(probe_tab_click_stability(page, "#learnTabSeg", view="04_practice"))
+                store_tab = page.locator("#learnTabSeg button:has-text('资料商城'), #btnLearnOpenStore").first
+                if store_tab.count() and store_tab.is_visible():
+                    store_tab.click()
+                    page.wait_for_timeout(600)
+                    _snap_and_audit("05_store")
+                    all_findings.extend(probe_tab_click_stability(page, "#storeCatSeg", view="05_store"))
+
+                # 5. Notes Vault (expand compact #Tag panel)
+                _goto_dest("notes")
+                page.evaluate(
+                    """() => {
+                      const el = Array.from(document.querySelectorAll('#view-notes button, #view-notes summary, #view-notes div'))
+                        .find(x => (x.textContent || '').includes('个标签') && x.getBoundingClientRect().height < 60);
+                      if (el) el.click();
+                    }"""
+                )
+                page.wait_for_timeout(280)
+                _snap_and_audit("06_notes")
+
+                # 6. Media Companion + Import Modal (checks raw <select> inside modal too!)
+                _goto_dest("media")
+                _snap_and_audit("07_media")
+                imp_btn = page.locator("#btnMediaImportModal").first
+                if imp_btn.count() and imp_btn.is_visible():
+                    imp_btn.click()
+                    page.wait_for_timeout(260)
+                    _snap_and_audit("07_media_modal")
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(180)
+
+                # 7. Settings Studio (Desktop subtabs + live BG + Models + Sync + Privacy + Custom / Mobile index + subpages)
+                _goto_dest("studio")
+                if not is_mob:
+                    bg_sub = page.locator("#studioSubTabsHost [data-st-subtab='set_bg']").first
+                    if bg_sub.count() and bg_sub.is_visible():
+                        bg_sub.click()
+                        page.wait_for_timeout(420)
+                    _snap_and_audit("08_studio_bg")
+
+                    priv_nav = page.locator("#studioNavBar [data-st-grp-id='g_privacy'], #studioSubTabsHost [data-st-subtab='set_privacy']").first
+                    if priv_nav.count() and priv_nav.is_visible():
+                        priv_nav.click()
+                        page.wait_for_timeout(380)
+                    _snap_and_audit("08_studio_privacy")
+
+                    for tab_kw, stop_name in (("模型", "08_studio_models"), ("同步", "08_studio_sync"), ("自定义", "08_studio_custom")):
+                        nav_tab = page.locator("#studioNavBar .studio-tab", has_text=tab_kw).first
+                        if nav_tab.count() and nav_tab.is_visible():
+                            nav_tab.click()
+                            page.wait_for_timeout(420)
+                            _snap_and_audit(stop_name)
+                    page.keyboard.press("Escape")
+                else:
+                    _snap_and_audit("08_studio_index")
+                    for row_kw, stop_name in (
+                        ("背景纹理与动效", "08_studio_bg"),
+                        ("模型", "08_studio_models"),
+                        ("同步", "08_studio_sync"),
+                        ("隐私", "08_studio_privacy"),
+                    ):
+                        row = page.locator("#view-studio button, #view-studio [role='button']", has_text=row_kw).first
+                        if row.count():
+                            try:
+                                row.scroll_into_view_if_needed()
+                                page.wait_for_timeout(120)
+                                if row.is_visible():
+                                    row.click()
+                                    page.wait_for_timeout(480)
+                                    _snap_and_audit(stop_name)
+                                    page.evaluate(
+                                        """() => {
+                                          const b = Array.from(document.querySelectorAll('#view-studio button')).find(x => {
+                                            const r = x.getBoundingClientRect();
+                                            return r.left < 80 && r.top < 80 && r.width > 0;
+                                          });
+                                          if (b) b.click();
+                                        }"""
+                                    )
+                                    page.wait_for_timeout(320)
+                            except Exception:
+                                pass
+
+                ctx.close()
+        finally:
+            browser.close()
+
+    errors = [f for f in all_findings if f.get("severity") == "error"]
+    warns = [f for f in all_findings if f.get("severity") == "warn"]
+    by_category: dict[str, int] = {}
+    for f in all_findings:
+        cat = str(f.get("category") or "OTHER")
+        by_category[cat] = by_category.get(cat, 0) + 1
+
+    ok = len(errors) == 0 and len(runtime_errors) == 0
+    if args.fail_on_warn and len(warns) > 0:
+        ok = False
+
+    report = {
+        "ok": ok,
+        "run_id": st["run_id"],
+        "base_url": base_url,
+        "viewport_mode": vp_arg,
+        "browser_channel": browser_channel,
+        "stops_visited": stops_visited,
+        "error_count": len(errors),
+        "warn_count": len(warns),
+        "runtime_error_count": len(runtime_errors),
+        "by_category": by_category,
+        "errors": errors,
+        "warnings": warns,
+        "runtime_errors": runtime_errors,
+        "screenshots": screenshots,
+        "recorded_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    report_path = artifacts_dir / "ui-patrol-report.json"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    report["report_path"] = str(report_path)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
+
+
 def cmd_list(_args: argparse.Namespace) -> int:
     tmp = pathlib.Path(tempfile.gettempdir())
     items: list[dict[str, Any]] = []
@@ -929,7 +1289,16 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--save-storage", default="", help="Optional path to save Playwright storage state JSON")
     pr.add_argument("--allow-console-errors", action="store_true")
     pr.add_argument("--allow-http-errors", action="store_true")
+    pr.add_argument("--auto-ui-audit", action="store_true", help="Run perceptual UI audit (U1-U12) automatically at end of drive")
     pr.set_defaults(func=cmd_drive)
+
+    pu = sub.add_parser("ui-patrol", help="Run full human-simulating perceptual UI patrol (U1-U12) across desktop and/or mobile")
+    pu.add_argument("--run-id", required=True)
+    pu.add_argument("--viewport", default="both", help="both (default), desktop, mobile, or WxH")
+    pu.add_argument("--lang", default="zh-CN", help="Browser locale (zh-CN or en)")
+    pu.add_argument("--no-screenshots", action="store_true", help="Skip saving per-stop PNGs")
+    pu.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on warnings as well as errors")
+    pu.set_defaults(func=cmd_ui_patrol)
 
     pa = sub.add_parser("api", help="Send a direct HTTP request against the isolated instance")
     pa.add_argument("--run-id", required=True)

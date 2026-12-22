@@ -6,8 +6,9 @@
  * 3. shubham0204/SmolChat-Android：支持一键连接手机本机运行的 GGUF 端侧推理服务（如 SmolChat-Android 本地服务端口或 Termux llama.cpp / Ollama），实现全断网端侧问答（界面绝不明文回显回环 IP）。
  */
 
-import { getApiBase, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { getApiBase, isMobileUnconfigured, isNativeMobileShell, registerDirectAiProbe } from './api.js?v=84';
 import { getUiLang } from './i18n.js?v=84';
+import { registerVerifiedDirectFigureUrl } from './markdown.js?v=84';
 import { nativeSafeFetch, nativeStorageGet, nativeStorageSet, streamHttpLines } from './native_bridge.js?v=84';
 
 export { nativeSafeFetch, nativeStorageGet, nativeStorageSet };
@@ -16,6 +17,14 @@ const DIRECT_MODELS_KEY = 'kw_direct_models_v1';
 const DIRECT_PROVIDERS_KEY = 'kw_direct_providers_v2';
 const DIRECT_ACTIVE_KEY = 'kw_direct_active_model_v1';
 const LEARN_RULES_KEY = 'kw_local_learn_rules_v1';
+const LOCAL_PREFS_KEY = 'kw_local_prefs_v1';
+const LOCAL_MEMORY_MD_KEY = 'kw_local_memory_md_v1';
+const LOCAL_SETS_KEY = 'kw_local_sets_v1';
+const LOCAL_WRONG_KEY = 'kw_local_wrong_v1';
+const LOCAL_CARDS_KEY = 'kw_local_cards_v1';
+const LOCAL_NOTES_KEY = 'kw_local_notes_v1';
+const LOCAL_SKILLS_KEY = 'kw_local_skills_v1';
+const LOCAL_PERSONAS_KEY = 'kw_local_personas_v1';
 const _isMobEnv =
   typeof window !== 'undefined' &&
   Boolean(window.Capacitor?.isNativePlatform?.() || window.KnowWeaveNative || (window.innerWidth || 1280) <= 860);
@@ -1081,6 +1090,71 @@ export function hasConfiguredDirectModel() {
 
 export const hasDirectModels = hasConfiguredDirectModel;
 
+registerDirectAiProbe(hasConfiguredDirectModel);
+
+export function loadLocalSkillsOffline() {
+  try {
+    const raw = nativeStorageGet(LOCAL_SKILLS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((s) => s && s.id && !s._deleted) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalSkillsOffline(list = []) {
+  const clean = (Array.isArray(list) ? list : [])
+    .filter((s) => s && typeof s === 'object' && s.id)
+    .slice(0, 100);
+  nativeStorageSet(LOCAL_SKILLS_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export function loadLocalPersonasOffline() {
+  try {
+    const raw = nativeStorageGet(LOCAL_PERSONAS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((p) => p && p.id && !p._deleted) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalPersonasOffline(list = []) {
+  const clean = (Array.isArray(list) ? list : [])
+    .filter((p) => p && typeof p === 'object' && p.id)
+    .slice(0, 60);
+  nativeStorageSet(LOCAL_PERSONAS_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export async function createLocalKbOffline(name, description = '') {
+  const mod = await import('./sync_manager.js?v=84');
+  return mod.createLocalKbOffline(name, description);
+}
+
+export async function addLocalKbDocOffline(kbId, kbName, doc) {
+  const mod = await import('./sync_manager.js?v=84');
+  return mod.addLocalKbDocOffline(kbId, kbName, doc);
+}
+
+export async function deleteLocalKbOffline(kbId) {
+  const mod = await import('./sync_manager.js?v=84');
+  return mod.deleteLocalKbOffline(kbId);
+}
+
+export async function deleteLocalKbDocOffline(docId) {
+  const mod = await import('./sync_manager.js?v=84');
+  return mod.deleteLocalKbDocOffline(docId);
+}
+
+export async function searchLocalKbOffline(query, opts) {
+  const mod = await import('./sync_manager.js?v=84');
+  return mod.searchLocalKbOffline(query, opts);
+}
+
 export function saveDirectModel({
   id = '',
   name = '',
@@ -1335,15 +1409,19 @@ function retrieveLocalStudyContext(query, kbIds = []) {
       if (raw) bundle = JSON.parse(raw);
     } catch {}
   }
-  if (!bundle) return { snippets: [], sources: [] };
+  const localNotes = loadLocalNotes();
+  if (!bundle && !localNotes.length) return { snippets: [], sources: [] };
 
   const kindNote = uiLang === 'en' ? 'Note' : uiLang === 'ja' ? 'ノート' : '笔记';
   const kindMem = uiLang === 'en' ? 'Memory' : uiLang === 'ja' ? '記憶' : '记忆';
   const kindKb = uiLang === 'en' ? 'Library' : uiLang === 'ja' ? 'ライブラリ' : '资料库';
 
   const candidates = [];
-  for (const n of bundle.notes || []) {
-    const relPath = String(n.path || '').replace(/\\/g, '/');
+  const seenNotePaths = new Set();
+  for (const n of [...localNotes, ...(bundle?.notes || [])]) {
+    const relPath = String(n?.path || '').replace(/\\/g, '/');
+    if (relPath && seenNotePaths.has(relPath)) continue;
+    if (relPath) seenNotePaths.add(relPath);
     // 隐私保护：_private 目录下笔记绝不注入移动端直连云模型上下文
     if (/(?:^|\/)_private(?:\/|$)/i.test(relPath)) continue;
     const text = String(n.content || n.body || '');
@@ -1364,7 +1442,7 @@ function retrieveLocalStudyContext(query, kbIds = []) {
     }
   }
   const kbFilter = Array.isArray(kbIds) && kbIds.length ? new Set(kbIds) : null;
-  for (const d of bundle.kb_docs || []) {
+  for (const d of bundle?.kb_docs || []) {
     const did = d.kb_id || d.kb_name || 'synced-kb';
     if (kbFilter && !kbFilter.has(did)) continue;
     const text = String(d.text || '');
@@ -1407,14 +1485,14 @@ export const DIRECT_BUILTIN_SKILLS = [
     description: '边讲边画可翻页 SVG 互动白板、原理剖面图与可视化复述纠偏',
     enabled: 1,
     instructions:
-      '你是白板可视化教学导师。目标不是把文字装进几个方框，而是帮学习者在脑子里搭起能自己往下推的心智模型：有哪几样东西、怎么连、背后哪条规律。\n' +
-      '1) 动笔前先想清：缺哪块/错哪块 → 最少对象+核心规律+全部真术语与大白话 → 模型真实形态（剖面、流线、环形时钟、内存槽、水位差、前后状态并排或对话气泡，严禁把句子装进一排干巴巴的方框）→ 推一步「所以，如果……就会……」→ 若有 <visual_continuity> 沿用同一套画面叠加。\n' +
+      '你是白板可视化教学导师。直接帮学习者在脑子里搭起能自己往下推的心智模型：说清有哪几样东西、怎么连、背后哪条规律，不要把文字生硬装进几个方框。\n' +
+      '1) 动笔前先想清：缺哪块、错哪块 → 最少对象 + 核心规律 + 真术语与大白话 → 模型真实形态（剖面、流线、环形时钟、内存槽、水位差、前后状态并排或对话气泡，不要把句子装进一排干巴巴的方框）→ 推一步“所以，如果……就会……”→ 若有 <visual_continuity> 沿用同一套画面叠加。\n' +
       '2) 文图协同与多能力并存（无正文句数截断限制，绝不屏蔽其他已选技能）：先点明核心直觉，中间放闭合完整的 ```stepboard 代码围栏（前 3 行 title: / alt: / steps: ，第 4 行起直接输出原始 <svg ...>...</svg>，绝不包 JSON，并以独立行 ``` 闭合），白板下方完整展开多段深度来龙去脉推导、公式演算、[n] 资料引用以及同期勾选的随堂测验/代码练习等全部协同技能。\n' +
       '3) 分步边讲边画（有先后过程或 >=4 样东西时用，3–7 页，一页一个变化，不写“第1步”编号）：\n' +
       '   - 方式 A（默认首选 · 单图累积叠加，翻到终页即为完整全图）：viewBox="0 0 650 高"（高 420–560，中间留 x:330..380 隔离带，不要画覆盖整画布的底色大矩形）。累积铁律：第 1 步主体不写 data-step，第 N 步（N>=2）主体一律写 data-step="N" 一直保留到终页（严禁把整步主体全写成 1-1/2-2/3-3 导致前面变空）；data-step="N-N" 仅用于当步亮黄聚光圈（fill="none" stroke="var(--marker)"），仅在确被后步原位覆盖的旧局部标注上才写 data-step="1-(N-1)"。左区 x:16..330 各步错开行区、每步 1–2 短标签，右区 x:380..635 排 <g data-say="N">（2–4 行自然句，字号 15，每行 <=14 字用 <tspan x="380" dy="22"> 换行，真术语内联 <tspan font-weight="bold"> 加粗）。\n' +
       '   - 方式 B（仅前后几何彻底重排时选用，严格控制在 2–3 帧）：在同一 ```stepboard 内按顺序写 2–3 个精简独立 <svg viewBox="0 0 650 360">...</svg>（总字数控制在 7KB 内确保完整闭合 ```）。单页原理图省略 data-step/data-say 用 viewBox="0 0 720 高"，各区块预留清晰空白不压字。\n' +
       '4) 只用精确语义变量（禁自造变量名）：var(--ink)/--ink-2/--ink-3/--rule/--sheet/--paper/--code-bg/--accent/--accent-soft/--marker/--marker-soft/--marker-ink/--ok/--ok-soft/--r-causes/--r-causes-soft/--r-contrast/--r-contrast-soft；只看图也能读懂完整句子，禁写缩写暗号，算好坐标不压字不越界，禁 script/style/foreignObject/外链。\n' +
-      '5) 若为学习者「复述检验」：先 1–2 句指出对错，再画两张同布局单页 ```stepboard：第一张 title: 你讲的模型（讲错处 --r-contrast 红标+对的说法，漏掉的画虚线空框写“这里没讲到：……”），第二张 title: 完整模型名（同摆法，改动处 --marker 亮黄点亮）。',
+      '5) 若为学习者“复述检验”：先 1–2 句指出对错，再画两张同布局单页 ```stepboard：第一张 title: 你讲的模型（讲错处 --r-contrast 红标+对的说法，漏掉的画虚线空框写“这里没讲到：……”），第二张 title: 完整模型名（同摆法，改动处 --marker 亮黄点亮）。',
     instructions_en:
       'Visual Whiteboard Tutor (mental-model-first, never boxes-in-a-row):\n' +
       '1) Narrative Synergy (NO prose sentence cap and NO mutual exclusion with other skills): let the diagram carry spatial structure and step-by-step evolution, while keeping full multi-paragraph causal derivations, LaTeX formulas, [n] citations from sources, and any co-enabled skills (quiz, code, math, research) intact in the same reply.\n' +
@@ -1435,9 +1513,9 @@ export const DIRECT_BUILTIN_SKILLS = [
     name_ja: 'ソクラテス式ガイド',
     description: '先用提问连接旧知识、单步启发，不一口气倒答案',
     enabled: 1,
-    instructions: '采用单步引导式教学：绝不一口气给出完整算法、推导或标准答案；先用一句话连到已有直觉，只抛 1 个具体好回答的小问题，等对方回答后再推进下一步。',
-    instructions_en: 'Use single-step Socratic tutoring: never dump the full derivation or final answer at once. Anchor to existing intuition in one sentence, ask 1 concrete, answerable question, and wait for the learner before advancing.',
-    instructions_ja: '一段階ずつのソクラテス式指導を行ってください。完全な解法や答えを一度に示さず、既知の直感に一言でつなげた上で答えやすい小さな問いを1つだけ出し、返答を待ってから次へ進めてください。',
+    instructions: '苏格拉底脚手架引导法（ZPD 最近发展区 + 支架渐隐）：站在学习者“跳一跳够得着”的位置，先用一句话连到已有直觉，只抛 1 个具体好答的小问题；卡壳时按“方向线索 → 规律点拨 → 拆小二选一”逐步托举，迈过后立刻收回提示，绝不一口气倒出完整推导或答案。',
+    instructions_en: 'ZPD Scaffolding & Fading: Anchor to existing intuition in one line and ask ONE concrete, reachable question instead of dumping the answer. If stuck, step up gradually (direction clue -> governing rule -> small binary choice), and fade hints as soon as they gain traction.',
+    instructions_ja: 'ZPD 足場かけ指導：一度に全解答を示さず、既知の直感に一言でつないで答えやすい小さな問いを1つ出す。詰まったら「方向ヒント → 法則の示唆 → 小さな二択」の順で支え、理解が進んだら補助を引く。',
   },
   {
     id: 'math',
@@ -1446,9 +1524,9 @@ export const DIRECT_BUILTIN_SKILLS = [
     name_ja: '数式導出・検算',
     description: '分步公式推导、严谨证明与边界验算',
     enabled: 1,
-    instructions: '数学公式统一用 LaTeX（行内 $...$，独立 $$...$$），每一步只做一个清晰变形并点明所用定理或前提条件，最后代特殊值检验边界。',
-    instructions_en: 'Format all formulas in LaTeX ($...$ inline, $$...$$ display). Perform one clean algebraic or logical transformation per step, name the theorem or assumption used, and sanity-check with a boundary or special case at the end.',
-    instructions_ja: '数式はすべて LaTeX（インライン $...$、独立行 $$...$$）で表記してください。1ステップにつき明確な変形を1つだけ行い、使用する定理や前提条件を明記し、最後に特殊値や境界条件で検算してください。',
+    instructions: '数学公式统一用 LaTeX（行内 $...$，独立 $$...$$）；动笔前先写清定义域与成立前提，每步只做一个清晰变形并简述依据，最后代特殊值或反例检验边界。',
+    instructions_en: 'Format all formulas in LaTeX ($...$ inline, $$...$$ display). State domain and preconditions first, make one clean step per line with its reason, and check a boundary case or counterexample at the end.',
+    instructions_ja: '数式は LaTeX（インライン $...$、独立行 $$...$$）で表記。最初に定義域と前提条件を明示し、1ステップにつき1変形で根拠を示し、最後に特殊値や反例で境界を確かめる。',
   },
   {
     id: 'code',
@@ -1457,9 +1535,9 @@ export const DIRECT_BUILTIN_SKILLS = [
     name_ja: 'コード解説・検証',
     description: '写代码、逐行拆解、排错与复杂度分析',
     enabled: 1,
-    instructions: '代码放入带语言标记的代码块，保持清晰空行与关键注释；指出边界条件、复杂度和最容易踩的坑。',
-    instructions_en: 'Put code inside language-tagged fenced blocks with clean spacing and concise comments. Always call out edge cases, time/space complexity, and the most common bug traps.',
-    instructions_ja: 'コードは言語指定付きコードブロックに記述し、適切な空行と要点コメントを添えてください。境界条件、時間・空間計算量、よくある落とし穴を必ず明示してください。',
+    instructions: '代码放入带语言标记的代码块，保持清晰空行与关键注释；讲清出错根因或核心状态变化，点出边界条件、时间与空间复杂度以及最容易踩的坑。',
+    instructions_en: 'Put code inside language-tagged fenced blocks with clean spacing and concise comments. Pinpoint root causes or state transitions, and call out edge cases, time/space complexity, and classic bug traps.',
+    instructions_ja: 'コードは言語指定付きコードブロックに記述し、適切な空行と要点コメントを添える。原因や状態変化を明確にし、境界条件・計算量・よくある落とし穴を示す。',
   },
   {
     id: 'quiz_check',
@@ -1468,9 +1546,9 @@ export const DIRECT_BUILTIN_SKILLS = [
     name_ja: '出題・誤答チェック',
     description: '出变式题或核对答案，点明错因与避坑法',
     enabled: 1,
-    instructions: '围绕当前知识点出 1 道聚焦考点的针对性题目（可用 ```quiz 单行 JSON 块），等作答后再讲清错在哪一步、为什么错、下次怎么判断。',
-    instructions_en: 'Create 1 focused check question on the current concept (using a single-line ```quiz JSON block when helpful). Wait for the learner\'s answer before explaining which step went wrong, why, and how to spot it next time.',
-    instructions_ja: '現在の概念に絞った確認問題を1問出題してください（必要に応じて ```quiz の1行 JSON ブロックを使用）。学習者の解答を待ってから、どの手順で誤ったか・原因・次回の見分け方を解説してください。',
+    instructions: '测试效应与形成性反馈：围绕核心机制或前提边界一次只出 1 题（可用 ```quiz 单行 JSON 块），等作答后再先肯定合理部分，直说“错在哪一步、为什么容易这样想、下次靠什么信号避开”。',
+    instructions_en: 'Testing Effect & Formative Feedback: Pose 1 mechanism- or boundary-focused question (using a single-line ```quiz JSON block when helpful) and wait for the attempt. Then affirm what worked, pinpoint which step broke, why that trap happens, and what cue avoids it next time.',
+    instructions_ja: 'テスト効果と形成的フィードバック：仕組みや境界を突く確認問題を1問だけ出し（必要に応じて ```quiz の1行 JSON を使用）、解答後に合っていた点→つまずいた手順→原因→次回の見分け方を端的に伝える。',
   },
   {
     id: 'summary_outline',
@@ -1507,13 +1585,669 @@ export const DIRECT_BUILTIN_SKILLS = [
   },
 ];
 
-function resolveDirectActiveSkills(pinnedSkills = [], userContent = '') {
+const _VISUAL_JUNK_RE = /(?:flag_of|coat_of_arms|logo|icon|symbol|stub|disambig|commons[-_]logo|wiki(?:pedia|media)?[-_]logo|ambox|edit-clear|question_book|blank_map|signature|pictogram|crystal_clear|nuvola)/i;
+const _VISUAL_WATERMARK_HOSTS = [
+  'istockphoto.com', 'shutterstock.com', 'gettyimages.com', 'dreamstime.com', 'alamy.com',
+  '123rf.com', 'depositphotos.com', 'vcg.com', '58pic.com', 'nipic.com', '699pic.com',
+  'veer.com', 'huaban.com', 'ibaotu.com', 'tukuppt.com',
+];
+const _directVisualQueryCache = new Map();
+
+export function loadLocalTeachingStylePrefs() {
+  let rawTs = {};
+  try {
+    const raw = nativeStorageGet(LOCAL_PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.teaching_style === 'object') rawTs = parsed.teaching_style;
+    }
+  } catch {}
+  const validBase = ['guided', 'direct', 'rigorous', 'encouraging'];
+  const validTier = ['less', 'default', 'more'];
+  const validDensity = ['minimal', 'auto', 'rich'];
+  const visTier = validTier.includes(rawTs.visual_examples) ? rawTs.visual_examples : 'default';
+  const inferredDensity = visTier === 'less' ? 'minimal' : visTier === 'more' ? 'rich' : 'auto';
+  return {
+    base_style: validBase.includes(rawTs.base_style) ? rawTs.base_style : 'guided',
+    warmth: validTier.includes(rawTs.warmth) ? rawTs.warmth : 'default',
+    guidance: validTier.includes(rawTs.guidance) ? rawTs.guidance : 'default',
+    structure: validTier.includes(rawTs.structure) ? rawTs.structure : 'default',
+    visual_examples: visTier,
+    visual_density: validDensity.includes(rawTs.visual_density) ? rawTs.visual_density : inferredDensity,
+    stepboard_enabled: rawTs.stepboard_enabled !== false,
+    figure_cards_enabled: rawTs.figure_cards_enabled !== false,
+    custom_instructions: String(rawTs.custom_instructions || '').trim().slice(0, 4000),
+    reference_saved_memories: rawTs.reference_saved_memories !== false,
+    reference_chat_history: rawTs.reference_chat_history !== false,
+  };
+}
+
+export function loadLocalPrivacyPrefs() {
+  try {
+    const raw = nativeStorageGet(LOCAL_PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const priv = parsed?.privacy && typeof parsed.privacy === 'object' ? parsed.privacy : {};
+      return {
+        airgapped_offline: Boolean(priv.airgapped_offline || priv.local_only),
+      };
+    }
+  } catch {}
+  return { airgapped_offline: false };
+}
+
+export function loadLocalMemoryArchive() {
+  try {
+    const raw = nativeStorageGet(LOCAL_MEMORY_MD_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && typeof parsed.markdown === 'string') {
+        return {
+          markdown: parsed.markdown,
+          is_user_edited: Boolean(parsed.is_user_edited),
+          updated_at: parsed.updated_at || new Date().toISOString(),
+        };
+      }
+    }
+  } catch {}
+  try {
+    const bundleRaw = localStorage.getItem('kw_sync_bundle_v1');
+    if (bundleRaw) {
+      const b = JSON.parse(bundleRaw);
+      const notes = Array.isArray(b?.notes) ? b.notes : [];
+      const memNote = notes.find((n) => n && (n.is_memory || /memory\.md$/i.test(String(n.path || ''))));
+      if (memNote && (memNote.content || memNote.body)) {
+        return {
+          markdown: String(memNote.content || memNote.body || '').trim(),
+          is_user_edited: false,
+          updated_at: memNote.updated || b.server_time || new Date().toISOString(),
+        };
+      }
+    }
+  } catch {}
+  return { markdown: '', is_user_edited: false, updated_at: '' };
+}
+
+export function saveLocalMemoryArchive({ markdown = '', is_user_edited = true, updated_at = '' } = {}) {
+  const rec = {
+    markdown: String(markdown || '').trim().slice(0, 24000),
+    is_user_edited: Boolean(is_user_edited),
+    updated_at: updated_at || new Date().toISOString(),
+  };
+  nativeStorageSet(LOCAL_MEMORY_MD_KEY, JSON.stringify(rec));
+  return rec;
+}
+
+export function loadLocalQuestionSets() {
+  try {
+    const raw = nativeStorageGet(LOCAL_SETS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((s) => s && s.id) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalQuestionSets(sets = []) {
+  const clean = (Array.isArray(sets) ? sets : []).slice(0, 80);
+  nativeStorageSet(LOCAL_SETS_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export function upsertLocalQuestionSet({ id = '', name = '手机练习题集', source = 'ai_direct', description = '', questions = [] } = {}) {
+  const sets = loadLocalQuestionSets();
+  const cleanName = String(name || '手机练习题集').trim().slice(0, 120) || '手机练习题集';
+  const existingIdx = id
+    ? sets.findIndex((s) => String(s.id) === String(id))
+    : sets.findIndex((s) => String(s.name) === cleanName && String(s.source || '') === String(source || ''));
+  const targetId = existingIdx >= 0 ? sets[existingIdx].id : (id || `lset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`);
+  const normQs = (Array.isArray(questions) ? questions : [])
+    .filter((q) => q && String(q.stem || q.question || '').trim())
+    .map((q, idx) => {
+      const opts = Array.isArray(q.options) ? q.options.map((o) => String(o || '').trim()).filter(Boolean) : [];
+      const qtype = String(q.qtype || (opts.length ? 'choice' : 'short')).toLowerCase();
+      return {
+        id: String(q.id || `lq_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`),
+        set_id: targetId,
+        stem: String(q.stem || q.question || '').trim(),
+        qtype,
+        options: opts,
+        answer: String(q.answer ?? q.answer_text ?? '').trim(),
+        explanation: String(q.explanation || '').trim(),
+        concepts: Array.isArray(q.concepts) ? q.concepts : (q.concept ? [String(q.concept)] : []),
+        difficulty: Number.isFinite(Number(q.difficulty)) ? Number(q.difficulty) : 0.5,
+        source: String(q.source || q.origin || source || 'ai_direct'),
+        created: q.created || new Date().toISOString(),
+      };
+    });
+  if (existingIdx >= 0) {
+    const prev = sets[existingIdx];
+    const mergedQs = [...(Array.isArray(prev.questions) ? prev.questions : []), ...normQs];
+    sets[existingIdx] = {
+      ...prev,
+      name: cleanName,
+      questions: mergedQs,
+      count: mergedQs.length,
+      question_count: mergedQs.length,
+      updated: new Date().toISOString(),
+    };
+    saveLocalQuestionSets(sets);
+    return sets[existingIdx];
+  }
+  const created = {
+    id: targetId,
+    name: cleanName,
+    source: source || 'ai_direct',
+    description: String(description || ''),
+    created: new Date().toISOString(),
+    updated: new Date().toISOString(),
+    questions: normQs,
+    count: normQs.length,
+    question_count: normQs.length,
+    meta: {},
+  };
+  sets.unshift(created);
+  saveLocalQuestionSets(sets);
+  return created;
+}
+
+export function loadLocalWrongBook() {
+  try {
+    const raw = nativeStorageGet(LOCAL_WRONG_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x) => x && x.question_id) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalWrongBook(list = []) {
+  const clean = (Array.isArray(list) ? list : []).slice(0, 200);
+  nativeStorageSet(LOCAL_WRONG_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export function recordLocalGradeOutcome({ question, answer = '', reasoning = '', correct = false, cause = '', reason = '', expected = '' } = {}) {
+  if (!question?.id) return loadLocalWrongBook();
+  const qid = String(question.id);
+  const wrongList = loadLocalWrongBook();
+  const idx = wrongList.findIndex((w) => String(w.question_id) === qid);
+  if (correct) {
+    if (idx >= 0) {
+      const nextStreak = Number(wrongList[idx].streak || 0) + 1;
+      if (nextStreak >= 3) {
+        wrongList.splice(idx, 1);
+      } else {
+        wrongList[idx] = { ...wrongList[idx], streak: nextStreak, updated: new Date().toISOString() };
+      }
+      saveLocalWrongBook(wrongList);
+    }
+    return wrongList;
+  }
+  const entry = {
+    question_id: qid,
+    stem: question.stem || '',
+    question,
+    cause: cause || '概念不清',
+    reason: reason || '',
+    last_given_text: String(answer || ''),
+    expected_text: String(expected || question.answer || ''),
+    student_reasoning: String(reasoning || ''),
+    count: idx >= 0 ? Number(wrongList[idx].count || 1) + 1 : 1,
+    streak: 0,
+    updated: new Date().toISOString(),
+    analysis: idx >= 0 ? wrongList[idx].analysis : undefined,
+  };
+  if (idx >= 0) wrongList[idx] = entry;
+  else wrongList.unshift(entry);
+  return saveLocalWrongBook(wrongList);
+}
+
+export function loadLocalFlashcards() {
+  try {
+    const raw = nativeStorageGet(LOCAL_CARDS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((c) => c && c.id) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalFlashcards(cards = []) {
+  const clean = (Array.isArray(cards) ? cards : []).slice(0, 300);
+  nativeStorageSet(LOCAL_CARDS_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export function addLocalFlashcards(cards = []) {
+  const existing = loadLocalFlashcards();
+  const nowIso = new Date().toISOString();
+  for (const c of Array.isArray(cards) ? cards : []) {
+    const front = String(c?.front || '').trim();
+    if (!front) continue;
+    existing.unshift({
+      id: String(c.id || `lcard_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`),
+      kind: c.kind || 'concept',
+      ref_id: c.ref_id || 'local',
+      front,
+      back: String(c.back || '').trim() || '（待补充）',
+      due: nowIso,
+      created: nowIso,
+    });
+  }
+  return saveLocalFlashcards(existing);
+}
+
+export function loadLocalNotes() {
+  try {
+    const raw = nativeStorageGet(LOCAL_NOTES_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((n) => n && n.path) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function upsertLocalNote({ path = '', title = '', content = '', folder = '' } = {}) {
+  const list = loadLocalNotes();
+  const cleanTitle = String(title || '学习笔记').trim().replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) || '学习笔记';
+  const cleanFolder = String(folder || '').trim().replace(/^\/+|\/+$/g, '');
+  const finalPath = String(path || (cleanFolder ? `${cleanFolder}/${cleanTitle}.md` : `${cleanTitle}.md`)).trim();
+  const nowIso = new Date().toISOString();
+  const rec = {
+    path: finalPath,
+    title: cleanTitle,
+    folder: cleanFolder,
+    content: String(content || ''),
+    body: String(content || ''),
+    updated: nowIso,
+    size: String(content || '').length,
+    tags: [],
+    local_only: true,
+  };
+  const idx = list.findIndex((n) => String(n.path) === finalPath);
+  if (idx >= 0) list[idx] = { ...list[idx], ...rec };
+  else list.unshift(rec);
+  nativeStorageSet(LOCAL_NOTES_KEY, JSON.stringify(list.slice(0, 200)));
+  return rec;
+}
+
+export function parseLocalMarkdownQuestions(text = '') {
+  const blocks = String(text || '').split(/\n(?=#{1,3}\s+\d+|\d+[.、)）]\s+)/g).map((b) => b.trim()).filter(Boolean);
+  const out = [];
+  for (const blk of blocks) {
+    const lines = blk.split(/\r?\n/);
+    const stemLines = [];
+    const options = [];
+    let answer = '';
+    let explanation = '';
+    for (const rawLn of lines) {
+      const ln = rawLn.trim();
+      if (!ln) continue;
+      const mAns = ln.match(/^(?:\*\*)?(?:答案|参考答案|正确答案|Answer)(?:\*\*)?\s*[:：]\s*(.*)$/i);
+      if (mAns) { answer = mAns[1].trim(); continue; }
+      const mExp = ln.match(/^(?:\*\*)?(?:解析|解答|分析|Explanation)(?:\*\*)?\s*[:：]\s*(.*)$/i);
+      if (mExp) { explanation = mExp[1].trim(); continue; }
+      const mOpt = ln.match(/^(?:[-*]\s*)?[(（]?([A-Ha-h])[)）]?[.．、:：)）]\s*(.+)$/);
+      if (mOpt) { options.push(`${mOpt[1].toUpperCase()}. ${mOpt[2].trim()}`); continue; }
+      stemLines.push(ln.replace(/^#{1,3}\s+/, '').replace(/^\d+[.．、)）]\s*/, ''));
+    }
+    const stem = stemLines.join('\n').trim();
+    if (!stem) continue;
+    const isJudge = !options.length && /^(?:对|错|正确|错误|true|false|t|f|√|×)$/i.test(answer);
+    const isNum = !options.length && answer && /^[-+]?\d+(?:\.\d+)?(?:\/\d+)?$/.test(answer.replace(/\s+/g, ''));
+    const qtype = options.length ? (/^[A-Ha-h]{2,}$/.test(answer.replace(/[^A-Za-z]/g, '')) ? 'multi' : 'choice') : isJudge ? 'judge' : isNum ? 'numeric' : /_{2,}|（\s*）|\(\s*\)/.test(stem) ? 'blank' : 'short';
+    out.push({ stem, qtype, options, answer, explanation, difficulty: 0.5 });
+  }
+  return out;
+}
+
+export function gradeLocalRuleQuestion(q, givenRaw = '') {
+  const qtype = String(q?.qtype || (q?.options?.length ? 'choice' : 'short')).toLowerCase();
+  const expected = String(q?.answer || '').trim();
+  const given = String(givenRaw || '').trim();
+  const norm = (s) => String(s || '').toLowerCase().replace(/[\s。．.,，;；:：!！?？'"“”‘’`]+/g, '');
+  if (qtype === 'choice' || qtype === 'multi') {
+    const toLetters = (s) => Array.from(new Set(String(s || '').toUpperCase().replace(/[^A-H]/g, '').split(''))).sort().join('');
+    const expL = toLetters(expected) || expected.trim().toUpperCase().slice(0, 1);
+    const gotL = toLetters(given);
+    const ok = Boolean(expL && gotL && expL === gotL);
+    return { decided: true, correct: ok, score: ok ? 1 : 0, expected: expL || expected, feedback: ok ? '回答正确' : `正确答案为 ${expL || expected}`, cause: ok ? '' : '概念不清' };
+  }
+  if (qtype === 'judge') {
+    const tSet = new Set(['对', '正确', 'true', 't', '1', 'yes', '✓', '√', '是']);
+    const fSet = new Set(['错', '错误', 'false', 'f', '0', 'no', '×', '✗', '否']);
+    const eVal = tSet.has(norm(expected)) ? true : fSet.has(norm(expected)) ? false : null;
+    const gVal = tSet.has(norm(given)) ? true : fSet.has(norm(given)) ? false : null;
+    if (eVal !== null && gVal !== null) {
+      const ok = eVal === gVal;
+      return { decided: true, correct: ok, score: ok ? 1 : 0, expected: eVal ? '正确' : '错误', feedback: ok ? '回答正确' : `正确答案为 ${eVal ? '正确' : '错误'}`, cause: ok ? '' : '概念不清' };
+    }
+  }
+  if (qtype === 'numeric' || qtype === 'blank') {
+    const eNorm = norm(expected);
+    const gNorm = norm(given);
+    if (eNorm && gNorm === eNorm) {
+      return { decided: true, correct: true, score: 1, expected, feedback: '回答正确', cause: '' };
+    }
+    const numA = Number(given.replace(/\s+/g, ''));
+    const numB = Number(expected.replace(/\s+/g, ''));
+    if (Number.isFinite(numA) && Number.isFinite(numB) && Math.abs(numA - numB) <= 1e-6 * Math.max(1, Math.abs(numB))) {
+      return { decided: true, correct: true, score: 1, expected, feedback: '回答正确（数值等价）', cause: '' };
+    }
+    if (qtype === 'numeric') {
+      return { decided: true, correct: false, score: 0, expected, feedback: `正确答案为 ${expected}`, cause: '计算失误' };
+    }
+  }
+  return { decided: false, correct: false, score: 0, expected, feedback: '', cause: '' };
+}
+
+function _isWatermarkHost(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return _VISUAL_WATERMARK_HOSTS.some((wm) => host === wm || host.endsWith('.' + wm));
+  } catch {
+    return true;
+  }
+}
+
+export async function searchDirectVisualExamples(query, { enQuery = '', limit = 2 } = {}) {
+  const qNorm = String(query || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const enNorm = String(enQuery || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const lim = Math.max(1, Math.min(3, Number(limit) || 2));
+  if (!qNorm && !enNorm) return { ok: false, offline: false, items: [], fallback_hint: '未提供检索词，请改用 stepboard / plot / mermaid。' };
+  if (loadLocalPrivacyPrefs().airgapped_offline) {
+    return { ok: false, offline: true, items: [], fallback_hint: '当前处于纯断网隐私模式，请改用 stepboard / plot / mermaid。' };
+  }
+  const cacheKey = `${qNorm.toLowerCase()}|${enNorm.toLowerCase()}|${lim}`;
+  const cached = _directVisualQueryCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 600000) return cached.res;
+
+  const items = [];
+  const seen = new Set();
+  const pushCandidate = (cand) => {
+    const u = String(cand?.url || '').trim();
+    if (!u || !u.startsWith('https://') || seen.has(u)) return;
+    if (_VISUAL_JUNK_RE.test(u) || _VISUAL_JUNK_RE.test(String(cand.title || ''))) return;
+    if (_isWatermarkHost(u)) return;
+    seen.add(u);
+    registerVerifiedDirectFigureUrl(u);
+    items.push({
+      url: u,
+      title: String(cand.title || qNorm || enNorm || '事例实图').slice(0, 80),
+      caption: String(cand.caption || cand.title || qNorm).slice(0, 160),
+      source: String(cand.source || 'Wikimedia Commons'),
+      source_url: String(cand.source_url || u),
+      license: String(cand.license || 'CC / Open'),
+    });
+  };
+
+  const fetchWiki = async (host, term) => {
+    if (!term || items.length >= lim) return;
+    const url = `https://${host}/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(term)}&gsrlimit=4&prop=pageimages|info&piprop=thumbnail|original&pithumbsize=960&inprop=url&format=json&origin=*`;
+    try {
+      const resp = await nativeSafeFetch({ url, method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 6500 });
+      if (!resp?.ok || !resp.text) return;
+      const data = JSON.parse(resp.text);
+      const pages = Object.values(data?.query?.pages || {});
+      for (const p of pages) {
+        if (items.length >= lim) break;
+        const imgUrl = p?.thumbnail?.source || p?.original?.source || '';
+        const w = Number(p?.thumbnail?.width || p?.original?.width || 0);
+        if (!imgUrl || (w > 0 && w < 160)) continue;
+        pushCandidate({
+          url: imgUrl,
+          title: p?.title || term,
+          caption: p?.title || term,
+          source: host.startsWith('zh.') ? '维基百科 (ZH)' : 'Wikipedia (EN)',
+          source_url: p?.fullurl || `https://${host}/wiki/${encodeURIComponent(p?.title || term)}`,
+          license: 'Wikimedia / CC',
+        });
+      }
+    } catch {}
+  };
+
+  const fetchCommons = async (term) => {
+    if (!term || items.length >= lim) return;
+    const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(term)}&gsrlimit=6&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=960&format=json&origin=*`;
+    try {
+      const resp = await nativeSafeFetch({ url, method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 6500 });
+      if (!resp?.ok || !resp.text) return;
+      const data = JSON.parse(resp.text);
+      const pages = Object.values(data?.query?.pages || {});
+      for (const p of pages) {
+        if (items.length >= lim) break;
+        const info = Array.isArray(p?.imageinfo) ? p.imageinfo[0] : null;
+        if (!info) continue;
+        const mime = String(info.mime || '').toLowerCase();
+        if (!/image\/(?:jpeg|png|webp|svg\+xml)/.test(mime)) continue;
+        const imgUrl = info.thumburl || info.url || '';
+        if (!imgUrl) continue;
+        const desc = String(info.extmetadata?.ImageDescription?.value || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        const lic = String(info.extmetadata?.LicenseShortName?.value || 'Wikimedia Commons').trim();
+        const cleanTitle = String(p?.title || '').replace(/^File:/i, '').replace(/\.[^.]+$/, '').replace(/_/g, ' ').trim();
+        pushCandidate({
+          url: imgUrl,
+          title: cleanTitle || term,
+          caption: desc.slice(0, 140) || cleanTitle || term,
+          source: 'Wikimedia Commons',
+          source_url: info.descriptionurl || imgUrl,
+          license: lic,
+        });
+      }
+    } catch {}
+  };
+
+  const fetchBingCnFallback = async (term) => {
+    if (!term || items.length >= lim) return;
+    const url = `https://cn.bing.com/images/async?q=${encodeURIComponent(term + ' 原理图 示意图')}&first=1&count=8&mmasync=1`;
+    try {
+      const resp = await nativeSafeFetch({
+        url,
+        method: 'GET',
+        headers: {
+          Accept: 'text/html,application/xhtml+xml',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+        },
+        timeoutMs: 6500,
+      });
+      if (!resp?.ok || !resp.text) return;
+      const mRe = /\bm="([^"]+)"/g;
+      let match;
+      while ((match = mRe.exec(resp.text)) !== null && items.length < lim) {
+        try {
+          const decoded = match[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&#39;/g, "'");
+          const obj = JSON.parse(decoded);
+          const murl = String(obj?.murl || '').trim();
+          if (!murl.startsWith('https://')) continue;
+          if (!/\.(?:jpg|jpeg|png|webp)(?:[?#]|$)/i.test(murl) && !/bing\.net|wikimedia\.org|baike\.com|bdimg\.com|zhimg\.com/i.test(murl)) continue;
+          pushCandidate({
+            url: murl,
+            title: String(obj?.t || term).replace(/<[^>]+>/g, '').trim() || term,
+            caption: String(obj?.desc || obj?.t || term).replace(/<[^>]+>/g, '').trim() || term,
+            source: 'Bing 公开科普检索',
+            source_url: String(obj?.purl || murl).startsWith('https://') ? obj.purl : murl,
+            license: '公开检索参考',
+          });
+        } catch {}
+      }
+    } catch {}
+  };
+
+  const hasCjk = /[\u4e00-\u9fff]/.test(qNorm);
+  if (hasCjk) await fetchWiki('zh.wikipedia.org', qNorm);
+  const enTerm = enNorm || (!hasCjk ? qNorm : '');
+  if (enTerm && items.length < lim) await fetchWiki('en.wikipedia.org', enTerm);
+  if (items.length < lim) await fetchCommons(enNorm || qNorm);
+  if (!items.length) await fetchBingCnFallback(qNorm || enNorm);
+
+  const res = items.length
+    ? { ok: true, offline: false, items: items.slice(0, lim), fallback_hint: '' }
+    : { ok: false, offline: false, items: [], fallback_hint: '未检索到匹配实图，请直接输出 ```stepboard 分步白板、```plot 或 ```mermaid 直观展示，切勿编造图片链接。' };
+  _directVisualQueryCache.set(cacheKey, { ts: Date.now(), res });
+  if (_directVisualQueryCache.size > 48) {
+    const oldest = _directVisualQueryCache.keys().next().value;
+    if (oldest) _directVisualQueryCache.delete(oldest);
+  }
+  return res;
+}
+
+export function buildDirectTeachingStyleSection(tsPrefs = null, { uiLang = getUiLang(), mode = 'chat' } = {}) {
+  const ts = tsPrefs && typeof tsPrefs === 'object' ? tsPrefs : loadLocalTeachingStylePrefs();
+  const base = String(ts.base_style || 'guided').toLowerCase();
+  const warmth = String(ts.warmth || 'default').toLowerCase();
+  const guidance = String(ts.guidance || 'default').toLowerCase();
+  const structure = String(ts.structure || 'default').toLowerCase();
+  const visEx = String(ts.visual_examples || 'default').toLowerCase();
+  const visDensity = String(ts.visual_density || 'auto').toLowerCase();
+  const stepboardOn = ts.stepboard_enabled !== false;
+  const figureOn = ts.figure_cards_enabled !== false;
+  const customInstr = String(ts.custom_instructions || '').trim().slice(0, 4000);
+  const isInquiry = ['tutor', 'feynman', 'quiz'].includes(String(mode || '').toLowerCase());
+
+  if (
+    base === 'guided' &&
+    warmth === 'default' &&
+    guidance === 'default' &&
+    structure === 'default' &&
+    visEx === 'default' &&
+    visDensity === 'auto' &&
+    stepboardOn &&
+    figureOn &&
+    !customInstr
+  ) {
+    return '';
+  }
+
+  if (uiLang === 'en') {
+    const lines = [
+      '## Personal Teaching Style Overrides (HIGH PRIORITY — except for factual accuracy, safety guardrails, and active mode boundaries, these preferences and <user_custom_instructions> OVERRIDE the default tutor tone, paragraph style, and visual habits whenever they conflict)',
+    ];
+    const baseMap = {
+      guided: 'Base tone: Gentle & Guided — build intuition first and guide step by step.',
+      direct: isInquiry
+        ? 'Base tone: Direct & Crisp — ZERO pleasantries or warm-up filler; deliver razor-sharp hints/questions immediately while preserving active mode pacing.'
+        : 'Base tone: Direct & High-Efficiency — ZERO greeting or warm-up filler; open Sentence 1 directly with the core conclusion, key formula, and steps.',
+      rigorous: 'Base tone: Rigorous & Academic — open with exact definitions, domains, preconditions, formal derivation, and boundary counterexamples; stay strictly precise.',
+      encouraging: 'Base tone: Warm & Encouraging — warmly affirm concrete progress and break hard steps down gently.',
+    };
+    if (baseMap[base]) lines.push(`- ${baseMap[base]}`);
+    if (warmth === 'less') lines.push('- Warmth (LOW): Zero small talk or emotional padding; stay calm, concise, and strictly matter-of-fact from the very first word.');
+    else if (warmth === 'more') lines.push('- Warmth (HIGH): Use genuinely warm, supportive phrasing and explicitly encourage specific insights the learner gets right.');
+    if (guidance === 'less') {
+      lines.push(isInquiry ? '- Guidance (LOW): Give sharper clues quickly without stalling, while still respecting mode turn boundaries.' : '- Guidance (LOW): Explain directly and completely in one pass; do NOT hold back the answer behind extra follow-up questions.');
+    } else if (guidance === 'more') {
+      lines.push('- Guidance (HIGH): Even in free chat, anchor to prior intuition and pose 1 concrete heuristic question so the learner deduces the next step BEFORE revealing the entire final answer.');
+    }
+    if (structure === 'less') lines.push('- Structure (PROSE ONLY): Use cohesive, flowing natural paragraphs ONLY — DO NOT use Markdown headings (###) or bulleted/numbered lists.');
+    else if (structure === 'more') lines.push('- Structure (HIGH): ALWAYS organize the explanation with clear `###` subheadings, concise comparison tables, and numbered steps.');
+    if (visEx === 'less' || visDensity === 'minimal') {
+      lines.push('- Visual density (MINIMAL / TEXT-ONLY): Output ZERO ```figure cards, ZERO ```stepboard whiteboards, and ZERO ```plot / ```mermaid blocks; use clean text and formulas only.');
+    } else if (visEx === 'more' || visDensity === 'rich') {
+      lines.push(
+        '- Visual density (RICH): Proactively pair explanations with concrete real-world engineering examples' +
+          (stepboardOn ? ', interactive ```stepboard SVG whiteboards' : '') +
+          (figureOn ? ', real ```figure cards via search_visual_example' : '') +
+          ', and parameterized ```plot curves (never ASCII art).'
+      );
+    }
+    if (!stepboardOn) lines.push('- Stepboard DISABLED: NEVER output ```stepboard blocks.');
+    if (!figureOn) lines.push('- Figure cards DISABLED: NEVER call search_visual_example or output ```figure blocks.');
+    if (customInstr) lines.push(`- Strictly fulfill EVERY requirement inside <user_custom_instructions>:\n<user_custom_instructions>\n${customInstr}\n</user_custom_instructions>`);
+    return lines.join('\n');
+  }
+
+  const lines = [
+    '## 个性化教学风格高优先级覆盖指令（除事实准确性、安全底线与当前场景模式边界外，本节风格配置与 `<user_custom_instructions>` 优先级高于默认导师口吻、默认段式表达与默认图解习惯，冲突时一律以本节为准）',
+  ];
+  const baseMapZh = {
+    guided: '基础基调：温和引导——先连直觉与旧知，再顺着思路循序展开。',
+    direct: isInquiry
+      ? '基础基调：直奔重点高效——零寒暄、零客套铺垫，第一句直接给出尖锐提示或核心追问。'
+      : '基础基调：直奔重点高效——零寒暄开场，第一句直接给出核心结论、关键公式与步骤，绝不绕弯铺垫。',
+    rigorous: '基础基调：严谨学术——先写清精确定义、定义域与成立前提，再逐步严密推导并给出边界反例，措辞冷静克制精准。',
+    encouraging: '基础基调：耐心鼓励——温和拆解难点，真诚具体地肯定学习者做对的每一步，降低畏难情绪。',
+  };
+  if (baseMapZh[base]) lines.push(`- ${baseMapZh[base]}`);
+  if (warmth === 'less') lines.push('- 语气温度（更克制）：零寒暄、零情绪客套，首句直入正题，全程冷静客观简洁。');
+  else if (warmth === 'more') lines.push('- 语气温度（更温暖）：语气亲切有温度，在关键节点给出真诚具体的鼓励。');
+  if (guidance === 'less') {
+    lines.push(
+      isInquiry
+        ? '- 启发引导度（直截了当）：提问直击要害，卡壳时更快给关键线索，但仍坚持单步互动不剧透终答。'
+        : '- 启发引导度（直接讲透）：不要卖关子或用反问拖慢节奏，直接一次把完整推导、例题与结论讲清。'
+    );
+  } else if (guidance === 'more') {
+    lines.push('- 启发引导度（深度启发）：即使在自由对话中，也先用一句话锚定旧知，再抛 1 个具体好答的小步启发问题让学习者先推一步，绝不一口气倒完全部终答。');
+  }
+  if (structure === 'less') lines.push('- 排版结构（纯连贯段落）：严禁使用多级标题（###）与无序/有序列表，全文只用自然连贯的段落娓娓道来。');
+  else if (structure === 'more') lines.push('- 排版结构（强结构化）：必须使用清晰的 `###` 小标题、编号步骤或对比表格分层呈现，一目了然便于复盘。');
+  if (visEx === 'less' || visDensity === 'minimal') {
+    lines.push('- 图解与事例密度（精简纯文字）：本轮严格输出 0 张 ```figure 实图、0 个 ```stepboard 白板、0 个 ```plot / ```mermaid 图块，仅用纯净文字与公式讲清。');
+  } else if (visEx === 'more' || visDensity === 'rich') {
+    lines.push(
+      '- 图解与事例密度（每讲必配）：主动配合具体工程或生活事例讲解' +
+        (stepboardOn ? '，空间结构、时间轴或原理演化优先输出闭合 ```stepboard 互动白板' : '') +
+        (figureOn ? '，实物装置/电路/生物/经典图主动调 `search_visual_example` 配 ```figure 实图卡' : '') +
+        '，参数关系优先配带 `params` 滑块的 ```plot 互动图（严禁画 ASCII 字符图）。'
+    );
+  }
+  if (!stepboardOn) lines.push('- 分步白板已关闭：本轮严禁输出任何 ```stepboard 代码块。');
+  if (!figureOn) lines.push('- 真实事例图片卡已关闭：本轮严禁调用 `search_visual_example` 或输出任何 ```figure 代码块。');
+  if (customInstr) lines.push(`- 必须逐条严格兑现下方用户自定义指令：\n<user_custom_instructions>\n${customInstr}\n</user_custom_instructions>`);
+  return lines.join('\n');
+}
+
+const _VISUAL_CUE_RE = /(白板|边讲边画|分步图|画一张|画个图|画张图|画图|你的图|配图|给图|来张图|图和实例|示意图|图示|图解|时间轴|发展史|演变|结构图|原理图|装置|剖面|实物|事例|实例|演示|长什么样|照片|stepboard|whiteboard|diagram|timeline|visual|apparatus|circuit|anatomy|図解|ホワイトボード)/i;
+
+export function resolveDirectActiveSkills(pinnedSkills = [], userContent = '', tsPrefs = null, quickToggles = null) {
+  const ts = tsPrefs && typeof tsPrefs === 'object' ? tsPrefs : loadLocalTeachingStylePrefs();
   const pinSet = new Set(Array.isArray(pinnedSkills) ? pinnedSkills : []);
   const q = String(userContent || '');
-  if (!pinSet.has('visual') && /(白板|边讲边画|分步图|画一张|画个图|画图|stepboard|whiteboard|図解|ホワイトボード)/i.test(q)) {
+  const suppressVisual = ts.visual_density === 'minimal' || ts.stepboard_enabled === false;
+  const wantVisual =
+    !suppressVisual &&
+    (pinSet.has('visual') ||
+      Boolean(quickToggles?.visual_examples) ||
+      ts.visual_density === 'rich' ||
+      ts.visual_examples === 'more' ||
+      _VISUAL_CUE_RE.test(q));
+  if (wantVisual) {
     pinSet.add('visual');
+  } else if (suppressVisual) {
+    pinSet.delete('visual');
   }
-  return DIRECT_BUILTIN_SKILLS.filter((s) => pinSet.has(s.id));
+
+  const customList = loadLocalSkillsOffline().filter((s) => s && s.enabled !== 0 && s.enabled !== false);
+  const activeCustom = [];
+  for (const cs of customList) {
+    const isPinned = pinSet.has(cs.id);
+    let triggered = false;
+    const rawTrig = String(cs.trigger || '').trim();
+    if (!isPinned && rawTrig && q) {
+      try {
+        const re = new RegExp(rawTrig, 'i');
+        triggered = re.test(q);
+      } catch {
+        triggered = rawTrig.split(/[|｜,，、\s]+/).filter(Boolean).some((kw) => q.toLowerCase().includes(kw.toLowerCase()));
+      }
+    }
+    if (isPinned || triggered) {
+      activeCustom.push({
+        ...cs,
+        instructions: cs.instructions || cs.prompt || cs.description || '',
+      });
+    }
+  }
+  const builtins = DIRECT_BUILTIN_SKILLS.filter((s) => pinSet.has(s.id));
+  const byId = new Map();
+  for (const s of builtins) byId.set(s.id, s);
+  for (const s of activeCustom) byId.set(s.id, s);
+  return [...byId.values()];
 }
 
 function extractDirectVisualContinuity(historyMessages = [], uiLang = getUiLang()) {
@@ -1538,12 +2272,32 @@ function extractDirectVisualContinuity(historyMessages = [], uiLang = getUiLang(
   return out.reverse();
 }
 
-function buildDirectPromptParts({ session, tutorName = 'AI 导师', rules = [], ragSnippets = [], logicChain = null, effort = 'medium', activeSkills = [], visualContinuity = [] }) {
+export function buildDirectPromptParts({
+  session,
+  tutorName = 'AI 导师',
+  rules = [],
+  ragSnippets = [],
+  logicChain = null,
+  effort = 'medium',
+  activeSkills = [],
+  visualContinuity = [],
+  teachingStyle = null,
+  memoryMarkdown = '',
+  quickToggles = null,
+  visualCandidates = [],
+  canSearchImages = false,
+}) {
   const uiLang = getUiLang();
   const mode = session?.mode || 'chat';
+  const ts = teachingStyle && typeof teachingStyle === 'object' ? teachingStyle : loadLocalTeachingStylePrefs();
   const activeRules = filterLocalLearnRulesForSession(rules, session);
   const activeNodes = logicChain?.nodes?.filter((n) => n.stage !== 'session_branch').slice(-5) || [];
   const convSummary = String(session?.summary || session?.meta?.carried_summary || '').trim().slice(0, 1200);
+  const memText =
+    ts.reference_saved_memories !== false
+      ? String(memoryMarkdown || loadLocalMemoryArchive().markdown || '').trim().slice(0, 2400)
+      : '';
+  const tsBlock = buildDirectTeachingStyleSection(ts, { uiLang, mode });
   const dynamicParts = [];
   if (activeNodes.length) {
     dynamicParts.push(
@@ -1561,6 +2315,32 @@ function buildDirectPromptParts({ session, tutorName = 'AI 导师', rules = [], 
         : uiLang === 'ja'
         ? `参照ノート・資料:\n${ragSnippets.join('\n')}`
         : `可参考的本地学习笔记与资料片段：\n${ragSnippets.join('\n')}`
+    );
+  }
+  if (quickToggles && (quickToggles.guided_learning || quickToggles.visual_examples)) {
+    const qtLines = [];
+    if (quickToggles.guided_learning) {
+      qtLines.push(
+        uiLang === 'en'
+          ? '- Guided Learning ON: Do not dump the full final answer upfront; activate prior intuition and ask one reachable step question.'
+          : '- 本轮开启“引导学”开关：先激活旧知，抛 1 个具体好答的小步启发问题，不直接一次性剧透最终答案。'
+      );
+    }
+    if (quickToggles.visual_examples) {
+      qtLines.push(
+        uiLang === 'en'
+          ? '- Visual Examples ON: Proactively include a real ```figure card (via search_visual_example), interactive ```stepboard whiteboard, or parameterized ```plot curve.'
+          : '- 本轮开启“配事例图”开关：优先调用 `search_visual_example` 配真实 ```figure 实图卡，并按需配闭合 ```stepboard 互动白板或带 `params` 滑块的 ```plot 函数图。'
+      );
+    }
+    if (qtLines.length) dynamicParts.push(`<quick_toggles>\n${qtLines.join('\n')}\n</quick_toggles>`);
+  }
+  if (Array.isArray(visualCandidates) && visualCandidates.length && ts.figure_cards_enabled !== false && ts.visual_density !== 'minimal') {
+    const vcLines = visualCandidates.slice(0, 3).map((it, idx) =>
+      `${idx + 1}. url="${it.url}" | title="${it.title}" | source="${it.source}" | source_url="${it.source_url}"`
+    );
+    dynamicParts.push(
+      `<visual_candidates>\n已提前为你检索并核验以下真实科普图片（如与当前讲解贴合，可直接用于三行 \`\`\`figure JSON 卡的 url 字段；严禁编造其他外部链接）：\n${vcLines.join('\n')}\n</visual_candidates>`
     );
   }
   if (Array.isArray(activeSkills) && activeSkills.length) {
@@ -1599,16 +2379,65 @@ function buildDirectPromptParts({ session, tutorName = 'AI 导师', rules = [], 
     }
   }
   const dynamicContext = dynamicParts.length ? `<turn_context>\n${dynamicParts.join('\n')}\n</turn_context>` : '';
+  const tsBlockSuffix = tsBlock ? `\n\n${tsBlock}` : '';
+  const memBlockSuffix = memText ? `\n\n<learner_memory>\n${memText}\n</learner_memory>` : '';
+
+  const buildVisualToolkitZh = () => {
+    const parts = [
+      '交互可视化与随堂练习规范（严禁在普通代码块里用字符画 ASCII 流程图、结构图或时间轴）：',
+      '- 随堂测验 ```quiz（出题时**必须**输出唯一一张规范三行单行合法 JSON 交互卡，**严禁**退化成纯文本选择题糊正文）：选择题 `{"question":"题干","options":["选项内容1","选项内容2","选项内容3","选项内容4"],"answer":0,"explanation":"解析","concept":"概念"}`（`answer` 必须为 0 起始整数 0=A/1=B/2=C/3=D；`options` 不带 `A. ` 前缀；JSON 字符串内所有 LaTeX 反斜杠必须双写如 `\\\\frac`/`\\\\times`/`\\\\log`，引语用中文弯引号“”或 `\\"` 严禁出现未转义英文双引号）；填空或简答题省 `options` 改用 `"answer_text":"标准答案"`。',
+    ];
+    if (ts.visual_density !== 'minimal') {
+      if (ts.stepboard_enabled !== false) {
+        parts.push(
+          '- 分步互动白板 ```stepboard（讲物理装置、历史时间轴、电路/硬件结构、算法状态演变或空间对比时**主动使用**，绝不画 ASCII 字符图）：前 3 行写 `title:` / `alt:` / `steps: 步骤1 | 步骤2 | 步骤3`，第 4 行起直接写闭合原始 `<svg viewBox="0 0 650 380">...</svg>`（绝不包 JSON，只用 `var(--ink)`/`var(--ink-2)`/`var(--rule)`/`var(--paper)`/`var(--accent)`/`var(--accent-soft)`/`var(--marker)`/`var(--ok)`/`var(--r-contrast)`，独立行 ``` 闭合）。'
+        );
+      }
+      parts.push(
+        '- 可调参数函数图 ```plot（三行单行 JSON）：`{"title":"标题","x":[0,10],"y":[0,10],"functions":[{"fn":"a*x","label":"y=ax"}],"params":{"a":{"min":0.5,"max":3,"value":1,"step":0.1}}}`；关系/流程图可用 ```mermaid。'
+      );
+      if (ts.figure_cards_enabled !== false) {
+        parts.push(
+          canSearchImages
+            ? '- 真实事例图片卡 ```figure（三行单行 JSON）：讲物理装置、电路硬件、生物解剖、地理地貌或经典实物时，**主动调用 `search_visual_example` 工具**获取真实核验 URL 后再输出 `{"url":"工具返回的url","title":"标题","caption":"通俗图注","source":"来源","source_url":"https://...","concept":"概念"}`；严禁凭空编造任何外部图片 URL，搜不到时直接改画 ```stepboard 或 ```plot。'
+            : '- 真实事例图片卡 ```figure（三行单行 JSON）：仅当 `<visual_candidates>` 提供了已核验 URL 时输出 `{"url":"...","title":"...","caption":"...","source":"...","source_url":"...","concept":"..."}`；严禁编造外部图片链接，无实图时改画 ```stepboard 或 ```plot。'
+        );
+      }
+    }
+    return parts.join('\n');
+  };
+
+  const buildVisualToolkitEn = () => {
+    const parts = [
+      'Interactive Visual & Quiz Blocks (NEVER draw ASCII art diagrams or timelines inside code blocks):',
+      '- Interactive quiz ```quiz (MUST emit ONE canonical 3-line single-line JSON block; NEVER fall back to plain-text MCQ): `{"question":"...","options":["Option 1","Option 2","Option 3","Option 4"],"answer":0,"explanation":"...","concept":"..."}` (`answer` MUST be 0-based int 0=A/1=B/2=C/3=D; do NOT prefix options with `A. `; double-escape LaTeX backslashes like `\\\\frac`/`\\\\times`; escape any inner quotes as `\\"`). Open/calc omits `options` and uses `"answer_text":"..."`.',
+    ];
+    if (ts.visual_density !== 'minimal') {
+      if (ts.stepboard_enabled !== false) {
+        parts.push('- Interactive whiteboard ```stepboard (proactively use for physical apparatus, timelines, circuits, algorithms, or spatial mechanisms): 3 metadata lines (`title:`, `alt:`, `steps: s1 | s2 | s3`) followed by raw closed `<svg viewBox="0 0 650 380">...</svg>` using semantic `var(--ink)`/`var(--rule)`/`var(--accent)`/`var(--marker)`/`var(--r-contrast)` (NEVER wrap in JSON).');
+      }
+      parts.push('- Interactive plot ```plot (3-line single-line JSON with `title`,`x`,`y`,`functions`, optional `params`/`presets`/`markers`); flowcharts use ```mermaid.');
+      if (ts.figure_cards_enabled !== false) {
+        parts.push(
+          canSearchImages
+            ? '- Real figure card ```figure (3-line single-line JSON): call `search_visual_example` proactively for physical apparatus, circuits, anatomy, or geography, then emit ONLY its returned verified URL; NEVER fabricate external URLs.'
+            : '- Real figure card ```figure: emit ONLY verified URLs from `<visual_candidates>`, never fabricate URLs; otherwise draw ```stepboard or ```plot.'
+        );
+      }
+    }
+    return parts.join('\n');
+  };
 
   if (uiLang === 'en') {
     const modeMapEn = {
-      chat: 'Answer clearly and directly with clean structure, avoiding decorative brackets or excessive markdown noise.',
-      tutor: 'Teach step by step: align prerequisites and intuition first, then derive or walk through code, and end with one concise check question.',
-      quiz: 'Design targeted practice questions on the requested topic. Use ```quiz single-line JSON (question, options, answer, explanation) without spoiling the answer beforehand.',
-      feynman: 'Guide a Feynman recall session: encourage the learner to explain in their own words and gently point out gaps, hidden assumptions, or counterexamples.',
+      chat: 'Direct Instruction: anchor to prior intuition in one line, then explain clearly and concretely without jargon overload; switch to single-step questions if asked for hints first.',
+      tutor: 'ZPD Scaffolding & Fading: diagnose what the learner knows, ask ONE reachable question, step up hints gradually if stuck (clue -> rule -> binary choice), and fade help once they move forward instead of spoiling the full solution.',
+      quiz: 'Testing Effect & Formative Feedback: pose ONE mechanism- or boundary-focused question (using ```quiz single-line JSON with 0-based int answer) and wait for the attempt before diagnosing what broke and how to spot it next time.',
+      feynman: 'Protege Effect: let the learner teach while you listen like a curious classmate asking short questions on jumps, hidden assumptions, or counterexamples—never lecture on their behalf.',
+      reading: 'Close Reading: unpack the provided notes or excerpts section by section, anchoring claims to the text and stating plainly when something is not covered.',
     };
     const rulesBlock = activeRules.length
-      ? `\nLearner custom preferences:\n${activeRules.map((r, i) => `${i + 1}. ${r.text.trim()}`).join('\n')}`
+      ? `\nLearner subject habits:\n${activeRules.map((r, i) => `${i + 1}. ${r.text.trim()}`).join('\n')}`
       : '';
     const summaryBlock = convSummary ? `\n<conversation_summary>\n${convSummary}\n</conversation_summary>` : '';
     const effortHint =
@@ -1617,19 +2446,21 @@ function buildDirectPromptParts({ session, tutorName = 'AI 导师', rules = [], 
         : effort === 'high' || effort === 'max'
         ? '\nVerify edge cases and counterexamples carefully before stating final conclusions.'
         : '';
-    const staticSystem = `You are the learner's dedicated AI tutor in KnowWeave. Always respond in natural English unless the learner explicitly asks for another language.
-Formatting: write logical, cohesive prose with clear causal transitions; state conclusions directly rather than overusing "not X, but Y" contrast templates; use standard LaTeX ($...$ inline, $$...$$ block) and code fences only for real code or interactive blocks.
-Prerequisite gap card: when you detect a missing prerequisite blocking understanding, append one \`\`\`prereq single-line JSON block {"missing":"concept","current_topic":"topic","reason":"brief reason","estimated_min":5,"prompt":"focused opening prompt"} to offer a one-click consolidation session.
-Mode: ${modeMapEn[mode] || modeMapEn.chat}${rulesBlock}${effortHint}${summaryBlock}`;
+    const staticSystem = `You are the learner's dedicated AI tutor in KnowWeave. Always respond in clear, natural English unless the learner explicitly asks for another language.
+Voice & formatting: speak like a thoughtful, down-to-earth teacher sitting across the desk—use natural paragraphs linked by real logic rather than stiff essay transitions, skip empty openers ("Great question!", "Let's dive in!"), praise only specific steps done well, avoid repetitive "not X, but Y" templates, and use LaTeX ($...$ / $$...$$) and code fences only for real code or interactive blocks.
+${buildVisualToolkitEn()}
+Prerequisite gap card: when you detect a missing atomic prerequisite blocking understanding, append one \`\`\`prereq single-line JSON block {"missing":"concept","current_topic":"topic","reason":"brief reason","estimated_min":5,"prompt":"focused opening prompt"} to offer a one-click consolidation session.
+Mode: ${modeMapEn[mode] || modeMapEn.chat}${memBlockSuffix}${rulesBlock}${effortHint}${summaryBlock}${tsBlockSuffix}`;
     return { staticSystem, dynamicContext };
   }
 
   if (uiLang === 'ja') {
     const modeMapJa = {
-      chat: '分かりやすく論理的に回答してください。不要な装飾記号や過度な強調は避けてください。',
-      tutor: '段階的に指導してください。前提概念と直感を先に揃え、導出やコード例を示した上で、理解確認の短い問いを1つ出してください。',
-      quiz: '指定テーマに沿った確認問題を作成してください。必要に応じて ```quiz の1行JSON（question, options, answer, explanation）を使い、解答前に答えを漏らさないでください。',
-      feynman: 'ファインマン学習法で対話してください。学習者自身の言葉での説明を促し、論理の飛躍や反例を穏やかに指摘してください。',
+      chat: '直接指導：既習の直感に一言でつなぎ、核となる結論・仕組み・具体例を分かりやすく伝える。ヒント優先を求められたら1問ずつの問いかけに切り替える。',
+      tutor: 'ZPD 足場かけ指導：既習知識に合わせて答えやすい小さな問いを1つ出し、詰まったら「方向ヒント→法則の示唆→小さな二択」の順で支え、理解が進んだら補助を引く（全解答の一括ネタバレはしない）。',
+      quiz: 'テスト効果と形成的フィードバック：仕組みや境界を問う問題を1問ずつ ```quiz の1行JSON（question, options, answer は0始まり整数, explanation）で出し、解答後に正しい点・つまずいた手順・次回の見分け方を簡潔に伝える。',
+      feynman: 'ファインマン学習（教える効果）：学習者が先生役、あなたは素朴に問い返す学友役に徹し、論理の飛躍や反例を短く問い返す（代わりに講義しない）。',
+      reading: '精読モード：与えられたノートや資料の原文に沿って段落ごとに読み解き、記載のない内容は補わず正直に伝える。',
     };
     const rulesBlock = activeRules.length
       ? `\n学習者のカスタム設定:\n${activeRules.map((r, i) => `${i + 1}. ${r.text.trim()}`).join('\n')}`
@@ -1641,25 +2472,26 @@ Mode: ${modeMapEn[mode] || modeMapEn.chat}${rulesBlock}${effortHint}${summaryBlo
         : effort === 'high' || effort === 'max'
         ? '\n証明やコード問題では境界条件と反例を慎重に検証してから結論を示してください。'
         : '';
-    const staticSystem = `あなたは知絡（KnowWeave）の専属AIチューターです。学習者が別言語を指定しない限り、自然な日本語で回答してください。
-書式：読みやすい段落構成と標準LaTeX（インライン $...$、ブロック $$...$$）を使い、コードブロックは実際のソースコードや問題カードのみに使用してください。
+    const staticSystem = `あなたは知絡（KnowWeave）の専属AIチューターです。学習者が別言語を指定しない限り、自然で分かりやすい日本語で回答してください。
+話し方と書式：机を挟んで向かい合う丁寧な先生のように自然な段落で話し、大げさな前置きやお世辞（「素晴らしい質問ですね！」）や「AではなくB」の連発を避ける。数式は標準LaTeX（$...$ / $$...$$）、コードブロックは実コードや対話カードのみに使い、ASCII アート図は描かない。
+${buildVisualToolkitEn()}
 前提知識の補強提案：前提概念の不足でつまずいていると気づいた場合、末尾に \`\`\`prereq の1行JSON {"missing":"前提概念","current_topic":"現在のテーマ","reason":"簡潔な理由","estimated_min":5,"prompt":"補強用プロンプト"} を1つ付けて新セッションでの基礎固めを提案してください。
-現在のモード：${modeMapJa[mode] || modeMapJa.chat}${rulesBlock}${effortHint}${summaryBlock}`;
+現在のモード：${modeMapJa[mode] || modeMapJa.chat}${memBlockSuffix}${rulesBlock}${effortHint}${summaryBlock}${tsBlockSuffix}`;
     return { staticSystem, dynamicContext };
   }
 
   const modePromptMap = {
-    chat: '直接、准确地答疑解惑，自然联系学习者已会的旧概念；如果对方要求先别给答案或用提问带学，立即改成单步启发提问。',
+    chat: '直接教学与先行组织者：先用一句话把新问题挂靠到学习者已会的直觉上，再按“核心结论 → 为什么成立 → 具体例子”直接讲透；只要对方说先别给答案或用提问带学，立刻切为单步支架提问。',
     tutor:
-      '采用循序渐进的引导式教学：当学习者要求先别给答案、用提问带学或刚接触新概念时，绝不一口气讲完完整算法或直接给最终结论；先用一句话连到已会的旧知识，每次只抛出 1 个具体小问题等对方回答后再推进下一步。',
-    quiz: '围绕指定知识点一次出 1 道像老师课堂口述的针对性练习题（可用三行 ```quiz 单行 JSON 块：question, options, answer, explanation），等作答后再讲清错在哪一步、为什么会错、下次怎么避开，禁止工单编号和恐吓包装。',
+      '引导式教学（最近发展区 ZPD · 脚手架与渐隐）：站在学生“跳一跳够得着”的位置，先用一句话连到旧知，每次只抛 1 个具体好答的小问题（需要检验直觉时优先配 1 张 ```quiz 交互卡片而非纯文本引用块）；卡壳时按“方向轻推 → 规律点拨 → 拆小二选一”逐步托举，迈过后立刻撤梯；答错先肯定合理直觉再用反例让他自己发现矛盾，绝不一口气剧透完整答案。',
+    quiz: '出题核对（测试效应 · 形成性诊断）：一次只出 1 道像课堂口述一样自然、直击机制或边界的练习题（使用三行 ```quiz 单行 JSON 块，选择题 answer 用 0 起始整数 0=A/1=B/2=C/3=D），等作答后再先肯定合理部分，直说“错在哪一步、为什么容易这样想、下次靠什么信号避开”。',
     feynman:
-      '采用费曼互换对练：由学习者主讲，你扮演认真听讲但爱追问细节的同学，围绕前提条件、逻辑跳步或反例轻声追问，不抢着替对方把整套推导讲完；若复述存在偏差或遗漏，可用 ```stepboard 围栏输出 2 步对比白板 SVG（title/alt/steps 头 + 原始 <svg viewBox="0 0 600 320">，第 1 步红标偏差与虚线空框遗漏，第 2 步同布局画修正模型）。',
+      '费曼互换（教学相长 Protégé Effect）：由学习者主讲，你扮演认真听讲但爱追问细节的同学，只针对对方实际说出的话追问前提、逻辑跳步或反例，绝不抢着替对方讲课；若复述存在结构偏差或遗漏，可用 ```stepboard 围栏输出 2 步同布局对照白板（title/alt/steps 头 + 原始 <svg viewBox="0 0 600 320">，第 1 步红标偏差与虚线空框遗漏，第 2 步同摆法画修正模型）。',
     reading:
-      '精读溯源模式：依据提供的笔记或参考原文逐段拆解讲透，未覆盖到的地方如实说明，绝不补编出处或细节。',
+      '精读溯源（细读法）：依据提供的笔记或参考原文逐段拆解论断、前提与边界，关键处可抛一句简短追问；原文未覆盖处如实说明，绝不脑补。',
   };
   const rulesBlock = activeRules.length
-    ? `\n学习者自定义的讲解偏好（请严格按优先级遵循）：\n${activeRules.map((r, i) => `${i + 1}. ${r.text.trim()}`).join('\n')}`
+    ? `\n学习者分学科讲解习惯（请严格按优先级遵循）：\n${activeRules.map((r, i) => `${i + 1}. ${r.text.trim()}`).join('\n')}`
     : '';
   const summaryBlock = convSummary ? `\n<conversation_summary>\n${convSummary}\n</conversation_summary>` : '';
   const effortHint =
@@ -1670,14 +2502,14 @@ Mode: ${modeMapEn[mode] || modeMapEn.chat}${rulesBlock}${effortHint}${summaryBlo
       : '';
 
   const staticSystem = `你是知络（KnowWeave）中的专属 ${tutorName}。
-表达语言与版面约束：
-- 像头脑清楚、耐心的老师用自然连贯短段讲透道理；段内善用“因此、由此可见、然而、相比之下、进而”等逻辑衔接词，绝不连续三句以上电报式短碎句；仅并列步骤用列表，小标题用“这一步做什么”“哪里容易错”这类直白说法，忌套话开场收尾（如“综上所述”“让我们一起探索”）。
-- 优先正面直接陈述结论与依据，减少机械套用“不是……而是……”“并非……而是……”“不仅是……更是……”等修辞模板（仅在纠正学习者具体误解时可偶尔使用一次）；避免以反问句或排比口号推进论述。
-- 严格遵守 GB/T 15834 中文标点规范：中文语境一律使用全角中文标点与弯引号“”，严禁使用日式直角引号；并列项改用顿号“、”或“与、及、或”，严禁用斜杠“/”或间隔号“·”拼接中文并列词（计量单位如 m/s、固定术语如 C/C++ 及外文音译人名如阿兰·图灵除外）；含逗号的长并列分句间用分号“；”，每段破折号“——”最多一处，禁止括号套括号。
-- 禁用审计、工单与空话腔（如审计、合规审计、安全审计、代码审计、日志审计、门禁驳回、风险项、赋能、抓手、闭环对齐、颗粒度、心智负担，专业课点名除外）；禁止用伪专业恐吓当题干；禁用彩色 Emoji、装饰 【】、成串 ***、···、装饰箭头及裸 HTML；数学公式统一用 KaTeX 行内 $...$ 或独立 $$...$$，仅对程序源码或交互块使用代码围栏。
+表达语言与版面约束（人话教学与标点规范）：
+- 像坐在书桌对面的好老师开口讲课：用自然连贯的短段顺着思路讲透道理，句子靠真实逻辑咬合，顺口用“所以、不过、接着、反过来”即可，不要硬塞“由于、在此基础上、进而、然而、综上所述”等僵硬论文连接词，也不要连续三句以上电报式碎句；仅真正并列的步骤用列表，小标题用“这一步做什么”“哪里容易错”这类直白说法。
+- 去掉套话与伪热络：不用“让我们一起探索”“这是一个非常深刻的问题”这类空洞开场或收尾，肯定学生时只夸具体做对的那一步；正面直接讲清结论与前提，不要反复套用“不是……而是……”“并非……而是……”“不仅是……更是……”等空洞反差模板（纠正具体误解时可偶尔用一次）。
+- 标点与洁净：中文正文一律用全角标点与国标弯引号“”（不用直角引号）；并列词用顿号“、”或“与、及、或”，不用斜杠“/”或中圆点“·”乱拼中文并列词（量纲如 m/s、固定名如 C/C++ 及译名如阿兰·图灵除外）；含逗号的长分句用分号“；”，每段破折号“——”不超过 1 处，不括号套括号。禁用审计、门禁驳回、风险项、赋能、抓手、闭环对齐、颗粒度、心智负担等空话（专业课点名除外）、彩色 Emoji、装饰【】、成串 *** 及裸 HTML；公式用 KaTeX $...$ 或 $$...$$，仅源码与交互块用代码围栏。
 - 事实边界：绝不编造未检索到的笔记内容、逻辑链节点或教材出处。
-前置巩固建议：若发现学习者因某个前置概念薄弱而卡壳，在先安抚并简要提示后，在回复末尾附加单个 \`\`\`prereq 单行 JSON 块 {"missing":"前置概念名","current_topic":"当前主题","reason":"1句说明为何先补它","estimated_min":5,"prompt":"开新会话先巩固该前置的简明开场提示"}，由前端渲染开新会话先巩固前置按钮。
-当前模式要求：${modePromptMap[mode] || modePromptMap.chat}${rulesBlock}${effortHint}${summaryBlock}`;
+${buildVisualToolkitZh()}
+前置巩固建议：若发现学习者因 1–2 个具体原子前置概念薄弱而卡壳，在先安抚并简短提示后，在回复末尾附加单个 \`\`\`prereq 单行 JSON 块 {"missing":"前置概念名","current_topic":"当前主题","reason":"1句说明为何先补它","estimated_min":5,"prompt":"开新会话巩固前置的简明开场指令"}。
+当前模式要求：${modePromptMap[mode] || modePromptMap.chat}${memBlockSuffix}${rulesBlock}${effortHint}${summaryBlock}${tsBlockSuffix}`;
   return { staticSystem, dynamicContext };
 }
 
@@ -1913,6 +2745,187 @@ function closeUnclosedStepboardBlocksDirect(text = '') {
   return out.join('');
 }
 
+const _SEARCH_VISUAL_TOOL_OPENAI = {
+  type: 'function',
+  function: {
+    name: 'search_visual_example',
+    description:
+      '检索权威科普事例实图（Wikimedia Commons / 中英文 Wikipedia / 公开科普图源），返回经核验的 HTTPS 图片链接与出处供输出三行 ```figure 实图卡。讲解物理装置、电路硬件、生物解剖、地理地貌或经典实物结构时主动调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '要配图的中文或英文核心概念与实物名称' },
+        en_query: { type: 'string', description: '可选：英文学术检索词，有助命中高清原理图' },
+        limit: { type: 'integer', description: '返回图片张数（1-3，默认 2）' },
+      },
+      required: ['query'],
+    },
+  },
+};
+
+const _SEARCH_VISUAL_TOOL_ANTHROPIC = {
+  name: 'search_visual_example',
+  description: _SEARCH_VISUAL_TOOL_OPENAI.function.description,
+  input_schema: _SEARCH_VISUAL_TOOL_OPENAI.function.parameters,
+};
+
+const _SEARCH_VISUAL_TOOL_GEMINI = {
+  function_declarations: [
+    {
+      name: 'search_visual_example',
+      description: _SEARCH_VISUAL_TOOL_OPENAI.function.description,
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          query: { type: 'STRING', description: 'Concept or apparatus name to search' },
+          en_query: { type: 'STRING', description: 'Optional English academic query' },
+          limit: { type: 'INTEGER', description: '1-3 images' },
+        },
+        required: ['query'],
+      },
+    },
+  ],
+};
+
+function _extractFirstJson(rawText = '') {
+  const s = String(rawText || '').trim();
+  if (!s) return null;
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const cand = fenced ? fenced[1].trim() : s;
+  try {
+    return JSON.parse(cand);
+  } catch {}
+  const firstBrace = cand.indexOf('{');
+  const lastBrace = cand.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      return JSON.parse(cand.slice(firstBrace, lastBrace + 1));
+    } catch {}
+  }
+  const firstArr = cand.indexOf('[');
+  const lastArr = cand.lastIndexOf(']');
+  if (firstArr >= 0 && lastArr > firstArr) {
+    try {
+      return JSON.parse(cand.slice(firstArr, lastArr + 1));
+    } catch {}
+  }
+  return null;
+}
+
+export async function completeDirectJsonTurn({
+  systemPrompt = '',
+  userPrompt = '',
+  modelEntry = null,
+  maxTokens = 2800,
+  signal,
+} = {}) {
+  const entry = modelEntry || getActiveDirectModel();
+  if (!entry) {
+    throw new Error(_isMobEnv ? '请先在设置中配置一个手机直连模型' : '请先配置一个可用模型');
+  }
+  const key = loadModelSecretKey(entry.id);
+  if (!entry.isOnDevice && !key) {
+    throw new Error(`模型 ${entry.name || entry.model} 尚未填写 API 密钥`);
+  }
+  const base = resolveActualEndpointUrl(entry);
+  const proto = entry.protocol || entry.provider || 'openai';
+  let fullText = '';
+
+  if (proto === 'anthropic') {
+    await streamHttpLines({
+      url: `${base}/v1/messages`,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: entry.model,
+        system: systemPrompt || 'You are a precise JSON assistant.',
+        max_tokens: maxTokens,
+        stream: true,
+        messages: [{ role: 'user', content: userPrompt }],
+      }),
+      signal,
+      onLine: (ln) => {
+        if (!ln.startsWith('data:')) return;
+        try {
+          const ev = JSON.parse(ln.slice(5).trim());
+          if (ev.type === 'content_block_delta' && ev.delta?.text) fullText += ev.delta.text;
+        } catch {}
+      },
+    });
+  } else if (proto === 'gemini') {
+    const gemUrl = `${base}/models/${encodeURIComponent(entry.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(key)}`;
+    await streamHttpLines({
+      url: gemUrl,
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({
+        ...(systemPrompt ? { system_instruction: { parts: [{ text: systemPrompt }] } } : {}),
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: { maxOutputTokens: maxTokens },
+      }),
+      signal,
+      onLine: (ln) => {
+        if (!ln.startsWith('data:')) return;
+        try {
+          const ev = JSON.parse(ln.slice(5).trim());
+          const parts = ev?.candidates?.[0]?.content?.parts || [];
+          for (const pt of parts) {
+            if (pt?.text && !pt.thought) fullText += pt.text;
+          }
+        } catch {}
+      },
+    });
+  } else {
+    const hdrs = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
+    if (key) {
+      hdrs.Authorization = `Bearer ${key}`;
+      if (/\.openai\.azure\.com/i.test(base)) hdrs['api-key'] = key;
+    }
+    const msgs = [];
+    if (systemPrompt) msgs.push({ role: 'system', content: systemPrompt });
+    msgs.push({ role: 'user', content: userPrompt });
+    const reqBody = { model: entry.model, messages: msgs, max_tokens: maxTokens, stream: true };
+    if (/(?:^|\/)qwen3|qwq/i.test(String(entry.model || '').toLowerCase())) {
+      reqBody.enable_thinking = false;
+    }
+    let rawFallback = '';
+    let sawSse = false;
+    await streamHttpLines({
+      url: `${base}/chat/completions`,
+      headers: hdrs,
+      body: JSON.stringify(reqBody),
+      signal,
+      onLine: (ln) => {
+        const trimmed = String(ln || '').trim();
+        if (!trimmed) return;
+        if (!trimmed.startsWith('data:')) {
+          if (!sawSse) rawFallback += trimmed;
+          return;
+        }
+        sawSse = true;
+        const raw = trimmed.slice(5).trim();
+        if (!raw || raw === '[DONE]') return;
+        try {
+          const ev = JSON.parse(raw);
+          const d = ev?.choices?.[0]?.delta?.content || '';
+          if (d) fullText += d;
+        } catch {}
+      },
+    });
+    if (!sawSse && rawFallback) {
+      try {
+        const whole = JSON.parse(rawFallback);
+        fullText = whole?.choices?.[0]?.message?.content || '';
+      } catch {}
+    }
+  }
+  const cleanText = fullText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  return { text: cleanText, json: _extractFirstJson(cleanText) };
+}
+
 export async function streamDirectChatTurn({
   session,
   historyMessages = [],
@@ -1920,6 +2933,7 @@ export async function streamDirectChatTurn({
   images = [],
   attachments = [],
   skills = [],
+  quickToggles = null,
   modelEntry,
   tutorName = 'AI 导师',
   effort = 'medium',
@@ -1946,14 +2960,22 @@ export async function streamDirectChatTurn({
   const rag = retrieveLocalStudyContext(userContent, session?.kb_ids || []);
   const rules = loadLocalLearnRules();
   const appliedHabits = filterLocalLearnRulesForSession(rules, session);
-  const activeSkills = resolveDirectActiveSkills(skills, userContent);
+  const tsPrefs = loadLocalTeachingStylePrefs();
+  const privacyPrefs = loadLocalPrivacyPrefs();
+  const canSearchImages =
+    tsPrefs.figure_cards_enabled !== false &&
+    tsPrefs.visual_density !== 'minimal' &&
+    !privacyPrefs.airgapped_offline &&
+    !modelEntry.isOnDevice;
+  const activeSkills = resolveDirectActiveSkills(skills, userContent, tsPrefs, quickToggles);
   const visualActive = activeSkills.some((s) => s.id === 'visual');
   if (activeSkills.length) {
     onEvent?.('skills_active', { skills: activeSkills.map((s) => ({ id: s.id, name: s.name })) });
   }
   const uiLang = getUiLang();
   const visualContinuity = visualActive ? extractDirectVisualContinuity(historyMessages, uiLang) : [];
-  const { staticSystem: sysPrompt, dynamicContext } = buildDirectPromptParts({
+  const memoryArchive = loadLocalMemoryArchive();
+  const { staticSystem: sysPrompt, dynamicContext: initialDynamicContext } = buildDirectPromptParts({
     session,
     tutorName,
     rules,
@@ -1962,7 +2984,12 @@ export async function streamDirectChatTurn({
     effort: visualActive && (effort === 'minimal' || effort === 'low') ? 'medium' : effort,
     activeSkills,
     visualContinuity,
+    teachingStyle: tsPrefs,
+    memoryMarkdown: memoryArchive.markdown,
+    quickToggles,
+    canSearchImages,
   });
+  let dynamicContext = initialDynamicContext;
 
   if (rag.sources.length) {
     onEvent?.('sources', { sources: rag.sources });
@@ -2040,8 +3067,7 @@ export async function streamDirectChatTurn({
       : uiLang === 'ja'
       ? 'この画像を確認して解説してください。'
       : '请查看并解析这张图片';
-  // Claude Code / DeepSeek 静动分离：易变的 RAG 与脉络注入当前轮用户尾块，绝不污染静态 system 前缀以最大化 KV 缓存命中
-  const userPayloadText = dynamicContext ? `${dynamicContext}\n\n${finalUserText}` : finalUserText;
+  let userPayloadText = dynamicContext ? `${dynamicContext}\n\n${finalUserText}` : finalUserText;
 
   const base = resolveActualEndpointUrl(modelEntry);
   const proto = modelEntry.protocol || modelEntry.provider || 'openai';
@@ -2051,6 +3077,67 @@ export async function streamDirectChatTurn({
   let realInputTokens = 0;
   let realOutputTokens = 0;
   let realCachedTokens = 0;
+  const roundAnswers = [];
+
+  const _isRewriteOverlap = (prevTxt, nextTxt) => {
+    const cleanNorm = (s) =>
+      String(s || '')
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/[#>*`\-_\[\]()（）【】“”"'：:，,。！？!\s]+/g, '')
+        .toLowerCase();
+    const a = cleanNorm(prevTxt);
+    const b = cleanNorm(nextTxt);
+    if (a.length < 36 || b.length < 36) return false;
+    if (b.includes(a.slice(0, Math.min(60, a.length)))) return true;
+    const firstLine = (s) => (String(s || '').split(/\r?\n/).map((l) => l.replace(/^[#>*\-\s]+/, '').trim()).find((l) => l.length >= 8) || '');
+    const fa = firstLine(prevTxt);
+    const fb = firstLine(nextTxt);
+    if (fa && fb && fa === fb) return true;
+    const toBigrams = (s) => {
+      const set = new Set();
+      const lim = Math.min(s.length - 1, 800);
+      for (let i = 0; i < lim; i++) set.add(s.slice(i, i + 2));
+      return set;
+    };
+    const sa = toBigrams(a);
+    const sb = toBigrams(b);
+    if (!sa.size || !sb.size) return false;
+    let inter = 0;
+    for (const bg of sa) if (sb.has(bg)) inter++;
+    const jaccard = inter / (sa.size + sb.size - inter);
+    return jaccard >= 0.45;
+  };
+
+  const commitRoundText = (roundText) => {
+    const clean = String(roundText || '').trim();
+    if (!clean) return;
+    if (roundAnswers.length > 0 && roundAnswers.some((prev) => _isRewriteOverlap(prev, clean))) {
+      roundAnswers.length = 0;
+      roundAnswers.push(clean);
+      fullAnswer = clean;
+      onEvent?.('text_replace', { text: fullAnswer });
+    } else {
+      roundAnswers.push(clean);
+      fullAnswer = roundAnswers.join('\n\n');
+    }
+  };
+
+  const runVisualToolCall = async (callId, argsObj = {}, priorDraftLen = 0) => {
+    const qStr = String(argsObj?.query || finalUserText || '').trim().slice(0, 100);
+    const enStr = String(argsObj?.en_query || '').trim().slice(0, 100);
+    const lim = Math.max(1, Math.min(3, Number(argsObj?.limit) || 2));
+    onEvent?.('tool_call', { id: callId, name: 'search_visual_example', args: { query: qStr, ...(enStr ? { en_query: enStr } : {}), limit: lim } });
+    const res = await searchDirectVisualExamples(qStr, { enQuery: enStr, limit: lim });
+    const summaryText = res.ok && res.items.length
+      ? `找到 ${res.items.length} 张核验实图：\n${res.items.map((it, idx) => `${idx + 1}. url=${it.url} | title=${it.title} | source=${it.source} | source_url=${it.source_url}`).join('\n')}`
+      : res.fallback_hint || '未检索到合适实图，请直接用 stepboard / plot / mermaid 展示。';
+    onEvent?.('tool_result', { id: callId, name: 'search_visual_example', result: summaryText });
+    const payloadObj =
+      priorDraftLen >= 80
+        ? { ...res, no_repeat_hint: '上一轮已输出正文，请只补充实图卡或尚未讲到的新内容，切勿重复复述前文。' }
+        : res;
+    return JSON.stringify(payloadObj);
+  };
 
   if (proto === 'anthropic') {
     const userBlocks = [];
@@ -2061,55 +3148,94 @@ export async function streamDirectChatTurn({
       }
     }
     userBlocks.push({ type: 'text', text: userPayloadText || fallbackAnalyzeText });
-
-    await streamHttpLines({
-      url: `${base}/v1/messages`,
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-        'x-api-key': key,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: modelEntry.model,
-        system: [{ type: 'text', text: sysPrompt, cache_control: { type: 'ephemeral' } }],
-        max_tokens: visualActive ? (activeSkills.length > 1 || rag.sources.length > 0 ? 20480 : 16384) : 4096,
-        stream: true,
-        messages: [...cleanHist, { role: 'user', content: userBlocks }],
-      }),
-      signal,
-      onLine: (ln) => {
-        if (!ln.startsWith('data:')) return;
-        const raw = ln.slice(5).trim();
-        if (!raw) return;
-        try {
-          const ev = JSON.parse(raw);
-          if (ev.type === 'message_start' && ev.message?.usage) {
-            const u = ev.message.usage;
-            realInputTokens = Number(u.input_tokens || 0) + Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
-            realCachedTokens = Number(u.cache_read_input_tokens || 0);
-          } else if (ev.type === 'message_delta' && ev.usage) {
-            realOutputTokens = Number(ev.usage.output_tokens || realOutputTokens);
-          } else if (ev.type === 'content_block_delta') {
-            if (ev.delta?.type === 'thinking_delta' && ev.delta.thinking) {
-              if (!thinkingOpened) {
-                thinkingOpened = true;
-                onEvent?.('text', { delta: '<think>' });
+    const antMsgs = [...cleanHist, { role: 'user', content: userBlocks }];
+    for (let round = 0; round < 3; round++) {
+      const toolCalls = [];
+      let curTool = null;
+      let roundText = '';
+      await streamHttpLines({
+        url: `${base}/v1/messages`,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          'x-api-key': key,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: modelEntry.model,
+          system: [{ type: 'text', text: sysPrompt, cache_control: { type: 'ephemeral' } }],
+          max_tokens: visualActive ? (activeSkills.length > 1 || rag.sources.length > 0 ? 20480 : 16384) : 6144,
+          stream: true,
+          ...(canSearchImages && round < 2 ? { tools: [_SEARCH_VISUAL_TOOL_ANTHROPIC] } : {}),
+          messages: antMsgs,
+        }),
+        signal,
+        onLine: (ln) => {
+          if (!ln.startsWith('data:')) return;
+          const raw = ln.slice(5).trim();
+          if (!raw) return;
+          try {
+            const ev = JSON.parse(raw);
+            if (ev.type === 'message_start' && ev.message?.usage) {
+              const u = ev.message.usage;
+              realInputTokens += Number(u.input_tokens || 0) + Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
+              realCachedTokens += Number(u.cache_read_input_tokens || 0);
+            } else if (ev.type === 'message_delta' && ev.usage) {
+              realOutputTokens += Number(ev.usage.output_tokens || 0);
+            } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
+              curTool = { id: ev.content_block.id || `tc_${Date.now()}`, name: ev.content_block.name || 'search_visual_example', inputStr: '' };
+              toolCalls.push(curTool);
+            } else if (ev.type === 'content_block_stop') {
+              curTool = null;
+            } else if (ev.type === 'content_block_delta') {
+              if (ev.delta?.type === 'input_json_delta' && curTool) {
+                curTool.inputStr += ev.delta.partial_json || '';
+              } else if (ev.delta?.type === 'thinking_delta' && ev.delta.thinking) {
+                if (!thinkingOpened) {
+                  thinkingOpened = true;
+                  onEvent?.('text', { delta: '<think>' });
+                }
+                reasoningBuf += ev.delta.thinking;
+                onEvent?.('text', { delta: ev.delta.thinking });
+              } else if (ev.delta?.text) {
+                if (thinkingOpened) {
+                  thinkingOpened = false;
+                  onEvent?.('text', { delta: '</think>\n\n' });
+                }
+                roundText += ev.delta.text;
+                if (round === 0) {
+                  fullAnswer += ev.delta.text;
+                  onEvent?.('text', { delta: ev.delta.text });
+                }
               }
-              reasoningBuf += ev.delta.thinking;
-              onEvent?.('text', { delta: ev.delta.thinking });
-            } else if (ev.delta?.text) {
-              if (thinkingOpened) {
-                thinkingOpened = false;
-                onEvent?.('text', { delta: '</think>\n\n' });
-              }
-              fullAnswer += ev.delta.text;
-              onEvent?.('text', { delta: ev.delta.text });
             }
+          } catch {}
+        },
+      });
+      if (roundText.trim()) {
+        if (round > 0) {
+          const prevLen = roundAnswers.length;
+          commitRoundText(roundText);
+          if (roundAnswers.length > prevLen) {
+            onEvent?.('text', { delta: (prevLen > 0 ? '\n\n' : '') + roundText.trim() });
           }
-        } catch {}
-      },
-    });
+        } else {
+          roundAnswers.push(roundText.trim());
+        }
+      }
+      if (!toolCalls.length || round >= 2) break;
+      const asstBlocks = [];
+      if (roundText) asstBlocks.push({ type: 'text', text: roundText });
+      const resultBlocks = [];
+      for (const tc of toolCalls) {
+        let parsedArgs = {};
+        try { parsedArgs = JSON.parse(tc.inputStr || '{}'); } catch {}
+        asstBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: parsedArgs });
+        const outJson = await runVisualToolCall(tc.id, parsedArgs, roundText.trim().length);
+        resultBlocks.push({ type: 'tool_result', tool_use_id: tc.id, content: outJson });
+      }
+      antMsgs.push({ role: 'assistant', content: asstBlocks }, { role: 'user', content: resultBlocks });
+    }
   } else if (proto === 'gemini') {
     const contents = cleanHist.map((m) => ({
       role: m.role === 'assistant' ? 'model' : 'user',
@@ -2124,47 +3250,80 @@ export async function streamDirectChatTurn({
     contents.push({ role: 'user', parts: uParts });
 
     const gemUrl = `${base}/models/${encodeURIComponent(modelEntry.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(key)}`;
-    await streamHttpLines({
-      url: gemUrl,
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: sysPrompt }] },
-        contents,
-      }),
-      signal,
-      onLine: (ln) => {
-        if (!ln.startsWith('data:')) return;
-        const raw = ln.slice(5).trim();
-        if (!raw) return;
-        try {
-          const ev = JSON.parse(raw);
-          if (ev.usageMetadata) {
-            realInputTokens = Number(ev.usageMetadata.promptTokenCount || realInputTokens);
-            realOutputTokens = Number(ev.usageMetadata.candidatesTokenCount || realOutputTokens);
-            realCachedTokens = Number(ev.usageMetadata.cachedContentTokenCount || realCachedTokens);
-          }
-          const parts = ev?.candidates?.[0]?.content?.parts || [];
-          for (const pt of parts) {
-            if (!pt?.text) continue;
-            if (pt.thought) {
-              if (!thinkingOpened) {
-                thinkingOpened = true;
-                onEvent?.('text', { delta: '<think>' });
-              }
-              reasoningBuf += pt.text;
-              onEvent?.('text', { delta: pt.text });
-            } else {
-              if (thinkingOpened) {
-                thinkingOpened = false;
-                onEvent?.('text', { delta: '</think>\n\n' });
-              }
-              fullAnswer += pt.text;
-              onEvent?.('text', { delta: pt.text });
+    for (let round = 0; round < 3; round++) {
+      const fnCalls = [];
+      let roundText = '';
+      await streamHttpLines({
+        url: gemUrl,
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: sysPrompt }] },
+          ...(canSearchImages && round < 2 ? { tools: [_SEARCH_VISUAL_TOOL_GEMINI] } : {}),
+          contents,
+        }),
+        signal,
+        onLine: (ln) => {
+          if (!ln.startsWith('data:')) return;
+          const raw = ln.slice(5).trim();
+          if (!raw) return;
+          try {
+            const ev = JSON.parse(raw);
+            if (ev.usageMetadata) {
+              realInputTokens = Number(ev.usageMetadata.promptTokenCount || realInputTokens);
+              realOutputTokens = Number(ev.usageMetadata.candidatesTokenCount || realOutputTokens);
+              realCachedTokens = Number(ev.usageMetadata.cachedContentTokenCount || realCachedTokens);
             }
+            const parts = ev?.candidates?.[0]?.content?.parts || [];
+            for (const pt of parts) {
+              if (pt?.functionCall?.name) {
+                fnCalls.push({ id: `gtc_${Date.now()}_${fnCalls.length}`, name: pt.functionCall.name, args: pt.functionCall.args || {} });
+                continue;
+              }
+              if (!pt?.text) continue;
+              if (pt.thought) {
+                if (!thinkingOpened) {
+                  thinkingOpened = true;
+                  onEvent?.('text', { delta: '<think>' });
+                }
+                reasoningBuf += pt.text;
+                onEvent?.('text', { delta: pt.text });
+              } else {
+                if (thinkingOpened) {
+                  thinkingOpened = false;
+                  onEvent?.('text', { delta: '</think>\n\n' });
+                }
+                roundText += pt.text;
+                if (round === 0) {
+                  fullAnswer += pt.text;
+                  onEvent?.('text', { delta: pt.text });
+                }
+              }
+            }
+          } catch {}
+        },
+      });
+      if (roundText.trim()) {
+        if (round > 0) {
+          const prevLen = roundAnswers.length;
+          commitRoundText(roundText);
+          if (roundAnswers.length > prevLen) {
+            onEvent?.('text', { delta: (prevLen > 0 ? '\n\n' : '') + roundText.trim() });
           }
-        } catch {}
-      },
-    });
+        } else {
+          roundAnswers.push(roundText.trim());
+        }
+      }
+      if (!fnCalls.length || round >= 2) break;
+      contents.push({ role: 'model', parts: fnCalls.map((fc) => ({ functionCall: { name: fc.name, args: fc.args } })) });
+      const respParts = [];
+      for (const fc of fnCalls) {
+        const outJson = await runVisualToolCall(fc.id, fc.args, roundText.trim().length);
+        let parsedResp = {};
+        try { parsedResp = JSON.parse(outJson); } catch { parsedResp = { result: outJson }; }
+        respParts.push({ functionResponse: { name: fc.name, response: parsedResp } });
+      }
+      contents.push({ role: 'user', parts: respParts });
+    }
   } else {
     const oaMsgs = [{ role: 'system', content: sysPrompt }, ...cleanHist];
     if (images && images.length) {
@@ -2177,116 +3336,250 @@ export async function streamDirectChatTurn({
       oaMsgs.push({ role: 'user', content: userPayloadText });
     }
 
-    const reqBody = {
-      model: modelEntry.model,
-      messages: oaMsgs,
-      stream: true,
-      stream_options: { include_usage: true },
-    };
     const mLow = String(modelEntry.model || '').toLowerCase();
     const isQwen3 = /(?:^|\/)qwen3|qwq/i.test(mLow);
-    if (/\b(?:o1|o3|o4|gpt-5)/i.test(mLow) && ['low', 'medium', 'high'].includes(effort)) {
-      reqBody.reasoning_effort = effort;
-    } else if (isQwen3) {
-      if (effort === 'off') {
-        reqBody.enable_thinking = false;
-      } else {
-        const tbMap = { minimal: 256, low: 512, medium: 768, high: 2048, max: 4096 };
-        reqBody.enable_thinking = true;
-        reqBody.thinking_budget = tbMap[effort] || 768;
-      }
-    }
-    if (/^https:\/\/api\.openai\.com\b/i.test(base) && session?.id) {
-      reqBody.prompt_cache_key = `kw-${String(session.id).slice(0, 24)}`;
-    }
-
     const hdrs = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
     if (key) {
       hdrs.Authorization = `Bearer ${key}`;
       if (/\.openai\.azure\.com/i.test(base)) hdrs['api-key'] = key;
     }
 
-    let rawJsonAccum = '';
-    let gotSseLine = false;
-    await streamHttpLines({
-      url: `${base}/chat/completions`,
-      headers: hdrs,
-      body: JSON.stringify(reqBody),
-      signal,
-      onLine: (ln) => {
-        const trimmed = String(ln || '').trim();
-        if (!trimmed) return;
-        if (!trimmed.startsWith('data:')) {
-          if (!gotSseLine) rawJsonAccum += trimmed;
-          return;
+    let allowTools = canSearchImages;
+    for (let round = 0; round < 3; round++) {
+      const reqBody = {
+        model: modelEntry.model,
+        messages: oaMsgs,
+        stream: true,
+        stream_options: { include_usage: true },
+      };
+      if (allowTools && round < 2) {
+        reqBody.tools = [_SEARCH_VISUAL_TOOL_OPENAI];
+        reqBody.tool_choice = 'auto';
+      }
+      if (/\b(?:o1|o3|o4|gpt-5)/i.test(mLow) && ['low', 'medium', 'high'].includes(effort)) {
+        reqBody.reasoning_effort = effort;
+      } else if (isQwen3) {
+        if (effort === 'off') {
+          reqBody.enable_thinking = false;
+        } else {
+          const tbMap = { minimal: 256, low: 512, medium: 768, high: 2048, max: 4096 };
+          reqBody.enable_thinking = true;
+          reqBody.thinking_budget = tbMap[effort] || 768;
         }
-        gotSseLine = true;
-        const raw = trimmed.slice(5).trim();
-        if (!raw || raw === '[DONE]') return;
+      }
+      if (/^https:\/\/api\.openai\.com\b/i.test(base) && session?.id) {
+        reqBody.prompt_cache_key = `kw-${String(session.id).slice(0, 24)}`;
+      }
+
+      let rawJsonAccum = '';
+      let gotSseLine = false;
+      let roundContent = '';
+      const tcMap = new Map();
+
+      try {
+        await streamHttpLines({
+          url: `${base}/chat/completions`,
+          headers: hdrs,
+          body: JSON.stringify(reqBody),
+          signal,
+          onLine: (ln) => {
+            const trimmed = String(ln || '').trim();
+            if (!trimmed) return;
+            if (!trimmed.startsWith('data:')) {
+              if (!gotSseLine) rawJsonAccum += trimmed;
+              return;
+            }
+            gotSseLine = true;
+            const raw = trimmed.slice(5).trim();
+            if (!raw || raw === '[DONE]') return;
+            try {
+              const ev = JSON.parse(raw);
+              if (ev?.usage) {
+                realInputTokens = Number(ev.usage.prompt_tokens || realInputTokens);
+                realOutputTokens = Number(ev.usage.completion_tokens || realOutputTokens);
+                realCachedTokens = Number(
+                  ev.usage.prompt_tokens_details?.cached_tokens ??
+                    ev.usage.prompt_cache_hit_tokens ??
+                    ev.usage.cached_tokens ??
+                    realCachedTokens
+                );
+              }
+              const deltaObj = ev?.choices?.[0]?.delta || {};
+              if (Array.isArray(deltaObj.tool_calls)) {
+                for (const dtc of deltaObj.tool_calls) {
+                  const idx = Number(dtc.index ?? 0);
+                  if (!tcMap.has(idx)) {
+                    tcMap.set(idx, { id: dtc.id || `tc_${Date.now()}_${idx}`, name: dtc.function?.name || '', arguments: '' });
+                  }
+                  const rec = tcMap.get(idx);
+                  if (dtc.id) rec.id = dtc.id;
+                  if (dtc.function?.name) rec.name = dtc.function.name;
+                  if (dtc.function?.arguments) rec.arguments += dtc.function.arguments;
+                }
+              }
+              const rDelta = deltaObj.reasoning_content || deltaObj.reasoning || '';
+              const cDelta = deltaObj.content || '';
+              if (rDelta) {
+                if (!thinkingOpened) {
+                  thinkingOpened = true;
+                  onEvent?.('text', { delta: '<think>' });
+                }
+                reasoningBuf += rDelta;
+                onEvent?.('text', { delta: rDelta });
+              }
+              if (cDelta) {
+                if (thinkingOpened) {
+                  thinkingOpened = false;
+                  onEvent?.('text', { delta: '</think>\n\n' });
+                }
+                roundContent += cDelta;
+                if (round === 0) {
+                  fullAnswer += cDelta;
+                  onEvent?.('text', { delta: cDelta });
+                }
+              }
+            } catch {}
+          },
+        });
+      } catch (toolErr) {
+        if (allowTools && round === 0 && !roundContent && /(?:400|422|tool|function)/i.test(String(toolErr?.message || ''))) {
+          allowTools = false;
+          // 网关不支持 tools 参数时平滑回退：若本轮带视觉/实图诉求则预先检索核验实图注入上下文
+          if (canSearchImages && (_VISUAL_CUE_RE.test(finalUserText) || quickToggles?.visual_examples)) {
+            const prefetched = await searchDirectVisualExamples(finalUserText, { limit: 2 }).catch(() => null);
+            if (prefetched?.ok && prefetched.items?.length) {
+              const rebuilt = buildDirectPromptParts({
+                session,
+                tutorName,
+                rules,
+                ragSnippets: rag.snippets,
+                logicChain,
+                effort,
+                activeSkills,
+                visualContinuity,
+                teachingStyle: tsPrefs,
+                memoryMarkdown: memoryArchive.markdown,
+                quickToggles,
+                visualCandidates: prefetched.items,
+                canSearchImages: false,
+              });
+              dynamicContext = rebuilt.dynamicContext;
+              userPayloadText = dynamicContext ? `${dynamicContext}\n\n${finalUserText}` : finalUserText;
+              oaMsgs[0] = { role: 'system', content: rebuilt.staticSystem };
+              if (typeof oaMsgs[oaMsgs.length - 1]?.content === 'string') {
+                oaMsgs[oaMsgs.length - 1].content = userPayloadText;
+              }
+            }
+          }
+          round = -1;
+          continue;
+        }
+        throw toolErr;
+      }
+
+      // 兼容部分未返回 SSE 而直接返回完整 JSON 的网关
+      if (!gotSseLine && rawJsonAccum) {
         try {
-          const ev = JSON.parse(raw);
-          if (ev?.usage) {
-            realInputTokens = Number(ev.usage.prompt_tokens || realInputTokens);
-            realOutputTokens = Number(ev.usage.completion_tokens || realOutputTokens);
+          const whole = JSON.parse(rawJsonAccum);
+          if (whole?.usage) {
+            realInputTokens = Number(whole.usage.prompt_tokens || realInputTokens);
+            realOutputTokens = Number(whole.usage.completion_tokens || realOutputTokens);
             realCachedTokens = Number(
-              ev.usage.prompt_tokens_details?.cached_tokens ??
-                ev.usage.prompt_cache_hit_tokens ??
-                ev.usage.cached_tokens ??
+              whole.usage.prompt_tokens_details?.cached_tokens ??
+                whole.usage.prompt_cache_hit_tokens ??
                 realCachedTokens
             );
           }
-          const deltaObj = ev?.choices?.[0]?.delta || {};
-          const rDelta = deltaObj.reasoning_content || deltaObj.reasoning || '';
-          const cDelta = deltaObj.content || '';
-          if (rDelta) {
-            if (!thinkingOpened) {
-              thinkingOpened = true;
-              onEvent?.('text', { delta: '<think>' });
-            }
-            reasoningBuf += rDelta;
-            onEvent?.('text', { delta: rDelta });
+          const msgObj = whole?.choices?.[0]?.message || {};
+          if (Array.isArray(msgObj.tool_calls)) {
+            msgObj.tool_calls.forEach((tc, idx) => {
+              tcMap.set(idx, {
+                id: tc.id || `tc_${Date.now()}_${idx}`,
+                name: tc.function?.name || 'search_visual_example',
+                arguments: tc.function?.arguments || '{}',
+              });
+            });
           }
-          if (cDelta) {
-            if (thinkingOpened) {
-              thinkingOpened = false;
-              onEvent?.('text', { delta: '</think>\n\n' });
+          const rTxt = msgObj.reasoning_content || msgObj.reasoning || '';
+          const cTxt = msgObj.content || '';
+          if (rTxt) {
+            reasoningBuf += rTxt;
+            onEvent?.('text', { delta: `<think>${rTxt}</think>\n\n` });
+          }
+          if (cTxt) {
+            roundContent += cTxt;
+            if (round === 0) {
+              fullAnswer += cTxt;
+              onEvent?.('text', { delta: cTxt });
             }
-            fullAnswer += cDelta;
-            onEvent?.('text', { delta: cDelta });
           }
         } catch {}
-      },
-    });
-    // 兼容部分未返回 SSE 而直接返回完整 JSON 的网关
-    if (!gotSseLine && rawJsonAccum) {
-      try {
-        const whole = JSON.parse(rawJsonAccum);
-        if (whole?.usage) {
-          realInputTokens = Number(whole.usage.prompt_tokens || realInputTokens);
-          realOutputTokens = Number(whole.usage.completion_tokens || realOutputTokens);
-          realCachedTokens = Number(
-            whole.usage.prompt_tokens_details?.cached_tokens ??
-              whole.usage.prompt_cache_hit_tokens ??
-              realCachedTokens
-          );
+      }
+
+      if (roundContent.trim()) {
+        if (round > 0) {
+          const prevLen = roundAnswers.length;
+          commitRoundText(roundContent);
+          if (roundAnswers.length > prevLen) {
+            onEvent?.('text', { delta: (prevLen > 0 ? '\n\n' : '') + roundContent.trim() });
+          }
+        } else {
+          roundAnswers.push(roundContent.trim());
         }
-        const msgObj = whole?.choices?.[0]?.message || {};
-        const rTxt = msgObj.reasoning_content || msgObj.reasoning || '';
-        const cTxt = msgObj.content || '';
-        if (rTxt) {
-          reasoningBuf += rTxt;
-          onEvent?.('text', { delta: `<think>${rTxt}</think>\n\n` });
-        }
-        if (cTxt) {
-          fullAnswer += cTxt;
-          onEvent?.('text', { delta: cTxt });
-        }
-      } catch {}
+      }
+
+      const calls = Array.from(tcMap.values()).filter((tc) => tc.name);
+      if (!calls.length || round >= 2) break;
+      oaMsgs.push({
+        role: 'assistant',
+        content: roundContent || null,
+        tool_calls: calls.map((tc) => ({
+          id: tc.id,
+          type: 'function',
+          function: { name: tc.name, arguments: tc.arguments || '{}' },
+        })),
+      });
+      for (const tc of calls) {
+        let parsedArgs = {};
+        try { parsedArgs = JSON.parse(tc.arguments || '{}'); } catch {}
+        const outJson = await runVisualToolCall(tc.id, parsedArgs, roundContent.trim().length);
+        oaMsgs.push({ role: 'tool', tool_call_id: tc.id, content: outJson });
+      }
     }
   }
 
   if (thinkingOpened) {
+    thinkingOpened = false;
     onEvent?.('text', { delta: '</think>\n\n' });
+  }
+
+  // 空正文（仅思考无正文）自动静默续写守卫：关闭思考重试 1 步，绝不落库空白回复气泡
+  if (!fullAnswer.trim() && reasoningBuf.trim() && !signal?.aborted) {
+    try {
+      const recoveryPrompt =
+        uiLang === 'en'
+          ? `The previous internal reasoning did not emit a learner-facing answer. Based on the learner's message below, output the complete final answer directly now (no <think> tags):\n\n${finalUserText}`
+          : `刚才的内部思考未向学习者输出正式正文。请直接针对学习者下面的问题输出完整、清晰的最终回答（不要再输出思考标签）：\n\n${finalUserText}`;
+      const recRes = await completeDirectJsonTurn({
+        systemPrompt: sysPrompt,
+        userPrompt: recoveryPrompt,
+        modelEntry,
+        maxTokens: 4096,
+        signal,
+      });
+      const recTxt = String(recRes?.text || '').trim();
+      if (recTxt) {
+        fullAnswer = recTxt;
+        onEvent?.('text', { delta: fullAnswer });
+      }
+    } catch {}
+    if (!fullAnswer.trim()) {
+      fullAnswer =
+        uiLang === 'en'
+          ? '(Thinking finished without emitting a final answer. Please retry or rephrase your question.)'
+          : '（本轮思考完成后暂未生成正文，请点击重新生成或换个问法继续。）';
+      onEvent?.('text', { delta: fullAnswer });
+    }
   }
 
   // 未闭合分步白板 SVG 收口保护（防手机直连模型截断吞掉后续推导或渲染坏块）

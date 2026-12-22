@@ -18,6 +18,11 @@ const CACHE_PREFIX = 'kw_cache:';
 // 移动端局域网断路器（借鉴 LocalSend / LiveSync 容错模式）：电脑休眠或离开 Wi-Fi 时立即走本地离线缓存，零卡顿不挂起，后台静默探测自动恢复
 let _lanCircuitDownUntil = 0;
 let _lanRecoveryProbeInFlight = false;
+let _directAiProbe = null;
+
+export function registerDirectAiProbe(fn) {
+  _directAiProbe = typeof fn === 'function' ? fn : null;
+}
 
 export function resetLanCircuit() {
   _lanCircuitDownUntil = 0;
@@ -25,6 +30,25 @@ export function resetLanCircuit() {
 
 export function isLanCircuitOpen() {
   return Date.now() < _lanCircuitDownUntil;
+}
+
+export function isDesktopConnected() {
+  return !isMobileUnconfigured() && !isLanCircuitOpen();
+}
+
+export function hasLocalOrDirectAi(directReadyFn = null) {
+  if (isDesktopConnected()) return true;
+  try {
+    const fn = typeof directReadyFn === 'function' ? directReadyFn : _directAiProbe;
+    return Boolean(fn ? fn() : false);
+  } catch {
+    return false;
+  }
+}
+
+export function needsDesktopCompute(feature) {
+  if (isDesktopConnected()) return false;
+  return feature === 'native_code_sandbox' || feature === 'project_workspace' || feature === 'whisper_media';
 }
 
 export function listTrustedLanPeers() {
@@ -266,8 +290,8 @@ export function mergeUserPreferencesLww(localPrefs, remotePrefs, { learnProfile 
   };
 }
 
-function synthesizeOfflineFallback(method, path) {
-  return _synthesizeOfflineFallback(method, path, { cacheGet, mergeUserPreferencesLww });
+function synthesizeOfflineFallback(method, path, body = undefined) {
+  return _synthesizeOfflineFallback(method, path, { cacheGet, mergeUserPreferencesLww, body });
 }
 
 export async function loadLanHints() {
@@ -564,7 +588,7 @@ export async function testBackendHealth(baseUrl = getApiBase()) {
 async function request(method, path, body, isForm = false, reqOpts = null) {
   // 手机端尚未绑定电脑 IP 时立即优先走离线同步缓存，不向手机自身发起无效请求
   if (isMobileUnconfigured()) {
-    const offline = synthesizeOfflineFallback(method, path);
+    const offline = synthesizeOfflineFallback(method, path, body);
     if (offline !== undefined) return offline;
     const err = new Error(formatApiError({ error_code: 'ERR_OFFLINE_UNCONFIGURED' }, getUiLang()));
     err.errorCode = 'ERR_OFFLINE_UNCONFIGURED';
@@ -572,8 +596,8 @@ async function request(method, path, body, isForm = false, reqOpts = null) {
     throw err;
   }
 
-  // 移动端局域网断路器已开启时：所有 GET 请求 0ms 立即走本地离线缓存，后台单次静默探测电脑是否恢复在线
-  if (isNativeMobileShell() && method === 'GET' && isLanCircuitOpen()) {
+  // 移动端局域网断路器已开启时：所有本地已支持的读写请求 0ms 立即走本地离线存储，后台单次静默探测电脑是否恢复在线
+  if (isNativeMobileShell() && isLanCircuitOpen()) {
     if (!_lanRecoveryProbeInFlight) {
       _lanRecoveryProbeInFlight = true;
       const curBase = getApiBase();
@@ -590,7 +614,7 @@ async function request(method, path, body, isForm = false, reqOpts = null) {
         _lanRecoveryProbeInFlight = false;
       }
     }
-    const offlineFast = synthesizeOfflineFallback('GET', path);
+    const offlineFast = synthesizeOfflineFallback(method, path, body);
     if (offlineFast !== undefined) return offlineFast;
   }
 
@@ -649,8 +673,9 @@ async function request(method, path, body, isForm = false, reqOpts = null) {
     // 手机访问局域网电脑发生网络中断或超时（非 HTTP 4xx/5xx 业务错误）时，开启 18 秒断路保护，避免后续多个请求连续卡顿
     if (isNativeMobileShell() && !e?.status) {
       _lanCircuitDownUntil = Date.now() + 18000;
-    }
-    if (method === 'GET') {
+      const offline = synthesizeOfflineFallback(method, path, body);
+      if (offline !== undefined) return offline;
+    } else if (method === 'GET') {
       const offline = synthesizeOfflineFallback('GET', path);
       if (offline !== undefined) return offline;
     }

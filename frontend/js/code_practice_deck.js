@@ -14,11 +14,11 @@ export const DEFAULT_CODE_EXERCISES = [
     subject: '通用练习',
     lang: 'python',
     path: 'practice/scratch.py',
-    stem: '自由编写、运行并调试任意 Python / C / C++ / SQL / JavaScript 代码片段，完成后可直接点击「请 AI 审阅辅导」发送当前源码与运行结果。',
+    stem: '自由编写、运行并调试任意 Python、C、C++、SQL 或 JavaScript 代码片段，完成后点“请 AI 审阅辅导”就能把代码和运行结果一起发给 AI。',
     ioExample: '',
-    hint: '可随时在右上角切换编程语言或填写标准输入（stdin）运行测试；点击上方翻页按钮可切换内置算法/嵌入式/SQL 练习题。',
+    hint: '右上角可以随时切换编程语言或填写标准输入（stdin）运行测试；点上方翻页按钮切换内置算法、嵌入式和 SQL 练习题。',
     starterCode:
-      '# 在此自由编写练习代码，完成后可点击「请 AI 审阅辅导」直接发送源码与运行输出\n\ndef main():\n    print("ready")\n\nif __name__ == "__main__":\n    main()\n',
+      '# 在这里自由编写练习代码，完成后点“请 AI 审阅辅导”即可发送源码和运行结果\n\ndef main():\n    print("ready")\n\nif __name__ == "__main__":\n    main()\n',
     stdin: '',
   },
   {
@@ -272,18 +272,24 @@ export function detectInlineCodeCard(assistantText = '', userText = '', sessionT
     }
   }
 
-  const combinedQuery = `${userText || ''} ${sessionTitle || ''}`;
+  const uText = String(userText || '').trim();
+  // 收紧无代码围栏时的触发条件：仅当本轮用户提问显式要求写代码/编程实现，绝不因纯系统原理或“排错”二字强挂无关 def solve 模板
   const isProgrammingIntent =
-    /(?:写(?:一段|个)?代码|编程|代码练习|函数实现|算法实现|写一个.*(?:函数|脚本|查询|程序)|javascript|\bjs\b|python|c\+\+|c语言|sql查询|环形缓冲|数据结构代码|排错|debug)/i.test(
-      combinedQuery
+    /(?:写(?:一段|个)?代码|代码练习|动手写(?:代码|程序)|函数实现|算法实现|写一个.{0,12}(?:函数|脚本|sql|查询语句|程序|类)|出(?:一)?道(?:编程|代码|算法)题|帮我写(?:一段|个)?(?:python|c\+\+|c语言|js|javascript|sql))/i.test(
+      uText
     );
 
   if (!lastFence && !isProgrammingIntent) return null;
 
-  const lang = lastFence ? normalizeCodeLang(lastFence.rawLang) : inferCodeLangFromText(`${ai} ${combinedQuery}`);
+  const lang = lastFence ? normalizeCodeLang(lastFence.rawLang) : inferCodeLangFromText(`${ai} ${uText}`);
 
   const headingMatch = ai.match(/(?:^|\n)#{1,4}\s*([^\n]{2,36})/);
-  const cleanTitle = (headingMatch?.[1] || sessionTitle || '随堂代码练习')
+  const userTopicFallback = uText
+    .replace(/[\r\n#>*`\[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 24);
+  const cleanTitle = (headingMatch?.[1] || userTopicFallback || sessionTitle || '随堂代码练习')
     .replace(/[*`#「」]+/g, '')
     .trim()
     .slice(0, 28);
