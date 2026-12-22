@@ -135,7 +135,7 @@ def test_ed25519_manifest_signing_cli_and_tamper_rejection(tmp_path):
             "--version",
             "0.5.0",
             "--repo",
-            "Manuscript-chen/1",
+            "Manuscript-chen/KnowWeave",
             "--tag",
             "v0.5.0",
             "--notes",
@@ -205,13 +205,13 @@ def test_updater_semver_and_release_url_resolution():
     assert updater.is_newer_version("0.3.9", "0.4.0") is False
 
     url = updater.resolve_release_page_url(
-        "https://github.com/Manuscript-chen/1/releases/download/v0.5.0-rc.1/KnowWeave.zip",
+        "https://github.com/Manuscript-chen/KnowWeave/releases/download/v0.5.0-rc.1/KnowWeave.zip",
         version="0.5.0-rc.1",
     )
-    assert url == "https://github.com/Manuscript-chen/1/releases/tag/v0.5.0-rc.1"
+    assert url == "https://github.com/Manuscript-chen/KnowWeave/releases/tag/v0.5.0-rc.1"
 
-    fallback = updater.resolve_release_page_url("", version="0.5.0", repo="Manuscript-chen/1")
-    assert fallback == "https://github.com/Manuscript-chen/1/releases/tag/v0.5.0"
+    fallback = updater.resolve_release_page_url("", version="0.5.0", repo="Manuscript-chen/KnowWeave")
+    assert fallback == "https://github.com/Manuscript-chen/KnowWeave/releases/tag/v0.5.0"
 
 
 def test_updater_airgapped_offline_skips_with_zero_http(monkeypatch):
@@ -241,7 +241,7 @@ def test_updater_signed_manifest_check_and_tamper_rejection():
             "notes": "### Added\n- Signed release verification test",
             "platforms": {
                 "windows-x86_64": {
-                    "url": "https://github.com/Manuscript-chen/1/releases/download/v9.9.9/KnowWeave-9.9.9-windows-x86_64-portable.zip",
+                    "url": "https://github.com/Manuscript-chen/KnowWeave/releases/download/v9.9.9/KnowWeave-9.9.9-windows-x86_64-portable.zip",
                     "sha256": "a" * 64,
                     "size": 12345,
                 }

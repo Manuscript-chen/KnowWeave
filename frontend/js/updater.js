@@ -9,8 +9,8 @@ import { esc, safeHttpUrl } from './ui.js?v=84';
 
 const UPDATER_PREFS_KEY = 'kw_updater_prefs_v1';
 const LOCAL_PREFS_KEY = 'kw_local_prefs_v1';
-const GITHUB_RELEASES_API_BASE = 'https://api.github.com/repos/Manuscript-chen/1/releases';
-const GITHUB_RELEASES_PAGE_URL = 'https://github.com/Manuscript-chen/1/releases';
+const GITHUB_RELEASES_API_BASE = 'https://api.github.com/repos/Manuscript-chen/KnowWeave/releases';
+const GITHUB_RELEASES_PAGE_URL = 'https://github.com/Manuscript-chen/KnowWeave/releases';
 
 export const APP_VERSION = '0.4.1';
 export const STARTUP_CHECK_DELAY_MS = 3000;
@@ -673,8 +673,8 @@ export function buildDiagnosticSummaryText({ about, diagStatus } = {}) {
 }
 
 export function resolveSafeReleaseHref(info, about) {
-  const cand = info?.release_url || about?.release_url || 'https://github.com/Manuscript-chen/1/releases';
-  return safeHttpUrl(cand) || 'https://github.com/Manuscript-chen/1/releases';
+  const cand = info?.release_url || about?.release_url || 'https://github.com/Manuscript-chen/KnowWeave/releases';
+  return safeHttpUrl(cand) || 'https://github.com/Manuscript-chen/KnowWeave/releases';
 }
 
 export function formatRuntimeModeBadge(mode) {

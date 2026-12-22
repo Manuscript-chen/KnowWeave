@@ -638,7 +638,7 @@ def test_updater_check_env_manifest_url_loopback_testing_gate(client, monkeypatc
             "notes": "Loopback manifest check test",
             "platforms": {
                 "windows-x86_64": {
-                    "url": "https://github.com/Manuscript-chen/1/releases/download/v9.8.0/KnowWeave.zip",
+                    "url": "https://github.com/Manuscript-chen/KnowWeave/releases/download/v9.8.0/KnowWeave.zip",
                     "sha256": "b" * 64,
                     "size": 4096,
                 }
@@ -684,8 +684,8 @@ def test_updater_check_returns_windows_and_android_apk_fields(monkeypatch):
     """latest.json 同时含 windows-x86_64 与 android-apk 时，保持 Windows 主字段不变并透传 Android APK 字段。"""
     from app import updater
 
-    win_url = "https://github.com/Manuscript-chen/1/releases/download/v9.9.1/KnowWeave-9.9.1-windows-x86_64-portable.zip"
-    apk_url = "https://github.com/Manuscript-chen/1/releases/download/v9.9.1/KnowWeave-9.9.1-android-release.apk"
+    win_url = "https://github.com/Manuscript-chen/KnowWeave/releases/download/v9.9.1/KnowWeave-9.9.1-windows-x86_64-portable.zip"
+    apk_url = "https://github.com/Manuscript-chen/KnowWeave/releases/download/v9.9.1/KnowWeave-9.9.1-android-release.apk"
     both_bytes = json.dumps(
         {
             "version": "9.9.1",

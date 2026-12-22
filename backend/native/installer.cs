@@ -2053,8 +2053,49 @@ namespace KnowWeaveInstaller
         }
     }
 
+    internal static class KnowWeaveGfx
+    {
+        public static System.Drawing.Drawing2D.GraphicsPath CreateRoundedRect(RectangleF r, float radius)
+        {
+            var path = new System.Drawing.Drawing2D.GraphicsPath();
+            if (r.Width <= 0.1f || r.Height <= 0.1f)
+            {
+                path.AddRectangle(r);
+                return path;
+            }
+            float rad = Math.Max(0f, Math.Min(radius, Math.Min(r.Width, r.Height) / 2f));
+            float d = rad * 2f;
+            if (d <= 0.2f)
+            {
+                path.AddRectangle(r);
+                return path;
+            }
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
     internal sealed class KnowWeaveCardPanel : Panel
     {
+        private float _cornerRadius = 10f;
+        private Color _borderColor = Color.FromArgb(223, 214, 197);
+
+        public float CornerRadius
+        {
+            get { return _cornerRadius; }
+            set { _cornerRadius = Math.Max(0f, value); Invalidate(); }
+        }
+
+        public Color BorderColor
+        {
+            get { return _borderColor; }
+            set { _borderColor = value; Invalidate(); }
+        }
+
         public KnowWeaveCardPanel()
         {
             SetStyle(
@@ -2070,25 +2111,787 @@ namespace KnowWeaveInstaller
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
             g.Clear(Parent != null ? Parent.BackColor : Color.FromArgb(246, 242, 233));
 
             var rect = new RectangleF(0.5f, 0.5f, Math.Max(2f, Width - 1.5f), Math.Max(2f, Height - 1.5f));
-            float rad = 8f;
-            float d = rad * 2f;
-            using (var path = new System.Drawing.Drawing2D.GraphicsPath())
+            using (var path = KnowWeaveGfx.CreateRoundedRect(rect, _cornerRadius))
+            using (var bg = new SolidBrush(BackColor))
+            using (var border = new Pen(_borderColor, 1f))
             {
-                path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-                path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-                path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-                path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
-                path.CloseFigure();
+                g.FillPath(bg, path);
+                g.DrawPath(border, path);
+            }
+        }
+    }
 
-                using (var bg = new SolidBrush(BackColor))
-                using (var border = new Pen(Color.FromArgb(223, 214, 197), 1f))
+    internal enum KnowWeaveButtonStyle
+    {
+        Primary,
+        Secondary,
+        Ghost,
+    }
+
+    internal sealed class KnowWeaveButton : Control, IButtonControl
+    {
+        private KnowWeaveButtonStyle _style = KnowWeaveButtonStyle.Secondary;
+        private bool _successMode = false;
+        private bool _pillShape = false;
+        private float _cornerRadius = 10f;
+        private bool _hovered = false;
+        private bool _pressed = false;
+        private bool _isDefault = false;
+        private DialogResult _dialogResult = DialogResult.None;
+
+        public KnowWeaveButtonStyle ButtonStyle
+        {
+            get { return _style; }
+            set { if (_style != value) { _style = value; Invalidate(); } }
+        }
+
+        public bool SuccessMode
+        {
+            get { return _successMode; }
+            set { if (_successMode != value) { _successMode = value; Invalidate(); } }
+        }
+
+        public bool PillShape
+        {
+            get { return _pillShape; }
+            set { if (_pillShape != value) { _pillShape = value; Invalidate(); } }
+        }
+
+        public float CornerRadius
+        {
+            get { return _cornerRadius; }
+            set { _cornerRadius = Math.Max(0f, value); Invalidate(); }
+        }
+
+        public DialogResult DialogResult
+        {
+            get { return _dialogResult; }
+            set { _dialogResult = value; }
+        }
+
+        public KnowWeaveButton()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable |
+                ControlStyles.StandardClick,
+                true);
+            SetStyle(ControlStyles.StandardDoubleClick, false);
+            TabStop = true;
+            Cursor = Cursors.Hand;
+        }
+
+        public void NotifyDefault(bool value)
+        {
+            if (_isDefault != value)
+            {
+                _isDefault = value;
+                Invalidate();
+            }
+        }
+
+        public void PerformClick()
+        {
+            if (Enabled && Visible)
+                OnClick(EventArgs.Empty);
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (!Enabled)
+            {
+                _hovered = false;
+                _pressed = false;
+            }
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            if (Enabled) { _hovered = true; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hovered || _pressed) { _hovered = false; _pressed = false; Invalidate(); }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (Enabled && e.Button == MouseButtons.Left)
+            {
+                if (TabStop) Focus();
+                _pressed = true;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_pressed)
+            {
+                _pressed = false;
+                Invalidate();
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            _pressed = false;
+            Invalidate();
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys k = keyData & Keys.KeyCode;
+            if (k == Keys.Space || k == Keys.Enter) return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!Enabled) return;
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                _pressed = true;
+                Invalidate();
+                e.Handled = true;
+                if (e.KeyCode == Keys.Enter)
                 {
-                    g.FillPath(bg, path);
-                    g.DrawPath(border, path);
+                    _pressed = false;
+                    Invalidate();
+                    PerformClick();
                 }
+            }
+        }
+
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            base.OnKeyUp(e);
+            if (e.KeyCode == Keys.Space && _pressed)
+            {
+                _pressed = false;
+                Invalidate();
+                e.Handled = true;
+                PerformClick();
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Color parentBg = Parent != null ? Parent.BackColor : Color.FromArgb(246, 242, 233);
+            g.Clear(parentBg);
+
+            var rect = new RectangleF(1f, 1f, Math.Max(2f, Width - 2.5f), Math.Max(2f, Height - 2.5f));
+            float rad = _pillShape ? (rect.Height / 2f) : _cornerRadius;
+
+            Color fillCol = parentBg;
+            Color borderCol = Color.Transparent;
+            Color textCol = Color.FromArgb(35, 29, 23);
+            bool drawFill = true;
+            bool drawBorder = false;
+
+            if (_style == KnowWeaveButtonStyle.Primary)
+            {
+                if (!Enabled)
+                {
+                    fillCol = _successMode ? Color.FromArgb(148, 186, 173) : Color.FromArgb(207, 184, 162);
+                    textCol = Color.FromArgb(250, 246, 240);
+                }
+                else if (_successMode)
+                {
+                    fillCol = _pressed
+                        ? Color.FromArgb(19, 74, 56)
+                        : (_hovered ? Color.FromArgb(24, 92, 70) : Color.FromArgb(31, 110, 84));
+                    textCol = Color.FromArgb(255, 253, 249);
+                }
+                else
+                {
+                    fillCol = _pressed
+                        ? Color.FromArgb(111, 55, 18)
+                        : (_hovered ? Color.FromArgb(132, 68, 24) : Color.FromArgb(154, 82, 30));
+                    textCol = Color.FromArgb(255, 253, 249);
+                }
+            }
+            else if (_style == KnowWeaveButtonStyle.Secondary)
+            {
+                drawBorder = true;
+                if (!Enabled)
+                {
+                    fillCol = Color.FromArgb(243, 238, 228);
+                    borderCol = Color.FromArgb(222, 213, 197);
+                    textCol = Color.FromArgb(168, 157, 141);
+                }
+                else if (_pressed)
+                {
+                    fillCol = Color.FromArgb(227, 217, 197);
+                    borderCol = Color.FromArgb(182, 165, 139);
+                    textCol = Color.FromArgb(35, 29, 23);
+                }
+                else if (_hovered)
+                {
+                    fillCol = Color.FromArgb(237, 231, 218);
+                    borderCol = Color.FromArgb(191, 175, 150);
+                    textCol = Color.FromArgb(35, 29, 23);
+                }
+                else
+                {
+                    fillCol = Color.FromArgb(252, 249, 244);
+                    borderCol = Color.FromArgb(207, 195, 174);
+                    textCol = Color.FromArgb(35, 29, 23);
+                }
+            }
+            else
+            {
+                // Ghost style: transparent rest state, soft warm-paper rounded hover/press
+                if (!Enabled)
+                {
+                    drawFill = false;
+                    textCol = Color.FromArgb(182, 169, 153);
+                }
+                else if (_pressed)
+                {
+                    fillCol = Color.FromArgb(227, 217, 197);
+                    textCol = Color.FromArgb(111, 55, 18);
+                }
+                else if (_hovered)
+                {
+                    fillCol = Color.FromArgb(237, 231, 218);
+                    textCol = Color.FromArgb(132, 68, 24);
+                }
+                else
+                {
+                    drawFill = false;
+                    textCol = Color.FromArgb(154, 82, 30);
+                }
+            }
+
+            using (var path = KnowWeaveGfx.CreateRoundedRect(rect, rad))
+            {
+                if (drawFill)
+                {
+                    using (var fillBrush = new SolidBrush(fillCol))
+                    {
+                        g.FillPath(fillBrush, path);
+                    }
+                }
+                if (drawBorder)
+                {
+                    using (var borderPen = new Pen(borderCol, 1f))
+                    {
+                        g.DrawPath(borderPen, path);
+                    }
+                }
+            }
+
+            if (Focused && Enabled)
+            {
+                var fRect = new RectangleF(rect.X + 2f, rect.Y + 2f, Math.Max(2f, rect.Width - 4f), Math.Max(2f, rect.Height - 4f));
+                float fRad = _pillShape ? (fRect.Height / 2f) : Math.Max(2f, rad - 1.5f);
+                Color focusCol = _style == KnowWeaveButtonStyle.Primary
+                    ? Color.FromArgb(205, 255, 253, 249)
+                    : Color.FromArgb(190, 154, 82, 30);
+                using (var fPath = KnowWeaveGfx.CreateRoundedRect(fRect, fRad))
+                using (var fPen = new Pen(focusCol, 1.15f))
+                {
+                    fPen.DashStyle = System.Drawing.Drawing2D.DashStyle.Dot;
+                    g.DrawPath(fPen, fPath);
+                }
+            }
+
+            var textRect = new RectangleF(rect.X + 6f, rect.Y + 0.5f, Math.Max(2f, rect.Width - 12f), rect.Height);
+            using (var sf = new StringFormat
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter,
+            })
+            using (var textBrush = new SolidBrush(textCol))
+            {
+                g.DrawString(Text ?? "", Font, textBrush, textRect, sf);
+            }
+        }
+    }
+
+    internal sealed class KnowWeavePillBadge : Control
+    {
+        private Color _fillColor = Color.FromArgb(242, 232, 219);
+        private Color _borderColor = Color.FromArgb(227, 212, 191);
+        private Color _textColor = Color.FromArgb(154, 82, 30);
+
+        public Color FillColor
+        {
+            get { return _fillColor; }
+            set { _fillColor = value; Invalidate(); }
+        }
+
+        public Color BorderColor
+        {
+            get { return _borderColor; }
+            set { _borderColor = value; Invalidate(); }
+        }
+
+        public Color TextColor
+        {
+            get { return _textColor; }
+            set { _textColor = value; Invalidate(); }
+        }
+
+        public KnowWeavePillBadge()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw,
+                true);
+            TabStop = false;
+        }
+
+        public void SizeToFit(float dpi, int padX, int heightLogical)
+        {
+            float scale = dpi > 0.5f ? dpi : 1f;
+            int h = Math.Max(18, (int)Math.Round(heightLogical * scale));
+            int w;
+            using (var bmp = new Bitmap(1, 1))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                SizeF sz = g.MeasureString(Text ?? "", Font);
+                w = (int)Math.Ceiling(sz.Width) + (int)Math.Round(padX * 2f * scale);
+            }
+            Size = new Size(Math.Max(h + 8, w), h);
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Color parentBg = Parent != null ? Parent.BackColor : Color.FromArgb(252, 249, 244);
+            g.Clear(parentBg);
+
+            var rect = new RectangleF(0.5f, 0.5f, Math.Max(2f, Width - 1.5f), Math.Max(2f, Height - 1.5f));
+            float rad = rect.Height / 2f;
+            using (var path = KnowWeaveGfx.CreateRoundedRect(rect, rad))
+            using (var fill = new SolidBrush(_fillColor))
+            using (var border = new Pen(_borderColor, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+
+            var textRect = new RectangleF(rect.X + 4f, rect.Y + 0.5f, Math.Max(2f, rect.Width - 8f), rect.Height);
+            using (var sf = new StringFormat
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+            })
+            using (var txtBrush = new SolidBrush(_textColor))
+            {
+                g.DrawString(Text ?? "", Font, txtBrush, textRect, sf);
+            }
+        }
+    }
+
+    internal sealed class KnowWeaveTextBox : Panel
+    {
+        private readonly TextBox _inner;
+        private readonly float _dpi;
+        private float _cornerRadius;
+        private bool _focused = false;
+        private bool _hovered = false;
+        private bool _inputEnabled = true;
+
+        public new event EventHandler TextChanged;
+
+        public override string Text
+        {
+            get { return _inner.Text; }
+            set { _inner.Text = value ?? ""; }
+        }
+
+        public new bool Enabled
+        {
+            get { return _inputEnabled; }
+            set
+            {
+                if (_inputEnabled != value)
+                {
+                    _inputEnabled = value;
+                    ApplyInnerColors();
+                    Invalidate();
+                }
+            }
+        }
+
+        public float CornerRadius
+        {
+            get { return _cornerRadius; }
+            set { _cornerRadius = Math.Max(0f, value); Invalidate(); }
+        }
+
+        public KnowWeaveTextBox(float dpi)
+        {
+            _dpi = dpi > 0.5f ? dpi : 1f;
+            _cornerRadius = 10f * _dpi;
+
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw,
+                true);
+            BackColor = Color.FromArgb(252, 249, 244);
+            Cursor = Cursors.IBeam;
+
+            _inner = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                BackColor = Color.FromArgb(252, 249, 244),
+                ForeColor = Color.FromArgb(35, 29, 23),
+                Font = new Font("Microsoft YaHei UI", 9.25f, FontStyle.Regular),
+            };
+            _inner.GotFocus += (s, e) => { _focused = true; Invalidate(); };
+            _inner.LostFocus += (s, e) => { _focused = false; Invalidate(); };
+            _inner.MouseEnter += (s, e) => { _hovered = true; Invalidate(); };
+            _inner.MouseLeave += (s, e) => { _hovered = false; Invalidate(); };
+            _inner.TextChanged += (s, e) =>
+            {
+                EventHandler h = TextChanged;
+                if (h != null) h(this, e);
+            };
+            Controls.Add(_inner);
+            ApplyInnerColors();
+            LayoutInner();
+        }
+
+        private void ApplyInnerColors()
+        {
+            Color fill = _inputEnabled ? Color.FromArgb(252, 249, 244) : Color.FromArgb(242, 237, 227);
+            Color fg = _inputEnabled ? Color.FromArgb(35, 29, 23) : Color.FromArgb(148, 134, 117);
+            _inner.ReadOnly = !_inputEnabled;
+            _inner.TabStop = _inputEnabled;
+            _inner.BackColor = fill;
+            _inner.ForeColor = fg;
+            _inner.Cursor = _inputEnabled ? Cursors.IBeam : Cursors.Default;
+            Cursor = _inputEnabled ? Cursors.IBeam : Cursors.Default;
+            if (!_inputEnabled) _focused = false;
+        }
+
+        private void LayoutInner()
+        {
+            int padX = Math.Max(8, (int)Math.Round(11f * _dpi));
+            int innerH = _inner.PreferredHeight;
+            int y = Math.Max(2, (Height - innerH) / 2);
+            _inner.Location = new Point(padX, y);
+            _inner.Width = Math.Max(10, Width - padX * 2);
+        }
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            base.OnFontChanged(e);
+            if (_inner != null)
+            {
+                _inner.Font = Font;
+                LayoutInner();
+            }
+        }
+
+        protected override void OnResize(EventArgs eventargs)
+        {
+            base.OnResize(eventargs);
+            if (_inner != null) LayoutInner();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            if (_inputEnabled) { _hovered = true; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hovered) { _hovered = false; Invalidate(); }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (_inputEnabled) _inner.Focus();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+
+            Color parentBg = Parent != null ? Parent.BackColor : Color.FromArgb(252, 249, 244);
+            g.Clear(parentBg);
+
+            Color fillCol = _inputEnabled ? Color.FromArgb(252, 249, 244) : Color.FromArgb(242, 237, 227);
+            Color borderCol;
+            float borderW = 1f;
+            if (!_inputEnabled)
+            {
+                borderCol = Color.FromArgb(221, 213, 199);
+            }
+            else if (_focused)
+            {
+                borderCol = Color.FromArgb(154, 82, 30);
+                borderW = 1.4f;
+            }
+            else if (_hovered)
+            {
+                borderCol = Color.FromArgb(182, 165, 140);
+            }
+            else
+            {
+                borderCol = Color.FromArgb(207, 195, 174);
+            }
+
+            var rect = new RectangleF(0.75f, 0.75f, Math.Max(2f, Width - 2f), Math.Max(2f, Height - 2f));
+            using (var path = KnowWeaveGfx.CreateRoundedRect(rect, _cornerRadius))
+            using (var fill = new SolidBrush(fillCol))
+            using (var border = new Pen(borderCol, borderW))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+        }
+    }
+
+    internal sealed class KnowWeaveCheckBox : Control
+    {
+        private readonly float _dpi;
+        private bool _checked = false;
+        private bool _hovered = false;
+
+        public event EventHandler CheckedChanged;
+
+        public bool Checked
+        {
+            get { return _checked; }
+            set
+            {
+                if (_checked != value)
+                {
+                    _checked = value;
+                    Invalidate();
+                    EventHandler h = CheckedChanged;
+                    if (h != null) h(this, EventArgs.Empty);
+                }
+            }
+        }
+
+        public KnowWeaveCheckBox(float dpi)
+        {
+            _dpi = dpi > 0.5f ? dpi : 1f;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable |
+                ControlStyles.StandardClick,
+                true);
+            SetStyle(ControlStyles.StandardDoubleClick, false);
+            TabStop = true;
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (!Enabled) _hovered = false;
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            if (Enabled) { _hovered = true; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hovered) { _hovered = false; Invalidate(); }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (Enabled && e.Button == MouseButtons.Left && TabStop)
+                Focus();
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            if (Enabled) Checked = !Checked;
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            Invalidate();
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            if ((keyData & Keys.KeyCode) == Keys.Space) return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (Enabled && e.KeyCode == Keys.Space)
+            {
+                Checked = !Checked;
+                e.Handled = true;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Color parentBg = Parent != null ? Parent.BackColor : Color.FromArgb(252, 249, 244);
+            g.Clear(parentBg);
+
+            float boxSz = 16f * _dpi;
+            float boxRad = 5f * _dpi;
+            float boxX = 2f;
+            float boxY = (Height - boxSz) / 2f;
+            var boxRect = new RectangleF(boxX, boxY, boxSz, boxSz);
+
+            if (Focused && Enabled)
+            {
+                var halo = new RectangleF(boxRect.X - 2f, boxRect.Y - 2f, boxRect.Width + 4f, boxRect.Height + 4f);
+                using (var haloPath = KnowWeaveGfx.CreateRoundedRect(halo, boxRad + 1.5f))
+                using (var haloPen = new Pen(Color.FromArgb(140, 154, 82, 30), 1.2f))
+                {
+                    g.DrawPath(haloPen, haloPath);
+                }
+            }
+
+            if (_checked)
+            {
+                Color fillCol = !Enabled
+                    ? Color.FromArgb(196, 178, 158)
+                    : (_hovered ? Color.FromArgb(132, 68, 24) : Color.FromArgb(154, 82, 30));
+                using (var boxPath = KnowWeaveGfx.CreateRoundedRect(boxRect, boxRad))
+                using (var fill = new SolidBrush(fillCol))
+                {
+                    g.FillPath(fill, boxPath);
+                }
+
+                using (var chkPen = new Pen(Color.FromArgb(255, 253, 249), Math.Max(1.8f, 1.85f * _dpi)))
+                {
+                    chkPen.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                    chkPen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                    chkPen.LineJoin = System.Drawing.Drawing2D.LineJoin.Round;
+                    var pts = new PointF[]
+                    {
+                        new PointF(boxRect.X + boxSz * 0.24f, boxRect.Y + boxSz * 0.52f),
+                        new PointF(boxRect.X + boxSz * 0.43f, boxRect.Y + boxSz * 0.72f),
+                        new PointF(boxRect.X + boxSz * 0.77f, boxRect.Y + boxSz * 0.30f),
+                    };
+                    g.DrawLines(chkPen, pts);
+                }
+            }
+            else
+            {
+                Color fillCol = !Enabled
+                    ? Color.FromArgb(242, 237, 227)
+                    : (_hovered ? Color.FromArgb(245, 239, 228) : Color.FromArgb(252, 249, 244));
+                Color borderCol = !Enabled
+                    ? Color.FromArgb(219, 210, 194)
+                    : (_hovered ? Color.FromArgb(154, 82, 30) : Color.FromArgb(196, 183, 161));
+                using (var boxPath = KnowWeaveGfx.CreateRoundedRect(boxRect, boxRad))
+                using (var fill = new SolidBrush(fillCol))
+                using (var border = new Pen(borderCol, 1.2f))
+                {
+                    g.FillPath(fill, boxPath);
+                    g.DrawPath(border, boxPath);
+                }
+            }
+
+            Color textCol = Enabled ? Color.FromArgb(35, 29, 23) : Color.FromArgb(148, 134, 117);
+            float textX = boxRect.Right + 8f * _dpi;
+            var textRect = new RectangleF(textX, 0.5f, Math.Max(10f, Width - textX - 2f), Height);
+            using (var sf = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter,
+            })
+            using (var textBrush = new SolidBrush(textCol))
+            {
+                g.DrawString(Text ?? "", Font, textBrush, textRect, sf);
             }
         }
     }
@@ -2265,23 +3068,23 @@ namespace KnowWeaveInstaller
         private readonly float _dpi;
         private readonly bool _hasBundledPython;
         private readonly KnowWeaveStepBar _stepBar;
-        private readonly TextBox _dirBox;
-        private readonly Button _btnBrowse;
+        private readonly KnowWeaveTextBox _dirBox;
+        private readonly KnowWeaveButton _btnBrowse;
         private readonly Label _diskSpaceLbl;
-        private readonly CheckBox _chkDesktop;
-        private readonly CheckBox _chkStartMenu;
-        private readonly CheckBox _chkVenv;
-        private readonly CheckBox _chkLaunch;
+        private readonly KnowWeaveCheckBox _chkDesktop;
+        private readonly KnowWeaveCheckBox _chkStartMenu;
+        private readonly KnowWeaveCheckBox _chkVenv;
+        private readonly KnowWeaveCheckBox _chkLaunch;
         private readonly KnowWeaveProgressBar _bar;
         private readonly Label _stageLbl;
         private readonly Label _detailLbl;
         private readonly Label _pctLbl;
         private readonly Label _metaLbl;
-        private readonly Button _btnToggleLog;
-        private readonly Panel _logPanel;
+        private readonly KnowWeaveButton _btnToggleLog;
+        private readonly KnowWeaveCardPanel _logPanel;
         private readonly TextBox _logBox;
-        private readonly Button _btnInstall;
-        private readonly Button _btnCancel;
+        private readonly KnowWeaveButton _btnInstall;
+        private readonly KnowWeaveButton _btnCancel;
         private readonly System.Windows.Forms.Timer _elapsedTimer;
         private readonly System.Windows.Forms.Timer _resizeTimer;
         private readonly Stopwatch _uiWatch = new Stopwatch();
@@ -2340,16 +3143,17 @@ namespace KnowWeaveInstaller
                 UseCompatibleTextRendering = false,
             };
             var titleSize = TextRenderer.MeasureText(titleLbl.Text, titleLbl.Font);
-            var verBadge = new Label
+            var verBadge = new KnowWeavePillBadge
             {
                 Text = "v" + InstallConfig.AppVersion,
                 Font = new Font("Consolas", 8.5f, FontStyle.Bold),
-                ForeColor = Color.FromArgb(154, 82, 30),
-                BackColor = Color.FromArgb(242, 232, 219),
-                AutoSize = true,
-                Padding = new Padding(S(6), S(2), S(6), S(2)),
-                Location = new Point(S(82) + titleSize.Width + S(8), S(17)),
+                FillColor = Color.FromArgb(242, 232, 219),
+                BorderColor = Color.FromArgb(227, 212, 191),
+                TextColor = Color.FromArgb(154, 82, 30),
+                Location = new Point(S(82) + titleSize.Width + S(8), S(16)),
             };
+            verBadge.SizeToFit(_dpi, 9, 21);
+
             var subLbl = new Label
             {
                 Text = "AI 嵌入式知识库 · 笔记图谱与自适应学习工作台",
@@ -2383,6 +3187,7 @@ namespace KnowWeaveInstaller
             {
                 Location = new Point(S(24), S(136)),
                 Size = new Size(S(592), S(198)),
+                CornerRadius = S(10),
             };
 
             var dirLbl = new Label
@@ -2392,7 +3197,7 @@ namespace KnowWeaveInstaller
                 ForeColor = Color.FromArgb(60, 52, 43),
                 BackColor = configCard.BackColor,
                 AutoSize = true,
-                Location = new Point(S(18), S(13)),
+                Location = new Point(S(18), S(12)),
             };
             _diskSpaceLbl = new Label
             {
@@ -2401,35 +3206,29 @@ namespace KnowWeaveInstaller
                 ForeColor = Color.FromArgb(109, 97, 83),
                 BackColor = configCard.BackColor,
                 TextAlign = ContentAlignment.MiddleRight,
-                Location = new Point(S(136), S(12)),
+                Location = new Point(S(136), S(11)),
                 Size = new Size(S(438), S(20)),
                 AutoEllipsis = true,
             };
-            _dirBox = new TextBox
+            _dirBox = new KnowWeaveTextBox(_dpi)
             {
                 Text = _cfg.InstallDir,
-                Location = new Point(S(18), S(39)),
-                Width = S(462),
-                BackColor = Color.FromArgb(255, 253, 249),
-                ForeColor = Color.FromArgb(35, 29, 23),
-                BorderStyle = BorderStyle.FixedSingle,
+                Location = new Point(S(18), S(37)),
+                Size = new Size(S(462), S(32)),
+                Font = new Font("Microsoft YaHei UI", 9.25f, FontStyle.Regular),
+                CornerRadius = S(10),
             };
             _dirBox.TextChanged += (s, e) => UpdateDiskSpaceInfo();
 
-            int browseH = Math.Max(S(26), _dirBox.PreferredHeight + S(2));
-            _btnBrowse = new Button
+            _btnBrowse = new KnowWeaveButton
             {
                 Text = "浏览…",
-                Location = new Point(S(488), S(38)),
-                Width = S(86),
-                Height = browseH,
-                BackColor = Color.FromArgb(246, 242, 233),
-                ForeColor = Color.FromArgb(35, 29, 23),
-                FlatStyle = FlatStyle.Flat,
-                Cursor = Cursors.Hand,
+                ButtonStyle = KnowWeaveButtonStyle.Secondary,
+                CornerRadius = S(10),
+                Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular),
+                Location = new Point(S(488), S(37)),
+                Size = new Size(S(86), S(32)),
             };
-            _btnBrowse.FlatAppearance.BorderColor = Color.FromArgb(207, 195, 174);
-            _btnBrowse.FlatAppearance.MouseOverBackColor = Color.FromArgb(237, 231, 218);
             _btnBrowse.Click += (s, e) =>
             {
                 using (var dlg = new FolderBrowserDialog { SelectedPath = _dirBox.Text, Description = "选择知络 KnowWeave 安装目录" })
@@ -2446,7 +3245,7 @@ namespace KnowWeaveInstaller
 
             var cardDivider = new Panel
             {
-                Location = new Point(S(18), S(77)),
+                Location = new Point(S(18), S(80)),
                 Size = new Size(S(556), Math.Max(1, S(1))),
                 BackColor = Color.FromArgb(234, 226, 211),
             };
@@ -2457,57 +3256,56 @@ namespace KnowWeaveInstaller
                 ForeColor = Color.FromArgb(60, 52, 43),
                 BackColor = configCard.BackColor,
                 AutoSize = true,
-                Location = new Point(S(18), S(87)),
+                Location = new Point(S(18), S(91)),
             };
             if (_hasBundledPython)
             {
-                var rtBadge = new Label
+                var rtBadge = new KnowWeavePillBadge
                 {
                     Text = "已内置独立 Python 3.13（免联网）",
                     Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Bold),
-                    ForeColor = Color.FromArgb(31, 110, 84),
-                    BackColor = Color.FromArgb(232, 244, 239),
-                    AutoSize = true,
-                    Padding = new Padding(S(6), S(2), S(6), S(2)),
+                    FillColor = Color.FromArgb(228, 241, 236),
+                    BorderColor = Color.FromArgb(196, 224, 213),
+                    TextColor = Color.FromArgb(31, 110, 84),
                 };
-                var badgeSz = TextRenderer.MeasureText(rtBadge.Text, rtBadge.Font);
-                int badgeX = Math.Max(S(140), S(574) - badgeSz.Width - S(12));
-                rtBadge.Location = new Point(badgeX, S(85));
+                rtBadge.SizeToFit(_dpi, 10, 22);
+                int badgeX = Math.Max(S(140), S(574) - rtBadge.Width);
+                rtBadge.Location = new Point(badgeX, S(88));
                 configCard.Controls.Add(rtBadge);
             }
 
-            _chkDesktop = new CheckBox
+            _chkDesktop = new KnowWeaveCheckBox(_dpi)
             {
                 Text = "创建桌面快捷方式",
                 Checked = _cfg.CreateDesktopShortcut,
-                BackColor = configCard.BackColor,
-                AutoSize = true,
-                Location = new Point(S(18), S(118)),
+                Font = new Font("Microsoft YaHei UI", 9.1f, FontStyle.Regular),
+                Location = new Point(S(18), S(120)),
+                Size = new Size(S(272), S(26)),
             };
-            _chkStartMenu = new CheckBox
+            _chkStartMenu = new KnowWeaveCheckBox(_dpi)
             {
                 Text = "添加到“开始”菜单",
                 Checked = _cfg.CreateStartMenuShortcut,
-                BackColor = configCard.BackColor,
-                AutoSize = true,
-                Location = new Point(S(304), S(118)),
+                Font = new Font("Microsoft YaHei UI", 9.1f, FontStyle.Regular),
+                Location = new Point(S(302), S(120)),
+                Size = new Size(S(272), S(26)),
             };
-            _chkVenv = new CheckBox
+            _chkVenv = new KnowWeaveCheckBox(_dpi)
             {
                 Text = _hasBundledPython ? "已内置独立 Python 3.13（免联网）" : "自动配置本地 Python 环境（推荐）",
                 Checked = _hasBundledPython ? true : _cfg.SetupPythonEnv,
                 Enabled = !_hasBundledPython,
-                BackColor = configCard.BackColor,
-                AutoSize = true,
+                Font = new Font("Microsoft YaHei UI", 9.1f, FontStyle.Regular),
                 Location = new Point(S(18), S(154)),
+                Size = new Size(S(272), S(26)),
             };
-            _chkLaunch = new CheckBox
+            _chkLaunch = new KnowWeaveCheckBox(_dpi)
             {
                 Text = "安装完成后立即启动 知络",
                 Checked = _cfg.LaunchAfterInstall,
-                BackColor = configCard.BackColor,
-                AutoSize = true,
-                Location = new Point(S(304), S(154)),
+                Font = new Font("Microsoft YaHei UI", 9.1f, FontStyle.Regular),
+                Location = new Point(S(302), S(154)),
+                Size = new Size(S(272), S(26)),
             };
 
             configCard.Controls.AddRange(new Control[]
@@ -2522,6 +3320,7 @@ namespace KnowWeaveInstaller
             {
                 Location = new Point(S(24), S(344)),
                 Size = new Size(S(592), S(102)),
+                CornerRadius = S(10),
             };
 
             _stageLbl = new Label
@@ -2570,35 +3369,32 @@ namespace KnowWeaveInstaller
                 ForeColor = Color.FromArgb(109, 97, 83),
                 BackColor = statusCard.BackColor,
                 Location = new Point(S(18), S(74)),
-                Size = new Size(S(420), S(20)),
+                Size = new Size(S(426), S(20)),
                 AutoEllipsis = true,
             };
-            _btnToggleLog = new Button
+            _btnToggleLog = new KnowWeaveButton
             {
                 Text = "查看详细日志 ▾",
+                ButtonStyle = KnowWeaveButtonStyle.Ghost,
+                PillShape = true,
                 Font = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Regular),
-                ForeColor = Color.FromArgb(154, 82, 30),
-                BackColor = statusCard.BackColor,
-                FlatStyle = FlatStyle.Flat,
-                TextAlign = ContentAlignment.MiddleRight,
-                Location = new Point(S(444), S(71)),
-                Size = new Size(S(130), S(24)),
-                Cursor = Cursors.Hand,
-                TabStop = true,
+                Location = new Point(S(452), S(71)),
+                Size = new Size(S(122), S(24)),
             };
-            _btnToggleLog.FlatAppearance.BorderSize = 0;
-            _btnToggleLog.FlatAppearance.MouseOverBackColor = Color.FromArgb(242, 232, 219);
             _btnToggleLog.Click += OnToggleLogClick;
 
             statusCard.Controls.AddRange(new Control[] { _stageLbl, _pctLbl, _detailLbl, _bar, _metaLbl, _btnToggleLog });
             Controls.Add(statusCard);
 
-            // 5) Collapsible Read-Only Monospace Log Panel (hidden by default)
-            _logPanel = new Panel
+            // 5) Collapsible Rounded Warm-Paper Monospace Log Card (hidden by default)
+            _logPanel = new KnowWeaveCardPanel
             {
                 Location = new Point(S(24), S(454)),
                 Size = new Size(S(592), S(114)),
-                BackColor = BackColor,
+                BackColor = Color.FromArgb(250, 246, 238),
+                BorderColor = Color.FromArgb(220, 210, 192),
+                CornerRadius = S(10),
+                Padding = new Padding(S(10), S(8), S(10), S(8)),
                 Visible = false,
             };
             _logBox = new TextBox
@@ -2609,9 +3405,9 @@ namespace KnowWeaveInstaller
                 WordWrap = false,
                 ScrollBars = ScrollBars.Vertical,
                 Font = new Font("Consolas", 8.4f, FontStyle.Regular),
-                BackColor = Color.FromArgb(244, 239, 229),
+                BackColor = Color.FromArgb(250, 246, 238),
                 ForeColor = Color.FromArgb(60, 52, 43),
-                BorderStyle = BorderStyle.FixedSingle,
+                BorderStyle = BorderStyle.None,
             };
             _logPanel.Controls.Add(_logBox);
             Controls.Add(_logPanel);
@@ -2638,40 +3434,34 @@ namespace KnowWeaveInstaller
                 AutoSize = true,
                 Location = new Point(S(24), S(22)),
             };
-            _btnInstall = new Button
+            _btnInstall = new KnowWeaveButton
             {
                 Text = "立即安装",
-                Location = new Point(S(392), S(13)),
-                Width = S(120),
-                Height = S(36),
-                BackColor = Color.FromArgb(154, 82, 30),
-                ForeColor = Color.FromArgb(255, 253, 249),
+                ButtonStyle = KnowWeaveButtonStyle.Primary,
+                CornerRadius = S(10),
                 Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
-                FlatStyle = FlatStyle.Flat,
-                Cursor = Cursors.Hand,
+                Location = new Point(S(392), S(13)),
+                Size = new Size(S(120), S(36)),
             };
-            _btnInstall.FlatAppearance.BorderSize = 0;
-            _btnInstall.FlatAppearance.MouseOverBackColor = Color.FromArgb(130, 68, 24);
             _btnInstall.Click += OnInstallClick;
 
-            _btnCancel = new Button
+            _btnCancel = new KnowWeaveButton
             {
                 Text = "取消",
+                ButtonStyle = KnowWeaveButtonStyle.Secondary,
+                CornerRadius = S(10),
+                Font = new Font("Microsoft YaHei UI", 9.25f, FontStyle.Regular),
                 Location = new Point(S(520), S(13)),
-                Width = S(96),
-                Height = S(36),
-                BackColor = Color.FromArgb(252, 249, 244),
-                ForeColor = Color.FromArgb(35, 29, 23),
-                FlatStyle = FlatStyle.Flat,
-                Cursor = Cursors.Hand,
+                Size = new Size(S(96), S(36)),
             };
-            _btnCancel.FlatAppearance.BorderColor = Color.FromArgb(207, 195, 174);
-            _btnCancel.FlatAppearance.MouseOverBackColor = Color.FromArgb(237, 231, 218);
             _btnCancel.Click += OnCancelClick;
 
             footer.Controls.AddRange(new Control[] { footerLine, footerHint, _btnInstall, _btnCancel });
             Controls.Add(footer);
             footer.BringToFront();
+
+            AcceptButton = _btnInstall;
+            CancelButton = _btnCancel;
 
             // Timers for live elapsed clock & smooth log drawer expansion
             _elapsedTimer = new System.Windows.Forms.Timer { Interval = 500 };
@@ -2982,8 +3772,7 @@ namespace KnowWeaveInstaller
                 RefreshMetaLine(InstallerCore.FormatElapsed(_uiWatch.Elapsed));
 
                 _btnInstall.Text = "完成";
-                _btnInstall.BackColor = Color.FromArgb(31, 110, 84);
-                _btnInstall.FlatAppearance.MouseOverBackColor = Color.FromArgb(24, 92, 70);
+                _btnInstall.SuccessMode = true;
                 _btnInstall.Enabled = true;
                 _btnCancel.Text = "关闭";
                 _btnCancel.Enabled = true;

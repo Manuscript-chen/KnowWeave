@@ -3,7 +3,7 @@
 
 Usage:
   python scripts/sign_update_manifest.py --keygen
-  python scripts/sign_update_manifest.py --version 0.4.0 --repo Manuscript-chen/1 --tag v0.4.0 \
+  python scripts/sign_update_manifest.py --version 0.4.0 --repo Manuscript-chen/KnowWeave --tag v0.4.0 \
       --notes release-notes.md --out dist --key-env KW_UPDATER_PRIVATE_KEY \
       --platform windows-x86_64=dist/KnowWeave-0.4.0-windows-x86_64-portable.zip \
       --platform android-apk=dist/KnowWeave-0.4.0-android.apk
@@ -108,7 +108,7 @@ def main() -> int:
     ap.add_argument("--sig", default="", help="Signature file path for --verify")
     ap.add_argument("--pubkey", default="", help="Base64 raw Ed25519 public key for --verify")
     ap.add_argument("--version", default="")
-    ap.add_argument("--repo", default="Manuscript-chen/1")
+    ap.add_argument("--repo", default="Manuscript-chen/KnowWeave")
     ap.add_argument("--tag", default="")
     ap.add_argument("--notes", default="")
     ap.add_argument("--out", default="dist")

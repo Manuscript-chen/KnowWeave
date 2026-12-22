@@ -88,7 +88,7 @@ namespace KnowWeaveLauncher
         public int Height = 880;
         public bool Maximized = false;
         public string Theme = "light";
-        public string BgHex = "#F6F2E9";
+        public string BgHex = "#EFE9DC";
         public string InkHex = "#5F5447";
         public string LineHex = "#E2DACB";
 
@@ -1218,12 +1218,12 @@ namespace KnowWeaveLauncher
     }
 
     /// <summary>
-    /// 书卷纸墨风启动载入视图：自绘双缓冲（抗锯齿轨道徽章 + 精准旋转进位环 + 阶段文案 + 细线游标进度条）。
-    /// 在 WebView2 导航完成后自动停表隐藏，零资源占用。
+    /// Stage 4 锁定版书卷纸墨启动载入视图：自绘双缓冲（72px 细星环 + 90° 旋转主题弧 + 40px 居中徽章 + 标题与阶段文案，零冗余进度条）。
+    /// 在 WebView2 导航完成后自动停表隐藏，与前端 #kwBootVeil 几何坐标与配色 100% 像素级无缝衔接。
     /// </summary>
     internal sealed class KnowWeaveSplashPanel : Control
     {
-        private Color _bg = Color.FromArgb(246, 242, 233);
+        private Color _bg = Color.FromArgb(239, 233, 220);
         private Color _ink = Color.FromArgb(35, 29, 23);
         private Color _inkSub = Color.FromArgb(109, 97, 83);
         private Color _line = Color.FromArgb(207, 195, 174);
@@ -1232,7 +1232,6 @@ namespace KnowWeaveLauncher
         private bool _isError;
         private string _title = "知络 KnowWeave";
         private string _status = "正在启动本机知识引擎…";
-        private string _caption = "本地优先 · 离线可用";
         private float _phase = 0f;
         private readonly System.Windows.Forms.Timer _animTimer;
 
@@ -1245,11 +1244,11 @@ namespace KnowWeaveLauncher
                 ControlStyles.ResizeRedraw,
                 true);
             Dock = DockStyle.Fill;
-            _animTimer = new System.Windows.Forms.Timer { Interval = 28 };
+            _animTimer = new System.Windows.Forms.Timer { Interval = 16 };
             _animTimer.Tick += (s, e) =>
             {
                 if (!Visible || _isError) return;
-                _phase = (_phase + 0.032f) % 1f;
+                _phase = (_phase + 0.0154f) % 1f;
                 Invalidate();
             };
             _animTimer.Start();
@@ -1313,21 +1312,38 @@ namespace KnowWeaveLauncher
 
             float dpi = DeviceDpi / 96f;
             float cx = Width / 2f;
-            float cy = Height / 2f - 18f * dpi;
+            float cy = Height / 2f - 28f * dpi;
 
-            // 1. 外圈精准旋转环 + 居中知络三轨圆徽
-            float ringR = 30f * dpi;
-            Color trackCol = _dark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(62, 110, 98, 82);
+            // 0. 柔和径向暖光晕（与前端 .kw-boot-veil 径向光晕一致）
+            float haloR = Math.Min(Width, Height) * 0.42f;
+            if (haloR > 40f)
+            {
+                using (var haloPath = new GraphicsPath())
+                {
+                    haloPath.AddEllipse(cx - haloR, cy - haloR, haloR * 2f, haloR * 2f);
+                    using (var haloBrush = new PathGradientBrush(haloPath))
+                    {
+                        haloBrush.CenterPoint = new PointF(cx, cy);
+                        haloBrush.CenterColor = Color.FromArgb(_dark ? 20 : 15, _accent);
+                        haloBrush.SurroundColors = new[] { Color.FromArgb(0, _accent) };
+                        g.FillPath(haloBrush, haloPath);
+                    }
+                }
+            }
+
+            // 1. 外圈 72px 细星环（r=33px 极细轨道 + 90° 主题色弧线）+ 居中 40px 知络三轨圆徽
+            float ringR = 33f * dpi;
+            Color trackCol = _dark ? Color.FromArgb(44, 255, 255, 255) : Color.FromArgb(56, 110, 98, 82);
             Color arcCol = _isError ? (_dark ? Color.FromArgb(248, 113, 113) : Color.FromArgb(176, 73, 63)) : _accent;
-            using (var trackPen = new Pen(trackCol, Math.Max(1.4f, 1.5f * dpi)))
+            using (var trackPen = new Pen(trackCol, Math.Max(1.3f, 1.5f * dpi)))
             {
                 g.DrawEllipse(trackPen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f);
             }
             if (!_isError)
             {
-                using (var arcPen = new Pen(arcCol, Math.Max(1.8f, 1.9f * dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                using (var arcPen = new Pen(arcCol, Math.Max(1.8f, 2.0f * dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
-                    g.DrawArc(arcPen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f, _phase * 360f - 90f, 108f);
+                    g.DrawArc(arcPen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f, _phase * 360f - 90f, 90f);
                 }
             }
 
@@ -1341,8 +1357,8 @@ namespace KnowWeaveLauncher
                 g.DrawPath(badgeBorder, badgePath);
             }
 
-            float orbR = 11.5f * dpi;
-            using (var orbPen = new Pen(Color.FromArgb(244, 246, 251), Math.Max(1.4f, 1.6f * dpi)))
+            float orbR = 11.8f * dpi;
+            using (var orbPen = new Pen(Color.FromArgb(244, 246, 251), Math.Max(1.5f, 1.8f * dpi)))
             {
                 var st = g.Save();
                 g.TranslateTransform(cx, cy);
@@ -1353,68 +1369,32 @@ namespace KnowWeaveLauncher
                 }
                 g.Restore(st);
             }
-            float coreR = 3.2f * dpi;
+            float coreR = 3.6f * dpi;
             using (var coreBrush = new SolidBrush(Color.FromArgb(91, 108, 242)))
             {
                 g.FillEllipse(coreBrush, cx - coreR, cy - coreR, coreR * 2f, coreR * 2f);
             }
-            float dotR = 1.45f * dpi;
+            float dotR = 1.75f * dpi;
             using (var dotBrush = new SolidBrush(Color.FromArgb(248, 250, 255)))
             {
                 g.FillEllipse(dotBrush, cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
             }
 
-            // 2. 产品标题与当前阶段文案
+            // 2. 产品标题与当前阶段文案（居中克制留白，无底部冗余进度轨）
             float titleY = cy + ringR + 18f * dpi;
-            using (var titleFont = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold))
+            using (var titleFont = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold))
             using (var titleBrush = new SolidBrush(_ink))
             using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
             {
-                g.DrawString(_title, titleFont, titleBrush, new RectangleF(cx - 260f * dpi, titleY, 520f * dpi, 32f * dpi), sf);
+                g.DrawString(_title, titleFont, titleBrush, new RectangleF(cx - 260f * dpi, titleY, 520f * dpi, 30f * dpi), sf);
             }
 
-            float statusY = titleY + 30f * dpi;
-            using (var subFont = new Font("Microsoft YaHei UI", 9.75f, FontStyle.Regular))
+            float statusY = titleY + 28f * dpi;
+            using (var subFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular))
             using (var subBrush = new SolidBrush(_isError ? arcCol : _inkSub))
             using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
             {
-                g.DrawString(_status, subFont, subBrush, new RectangleF(cx - 280f * dpi, statusY, 560f * dpi, 48f * dpi), sf);
-            }
-
-            // 3. 扁平细线进度条（平滑游标往返，与前端 .kw-progress-track 同源）
-            float barW = 210f * dpi;
-            float barH = Math.Max(5f, 5.5f * dpi);
-            float barX = cx - barW / 2f;
-            float barY = statusY + (_isError ? 52f : 32f) * dpi;
-            var railRect = new RectangleF(barX, barY, barW, barH);
-            using (var railPath = CreateRoundedRect(railRect, barH / 2f))
-            using (var railFill = new SolidBrush(_dark ? Color.FromArgb(40, 34, 28) : Color.FromArgb(234, 227, 214)))
-            using (var railBorder = new Pen(_line, 1f))
-            {
-                g.FillPath(railFill, railPath);
-                if (!_isError)
-                {
-                    var clipPrev = g.Save();
-                    g.SetClip(railPath);
-                    float segW = barW * 0.36f;
-                    float segX = barX - segW + (barW + segW) * _phase;
-                    var segRect = new RectangleF(segX, barY, segW, barH);
-                    using (var segPath = CreateRoundedRect(segRect, barH / 2f))
-                    using (var segBrush = new SolidBrush(_accent))
-                    {
-                        g.FillPath(segBrush, segPath);
-                    }
-                    g.Restore(clipPrev);
-                }
-                g.DrawPath(railBorder, railPath);
-            }
-
-            // 4. 底部轻量特性说明
-            using (var capFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular))
-            using (var capBrush = new SolidBrush(Color.FromArgb(160, _inkSub)))
-            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
-            {
-                g.DrawString(_caption, capFont, capBrush, new RectangleF(cx - 200f * dpi, barY + 16f * dpi, 400f * dpi, 24f * dpi), sf);
+                g.DrawString(_status, subFont, subBrush, new RectangleF(cx - 280f * dpi, statusY, 560f * dpi, 56f * dpi), sf);
             }
         }
     }
@@ -1463,7 +1443,7 @@ namespace KnowWeaveLauncher
 
             _state = WindowStateStore.Load(_stateFile);
             _isDark = string.Equals(_state.Theme, "dark", StringComparison.OrdinalIgnoreCase);
-            _currentBg = ParseColor(_state.BgHex, _isDark ? Color.FromArgb(21, 18, 15) : Color.FromArgb(246, 242, 233));
+            _currentBg = ParseColor(_state.BgHex, _isDark ? Color.FromArgb(17, 15, 12) : Color.FromArgb(239, 233, 220));
             Color initInk = ParseColor(_state.InkHex, _isDark ? Color.FromArgb(194, 182, 166) : Color.FromArgb(95, 84, 71));
             Color initLine = ParseColor(_state.LineHex, _isDark ? Color.FromArgb(43, 37, 31) : Color.FromArgb(226, 218, 203));
 
@@ -1928,7 +1908,7 @@ namespace KnowWeaveLauncher
                     string titleTxt = dict.ContainsKey("title") ? Convert.ToString(dict["title"]) : null;
 
                     bool dark = string.Equals(theme, "dark", StringComparison.OrdinalIgnoreCase);
-                    Color bg = ParseColor(bgHex, dark ? Color.FromArgb(21, 18, 15) : Color.FromArgb(246, 242, 233));
+                    Color bg = ParseColor(bgHex, dark ? Color.FromArgb(17, 15, 12) : Color.FromArgb(239, 233, 220));
                     Color ink = ParseColor(inkHex, dark ? Color.FromArgb(194, 182, 166) : Color.FromArgb(95, 84, 71));
                     Color line = ParseColor(lineHex, dark ? Color.FromArgb(43, 37, 31) : Color.FromArgb(226, 218, 203));
 

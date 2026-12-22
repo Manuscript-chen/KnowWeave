@@ -13236,6 +13236,7 @@ html[data-theme="dark"] .kw-gdp-swatch[data-grp-col="graphite"] { background: #A
 }
 
 .studio-inner {
+  width: 100%;
   max-width: 688px;
   margin: 0 auto;
 }
@@ -13247,11 +13248,24 @@ html[data-theme="dark"] .kw-gdp-swatch[data-grp-col="graphite"] { background: #A
 }
 
 .studio-desk-crumb {
+  width: 100%;
+  max-width: 688px;
+  flex: none;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding-bottom: 10px;
-  margin-bottom: 6px;
+  margin: 0 auto 10px;
+}
+.studio-desk-crumb:has(#studioSubTabs) {
+  padding-bottom: 0;
+  margin-bottom: 16px;
+  align-items: stretch;
+}
+.studio-desk-crumb:has(#studioSubTabs) > #btnStudioDeskExitChat {
+  align-self: center;
+  margin-bottom: 2px;
 }
 .kw-studio-head-title {
   font-size: var(--fs-md);
@@ -19682,6 +19696,7 @@ button.kw-mcal-cell.is-selected .kw-mcal-num {
   #view-studio.is-modal-overlay .studio-main {
     background: var(--bg-elev);
     padding: 14px 32px 48px;
+    scrollbar-gutter: stable;
   }
 }
 .kw-studio-nav-list {
@@ -19737,10 +19752,16 @@ button.kw-mcal-cell.is-selected .kw-mcal-num {
   flex: 1 1 auto;
   min-width: 0;
   margin-right: 12px;
+  display: flex;
+  align-items: flex-end;
 }
 .kw-studio-subtabs-inline .kw-studio-subtabs {
+  width: 100%;
   margin-bottom: 0;
   border-bottom: 0;
+}
+.kw-studio-subtabs-inline .kw-subtab-btn {
+  padding: 8px 2px 12px;
 }
 
 .kw-about-page {

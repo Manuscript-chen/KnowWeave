@@ -20,7 +20,7 @@
 #define MyAppName "知络 KnowWeave"
 #define MyAppExeName "知络 KnowWeave.exe"
 #define MyAppPublisher "KnowWeave"
-#define MyAppURL "https://github.com/Manuscript-chen/1"
+#define MyAppURL "https://github.com/Manuscript-chen/KnowWeave"
 
 [Setup]
 AppId={{C9A47B12-8D3E-4F18-9A7C-2B6E44D91E05}

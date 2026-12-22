@@ -106,7 +106,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          pwsh -File backend/native/build_installer.ps1 -Version $env:VERSION -BundlePython
+          pwsh -File backend/native/build_installer.ps1 -Version $env:VERSION -BundlePython -UseLegacyCSharpInstaller
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:

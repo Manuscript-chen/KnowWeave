@@ -33,7 +33,7 @@ from .errors import AppError
 
 log = logging.getLogger("kw.updater")
 
-DEFAULT_GITHUB_REPO = "Manuscript-chen/1"
+DEFAULT_GITHUB_REPO = "Manuscript-chen/KnowWeave"
 # Set KW_UPDATER_PUBLIC_KEY env or fill in release public key when Ed25519 signing secret is enabled in GitHub Actions.
 EMBEDDED_UPDATER_PUBLIC_KEY = ""
 

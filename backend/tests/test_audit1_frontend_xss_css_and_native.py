@@ -880,13 +880,14 @@ def test_slice8_android_native_security_hardening():
     manifest_src = (android_main / "AndroidManifest.xml").read_text(encoding="utf-8")
     assert 'android:dataExtractionRules="@xml/data_extraction_rules"' in manifest_src
 
-    # 5) file_paths.xml scoped strictly to share/ cache & Pictures/ camera subdirectories (zero root ".")
+    # 5) file_paths.xml scoped strictly to share/ cache, updates/ APK cache & Pictures/ camera subdirectories (zero root ".")
     fp_root = ET.fromstring((android_main / "res" / "xml" / "file_paths.xml").read_text(encoding="utf-8"))
     entries = [(child.tag, child.attrib.get("name"), child.attrib.get("path")) for child in fp_root]
     assert entries == [
         ("cache-path", "share_cache", "share/"),
+        ("cache-path", "apk_updates", "updates/"),
         ("external-files-path", "camera_pictures", "Pictures/"),
-    ], f"file_paths.xml must be strictly scoped to share/ and Pictures/, got {entries}"
+    ], f"file_paths.xml must be strictly scoped to share/, updates/, and Pictures/, got {entries}"
     assert all(p and p.strip("/") not in ("", ".") for _, _, p in entries), f"file_paths.xml must never expose root '.': {entries}"
 
 
