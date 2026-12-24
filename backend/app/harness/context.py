@@ -313,7 +313,7 @@ def _filter_user_archive_for_mode(
 
 
 def _compute_learner_delta(frozen_txt: str, live_txt: str) -> str:
-    """比较会话内实时画像与首轮冻结快照，仅在节奏/目标/习惯发生实质变化时返回极短增量行。"""
+    """比较会话内实时画像与首轮冻结快照，仅在节奏、目标或习惯发生实质变化时返回极短增量行。"""
     if not live_txt or live_txt.strip() == (frozen_txt or "").strip():
         return ""
     frozen_lines = {ln.strip() for ln in (frozen_txt or "").splitlines() if ln.strip()}
@@ -374,11 +374,11 @@ def _build_prereq_recency_cue(
         )
     if has_graph_context:
         return (
-            "<prereq_check>学习路径联动（非闲聊/计划/习惯轮）：对照上方掌握度，若本轮概念依赖 1–2 个未掌握（<75%）的具体原子前置，"
+            "<prereq_check>学习路径联动（跳过闲聊及计划或习惯变更轮）：对照上方掌握度，若本轮概念依赖 1–2 个未掌握（<75%）的具体原子前置，"
             "正常答完后按系统规范在最末尾附 1 个三行 ```prereq 卡（已掌握 ≥75% 绝不列入，全已掌握则省略）。</prereq_check>"
         )
     return (
-        "<prereq_check>学习路径联动（非闲聊/计划/习惯轮）：当前未命中已掌握概念；若本轮概念或定理依赖 1–2 个基础原子前置，"
+        "<prereq_check>学习路径联动（跳过闲聊及计划或习惯变更轮）：当前未命中已掌握概念；若本轮概念或定理依赖 1–2 个基础原子前置，"
         "正常答完后按系统规范在最末尾附 1 个三行 ```prereq 卡（概念名用 2–12 字具体术语）。</prereq_check>"
     )
 

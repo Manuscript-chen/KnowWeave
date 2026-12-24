@@ -30,11 +30,17 @@ _GENERIC_HEADINGS = {
     "线索栏（问题）", "笔记栏", "理解与修正记录",
 }
 
-#: 纯属性/流程状态标签：仅用于笔记筛选，不作为知识点概念入图
+#: 纯属性/流程状态与 Obsidian 结构角色标签：仅用于笔记筛选，不作为知识点概念入图
 _META_TAGS: set[str] = {
     "待复习", "复习", "重要", "重点", "草稿", "测试", "待办", "笔记", "学习笔记",
     "日常", "杂记", "归档", "置顶", "灵感", "摘录", "临时", "错题", "闪卡",
     "标签", "知识点", "关键词", "示例", "待补充", "分类",
+    "入口页", "引导层", "枢纽页", "具体图表", "横切资源", "导航", "索引", "主页",
+    "工具", "dataview", "参考资料", "赛题", "赛题副本", "论文剖析", "论文剖析索引",
+    "图表大类", "可视化场景", "视觉风格", "图表注解", "优秀论文",
+    "数学结构", "概念页", "元原理", "问题性质", "逻辑卡片", "基础模型", "扩展模型",
+    "美赛", "国赛", "mcm", "icm", "mathorcup",
+    "a题", "b题", "c题", "d题", "e题", "f题",
     "tag", "tags",
     "todo", "draft", "inbox", "pinned", "wip", "test", "testing", "review",
     "note", "notes", "temp", "tmp", "archive", "archived", "daily", "journal",
@@ -83,7 +89,13 @@ def parse_knowledge_tag(raw_tag: str, fallback_subject: str | None = None) -> di
     if not segs:
         return None
     leaf = segs[-1]
-    if len(leaf) < 1 or len(leaf) > 48:
+    if len(leaf) < 2 or len(leaf) > 48:
+        return None
+    if re.match(r"^\d{1,2}[\u4e00-\u9fff]", leaf):
+        return None
+    if re.fullmatch(r"[0-9a-f]{6}(?:[0-9a-f]{2})?", leaf, re.I) and (
+        leaf.isupper() or (any(c.isdigit() for c in leaf) and any(c.isalpha() for c in leaf)) or len(set(leaf.casefold())) <= 2
+    ):
         return None
     if len(segs) == 1:
         subj = str(fallback_subject or "").strip()[:60] or None
@@ -494,8 +506,22 @@ async def sync_note_to_graph(
             if _safe_add_link(leaf_c["id"], parent_ids[-1], "part", f"层级标签 #{spec['raw']}", origin="tag_hierarchy", confidence=0.92):
                 l_count += 1
 
-    # 同笔记内 [[双链]] 若命中已有概念，为当前笔记主 Tag 概念补上 extend 关联（不因双链盲造新节点，并尊重用户取消勾选的连边）
-    primary_c = leaf_concepts[0] if leaf_concepts else None
+    # 主概念选取：按「标题/文件名贴合度优先」而非盲取 tags[0]，防止泛化分类标签盖过本篇核心概念
+    def _concept_title_affinity(c_obj: dict[str, Any]) -> tuple[int, int]:
+        cn = str(c_obj.get("name") or "").strip().casefold()
+        tl = title.casefold()
+        st = parts[-1].removesuffix(".md").casefold()
+        if not cn:
+            return (0, 0)
+        if cn == st or cn == tl:
+            return (4, len(cn))
+        if st.startswith(cn) or tl.startswith(cn):
+            return (3, len(cn))
+        if cn in st or cn in tl:
+            return (2, len(cn))
+        return (1, len(cn))
+
+    primary_c = max(leaf_concepts, key=_concept_title_affinity) if leaf_concepts else None
     excl_pairs: set[tuple[str, str]] = {
         (str(a).strip().casefold(), str(b).strip().casefold())
         for a, b in (exclude_link_pairs or set())
@@ -518,7 +544,7 @@ async def sync_note_to_graph(
                     continue
                 if _safe_add_link(primary_c["id"], hit["id"], "extend", f"笔记《{title}》双链关联", origin="note_wikilink", confidence=0.9):
                     l_count += 1
-            if len(seen_wl) >= 8:
+            if len(seen_wl) >= 24:
                 break
 
     # 反向清理本篇笔记刚移除的旧 Tag 绑定
@@ -622,6 +648,108 @@ async def sync_kb_to_graph(kb_id: str) -> dict[str, Any]:
     return {"concepts": c_count, "links": l_count, "hub_concept_id": hub_c["id"]}
 
 
+def _wire_resolved_note_links_to_graph(*, max_per_concept: int = 8, max_note_concept_out: int = 24) -> int:
+    """Pass 2：基于已解析的 note_links × concept_notes，为双链互引的概念节点补齐 extend 关联（标题亲和 + TF-IDF 专一性主概念选取，严格限度防毛线球）。"""
+    # 1) 统计每个概念绑定的笔记数（全局文档频率 df），低 df 专一概念优先于高 df 泛化桶标签
+    concept_df = {
+        str(r["concept_id"]): int(r["cnt"] or 0)
+        for r in db.q("SELECT concept_id, COUNT(DISTINCT note_path) AS cnt FROM concept_notes GROUP BY concept_id")
+    }
+    note_titles = {
+        str(r["path"]): str(r["title"] or "")
+        for r in db.q("SELECT path, title FROM notes")
+    }
+    candidates_by_note: dict[str, list[tuple[str, str]]] = {}
+    for r in db.q(
+        "SELECT cn.note_path, cn.concept_id, c.name FROM concept_notes cn "
+        "JOIN concepts c ON c.id = cn.concept_id WHERE c.source_origin != 'tag_group'"
+    ):
+        np_s = str(r.get("note_path") or "")
+        cid_s = str(r.get("concept_id") or "")
+        cname = str(r.get("name") or "")
+        if np_s and cid_s:
+            candidates_by_note.setdefault(np_s, []).append((cid_s, cname))
+
+    note_primary_cid: dict[str, str] = {}
+    for np_s, cands in candidates_by_note.items():
+        stem_low = np_s.rsplit("/", 1)[-1].removesuffix(".md").casefold()
+        title_low = (note_titles.get(np_s) or "").casefold()
+
+        def _score(item: tuple[str, str]) -> tuple[int, int]:
+            cid_s, cname = item
+            cl = cname.strip().casefold()
+            aff = 0
+            if cl and (cl == stem_low or cl == title_low):
+                aff = 4
+            elif cl and (stem_low.startswith(cl) or title_low.startswith(cl)):
+                aff = 3
+            elif cl and (cl in stem_low or cl in title_low):
+                aff = 2
+            # df 越低说明概念越专一（非全库共享容器标签）
+            return (aff, -concept_df.get(cid_s, 1))
+
+        best_cid, _best_name = max(cands, key=_score)
+        # 跳过覆盖超过 60 篇笔记的泛化桶标签，避免把全部概念压成同一个超大枢纽
+        if concept_df.get(best_cid, 0) > 60:
+            continue
+        note_primary_cid[np_s] = best_cid
+
+    if not note_primary_cid:
+        return 0
+
+    # 2) 按“单篇指向的不同概念数”过滤总索引/导航页（不误伤列举了数十篇论文案例的核心概念页）
+    note_to_dst_cids: dict[str, set[str]] = {}
+    raw_links = db.q("SELECT src, dst_path FROM note_links WHERE dst_path IS NOT NULL")
+    for nl in raw_links:
+        src_p = str(nl.get("src") or "")
+        dst_p = str(nl.get("dst_path") or "")
+        sc = note_primary_cid.get(src_p)
+        dc = note_primary_cid.get(dst_p)
+        if not sc or not dc or sc == dc or src_p == dst_p:
+            continue
+        note_to_dst_cids.setdefault(src_p, set()).add(dc)
+
+    # 3) 统计现有概念度数，防止任何单节点突破防毛线球上限
+    deg: dict[str, int] = {}
+    existing_pairs: set[tuple[str, str]] = set()
+    for lk in db.q("SELECT src, dst FROM concept_links WHERE valid_to IS NULL"):
+        a, b = str(lk["src"]), str(lk["dst"])
+        deg[a] = deg.get(a, 0) + 1
+        deg[b] = deg.get(b, 0) + 1
+        existing_pairs.add((a, b))
+        existing_pairs.add((b, a))
+
+    # 4) 按共现引用频次降序连接最核心的跨笔记概念对
+    pair_hits: dict[tuple[str, str], int] = {}
+    for nl in raw_links:
+        src_p = str(nl.get("src") or "")
+        dst_p = str(nl.get("dst_path") or "")
+        if not src_p or not dst_p or src_p == dst_p:
+            continue
+        if len(note_to_dst_cids.get(src_p) or ()) > max_note_concept_out:
+            continue
+        sc = note_primary_cid.get(src_p)
+        dc = note_primary_cid.get(dst_p)
+        if not sc or not dc or sc == dc:
+            continue
+        pair_hits[(sc, dc)] = pair_hits.get((sc, dc), 0) + 1
+
+    added = 0
+    for (sc, dc), hits in sorted(pair_hits.items(), key=lambda kv: -kv[1]):
+        if (sc, dc) in existing_pairs:
+            continue
+        if deg.get(sc, 0) >= max_per_concept or deg.get(dc, 0) >= max_per_concept:
+            continue
+        reason = f"笔记双链互引（{hits} 次）" if hits > 1 else "笔记双链关联"
+        if _safe_add_link(sc, dc, "extend", reason, origin="note_wikilink", confidence=0.88):
+            added += 1
+            deg[sc] = deg.get(sc, 0) + 1
+            deg[dc] = deg.get(dc, 0) + 1
+            existing_pairs.add((sc, dc))
+            existing_pairs.add((dc, sc))
+    return added
+
+
 async def sync_vault_and_kb_to_graph(*, include_kb: bool = False) -> dict[str, Any]:
     """扫描笔记库全部带 Tag 笔记并清理悬空绑定；默认不向个人知识网灌入 KB 目录（仅 include_kb=True 时同步）。"""
     pruned_res = prune_dangling_note_bindings()
@@ -631,11 +759,15 @@ async def sync_vault_and_kb_to_graph(*, include_kb: bool = False) -> dict[str, A
     ]
     new_concepts = 0
     new_links = 0
+    defer_bulk = len(notes) > 25
 
     for n in notes:
-        r = await sync_note_to_graph(n["path"])
+        r = await sync_note_to_graph(n["path"], defer_embed=defer_bulk)
         new_concepts += int(r.get("concepts") or 0)
         new_links += int(r.get("links") or 0)
+
+    # Pass 2：所有节点落库后再基于已解析 note_links 补全跨笔记概念连边（消除扫描顺序导致的漏连与孤岛）
+    new_links += _wire_resolved_note_links_to_graph()
 
     kbs_scanned = 0
     if include_kb:
@@ -646,7 +778,7 @@ async def sync_vault_and_kb_to_graph(*, include_kb: bool = False) -> dict[str, A
             new_concepts += int(r.get("concepts") or 0)
             new_links += int(r.get("links") or 0)
 
-    return {
+    res_payload = {
         "notes_scanned": len(notes),
         "kbs_scanned": kbs_scanned,
         "new_concepts": new_concepts,
@@ -655,6 +787,12 @@ async def sync_vault_and_kb_to_graph(*, include_kb: bool = False) -> dict[str, A
         "total_concepts": db.q1("SELECT COUNT(*) AS n FROM concepts")["n"],
         "total_links": db.q1("SELECT COUNT(*) AS n FROM concept_links WHERE valid_to IS NULL")["n"],
     }
+    try:
+        from ..api import graph as _graph_api
+        _graph_api._mark_auto_sync_done()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Failed to persist graph_last_sync_sig after bulk sync: %s", exc)
+    return res_payload
 
 
 async def subgraph_for_note(note_path: str) -> dict[str, Any]:

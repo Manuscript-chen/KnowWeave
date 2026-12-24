@@ -1,15 +1,17 @@
 """知识网 API（SPEC §3）：导出、概念 / 关系 CRUD、学习路径、邻居、洞察、摘要金字塔。"""
 from __future__ import annotations
 
+import logging
 import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from ..errors import error_payload, reraise_app_error
 from ..graph import auto_link, curator, pyramid
 from ..graph import graph as g
 
+log = logging.getLogger("kw.api.graph")
 router = APIRouter(prefix="/api/graph", tags=["graph"])
 
 _AUTO_SYNC_TTL_SEC = 30.0
@@ -34,10 +36,33 @@ def _sync_source_signature() -> tuple:
     )
 
 
+def _sig_key(sig: tuple) -> str:
+    return "|".join(str(x) for x in sig[1:])
+
+
 def _mark_auto_sync_done() -> None:
     global _last_auto_sync_at, _last_auto_sync_sig
+    from .. import db
     _last_auto_sync_at = time.monotonic()
     _last_auto_sync_sig = _sync_source_signature()
+    try:
+        db.set_setting("graph_last_sync_sig", _sig_key(_last_auto_sync_sig))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Failed to persist graph_last_sync_sig: %s", exc)
+
+
+def _is_auto_sync_current(sig: tuple) -> bool:
+    if sig == _last_auto_sync_sig:
+        return True
+    from .. import db
+    try:
+        saved = db.get_setting("graph_last_sync_sig")
+        if isinstance(saved, str) and saved and saved == _sig_key(sig):
+            return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Failed to read graph_last_sync_sig: %s", exc)
+        return False
+    return False
 
 
 def _require_concept(cid: str) -> dict:
@@ -165,11 +190,16 @@ def _resolve_note_by_node_id(cid: str) -> dict | None:
 async def export(auto_sync: bool = False, include_untagged_notes: bool = False):
     if auto_sync:
         sig = _sync_source_signature()
-        now_m = time.monotonic()
-        if sig != _last_auto_sync_sig or (now_m - _last_auto_sync_at) >= _AUTO_SYNC_TTL_SEC:
+        if not _is_auto_sync_current(sig):
             await auto_link.sync_vault_and_kb_to_graph(include_kb=False)
             _mark_auto_sync_done()
-    return g.export_graph(enriched=True, include_untagged_notes=include_untagged_notes)
+        else:
+            global _last_auto_sync_sig
+            _last_auto_sync_sig = sig
+    return Response(
+        content=g.export_graph_json(enriched=True, include_untagged_notes=include_untagged_notes),
+        media_type="application/json",
+    )
 
 
 @router.get("/tags")

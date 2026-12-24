@@ -66,8 +66,10 @@ export function mountEmptyStarfield(hostEl) {
  const canAnimate = () => {
   if (isMob) return false;
   if (document.hidden) return false;
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  if (motion <= 1) return false; // 关闭与轻柔档静止
+  const ds = document.documentElement.dataset;
+  if (ds.safeMode === '1' || ds.uiMotion === '0') return false;
+  const bgMotion = Number(ds.bgMotion ?? ds.motion ?? 2);
+  if (bgMotion <= 1) return false; // 关闭与轻柔档静止
   if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return false;
   return true;
  };
@@ -159,7 +161,7 @@ export function mountEmptyStarfield(hostEl) {
  ro?.observe(hostEl);
  document.addEventListener('visibilitychange', onVis);
  const mo = new MutationObserver(() => sync());
- mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-motion', 'data-skin'] });
+ mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-motion', 'data-bg-motion', 'data-ui-motion', 'data-skin'] });
 
  sync();
  return () => {

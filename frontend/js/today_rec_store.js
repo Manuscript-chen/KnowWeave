@@ -384,7 +384,17 @@ export function buildUnifiedTodayRecs({ dailyData = null, session = null, kbs = 
         (session && (Number(session.message_count || 0) > 0 || (session.title && !genericRe.test(String(session.title).trim()))))
     );
   if (hasRealSignals) {
-    (userTracks || []).forEach((tr) => pushItem({ title: tr, subject: tr, kind: 'track' }));
+    (userTracks || []).forEach((tr) =>
+      pushItem({
+        id: `track:${tr}`,
+        title: `${tr}核心脉络与入门导学`,
+        subject: tr,
+        kind: 'track',
+        reason: '梳理先修概念、关键机制与一道检验小题',
+        mode: 'tutor',
+        prompt: `请按先修逻辑带我梳理「${tr}」的核心脉络、最关键的入门直觉，并附一道简短检验题`,
+      })
+    );
   }
 
   if (!hasRealSignals) {

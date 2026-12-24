@@ -831,9 +831,9 @@ def reset_user_data():
 
 
 @router.get("/stack")
-def stack_benchmark():
+def stack_benchmark(refresh: bool = False):
     from .. import accel
-    return accel.benchmark()
+    return accel.benchmark(force=bool(refresh))
 
 
 def _require_loopback_diagnostics(request: Request) -> None:
@@ -922,17 +922,24 @@ class UpdateStageIn(BaseModel):
     size_bytes: int = Field(default=0, ge=0)
 
 
+_CACHED_PLATFORM_LABEL: str | None = None
+
+
 @router.get("/about")
 def system_about(request: Request):
     """Return local app version, Python runtime mode, platform, and update capability metadata."""
+    global _CACHED_PLATFORM_LABEL
     _require_loopback_diagnostics(request)
     import os
     import platform as _plat
     import sys as _sys
     from .. import updater
 
+    if _CACHED_PLATFORM_LABEL is None:
+        _CACHED_PLATFORM_LABEL = f"{_plat.system()} {_plat.machine()}"
     app_root = updater.resolve_app_root()
     dev_mode = updater.is_dev_checkout(app_root)
+    repo = updater.get_github_repo()
     return {
         "ok": True,
         "version": config.APP_VERSION,
@@ -941,9 +948,9 @@ def system_about(request: Request):
         "can_install": updater.check_installation_writable(app_root),
         "python_mode": os.environ.get("KW_PYTHON_MODE", "dev" if dev_mode else "system"),
         "python_version": f"{_sys.version_info.major}.{_sys.version_info.minor}.{_sys.version_info.micro}",
-        "platform": f"{_plat.system()} {_plat.machine()}",
-        "github_repo": updater.get_github_repo(),
-        "release_url": f"https://github.com/{updater.get_github_repo()}/releases",
+        "platform": _CACHED_PLATFORM_LABEL,
+        "github_repo": repo,
+        "release_url": f"https://github.com/{repo}/releases",
         "signature_verification_enabled": bool(updater.get_updater_public_key()),
     }
 

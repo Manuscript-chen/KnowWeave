@@ -1,6 +1,6 @@
 {
   "name": "knowweave-mobile",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "知络 KnowWeave Android 移动客户端（基于 Capacitor 封装 frontend/ 原生 ES Modules 前端）",
   "scripts": {

@@ -684,114 +684,85 @@ export function openRepairModeModal(app) {
   const st = getBootGuardState();
   const isMob = _isMobileViewport();
   const en = _isEn();
-  const persistTxt = en
-    ? st.storagePersisted === true
-      ? 'Enabled'
-      : st.storagePersisted === false
-        ? 'Not enabled (back up regularly)'
-        : 'Checking'
-    : st.storagePersisted === true
-      ? '已开启'
-      : st.storagePersisted === false
-        ? '未开启（记得常备份）'
-        : '检测中';
   openModal({
     title: en
-      ? 'Safe Recovery & Sanitized Diagnostics (Your data stays untouched)'
+      ? 'Recovery & Diagnostics'
       : isMob
-        ? '手机安全修复与诊断（不动你的学习数据）'
-        : '安全修复与脱敏诊断（不会动你的学习数据与密钥）',
-    width: 520,
+        ? '安全修复与诊断'
+        : '界面修复与诊断',
+    width: 468,
     bodyHTML: `
-      <div style="display:grid;gap:12px">
-        <div class="card" style="padding:10px 12px;background:var(--bg-subtle)">
-          <div style="font-size:13px;font-weight:600">${
+      <div class="kw-repair-sheet">
+        <div class="kw-repair-status-bar">
+          <span class="kw-inline-dot ${st.safeMode ? 'is-warn' : 'is-ok'}" aria-hidden="true"></span>
+          <b class="kw-repair-status-lbl">${
             en
-              ? `Status: ${st.safeMode ? 'Safe Recovery Mode (shaders silenced · third-party plugins paused)' : 'Running normally'}`
-              : `当前状态：${st.safeMode ? '安全修复模式（背景动效已静置 · 第三方插件已暂停）' : '正常运行中'}`
-          }</div>
-          <div class="tiny" style="margin-top:4px;line-height:1.55">
-            ${
-              en
-                ? `Unready boots: ${st.consecutiveFailures} · Renderer recoveries: ${st.rendererRecoveries} · Persistent storage: ${persistTxt}`
-                : `连续未就绪重启：${st.consecutiveFailures} 次 · ${isMob ? '页面渲染恢复' : '渲染进程恢复'}：${st.rendererRecoveries} 次 · 存储保护：${persistTxt}`
-            }
-          </div>
-          <div class="tiny" style="margin-top:4px;color:var(--ink-2)">
-            ${
-              en
-                ? 'Privacy promise: local manual export only, zero silent telemetry; notes, SQLite DB & keys are never modified.'
-                : '隐私承诺：纯本地诊断导出、绝不后台静默上传遥测；笔记仓库、SQLite 数据库与系统密钥全程零改动。'
-            }
-          </div>
+              ? (st.safeMode ? 'Safe Recovery Mode' : 'Running normally')
+              : (st.safeMode ? '安全修复模式' : '运行正常')
+          }</b>
+          <span class="kw-repair-status-note">${
+            en ? 'Local only · Notes & keys untouched' : '纯本地处理 · 不动笔记与密钥'
+          }</span>
         </div>
-        <div class="kw-modal-action-list">
-          <button type="button" class="btn primary kw-msb-btn" id="btnRepOneClickHeal">
-            <span class="kw-msb-title">${en ? '0. One-Click Safe Self-Heal' : '0. 一键安全自愈'}</span>
-            <span class="kw-msb-sub">${
-              en
-                ? 'Reset appearance & motion, keep faulty plugins paused, zero data or key loss'
-                : '复位外观与动效、保持异常插件停用，零损笔记与密钥'
-            }</span>
-          </button>
-          <button type="button" class="btn kw-msb-btn" id="btnRepResetUi">
-            <span class="kw-msb-title">${
-              en
-                ? '1. Reset layout & floating dial positions'
-                : isMob
-                  ? '1. 恢复底部圆环与页面默认位置'
-                  : '1. 恢复默认窗口与浮盘位置'
-            }</span>
-            <span class="kw-msb-sub">${
-              en ? 'Notes & chats stay untouched' : '不动任何笔记和聊天记录'
-            }</span>
-          </button>
-          <button type="button" class="btn kw-msb-btn" id="btnRepDisableRecent">
-            <span class="kw-msb-title">${
-              en ? '2. Pause recent default model & custom plugins' : '2. 暂停最近默认模型与第三方自定义插件'
-            }</span>
-            <span class="kw-msb-sub">${
-              en ? 'Enter Safe Mode to isolate crashes or freezes' : '切入安全模式排查异常卡顿'
-            }</span>
-          </button>
-          <button type="button" class="btn kw-msb-btn" id="btnRepBackupPrefs">
-            <span class="kw-msb-title">${
-              en ? '3. Backup & reset local appearance preferences' : '3. 备份并恢复默认界面外观'
-            }</span>
-            <span class="kw-msb-sub">${
-              en ? 'Use when theme or colors render abnormally' : '颜色或主题显示异常时使用'
-            }</span>
-          </button>
-          <button type="button" class="btn kw-msb-btn" id="btnRepExportDiag">
-            <span class="kw-msb-title">${
-              en ? '4. Export Sanitized Crash Bundle (.zip)' : '4. 手动导出脱敏故障包 (.zip)'
-            }</span>
-            <span class="kw-msb-sub">${
-              en
-                ? 'Local only — automatically scrubs notes, chats, keys, paths & LAN IPs'
-                : '纯本地导出，自动清除笔记、对话、密钥、路径与内网 IP'
-            }</span>
-          </button>
-          <button type="button" class="btn kw-msb-btn" id="btnRepToggleSafe">
-            <span class="kw-msb-title">${
-              en
-                ? st.safeMode
-                  ? '5. Exit Safe Recovery Mode'
-                  : '5. Enter Safe Recovery Mode manually'
-                : st.safeMode
-                  ? '5. 退出安全修复模式'
-                  : '5. 手动切入安全修复模式'
-            }</span>
-            <span class="kw-msb-sub">${
-              en
-                ? st.safeMode
-                  ? 'Resume normal startup & plugins'
-                  : 'Silence shaders & custom plugins for diagnosis'
-                : st.safeMode
-                  ? '恢复正常启动与扩展加载'
-                  : '静置动效与第三方插件排查问题'
-            }</span>
-          </button>
+
+        <div class="kw-repair-list">
+          <div class="kw-repair-row is-featured">
+            <div class="kw-repair-meta">
+              <b>${en ? 'One-Click Self-Heal' : '一键安全自愈'}</b>
+              <span>${en ? 'Reset appearance & motion, keep faulty plugins paused' : '复位异常外观与动效，保留全部学习数据'}</span>
+            </div>
+            <button type="button" class="btn sm primary" id="btnRepOneClickHeal">${en ? 'Repair' : '立即修复'}</button>
+          </div>
+
+          <div class="kw-repair-row">
+            <div class="kw-repair-meta">
+              <b>${en ? 'Reset window & panel layout' : isMob ? '恢复页面与浮球位置' : '恢复窗口与面板默认位置'}</b>
+              <span>${en ? 'Clears cached panel coordinates only' : '仅重置界面布局位置缓存'}</span>
+            </div>
+            <button type="button" class="btn sm" id="btnRepResetUi">${en ? 'Reset' : '复位布局'}</button>
+          </div>
+
+          <div class="kw-repair-row">
+            <div class="kw-repair-meta">
+              <b>${en ? 'Pause custom plugins & recent model' : '暂停第三方插件与最近模型'}</b>
+              <span>${en ? 'Isolate startup freezes or crashes' : '排查扩展或模型引起的卡顿'}</span>
+            </div>
+            <button type="button" class="btn sm" id="btnRepDisableRecent">${en ? 'Pause' : '暂停扩展'}</button>
+          </div>
+
+          <div class="kw-repair-row">
+            <div class="kw-repair-meta">
+              <b>${en ? 'Restore default theme & appearance' : '恢复默认主题与外观'}</b>
+              <span>${en ? 'Backs up local preferences automatically' : '自动备份原外观配置'}</span>
+            </div>
+            <button type="button" class="btn sm" id="btnRepBackupPrefs">${en ? 'Restore' : '重置外观'}</button>
+          </div>
+
+          <div class="kw-repair-row">
+            <div class="kw-repair-meta">
+              <b>${en ? 'Export sanitized diagnostic bundle' : '导出脱敏诊断包 (.zip)'}</b>
+              <span>${en ? 'Strips notes, chats, keys & local paths' : '自动剔除笔记、对话、密钥与路径'}</span>
+            </div>
+            <button type="button" class="btn sm" id="btnRepExportDiag">${en ? 'Export' : '导出诊断'}</button>
+          </div>
+
+          <div class="kw-repair-row">
+            <div class="kw-repair-meta">
+              <b>${
+                en
+                  ? (st.safeMode ? 'Exit Safe Recovery Mode' : 'Safe Recovery Mode')
+                  : (st.safeMode ? '退出安全修复模式' : '切换至安全修复模式')
+              }</b>
+              <span>${
+                en
+                  ? (st.safeMode ? 'Resume normal shaders & extensions' : 'Silence background shaders & custom plugins')
+                  : (st.safeMode ? '恢复背景动效与扩展加载' : '静置背景动效与第三方插件')
+              }</span>
+            </div>
+            <button type="button" class="btn sm" id="btnRepToggleSafe">${
+              en ? (st.safeMode ? 'Exit' : 'Enter') : (st.safeMode ? '退出模式' : '进入模式')
+            }</button>
+          </div>
         </div>
       </div>
     `,

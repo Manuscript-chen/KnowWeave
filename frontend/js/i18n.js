@@ -668,9 +668,12 @@ function _isProtectedNode(el, selector) {
 }
 
 const I18N_ATTRS = ['placeholder', 'title', 'aria-label', 'data-tip', 'data-kw-tip'];
+let _everTranslatedNonZh = false;
 
 export function translateUiSubtree(root = typeof document !== 'undefined' ? document.body : null, lang = getUiLang()) {
  if (!root || typeof document === 'undefined') return;
+ if (lang === 'zh-CN' && !_everTranslatedNonZh) return;
+ if (lang !== 'zh-CN') _everTranslatedNonZh = true;
  const targetEl = root === document ? document.body : root;
  if (!targetEl) return;
  if (targetEl !== document.body && _isProtectedNode(targetEl, NO_I18N_ATTR_SELECTOR)) return;

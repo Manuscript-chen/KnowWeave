@@ -846,24 +846,46 @@ export function truncateMathSafe(rawText, maxVisualChars = 48) {
 }
 
 /**
- * 提取文本中的所有深度思考块（<think>...</think>、<thinking>...</thinking> 或 > **[深度思考]**），
+ * 提取文本中的所有深度思考块（<think>/<thinking>/<thought>/<reasoning>/<|thought|>、
+ * 孤立闭合标签前缀 `...</think>`、`> **[深度思考]**`，以及极少数代理剥离标签后外泄的显式 CoT 前缀段），
  * 返回 { thoughts: Array<{ text: string, closed: boolean }>, cleanText: string }，
- * 供对话视图把单轮中所有思考与工具调用合并进同一个灰色可折叠收纳容器。
+ * 供对话视图把单轮中所有思考与工具调用合并进同一个灰色可折叠收纳容器，绝不漏入正文输出框。
  */
+const _COT_EXPLICIT_HEADER_RE = /^(?:Thinking Process|Thought Process|Chain of Thought|Internal Reasoning|Internal Monologue)\s*[:：][ \t]*\r?\n([\s\S]*)$/i;
+const _COT_EN_USER_ANALYSIS_RE = /^(?:User(?:'s)?\s+(?:question|query|request|prompt|message)|The user(?:'s)?\s+(?:is asking|asks|wants|provided|sent))\s*[:：]?[\s\S]*$/i;
+const _COT_EN_META_CUES_RE = /(?:What they(?:'re| are) asking|Their questions?\s*:|Let(?:'s| me)\s+(?:analyze|break down|check|structure|draft|formulate|answer)|I need to\s+(?:explain|answer|address|check)|Now\s+(?:let's\s+)?(?:write|draft|formulate)\s+(?:the\s+)?(?:response|reply|answer)|^\s*\d+\.\s+(?:Does it|What does|Is |Analyze |Understand ))/im;
+const _COT_FINAL_SPLIT_RE = /\r?\n[ \t]*(?:(?:\*\*)?(?:Final Answer|Final Response|Response|正式回答|最终回答|回复如下|给学生的回复)(?:\*\*)?\s*[:：][ \t]*\r?\n?|---+[ \t]*\r?\n(?=[\u4e00-\u9fff]))/i;
+
 export function extractThinkingSegments(rawText) {
  let text = String(rawText || '');
  if (!text) return { thoughts: [], cleanText: '' };
  const thoughts = [];
 
- text = text.replace(/<think(?:ing)?>([\s\S]*?)(?:<\/think(?:ing)?>|$)/gi, (full, thinkBody) => {
-  const hasClosed = /<\/think(?:ing)?>/i.test(full);
-  const trimmed = String(thinkBody || '').trim();
-  if (trimmed || !hasClosed) {
-   thoughts.push({ text: trimmed, closed: hasClosed });
+ // 1) 标准成对或流式未闭合思考标签（兼容 think / thinking / thought / reasoning / internal_thought / <|thought|>）
+ text = text.replace(
+  /<(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>([\s\S]*?)(?:<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>|$)/gi,
+  (full, thinkBody) => {
+   const hasClosed = /<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>/i.test(full);
+   const trimmed = String(thinkBody || '').trim();
+   if (trimmed || !hasClosed) {
+    thoughts.push({ text: trimmed, closed: hasClosed });
+   }
+   return '\n';
+  }
+ );
+
+ // 2) 孤立闭合标签兜底（部分中转网关或跨工具步会丢失起始 <think>，只发出 `...思维链...</think>`）
+ text = text.replace(/^([\s\S]*?)<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>/i, (_full, orphanBody) => {
+  const trimmed = String(orphanBody || '').trim();
+  if (trimmed) {
+   thoughts.push({ text: trimmed, closed: true });
   }
   return '\n';
  });
+ // 清理正文里残留的孤立闭合标签
+ text = text.replace(/<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>/gi, '\n');
 
+ // 3) Markdown 引用块形式的思考过程（> **[深度思考]**）
  text = text.replace(/(?:^|\n)>\s*(?:\*\*\[?深度思考\]?\*\*|\[深度思考\])[ \t]*\n((?:>.*(?:\n|$)|[ \t]*\n(?=>))*)/g, (_full, quotedLines) => {
   const cleaned = String(quotedLines || '').replace(/^>[ \t]?/gm, '').trim();
   if (cleaned) {
@@ -872,9 +894,42 @@ export function extractThinkingSegments(rawText) {
   return '\n';
  });
 
+ // 4) 剥离流式末尾尚未传完的半截起始标签（如 `<thi` / `<think`），避免输出框闪现残缺标签
+ text = text.replace(/<(?:\/)?(?:t|th|thi|thin|think|thinki|thinkin|thinking|tho|thou|though|thought|r|re|rea|reas|reaso|reason|reasoni|reasonin|reasoning|\|t|\|th|\|tho|\|thou|\|though|\|thought)$/i, '');
+
+ let clean = text.replace(/^\s*\n+/, '').trim();
+
+ // 5) 无标签纯文本 CoT 外泄高精度收纳（仅命中明确 `Thinking Process:` 头，或第三人称英文剖析 `User's question: ... What they're asking...`）
+ if (clean) {
+  const hdrM = clean.match(_COT_EXPLICIT_HEADER_RE);
+  if (hdrM) {
+   const splitM = _COT_FINAL_SPLIT_RE.exec(hdrM[1]);
+   if (splitM) {
+    const thPart = hdrM[1].slice(0, splitM.index).trim();
+    const ansPart = hdrM[1].slice(splitM.index + splitM[0].length).trim();
+    if (thPart) thoughts.push({ text: thPart, closed: true });
+    clean = ansPart;
+   } else {
+    thoughts.push({ text: clean, closed: false });
+    clean = '';
+   }
+  } else if (_COT_EN_USER_ANALYSIS_RE.test(clean) && _COT_EN_META_CUES_RE.test(clean)) {
+   const splitM = _COT_FINAL_SPLIT_RE.exec(clean);
+   if (splitM) {
+    const thPart = clean.slice(0, splitM.index).trim();
+    const ansPart = clean.slice(splitM.index + splitM[0].length).trim();
+    if (thPart) thoughts.push({ text: thPart, closed: true });
+    clean = ansPart;
+   } else {
+    thoughts.push({ text: clean, closed: false });
+    clean = '';
+   }
+  }
+ }
+
  return {
   thoughts,
-  cleanText: text.replace(/^\s*\n+/, '').trim(),
+  cleanText: clean,
  };
 }
 
@@ -1020,18 +1075,33 @@ export function renderMarkdown(rawText, { sources = [], streaming = false, _insi
 
  let text = String(rawText);
 
- // 0. 折叠深度思考过程（兼容 <think>/<thinking> 标签与 > **[深度思考]** 多段引用块，统一渲染为纯灰思考容器）
+ // 0. 折叠深度思考过程（兼容 <think>/<thinking>/<thought>/<reasoning>、孤立闭合标签前缀与 > **[深度思考]** 多段引用块）
  if (!_insideThink) {
-  text = text.replace(/<think(?:ing)?>([\s\S]*?)(?:<\/think(?:ing)?>|$)/gi, (full, thinkBody, offset, whole) => {
-   const hasClosed = /<\/think(?:ing)?>/i.test(full);
-   const after = whole.slice(offset + full.length).trim();
-   const autoOpen = streaming && (!hasClosed || !after);
-   const innerHTML = renderMarkdown(thinkBody.trim(), { sources, _insideThink: true });
-   return (
-    putSlot(
-     `<details class="think-card" ${autoOpen ? 'open' : ''}>
+  text = text.replace(
+   /<(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>([\s\S]*?)(?:<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>|$)/gi,
+   (full, thinkBody, offset, whole) => {
+    const hasClosed = /<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>/i.test(full);
+    const after = whole.slice(offset + full.length).trim();
+    const autoOpen = streaming && (!hasClosed || !after);
+    const innerHTML = renderMarkdown(thinkBody.trim(), { sources, _insideThink: true });
+    return (
+     putSlot(
+      `<details class="think-card" ${autoOpen ? 'open' : ''}>
       <summary>${ICONS.think}<span>${autoOpen ? '思考推导中…' : '思考过程（点击展开）'}</span><svg class="think-chev kw-fold-chev" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg></summary>
       <div class="think-body">${innerHTML || '<span class="tiny">思考中…</span>'}</div>
+     </details>`
+     ) + '\n\n'
+    );
+   }
+  );
+  text = text.replace(/^([\s\S]*?)<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>/i, (_full, orphanBody) => {
+   const innerHTML = renderMarkdown(String(orphanBody || '').trim(), { sources, _insideThink: true });
+   if (!innerHTML) return '\n';
+   return (
+    putSlot(
+     `<details class="think-card">
+      <summary>${ICONS.think}<span>思考过程（点击展开）</span><svg class="think-chev kw-fold-chev" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.8l3.5-3.6"/></svg></summary>
+      <div class="think-body">${innerHTML}</div>
      </details>`
     ) + '\n\n'
    );

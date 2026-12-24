@@ -1,5 +1,6 @@
 /* 主界面一体化工作台：每日推荐形态 ⇄ AI 对话工作台形态（同屏图形伸缩变形转化）+ 多会话标签 + 双栏并排 + 透视栏 */
 import { api, apiUrl, cacheSet, isMobileUnconfigured, isNativeMobileShell } from './api.js?v=84';
+import { setNativeBackgroundWork, drainNativeStreamEvents } from './native_bridge.js?v=84';
 import { formatApiError, getUiLang, t } from './i18n.js?v=84';
 import { autoDiscoverAndSyncLan, getPendingSyncConflicts } from './sync_manager.js?v=84';
 import { listDirectModels, listDirectProviders, buildAdhocSessionModel, getActiveDirectModel, hasConfiguredDirectModel, streamDirectChatTurn, DIRECT_BUILTIN_SKILLS, loadLocalLearnRules, saveLocalLearnRules, filterLocalLearnRulesForSession, nativeStorageGet, nativeStorageSet } from './mobile_direct_llm.js?v=84';
@@ -1018,18 +1019,18 @@ export class ChatController {
   const items = isArch
    ? [
       { value: 'unarchive', icon: ICONS.unarchive, label: '恢复到会话列表' },
-      { value: 'rename', sym: '✎', label: '重命名会话' },
+      { value: 'rename', icon: ICONS.edit, label: '重命名会话' },
       { value: 'del', icon: ICONS.trash, label: '永久删除此会话…' },
      ]
    : [
       { value: 'new-file', icon: ICONS.filePlus, label: '在此会话下新建文件…' },
       { value: 'archive', icon: ICONS.archive, label: '归档会话（可随时找回）' },
-      { value: 'pin', sym: s.pinned ? '★' : '☆', label: s.pinned ? '取消置顶' : '置顶会话' },
-      { value: 'up', sym: '↑', label: '上移一位' },
-      { value: 'down', sym: '↓', label: '下移一位' },
-      { value: 'rename', sym: '✎', label: '重命名会话' },
-      ...(!String(sid).startsWith('local-') ? [{ value: 'fork', sym: '⑂', label: '分出新对话' }] : []),
-      ...(!isMob ? [{ value: 'split', sym: '⫿', label: '右侧双栏并排打开' }] : []),
+      { value: 'pin', icon: s.pinned ? ICONS.pinFilled : ICONS.pin, label: s.pinned ? '取消置顶' : '置顶会话' },
+      { value: 'up', icon: ICONS.arrowUp, label: '上移一位' },
+      { value: 'down', icon: ICONS.down, label: '下移一位' },
+      { value: 'rename', icon: ICONS.edit, label: '重命名会话' },
+      ...(!String(sid).startsWith('local-') ? [{ value: 'fork', icon: ICONS.branch, label: '分出新对话' }] : []),
+      ...(!isMob ? [{ value: 'split', icon: ICONS.split, label: '右侧双栏并排打开' }] : []),
       { value: 'del', icon: ICONS.trash, label: '永久删除此会话…' },
      ];
   openPopover(
@@ -1091,19 +1092,19 @@ export class ChatController {
    const m = MODE_MAP[s.mode] || MODE_MAP.chat;
    const isAct = s.id === this.activeSid || s.id === this.splitSid;
    const isIncog = Boolean(s.meta?.incognito);
-   const iconHTML = isSub ? '<span class="mono">↳</span>' : (isIncog ? ICONS.incognito : (s.meta?.subagent_role ? ICONS.branch : (m.icon || m.sym)));
+   const iconHTML = isSub ? ICONS.subSession : (isIncog ? ICONS.incognito : (s.meta?.subagent_role ? ICONS.branch : (m.icon || m.sym)));
    const children = byParent.get(s.id) || [];
    const fileCount = this.getSessionFiles(s).length;
    return `
     <div class="sess-item-block">
      <div class="sess-item ${isAct ? 'active' : ''} ${isSub ? 'sub' : ''} ${s.pinned ? 'is-pinned-row' : ''} ${isIncog ? 'is-incognito-row' : ''}" data-sid="${esc(s.id)}">
-      <span class="sess-sym" style="display:inline-grid;place-items:center" title="${esc(isIncog ? '临时无痕对话' : m.label)}">${iconHTML}</span>
+      <span class="sess-sym" style="display:inline-grid;place-items:center" title="${esc(isIncog ? '临时无痕对话' : isSub ? `分叉子会话 · ${m.label}` : m.label)}">${iconHTML}</span>
       <span class="sess-title">${esc(s.title || '新对话')}</span>
       ${isIncog ? '<span class="sess-incog-tag" title="临时无痕对话 · 不参考也不写入个人记忆与知识网">无痕</span>' : ''}
       ${fileCount ? `<span class="sess-file-cnt mono" title="此会话下含 ${fileCount} 个关联文件">${fileCount}</span>` : ''}
       <span class="sess-acts">
        <button type="button" class="sess-pin-btn ${s.pinned ? 'is-pinned' : ''}" data-act="pin" title="${s.pinned ? '取消置顶' : '置顶会话'}" aria-label="${s.pinned ? '取消置顶' : '置顶会话'}">${s.pinned ? ICONS.pinFilled : ICONS.pin}</button>
-       <button type="button" class="sess-more-btn" data-act="more" title="更多操作（新建文件、归档、重命名、分叉或永久删除）" aria-label="更多会话操作"><span class="mono" style="font-size:13px;font-weight:700;letter-spacing:-1px">⋯</span></button>
+       <button type="button" class="sess-more-btn" data-act="more" title="更多操作（新建文件、归档、重命名、分叉或永久删除）" aria-label="更多会话操作">${ICONS.more}</button>
       </span>
      </div>
      ${renderFilesSubtree(s)}
@@ -1121,7 +1122,7 @@ export class ChatController {
      <span class="sess-title">${esc(s.title || '新对话')}${fileCount ? ` (${fileCount}文件)` : ''}</span>
      <span class="sess-acts is-arch-acts">
       <button type="button" class="sess-restore-btn" data-act="unarchive" title="恢复此会话到会话列表" aria-label="恢复会话">${ICONS.unarchive}<span>恢复</span></button>
-      <button type="button" class="sess-more-btn" data-act="more" title="重命名或永久删除" aria-label="更多归档会话操作"><span class="mono" style="font-size:13px;font-weight:700;letter-spacing:-1px">⋯</span></button>
+      <button type="button" class="sess-more-btn" data-act="more" title="重命名或永久删除" aria-label="更多归档会话操作">${ICONS.more}</button>
      </span>
     </div>`;
   };
@@ -1504,15 +1505,15 @@ export class ChatController {
  }
 
  _animateActiveChatPane(slotIdx = 0) {
-  if (document.documentElement.dataset.uiMotion === '0') return;
+  if (isReducedMotion() || document.documentElement.dataset.uiMotion === '0') return;
   const host = document.getElementById(`msgs-${slotIdx}`) || this.root?.querySelector(`.chat-pane[data-slot="${slotIdx}"] .messages-scroll`);
   if (!host || typeof host.animate !== 'function') return;
   host.animate(
    [
-    { opacity: 0, transform: 'translate3d(0, 8px, 0)' },
+    { opacity: 0, transform: 'translate3d(0, 7px, 0)' },
     { opacity: 1, transform: 'translate3d(0, 0, 0)' },
    ],
-   { duration: scaledMs(240), easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }
+   { duration: scaledMs(220), easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }
   );
  }
 
@@ -2071,7 +2072,7 @@ export class ChatController {
    : this.inspectorMobileCollapsed
    ? 'calc(48px + var(--kw-safe-bottom))'
    : isFullscreenSheet
-   ? '0px'
+   ? '100dvh'
    : `${Math.round(this.inspectorMobileHeightVh || 54)}dvh`;
 
   if (Array.isArray(this._toolbarCleanups)) {
@@ -2232,10 +2233,11 @@ export class ChatController {
   const streamTrace = msgsBox.querySelector(`#stream-row-${slotIdx} details.think-trace-box`);
   const streamTraceUserOpen = Boolean(streamTrace?.open && streamTrace?.dataset?.userToggled === '1');
   const inp = document.getElementById(`input-${slotIdx}`);
+  const hasVal = Boolean(inp && inp.value);
   const inputSnap = inp
    ? {
       value: inp.value,
-      height: inp.style.height || '',
+      height: hasVal ? (inp.style.height || '') : '',
       wasFocused: document.activeElement === inp,
       selStart: typeof inp.selectionStart === 'number' ? inp.selectionStart : null,
       selEnd: typeof inp.selectionEnd === 'number' ? inp.selectionEnd : null,
@@ -2341,7 +2343,14 @@ export class ChatController {
     const inp = document.getElementById(`input-${slotIdx}`);
     if (inp) {
      if (snap.inputSnap.value && !inp.value) inp.value = snap.inputSnap.value;
-     if (snap.inputSnap.height) inp.style.height = snap.inputSnap.height;
+     const bounds = this._getComposerBounds();
+     if (!inp.value) {
+      inp.style.height = `${bounds.minH}px`;
+      this.syncComposerLayout(slotIdx, { allowShrink: true, forceReset: true });
+     } else {
+      if (snap.inputSnap.height) inp.style.height = snap.inputSnap.height;
+      this.syncComposerLayout(slotIdx, { allowShrink: true });
+     }
      if (snap.inputSnap.wasFocused) {
       try {
        inp.focus({ preventScroll: true });
@@ -2512,7 +2521,7 @@ export class ChatController {
      <span style="flex:none;font-size:12px;font-weight:600;color:var(--accent)">任务进度</span>
      <span class="mono" data-plan-progress-badge="${esc(sid)}" style="flex:none;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--accent)">${doneCnt}/${total}</span>
      <span data-plan-focus-text="${esc(sid)}" style="flex:1 1 120px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:var(--ink)">焦点：${esc(plan.focus)}</span>
-     <span data-plan-fold-label="${esc(sid)}" style="flex:none;white-space:nowrap;font-size:12px;color:var(--ink-3);margin-left:auto">${plan.collapsed ? '展开清单 ▸' : '收起清单 ▾'}</span>
+     <span data-plan-fold-label="${esc(sid)}" style="flex:none;white-space:nowrap;font-size:12px;color:var(--ink-3);margin-left:auto">${plan.collapsed ? '展开清单' : '收起清单'}</span>
     </summary>
     <div data-plan-step-list="${esc(sid)}" style="margin-top:8px;display:flex;flex-direction:column;max-width:100%;box-sizing:border-box">
      <div style="height:2px;border-radius:6px;background:var(--line);overflow:hidden;margin-bottom:4px">
@@ -2532,7 +2541,7 @@ export class ChatController {
   bar.addEventListener('toggle', () => {
    const isCollapsed = !bar.open;
    const lbl = bar.querySelector('[data-plan-fold-label]');
-   if (lbl) lbl.textContent = isCollapsed ? '展开清单 ▸' : '收起清单 ▾';
+   if (lbl) lbl.textContent = isCollapsed ? '展开清单' : '收起清单';
    const st = this.slotState(sid);
    const s = this.getSession(sid);
    const curPlan = this.getSessionPlanState(sid);
@@ -3289,18 +3298,18 @@ export class ChatController {
    const mobOfflineBanner =
     forcePreviewBanner || (isMobileUnconfigured() && !hasDirect && !hideChatOffline)
      ? `<div class="kw-slim-banner info is-floating-strip" id="chatOfflineSlimBanner">
-         <span class="kw-slim-dot"></span>
+         <span class="kw-slim-ico" aria-hidden="true">${ICONS.link || ICONS.info}</span>
          <span class="kw-slim-txt" id="chatOfflineStatusTxt">${
           isMob
            ? '配好模型即可直聊，也可连电脑同步'
            : '本机服务未响应，可配直连模型或检查连接'
          }</span>
          <div class="kw-slim-acts">
-          <button type="button" class="btn sm primary" data-chat-goto-models="1">配模型</button>
+          <button type="button" class="kw-slim-link" data-chat-goto-models="1">配模型</button>
           ${
            isMob
-            ? `<button type="button" class="btn sm" data-chat-lan-discover="1">连电脑</button>`
-            : `<button type="button" class="btn sm" data-chat-goto-sync="1">连手机</button>`
+            ? `<button type="button" class="kw-slim-link is-muted" data-chat-lan-discover="1">连电脑</button>`
+            : `<button type="button" class="kw-slim-link is-muted" data-chat-goto-sync="1">连手机</button>`
           }
           <button type="button" class="kw-slim-close" data-chat-dismiss-offline="1" title="收起提示" aria-label="关闭提示">×</button>
          </div>
@@ -3357,8 +3366,8 @@ export class ChatController {
      : `
     ${mobOfflineBanner}
     <div class="welcome">
-     <h1>${esc(headingTxt)}</h1>
-     <div class="starter-grid-head">
+     <div class="welcome-head-row">
+      <h1>${esc(headingTxt)}</h1>
       <button type="button" class="btn sm ghost starter-refresh-btn" data-refresh-starters="${slotIdx}" aria-label="换一批">${ICONS.refresh}<span>换一批</span></button>
      </div>
      <div class="starter-grid">
@@ -3384,18 +3393,18 @@ export class ChatController {
    if (welcomeBox) mountEmptyStarfield(welcomeBox);
    if (animateStartersIn && !isReducedMotion()) {
     const freshCards = Array.from(container.querySelectorAll('.starter-grid .starter-card'));
-    const inDur = scaledMs(270);
-    const inStagger = scaledMs(38);
+    const inDur = scaledMs(240);
+    const inStagger = scaledMs(32);
     freshCards.forEach((c, idx) => {
      c.animate?.(
       [
-       { opacity: 0, transform: 'translate3d(0, 26px, 0) scale(0.97)' },
+       { opacity: 0, transform: 'translate3d(0, 14px, 0) scale(0.98)' },
        { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
       ],
       {
        duration: inDur,
        delay: idx * inStagger,
-       easing: 'cubic-bezier(0.22, 1.08, 0.36, 1)',
+       easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
        fill: 'backwards',
       }
      );
@@ -3462,13 +3471,13 @@ export class ChatController {
      duration: scaledMs(380),
      easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
     });
-    const outDur = scaledMs(160);
-    const outStagger = scaledMs(22);
+    const outDur = scaledMs(150);
+    const outStagger = scaledMs(20);
     const anims = oldCards.map((c, idx) =>
      c.animate(
       [
        { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
-       { opacity: 0, transform: 'translate3d(0, 22px, 0) scale(0.975)' },
+       { opacity: 0, transform: 'translate3d(0, 12px, 0) scale(0.98)' },
       ],
       {
        duration: outDur,
@@ -4225,7 +4234,7 @@ export class ChatController {
      ${argBrief ? `<span class="tiny mono" style="opacity:.8">${argBrief}</span>` : ''}
      ${
       subMatch
-       ? `<button type="button" class="btn sm ghost" data-open-sub="${esc(subMatch[1])}" style="margin-left:auto">并排查看子会话 →</button>`
+       ? `<button type="button" class="btn sm ghost" data-open-sub="${esc(subMatch[1])}" style="margin-left:auto">${ICONS.split}<span>并排查看子会话</span></button>`
        : ''
      }
     </div>
@@ -4597,7 +4606,7 @@ export class ChatController {
         <div class="seg" id="kwThoughtKindSeg" role="group" aria-label="想法类型">
          ${THOUGHT_KINDS.map((k, idx) => `<button type="button" data-tkind="${esc(k.id)}" class="${idx === 0 ? 'on' : ''}">${esc(k.label)}</button>`).join('')}
         </div>
-        <textarea class="textarea" id="kwQuickThoughtInp" rows="4" placeholder="随手记下此刻的顿悟、反例、疑问或吐槽…（Ctrl+Enter 快速记下）"></textarea>
+        <textarea class="textarea" id="kwQuickThoughtInp" rows="4" placeholder="${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '随手记下此刻的顿悟、反例、疑问或吐槽…' : '随手记下此刻的顿悟、反例、疑问或吐槽…（Ctrl+Enter 快速记下）'}"></textarea>
         <div style="display:flex;align-items:center;gap:8px">
          <span class="tiny" style="flex:none;min-width:68px">归属目录</span>
          <input class="input" id="kwQuickThoughtFolder" value="${esc(inferredFolder)}" placeholder="留空自动按会话学科归类（如 英语、政治、操作系统）" style="flex:1;height:30px;font-size:12.5px">
@@ -5318,6 +5327,14 @@ export class ChatController {
    this._renderQuoteStrip(sid, this.slotOf(sid));
   }
   if (!text && !images.length && !attachments.length) return;
+  // 防御兜底：确保任何发送路径触发后，已清空的输入框立即复位为单行紧凑高度，绝不残留多行空白
+  const liveSlot = this.slotOf(sid);
+  if (liveSlot >= 0) {
+   const liveInp = document.getElementById(`input-${liveSlot}`);
+   if (liveInp && !liveInp.value) {
+    this.syncComposerLayout(liveSlot, { allowShrink: true, forceReset: true });
+   }
+  }
   playSoundCue('send');
   st.pendingUploads = [];
   const logicParentId = st.logicChain?.focus_node_id || undefined;
@@ -5494,6 +5511,12 @@ export class ChatController {
       createdDetails.querySelector('summary')?.addEventListener('click', () => {
        createdDetails.dataset.userToggled = '1';
       });
+      createdDetails.addEventListener('toggle', () => {
+       if (createdDetails.open && createdDetails.dataset.traceBodyDirty === '1') {
+        createdDetails.dataset.traceBodyDirty = '0';
+        flushStream();
+       }
+      });
      }
      sm._traceStepSigs = traceItems.map((it) =>
       it.kind === 'think' ? `t:${it.text || ''}` : `u:${it.name}|${it.running ? 1 : 0}|${it.result || ''}`
@@ -5523,36 +5546,42 @@ export class ChatController {
      }
      const bodyEl = prevDetails.querySelector('.think-trace-body');
      if (bodyEl) {
-      const prevBodyNearBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight <= 28;
-      const prevBodyScroll = bodyEl.scrollTop;
-      const prevSigs = Array.isArray(sm._traceStepSigs) ? sm._traceStepSigs : [];
-      let bodyChanged = false;
-      for (let i = 0; i < traceItems.length; i++) {
-       const it = traceItems[i];
-       const sig = it.kind === 'think' ? `t:${it.text || ''}` : `u:${it.name}|${it.running ? 1 : 0}|${it.result || ''}`;
-       const existingStep = bodyEl.children[i];
-       if (!existingStep) {
-        bodyEl.insertAdjacentHTML('beforeend', this._renderSingleTraceStepHTML(it));
-        bodyChanged = true;
-       } else if (prevSigs[i] !== sig) {
-        if (it.kind === 'think' && existingStep.dataset.traceKind === 'think') {
-         existingStep.innerHTML = renderMarkdown(it.text || '', { _insideThink: true }) || '<span class="tiny">思考中…</span>';
-        } else {
-         existingStep.outerHTML = this._renderSingleTraceStepHTML(it);
+      // 思考框折叠态跳过隐藏 DOM 的 Markdown+KaTeX 全量重渲染，大幅节省手机主线程算力；用户点开瞬间按需补绘
+      if (!prevDetails.open) {
+       prevDetails.dataset.traceBodyDirty = '1';
+      } else {
+       prevDetails.dataset.traceBodyDirty = '0';
+       const prevBodyNearBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight <= 28;
+       const prevBodyScroll = bodyEl.scrollTop;
+       const prevSigs = Array.isArray(sm._traceStepSigs) ? sm._traceStepSigs : [];
+       let bodyChanged = false;
+       for (let i = 0; i < traceItems.length; i++) {
+        const it = traceItems[i];
+        const sig = it.kind === 'think' ? `t:${it.text || ''}` : `u:${it.name}|${it.running ? 1 : 0}|${it.result || ''}`;
+        const existingStep = bodyEl.children[i];
+        if (!existingStep) {
+         bodyEl.insertAdjacentHTML('beforeend', this._renderSingleTraceStepHTML(it));
+         bodyChanged = true;
+        } else if (prevSigs[i] !== sig) {
+         if (it.kind === 'think' && existingStep.dataset.traceKind === 'think') {
+          existingStep.innerHTML = renderMarkdown(it.text || '', { _insideThink: true }) || '<span class="tiny">思考中…</span>';
+         } else {
+          existingStep.outerHTML = this._renderSingleTraceStepHTML(it);
+         }
+         bodyChanged = true;
         }
+       }
+       while (bodyEl.children.length > traceItems.length) {
+        bodyEl.lastElementChild?.remove();
         bodyChanged = true;
        }
-      }
-      while (bodyEl.children.length > traceItems.length) {
-       bodyEl.lastElementChild?.remove();
-       bodyChanged = true;
-      }
-      if (bodyChanged) {
-       sm._traceStepSigs = traceItems.map((it) =>
-        it.kind === 'think' ? `t:${it.text || ''}` : `u:${it.name}|${it.running ? 1 : 0}|${it.result || ''}`
-       );
-       if (prevBodyNearBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
-       else bodyEl.scrollTop = prevBodyScroll;
+       if (bodyChanged) {
+        sm._traceStepSigs = traceItems.map((it) =>
+         it.kind === 'think' ? `t:${it.text || ''}` : `u:${it.name}|${it.running ? 1 : 0}|${it.result || ''}`
+        );
+        if (prevBodyNearBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
+        else bodyEl.scrollTop = prevBodyScroll;
+       }
       }
      }
     }
@@ -5575,8 +5604,11 @@ export class ChatController {
   };
   const scheduleFlush = () => {
    if (rafPending || flushTimer) return;
+   const isMobFlush = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
+   const ansLen = (st.streaming?._lastAnswerRaw || '').length;
+   const flushGapMs = isMobFlush ? (ansLen > 1600 ? 110 : 75) : 45;
    const sinceLast = performance.now() - (st.streaming?._lastFlushAt || 0);
-   if (sinceLast < 40) {
+   if (sinceLast < flushGapMs) {
     flushTimer = setTimeout(() => {
      flushTimer = 0;
      if (!rafPending) {
@@ -5586,7 +5618,7 @@ export class ChatController {
        flushStream();
       });
      }
-    }, 40 - sinceLast);
+    }, flushGapMs - sinceLast);
     return;
    }
    rafPending = true;
@@ -5661,6 +5693,16 @@ export class ChatController {
        window.dispatchEvent(new CustomEvent('kw:habit-updated', { detail: ev }));
       } catch {}
       toast(ev.summary || 'AI 已按学科记录一条讲解习惯（可在设置中锁定或撤销）', '✓', 3800);
+     } else if (type === 'thinking') {
+      const thTxt = String(ev.delta || ev.text || '').replace(/<\/?(?:think|thinking|thought|reasoning)>/gi, '');
+      if (thTxt) {
+       const tl = st.streaming.timeline;
+       if (!tl.length || tl[tl.length - 1].kind !== 'text') {
+        tl.push({ kind: 'text', raw: '' });
+       }
+       tl[tl.length - 1].raw += `<think>${thTxt}</think>`;
+       scheduleFlush();
+      }
      } else if (type === 'text') {
       const tl = st.streaming.timeline;
       if (!tl.length || tl[tl.length - 1].kind !== 'text') {
@@ -5669,6 +5711,16 @@ export class ChatController {
       tl[tl.length - 1].raw += ev.delta || '';
       scheduleFlush();
      } else if (type === 'tool_call') {
+      // 工具调用前若上一文本段存在未闭合的 <think>/<thought>，主动闭合，避免跨工具步错配泄进正文输出框
+      const tlPrev = st.streaming.timeline;
+      if (tlPrev.length && tlPrev[tlPrev.length - 1].kind === 'text') {
+       const prevRaw = tlPrev[tlPrev.length - 1].raw || '';
+       const opens = (prevRaw.match(/<(?:think|thinking|thought|reasoning)>/gi) || []).length;
+       const closes = (prevRaw.match(/<\/(?:think|thinking|thought|reasoning)>/gi) || []).length;
+       if (opens > closes) {
+        tlPrev[tlPrev.length - 1].raw = `${prevRaw}</think>\n`;
+       }
+      }
       st.streaming.stageText = `调用工具 ${ev.name}…`;
       const stg = document.getElementById(`stream-stage-${slotIdx}`);
       if (stg) stg.textContent = st.streaming.stageText;
@@ -5818,6 +5870,9 @@ export class ChatController {
        streamStagedDraft = true;
        window.dispatchEvent(new CustomEvent('kw:drafts-changed'));
       }
+      if (/^(?:curate_vault|manage_vault_folders|create_note|update_note|append_note)$/i.test(resolvedToolName)) {
+       window.dispatchEvent(new CustomEvent('kw:notes-changed'));
+      }
       if (resolvedToolName === 'manage_skill') {
        this.refreshMeta()
         .then(() => {
@@ -5827,6 +5882,8 @@ export class ChatController {
         .catch(() => {});
       }
       scheduleFlush();
+     } else if (type === 'vault_updated') {
+      window.dispatchEvent(new CustomEvent('kw:notes-changed'));
      } else if (type === 'skills_updated') {
       this.refreshMeta()
        .then(() => {
@@ -5877,7 +5934,13 @@ export class ChatController {
       if (badRefs.length) {
        toast(`回答中发现越界或未匹配参考编号：[${badRefs.join(', ')}]`, '△', 3400);
       } else if (ev.missing === true && isStrictWithKb && (st.streaming.sources || []).length) {
-       toast('本轮回答未附带显式来源编号，可点击右侧参考来源核对', '◎', 3000);
+       toast(
+        isNativeMobileShell() || (window.innerWidth || 1280) <= 860
+         ? '本轮回答未附带显式来源编号，可点右上角菜单查看参考来源'
+         : '本轮回答未附带显式来源编号，可点击右侧参考来源核对',
+        '◎',
+        3000
+       );
       }
      } else if (type === 'verify') {
       st.streaming.verify = ev;
@@ -5938,6 +6001,90 @@ export class ChatController {
    };
 
    let usedDirectEngine = false;
+   let sseEventCursor = 0;
+   const trackedHandleSseEvent = (type, ev) => {
+    sseEventCursor += 1;
+    handleSseEvent(type, ev);
+   };
+   const resumeBackendRunIfDetached = async (origErr) => {
+    if (ctrl.signal.aborted || origErr?.name === 'AbortError' || origErr?.status) return false;
+    let resumeRunId = st.streaming?.runId || '';
+    if (!resumeRunId && !String(sid).startsWith('local-')) {
+     try {
+      const act = await api.get(`/api/chat/sessions/${encodeURIComponent(sid)}/active-run`);
+      if (act?.run_id) resumeRunId = String(act.run_id);
+     } catch {}
+    }
+    if (!resumeRunId) return false;
+    const waitMs = (ms) =>
+     new Promise((resolve) => {
+      if (ctrl.signal.aborted) return resolve();
+      const tid = setTimeout(() => {
+       ctrl.signal.removeEventListener('abort', onAb);
+       document.removeEventListener('visibilitychange', onVis);
+       resolve();
+      }, ms);
+      const onAb = () => {
+       clearTimeout(tid);
+       document.removeEventListener('visibilitychange', onVis);
+       resolve();
+      };
+      const onVis = () => {
+       if (document.visibilityState === 'visible') {
+        clearTimeout(tid);
+        ctrl.signal.removeEventListener('abort', onAb);
+        document.removeEventListener('visibilitychange', onVis);
+        resolve();
+       }
+      };
+      ctrl.signal.addEventListener('abort', onAb, { once: true });
+      document.addEventListener('visibilitychange', onVis);
+     });
+    const deadline = Date.now() + 240000;
+    let consecutiveFail = 0;
+    while (!ctrl.signal.aborted && Date.now() < deadline) {
+     if (document.visibilityState === 'hidden') {
+      await waitMs(2500);
+      continue;
+     }
+     try {
+      const poll = await api.get(`/api/chat/runs/${encodeURIComponent(resumeRunId)}/events?after=${sseEventCursor}`);
+      consecutiveFail = 0;
+      if (!poll?.found) {
+       // 后端运行已完成并被清理或已落盘，直接回拉最新会话消息即可无缝收口
+       return true;
+      }
+      const evs = Array.isArray(poll.events) ? poll.events : [];
+      for (const item of evs) {
+       if (item && typeof item === 'object') {
+        handleSseEvent(item.type || 'message', item);
+       }
+      }
+      if (typeof poll.next_cursor === 'number' && poll.next_cursor > sseEventCursor) {
+       sseEventCursor = poll.next_cursor;
+      } else {
+       sseEventCursor += evs.length;
+      }
+      if (poll.done) {
+       return true;
+      }
+      await waitMs(evs.length ? 300 : 850);
+     } catch {
+      consecutiveFail += 1;
+      if (consecutiveFail >= 12) return false;
+      await waitMs(1200);
+     }
+    }
+    return false;
+   };
+   const onStreamVisibilityResume = () => {
+    if (document.visibilityState === 'visible') {
+     drainNativeStreamEvents();
+    }
+   };
+   this._activeBgStreams = (this._activeBgStreams || 0) + 1;
+   setNativeBackgroundWork(true, 'AI 正在后台思考回答，切回即可查看…');
+   document.addEventListener('visibilitychange', onStreamVisibilityResume);
    try {
     if (activeModel?.direct_local) {
      usedDirectEngine = true;
@@ -6006,8 +6153,17 @@ export class ChatController {
      this._saveLocalSessionState(sid);
      turnSucceeded = !streamHadCancelOrErr;
     } else {
-     await api.streamSSE(endpoint, payload, handleSseEvent, ctrl.signal);
-     turnSucceeded = !streamHadCancelOrErr;
+     try {
+      await api.streamSSE(endpoint, payload, trackedHandleSseEvent, ctrl.signal);
+      turnSucceeded = !streamHadCancelOrErr;
+     } catch (sseDropErr) {
+      const recovered = await resumeBackendRunIfDetached(sseDropErr);
+      if (recovered) {
+       turnSucceeded = !streamHadCancelOrErr;
+      } else {
+       throw sseDropErr;
+      }
+     }
     }
    } catch (err) {
     if (err.name !== 'AbortError') {
@@ -6075,6 +6231,11 @@ export class ChatController {
      toast(errMsg, '△', 3800);
     }
    } finally {
+    document.removeEventListener('visibilitychange', onStreamVisibilityResume);
+    this._activeBgStreams = Math.max(0, (this._activeBgStreams || 1) - 1);
+    if (this._activeBgStreams === 0) {
+     setNativeBackgroundWork(false);
+    }
     if (flushTimer) {
      clearTimeout(flushTimer);
      flushTimer = 0;
@@ -6136,9 +6297,7 @@ export class ChatController {
        const txt = (inp?.value || '').trim();
        const hasUp = (this.slotState(sid).pendingUploads || []).length > 0;
        if (txt || hasUp) {
-        if (inp) inp.value = '';
-        this._setComposerDraft(sid, '');
-        this.clearDraftKbRecommend(slotIdx);
+        this.resetComposerInput(sid, slotIdx);
         this.sendMessage(sid, txt);
        }
       });
@@ -6204,7 +6363,14 @@ export class ChatController {
    this.root?.querySelectorAll('.slash-popup').forEach((el) => el.classList.add('hidden'));
   }
   if (typeof next.send_on_enter === 'boolean') {
-   const enterHint = next.send_on_enter ? '按 Enter 发送，Shift+Enter 换行' : 'Enter 换行，Ctrl/Cmd+Enter 发送';
+   const isMobHint = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
+   const enterHint = isMobHint
+    ? next.send_on_enter
+      ? '点软键盘发送键发出'
+      : '软键盘回车换行，点发送按钮发出'
+    : next.send_on_enter
+      ? '按 Enter 发送，Shift+Enter 换行'
+      : 'Enter 换行，Ctrl/Cmd+Enter 发送';
    this.root?.querySelectorAll('textarea[id^="input-"]').forEach((ta) => {
     ta.setAttribute('enterkeyhint', next.send_on_enter ? 'send' : 'enter');
    });
@@ -6265,12 +6431,16 @@ export class ChatController {
   });
 
   this.root.querySelector('#btnTabAdd')?.addEventListener('click', () => this.createNewSession('chat'));
-  // 确保当前激活会话标签自动滚入顶栏可视区，不把「主页」或操作键顶出屏幕
-  const activeTabEl = this.root.querySelector('#chatTabsScroll .sess-tab.active');
-  if (activeTabEl && typeof activeTabEl.scrollIntoView === 'function') {
+  // 确保当前激活会话标签仅在横向标签条内部滚入可视区，绝不调用 scrollIntoView 引发外层舞台纵向偏移
+  const tabsBar = this.root.querySelector('#chatTabsScroll');
+  const activeTabEl = tabsBar?.querySelector('.sess-tab.active');
+  if (tabsBar && activeTabEl) {
    requestAnimationFrame(() => {
     try {
-     activeTabEl.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+     const left = activeTabEl.offsetLeft;
+     const right = left + activeTabEl.offsetWidth;
+     if (left < tabsBar.scrollLeft) tabsBar.scrollLeft = Math.max(0, left - 8);
+     else if (right > tabsBar.scrollLeft + tabsBar.clientWidth) tabsBar.scrollLeft = right - tabsBar.clientWidth + 8;
     } catch {}
    });
   }
@@ -6413,7 +6583,7 @@ export class ChatController {
       openModal({
        title: '开启独立解题分支',
        width: 520,
-       bodyHTML: `<p class="tiny" style="margin:0 0 8px;line-height:1.6">将在独立子会话中执行推导或验算，完成后把精炼结论带回当前对话，你也可以双栏点开查看完整草稿。</p>
+       bodyHTML: `<p class="tiny" style="margin:0 0 8px;line-height:1.6">${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '将在独立子会话中执行推导或验算，完成后把精炼结论带回当前对话，也可以随时点开查看完整草稿。' : '将在独立子会话中执行推导或验算，完成后把精炼结论带回当前对话，你也可以双栏点开查看完整草稿。'}</p>
         <textarea class="textarea" id="subTaskInput" rows="3" placeholder="输入需要单独推导或验算的题目…"></textarea>`,
        footHTML: `<button type="button" class="btn primary" id="runSubBtn">启动解题分支</button>`,
        onMount: (mRoot, close) => {
@@ -6561,14 +6731,15 @@ export class ChatController {
    const st = this.slotState(sid);
    this._bindPlanStateBar(pane, sid);
 
-   // 流式输出自由向上滚动检测：用户向上滚轮、触控上滑或拖动滚动条离开底部时立即解除自动贴底锁定
+   // 流式输出自由向上滚动检测：仅在确实滚离底部（>80px）时才浮现“回到最新生成”胶囊，避免贴底轻触误触发遮挡末行
    const scrollEl = pane.querySelector(`#scroll-${slot}`);
    const bottomPill = pane.querySelector(`#scrollBottomBtn-${slot}`);
    if (scrollEl) {
+    const distFromBottom = () => Math.max(0, scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight);
     scrollEl.addEventListener(
      'wheel',
      (e) => {
-      if (e.deltaY < -2) {
+      if (e.deltaY < -2 && distFromBottom() > 80) {
        st.userScrolledUp = true;
        bottomPill?.classList.remove('hidden');
       }
@@ -6587,7 +6758,7 @@ export class ChatController {
      'touchmove',
      (e) => {
       const cy = e.touches?.[0]?.clientY;
-      if (touchLastY !== null && cy !== undefined && cy - touchLastY > 5) {
+      if (touchLastY !== null && cy !== undefined && cy - touchLastY > 10 && distFromBottom() > 80) {
        st.userScrolledUp = true;
        bottomPill?.classList.remove('hidden');
       }
@@ -6599,11 +6770,11 @@ export class ChatController {
      'scroll',
      () => {
       if (performance.now() < (st._progScrollUntil || 0)) return;
-      const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-      if (dist > 68) {
+      const dist = distFromBottom();
+      if (dist > 88) {
        st.userScrolledUp = true;
        bottomPill?.classList.remove('hidden');
-      } else if (dist <= 24) {
+      } else if (dist <= 56) {
        st.userScrolledUp = false;
        bottomPill?.classList.add('hidden');
       }
@@ -6989,7 +7160,7 @@ export class ChatController {
      openModal({
       title: `开启独立解题分支`,
       width: 520,
-      bodyHTML: `<p class="tiny" style="margin:0 0 8px;line-height:1.6">将在独立子会话中执行推导或验算，完成后把精炼结论带回当前对话，你也可以双栏点开查看完整草稿。</p>
+      bodyHTML: `<p class="tiny" style="margin:0 0 8px;line-height:1.6">${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '将在独立子会话中执行推导或验算，完成后把精炼结论带回当前对话，也可以随时点开查看完整草稿。' : '将在独立子会话中执行推导或验算，完成后把精炼结论带回当前对话，你也可以双栏点开查看完整草稿。'}</p>
        <textarea class="textarea" id="subTaskInput" rows="3" placeholder="输入需要单独推导或验算的题目，例如：求定积分 integrate(sin(3*x)*cos(5*x), (x, -pi, pi)) 并说明对称性"></textarea>`,
       footHTML: `<button type="button" class="btn primary" id="runSubBtn">启动解题分支</button>`,
       onMount: (mRoot, close) => {
@@ -7340,10 +7511,10 @@ export class ChatController {
       chatView.classList.remove('is-kb-open');
       return;
      }
-     const vvH = window.visualViewport?.height || window.innerHeight || 844;
-     const activeTag = document.activeElement?.tagName;
-     const focusedComposer = Boolean(document.activeElement?.closest?.('.composer-box'));
-     chatView.classList.toggle('is-kb-open', vvH < 620 || (focusedComposer && (activeTag === 'TEXTAREA' || activeTag === 'INPUT')));
+     const fullH = window.innerHeight || document.documentElement?.clientHeight || 844;
+     const vvH = window.visualViewport?.height || fullH;
+     const kbOpenedByShrink = fullH - vvH > 110;
+     chatView.classList.toggle('is-kb-open', kbOpenedByShrink);
     };
     window.visualViewport?.addEventListener?.('resize', syncKbState, { passive: true });
     document.addEventListener('focusin', syncKbState, { passive: true });
@@ -7505,13 +7676,10 @@ export class ChatController {
    });
    this.logicDagPlugin.bindComposerBannerEvents(pane, s?.id || sid);
 
-   // 提前声明 IME 合成状态：合成期（及结束后 80ms 内）严禁触发回缩，根治拼音上屏塌缩跳闪
+   // 提前声明 IME 合成状态：非空合成期（及结束后 80ms 内）严禁回缩，避免拼音上屏抖动；清空态始终立即归位单行
    let imeComposing = false;
    let imeEndedAt = 0;
-   const getComposerBounds = () => {
-    const mob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
-    return mob ? { isMob: true, minH: 44, maxH: 196 } : { isMob: false, minH: 26, maxH: 160 };
-   };
+   const getComposerBounds = () => this._getComposerBounds();
    const syncStreamActionBtn = () => {
     const stopBtn = pane.querySelector('[data-stop-run]');
     if (!stopBtn) return;
@@ -7542,7 +7710,7 @@ export class ChatController {
     }
     input.style.height = `${prevInputH}px`;
    }
-   this.syncComposerLayout(slot, { allowShrink: true });
+   this.syncComposerLayout(slot, { allowShrink: true, forceReset: !(input && input.value) });
    syncStreamActionBtn();
 
    input?.addEventListener('compositionstart', () => {
@@ -7551,6 +7719,16 @@ export class ChatController {
    input?.addEventListener('compositionend', () => {
     imeComposing = false;
     imeEndedAt = performance.now();
+    if (!input.value) {
+     const syncedH = this.syncComposerLayout(slot, { allowShrink: true, forceReset: true });
+     if (typeof syncedH === 'number' && syncedH > 0) prevInputH = syncedH;
+    }
+   });
+   input?.addEventListener('blur', () => {
+    if (!input.value) {
+     const syncedH = this.syncComposerLayout(slot, { allowShrink: true, forceReset: true });
+     if (typeof syncedH === 'number' && syncedH > 0) prevInputH = syncedH;
+    }
    });
 
    input?.addEventListener('input', () => {
@@ -7558,8 +7736,9 @@ export class ChatController {
     const val = input.value;
     this._setComposerDraft(liveSid, val);
     syncStreamActionBtn();
-    const freezeShrink = imeComposing || performance.now() - imeEndedAt < 80;
-    const syncedH = this.syncComposerLayout(slot, { allowShrink: !freezeShrink, prevH: prevInputH });
+    const isEmpty = !val;
+    const freezeShrink = !isEmpty && (imeComposing || performance.now() - imeEndedAt < 80);
+    const syncedH = this.syncComposerLayout(slot, { allowShrink: !freezeShrink, prevH: isEmpty ? initBounds.minH : prevInputH, forceReset: isEmpty });
     if (typeof syncedH === 'number' && syncedH > 0) prevInputH = syncedH;
     this.updateComposerContextRing(liveSid, slot);
     this.scheduleDraftKbRecommend(liveSid, slot, val);
@@ -7593,13 +7772,8 @@ export class ChatController {
 
    const resetComposerAfterSend = (liveSid) => {
     const b = getComposerBounds();
-    input.value = '';
-    input.style.height = `${b.minH}px`;
+    this.resetComposerInput(liveSid, slot);
     prevInputH = b.minH;
-    this._setComposerDraft(liveSid, '');
-    slashEl?.classList.add('hidden');
-    this.clearDraftKbRecommend(slot);
-    this.syncComposerLayout(slot, { allowShrink: true, forceReset: true });
     syncStreamActionBtn();
    };
 
@@ -7648,6 +7822,37 @@ export class ChatController {
   });
  }
 
+ _getComposerBounds() {
+  const isMob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
+  return isMob ? { isMob: true, minH: 28, maxH: 180 } : { isMob: false, minH: 26, maxH: 160 };
+ }
+
+ resetComposerInput(sid, slotIdx) {
+  const inp = document.getElementById(`input-${slotIdx}`);
+  const b = this._getComposerBounds();
+  if (inp) {
+   inp.value = '';
+   inp.style.height = `${b.minH}px`;
+  }
+  this._setComposerDraft(sid, '');
+  const pane = inp?.closest('.chat-pane') || document.getElementById(`cbox-${slotIdx}`)?.closest('.chat-pane');
+  pane?.querySelector(`#slash-${slotIdx}`)?.classList.add('hidden');
+  this.clearDraftKbRecommend(slotIdx);
+  this.syncComposerLayout(slotIdx, { allowShrink: true, forceReset: true });
+ }
+
+ _syncComposerDockHeightVar(cbox) {
+  const dock = cbox?.closest('.composer-dock');
+  const pane = cbox?.closest('.chat-pane');
+  if (!dock || !pane) return;
+  const apply = () => {
+   const h = Math.ceil(dock.offsetHeight || 0);
+   if (h > 40) pane.style.setProperty('--kw-composer-h', `${h}px`);
+  };
+  apply();
+  requestAnimationFrame(apply);
+ }
+
  _measureTextareaHeight(inp, minH = 26, maxH = 160) {
   if (!inp || typeof document === 'undefined') return minH;
   const val = inp.value || '';
@@ -7691,9 +7896,7 @@ export class ChatController {
   const cbox = document.getElementById(`cbox-${slotIdx}`);
   const inp = document.getElementById(`input-${slotIdx}`);
   if (!cbox || !inp) return null;
-  const isMob = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
-  const minH = isMob ? 44 : 26;
-  const maxH = isMob ? 196 : 160;
+  const { isMob, minH, maxH } = this._getComposerBounds();
   const att = document.getElementById(`att-strip-${slotIdx}`);
   const qt = document.getElementById(`quote-strip-${slotIdx}`);
   const hasExtras = Boolean((att && att.childElementCount > 0) || (qt && !qt.classList.contains('hidden')));
@@ -7705,6 +7908,7 @@ export class ChatController {
    cbox.classList.remove('is-multiline');
    if (forceReset || !val) {
     inp.style.height = `${minH}px`;
+    this._syncComposerDockHeightVar(cbox);
     return minH;
    }
    const measured = this._measureTextareaHeight(inp, minH, maxH);
@@ -7715,6 +7919,7 @@ export class ChatController {
     nextH = curH;
    }
    inp.style.height = `${nextH}px`;
+   this._syncComposerDockHeightVar(cbox);
    return nextH;
   }
 
@@ -7733,6 +7938,7 @@ export class ChatController {
 
   if (forceReset || !val) {
    inp.style.height = `${minH}px`;
+   this._syncComposerDockHeightVar(cbox);
    return minH;
   }
   // 若刚刚切换进入多行态（宽度变宽），在宽度更新后的新宽度下用离屏镜像精准测量，绝不把真 textarea 压回 26px
@@ -7746,6 +7952,7 @@ export class ChatController {
    nextH = curH;
   }
   inp.style.height = `${nextH}px`;
+  this._syncComposerDockHeightVar(cbox);
   return nextH;
  }
 

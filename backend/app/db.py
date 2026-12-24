@@ -343,11 +343,27 @@ def _migrate_v4_data(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE media_lessons ADD COLUMN completed_chapters_json TEXT DEFAULT '[]'")
 
 
+_PERF_INDEX_STATEMENTS: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_notes_lower_path ON notes(lower(path))",
+    "CREATE INDEX IF NOT EXISTS idx_concepts_lower_note ON concepts(lower(note_path))",
+    "CREATE INDEX IF NOT EXISTS idx_concepts_lower_name ON concepts(lower(name))",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_arch_updated ON sessions(archived, updated)",
+    "CREATE INDEX IF NOT EXISTS idx_wrong_book_grad ON wrong_book(graduated, last_wrong)",
+)
+
+
+def _ensure_perf_indexes(c: sqlite3.Connection) -> None:
+    """幂等补齐高频大小写无关路径、概念名称与会话列表索引（不改动 user_version 契约）。"""
+    for stmt in _PERF_INDEX_STATEMENTS:
+        c.execute(stmt)
+
+
 def apply_migrations(c: sqlite3.Connection) -> int:
     """基于 PRAGMA user_version 执行单事务原子增量迁移，并在迁移后校验 quick_check。"""
     cur_ver = int(c.execute("PRAGMA user_version").fetchone()[0])
     latest = MIGRATIONS[-1][0] if MIGRATIONS else 0
     if cur_ver >= latest:
+        _ensure_perf_indexes(c)
         return cur_ver
 
     nested = bool(getattr(c, "in_transaction", False))
@@ -372,6 +388,7 @@ def apply_migrations(c: sqlite3.Connection) -> int:
             c.execute(f"PRAGMA user_version = {int(target_ver)}")
             cur_ver = int(target_ver)
             applied_any = True
+        _ensure_perf_indexes(c)
         if nested:
             c.execute("RELEASE SAVEPOINT kw_migrate_sp")
         else:

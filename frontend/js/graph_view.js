@@ -131,8 +131,7 @@ export class GraphController {
   this.simAlpha = 0;
   this.draggingNode = null;
   this._coupledWeights = new Map();
-  const isInitMob = typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860;
-  this.layout = prefs.layout ? (prefs.layout === 'force' ? 'force' : 'tree') : isInitMob ? 'force' : 'tree';
+  this.layout = prefs.layout ? (prefs.layout === 'tree' ? 'tree' : 'force') : 'force';
   this.tierMode = ['auto', 'full', 'branch', 'notes'].includes(prefs.tierMode) ? prefs.tierMode : 'auto';
   this._lastNonNotesTier = ['auto', 'full', 'branch'].includes(prefs.lastNonNotesTier)
    ? prefs.lastNonNotesTier
@@ -228,6 +227,11 @@ export class GraphController {
   this._isInteracting = false;
   this._interactTimer = 0;
   this._visDirty = true;
+  this._visCacheSig = '';
+  this._cachedLastVis = null;
+  this._subjectColorCache = { sig: '', map: new Map() };
+  this._hoverRaf = 0;
+  this._pendingHoverPos = null;
  }
 
  _persistPrefs() {
@@ -272,7 +276,7 @@ export class GraphController {
       </div>
       <button type="button" class="icon-btn kw-mob-circle-btn" id="btnGraphMobTimelapse" title="知识生长回放" aria-label="知识生长回放"><svg class="kw-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"><polygon points="6.5,4.8 15.8,10 6.5,15.2"/></svg></button>
       <button type="button" class="icon-btn kw-mob-circle-btn ${this.displayPanelOpen ? 'on' : ''}" id="btnGraphMobFilter" title="筛选与视图设置" aria-label="筛选与视图设置">${ICONS.filter}</button>
-      <button type="button" class="icon-btn kw-mob-circle-btn ${this.viewMode === 'list' ? 'on' : ''}" id="btnGraphMobListToggle" title="${this.viewMode === 'list' ? '切回图谱画布' : '切换为三级列表'}" aria-label="切换画布与列表">${this.viewMode === 'list' ? ICONS.navGraph : ICONS.sidebarToggle}</button>
+      <button type="button" class="icon-btn kw-mob-circle-btn ${this.viewMode === 'list' ? 'on' : ''}" id="btnGraphMobListToggle" title="${this.viewMode === 'list' ? '切回图谱画布' : '切换为三级列表'}" aria-label="切换画布与列表">${this.viewMode === 'list' ? ICONS.navGraph : ICONS.listTree}</button>
      </div>
      <div class="graph-hud-primary hide-on-mobile">
       <b class="graph-hud-title" style="display:inline-flex;align-items:center;gap:7px"><span style="color:var(--accent);display:inline-flex">${ICONS.navGraph}</span><span>知识网</span></b>
@@ -283,9 +287,9 @@ export class GraphController {
        <button type="button" role="tab" aria-selected="${this.graphPerspective === 'fused' ? 'true' : 'false'}" data-persp="fused" class="${this.graphPerspective === 'fused' ? 'on' : ''}" title="同时展示学习概念与笔记，通过 #Tag 桥接边耦合连网">概念×笔记融合</button>
       </div>
       <div class="seg" id="gLayoutSeg">
-       <button type="button" data-l="tree" class="${this.viewMode === 'graph' && this.layout === 'tree' ? 'on' : ''}" title="按学科 → 分支 Tag → 笔记与前置关系展示脉络树">脉络树</button>
-       <button type="button" data-l="force" class="${this.viewMode === 'graph' && this.layout === 'force' ? 'on' : ''}" title="按力导向星图展示学科、分支与笔记双链网络">关联图</button>
-       <button type="button" data-l="list" class="${this.viewMode === 'list' ? 'on' : ''}" title="按学科 → 分支 → 笔记三级列表查看">列表</button>
+       <button type="button" data-l="force" class="${this.viewMode === 'graph' && this.layout === 'force' ? 'on' : ''}" title="按力导向星图展示学科、分支与笔记双链网络"><span class="kw-gseg-ico" aria-hidden="true">${ICONS.forceLayout}</span><span>关联图</span></button>
+       <button type="button" data-l="tree" class="${this.viewMode === 'graph' && this.layout === 'tree' ? 'on' : ''}" title="按学科 → 分支 Tag → 笔记与前置关系展示脉络树"><span class="kw-gseg-ico" aria-hidden="true">${ICONS.treeLayout}</span><span>脉络树</span></button>
+       <button type="button" data-l="list" class="${this.viewMode === 'list' ? 'on' : ''}" title="按学科 → 分支 → 笔记三级列表查看"><span class="kw-gseg-ico" aria-hidden="true">${ICONS.listTree}</span><span>列表</span></button>
       </div>
       <button type="button" class="pill-select kw-graph-subj-btn ${this.subjectFilter ? 'is-active' : ''}" id="btnGraphSubjectFilter" aria-haspopup="listbox" aria-label="按学科筛选" title="按学科筛选画布与列表">
        <span class="pill-lbl" id="btnGraphSubjectFilterLbl">${esc(this.subjectFilter ? cleanGraphSubject(this.subjectFilter) : '全部学科')}</span>${CHEV_SVG}
@@ -579,6 +583,11 @@ export class GraphController {
    cancelAnimationFrame(this.raf);
    this.raf = 0;
   }
+  if (this._hoverRaf) {
+   cancelAnimationFrame(this._hoverRaf);
+   this._hoverRaf = 0;
+  }
+  this._pendingHoverPos = null;
   if (this._interactTimer) {
    clearTimeout(this._interactTimer);
    this._interactTimer = 0;
@@ -764,7 +773,7 @@ export class GraphController {
      const spanX = Math.max(240, maxX - minX + 180);
      const spanY = Math.max(200, maxY - minY + 180);
      const m = this._layoutMetrics || { w: 1024, h: 640 };
-     const nextK = Math.max(0.35, Math.min(1.45, Math.min((m.w - 80) / spanX, (m.h - 160) / spanY)));
+     const nextK = Math.max(this._minZoom(), Math.min(1.45, Math.min((m.w - 80) / spanX, (m.h - 160) / spanY)));
      this._glideCameraTo(cx, cy, nextK);
     }
    } else {
@@ -819,8 +828,13 @@ export class GraphController {
  }
 
  _isReducedMotion() {
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  return motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  const ds = document.documentElement.dataset;
+  return (
+   ds.safeMode === '1' ||
+   ds.uiMotion === '0' ||
+   ds.animExpressive === '0' ||
+   Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+  );
  }
 
  queuePendingAchievement(info) {
@@ -935,7 +949,12 @@ export class GraphController {
 
   const proj = buildGraphProjection(raw, {
    perspective: this.graphPerspective,
-   tierMode: this.graphPerspective === 'notes' ? 'notes' : this.tierMode,
+   tierMode:
+    this.graphPerspective === 'notes'
+     ? 'notes'
+     : this.graphPerspective === 'fused' && this.tierMode === 'auto'
+     ? 'full'
+     : this.tierMode,
    showUnlearned: this.showUnlearned,
    showAI: this.showAI,
    showSubjectHubs: this.showSubjectHubs,
@@ -968,20 +987,39 @@ export class GraphController {
   const filteredRawNodes = proj.nodes || [];
   const filteredRawLinks = proj.links || [];
 
-  const subjNames = [...new Set(filteredRawNodes.filter((n) => n.kind !== 'idea').map((n) => normalizeSubjectLabel(n.subject)))];
+  const subjCounts = new Map();
+  for (const n of filteredRawNodes) {
+   if (n.kind === 'idea') continue;
+   const sk = normalizeSubjectLabel(n.subject);
+   subjCounts.set(sk, (subjCounts.get(sk) || 0) + 1);
+  }
+  const subjNames = [...subjCounts.keys()].sort((a, b) => (subjCounts.get(b) || 0) - (subjCounts.get(a) || 0));
+  const subjIndexMap = new Map(subjNames.map((s, idx) => [s, idx]));
+  const totalSubjNodes = Math.max(1, filteredRawNodes.length);
   const subjCenters = {};
-  subjNames.forEach((s, i) => {
-   if (subjNames.length === 1) {
-    subjCenters[s] = [0, 0];
-   } else if (subjNames.length <= 10) {
-    const a = (i / subjNames.length) * Math.PI * 2 - Math.PI / 2;
-    subjCenters[s] = [Math.cos(a) * 410, Math.sin(a) * 310];
-   } else {
+  if (subjNames.length === 1) {
+   subjCenters[subjNames[0]] = [0, 0];
+  } else if (subjNames.length <= 12) {
+   // 按学科体量 √N 自适应分配星系轨道弧度，并随总节点规模动态外扩星系半径，杜绝数百节点挤在 410×310 内撞团
+   const weights = subjNames.map((s) => Math.sqrt(subjCounts.get(s) || 1) + 2.2);
+   const totalW = weights.reduce((acc, v) => acc + v, 0) || 1;
+   const baseOrbit = Math.max(390, 210 + Math.sqrt(totalSubjNodes) * 44);
+   let accAngle = -Math.PI / 2;
+   subjNames.forEach((s, i) => {
+    const span = (weights[i] / totalW) * Math.PI * 2;
+    const midA = accAngle + span * 0.5;
+    accAngle += span;
+    const ringJitter = subjNames.length >= 7 ? (i % 2 === 0 ? 1.06 : 0.92) : 1.0;
+    subjCenters[s] = [Math.cos(midA) * baseOrbit * 1.18 * ringJitter, Math.sin(midA) * baseOrbit * 0.84 * ringJitter];
+   });
+  } else {
+   const stepRad = Math.max(210, 115 + Math.sqrt(totalSubjNodes) * 20);
+   subjNames.forEach((s, i) => {
     const a = i * 2.3999632;
-    const rad = 200 * Math.sqrt(i + 0.75);
-    subjCenters[s] = [Math.cos(a) * rad * 1.18, Math.sin(a) * rad * 0.92];
-   }
-  });
+    const rad = stepRad * Math.sqrt(i + 0.85);
+    subjCenters[s] = [Math.cos(a) * rad * 1.18, Math.sin(a) * rad * 0.9];
+   });
+  }
 
   const prevCoords = new Map();
   for (const old of this.nodes || []) {
@@ -990,13 +1028,23 @@ export class GraphController {
    }
   }
 
+  const subjLocalIdx = new Map();
   this.byId.clear();
   this.nodes = filteredRawNodes.map((n, idx) => {
    const subjKey = normalizeSubjectLabel(n.subject);
    const c = n.kind === 'idea' ? [0, 0] : subjCenters[subjKey] || [0, 0];
    const prev = prevCoords.get(n.id);
-   const angle = (idx * 2.39996) % (Math.PI * 2);
-   const tierRad = n.kind === 'subject_hub' ? 0 : n.tier === 2 ? 52 + (idx % 6) * 26 : 112 + (idx % 7) * 24;
+   const li = subjLocalIdx.get(subjKey) || 0;
+   subjLocalIdx.set(subjKey, li + 1);
+   const angle = (li * 2.3999632) % (Math.PI * 2);
+   // 黄金角费马螺旋均匀摊开同学科节点
+   const spreadScale = Math.max(28, Math.min(52, 34 + Math.sqrt(subjCounts.get(subjKey) || 1) * 0.55));
+   const tierRad =
+    n.kind === 'subject_hub'
+     ? 0
+     : n.tier === 2
+     ? 52 + Math.sqrt(li + 1) * 30
+     : 68 + Math.sqrt(li + 1) * spreadScale;
    const initX = prev
     ? prev[0]
     : anchorScreenOffset
@@ -1010,6 +1058,7 @@ export class GraphController {
    const obj = {
     ...n,
     subject: subjKey,
+    _subjIdx: n.kind === 'idea' ? -1 : (subjIndexMap.get(subjKey) ?? -1),
     idx,
     x: initX,
     y: initY,
@@ -1086,10 +1135,14 @@ export class GraphController {
   this.root.querySelector('#glPendingItem')?.classList.toggle('hidden', !this.showUnlearned);
 
   const degreeMap = new Map();
+  const inNoteDegMap = new Map();
   const adjMap = new Map();
   for (const l of this.links) {
    degreeMap.set(l.src, (degreeMap.get(l.src) || 0) + 1);
    degreeMap.set(l.dst, (degreeMap.get(l.dst) || 0) + 1);
+   if (l.type === 'note_wikilink' || l.type === 'note_link' || l.has_note_link) {
+    inNoteDegMap.set(l.dst, (inNoteDegMap.get(l.dst) || 0) + 1);
+   }
    if (!adjMap.has(l.src)) adjMap.set(l.src, new Set());
    if (!adjMap.has(l.dst)) adjMap.set(l.dst, new Set());
    adjMap.get(l.src).add(l.dst);
@@ -1097,8 +1150,10 @@ export class GraphController {
   }
   this.adjMap = adjMap;
   let isoCnt = 0;
+  const isPureNotesMode = this.graphPerspective === 'notes' || this.effectiveTier === 'notes';
   for (const n of this.nodes) {
    n._degree = degreeMap.get(n.id) || 0;
+   n._inNoteDeg = inNoteDegMap.get(n.id) || 0;
    if (n.kind === 'subject_hub') {
     n.r = 14.5 + Math.min(8.5, Math.sqrt(Math.max(1, n._subjectTotal || n._degree || 1)) * 2.1);
    } else if (n.kind === 'idea') {
@@ -1106,7 +1161,9 @@ export class GraphController {
    } else if (n.nodeRole === 'branch') {
     n.r = 9.4 + Math.min(4.6, Math.sqrt(n._degree) * 1.3);
    } else if (n.kind === 'note_leaf') {
-    n.r = 7.0 + Math.min(3.4, Math.sqrt(n._degree) * 0.95);
+    n.r = isPureNotesMode
+     ? 8.4 + Math.min(7.8, Math.sqrt(n._inNoteDeg * 2.2 + n._degree * 0.72) * 1.68)
+     : 7.6 + Math.min(3.8, Math.sqrt(n._degree) * 1.05);
    } else if (n.kind === 'unresolved') {
     n.r = 6.2 + Math.min(2.6, Math.sqrt(n.ref_count || 1) * 0.8);
    } else {
@@ -1122,10 +1179,12 @@ export class GraphController {
   }
   if (!this._userTouchedCollapse) {
    const isMobVp = (window.innerWidth || 1280) <= 860;
-   this.collapsedSubjects = (isMobVp && this.nodes.length >= 40) || (!this.showSubjectHubs && this.nodes.length > 55);
+   this.collapsedSubjects =
+    !isPureNotesMode && ((isMobVp && this.nodes.length >= 40) || (!this.showSubjectHubs && this.nodes.length > 55));
    const chk = this.root.querySelector('#gCollapseSubjChk');
    if (chk) chk.checked = this.collapsedSubjects;
   }
+  this._syncGraphLegend();
   this._subjectHubs = new Map();
   const bySubj = new Map();
   for (const n of this.nodes) {
@@ -1160,6 +1219,9 @@ export class GraphController {
   this._syncGraphLegend();
 
   this._labelCache.clear();
+  this._subjectColorCache = { sig: '', map: new Map() };
+  this._visCacheSig = '';
+  this._cachedLastVis = null;
   this._visDirty = true;
   this._measureLayoutBoxes();
 
@@ -1329,15 +1391,30 @@ export class GraphController {
   const pal = isDark ? PAL_DARK : PAL_LIGHT;
   const s = String(subj || '通用');
   const pool = this.nodes?.length ? this.nodes : (this.rawData?.nodes || []);
-  const uniq = Array.from(
-   new Set(
-    pool
-     .filter((n) => n && n.kind !== 'unresolved' && n.kind !== 'idea')
-     .map((n) => String(n.subject || '通用'))
-   )
-  ).sort((a, b) => a.localeCompare(b, 'zh-CN'));
-  const idx = uniq.indexOf(s);
-  if (idx >= 0 && idx < pal.length) return pal[idx];
+  const sig = `${isDark ? 1 : 0}|${pool.length}|${this._forceLayoutSig || ''}`;
+  if (this._subjectColorCache?.sig !== sig) {
+   const uniq = Array.from(
+    new Set(
+     pool
+      .filter((n) => n && n.kind !== 'unresolved' && n.kind !== 'idea')
+      .map((n) => String(n.subject || '通用'))
+    )
+   ).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+   const map = new Map();
+   for (let i = 0; i < uniq.length; i++) {
+    const key = uniq[i];
+    if (i < pal.length) {
+     map.set(key, pal[i]);
+    } else {
+     let hsh = 0;
+     for (let j = 0; j < key.length; j++) hsh = (hsh * 31 + key.charCodeAt(j)) >>> 0;
+     map.set(key, pal[hsh % pal.length]);
+    }
+   }
+   this._subjectColorCache = { sig, map };
+  }
+  const hit = this._subjectColorCache.map.get(s);
+  if (hit) return hit;
   let hsh = 0;
   for (let i = 0; i < s.length; i++) hsh = (hsh * 31 + s.charCodeAt(i)) >>> 0;
   return pal[hsh % pal.length];
@@ -1350,7 +1427,7 @@ export class GraphController {
   const isDark = document.documentElement.dataset.theme === 'dark';
   const hintTail = `<span class="tiny hide-on-mobile">${esc(translateUiString('双击直达 · 右键菜单 · 滚轮缩放'))}</span><span class="tiny mono hide-on-mobile" id="wasmBadge" style="opacity:0.65">${esc(prevWasm)}</span>`;
 
-  if (this.colorMode === 'subject') {
+  if (this.colorMode === 'subject' || (this.graphPerspective === 'notes' && this.colorMode !== 'groups')) {
    row.dataset.legendMode = 'subject';
    const pool = this.nodes?.length ? this.nodes : (this.rawData?.nodes || []);
    const counts = new Map();
@@ -1360,8 +1437,8 @@ export class GraphController {
     counts.set(rawKey, (counts.get(rawKey) || 0) + 1);
    }
    const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-   const top = sorted.slice(0, 10);
-   const hasMore = sorted.length > 10;
+   const top = sorted.slice(0, this.graphPerspective === 'notes' ? 8 : 10);
+   const hasMore = sorted.length > top.length;
    const itemsHTML = top
     .map(([rawSubj]) => {
      const col = this._subjectColorFor(rawSubj, isDark);
@@ -1372,7 +1449,11 @@ export class GraphController {
    const moreHTML = hasMore
     ? `<span class="gl-item gl-subj-item" style="color:var(--ink-3)"><span class="gl-swatch" style="background:var(--ink-3)"></span><span>${esc(translateUiString('其他'))}</span></span>`
     : '';
-   row.innerHTML = `${itemsHTML || `<span class="gl-item" style="color:var(--ink-3)">${esc(translateUiString('暂无学科'))}</span>`}${moreHTML}${hintTail}`;
+   const notesRoleTail =
+    this.graphPerspective === 'notes'
+     ? `<span class="gl-item" style="color:var(--accent)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="3.5" width="12" height="13" rx="2.6"/><path d="M7 8.5h6M7 12h4" stroke-linecap="round"/></svg>${esc(translateUiString('笔记'))}</span><span class="gl-item" style="color:var(--ink-3)"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4"><circle cx="10" cy="10" r="5.5"/></svg>${esc(translateUiString('待创建'))}</span>`
+     : '';
+   row.innerHTML = `${itemsHTML || `<span class="gl-item" style="color:var(--ink-3)">${esc(translateUiString('暂无学科'))}</span>`}${moreHTML}${notesRoleTail}${hintTail}`;
    return;
   }
 
@@ -1591,7 +1672,7 @@ export class GraphController {
    const startSig = this._currentGraphSig();
    return new Promise((resolve) => {
     if (!this.worker) {
-     this.worker = new Worker(new URL('./graph_worker.js?v=84', import.meta.url));
+     this.worker = new Worker(new URL('./graph_worker.js?v=106', import.meta.url));
     }
     const reqId = Date.now() + Math.random();
     let settled = false;
@@ -1650,19 +1731,46 @@ export class GraphController {
      finish();
     };
     const onErr = () => finish();
-    const timer = setTimeout(finish, 2600);
+    const timer = setTimeout(finish, 4500);
     this.worker.addEventListener('message', handler);
     this.worker.addEventListener('error', onErr);
     this.worker.postMessage({
      id: reqId,
      forces: this.forces || DEFAULT_FORCES,
      nodes: this.nodes.map((n, i) => {
-      const anchorWeight = n.kind === 'subject_hub' ? 1.85 : n.kind === 'note_leaf' || n.kind === 'unresolved' ? 0.65 : 1.0;
-      if (n.fx !== undefined && n.fy !== undefined) return { x: n.fx, y: n.fy, anchorWeight };
+      const pureNotes = this.graphPerspective === 'notes' || this.effectiveTier === 'notes';
+      const anchorWeight =
+       n.kind === 'subject_hub'
+        ? 2.15
+        : n.nodeRole === 'branch'
+        ? 1.25
+        : n.kind === 'note_leaf'
+        ? pureNotes
+          ? 1.18
+          : 0.82
+        : n.kind === 'unresolved'
+        ? 0.55
+        : 1.0;
+      const roleMass =
+       n.kind === 'subject_hub'
+        ? 2.55
+        : n.nodeRole === 'branch'
+        ? 1.48
+        : n.kind === 'note_leaf'
+        ? pureNotes
+          ? 1.05 + Math.min(1.45, Math.sqrt((n._inNoteDeg || 0) * 1.8) * 0.42)
+          : 0.78
+        : n.kind === 'unresolved'
+        ? 0.44
+        : 1.0;
+      const mass = Math.min(3.8, roleMass * (1 + Math.sqrt(n._degree || 0) * 0.22));
+      const subjIdx = Number.isInteger(n._subjIdx) ? n._subjIdx : -1;
+      if (n.fx !== undefined && n.fy !== undefined) return { x: n.fx, y: n.fy, anchorWeight, mass, subjIdx };
+      if (Number.isFinite(n.x) && Number.isFinite(n.y)) return { x: n.x, y: n.y, anchorWeight, mass, subjIdx };
       const c = n.center || [0, 0];
       const ang = i * 2.3999632;
-      const rad = n.kind === 'subject_hub' ? 0 : 28 + (i % 7) * 16;
-      return { x: c[0] + Math.cos(ang) * rad, y: c[1] + Math.sin(ang) * rad, anchorWeight };
+      const rad = n.kind === 'subject_hub' ? 0 : 48 + Math.sqrt(i + 1) * 32;
+      return { x: c[0] + Math.cos(ang) * rad, y: c[1] + Math.sin(ang) * rad, anchorWeight, mass, subjIdx };
      }),
      edges: this.links.map((l) => ({ si: l.a.idx, ti: l.b.idx, type: l.type })),
      centers: this.nodes.map((n) => n.center),
@@ -1889,14 +1997,24 @@ export class GraphController {
     outEdges.set(n.id, []);
     inCount.set(n.id, 0);
    });
+   const isPureNotesTree = this.effectiveTier === 'notes' || this.graphPerspective === 'notes';
+   this.nodes.forEach((n) => {
+    n._isNotesFolderRoot = false;
+   });
    const treeLinkPriority = (l) => {
     if (l.type === 'subj_contains') return 0;
     if (l.type === 'part') return 1;
     if (l.type === 'tag_note') return 2;
-    if (l.type === 'note_wikilink' || l.type === 'note_link' || l.has_note_link) return 3;
+    if (isPureNotesTree && (l.type === 'note_wikilink' || l.type === 'note_link' || l.has_note_link)) {
+     // 纯笔记脉络树主干仅沿同学科/同目录双链展开，杜绝单条跨学科 [[引用]] 把八门学科串成杂乱长链
+     if (l.a && l.b && l.a.subject !== l.b.subject) return 99;
+     return 2;
+    }
+    if (isPureNotesTree && l.type === 'relates') {
+     if (l.a && l.b && l.a.subject !== l.b.subject) return 99;
+     return 3;
+    }
     if (l.type === 'unresolved_link') return 4;
-    if (l.type === 'prereq') return 5;
-    if (l.type === 'extend') return 6;
     return 99;
    };
    const directedEdges = [];
@@ -1907,6 +2025,10 @@ export class GraphController {
     const effSrc = l.type === 'part' ? l.dst : l.src;
     const effDst = l.type === 'part' ? l.src : l.dst;
     directedEdges.push({ src: effSrc, dst: effDst, prio: p, order_idx: l.order_idx ?? 9999 });
+    // 纯笔记模式下允许无向回溯（被高频引用的核心笔记作为父锚点辐射引用它的子笔记）
+    if (isPureNotesTree && p <= 3) {
+     directedEdges.push({ src: effDst, dst: effSrc, prio: p + 0.4, order_idx: l.order_idx ?? 9999 });
+    }
    }
    directedEdges.sort((a, b) => a.prio - b.prio || a.order_idx - b.order_idx);
    for (const e of directedEdges) {
@@ -1914,8 +2036,9 @@ export class GraphController {
     inCount.set(e.dst, (inCount.get(e.dst) || 0) + 1);
    }
 
-   // 构建无环有序森林：优先让 L1 学科总节点作第 0 层树根，其次是顶层分支 Tag、概念根与笔记根
+   // 构建无环有序森林：优先让 L1 学科总节点（或纯笔记模式下各学科/目录的核心高被引锚点笔记）作第 0 层树根
    const childrenMap = new Map();
+   const depthMap = new Map();
    const visited = new Set();
    const roots = [];
    const nodeRank = (n) => {
@@ -1923,10 +2046,11 @@ export class GraphController {
     const inN = inCount.get(n.id) || 0;
     const hubBonus = n.kind === 'subject_hub' ? 4000 : 0;
     const branchBonus = n.nodeRole === 'branch' ? 1400 : 0;
-    const noteBonus = isNoteNode(n) ? (this.effectiveTier === 'notes' ? 900 : 120) : 420;
-    const rootBonus = inN === 0 && outN > 0 ? 600 : outN > 0 ? 220 : 0;
+    const citeBonus = isPureNotesTree ? (n._inNoteDeg || 0) * 85 + (n._degree || 0) * 22 : 0;
+    const noteBonus = isNoteNode(n) ? (isPureNotesTree ? 950 : 120) : 420;
+    const rootBonus = !isPureNotesTree && inN === 0 && outN > 0 ? 600 : outN > 0 ? 220 : 0;
     const stBonus = n.status === 'mastered' ? 60 : n.status === 'learning' ? 45 : n.status === 'review' ? 30 : 0;
-    return hubBonus + branchBonus + noteBonus + rootBonus + stBonus + outN * 14 - inN * 8;
+    return hubBonus + branchBonus + citeBonus + noteBonus + rootBonus + stBonus + outN * 14 - (isPureNotesTree ? 0 : inN * 8);
    };
    const candidates = this.nodes.slice().sort((a, b) => {
     const diff = nodeRank(b) - nodeRank(a);
@@ -1934,173 +2058,420 @@ export class GraphController {
     return (a.note_mtime || 0) - (b.note_mtime || 0) || String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN');
    });
 
+   const maxTreeDepth = isPureNotesTree ? 3 : this.nodes.length > 64 ? 4 : 8;
+   const treeEdgeKeys = new Set();
+   const virtualStems = [];
    const buildSubtree = (rootId) => {
     visited.add(rootId);
-    const queue = [rootId];
+    depthMap.set(rootId, 0);
+    const queue = [[rootId, 0]];
     while (queue.length) {
-     const cur = queue.shift();
+     const [cur, depth] = queue.shift();
+     if (depth >= maxTreeDepth) continue;
      const edges = outEdges.get(cur) || [];
      const kids = [];
      for (const e of edges) {
       if (!visited.has(e.dst)) {
        visited.add(e.dst);
+       depthMap.set(e.dst, depth + 1);
        kids.push(e.dst);
-       queue.push(e.dst);
+       treeEdgeKeys.add(`${cur}->${e.dst}`);
+       treeEdgeKeys.add(`${e.dst}->${cur}`);
+       queue.push([e.dst, depth + 1]);
       }
      }
      if (kids.length) childrenMap.set(cur, kids);
     }
    };
 
+   if (isPureNotesTree) {
+    // 纯笔记脉络树：每个学科/目录选举 1 枚核心锚点笔记作为该目录主干根，使多目录笔记网像知识星盘一样分区井然有序
+    const seenSubjRoots = new Set();
+    for (const n of candidates) {
+     if (n.kind === 'unresolved' || visited.has(n.id)) continue;
+     const sk = n.subject || '未分类';
+     if (!seenSubjRoots.has(sk)) {
+      seenSubjRoots.add(sk);
+      n._isNotesFolderRoot = true;
+      roots.push(n.id);
+      buildSubtree(n.id);
+     }
+    }
+   } else {
+    for (const n of candidates) {
+     if (visited.has(n.id)) continue;
+     const outN = outEdges.get(n.id)?.length || 0;
+     if (n.kind === 'subject_hub' || outN > 0) {
+      roots.push(n.id);
+      buildSubtree(n.id);
+     }
+    }
+   }
+
+   // 第二遍语义收拢：将仅通过灵感跨桥 (cross/idea)、前置延伸 (prereq/extend/relates) 或双链相连的散落节点就近挂载到树内语义邻点，彻底消除外太空孤立游离点
+   for (let pass = 0; pass < 2; pass++) {
+    let attachedAny = false;
+    for (const n of candidates) {
+     if (visited.has(n.id)) continue;
+     let bestParent = null;
+     let bestScore = -1e9;
+     for (const l of this.links) {
+      if (!l.confirmed && !this.showAI) continue;
+      const otherId = l.src === n.id ? l.dst : l.dst === n.id ? l.src : null;
+      if (!otherId || !visited.has(otherId)) continue;
+      const pDepth = depthMap.get(otherId) ?? 99;
+      if (pDepth >= maxTreeDepth) continue;
+      const pNode = this.byId.get(otherId);
+      if (!pNode || pNode.kind === 'unresolved') continue;
+      if (isPureNotesTree && n.kind !== 'unresolved' && pNode.subject && n.subject && pNode.subject !== n.subject) continue;
+      const roleScore =
+       pNode.nodeRole === 'branch' ? 40 : pNode.kind === 'subject_hub' ? 28 : pNode.kind === 'note_leaf' ? 8 : 24;
+      const subjBonus = pNode.subject && pNode.subject === n.subject ? 18 : 0;
+      const sc = roleScore + subjBonus - pDepth * 6;
+      if (sc > bestScore) {
+       bestScore = sc;
+       bestParent = otherId;
+      }
+     }
+     if (bestParent) {
+      visited.add(n.id);
+      depthMap.set(n.id, (depthMap.get(bestParent) ?? 1) + 1);
+      const arr = childrenMap.get(bestParent) || [];
+      arr.push(n.id);
+      childrenMap.set(bestParent, arr);
+      treeEdgeKeys.add(`${bestParent}->${n.id}`);
+      treeEdgeKeys.add(`${n.id}->${bestParent}`);
+      attachedAny = true;
+     }
+    }
+    if (!attachedAny) break;
+   }
+
+   // 第三遍学科归巢：真正零连边的独立节点若有对应学科枢纽，收归该学科扇区并补绘轻虚线细枝
+   const rootBySubject = new Map();
+   for (const rid of roots) {
+    const rn = this.byId.get(rid);
+    if (rn?.subject && !rootBySubject.has(rn.subject)) rootBySubject.set(rn.subject, rid);
+   }
    const standalone = [];
    for (const n of candidates) {
     if (visited.has(n.id)) continue;
-    const outN = outEdges.get(n.id)?.length || 0;
-    if (n.kind === 'subject_hub' || outN > 0) {
-     roots.push(n.id);
-     buildSubtree(n.id);
-    }
-   }
-   for (const n of candidates) {
-    if (!visited.has(n.id)) {
+    const matchHub = n.subject ? rootBySubject.get(n.subject) : null;
+    if (matchHub && (depthMap.get(matchHub) ?? 0) < maxTreeDepth) {
+     visited.add(n.id);
+     depthMap.set(n.id, 1);
+     const arr = childrenMap.get(matchHub) || [];
+     arr.push(n.id);
+     childrenMap.set(matchHub, arr);
+     virtualStems.push([matchHub, n.id]);
+    } else {
      standalone.push(n);
     }
    }
+   this._treeEdgeKeys = treeEdgeKeys;
+   this._treeVirtualStems = virtualStems;
 
    const cvEl = this.root.querySelector('#graphCanvas');
    const cvW = cvEl?.clientWidth || window.innerWidth || 960;
    const isNarrow = cvW <= 560;
-   const nodeGapX = isNarrow ? 184 : 204;
-   const levelGapY = isNarrow ? 116 : 128;
-   const treeBlockGap = isNarrow ? 128 : 148;
 
-   // 计算每棵子树所需叶宽，对单父节点超 8 子节点的宽扇面自动拆分为多行均衡子网格，彻底消除数千像素一字长蛇
-   const wideFanLimit = 8;
-   const wideGridCols = isNarrow ? 3 : 6;
-   const spanCache = new Map();
-   const calcSpan = (id) => {
-    if (spanCache.has(id)) return spanCache.get(id);
-    const kids = childrenMap.get(id) || [];
-    if (!kids.length) {
-     spanCache.set(id, 1);
-     return 1;
-    }
-    if (kids.length > wideFanLimit) {
-     let maxRowSpan = 1;
-     for (let i = 0; i < kids.length; i += wideGridCols) {
-      let rowSum = 0;
-      for (let j = i; j < Math.min(kids.length, i + wideGridCols); j++) {
-       rowSum += calcSpan(kids[j]);
-      }
-      if (rowSum > maxRowSpan) maxRowSpan = rowSum;
-     }
-     spanCache.set(id, Math.max(1, maxRowSpan));
-     return spanCache.get(id);
-    }
-    let sum = 0;
-    for (const k of kids) sum += calcSpan(k);
-    spanCache.set(id, Math.max(1, sum));
-    return spanCache.get(id);
-   };
-
-   let cursorX = 0;
-   let maxTreeY = 0;
-
-   // 宽树与多棵独立树自动分排换行，避免一字长蛇导致缩得过小
-   const maxRowWidth = isNarrow ? nodeGapX * 3.4 : Math.max(nodeGapX * 7, cvW * 1.45);
-   let curRowY = 0;
-   let curRowBottomY = 0;
-   for (const rid of roots) {
-    const wPx = calcSpan(rid) * nodeGapX;
-    if (cursorX > 0 && cursorX + wPx > maxRowWidth) {
-     curRowY = curRowBottomY + levelGapY * 1.45;
-     cursorX = 0;
-     curRowBottomY = curRowY;
-    }
-    const placeShifted = (id, leftX, baseY) => {
-     const span = calcSpan(id);
-     const widthPx = span * nodeGapX;
+   // 中大规模图谱（> 64 节点，或纯笔记多学科星盘 > 18 节点）采用「宽屏叶脉星盘脉络树」（Elliptical d3.linkRadial Botanical Tree）
+   if (this.nodes.length > 64 || (isPureNotesTree && roots.length >= 2 && this.nodes.length > 18)) {
+    this._isRadialTree = true;
+    const ELLIPSE_X = isNarrow ? 0.96 : 1.32;
+    const ELLIPSE_Y = isNarrow ? 1.22 : 0.92;
+    this._radialEllipse = [ELLIPSE_X, ELLIPSE_Y];
+    const weightCache = new Map();
+    const calcWeight = (id) => {
+     if (weightCache.has(id)) return weightCache.get(id);
      const nd = this.byId.get(id);
+     const selfW =
+      nd?.kind === 'unresolved'
+       ? 0.08
+       : nd?.kind === 'note_leaf'
+       ? isPureNotesTree
+         ? 1.0
+         : 0.48
+       : 1.0;
+     const kids = childrenMap.get(id) || [];
+     if (!kids.length) {
+      weightCache.set(id, selfW);
+      return selfW;
+     }
+     let sum = 0;
+     for (const k of kids) sum += calcWeight(k);
+     const w = Math.max(selfW, Math.pow(sum, 0.88));
+     weightCache.set(id, w);
+     return w;
+    };
+
+    // 将微型单节点学科穿插到大体量学科之间，彻底避免多个小型学科挤在同一象限扎堆重叠
+    let orderedRoots = roots.slice();
+    if (orderedRoots.length >= 5) {
+     const sortedByW = orderedRoots.slice().sort((a, b) => calcWeight(b) - calcWeight(a));
+     const big = [];
+     const small = [];
+     sortedByW.forEach((rid) => {
+      if (calcWeight(rid) >= 2.2) big.push(rid);
+      else small.push(rid);
+     });
+     if (big.length && small.length) {
+      const mixed = [];
+      const ratio = Math.max(1, Math.floor(big.length / small.length));
+      let bi = 0;
+      let si = 0;
+      while (bi < big.length || si < small.length) {
+       for (let step = 0; step < ratio && bi < big.length; step++) mixed.push(big[bi++]);
+       if (si < small.length) mixed.push(small[si++]);
+      }
+      orderedRoots = mixed;
+     }
+    }
+    this._radialRootIds = orderedRoots;
+
+    let maxRadialR = 260;
+    const placeSectorSubtree = (id, depth, a0, a1, ringR) => {
+     const nd = this.byId.get(id);
+     const midA = (a0 + a1) * 0.5;
      if (nd) {
-      nd.tx = leftX + widthPx / 2;
-      nd.ty = baseY;
-      maxTreeY = Math.max(maxTreeY, nd.ty);
+      nd.tx = ringR === 0 ? 0 : Math.cos(midA) * ringR * ELLIPSE_X;
+      nd.ty = ringR === 0 ? 0 : Math.sin(midA) * ringR * ELLIPSE_Y;
+      nd._radialAngle = midA;
+      nd._radialR = ringR;
+      if (nd.kind !== 'unresolved' && ringR > maxRadialR) maxRadialR = ringR;
      }
      const kids = childrenMap.get(id) || [];
-     if (!kids.length) return baseY;
+     if (!kids.length) return;
+
+     const sectorSpan = Math.max(0.035, a1 - a0);
+     const pad = Math.min(sectorSpan * 0.065, 0.038);
+     const innerA0 = a0 + pad;
+     const innerA1 = a1 - pad;
+     const usableSpan = Math.max(0.02, innerA1 - innerA0);
+     const childStep =
+      depth === 0
+       ? (isNarrow ? 156 : 188) + Math.min(isNarrow ? 46 : 62, Math.sqrt(kids.length) * (isNarrow ? 9.5 : 12))
+       : depth === 1
+       ? (isNarrow ? 148 : 176) + Math.min(isNarrow ? 44 : 58, Math.sqrt(kids.length) * (isNarrow ? 9 : 11))
+       : isNarrow
+       ? 72
+       : 86;
+     const nextBaseR = ringR + childStep;
+     const isCanopyLeaf = (kidId) => {
+      const kn = this.byId.get(kidId);
+      if (!kn || kn.kind === 'unresolved') return false;
+      if (kn.kind === 'note_leaf' && !isPureNotesTree) return false;
+      const sk = childrenMap.get(kidId) || [];
+      return sk.every((sid) => {
+       const sn = this.byId.get(sid);
+       return sn?.kind === 'unresolved' || (!isPureNotesTree && sn?.kind === 'note_leaf');
+      });
+     };
+     const hasDeepBranchSibling = kids.some((kidId) => {
+      const sk = childrenMap.get(kidId) || [];
+      return sk.some((sid) => {
+       const sn = this.byId.get(sid);
+       return sn && sn.kind !== 'unresolved' && (isPureNotesTree || sn.kind !== 'note_leaf');
+      });
+     });
+     // 若同一父节点下既有带子树的分支菱形又有直挂概念叶节点，为直挂概念保留充足最小扇角并将其穿插舒展至中远冠层，彻底消除内圈概念扎堆成团
+     let orderedKids = kids;
+     if (hasDeepBranchSibling && kids.length >= 4) {
+      const deepKids = kids.filter((k) => !isCanopyLeaf(k));
+      const leafKids = kids.filter((k) => isCanopyLeaf(k));
+      if (deepKids.length >= 2 && leafKids.length >= 2) {
+       const blended = [];
+       const perSlot = Math.ceil(leafKids.length / (deepKids.length + 1));
+       let li = 0;
+       for (let di = 0; di < deepKids.length; di++) {
+        for (let s = 0; s < perSlot && li < leafKids.length; s++) blended.push(leafKids[li++]);
+        blended.push(deepKids[di]);
+       }
+       while (li < leafKids.length) blended.push(leafKids[li++]);
+       orderedKids = blended;
+      }
+     }
+     const canopyLeafCount = orderedKids.filter((k) => isCanopyLeaf(k)).length;
+     const kidWeights = orderedKids.map((k) => {
+      const baseW = calcWeight(k);
+      if (hasDeepBranchSibling && isCanopyLeaf(k)) return Math.max(1.55, baseW);
+      return Math.max(0.22, baseW);
+     });
+     const kidTotalW = kidWeights.reduce((acc, v) => acc + v, 0) || 1;
+     let curA = innerA0;
+     let canopyLeafIdx = 0;
+     orderedKids.forEach((kid, idx) => {
+      const kSpan = (kidWeights[idx] / kidTotalW) * usableSpan;
+      const kNode = this.byId.get(kid);
+      let plumeOffset = 0;
+      if (kNode?.kind === 'unresolved') {
+       plumeOffset = (idx % 2) * 24 - 14;
+      } else if (kNode?.kind === 'note_leaf' && !isPureNotesTree) {
+       // 「概念×笔记融合」中，具体笔记方卡舒展绽放在父级概念节点外缘冠层，一目了然看见概念↔笔记双向挂接
+       plumeOffset = 14 + (idx % 3) * 26;
+      } else if (isCanopyLeaf(kid)) {
+       const lIdx = canopyLeafIdx++;
+       const normT = canopyLeafCount > 1 ? (lIdx / (canopyLeafCount - 1)) * 2 - 1 : 0;
+       const archCrown = canopyLeafCount >= 3 ? (1 - normT * normT) * 72 : 0;
+       const tierWave = canopyLeafCount >= 3 ? (lIdx % 3) * 48 : (lIdx % 2) * 32;
+       const mixedLift = depth === 0 && hasDeepBranchSibling ? 96 : 0;
+       plumeOffset = mixedLift + archCrown + tierWave;
+      }
+      placeSectorSubtree(kid, depth + 1, curA, curA + kSpan, nextBaseR + plumeOffset);
+      curA += kSpan;
+     });
+    };
+
+    if (orderedRoots.length === 1) {
+     placeSectorSubtree(orderedRoots[0], 0, -Math.PI, Math.PI, 0);
+    } else if (orderedRoots.length > 1) {
+     const rawWeights = orderedRoots.map((rid) => Math.max(1.15, Math.pow(calcWeight(rid), 0.76)));
+     const rawTotal = rawWeights.reduce((acc, v) => acc + v, 0) || 1;
+     const gapPerRoot = Math.min(0.058, (Math.PI * 0.26) / Math.max(2, orderedRoots.length));
+     const availCircle = Math.PI * 2 - gapPerRoot * orderedRoots.length;
+     // 保证任意小型学科也拥有至少 ~13° 扇面角间距，并为内环预留从容呼吸半径以容纳全部 12 枚学科名牌
+     const minRootSpan = Math.min(0.23, availCircle / (orderedRoots.length * 1.58));
+     const prelimSpans = rawWeights.map((w) => Math.max(minRootSpan, (w / rawTotal) * availCircle));
+     const prelimSum = prelimSpans.reduce((acc, v) => acc + v, 0) || 1;
+     const finalSpans = prelimSpans.map((sp) => (sp / prelimSum) * availCircle);
+     const innerRingR = Math.max(245, 162 + orderedRoots.length * 15);
+     let curA = -Math.PI / 2;
+     orderedRoots.forEach((rid, idx) => {
+      const span = finalSpans[idx];
+      const isTinyRoot = calcWeight(rid) < 1.6;
+      const hubR = isTinyRoot ? innerRingR + 40 : innerRingR;
+      placeSectorSubtree(rid, 0, curA, curA + span, hubR);
+      curA += span + gapPerRoot;
+     });
+    }
+
+    if (standalone.length) {
+     standalone.sort((a, b) => String(a.subject || '').localeCompare(String(b.subject || ''), 'zh-CN'));
+     const innerSparkR = orderedRoots.length ? Math.max(160, (162 + orderedRoots.length * 15) * 0.62) : 170;
+     standalone.forEach((nd, i) => {
+      const ang = (i / Math.max(1, standalone.length)) * Math.PI * 2 - Math.PI / 4;
+      const rr = innerSparkR + (i % 2) * 32;
+      nd.tx = Math.cos(ang) * rr * ELLIPSE_X;
+      nd.ty = Math.sin(ang) * rr * ELLIPSE_Y;
+     });
+    }
+   } else {
+    this._isRadialTree = false;
+    this._radialRootIds = [];
+    const nodeGapX = isNarrow ? 176 : 198;
+    const levelGapY = isNarrow ? 116 : 128;
+    const treeBlockGap = isNarrow ? 124 : 146;
+    const wideFanLimit = isNarrow ? 5 : 7;
+    const spanCache = new Map();
+    const calcSpan = (id) => {
+     if (spanCache.has(id)) return spanCache.get(id);
+     const kids = childrenMap.get(id) || [];
+     if (!kids.length) {
+      spanCache.set(id, 1);
+      return 1;
+     }
      if (kids.length > wideFanLimit) {
-      let rowY = baseY + levelGapY;
+      let maxRowSpan = 1;
+      for (let i = 0; i < kids.length; i += wideFanLimit) {
+       let rowSum = 0;
+       for (let j = i; j < Math.min(kids.length, i + wideFanLimit); j++) rowSum += calcSpan(kids[j]);
+       if (rowSum > maxRowSpan) maxRowSpan = rowSum;
+      }
+      spanCache.set(id, Math.max(1, maxRowSpan));
+      return spanCache.get(id);
+     }
+     let sum = 0;
+     for (const k of kids) sum += calcSpan(k);
+     spanCache.set(id, Math.max(1, sum));
+     return spanCache.get(id);
+    };
+
+    let cursorX = 0;
+    let maxTreeY = 0;
+    const maxRowWidth = isNarrow ? nodeGapX * 4.2 : Math.max(nodeGapX * 7, cvW * 1.45);
+    let curRowY = 0;
+    let curRowBottomY = 0;
+    for (const rid of roots) {
+     const wPx = calcSpan(rid) * nodeGapX;
+     if (cursorX > 0 && cursorX + wPx > maxRowWidth) {
+      curRowY = curRowBottomY + levelGapY * 1.35;
+      cursorX = 0;
+      curRowBottomY = curRowY;
+     }
+     const placeShifted = (id, leftX, baseY) => {
+      const span = calcSpan(id);
+      const widthPx = span * nodeGapX;
+      const nd = this.byId.get(id);
+      if (nd) {
+       nd.tx = leftX + widthPx / 2;
+       nd.ty = baseY;
+       maxTreeY = Math.max(maxTreeY, nd.ty);
+      }
+      const kids = childrenMap.get(id) || [];
+      if (!kids.length) return baseY;
       let deepestY = baseY;
-      for (let i = 0; i < kids.length; i += wideGridCols) {
-       const rowKids = kids.slice(i, i + wideGridCols);
+      let rowY = baseY + levelGapY;
+      for (let i = 0; i < kids.length; i += wideFanLimit) {
+       const rowKids = kids.slice(i, i + wideFanLimit);
        const rowSpan = rowKids.reduce((acc, k) => acc + calcSpan(k), 0);
        const rowW = rowSpan * nodeGapX;
        let curX = leftX + Math.max(0, (widthPx - rowW) / 2);
        let rowMaxY = rowY;
-       for (const kid of rowKids) {
+       const midIdx = (rowKids.length - 1) * 0.5;
+       rowKids.forEach((kid, kIdx) => {
         const ks = calcSpan(kid);
-        const kidBottom = placeShifted(kid, curX, rowY);
+        const archBowY = rowKids.length >= 4 ? Math.abs(kIdx - midIdx) * 9 : 0;
+        const kidBottom = placeShifted(kid, curX, rowY + archBowY);
         if (kidBottom > rowMaxY) rowMaxY = kidBottom;
         curX += ks * nodeGapX;
-       }
+       });
        deepestY = Math.max(deepestY, rowMaxY);
-       rowY = rowMaxY + levelGapY * 0.85;
+       rowY = rowMaxY + levelGapY * 0.86;
       }
       return deepestY;
-     }
-     let childLeft = leftX;
-     let deepestY = baseY;
-     for (const kid of kids) {
-      const ks = calcSpan(kid);
-      const kidBottom = placeShifted(kid, childLeft, baseY + levelGapY);
-      if (kidBottom > deepestY) deepestY = kidBottom;
-      childLeft += ks * nodeGapX;
-     }
-     return deepestY;
-    };
-    const rootBottom = placeShifted(rid, cursorX, curRowY);
-    curRowBottomY = Math.max(curRowBottomY, rootBottom);
-    maxTreeY = Math.max(maxTreeY, rootBottom);
-    cursorX += wPx + treeBlockGap;
+     };
+     const rootBottom = placeShifted(rid, cursorX, curRowY);
+     curRowBottomY = Math.max(curRowBottomY, rootBottom);
+     maxTreeY = Math.max(maxTreeY, rootBottom);
+     cursorX += wPx + treeBlockGap;
+    }
+
+    if (standalone.length) {
+     const perRow = isNarrow ? Math.min(4, standalone.length) : Math.min(8, standalone.length);
+     const baseY = roots.length ? maxTreeY + levelGapY * 1.35 : 0;
+     const totalW = (perRow - 1) * nodeGapX;
+     standalone.forEach((nd, i) => {
+      const r = Math.floor(i / perRow);
+      const c = i % perRow;
+      const rowLen = Math.min(perRow, standalone.length - r * perRow);
+      const rowOffset = ((perRow - rowLen) * nodeGapX) / 2;
+      nd.tx = c * nodeGapX + rowOffset - totalW / 2;
+      nd.ty = baseY + r * (levelGapY * 0.88) + Math.abs(c - (rowLen - 1) * 0.5) * 6;
+     });
+    }
    }
 
-   // 独立未连边的已学节点/单篇笔记：按笔记优先 + 学科排序整齐排在树林下方，保持均衡宽高比
-   if (standalone.length) {
-    standalone.sort((a, b) => {
-     const na = isNoteNode(a) ? 0 : 1;
-     const nb = isNoteNode(b) ? 0 : 1;
-     if (na !== nb) return na - nb;
-     const sc = String(a.subject || '').localeCompare(String(b.subject || ''), 'zh-CN');
-     if (sc !== 0) return sc;
-     return (a.note_mtime || 0) - (b.note_mtime || 0);
-    });
-    const perRow = isNarrow ? 2 : Math.max(4, Math.min(7, Math.ceil(Math.sqrt(standalone.length * 1.45))));
-    const baseY = roots.length ? maxTreeY + levelGapY * 1.45 : 0;
-    const totalW = (Math.min(perRow, standalone.length) - 1) * nodeGapX;
-    standalone.forEach((nd, i) => {
-     const r = Math.floor(i / perRow);
-     const c = i % perRow;
-     const rowLen = Math.min(perRow, standalone.length - r * perRow);
-     const rowOffset = ((Math.min(perRow, standalone.length) - rowLen) * nodeGapX) / 2;
-     nd.tx = c * nodeGapX + rowOffset - totalW / 2;
-     nd.ty = baseY + r * (levelGapY * 0.88);
-    });
-   }
-
-   // 整体居中到原点，确保 fitCamera 居中对称
+   // 整体居中到原点，并精确记录星盘中心偏移以保证 d3.linkRadial 极坐标曲率严丝合缝
    if (this.nodes.length) {
-    const xs = this.nodes.map((n) => n.tx ?? 0);
-    const ys = this.nodes.map((n) => n.ty ?? 0);
+    const coreNodes =
+     this._isRadialTree && this.nodes.length > 100
+      ? this.nodes.filter((n) => n.kind !== 'unresolved')
+      : this.nodes;
+    const refNodes = coreNodes.length ? coreNodes : this.nodes;
+    const xs = refNodes.map((n) => n.tx ?? 0);
+    const ys = refNodes.map((n) => n.ty ?? 0);
     const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
     const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
     for (const n of this.nodes) {
      n.tx = (n.tx ?? 0) - cx;
      n.ty = (n.ty ?? 0) - cy;
     }
+    this._radialOrigin = [-cx, -cy];
    }
   }
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  const reduced = motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  const rawMotion = Number(document.documentElement.dataset.motion ?? 2);
+  const reduced = this._isReducedMotion();
+  const motion = reduced ? 0 : (rawMotion > 0 ? rawMotion : 2);
   if (immediate || reduced || motion <= 1) {
    this.nodes.forEach((n) => {
     n.x = n.tx ?? n.x;
@@ -2130,6 +2501,13 @@ export class GraphController {
   this.requestRender();
  }
 
+ _minZoom() {
+  const n = this.nodes?.length || 0;
+  if (n > 450) return 0.05;
+  if (n > 150) return 0.08;
+  return 0.16;
+ }
+
  fitCamera({ immediate = false, useTargetCoords = false } = {}) {
   const cv = this.root.querySelector('#graphCanvas');
   if (!cv || !this.nodes.length) return;
@@ -2142,36 +2520,10 @@ export class GraphController {
        ? n.kind === 'subject_hub' || n._isSubjectHub || this.expandedSubjects.has(n.subject || '通用')
        : n.kind === 'subject_hub' || n._isSubjectHub || n.status === 'learning' || n.status === 'review' || this.expandedSubjects.has(n.subject || '通用')
      )
+   : this.layout === 'tree' && this._isRadialTree && this.nodes.length > 110
+   ? this.nodes.filter((n) => n.kind !== 'unresolved')
    : this.nodes;
-  let fitList = targetNodes.length ? targetNodes : this.nodes;
-  // 大规模树状排布二维居中：围绕最活跃学科的前 24 个代表节点（含枢纽与 1–2 层子节点）计算均衡二维包围盒，绝不压成顶部一排
-  if (this.layout === 'tree' && fitList.length > 32) {
-   const hubs = fitList.filter((n) => n.kind === 'subject_hub' || n._isSubjectHub);
-   if (hubs.length) {
-    hubs.sort((a, b) => Number(b._subjectTotal || b._subjectConceptCount || 0) - Number(a._subjectTotal || a._subjectConceptCount || 0));
-    const focusSubj = hubs[0].subject || '';
-    const sameSubjNodes = fitList
-     .filter((n) => (n.subject || '') === focusSubj && n.id !== hubs[0].id)
-     .sort((a, b) => {
-      const ay = useTargetCoords ? (a.ty ?? a.y) : a.y;
-      const by = useTargetCoords ? (b.ty ?? b.y) : b.y;
-      return ay - by;
-     });
-    const picked = [hubs[0], ...sameSubjNodes.slice(0, 20)];
-    for (const extraHub of hubs.slice(1, 4)) {
-     if (picked.length >= 24) break;
-     picked.push(extraHub);
-    }
-    if (picked.length >= 4) fitList = picked;
-   } else {
-    const sorted2D = fitList.slice().sort((a, b) => {
-     const ay = useTargetCoords ? (a.ty ?? a.y) : a.y;
-     const by = useTargetCoords ? (b.ty ?? b.y) : b.y;
-     return ay - by;
-    });
-    fitList = sorted2D.slice(0, 24);
-   }
-  }
+  const fitList = targetNodes.length ? targetNodes : this.nodes;
   const xs = fitList.map((n) => (useTargetCoords ? (n.tx ?? n.x) : n.x));
   const ys = fitList.map((n) => (useTargetCoords ? (n.ty ?? n.y) : n.y));
   const minX = Math.min(...xs);
@@ -2179,21 +2531,21 @@ export class GraphController {
   const minY = Math.min(...ys);
   const maxY = Math.max(...ys);
 
-  // 严格避开顶部 HUD 浮栏、底部图例与手机左侧安全边距，保证首帧节点自适应居中不裁边
+  // 严格避开顶部 HUD 浮栏、底部图例与安全边距，保证百篇乃至千篇大图都能完整收入视野不裁边
   const hudEl = this.root.querySelector('.graph-hud-top');
   const hudRect = hudEl?.getBoundingClientRect?.();
   const rawHudH = hudEl ? Math.max(hudEl.offsetHeight, hudRect?.height || 0) : 52;
-  const hudH = Math.min(rawHudH, w <= 860 ? 96 : 148) + (w <= 860 ? 18 : 30);
-  const botSafe = w <= 860 ? 86 : 90;
-  const padX = w <= 860 ? 64 : 152;
+  const hudH = Math.min(rawHudH, w <= 860 ? 96 : 148) + (w <= 860 ? 18 : 26);
+  const botSafe = w <= 860 ? 86 : 84;
+  const padX = w <= 860 ? 52 : 96;
   const availH = Math.max(180, h - hudH - botSafe);
-  const availW = Math.max(160, w - padX * (w <= 860 ? 1.5 : 1));
+  const availW = Math.max(160, w - padX * (w <= 860 ? 1.4 : 1));
   const spanX = Math.max(200, maxX - minX);
   const spanY = Math.max(180, maxY - minY);
-  const fitX = availW / (spanX + (w <= 860 ? 140 : 120));
-  const fitY = availH / (spanY + 150);
+  const fitX = availW / (spanX + (w <= 860 ? 120 : 140));
+  const fitY = availH / (spanY + 140);
   const kRaw = Math.min(fitX, fitY);
-  const kMin = w <= 860 ? 0.24 : 0.20;
+  const kMin = this._minZoom();
   const k = Math.max(kMin, Math.min(kRaw, 1.24));
   const tx = (minX + maxX) / 2;
   const targetCenterY = hudH + availH / 2;
@@ -2209,7 +2561,7 @@ export class GraphController {
   if (mobListBtn) {
    mobListBtn.classList.toggle('on', this.viewMode === 'list');
    mobListBtn.title = this.viewMode === 'list' ? '切回图谱画布' : '切换为三级列表';
-   mobListBtn.innerHTML = this.viewMode === 'list' ? ICONS.navGraph : ICONS.sidebarToggle;
+   mobListBtn.innerHTML = this.viewMode === 'list' ? ICONS.navGraph : ICONS.listTree;
   }
  }
 
@@ -2421,7 +2773,9 @@ export class GraphController {
 
    const w = this._layoutMetrics.w || cv.clientWidth || 800;
    const h = this._layoutMetrics.h || cv.clientHeight || 600;
-   const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2.5);
+   const isHeavyGraph = this.nodes.length > 260 || this.links.length > 1000;
+   const rawDpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), isHeavyGraph ? 2.0 : 2.5);
+   const dpr = isHeavyGraph && this._isInteracting ? Math.min(rawDpr, 1.45) : rawDpr;
    const targetW = Math.round(w * dpr);
    const targetH = Math.round(h * dpr);
    if (cv.width !== targetW || cv.height !== targetH) {
@@ -2476,11 +2830,14 @@ export class GraphController {
     const h1 = this.adjMap?.get(focusNode.id);
     if (h1) {
      for (const id1 of h1) focus1Hop.add(id1);
-     for (const id1 of h1) {
-      const h2 = this.adjMap?.get(id1);
-      if (!h2) continue;
-      for (const id2 of h2) {
-       if (id2 !== focusNode.id && !focus1Hop.has(id2)) focus2Hop.add(id2);
+     // 超大枢纽（>36 条直连边，如千篇库总索引）只高亮精确 1 跳，避免悬停每帧展开上万次 2 跳卡顿
+     if (h1.size <= 36) {
+      for (const id1 of h1) {
+       const h2 = this.adjMap?.get(id1);
+       if (!h2 || h2.size > 48) continue;
+       for (const id2 of h2) {
+        if (id2 !== focusNode.id && !focus1Hop.has(id2)) focus2Hop.add(id2);
+       }
       }
      }
     }
@@ -2493,79 +2850,88 @@ export class GraphController {
     this._parsedQuery = parseGraphQuery(qStr);
    }
    const hasQuery = this._parsedQuery.terms.length > 0;
-   let visibleSet = null;
-   const intersectVis = (candSet) => {
-    if (!visibleSet) {
-     visibleSet = candSet;
-    } else {
-     for (const id of Array.from(visibleSet)) {
-      if (!candSet.has(id)) visibleSet.delete(id);
-     }
-    }
-   };
-
-   if (this.subjectFilter) {
-    const sfSet = new Set();
-    for (let i = 0; i < this.nodes.length; i++) {
-     const n = this.nodes[i];
-     if (this._matchesSubjectFilter(n.subject)) sfSet.add(n.id);
-    }
-    intersectVis(sfSet);
-   }
-   if (hasQuery) {
-    const qSet = new Set();
-    for (let i = 0; i < this.nodes.length; i++) {
-     const n = this.nodes[i];
-     if (matchesGraphQuery(n, this._parsedQuery)) qSet.add(n.id);
-    }
-    intersectVis(qSet);
-   }
-   if (this.onlyIsolated) {
-    const isoSet = new Set();
-    for (let i = 0; i < this.nodes.length; i++) {
-     if ((this.nodes[i]._degree || 0) === 0) isoSet.add(this.nodes[i].id);
-    }
-    intersectVis(isoSet);
-   } else if (this.hideIsolated) {
-    const connSet = new Set();
-    for (let i = 0; i < this.nodes.length; i++) {
-     if ((this.nodes[i]._degree || 0) > 0 || this.nodes[i].kind === 'subject_hub') connSet.add(this.nodes[i].id);
-    }
-    intersectVis(connSet);
-   }
-   if (this.scopeHops > 0) {
-    const seed = this.selected || this.nodes[0];
-    if (seed) {
-     const hopSet = computeLocalNeighborhood(seed.id, this.links, this.scopeHops, this.scopeDir || 'both');
-     intersectVis(hopSet);
-    }
-   }
-   if (this._timelapse?.active && this._timelapse.sortedIds.length) {
-    const tlCount = Math.max(1, Math.min(this._timelapse.sortedIds.length, Math.floor(this._timelapse.cursor)));
-    const tlSet = new Set(this._timelapse.sortedIds.slice(0, tlCount));
-    intersectVis(tlSet);
-   }
-
+   const isPureNotesDraw = this.graphPerspective === 'notes' || this.effectiveTier === 'notes';
    const effectiveCollapsed =
     this.layout === 'force' &&
+    !isPureNotesDraw &&
     this.collapsedSubjects &&
     !this.onlyIsolated &&
     this.scopeHops === 0 &&
     !hasQuery &&
     !this.subjectFilter;
-   const lastVis = new Set();
-   for (let i = 0; i < this.nodes.length; i++) {
-    const nd = this.nodes[i];
-    if (visibleSet && !visibleSet.has(nd.id)) continue;
-    if (effectiveCollapsed) {
-     if (nd.kind === 'subject_hub' || nd._isSubjectHub || this.selected?.id === nd.id || (pathSet && pathSet.has(nd.id)) || this.expandedSubjects.has(nd.subject || '未分类')) {
-      lastVis.add(nd.id);
-     } else if (w > 560 && (nd.status === 'learning' || nd.status === 'review')) {
+   const visSig = `${this.nodes.length}|${this.links.length}|${this.subjectFilter}|${qStr}|${this.onlyIsolated ? 1 : 0}|${this.hideIsolated ? 1 : 0}|${this.scopeHops}|${this.scopeDir}|${this.selected?.id || ''}|${this.pathIds.length}|${effectiveCollapsed ? 1 : 0}|${this.expandedSubjects.size}|${w > 560 ? 1 : 0}|${this._timelapse?.active ? Math.floor(this._timelapse.cursor) : -1}`;
+   let lastVis = this._cachedLastVis;
+   if (this._visDirty || !lastVis || this._visCacheSig !== visSig) {
+    this._visDirty = false;
+    this._visCacheSig = visSig;
+    let visibleSet = null;
+    const intersectVis = (candSet) => {
+     if (!visibleSet) {
+      visibleSet = candSet;
+     } else {
+      for (const id of Array.from(visibleSet)) {
+       if (!candSet.has(id)) visibleSet.delete(id);
+      }
+     }
+    };
+
+    if (this.subjectFilter) {
+     const sfSet = new Set();
+     for (let i = 0; i < this.nodes.length; i++) {
+      const n = this.nodes[i];
+      if (this._matchesSubjectFilter(n.subject)) sfSet.add(n.id);
+     }
+     intersectVis(sfSet);
+    }
+    if (hasQuery) {
+     const qSet = new Set();
+     for (let i = 0; i < this.nodes.length; i++) {
+      const n = this.nodes[i];
+      if (matchesGraphQuery(n, this._parsedQuery)) qSet.add(n.id);
+     }
+     intersectVis(qSet);
+    }
+    if (this.onlyIsolated) {
+     const isoSet = new Set();
+     for (let i = 0; i < this.nodes.length; i++) {
+      if ((this.nodes[i]._degree || 0) === 0) isoSet.add(this.nodes[i].id);
+     }
+     intersectVis(isoSet);
+    } else if (this.hideIsolated) {
+     const connSet = new Set();
+     for (let i = 0; i < this.nodes.length; i++) {
+      if ((this.nodes[i]._degree || 0) > 0 || this.nodes[i].kind === 'subject_hub') connSet.add(this.nodes[i].id);
+     }
+     intersectVis(connSet);
+    }
+    if (this.scopeHops > 0) {
+     const seed = this.selected || this.nodes[0];
+     if (seed) {
+      const hopSet = computeLocalNeighborhood(seed.id, this.links, this.scopeHops, this.scopeDir || 'both');
+      intersectVis(hopSet);
+     }
+    }
+    if (this._timelapse?.active && this._timelapse.sortedIds.length) {
+     const tlCount = Math.max(1, Math.min(this._timelapse.sortedIds.length, Math.floor(this._timelapse.cursor)));
+     const tlSet = new Set(this._timelapse.sortedIds.slice(0, tlCount));
+     intersectVis(tlSet);
+    }
+
+    lastVis = new Set();
+    for (let i = 0; i < this.nodes.length; i++) {
+     const nd = this.nodes[i];
+     if (visibleSet && !visibleSet.has(nd.id)) continue;
+     if (effectiveCollapsed) {
+      if (nd.kind === 'subject_hub' || nd._isSubjectHub || this.selected?.id === nd.id || (pathSet && pathSet.has(nd.id)) || this.expandedSubjects.has(nd.subject || '未分类')) {
+       lastVis.add(nd.id);
+      } else if (w > 560 && (nd.status === 'learning' || nd.status === 'review')) {
+       lastVis.add(nd.id);
+      }
+     } else {
       lastVis.add(nd.id);
      }
-    } else {
-     lastVis.add(nd.id);
     }
+    this._cachedLastVis = lastVis;
    }
    this._lastVisibleIds = lastVis;
 
@@ -2591,9 +2957,15 @@ export class GraphController {
      const gCol = evaluateGroupColor(n, this.colorGroups, isDarkTheme);
      if (gCol) return gCol;
     }
-    if (this.colorMode === 'subject') {
+    if (this.colorMode === 'subject' || (isPureNotesDraw && n.kind !== 'unresolved')) {
      if (n.kind === 'unresolved') return C.ink3;
      return n.kind === 'idea' ? C.idea : subjColor(n.subject);
+    }
+    if (n.kind === 'note_leaf' && this.graphPerspective === 'fused') {
+     const m = Number(n.mastery || 0);
+     if (n.status === 'mastered' || m >= 0.8) return C.ok;
+     if (n.status === 'review' && m < 0.45) return C.danger;
+     return C.accent;
     }
     return masteryColor(n);
    };
@@ -2603,13 +2975,14 @@ export class GraphController {
    const legendSafeBot = this._layoutMetrics.legendBot || 70;
    const legendSafeBotForce = this._layoutMetrics.legendBotForce || 72;
 
-   // 1. 学科大陆边界与顶部角标（零 DOM 查询 + 学科标题防碰撞，避免大节点集下文字堆叠）
+   // 1. 学科大陆边界与顶部角标（纯笔记模式延迟至节点层之上冠顶避让绘制，彻底杜绝笔记方卡遮挡目录名牌）
    const subjTitleRects = [];
+   const deferredPureNoteBanners = [];
    if (this.layout === 'force' && this.nodes.length > 0) {
     const groups = new Map();
     for (let i = 0; i < this.nodes.length; i++) {
      const n = this.nodes[i];
-     if (n.kind === 'idea') continue;
+     if (n.kind === 'idea' || n.kind === 'unresolved') continue;
      const s = n.subject || '通用';
      let arr = groups.get(s);
      if (!arr) {
@@ -2624,9 +2997,19 @@ export class GraphController {
      const [subj, arr] = orderedGroups[gi];
      let sumX = 0;
      let sumY = 0;
+     let minSy = Infinity;
+     let maxSy = -Infinity;
+     let minSx = Infinity;
+     let maxSx = -Infinity;
      for (let i = 0; i < arr.length; i++) {
       sumX += arr[i].x;
       sumY += arr[i].y;
+      const nsx = (arr[i].x - camX) * k + halfW;
+      const nsy = (arr[i].y - camY) * k + halfH;
+      if (nsy < minSy) minSy = nsy;
+      if (nsy > maxSy) maxSy = nsy;
+      if (nsx < minSx) minSx = nsx;
+      if (nsx > maxSx) maxSx = nsx;
      }
      const cx = sumX / arr.length;
      const cy = sumY / arr.length;
@@ -2647,53 +3030,101 @@ export class GraphController {
      const grad = ctx.createRadialGradient(sx, sy, screenR * 0.08, sx, sy, screenR);
      grad.addColorStop(0, `rgba(${sr}, ${sg}, ${sb}, 1)`);
      grad.addColorStop(1, `rgba(${sr}, ${sg}, ${sb}, 0)`);
-     ctx.globalAlpha = k < 0.65 ? (denseSubjects ? 0.055 : 0.085) : 0.05;
+     ctx.globalAlpha = k < 0.65 ? (isPureNotesDraw ? 0.078 : denseSubjects ? 0.055 : 0.085) : 0.05;
      ctx.fillStyle = grad;
      ctx.beginPath();
      ctx.arc(sx, sy, screenR, 0, Math.PI * 2);
      ctx.fill();
 
-     ctx.setLineDash([4, 6]);
-     ctx.strokeStyle = sCol;
-     ctx.globalAlpha = k < 0.65 ? (denseSubjects ? 0.22 : 0.34) : 0.18;
-     ctx.lineWidth = 1.1;
-     ctx.beginPath();
-     ctx.arc(sx, sy, screenR, 0, Math.PI * 2);
-     ctx.stroke();
-     ctx.setLineDash([]);
+     if (!(this.nodes.length > 110 && orderedGroups.length >= 4)) {
+      ctx.setLineDash([4, 6]);
+      ctx.strokeStyle = sCol;
+      ctx.globalAlpha = k < 0.65 ? (denseSubjects ? 0.18 : 0.28) : 0.15;
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.arc(sx, sy, screenR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+     }
 
-     if (!effectiveCollapsed && !(this.showSubjectHubs && this.effectiveTier !== 'notes')) {
-      const rawSubj = cleanGraphSubject(subj);
-      const dispSubj = denseSubjects && rawSubj.length > 11 ? rawSubj.slice(0, 10) + '…' : rawSubj;
-      const rawLabelY = k < 0.52 ? sy : sy - screenR - 8;
-      const labelY = Math.max(hudSafeTopForce, Math.min(h - legendSafeBotForce, rawLabelY));
-      const fSize = k < 0.52 ? (denseSubjects ? 12.5 : 14.5) : 12.5;
-      const fStr = `600 ${fSize}px Inter, sans-serif`;
-      const tw = getLabelLayout(dispSubj, false, true, fStr, fSize).maxLineW;
-      const labelX = Math.max(tw / 2 + 12, Math.min(w - tw / 2 - 12, sx));
-      const sRect = [labelX - tw / 2 - 8, labelY - fSize * 0.7 - 4, labelX + tw / 2 + 8, labelY + fSize * 0.7 + 4];
-      const hitSubj = subjTitleRects.some(
-       (p) => !(sRect[2] < p[0] || sRect[0] > p[2] || sRect[3] < p[1] || sRect[1] > p[3]),
-      );
-      if (!hitSubj) {
-       subjTitleRects.push(sRect);
-       ctx.font = fStr;
-       ctx.textAlign = 'center';
-       ctx.textBaseline = 'middle';
-       ctx.lineWidth = 4;
-       ctx.strokeStyle = C.bg;
-       ctx.globalAlpha = denseSubjects ? 0.88 : 0.96;
-       ctx.strokeText(dispSubj, labelX, labelY);
-       ctx.fillStyle = C.ink;
-       ctx.fillText(dispSubj, labelX, labelY);
+     if (!effectiveCollapsed && !(this.showSubjectHubs && !isPureNotesDraw)) {
+      if (isPureNotesDraw) {
+       deferredPureNoteBanners.push({
+        subj,
+        count: arr.length,
+        sCol,
+        sx,
+        sy,
+        minSx,
+        maxSx,
+        minSy,
+        maxSy,
+        denseSubjects,
+       });
+      } else {
+       const rawSubj = cleanGraphSubject(subj);
+       const dispSubj = denseSubjects && rawSubj.length > 11 ? rawSubj.slice(0, 10) + '…' : rawSubj;
+       const rawLabelY = k < 0.52 ? sy : sy - screenR - 8;
+       const labelY = Math.max(hudSafeTopForce, Math.min(h - legendSafeBotForce, rawLabelY));
+       const fSize = k < 0.52 ? (denseSubjects ? 12 : 13.5) : 12.5;
+       const fStr = `600 ${fSize}px Inter, sans-serif`;
+       const tw = getLabelLayout(dispSubj, false, true, fStr, fSize).maxLineW;
+       const labelX = Math.max(tw / 2 + 12, Math.min(w - tw / 2 - 12, sx));
+       const sRect = [labelX - tw / 2 - 10, labelY - fSize * 0.72 - 5, labelX + tw / 2 + 10, labelY + fSize * 0.72 + 5];
+       const hitSubj = subjTitleRects.some(
+        (p) => !(sRect[2] < p[0] || sRect[0] > p[2] || sRect[3] < p[1] || sRect[1] > p[3]),
+       );
+       if (!hitSubj) {
+        subjTitleRects.push(sRect);
+        ctx.font = fStr;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = C.bg;
+        ctx.globalAlpha = denseSubjects ? 0.88 : 0.96;
+        ctx.strokeText(dispSubj, labelX, labelY);
+        ctx.fillStyle = C.ink;
+        ctx.fillText(dispSubj, labelX, labelY);
+       }
       }
      }
      ctx.restore();
     }
    }
 
-   // 2. 关系边批量合批绘制（区分学科归属、标签笔记、笔记双链、未创建双链与语义关联）
-   const denseGraph = this.links.length > 85;
+   // 2. 关系边零对象分配批量合批绘制 + 超大规模图谱 LOD（2 万+双链保持 60fps 零 GC 抖动）
+   const totalNodes = this.nodes.length;
+   const totalLinks = this.links.length;
+   const denseGraph = totalLinks > 85 || totalNodes > 90;
+   const ultraDenseGraph = totalLinks > 700 || totalNodes > 260;
+   const totalUnres = Number(this._projectionMeta?.unresolvedCount || 0);
+   const hasActiveQuery = Boolean(this._parsedQuery?.terms?.length || String(this.searchQuery || '').trim());
+   // 大规模图谱宏观鸟瞰时渐隐单次引用的悬空断链噪点（放大或搜索/悬停邻居时平滑完整显露），绝不隐藏任何真实笔记叶节点！
+   const ghostHideCutoff = isPureNotesDraw ? 0.54 : 0.46;
+   const hideLowRefGhostsAtMacro =
+    ((totalNodes > 130 && totalUnres > 28) || (isPureNotesDraw && totalUnres > 14)) &&
+    !hasActiveQuery &&
+    !this.onlyIsolated &&
+    k < ghostHideCutoff;
+   const ghostMacroAlpha = hideLowRefGhostsAtMacro ? Math.max(0, Math.min(1, (k - (ghostHideCutoff - 0.16)) / 0.16)) : 1;
+   const isRadialTree = this.layout === 'tree' && Boolean(this._isRadialTree);
+   const hideTreeMacroTwigs =
+    isRadialTree && totalNodes > 110 && !hasActiveQuery && !this.onlyIsolated && k < 0.46;
+   const treeTwigAlpha = hideTreeMacroTwigs ? Math.max(0, Math.min(1, (k - 0.34) / 0.12)) : 1;
+   const isHiddenLowRefGhost = (nd) => {
+    if (!nd || nd.id === focusNode?.id || focus1Hop.has(nd.id)) return false;
+    if (nd.kind !== 'unresolved') return false;
+    if (hideTreeMacroTwigs && treeTwigAlpha <= 0.02 && (nd.ref_count || 1) <= 1) {
+     return true;
+    }
+    return (
+     hideLowRefGhostsAtMacro &&
+     ghostMacroAlpha <= 0.02 &&
+     (nd.ref_count || 1) <= 1 &&
+     (nd._degree || 0) <= 1
+    );
+   };
+
    const lwScale = Math.max(0.5, Math.min(2.2, Number(this.linkWidthScale || 1.0)));
    const nScale = Math.max(0.65, Math.min(1.6, Number(this.nodeScale || 1.0)));
    const bgNormal = [];
@@ -2704,13 +3135,96 @@ export class GraphController {
    const bgAi = [];
    const fgEdges = [];
    const arrowBuckets = { normal: [], focus: [] };
-   const drawArrows = Boolean(this.showArrows) && (!denseGraph || k >= 0.52);
+   const drawBgArrows =
+    Boolean(this.showArrows) &&
+    this.layout !== 'tree' &&
+    (!denseGraph || (!ultraDenseGraph && k >= 0.58) || (ultraDenseGraph && !this._isInteracting && k >= 1.15));
+   const drawFgArrows = Boolean(this.showArrows);
+   const bgEdgeBudget = this._isInteracting && ultraDenseGraph ? 1400 : ultraDenseGraph && k < 0.65 ? 3200 : 12000;
+   const bgStride = totalLinks > bgEdgeBudget ? Math.max(1, Math.ceil(totalLinks / bgEdgeBudget)) : 1;
+   const useCurvesBg = this.layout === 'tree' && !this._isInteracting;
+   const [radOx, radOy] = this._radialOrigin || [0, 0];
+   const [ellX, ellY] = this._radialEllipse || [1.32, 0.92];
+   const originSx = (radOx - camX) * k + halfW;
+   const originSy = (radOy - camY) * k + halfH;
 
-   for (let li = 0; li < this.links.length; li++) {
+   // 星盘脉络树核心源点与主干弧（让多学科不再悬浮在空洞圆环外，而是从中心知络星核有机生长而出）
+   if (isRadialTree && Array.isArray(this._radialRootIds) && this._radialRootIds.length > 1) {
+    ctx.save();
+    const coreR = Math.max(6, Math.min(15, 34 * k));
+    ctx.strokeStyle = C.accent;
+    ctx.globalAlpha = hasFocus ? 0.14 : 0.34;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.arc(originSx, originSy, coreR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = C.accent;
+    ctx.globalAlpha = hasFocus ? 0.22 : 0.55;
+    ctx.beginPath();
+    ctx.arc(originSx, originSy, Math.max(2.4, coreR * 0.34), 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let ri = 0; ri < this._radialRootIds.length; ri++) {
+     const rNode = this.byId.get(this._radialRootIds[ri]);
+     if (!rNode || !lastVis.has(rNode.id)) continue;
+     const rx = (rNode.x - camX) * k + halfW;
+     const ry = (rNode.y - camY) * k + halfH;
+     const dx = rx - originSx;
+     const dy = ry - originSy;
+     const dist = Math.hypot(dx, dy) || 1;
+     if (dist <= coreR + 6) continue;
+     const sx0 = originSx + (dx / dist) * coreR;
+     const sy0 = originSy + (dy / dist) * coreR;
+     const perpX = -dy * 0.12;
+     const perpY = dx * 0.12;
+     ctx.strokeStyle = subjColor(rNode.subject);
+     ctx.lineWidth = 1.25 * lwScale;
+     ctx.globalAlpha = hasFocus ? 0.08 : 0.26;
+     ctx.beginPath();
+     ctx.moveTo(sx0, sy0);
+     ctx.quadraticCurveTo((sx0 + rx) * 0.5 + perpX, (sy0 + ry) * 0.5 + perpY, rx, ry);
+     ctx.stroke();
+    }
+    if (Array.isArray(this._treeVirtualStems) && this._treeVirtualStems.length) {
+     ctx.setLineDash([3, 3.5]);
+     ctx.lineWidth = 0.95 * lwScale;
+     ctx.globalAlpha = hasFocus ? 0.07 : 0.22;
+     for (let vi = 0; vi < this._treeVirtualStems.length; vi++) {
+      const [pId, cId] = this._treeVirtualStems[vi];
+      const pN = this.byId.get(pId);
+      const cN = this.byId.get(cId);
+      if (!pN || !cN || !lastVis.has(pId) || !lastVis.has(cId)) continue;
+      if (isHiddenLowRefGhost(cN)) continue;
+      const x1 = (pN.x - camX) * k + halfW;
+      const y1 = (pN.y - camY) * k + halfH;
+      const x2 = (cN.x - camX) * k + halfW;
+      const y2 = (cN.y - camY) * k + halfH;
+      ctx.strokeStyle = subjColor(pN.subject);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+     }
+     ctx.setLineDash([]);
+    }
+    ctx.restore();
+   }
+
+   for (let li = 0; li < totalLinks; li++) {
     const l = this.links[li];
     if (!l.confirmed && !this.showAI) continue;
     if (!lastVis.has(l.src) || !lastVis.has(l.dst)) continue;
-    // part 边在视觉树方向由父分支指向子概念
+    if (isHiddenLowRefGhost(l.a) || isHiddenLowRefGhost(l.b)) continue;
+    const inPath = Boolean(pathSet && pathSet.has(l.src) && pathSet.has(l.dst));
+    const isFocusedEdge = inPath || Boolean(focusNode && (l.src === focusNode.id || l.dst === focusNode.id));
+    // 脉络树静息态仅绘制主干树枝，彻底消灭跨分支长斜线扫帚毛球；悬停/选中任意节点时高亮显露其全部跨分支关联
+    if (this.layout === 'tree' && !isFocusedEdge && this._treeEdgeKeys?.size) {
+     const isTreeSpine = this._treeEdgeKeys.has(`${l.src}->${l.dst}`);
+     if (!isTreeSpine && totalNodes > 44) continue;
+    }
+    if (!isFocusedEdge && bgStride > 1 && li % bgStride !== 0 && l.type !== 'subj_contains' && l.type !== 'part') {
+     continue;
+    }
     const fromN = l.type === 'part' ? l.b : l.a;
     const toN = l.type === 'part' ? l.a : l.b;
     const x1 = (fromN.x - camX) * k + halfW;
@@ -2720,60 +3234,101 @@ export class GraphController {
     if ((x1 < -40 && x2 < -40) || (x1 > w + 40 && x2 > w + 40) || (y1 < -40 && y2 < -40) || (y1 > h + 40 && y2 > h + 40)) {
      continue;
     }
-    const inPath = Boolean(pathSet && pathSet.has(l.src) && pathSet.has(l.dst));
-    const isFocusedEdge = inPath || Boolean(focusNode && (l.src === focusNode.id || l.dst === focusNode.id));
-    const isNoteEdge = l.type === 'note_wikilink' || l.type === 'note_link' || Boolean(l.has_note_link);
-    const isTagBridge = l.type === 'tag_note';
-    const isHierEdge = l.type === 'subj_contains' || l.type === 'part' || isTagBridge;
-    const isUnresEdge = l.type === 'unresolved_link';
-    const isTreeCurve = this.layout === 'tree' && (isHierEdge || isNoteEdge || isUnresEdge || l.type === 'prereq' || l.type === 'extend') && Math.abs(y2 - y1) > 12;
-    const nearVertical = Math.abs(x2 - x1) < 14 && Math.abs(y2 - y1) > 22;
-    const seg = { l, toN, li, x1, y1, x2, y2, inPath, isFocusedEdge, isNoteEdge, isHierEdge, isUnresEdge, isTreeCurve, nearVertical };
 
     if (isFocusedEdge) {
-     fgEdges.push(seg);
-    } else if (!l.confirmed || isUnresEdge) {
-     bgAi.push(seg);
-    } else if (isTagBridge) {
-     bgTagBridge.push(seg);
-    } else if (isNoteEdge) {
-     bgNote.push(seg);
-    } else if (isHierEdge) {
-     bgHierarchy.push(seg);
+     fgEdges.push(li);
+    } else if (!l.confirmed || l.type === 'unresolved_link') {
+     bgAi.push(li);
+    } else if (l.type === 'tag_note') {
+     bgTagBridge.push(li);
+    } else if (l.type === 'note_wikilink' || l.type === 'note_link' || Boolean(l.has_note_link)) {
+     bgNote.push(li);
+    } else if (l.type === 'subj_contains' || l.type === 'part') {
+     bgHierarchy.push(li);
     } else if (l.type === 'cross' || l.type === 'idea') {
-     bgCross.push(seg);
+     bgCross.push(li);
     } else {
-     bgNormal.push(seg);
+     bgNormal.push(li);
     }
    }
 
-   const traceBatch = (list, strokeStyle, lineWidth, alpha, dash, arrowTarget) => {
-    if (!list.length) return;
+   const traceBatch = (idxList, strokeStyle, lineWidth, alpha, dash, arrowTarget, isFocusBatch) => {
+    if (!idxList.length || alpha <= 0.008) return;
+    const allowArrows = isFocusBatch ? drawFgArrows : drawBgArrows;
+    const allowCurves = isFocusBatch ? this.layout === 'tree' : useCurvesBg;
     ctx.save();
     ctx.strokeStyle = strokeStyle;
     ctx.lineWidth = lineWidth * lwScale;
     ctx.globalAlpha = alpha;
     if (dash) ctx.setLineDash(dash);
     ctx.beginPath();
-    for (let i = 0; i < list.length; i++) {
-     const s = list[i];
-     const wantArrow = drawArrows && (s.isNoteEdge || s.l.type === 'prereq' || s.l.type === 'extend' || s.l.type === 'unresolved_link');
-     const targetR = Math.max(5, s.toN.r * nScale * k) + 5;
-     if (s.isTreeCurve || s.nearVertical) {
-      const midY = (s.y1 + s.y2) * 0.5;
-      const bowX = s.nearVertical ? (s.li % 2 === 0 ? 1 : -1) * Math.min(34, 16 + (s.li % 3) * 8) : 0;
-      ctx.moveTo(s.x1, s.y1);
-      ctx.bezierCurveTo(s.x1 + bowX, midY, s.x2 + bowX, midY, s.x2, s.y2);
+    for (let i = 0; i < idxList.length; i++) {
+     const li = idxList[i];
+     const l = this.links[li];
+     const fromN = l.type === 'part' ? l.b : l.a;
+     const toN = l.type === 'part' ? l.a : l.b;
+     const x1 = (fromN.x - camX) * k + halfW;
+     const y1 = (fromN.y - camY) * k + halfH;
+     const x2 = (toN.x - camX) * k + halfW;
+     const y2 = (toN.y - camY) * k + halfH;
+     const isNoteEdge = l.type === 'note_wikilink' || l.type === 'note_link' || Boolean(l.has_note_link);
+     const wantArrow = allowArrows && (isNoteEdge || l.type === 'prereq' || l.type === 'extend' || l.type === 'unresolved_link');
+     if (allowCurves && isRadialTree) {
+      // 标准 d3.linkRadial 极坐标三次贝塞尔树枝：沿父节点径向舒展而出、沿圆弧平滑转向、再沿子节点径向垂直汇入，彻底告别僵硬直线辐条
+      const dx1 = (x1 - originSx) / ellX;
+      const dy1 = (y1 - originSy) / ellY;
+      const dx2 = (x2 - originSx) / ellX;
+      const dy2 = (y2 - originSy) / ellY;
+      const r1 = Math.hypot(dx1, dy1);
+      const r2 = Math.hypot(dx2, dy2);
+      if (r1 > 4 && r2 > 4) {
+       const rm = r1 + (r2 - r1) * 0.50;
+       const c1x = originSx + (dx1 / r1) * rm * ellX;
+       const c1y = originSy + (dy1 / r1) * rm * ellY;
+       const c2x = originSx + (dx2 / r2) * rm * ellX;
+       const c2y = originSy + (dy2 / r2) * rm * ellY;
+       ctx.moveTo(x1, y1);
+       ctx.bezierCurveTo(c1x, c1y, c2x, c2y, x2, y2);
+       if (wantArrow) {
+        const targetR = Math.max(5, toN.r * nScale * k) + 5;
+        const ang = Math.atan2(y2 - c2y || y2 - y1, x2 - c2x || x2 - x1);
+        arrowTarget.push([x2, y2, ang, targetR]);
+       }
+      } else {
+       ctx.moveTo(x1, y1);
+       ctx.lineTo(x2, y2);
+      }
+     } else if (allowCurves && Math.abs(y2 - y1) > 12) {
+      const nearVertical = Math.abs(x2 - x1) < 14 && Math.abs(y2 - y1) > 22;
+      const midY = (y1 + y2) * 0.5;
+      const bowX = nearVertical ? (li % 2 === 0 ? 1 : -1) * Math.min(34, 16 + (li % 3) * 8) : 0;
+      ctx.moveTo(x1, y1);
+      ctx.bezierCurveTo(x1 + bowX, midY, x2 + bowX, midY, x2, y2);
       if (wantArrow) {
-       const ang = s.isTreeCurve && !s.nearVertical ? (s.y2 > s.y1 ? Math.PI * 0.5 : -Math.PI * 0.5) : Math.atan2(s.y2 - midY || s.y2 - s.y1, s.x2 - (s.x2 + bowX) || s.x2 - s.x1);
-       arrowTarget.push([s.x2, s.y2, ang, targetR]);
+       const targetR = Math.max(5, toN.r * nScale * k) + 5;
+       const ang = !nearVertical ? (y2 > y1 ? Math.PI * 0.5 : -Math.PI * 0.5) : Math.atan2(y2 - midY || y2 - y1, x2 - (x2 + bowX) || x2 - x1);
+       arrowTarget.push([x2, y2, ang, targetR]);
+      }
+     } else if (isPureNotesDraw && this.layout === 'force' && !this._isInteracting) {
+      // 纯笔记双链星图采用轻柔微弧曲线，让跨目录与双向 [[引用]] 流向清晰分缕、告别生硬直线乱网
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const cxm = (x1 + x2) * 0.5 - dy * 0.11;
+      const cym = (y1 + y2) * 0.5 + dx * 0.11;
+      ctx.moveTo(x1, y1);
+      ctx.quadraticCurveTo(cxm, cym, x2, y2);
+      if (wantArrow) {
+       const targetR = Math.max(5, toN.r * nScale * k) + 5;
+       const ang = Math.atan2(y2 - cym || dy, x2 - cxm || dx);
+       arrowTarget.push([x2, y2, ang, targetR]);
       }
      } else {
-      ctx.moveTo(s.x1, s.y1);
-      ctx.lineTo(s.x2, s.y2);
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
       if (wantArrow) {
-       const ang = Math.atan2(s.y2 - s.y1, s.x2 - s.x1);
-       arrowTarget.push([s.x2, s.y2, ang, targetR]);
+       const targetR = Math.max(5, toN.r * nScale * k) + 5;
+       const ang = Math.atan2(y2 - y1, x2 - x1);
+       arrowTarget.push([x2, y2, ang, targetR]);
       }
      }
     }
@@ -2781,14 +3336,89 @@ export class GraphController {
     ctx.restore();
    };
 
-   const baseBgAlpha = hasFocus ? 0.08 : denseGraph ? (w <= 560 ? 0.19 : 0.24) : 0.46;
-   traceBatch(bgHierarchy, C.ink3, denseGraph ? 0.85 : 1.05, hasFocus ? 0.09 : denseGraph ? 0.26 : 0.42, null, arrowBuckets.normal);
-   traceBatch(bgTagBridge, C.idea, denseGraph ? 0.95 : 1.15, hasFocus ? 0.14 : denseGraph ? 0.42 : 0.62, [4, 3], arrowBuckets.normal);
-   traceBatch(bgNormal, C.ink3, denseGraph ? 0.9 : 1.15, baseBgAlpha, null, arrowBuckets.normal);
-   traceBatch(bgNote, C.accent, 1.25, hasFocus ? 0.18 : 0.68, null, arrowBuckets.normal);
-   traceBatch(bgCross, C.idea, denseGraph ? 0.9 : 1.1, hasFocus ? 0.08 : denseGraph ? 0.22 : 0.38, [2.5, 4], arrowBuckets.normal);
-   traceBatch(bgAi, C.ink3, denseGraph ? 0.85 : 1.0, hasFocus ? 0.07 : denseGraph ? 0.16 : 0.32, [3.5, 3.5], arrowBuckets.normal);
-   traceBatch(fgEdges, C.accent, 2.0, 0.92, null, arrowBuckets.focus);
+   // 语义缩放边透明度（大图宏观鸟瞰时压低非骨架连线噪度，主干清晰、远景轻透）
+   const macroEdgeFade = totalNodes > 150 ? Math.max(0.32, Math.min(1.0, (k - 0.08) / 0.38)) : 1.0;
+   const spineFade = Math.max(0.68, macroEdgeFade);
+   const baseBgAlpha = (hasFocus ? 0.06 : ultraDenseGraph ? 0.13 : denseGraph ? (w <= 560 ? 0.17 : 0.21) : 0.44) * macroEdgeFade;
+   if (isRadialTree && (bgHierarchy.length || (isPureNotesDraw && (bgNote.length || bgNormal.length)))) {
+    // 脉络树按学科矿物色分批渲染主干与支脉，一眼辨识每门学科/笔记目录的有机分枝领地
+    const subjBuckets = new Map();
+    const radialLists = isPureNotesDraw ? [...bgHierarchy, ...bgNote, ...bgNormal] : bgHierarchy;
+    for (let i = 0; i < radialLists.length; i++) {
+     const li = radialLists[i];
+     const l = this.links[li];
+     const fromN = l.type === 'part' ? l.b : l.a;
+     const sCol = subjColor(fromN?.subject || l.a?.subject || '通用');
+     const isPrimaryBough = fromN?.kind === 'subject_hub' || Boolean(fromN?._isNotesFolderRoot);
+     const bKey = `${sCol}|${isPrimaryBough ? '1' : '0'}`;
+     if (!subjBuckets.has(bKey)) subjBuckets.set(bKey, { col: sCol, primary: isPrimaryBough, list: [] });
+     subjBuckets.get(bKey).list.push(li);
+    }
+    subjBuckets.forEach(({ col, primary, list }) => {
+     traceBatch(
+      list,
+      col,
+      primary ? 1.45 : 1.05,
+      hasFocus ? 0.09 : primary ? 0.46 : 0.31,
+      null,
+      arrowBuckets.normal,
+      false
+     );
+    });
+   } else {
+    traceBatch(bgHierarchy, C.ink3, denseGraph ? 0.9 : 1.1, (hasFocus ? 0.08 : denseGraph ? 0.25 : 0.42) * spineFade, null, arrowBuckets.normal, false);
+   }
+   // 「概念×笔记融合」中清晰描出概念 ↔ 笔记双向挂接桥接边
+   traceBatch(
+    bgTagBridge,
+    C.accent,
+    denseGraph ? 0.98 : 1.2,
+    hasFocus ? 0.09 : (denseGraph ? 0.34 : 0.58) * Math.max(0.68, macroEdgeFade),
+    denseGraph ? [3.5, 2.5] : [4, 3],
+    arrowBuckets.normal,
+    false
+   );
+   if (!(isRadialTree && isPureNotesDraw)) {
+    const splitNoteEdges = (list) => {
+     const intra = [];
+     const cross = [];
+     for (let i = 0; i < list.length; i++) {
+      const li = list[i];
+      const l = this.links[li];
+      if (l.a?.subject && l.b?.subject && l.a.subject === l.b.subject) intra.push(li);
+      else cross.push(li);
+     }
+     return [intra, cross];
+    };
+    if (isPureNotesDraw && bgNote.length) {
+     const [intraNote, crossNote] = splitNoteEdges(bgNote);
+     const bySubjIntra = new Map();
+     for (let i = 0; i < intraNote.length; i++) {
+      const li = intraNote[i];
+      const sc = subjColor(this.links[li].a?.subject || '通用');
+      if (!bySubjIntra.has(sc)) bySubjIntra.set(sc, []);
+      bySubjIntra.get(sc).push(li);
+     }
+     bySubjIntra.forEach((list, sc) => {
+      traceBatch(list, sc, 1.12, hasFocus ? 0.08 : 0.36, null, arrowBuckets.normal, false);
+     });
+     // 跨目录远距引用在宏观静息态压低为极轻柔丝线（0.055），悬停任一笔记时高亮绽放，彻底根除跨中心蜘蛛网
+     traceBatch(crossNote, C.ink3, 0.82, hasFocus ? 0.04 : totalNodes > 80 ? 0.055 : 0.14, null, arrowBuckets.normal, false);
+     traceBatch(bgNormal, C.ink3, 0.88, hasFocus ? 0.06 : 0.20, null, arrowBuckets.normal, false);
+    } else {
+     traceBatch(bgNormal, C.ink3, denseGraph ? 0.85 : 1.1, baseBgAlpha, null, arrowBuckets.normal, false);
+     if (bgNote.length && totalNodes > 80) {
+      const [intraNote, crossNote] = splitNoteEdges(bgNote);
+      traceBatch(intraNote, C.accent, 0.92, (hasFocus ? 0.09 : 0.28) * macroEdgeFade, null, arrowBuckets.normal, false);
+      traceBatch(crossNote, C.ink3, 0.78, hasFocus ? 0.04 : 0.045, null, arrowBuckets.normal, false);
+     } else {
+      traceBatch(bgNote, C.accent, denseGraph ? 0.88 : 1.2, (hasFocus ? 0.09 : ultraDenseGraph ? 0.20 : denseGraph ? 0.28 : 0.62) * macroEdgeFade, null, arrowBuckets.normal, false);
+     }
+    }
+   }
+   traceBatch(bgCross, C.idea, isRadialTree ? 1.05 : denseGraph ? 0.82 : 1.05, isRadialTree ? (hasFocus ? 0.09 : 0.34) : (hasFocus ? 0.06 : denseGraph ? 0.14 : 0.36) * macroEdgeFade, isRadialTree ? [3, 3] : denseGraph ? null : [2.5, 4], arrowBuckets.normal, false);
+   traceBatch(bgAi, C.ink3, denseGraph ? 0.78 : 0.98, (hasFocus ? 0.05 : denseGraph ? 0.12 : 0.30) * macroEdgeFade * Math.max(0.35, ghostMacroAlpha), denseGraph ? null : [3.5, 3.5], arrowBuckets.normal, false);
+   traceBatch(fgEdges, C.accent, 2.0, 0.92, null, arrowBuckets.focus, true);
 
    const drawArrowBatch = (arr, color, alpha, lw) => {
     if (!arr.length) return;
@@ -2822,6 +3452,7 @@ export class GraphController {
    for (let i = 0; i < this.nodes.length; i++) {
     const n = this.nodes[i];
     if (!lastVis.has(n.id)) continue;
+    if (isHiddenLowRefGhost(n)) continue;
     const x = (n.x - camX) * k + halfW;
     const y = (n.y - camY) * k + halfH;
     if (x < -42 || x > w + 42 || y < -42 || y > h + 42) continue;
@@ -2887,13 +3518,24 @@ export class GraphController {
       : isExplicitSubjHub
       ? Math.max(12.5, Math.min(26, (n.r * 0.88 + 2.4) * k)) * nScale
       : isNoteLeaf
-      ? Math.max(5.0, Math.min(11.5, (n.r * 0.72 + 1.0) * k)) * nScale
+      ? Math.max(
+         isPureNotesDraw ? (k < 0.26 ? 4.4 : 5.6) : k < 0.22 ? 3.8 : k < 0.36 ? 4.5 : 5.4,
+         Math.min(isPureNotesDraw ? 14.2 : 11.5, (n.r * (isPureNotesDraw ? 0.78 : 0.74) + 1.2) * k)
+        ) * nScale
       : isUnresolvedNode
-      ? Math.max(4.6, Math.min(9.8, (n.r * 0.68 + 0.8) * k)) * nScale
-      : Math.max(6.2, Math.min(15.0, (n.r * 0.76 + 1.4) * k)) * nScale;
+      ? Math.max(k < 0.22 ? 2.1 : k < 0.35 ? 3.2 : 4.6, Math.min(9.8, (n.r * 0.68 + 0.8) * k)) * nScale
+      : Math.max(k < 0.22 ? 3.4 : k < 0.35 ? 4.8 : 6.2, Math.min(15.0, (n.r * 0.76 + 1.4) * k)) * nScale;
      const r = baseR * n._visScale * enterScale;
      const col = resolveNodeColor(n);
-     const nodeAlpha = (isFocus || is1Hop ? 1.0 : hasFocus ? (is2Hop ? 0.56 : 0.24) : isUnresolvedNode ? 0.78 : 1.0) * enterAlpha;
+     const lowRefFade =
+      hideTreeMacroTwigs && !isFocus && !is1Hop && isUnresolvedNode && (n.ref_count || 1) <= 1
+       ? treeTwigAlpha
+       : hideLowRefGhostsAtMacro && isUnresolvedNode && (n.ref_count || 1) <= 1 && (n._degree || 0) <= 1 && !isFocus && !is1Hop
+       ? ghostMacroAlpha
+       : 1;
+     const nodeAlpha =
+      (isFocus || is1Hop ? 1.0 : hasFocus ? (is2Hop ? 0.56 : 0.22) : isUnresolvedNode ? 0.72 : 1.0) * enterAlpha * lowRefFade;
+     if (nodeAlpha <= 0.015) continue;
 
      ctx.globalAlpha = nodeAlpha;
 
@@ -2903,6 +3545,57 @@ export class GraphController {
       ctx.arc(x, y, r + 5.5, 0, Math.PI * 2);
       ctx.fillStyle = `rgba(${ar}, ${ag}, ${ab}, 0.13)`;
       ctx.fill();
+     }
+
+     // 宏观星图几何形状保真 LOD（r < 5.6px 且非枢纽/非聚焦时）：概念为星点、分支为菱形、笔记始终保持圆角文稿方卡（绝不退化为圆点！）
+     if (!isExplicitSubjHub && !isFoldedHub && !isExpandedHub && !isFocus && !is1Hop && r < 5.6 && totalNodes > 75 && !n._isNotesFolderRoot) {
+      if (isNoteNode) {
+       const wCard = Math.max(6.6, r * 1.74);
+       const hCard = Math.max(7.4, r * 1.96);
+       const radC = Math.max(1.8, wCard * 0.26);
+       ctx.beginPath();
+       if (ctx.roundRect) ctx.roundRect(x - wCard / 2, y - hCard / 2, wCard, hCard, radC);
+       else ctx.rect(x - wCard / 2, y - hCard / 2, wCard, hCard);
+       ctx.fillStyle = C.elev;
+       ctx.globalAlpha = nodeAlpha * 0.96;
+       ctx.fill();
+       ctx.lineWidth = 1.45;
+       ctx.strokeStyle = col;
+       ctx.stroke();
+       ctx.strokeStyle = col;
+       ctx.globalAlpha = nodeAlpha * 0.65;
+       ctx.lineWidth = 0.95;
+       ctx.beginPath();
+       ctx.moveTo(x - wCard * 0.26, y - hCard * 0.12);
+       ctx.lineTo(x + wCard * 0.26, y - hCard * 0.12);
+       ctx.moveTo(x - wCard * 0.26, y + hCard * 0.16);
+       ctx.lineTo(x + wCard * 0.14, y + hCard * 0.16);
+       ctx.stroke();
+       continue;
+      }
+      if (n.status === 'mastered') {
+       ctx.globalAlpha = nodeAlpha * 0.16;
+       ctx.beginPath();
+       ctx.arc(x, y, r * 1.65, 0, Math.PI * 2);
+       ctx.fillStyle = col;
+       ctx.fill();
+      }
+      ctx.beginPath();
+      if (isBranchNode) {
+       const d = r * 1.22;
+       ctx.moveTo(x, y - d);
+       ctx.lineTo(x + d, y);
+       ctx.lineTo(x, y + d);
+       ctx.lineTo(x - d, y);
+       ctx.closePath();
+      } else {
+       ctx.arc(x, y, Math.max(1.9, r * (isUnresolvedNode ? 0.76 : 0.88)), 0, Math.PI * 2);
+      }
+      ctx.fillStyle = isUnresolvedNode || n.status === 'new' ? C.ink3 : col;
+      ctx.globalAlpha =
+       nodeAlpha * (isUnresolvedNode ? 0.36 : n.status === 'new' ? 0.44 : 0.88);
+      ctx.fill();
+      continue;
      }
 
      // L1 显式学科总节点（双环大圆 + 学科整体掌握度弧 + 分支/笔记计数 + 折叠虚线提示）
@@ -3045,10 +3738,12 @@ export class GraphController {
 
      ctx.beginPath();
      if (isNoteNode) {
-      const sq = r * 1.84;
-      const radCorner = Math.max(2.6, r * 0.42);
-      if (ctx.roundRect) ctx.roundRect(x - sq / 2, y - sq / 2, sq, sq, radCorner);
-      else ctx.rect(x - sq / 2, y - sq / 2, sq, sq);
+      const folderBoost = n._isNotesFolderRoot && isRadialTree ? 1.24 : 1.0;
+      const wCard = Math.max(8.2, r * 1.76 * folderBoost);
+      const hCard = Math.max(9.2, r * 1.98 * folderBoost);
+      const radCorner = Math.max(2.6, wCard * 0.24);
+      if (ctx.roundRect) ctx.roundRect(x - wCard / 2, y - hCard / 2, wCard, hCard, radCorner);
+      else ctx.rect(x - wCard / 2, y - hCard / 2, wCard, hCard);
      } else {
       ctx.arc(x, y, r, 0, Math.PI * 2);
      }
@@ -3056,25 +3751,37 @@ export class GraphController {
      ctx.fill();
      const useDash = n.status === 'new' && !isFocus && !isNoteNode && !this._isInteracting;
      if (useDash) ctx.setLineDash([2.5, 2.5]);
-     ctx.lineWidth = isFocus ? 2.35 : is1Hop || isNoteNode ? 1.75 : 1.45;
-     ctx.strokeStyle = isFocus ? C.accent : isNoteLeaf && !n.has_knowledge_tags && this.colorMode === 'mastery' ? C.ink2 : col;
+     ctx.lineWidth = isFocus ? 2.35 : n._isNotesFolderRoot && isRadialTree ? 2.05 : is1Hop || isNoteNode ? 1.75 : 1.45;
+     ctx.strokeStyle = isFocus ? C.accent : col;
      ctx.stroke();
      if (useDash) ctx.setLineDash([]);
 
-     // L3 笔记叶节点内部画两条细微书写横线，一目了然区分于概念圆点
+     // L3 笔记文稿卡片：顶部学科色眉条 + 两条精致横线（高被引核心笔记加绘掌握小圆点），与圆型学习概念一眼区分
      if (isNoteLeaf) {
-      if (r >= 5.8) {
-       ctx.strokeStyle = isFocus ? C.accent : col;
-       ctx.globalAlpha = nodeAlpha * 0.55;
-       ctx.lineWidth = 1.1;
-       ctx.beginPath();
-       ctx.moveTo(x - r * 0.42, y - r * 0.16);
-       ctx.lineTo(x + r * 0.42, y - r * 0.16);
-       ctx.moveTo(x - r * 0.42, y + r * 0.2);
-       ctx.lineTo(x + r * 0.22, y + r * 0.2);
-       ctx.stroke();
+      const folderBoost = n._isNotesFolderRoot && isRadialTree ? 1.24 : 1.0;
+      const wCard = Math.max(8.2, r * 1.76 * folderBoost);
+      const hCard = Math.max(9.2, r * 1.98 * folderBoost);
+      const barCol = subjColor(n.subject);
+      ctx.fillStyle = isFocus ? C.accent : barCol;
+      ctx.globalAlpha = nodeAlpha * 0.30;
+      ctx.fillRect(x - wCard * 0.34, y - hCard * 0.34, wCard * 0.68, Math.max(1.7, hCard * 0.14));
+      ctx.strokeStyle = isFocus ? C.accent : col;
+      ctx.globalAlpha = nodeAlpha * 0.68;
+      ctx.lineWidth = 1.12;
+      ctx.beginPath();
+      ctx.moveTo(x - wCard * 0.30, y + hCard * 0.02);
+      ctx.lineTo(x + wCard * 0.30, y + hCard * 0.02);
+      ctx.moveTo(x - wCard * 0.30, y + hCard * 0.24);
+      ctx.lineTo(x + wCard * 0.14, y + hCard * 0.24);
+      ctx.stroke();
+      if (isPureNotesDraw && (n.status === 'mastered' || Number(n.mastery || 0) >= 0.8)) {
        ctx.globalAlpha = nodeAlpha;
+       ctx.fillStyle = C.ok;
+       ctx.beginPath();
+       ctx.arc(x + wCard * 0.42, y - hCard * 0.42, Math.max(2.1, r * 0.26), 0, Math.PI * 2);
+       ctx.fill();
       }
+      ctx.globalAlpha = nodeAlpha;
       continue;
      }
 
@@ -3206,8 +3913,8 @@ export class GraphController {
     }
    }
 
-   // 4. 智能分级文字标签层（仅对屏幕内可见节点排序 + 预缓存测宽 + 空间网格 O(1) 防碰撞 + 拖拽缩放 LOD）
-   if (k >= 0.16 || effectiveCollapsed) {
+   // 4. 全缩放层级语义地标文字图集（消除 k<0.16 全盲黑洞：宏观始终标注学科与核心分支地标，随放大渐进揭示概念与笔记）
+   {
     const scoredVis = [];
     for (let tIdx = 3; tIdx >= 0; tIdx--) {
      const list = tiers[tIdx];
@@ -3218,18 +3925,24 @@ export class GraphController {
       if (x < -12 || x > w + 12 || y < hudSafeTop - 10 || y > h - legendSafeBot + 14) continue;
       let sc;
       if (tIdx === 3) sc = 2000;
-      else if (n.kind === 'subject_hub') {
-       sc = 1450 + (n._subjectTotal || 1) * 12;
+      else if (n.kind === 'subject_hub' || (isRadialTree && isPureNotesDraw && n._isNotesFolderRoot)) {
+       sc = 1450 + (n._subjectTotal || n._degree || 1) * 12;
       } else if (effectiveCollapsed && n._isSubjectHub && !this.expandedSubjects.has(n.subject || '未分类') && (n._subjectTotal || 0) > 1) {
        sc = 1100 + (n._subjectTotal || 1) * 14 + (n._subjectLearning || 0) * 30;
       } else if (tIdx === 2) {
        sc = 900 + (n._degree || 0) * 10;
       } else if (n.nodeRole === 'branch') {
-       sc = 560 + (n._degree || 0) * 12;
+       sc = 560 + (n._degree || 0) * 14;
       } else if (tIdx === 1) {
        sc = 260 + (n._degree || 0) * 8;
       } else {
-       const noteBonus = n.kind === 'note_leaf' ? 95 : n.source_kind === 'note' || n.note_path ? 160 : 0;
+       const noteBonus = n.kind === 'note_leaf'
+        ? isPureNotesDraw
+          ? 165 + (n._inNoteDeg || 0) * 36
+          : 128 + (n._inNoteDeg || 0) * 18
+        : n.source_kind === 'note' || n.note_path
+        ? 160
+        : 0;
        const stBonus = n.kind === 'unresolved' ? 40 : n.kind === 'idea' ? 110 : n.status === 'learning' ? 120 : n.status === 'review' ? 85 : n.status === 'mastered' ? 75 : 0;
        sc = noteBonus + stBonus + (n._degree || 0) * 16 + (n.importance || 0) * 35;
       }
@@ -3238,10 +3951,10 @@ export class GraphController {
     }
     scoredVis.sort((a, b) => b.sc - a.sc);
 
-    // 空间网格碰撞表（cell 96x40px，将 O(N^2) 降为 O(1)）
+    // 空间网格碰撞表（宏观视距适当放宽地标避让间距，保证星图清爽易读）
     const gridMap = new Map();
-    const cellW = 96;
-    const cellH = 40;
+    const cellW = k < 0.25 && totalNodes > 100 ? 112 : 96;
+    const cellH = k < 0.25 && totalNodes > 100 ? 44 : 40;
     const hasCollision = (rect) => {
      const x0 = Math.floor(rect[0] / cellW);
      const x1 = Math.floor(rect[2] / cellW);
@@ -3281,8 +3994,25 @@ export class GraphController {
      insertRect(subjTitleRects[i]);
     }
 
-    // 全视口全模式注册所有可见节点圆环/圆点禁区，彻底杜绝文字标签盖住数字圆环
-    const hubCircleRects = [];
+    const circleGrid = new Map();
+    const insertCircleItem = (item) => {
+     const rc = item.rect;
+     const x0 = Math.floor(rc[0] / cellW);
+     const x1 = Math.floor(rc[2] / cellW);
+     const y0 = Math.floor(rc[1] / cellH);
+     const y1 = Math.floor(rc[3] / cellH);
+     for (let gx = x0; gx <= x1; gx++) {
+      for (let gy = y0; gy <= y1; gy++) {
+       const key = gx * 10007 + gy;
+       let arr = circleGrid.get(key);
+       if (!arr) {
+        arr = [];
+        circleGrid.set(key, arr);
+       }
+       arr.push(item);
+      }
+     }
+    };
     for (let i = 0; i < scoredVis.length; i++) {
      const hn = scoredVis[i].n;
      const isMainHub = hn.kind === 'subject_hub' || hn._isSubjectHub;
@@ -3293,48 +4023,190 @@ export class GraphController {
      } else if (isMainHub && effectiveCollapsed) {
       hr = foldedHubScreenR(hn._subjectTotal) * nScale * (hn._visScale || 1) + 3;
      } else if (isBranch) {
-      hr = Math.max(8, Math.min(16, (hn.r * 0.8 + 1.8) * k)) * nScale * (hn._visScale || 1) + 2;
+      hr = Math.max(k < 0.28 ? 4.5 : 8, Math.min(16, (hn.r * 0.8 + 1.8) * k)) * nScale * (hn._visScale || 1) + 2;
      } else {
-      hr = Math.max(5.5, Math.min(12, (hn.r * 0.72 + 1.2) * k)) * nScale * (hn._visScale || 1) + 1.5;
+      hr = Math.max(k < 0.28 ? 3.0 : 5.5, Math.min(12, (hn.r * 0.72 + 1.2) * k)) * nScale * (hn._visScale || 1) + 1.5;
      }
-     hubCircleRects.push({
+     insertCircleItem({
       id: hn.id,
-      isMajor: isMainHub || isBranch,
+      isMajor: isMainHub,
       rect: [hn._sxDraw - hr, hn._syDraw - hr, hn._sxDraw + hr, hn._syDraw + hr],
      });
     }
 
     const seenLabels = new Set();
     const isNarrowCv = w <= 560;
+    // 纯笔记关联图：在全部笔记方卡上方外冠缘避让绘制各学科/目录胶囊名牌，100% 杜绝方卡压字与移动端重叠
+    if (deferredPureNoteBanners.length) {
+     const hitsAnyNoteCard = (rc) => {
+      const x0 = Math.floor(rc[0] / cellW);
+      const x1 = Math.floor(rc[2] / cellW);
+      const y0 = Math.floor(rc[1] / cellH);
+      const y1 = Math.floor(rc[3] / cellH);
+      for (let gx = x0; gx <= x1; gx++) {
+       for (let gy = y0; gy <= y1; gy++) {
+        const arr = circleGrid.get(gx * 10007 + gy);
+        if (!arr) continue;
+        for (let ci = 0; ci < arr.length; ci++) {
+         const hc = arr[ci];
+         if (!(rc[2] < hc.rect[0] || rc[0] > hc.rect[2] || rc[3] < hc.rect[1] || rc[1] > hc.rect[3])) return true;
+        }
+       }
+      }
+      return false;
+     };
+     for (let bi = 0; bi < deferredPureNoteBanners.length; bi++) {
+      const b = deferredPureNoteBanners[bi];
+      const rawSubj = cleanGraphSubject(b.subj);
+      const shortSubj =
+       isNarrowCv && rawSubj.length > 7
+        ? rawSubj.slice(0, 6) + '…'
+        : b.denseSubjects && rawSubj.length > 10
+        ? rawSubj.slice(0, 9) + '…'
+        : rawSubj;
+      const dispSubj = `${shortSubj} · ${b.count}`;
+      const fSize = isNarrowCv ? 10.4 : b.denseSubjects ? 11.8 : 12.6;
+      const fStr = `600 ${fSize}px Inter, sans-serif`;
+      ctx.font = fStr;
+      const tw = Math.ceil(ctx.measureText(dispSubj).width);
+      const dotReserve = isNarrowCv ? 11 : 13;
+      const pillW = tw + dotReserve + (isNarrowCv ? 12 : 16);
+      const pillH = fSize + (isNarrowCv ? 7 : 9);
+      const makeBannerCand = (cx, cy) => {
+       const bx = Math.max(8, Math.min(w - pillW - 8, cx - pillW * 0.5));
+       const by = Math.max(hudSafeTop + 2, Math.min(h - legendSafeBot - pillH - 2, cy - pillH * 0.5));
+       return { bx, by, rect: [bx - 4, by - 3, bx + pillW + 4, by + pillH + 3] };
+      };
+      const preferBottom = b.sy > h * 0.54;
+      const outerSideX = b.sx >= halfW ? b.maxSx + pillW * 0.5 + 10 : b.minSx - pillW * 0.5 - 10;
+      const innerSideX = b.sx >= halfW ? b.minSx - pillW * 0.5 - 10 : b.maxSx + pillW * 0.5 + 10;
+      const bannerCands = preferBottom
+       ? [
+          makeBannerCand(b.sx, b.maxSy + pillH * 0.5 + 11),
+          makeBannerCand(outerSideX, b.maxSy - 6),
+          makeBannerCand(b.sx, b.minSy - pillH * 0.5 - 11),
+          makeBannerCand(outerSideX, b.sy),
+          makeBannerCand(innerSideX, b.sy),
+         ]
+       : [
+          makeBannerCand(b.sx, b.minSy - pillH * 0.5 - 11),
+          makeBannerCand(outerSideX, b.minSy + 10),
+          makeBannerCand(innerSideX, b.minSy + 10),
+          makeBannerCand(outerSideX, b.sy),
+          makeBannerCand(b.sx, b.maxSy + pillH * 0.5 + 11),
+         ];
+      let picked = null;
+      for (const c of bannerCands) {
+       if (!hasCollision(c.rect) && !hitsAnyNoteCard(c.rect)) {
+        picked = c;
+        break;
+       }
+      }
+      if (!picked) {
+       for (const c of bannerCands) {
+        if (!hasCollision(c.rect)) {
+         picked = c;
+         break;
+        }
+       }
+      }
+      if (!picked) continue;
+      insertRect(picked.rect);
+      ctx.save();
+      ctx.fillStyle = C.elev;
+      ctx.globalAlpha = 0.95;
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(picked.bx, picked.by, pillW, pillH, 999);
+      else ctx.rect(picked.bx, picked.by, pillW, pillH);
+      ctx.fill();
+      ctx.strokeStyle = b.sCol;
+      ctx.globalAlpha = 0.65;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      const dotR = isNarrowCv ? 2.3 : 2.7;
+      const dotCx = picked.bx + (isNarrowCv ? 8 : 9.5);
+      ctx.fillStyle = b.sCol;
+      ctx.beginPath();
+      ctx.arc(dotCx, picked.by + pillH * 0.5, dotR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = fStr;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = C.ink;
+      ctx.fillText(dispSubj, dotCx + dotR + (isNarrowCv ? 4.5 : 5.5), picked.by + pillH * 0.5 + 0.5);
+      ctx.restore();
+     }
+    }
     const drawerOpen = Boolean(this.selected && this.root?.querySelector('#graphDrawer')?.classList.contains('is-open'));
-    // 大图交互中（平移/缩放时）启用轻量 LOD：只画前 48 个核心标签保 60fps，松手 130ms 自动补全满清晰度
-    const maxLabels = this._isInteracting && this.nodes.length > 140 ? 48 : 180;
+    // 三层高度地标预算：宏观鸟瞰精选 26~44 枚地标杜绝文字糊墙，中景与近景渐进扩容至 180 枚
+    const altitudeCap =
+     totalNodes > 120
+      ? isRadialTree
+        ? k < 0.22
+          ? (isNarrowCv ? 20 : 44)
+          : k < 0.40
+          ? (isNarrowCv ? 28 : 64)
+          : 180
+        : k < 0.16
+        ? (isNarrowCv ? 16 : 26)
+        : k < 0.28
+        ? (isNarrowCv ? 22 : 42)
+        : k < 0.46
+        ? (isNarrowCv ? 34 : 74)
+        : 180
+      : 180;
+    const maxLabels = this._isInteracting && totalNodes > 140 ? Math.min(42, altitudeCap) : altitudeCap;
     let drawnLabels = 0;
 
-    const isSmallGraph = this.nodes.length <= 14;
+    const isSmallGraph = totalNodes <= 14;
     const fadeCutoff = Math.max(0.15, Number(this.textFade || 0.55));
+    const minScoreAtZoom =
+     totalNodes <= 60
+      ? (k < fadeCutoff * 0.85 ? 160 : 0)
+      : isRadialTree
+      ? (k < 0.20 ? 340 : k < 0.38 ? 175 : 0)
+      : k < 0.18
+      ? 520
+      : k < 0.30
+      ? 310
+      : k < 0.46
+      ? 185
+      : k < fadeCutoff * 0.9
+      ? 145
+      : 0;
     for (let idxL = 0; idxL < scoredVis.length; idxL++) {
      if (drawnLabels >= maxLabels) break;
      const { n, sc: score, tIdx } = scoredVis[idxL];
-     const isAlwaysReadable = isSmallGraph || tIdx === 3 || n.kind === 'subject_hub' || n.nodeRole === 'branch';
-     if (!isAlwaysReadable && !hasFocus && !effectiveCollapsed && k < fadeCutoff * 0.85 && score < 180) continue;
-     if (!isAlwaysReadable && hasFocus && score < 240 && k < Math.max(0.65, fadeCutoff) && this.nodes.length > 16) continue;
+     const isLandmarkHub = isSmallGraph || tIdx >= 2 || n.kind === 'subject_hub';
+     if (!isLandmarkHub && !effectiveCollapsed && score < minScoreAtZoom) continue;
+     if (!isLandmarkHub && hasFocus && score < 240 && k < Math.max(0.65, fadeCutoff) && totalNodes > 16) continue;
 
      const x = n._sxDraw;
      const y = n._syDraw;
      const isFocus = tIdx === 3;
      const is1Hop = tIdx === 2;
      const is2Hop = tIdx === 1;
+     const isNotesFolderRoot = Boolean(isRadialTree && isPureNotesDraw && n._isNotesFolderRoot);
      const isSubjFoldedHub =
       n.kind === 'subject_hub' ||
+      isNotesFolderRoot ||
       (effectiveCollapsed && n._isSubjectHub && !this.expandedSubjects.has(n.subject || '未分类') && (n._subjectTotal || 0) > 1);
      const r =
       n.kind === 'subject_hub'
        ? Math.max(12.5, Math.min(26, (n.r * 0.88 + 2.4) * k)) * nScale * (n._visScale || 1)
+       : isNotesFolderRoot
+       ? Math.max(7.2, Math.min(15.5, (n.r * 0.88 + 1.8) * k)) * nScale * (n._visScale || 1)
        : isSubjFoldedHub
        ? foldedHubScreenR(n._subjectTotal) * nScale * (n._visScale || 1)
        : Math.max(5.5, Math.min(14.5, (n.r * 0.76 + 1.4) * k)) * nScale * (n._visScale || 1);
-     const rawName = isSubjFoldedHub ? cleanGraphSubject(n.subject || '未分类') : String(n.name || '').trim();
+     const rawName = isNotesFolderRoot
+      ? isFocus
+        ? String(n.name || '').trim()
+        : cleanGraphSubject(n.subject || '未分类')
+      : isSubjFoldedHub
+      ? cleanGraphSubject(n.subject || '未分类')
+      : String(n.name || '').trim();
      const dedupKey = `${n.kind || ''}:${rawName.toLowerCase()}`;
      if (!isFocus && !isSubjFoldedHub && seenLabels.has(dedupKey)) continue;
 
@@ -3364,27 +4236,79 @@ export class GraphController {
       return { bx: rx, by: ry, rect: [rx - 4, ry - 2, rx + boxW + 4, ry + boxH + 3] };
      };
 
-     const hitsHubCircle = (rc, majorOnly = false) =>
-      hubCircleRects.length > 0 &&
-      hubCircleRects.some(
-       (hc) =>
-        hc.id !== n.id &&
-        (!majorOnly || hc.isMajor) &&
-        !(rc[2] < hc.rect[0] || rc[0] > hc.rect[2] || rc[3] < hc.rect[1] || rc[1] > hc.rect[3])
-      );
+     const hitsHubCircle = (rc, majorOnly = false) => {
+      if (!circleGrid.size) return false;
+      const x0 = Math.floor(rc[0] / cellW);
+      const x1 = Math.floor(rc[2] / cellW);
+      const y0 = Math.floor(rc[1] / cellH);
+      const y1 = Math.floor(rc[3] / cellH);
+      for (let gx = x0; gx <= x1; gx++) {
+       for (let gy = y0; gy <= y1; gy++) {
+        const arr = circleGrid.get(gx * 10007 + gy);
+        if (!arr) continue;
+        for (let ci = 0; ci < arr.length; ci++) {
+         const hc = arr[ci];
+         if (
+          hc.id !== n.id &&
+          (!majorOnly || hc.isMajor) &&
+          !(rc[2] < hc.rect[0] || rc[0] > hc.rect[2] || rc[3] < hc.rect[1] || rc[1] > hc.rect[3])
+         ) {
+          return true;
+         }
+        }
+       }
+      }
+      return false;
+     };
 
-     // 4 方位智能摆位（下 → 上 → 右 → 左），学科总节点与普通节点统一纳入碰撞避让表
-     const candidates = [
-      clampBox(x - boxW / 2, y + r + padY),
-      clampBox(x - boxW / 2, y - r - boxH - padY),
-      clampBox(x + r + padX, y - boxH / 2),
-      clampBox(x - r - boxW - padX, y - boxH / 2),
-     ];
-     if (isSubjFoldedHub || isSmallGraph) {
-      candidates.push(
-       clampBox(x - boxW / 2, y + r + padY + boxH + 4),
-       clampBox(x - boxW / 2, y - r - boxH * 2 - padY - 4)
-      );
+     // 智能方位摆位：星盘脉络树中，学科枢纽顺着自身所属扇区径向外领口排布（内环中心星核留白通透、每枚名牌紧贴自身圆环绝不串位），外围叶脉顺着径向外侧扇出
+     const posBelow = clampBox(x - boxW / 2, y + r + padY);
+     const posAbove = clampBox(x - boxW / 2, y - r - boxH - padY);
+     const posRight = clampBox(x + r + padX, y - boxH / 2);
+     const posLeft = clampBox(x - r - boxW - padX, y - boxH / 2);
+     let candidates;
+     if (isRadialTree && isSubjFoldedHub) {
+      const rdx = x - originSx;
+      const rdy = y - originSy;
+      const rLen = Math.hypot(rdx, rdy) || 1;
+      const ux = rdx / rLen;
+      const uy = rdy / rLen;
+      const tx = -uy;
+      const ty = ux;
+      const anchorAt = (dirX, dirY, extraDist = 0) => {
+       const nLen = Math.hypot(dirX, dirY) || 1;
+       const nx = dirX / nLen;
+       const ny = dirY / nLen;
+       const radReach = r + (isNarrowCv ? 4 : 6) + extraDist + Math.abs(nx) * (boxW * 0.5) + Math.abs(ny) * (boxH * 0.5);
+       return clampBox(x + nx * radReach - boxW * 0.5, y + ny * radReach - boxH * 0.5);
+      };
+      candidates = [
+       anchorAt(ux, uy, 1),
+       anchorAt(ux + tx * 0.52, uy + ty * 0.52, 2),
+       anchorAt(ux - tx * 0.52, uy - ty * 0.52, 2),
+       anchorAt(tx, ty, 2),
+       anchorAt(-tx, -ty, 2),
+       anchorAt(ux, uy, boxH + 6),
+      ];
+      if (!isNarrowCv && rLen > 88) {
+       candidates.push(anchorAt(-ux, -uy, 2));
+      }
+     } else if (isRadialTree && !isSubjFoldedHub) {
+      const rdx = x - originSx;
+      const rdy = y - originSy;
+      if (Math.abs(rdx) >= Math.abs(rdy) * 0.72) {
+       candidates = rdx >= 0 ? [posRight, posBelow, posAbove, posLeft] : [posLeft, posBelow, posAbove, posRight];
+      } else {
+       candidates = rdy >= 0 ? [posBelow, posRight, posLeft, posAbove] : [posAbove, posRight, posLeft, posBelow];
+      }
+     } else {
+      candidates = [posBelow, posAbove, posRight, posLeft];
+      if (isSubjFoldedHub || isSmallGraph) {
+       candidates.push(
+        clampBox(x - boxW / 2, y + r + padY + boxH + 4),
+        clampBox(x - boxW / 2, y - r - boxH * 2 - padY - 4)
+       );
+      }
      }
 
      let chosen = null;
@@ -3586,7 +4510,14 @@ export class GraphController {
            const mVal = Number(n.mastery || 0);
            const isDangerNode = Boolean(n.has_debt || n.attribution_source === 'wrong_debt' || n.zone === 'danger' || (n.status === 'review' && mVal < 0.45));
            const shapeCls = isDangerNode ? 'danger' : (n.status || 'new');
-           const shape = n.is_tag_branch ? '◇' : n.status === 'mastered' ? '○' : n.status === 'learning' || n.status === 'review' ? '□' : '△';
+           const shape = n.is_tag_branch
+            ? ICONS.shapeReview
+            : n.status === 'mastered'
+            ? ICONS.shapeMastered
+            : n.status === 'learning' || n.status === 'review'
+            ? ICONS.shapeLearning
+            : ICONS.shapeNew;
+           const leafStemSvg = `<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" aria-hidden="true"><path d="M4 2.2v6.2a2 2 0 0 0 2 2h4.6"/></svg>`;
            const stagStyle = rank < maxStag ? `style="--gt-i:${rank}"` : '';
            const childNotes = bucket.notesByConcept.get(n.id) || [];
            return `<div class="kw-gtree-item ${isSel ? 'is-active' : ''}" role="button" tabindex="0" data-gt-node="${esc(n.id)}">
@@ -3601,7 +4532,8 @@ export class GraphController {
            </div>${childNotes
             .map(
              (nt) => `<div class="kw-gtree-item kw-gtree-leaf ${this.selected?.id === nt.id ? 'is-active' : ''}" role="button" tabindex="0" data-gt-node="${esc(nt.id)}" data-gt-open-note="${esc(nt.note_path || '')}">
-              <span class="kw-gtree-leaf-mark" aria-hidden="true">└</span>
+              <span class="kw-gtree-leaf-mark" aria-hidden="true">${leafStemSvg}</span>
+              <span class="kw-gtree-shape is-learning" aria-hidden="true">${ICONS.navNotes}</span>
               <span class="kw-gtree-name" data-no-i18n="1">${esc(nt.name)}</span>
               <span class="chip accent" style="font-size:10px;padding:1px 5px">笔记</span>
               <button type="button" class="kw-gtree-more" data-gt-more="${esc(nt.id)}" title="节点操作菜单" aria-label="节点操作菜单">${ICONS.more}</button>
@@ -3614,7 +4546,7 @@ export class GraphController {
           .map(
            (nt) => `<div class="kw-gtree-item ${this.selected?.id === nt.id ? 'is-active' : ''}" role="button" tabindex="0" data-gt-node="${esc(nt.id)}" data-gt-open-note="${esc(nt.note_path || '')}">
             <span class="kw-gtree-num kw-num">·</span>
-            <span class="kw-gtree-shape is-learning" aria-hidden="true">□</span>
+            <span class="kw-gtree-shape is-learning" aria-hidden="true">${ICONS.navNotes}</span>
             <span class="kw-gtree-name" data-no-i18n="1">${esc(nt.name)}</span>
             <span class="chip" style="font-size:10px;padding:1px 5px">笔记</span>
             <button type="button" class="kw-gtree-more" data-gt-more="${esc(nt.id)}" title="节点操作菜单" aria-label="节点操作菜单">${ICONS.more}</button>
@@ -3625,7 +4557,7 @@ export class GraphController {
           .map(
            (u) => `<div class="kw-gtree-item kw-gtree-ghost ${this.selected?.id === u.id ? 'is-active' : ''}" role="button" tabindex="0" data-gt-node="${esc(u.id)}">
             <span class="kw-gtree-num kw-num">+</span>
-            <span class="kw-gtree-shape" aria-hidden="true">○</span>
+            <span class="kw-gtree-shape" aria-hidden="true">${ICONS.shapeMastered}</span>
             <span class="kw-gtree-name" data-no-i18n="1">${esc(u.name)}</span>
             <span class="chip" style="font-size:10px;padding:1px 5px">待创建</span>
             <button type="button" class="kw-gtree-more" data-gt-more="${esc(u.id)}" title="节点操作菜单" aria-label="节点操作菜单">${ICONS.more}</button>
@@ -5251,7 +6183,7 @@ export class GraphController {
    if (pointers.size === 2 && pinchDist0 > 0) {
     const pts = Array.from(pointers.values());
     const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
-    const nk = Math.max(0.28, Math.min(3.2, pinchK0 * (d / pinchDist0)));
+    const nk = Math.max(this._minZoom(), Math.min(3.2, pinchK0 * (d / pinchDist0)));
     this._markInteracting();
     this._glideCameraTo(this.cam.x, this.cam.y, nk, { immediate: true });
     return;
@@ -5306,13 +6238,21 @@ export class GraphController {
     }
    } else if (e.pointerType !== 'touch') {
     this._pointerScreen = { x: sx, y: sy, inside: true };
-    const nextHover = hitNode(sx, sy);
-    const hoverChanged = nextHover !== this.hover;
-    this.hover = nextHover;
-    cv.style.cursor = this.hover ? 'pointer' : 'grab';
-    const motion = Number(document.documentElement.dataset.motion ?? 2);
-    if (hoverChanged || (this.gridMode === 'dots' && motion >= 3)) {
-     this.requestRender();
+    this._pendingHoverPos = [sx, sy];
+    if (!this._hoverRaf) {
+     this._hoverRaf = requestAnimationFrame(() => {
+      this._hoverRaf = 0;
+      const pos = this._pendingHoverPos;
+      if (!pos || !cv.isConnected) return;
+      const nextHover = hitNode(pos[0], pos[1]);
+      const hoverChanged = nextHover !== this.hover;
+      this.hover = nextHover;
+      cv.style.cursor = this.hover ? 'pointer' : 'grab';
+      const motion = Number(document.documentElement.dataset.motion ?? 2);
+      if (hoverChanged || (this.gridMode === 'dots' && motion >= 3 && this.nodes.length <= 260)) {
+       this.requestRender();
+      }
+     });
     }
    }
   });
@@ -5394,7 +6334,7 @@ export class GraphController {
     const [sx, sy] = getCanvasPos(e);
     const [wxBefore, wyBefore] = toWorld(sx, sy);
     const factor = Math.exp(-e.deltaY * 0.0014);
-    const nk = Math.max(0.28, Math.min(3.2, this.cam.k * factor));
+    const nk = Math.max(this._minZoom(), Math.min(3.2, this.cam.k * factor));
     const nx = wxBefore - (sx - cv.clientWidth / 2) / nk;
     const ny = wyBefore - (sy - cv.clientHeight / 2) / nk;
     this._glideCameraTo(nx, ny, nk, { immediate: true });
@@ -5406,7 +6346,7 @@ export class GraphController {
    this._glideCameraTo(this.camTarget.x || this.cam.x, this.camTarget.y || this.cam.y, Math.min(3.2, this.cam.k * 1.28));
   });
   this.root.querySelector('#btnGraphZoomOut')?.addEventListener('click', () => {
-   this._glideCameraTo(this.camTarget.x || this.cam.x, this.camTarget.y || this.cam.y, Math.max(0.28, this.cam.k / 1.28));
+   this._glideCameraTo(this.camTarget.x || this.cam.x, this.camTarget.y || this.cam.y, Math.max(this._minZoom(), this.cam.k / 1.28));
   });
   this.root.querySelector('#btnGraphZoomFit')?.addEventListener('click', () => this.fitCamera());
   const dispPanel = this.root.querySelector('#graphDisplayPanel');
@@ -5499,7 +6439,7 @@ export class GraphController {
    const b = this.root.querySelector('#btnGraphMobListToggle');
    if (b) {
     b.classList.toggle('on', this.viewMode === 'list');
-    b.innerHTML = this.viewMode === 'list' ? ICONS.navGraph : ICONS.sidebarToggle;
+    b.innerHTML = this.viewMode === 'list' ? ICONS.navGraph : ICONS.listTree;
    }
   });
   this.root.querySelector('#gPerspectiveSegMob')?.addEventListener('click', (e) => {

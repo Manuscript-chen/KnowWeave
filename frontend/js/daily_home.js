@@ -1386,15 +1386,15 @@ export class DailyHomeController {
     ((this.offline && !hasDirectLlm) || forcePreviewBanner) && !hideOfflineBanner
      ? `<div class="kw-banner-float ${this._bannerShownOnce ? 'is-open' : ''}" id="dailyBannerWrap" role="status" aria-live="polite">
         <div class="kw-slim-banner info" id="dailyOfflineBanner">
-         <span class="kw-slim-dot"></span>
+         <span class="kw-slim-ico" aria-hidden="true">${ICONS.link || ICONS.info}</span>
          <span class="kw-slim-txt" id="dailyOfflineStatusTxt">${
           isMob
            ? esc(tx('未连电脑 · 可配直连模型', 'Offline · Direct model ready', 'PC未接続・モデル設定可'))
            : esc(tx('本机服务未响应，可配直连模型或检查连接', 'Local server offline — connect direct model or check link', 'ローカル未接続・直結モデル設定可'))
          }</span>
          <div class="kw-slim-acts">
-          <button type="button" class="btn sm primary" id="btnOfflineDirectModel">${esc(tx('配模型', 'Models', 'モデル'))}</button>
-          ${isMob ? `<button type="button" class="btn sm" id="btnOfflineQuickDiscover">${esc(tx('连电脑', 'Pair PC', 'PC連携'))}</button>` : `<button type="button" class="btn sm" id="btnOfflineCfg">${esc(tx('连手机', 'Sync', '同期'))}</button>`}
+          <button type="button" class="kw-slim-link" id="btnOfflineDirectModel">${esc(tx('配模型', 'Models', 'モデル'))}</button>
+          ${isMob ? `<button type="button" class="kw-slim-link is-muted" id="btnOfflineQuickDiscover">${esc(tx('连电脑', 'Pair PC', 'PC連携'))}</button>` : `<button type="button" class="kw-slim-link is-muted" id="btnOfflineCfg">${esc(tx('连手机', 'Sync', '同期'))}</button>`}
           <button type="button" class="kw-slim-close" id="btnDismissOfflineBanner" title="${esc(tx('收起提示', 'Dismiss', '閉じる'))}" aria-label="${esc(tx('关闭提示', 'Dismiss notice', '閉じる'))}">×</button>
          </div>
         </div>
@@ -2818,9 +2818,7 @@ export class DailyHomeController {
   if (ringArc && !this._ringAnimated) {
    this._ringAnimated = true;
    const targetOffset = ringArc.dataset.targetOffset;
-   const reduced =
-    Number(document.documentElement.dataset.motion ?? 2) === 0 ||
-    window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+   const reduced = this._isReducedMotionPreferred();
    if (reduced) {
     ringArc.style.transition = 'none';
     ringArc.setAttribute('stroke-dashoffset', targetOffset);
@@ -3250,38 +3248,56 @@ export class DailyHomeController {
    heroCard.addEventListener('pointerleave', onHeroLeave);
    astroStage.addEventListener('click', onAstroClick);
 
-   if (!reduced) {
-    const tickAstro = (now) => {
-     if (!astroStage.isConnected) {
-      this._astroRaf = 0;
-      return;
-     }
-     const dt = Math.min(0.08, Math.max(0.001, (now - lastTs) * 0.001));
-     lastTs = now;
+   let astroMo = null;
+   const isAstroVisible = () => {
+    if (!astroStage.isConnected || document.hidden || this._isReducedMotionPreferred()) return false;
+    const chatViewActive = Boolean(document.getElementById('view-chat')?.classList.contains('active'));
+    return chatViewActive && this.chat?.homeMode === 'daily';
+   };
+   const tickAstro = (now) => {
+    this._astroRaf = 0;
+    if (!astroStage.isConnected) return;
+    if (!isAstroVisible()) return;
+    const dt = Math.min(0.08, Math.max(0.001, (now - lastTs) * 0.001));
+    lastTs = now;
 
-     const chatViewActive = Boolean(document.getElementById('view-chat')?.classList.contains('active'));
-     if (!document.hidden && chatViewActive && this.chat?.homeMode === 'daily' && !this._isReducedMotionPreferred()) {
-      boostVel *= Math.pow(0.22, dt); // 平滑阻尼衰减
-      if (Math.abs(boostVel) < 0.15) boostVel = 0;
+    boostVel *= Math.pow(0.22, dt); // 平滑阻尼衰减
+    if (Math.abs(boostVel) < 0.15) boostVel = 0;
 
-      aDial = (aDial + (4.2 + boostVel * 0.35) * dt) % 360;
-      aEclip = (aEclip - (6.8 + boostVel * 0.6) * dt) % 360;
-      aAlid = (aAlid + (11.2 + boostVel) * dt) % 360;
+    aDial = (aDial + (4.2 + boostVel * 0.35) * dt) % 360;
+    aEclip = (aEclip - (6.8 + boostVel * 0.6) * dt) % 360;
+    aAlid = (aAlid + (11.2 + boostVel) * dt) % 360;
 
-      curPx += (targetPx - curPx) * Math.min(1, dt * 9);
-      curPy += (targetPy - curPy) * Math.min(1, dt * 9);
-      const starScale = 1 + 0.07 * Math.sin(now * 0.0016);
+    curPx += (targetPx - curPx) * Math.min(1, dt * 9);
+    curPy += (targetPy - curPy) * Math.min(1, dt * 9);
+    const starScale = 1 + 0.07 * Math.sin(now * 0.0016);
 
-      dialG?.setAttribute('transform', `rotate(${aDial.toFixed(2)} 100 96)`);
-      eclipG?.setAttribute('transform', `rotate(${aEclip.toFixed(2)} 100 96)`);
-      alidG?.setAttribute('transform', `rotate(${aAlid.toFixed(2)} 100 96)`);
-      orbG?.setAttribute('transform', `translate(${curPx.toFixed(2)} ${curPy.toFixed(2)})`);
-      starG?.setAttribute('transform', `translate(100 96) scale(${starScale.toFixed(3)}) translate(-100 -96)`);
-      astroStage.dataset.astroDeg = aDial.toFixed(2);
-     }
-     this._astroRaf = requestAnimationFrame(tickAstro);
-    };
+    dialG?.setAttribute('transform', `rotate(${aDial.toFixed(2)} 100 96)`);
+    eclipG?.setAttribute('transform', `rotate(${aEclip.toFixed(2)} 100 96)`);
+    alidG?.setAttribute('transform', `rotate(${aAlid.toFixed(2)} 100 96)`);
+    orbG?.setAttribute('transform', `translate(${curPx.toFixed(2)} ${curPy.toFixed(2)})`);
+    starG?.setAttribute('transform', `translate(100 96) scale(${starScale.toFixed(3)}) translate(-100 -96)`);
+    astroStage.dataset.astroDeg = aDial.toFixed(2);
     this._astroRaf = requestAnimationFrame(tickAstro);
+   };
+   const wakeAstro = () => {
+    if (!astroStage.isConnected) return;
+    if (!this._astroRaf && isAstroVisible()) {
+     lastTs = performance.now();
+     this._astroRaf = requestAnimationFrame(tickAstro);
+    }
+   };
+   if (!reduced) {
+    document.addEventListener('visibilitychange', wakeAstro);
+    if (typeof MutationObserver === 'function') {
+     astroMo = new MutationObserver(wakeAstro);
+     const chatView = document.getElementById('view-chat');
+     const dailyLayer = document.getElementById('homeDailyLayer');
+     if (chatView) astroMo.observe(chatView, { attributes: true, attributeFilter: ['class'] });
+     if (dailyLayer) astroMo.observe(dailyLayer, { attributes: true, attributeFilter: ['class'] });
+     astroMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ui-motion', 'data-safe-mode'] });
+    }
+    wakeAstro();
    }
 
    this._stopAstroRaf = () => {
@@ -3289,6 +3305,8 @@ export class DailyHomeController {
      cancelAnimationFrame(this._astroRaf);
      this._astroRaf = 0;
     }
+    astroMo?.disconnect?.();
+    document.removeEventListener('visibilitychange', wakeAstro);
     heroCard.removeEventListener('pointermove', onHeroMove);
     heroCard.removeEventListener('pointerleave', onHeroLeave);
     astroStage.removeEventListener('click', onAstroClick);
@@ -4576,8 +4594,8 @@ export class DailyHomeController {
  }
 
  _isReducedMotionPreferred() {
-  // 仅响应操作系统级「减少动态效果」无障碍偏好；用户将页面背景纹路设为静置（motion=0）时，
-  // 仍保留今日推荐主卡星盘与跨学科双域谐振波两处独立动态视觉。
+  const ds = document.documentElement?.dataset;
+  if (ds?.safeMode === '1' || ds?.uiMotion === '0' || ds?.animExpressive === '0') return true;
   return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
  }
 
@@ -4636,60 +4654,81 @@ export class DailyHomeController {
    return d;
   };
 
+  const shouldRun = () => svg.isConnected && !document.hidden && isActiveFn() && !this._isReducedMotionPreferred();
   const tick = (now) => {
+   rafId = 0;
    if (!svg.isConnected) return;
+   if (!shouldRun()) return;
    const dt = Math.min(0.08, Math.max(0.001, (now - last) * 0.001));
    last = now;
 
-   if (!document.hidden && isActiveFn() && !this._isReducedMotionPreferred()) {
-    const targetBoost = hovered ? 1 : 0;
-    boost += (targetBoost - boost) * Math.min(1, dt * 6);
-    const speedMul = 1 + boost * 0.65;
+   const targetBoost = hovered ? 1 : 0;
+   boost += (targetBoost - boost) * Math.min(1, dt * 6);
+   const speedMul = 1 + boost * 0.65;
 
-    phase += dt * 2.15 * speedMul;
-    travel = (travel + dt * 0.34 * speedMul) % 1;
-    rot = (rot + dt * 16 * speedMul) % 360;
+   phase += dt * 2.15 * speedMul;
+   travel = (travel + dt * 0.34 * speedMul) % 1;
+   rot = (rot + dt * 16 * speedMul) % 360;
 
-    const amp = 19.5 + boost * 4.5;
-    waveA?.setAttribute('d', buildPath(phase, 1, amp));
-    waveB?.setAttribute('d', buildPath(phase + 0.55, -1, amp * 0.94));
+   const amp = 19.5 + boost * 4.5;
+   waveA?.setAttribute('d', buildPath(phase, 1, amp));
+   waveB?.setAttribute('d', buildPath(phase + 0.55, -1, amp * 0.94));
 
-    fieldA?.setAttribute('transform', `rotate(${rot.toFixed(2)} 68 52)`);
-    fieldB?.setAttribute('transform', `rotate(${(-rot * 0.88).toFixed(2)} 272 52)`);
+   fieldA?.setAttribute('transform', `rotate(${rot.toFixed(2)} 68 52)`);
+   fieldB?.setAttribute('transform', `rotate(${(-rot * 0.88).toFixed(2)} 272 52)`);
 
-    const uAB = travel;
-    const xAB = (x0 + span * uAB).toFixed(1);
-    const yAB = evalWaveY(uAB, phase, 1, amp).toFixed(1);
-    photonAB?.setAttribute('cx', xAB);
-    photonAB?.setAttribute('cy', yAB);
-    photonABHalo?.setAttribute('cx', xAB);
-    photonABHalo?.setAttribute('cy', yAB);
+   const uAB = travel;
+   const xAB = (x0 + span * uAB).toFixed(1);
+   const yAB = evalWaveY(uAB, phase, 1, amp).toFixed(1);
+   photonAB?.setAttribute('cx', xAB);
+   photonAB?.setAttribute('cy', yAB);
+   photonABHalo?.setAttribute('cx', xAB);
+   photonABHalo?.setAttribute('cy', yAB);
 
-    const uBA = 1 - travel;
-    const xBA = (x0 + span * uBA).toFixed(1);
-    const yBA = evalWaveY(uBA, phase + 0.55, -1, amp * 0.94).toFixed(1);
-    photonBA?.setAttribute('cx', xBA);
-    photonBA?.setAttribute('cy', yBA);
-    photonBAHalo?.setAttribute('cx', xBA);
-    photonBAHalo?.setAttribute('cy', yBA);
+   const uBA = 1 - travel;
+   const xBA = (x0 + span * uBA).toFixed(1);
+   const yBA = evalWaveY(uBA, phase + 0.55, -1, amp * 0.94).toFixed(1);
+   photonBA?.setAttribute('cx', xBA);
+   photonBA?.setAttribute('cy', yBA);
+   photonBAHalo?.setAttribute('cx', xBA);
+   photonBAHalo?.setAttribute('cy', yBA);
 
-    const meetDist = Math.abs(travel - 0.5);
-    const pulse = Math.max(0, 1 - meetDist * 4.2);
-    const prismRot = Math.sin(phase * 0.5) * (8 + boost * 6);
-    const prismScale = 1 + pulse * 0.15;
-    prism?.setAttribute('transform', `translate(170 52) rotate(${prismRot.toFixed(1)}) scale(${prismScale.toFixed(3)}) translate(-170 -52)`);
-    if (pulseRing) {
-     const rRing = 12.2 + (1 - meetDist * 2) * 9.5;
-     pulseRing.setAttribute('r', Math.max(12, Math.min(22, rRing)).toFixed(1));
-     pulseRing.setAttribute('opacity', (0.14 + pulse * 0.38).toFixed(2));
-    }
-    stageEl.dataset.insPhase = phase.toFixed(3);
+   const meetDist = Math.abs(travel - 0.5);
+   const pulse = Math.max(0, 1 - meetDist * 4.2);
+   const prismRot = Math.sin(phase * 0.5) * (8 + boost * 6);
+   const prismScale = 1 + pulse * 0.15;
+   prism?.setAttribute('transform', `translate(170 52) rotate(${prismRot.toFixed(1)}) scale(${prismScale.toFixed(3)}) translate(-170 -52)`);
+   if (pulseRing) {
+    const rRing = 12.2 + (1 - meetDist * 2) * 9.5;
+    pulseRing.setAttribute('r', Math.max(12, Math.min(22, rRing)).toFixed(1));
+    pulseRing.setAttribute('opacity', (0.14 + pulse * 0.38).toFixed(2));
    }
+   stageEl.dataset.insPhase = phase.toFixed(3);
    rafId = requestAnimationFrame(tick);
   };
-  rafId = requestAnimationFrame(tick);
+  const wake = () => {
+   if (!svg.isConnected) return;
+   if (!rafId && shouldRun()) {
+    last = performance.now();
+    rafId = requestAnimationFrame(tick);
+   }
+  };
+  document.addEventListener('visibilitychange', wake);
+  let insMo = null;
+  if (typeof MutationObserver === 'function') {
+   insMo = new MutationObserver(wake);
+   const chatView = document.getElementById('view-chat');
+   const dailyLayer = document.getElementById('homeDailyLayer');
+   if (chatView) insMo.observe(chatView, { attributes: true, attributeFilter: ['class'] });
+   if (dailyLayer) insMo.observe(dailyLayer, { attributes: true, attributeFilter: ['class'] });
+   insMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ui-motion', 'data-safe-mode'] });
+  }
+  wake();
   return () => {
-   cancelAnimationFrame(rafId);
+   if (rafId) cancelAnimationFrame(rafId);
+   rafId = 0;
+   insMo?.disconnect?.();
+   document.removeEventListener('visibilitychange', wake);
    stageEl.removeEventListener('pointerenter', onEnter);
    stageEl.removeEventListener('pointerleave', onLeave);
   };

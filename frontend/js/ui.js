@@ -11,7 +11,7 @@ export const UI_SKINS = [
   label: '书卷',
   badge: '默认 · 暖纸',
   short: '书卷',
-  colors: ['#F6F2E9', '#E2DACB', '#231D17'],
+  colors: ['#F5F0E6', '#E1D9C8', '#201B15'],
   sub: '暖棉纸底色、出版级双细线与温润阅读纸感',
  },
  {
@@ -20,7 +20,7 @@ export const UI_SKINS = [
   label: '纸墨',
   badge: '浅纸细线',
   short: '纸墨',
-  colors: ['#F9F9F6', '#E5E5DF', '#151519'],
+  colors: ['#F6F6F1', '#E4E4DC', '#15161A'],
   sub: '浅纸深墨与 1px 尺规细线，明暗两档自然反演',
  },
  {
@@ -29,7 +29,7 @@ export const UI_SKINS = [
   label: '素白',
   badge: '中性冷白',
   short: '素白',
-  colors: ['#FAFAFA', '#E2E8F0', '#0F172A'],
+  colors: ['#F7F8FA', '#E2E8F0', '#0F172A'],
   sub: '中性冷白无染底色、无多余装饰、次级控件无框幽灵态',
  },
 ];
@@ -56,7 +56,7 @@ export const COLOR_MOOD_PRESETS = [
   sub: '暖纸 · 默认',
   sub_en: 'Warm paper · Default',
   sub_ja: '暖紙・標準',
-  swatches: ['#F6F2E9', '#EDE7DA', '#9A521E'],
+  swatches: ['#F5F0E6', '#ECE5D7', '#9A521E'],
  },
  {
   id: 'classic_indigo_light',
@@ -69,7 +69,7 @@ export const COLOR_MOOD_PRESETS = [
   sub: '浅纸 · 清朗',
   sub_en: 'Ivory · Crisp',
   sub_ja: '薄紙・清澄',
-  swatches: ['#F9F9F6', '#E5E5DF', '#3B52A4'],
+  swatches: ['#F6F6F1', '#EFEFE8', '#3B52A4'],
  },
  {
   id: 'pure_emerald_light',
@@ -82,7 +82,7 @@ export const COLOR_MOOD_PRESETS = [
   sub: '冷白 · 宁静',
   sub_en: 'Clean · Calm',
   sub_ja: '素白・静謐',
-  swatches: ['#FAFAFA', '#E9EDF2', '#1F6E54'],
+  swatches: ['#F7F8FA', '#F0F2F6', '#1F6E54'],
  },
  {
   id: 'atelier_amber_dark',
@@ -95,7 +95,7 @@ export const COLOR_MOOD_PRESETS = [
   sub: '暖夜 · 护眼',
   sub_en: 'Warm dark',
   sub_ja: '暖暗・快適',
-  swatches: ['#15120F', '#28221C', '#DFA05B'],
+  swatches: ['#15120F', '#29231D', '#DFA05B'],
  },
  {
   id: 'classic_indigo_dark',
@@ -108,7 +108,7 @@ export const COLOR_MOOD_PRESETS = [
   sub: '深墨 · 专注',
   sub_en: 'Cool dark',
   sub_ja: '深暗・集中',
-  swatches: ['#12141B', '#212633', '#8BA1F2'],
+  swatches: ['#12151C', '#232937', '#8BA1F2'],
  },
  {
   id: 'pure_emerald_dark',
@@ -287,6 +287,15 @@ export function symToIconHTML(sym) {
   '⊞': ICONS.pluginVault,
   '⊢': ICONS.strict,
   '+': ICONS.plus,
+  '★': ICONS.pinFilled,
+  '☆': ICONS.pin,
+  '↑': ICONS.arrowUp,
+  '↓': ICONS.down,
+  '✎': ICONS.edit,
+  '↳': ICONS.subSession,
+  '↺': ICONS.refresh,
+  '☰': ICONS.listTree,
+  '≡': ICONS.listTree,
  };
  return map[raw] || ICONS.sparkles;
 }
@@ -377,20 +386,22 @@ export function toast(msg, sym = 'check', durationMs = 2800, opts = {}) {
  }
  const rawSym = String(sym ?? 'check').trim();
  const isErrToast = rawSym === '✕' || rawSym === '×' || rawSym === 'err';
+ const isWarnToast = rawSym === '△' || rawSym === '!' || rawSym === '⚠' || rawSym === 'warn';
+ const icoColor = isErrToast ? 'var(--err)' : isWarnToast ? 'var(--warn)' : 'var(--ok)';
  const icoHTML =
   rawSym === 'check' || rawSym === '✓' || rawSym === 'ok'
-   ? '<span class="toast-dot is-ok" aria-hidden="true"></span>'
+   ? '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>'
    : isErrToast
-     ? '<span class="toast-dot is-err" aria-hidden="true"></span>'
-     : rawSym === '△' || rawSym === '!' || rawSym === '⚠' || rawSym === 'warn'
-       ? '<span class="toast-dot is-warn" aria-hidden="true"></span>'
-       : symToIconHTML(rawSym) || '<span class="toast-dot" aria-hidden="true"></span>';
+     ? '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/></svg>'
+     : isWarnToast
+       ? '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 5.2v3.4"/><circle cx="8" cy="11.1" r="0.6" fill="currentColor" stroke="none"/></svg>'
+       : symToIconHTML(rawSym) || '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.6"/><circle cx="8" cy="4.9" r="0.6" fill="currentColor" stroke="none"/></svg>';
  const act = opts && opts.action && opts.action.label && typeof opts.action.onClick === 'function' ? opts.action : null;
  const el = document.createElement('div');
  el.className = 'toast-item';
  el.dataset.toastKind = isErrToast ? 'error' : 'info';
  el.setAttribute('role', 'status');
- el.innerHTML = `<span class="toast-ico" style="display:inline-grid;place-items:center;color:var(--accent);flex:none">${icoHTML}</span><span class="toast-msg">${esc(translateUiString(msg))}</span>${act ? `<button type="button" class="toast-action-btn">${esc(translateUiString(act.label))}</button>` : ''}`;
+ el.innerHTML = `<span class="toast-ico" style="display:inline-grid;place-items:center;color:${icoColor};flex:none">${icoHTML}</span><span class="toast-msg">${esc(translateUiString(msg))}</span>${act ? `<button type="button" class="toast-action-btn">${esc(translateUiString(act.label))}</button>` : ''}`;
  root.appendChild(el);
 
  // 提示浮在内容上方，不挤开布局；悬停暂停倒计时但设最大寿命上限，防止永久挂死；横滑或上滑超过 40px 即关闭
@@ -759,39 +770,70 @@ export function initGlobalEdgeFades() {
  };
 
  let scanRaf = 0;
+ let fullFadeScan = true;
+ const pendingFadeRoots = new Set();
+ const attachSubtree = (root) => {
+  if (!(root instanceof Element) || !root.isConnected) return;
+  if (root.matches('[data-edge-fade]')) attachFadeEl(root);
+  if (root.matches('.messages-scroll')) attachMsgEl(root);
+  root.querySelectorAll('[data-edge-fade]').forEach(attachFadeEl);
+  root.querySelectorAll('.messages-scroll').forEach(attachMsgEl);
+ };
  const runScan = () => {
   scanRaf = 0;
-  for (const el of liveFade) {
-   if (!el.isConnected) {
-    ro?.unobserve(el);
-    liveFade.delete(el);
-   } else {
-    updateFadeEl(el);
+  const doFull = fullFadeScan;
+  fullFadeScan = false;
+  if (doFull) {
+   pendingFadeRoots.clear();
+   for (const el of liveFade) {
+    if (!el.isConnected) {
+     ro?.unobserve(el);
+     liveFade.delete(el);
+    } else {
+     updateFadeEl(el);
+    }
    }
-  }
-  for (const el of liveMsg) {
-   if (!el.isConnected) {
-    ro?.unobserve(el);
-    liveMsg.delete(el);
-   } else {
-    updateMsgEl(el);
+   for (const el of liveMsg) {
+    if (!el.isConnected) {
+     ro?.unobserve(el);
+     liveMsg.delete(el);
+    } else {
+     updateMsgEl(el);
+    }
    }
+   document.querySelectorAll('[data-edge-fade]').forEach(attachFadeEl);
+   document.querySelectorAll('.messages-scroll').forEach(attachMsgEl);
+   return;
   }
-  document.querySelectorAll('[data-edge-fade]').forEach(attachFadeEl);
-  document.querySelectorAll('.messages-scroll').forEach(attachMsgEl);
+  const roots = Array.from(pendingFadeRoots);
+  pendingFadeRoots.clear();
+  for (const r of roots) attachSubtree(r);
  };
 
- const scheduleScan = () => {
+ const scheduleScan = (full = false) => {
+  if (full) fullFadeScan = true;
   if (scanRaf) return;
   scanRaf = requestAnimationFrame(runScan);
  };
 
  if (typeof MutationObserver === 'function' && document.body) {
-  const mo = new MutationObserver(scheduleScan);
+  const mo = new MutationObserver((records) => {
+   let added = false;
+   for (const rec of records) {
+    if (!rec.addedNodes || !rec.addedNodes.length) continue;
+    for (const n of rec.addedNodes) {
+     if (n.nodeType === 1) {
+      pendingFadeRoots.add(n);
+      added = true;
+     }
+    }
+   }
+   if (added) scheduleScan(false);
+  });
   mo.observe(document.body, { childList: true, subtree: true });
  }
- window.addEventListener('resize', scheduleScan, { passive: true });
- scheduleScan();
+ window.addEventListener('resize', () => scheduleScan(true), { passive: true });
+ scheduleScan(true);
 }
 
 /* ==================== 自定义浮动选择菜单（零原生 OS 下拉框） ==================== */
@@ -997,7 +1039,10 @@ export function openPopover(
 
  const actEl = pop.querySelector('.pop-item.active');
  if (actEl && listEl) {
-  actEl.scrollIntoView({ block: 'nearest' });
+  const eTop = actEl.offsetTop;
+  const eBot = eTop + actEl.offsetHeight;
+  if (eTop < listEl.scrollTop) listEl.scrollTop = eTop;
+  else if (eBot > listEl.scrollTop + listEl.clientHeight) listEl.scrollTop = eBot - listEl.clientHeight;
  }
 
  activePop = { el: pop, btn: anchorBtn, backdrop };
@@ -1276,17 +1321,7 @@ export function animatePanelToggle(el, willOpen) {
 export function initSmoothDetails() {
  if (typeof document === 'undefined' || window.__kwSmoothDetailsBound) return;
  window.__kwSmoothDetailsBound = true;
- document.addEventListener('click', (ev) => {
-  const sum = ev.target instanceof Element ? ev.target.closest('details > summary') : null;
-  if (!sum) return;
-  if (ev.target instanceof Element && ev.target.closest('button, a, input, select, label')) return;
-  const details = sum.parentElement;
-  if (!(details instanceof HTMLDetailsElement)) return;
-  if (details.dataset.noSmoothDetails === '1' || isReducedMotion() || typeof details.animate !== 'function') return;
-
-  ev.preventDefault();
-  const liveH = Math.max(24, Math.round(details.getBoundingClientRect().height || details.offsetHeight || 24));
-  const wasClosing = details.classList.contains('is-anim-closing');
+ const resetDetailsFold = (details) => {
   const prevFold = details._kwFoldAnim;
   details._kwFoldAnim = null;
   if (prevFold) {
@@ -1301,6 +1336,31 @@ export function initSmoothDetails() {
   details.style.overflow = '';
   details.style.height = '';
   details.classList.remove('is-anim-closing', 'is-anim-opening');
+ };
+ document.addEventListener(
+  'toggle',
+  (ev) => {
+   const d = ev.target;
+   if (d instanceof HTMLDetailsElement && d.open && !d.classList.contains('is-anim-opening')) {
+    if (d._kwFoldAnim || (Array.isArray(d._kwContentAnims) && d._kwContentAnims.length)) {
+     resetDetailsFold(d);
+    }
+   }
+  },
+  true
+ );
+ document.addEventListener('click', (ev) => {
+  const sum = ev.target instanceof Element ? ev.target.closest('details > summary') : null;
+  if (!sum) return;
+  if (ev.target instanceof Element && ev.target.closest('button, a, input, select, label')) return;
+  const details = sum.parentElement;
+  if (!(details instanceof HTMLDetailsElement)) return;
+  if (details.dataset.noSmoothDetails === '1' || isReducedMotion() || typeof details.animate !== 'function') return;
+
+  ev.preventDefault();
+  const liveH = Math.max(24, Math.round(details.getBoundingClientRect().height || details.offsetHeight || 24));
+  const wasClosing = details.classList.contains('is-anim-closing');
+  resetDetailsFold(details);
 
   const cs = getComputedStyle(details);
   const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
@@ -1316,7 +1376,7 @@ export function initSmoothDetails() {
    const startH = Math.min(liveH, endH);
    const anim = details.animate(
     [{ height: `${startH}px` }, { height: `${endH}px` }],
-    { duration: scaledMs(240), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+    { duration: scaledMs(200), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
    );
    details._kwFoldAnim = anim;
    details._kwContentAnims = contentEls
@@ -1324,10 +1384,10 @@ export function initSmoothDetails() {
     .map((el) =>
      el.animate(
       [
-       { opacity: 0, transform: 'scaleY(0.94) translateY(-6px)', transformOrigin: 'top center' },
+       { opacity: 0, transform: 'scaleY(0.96) translateY(-4px)', transformOrigin: 'top center' },
        { opacity: 1, transform: 'scaleY(1) translateY(0)', transformOrigin: 'top center' },
       ],
-      { duration: scaledMs(220), easing: 'cubic-bezier(0.22, 1.04, 0.36, 1)' }
+      { duration: scaledMs(185), easing: 'cubic-bezier(0.22, 1.04, 0.36, 1)' }
      )
     );
    const finishOpen = () => {
@@ -1351,14 +1411,14 @@ export function initSmoothDetails() {
      el.animate(
       [
        { opacity: 1, transform: 'translateY(0)' },
-       { opacity: 0, transform: 'translateY(-4px)' },
+       { opacity: 0, transform: 'translateY(-3px)' },
       ],
-      { duration: scaledMs(150), easing: 'ease-out', fill: 'forwards' }
+      { duration: scaledMs(155), easing: 'ease-out' }
      )
     );
    const anim = details.animate(
     [{ height: `${startH}px` }, { height: `${endH}px` }],
-    { duration: scaledMs(200), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+    { duration: scaledMs(170), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
    );
    details._kwFoldAnim = anim;
    const finishClose = (commitClose) => {
@@ -1617,11 +1677,11 @@ function _onUnifiedOverlayKeyDown(e) {
    if (e.shiftKey) {
     if (active === first || active === entry.element || !entry.element.contains(active)) {
      e.preventDefault();
-     last.focus();
+     last.focus({ preventScroll: true });
     }
    } else if (active === last || !entry.element.contains(active)) {
     e.preventDefault();
-    first.focus();
+    first.focus({ preventScroll: true });
    }
    return;
   }
@@ -1934,17 +1994,34 @@ export function mountEpicycleSpinner(canvas) {
  const trail = [];
  const terms = [[7.5, 1], [3.6, -3], [1.8, 5]];
 
- const step = (now) => {
-  if (!canvas.isConnected) return;
-  const reduced =
-   document.documentElement.dataset.uiMotion === '0' ||
-   Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+ let rafId = 0;
+ let colorAt = 0;
+ let ink = '#888';
+ let acc = '#9A521E';
+ const refreshColors = (now) => {
+  if (now - colorAt < 600) return;
+  colorAt = now;
   const cs = getComputedStyle(document.documentElement);
-  const ink = cs.getPropertyValue('--ink-3').trim() || '#888';
-  const acc = cs.getPropertyValue('--accent').trim() || '#9A521E';
+  ink = cs.getPropertyValue('--ink-3').trim() || '#888';
+  acc = cs.getPropertyValue('--accent').trim() || '#9A521E';
+ };
+ const cleanup = () => {
+  if (rafId) cancelAnimationFrame(rafId);
+  rafId = 0;
+  io?.disconnect?.();
+  document.removeEventListener('visibilitychange', wake);
+ };
+ const step = (now) => {
+  rafId = 0;
+  if (!canvas.isConnected) {
+   cleanup();
+   return;
+  }
+  if (document.hidden || canvas.offsetParent === null) return;
+  refreshColors(now || performance.now());
+  const reduced = isReducedMotion();
   ctx.clearRect(0, 0, 32, 32);
   if (reduced) {
-   const ang = ((now || 0) * 0.0044) % (Math.PI * 2);
    ctx.beginPath();
    ctx.arc(16, 16, 9, 0, Math.PI * 2);
    ctx.strokeStyle = ink;
@@ -1952,14 +2029,13 @@ export function mountEpicycleSpinner(canvas) {
    ctx.lineWidth = 1.3;
    ctx.stroke();
    ctx.beginPath();
-   ctx.arc(16, 16, 9, ang - Math.PI / 2, ang + Math.PI * 0.45);
+   ctx.arc(16, 16, 9, -Math.PI / 2, Math.PI * 0.45);
    ctx.strokeStyle = acc;
    ctx.globalAlpha = 0.95;
    ctx.lineWidth = 1.7;
    ctx.lineCap = 'round';
    ctx.stroke();
    ctx.globalAlpha = 1;
-   requestAnimationFrame(step);
    return;
   }
   const t = now * 0.0038;
@@ -1987,9 +2063,21 @@ export function mountEpicycleSpinner(canvas) {
    ctx.stroke();
   }
   ctx.globalAlpha = 1;
-  requestAnimationFrame(step);
+  rafId = requestAnimationFrame(step);
  };
- requestAnimationFrame(step);
+ const wake = () => {
+  if (!canvas.isConnected) {
+   cleanup();
+   return;
+  }
+  if (!rafId && !document.hidden) rafId = requestAnimationFrame(step);
+ };
+ const io = typeof IntersectionObserver === 'function' ? new IntersectionObserver((entries) => {
+  if (entries.some((e) => e.isIntersecting)) wake();
+ }) : null;
+ io?.observe(canvas);
+ document.addEventListener('visibilitychange', wake);
+ wake();
 }
 
 /* ==================== 首页主视觉：五重对称傅里叶本轮 ==================== */
@@ -2020,20 +2108,34 @@ export function mountHeroEpicycle(canvas) {
  const full = [];
  for (let i = 0; i <= 420; i++) full.push(P((i / 420) * Math.PI * 2));
  const t0 = performance.now();
+ let rafId = 0;
+ let colorAt = 0;
+ let ink = '#151519';
+ let acc = '#9A521E';
+ const refreshColors = (now) => {
+  if (now - colorAt < 600) return;
+  colorAt = now;
+  const cs = getComputedStyle(document.documentElement);
+  ink = cs.getPropertyValue('--ink').trim() || '#151519';
+  acc = cs.getPropertyValue('--accent').trim() || '#9A521E';
+ };
+ const cleanup = () => {
+  if (rafId) cancelAnimationFrame(rafId);
+  rafId = 0;
+  io?.disconnect?.();
+  document.removeEventListener('visibilitychange', wake);
+ };
 
  const drawFrame = (now) => {
-  if (!canvas.isConnected) return;
-  const reduced =
-   document.documentElement.dataset.uiMotion === '0' ||
-   Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
-  if (canvas.offsetParent === null) {
-   if (!reduced) requestAnimationFrame(drawFrame);
+  rafId = 0;
+  if (!canvas.isConnected) {
+   cleanup();
    return;
   }
+  const reduced = isReducedMotion();
+  if (document.hidden || canvas.offsetParent === null) return;
 
-  const cs = getComputedStyle(document.documentElement);
-  const ink = cs.getPropertyValue('--ink').trim() || '#151519';
-  const acc = cs.getPropertyValue('--accent').trim() || '#9A521E';
+  refreshColors(now || performance.now());
   ctx.clearRect(0, 0, w, h);
 
   const T = reduced ? 0.8 : ((now - t0) * 0.00042) % (Math.PI * 2);
@@ -2087,9 +2189,21 @@ export function mountHeroEpicycle(canvas) {
   ctx.fillStyle = acc;
   ctx.fill();
 
-  if (!reduced) requestAnimationFrame(drawFrame);
+  if (!reduced) rafId = requestAnimationFrame(drawFrame);
  };
- requestAnimationFrame(drawFrame);
+ const wake = () => {
+  if (!canvas.isConnected) {
+   cleanup();
+   return;
+  }
+  if (!rafId && !document.hidden) rafId = requestAnimationFrame(drawFrame);
+ };
+ const io = typeof IntersectionObserver === 'function' ? new IntersectionObserver((entries) => {
+  if (entries.some((e) => e.isIntersecting)) wake();
+ }) : null;
+ io?.observe(canvas);
+ document.addEventListener('visibilitychange', wake);
+ wake();
 }
 
 /* ==================== 手机端 / 设备互联配置弹窗（零 IP 明文回显，保护本地网络隐私） ==================== */
@@ -2097,60 +2211,66 @@ export function openServerConfigModal(onConnected) {
  const hasBound = Boolean(getApiBase());
  const isMob = isNativeMobileShell() || (typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860);
  openModal({
-  title: isMob ? '连接电脑或配手机模型' : '连接手机与本机服务',
-  width: 480,
+  title: isMob ? '设备连接与直连模型' : '连接手机与本机服务',
+  width: 440,
+  backdropClass: 'is-mob-dialog-backdrop',
+  boxClass: 'is-mob-dialog',
   bodyHTML: `
-   <div style="display:grid;gap:12px">
-    <div class="tiny" style="line-height:1.65">
+   <div style="display:grid;gap:11px">
+    <div class="tiny" style="line-height:1.6;color:var(--ink-2)">
      ${
       isMob
-       ? '手机自己配好大模型就能直接聊，不用开电脑；想把电脑上的笔记和题库同步到手机，或者借电脑编译跑代码，连同一个 Wi-Fi 点下面就能配对电脑。'
-       : '这台电脑自带本地笔记库、知识脉络与代码编译环境。想和你的手机双向同步笔记与题库，点下方<b>去配对手机设备</b>生成二维码或配对码即可；也可以在这里查看本机服务与大模型配置。'
+       ? '手机配好模型即可独立对话；同一 Wi-Fi 下可配对电脑双向同步笔记与题库。'
+       : '电脑自带本地笔记库与代码环境；点击「去配对手机设备」即可生成二维码双向同步。'
      }
     </div>
-    <div style="display:grid;gap:8px">
+    <div style="display:grid;gap:7px">
      ${
       isMob
        ? `<button type="button" class="btn primary" id="btnScanQrSrvModal" style="width:100%;justify-content:center">扫电脑二维码配对</button>`
        : ''
      }
-     <button type="button" class="btn ${isMob ? '' : 'primary'}" id="btnAutoDiscoverSrv" style="width:100%;justify-content:center">${isMob ? '查找同一 Wi-Fi 下的电脑并配对' : '检测本机局域网配对通道'}</button>
-     <button type="button" class="btn" id="btnGotoMobileModels" style="width:100%;justify-content:center">${isMob ? '在手机上直连大模型（不用连电脑）' : '配置这台电脑的大模型密钥'}</button>
+     <div style="display:grid;grid-template-columns:1fr 1fr;gap:7px">
+      <button type="button" class="btn ${isMob ? '' : 'primary'}" id="btnAutoDiscoverSrv" style="width:100%;justify-content:center">${isMob ? '同一 Wi-Fi 找电脑' : '检测局域网通道'}</button>
+      <button type="button" class="btn" id="btnGotoMobileModels" style="width:100%;justify-content:center">${isMob ? '配手机直连模型' : '配置模型密钥'}</button>
+     </div>
     </div>
     <div>
-     <div class="tiny" style="margin-bottom:5px">${isMob ? '或者直接粘贴电脑上的配对码（选填）' : '自定义远程服务地址（本机正常使用留空即可）'}</div>
+     <div class="tiny" style="margin-bottom:4px;color:var(--ink-3)">${isMob ? '手动粘贴配对码（选填）' : '自定义远程服务地址（留空使用本机）'}</div>
      <input class="input mono" id="srvBaseInp" value="" placeholder="${
       isMob
        ? hasBound
-         ? '已经连过电脑，贴新配对码可以换一台'
+         ? '已连电脑，粘贴新配对码可切换设备'
          : '粘贴电脑上的 KWPAIR 配对码'
        : hasBound
-         ? '当前已指定自定义地址（清空保存即可恢复本机默认服务）'
-         : '默认直连这台电脑的本地后台，无需填写'
+         ? '清空保存即可恢复本机默认服务'
+         : '默认直连本机后台，无需填写'
      }">
     </div>
     ${
      hasBound
-      ? `<div><button type="button" class="btn sm ghost danger" id="btnUnbindLanSrv">${isMob ? '断开电脑，只用手机自己' : '清除自定义地址，切回本机默认服务'}</button></div>`
+      ? `<div><button type="button" class="btn sm ghost danger" id="btnUnbindLanSrv">${isMob ? '断开电脑，仅用手机独立模式' : '清除自定义地址，恢复本机默认'}</button></div>`
       : ''
     }
-    <div class="card" style="padding:10px 12px" id="srvHealthBox">
+    <div style="padding:8px 10px;border-radius:9px;background:var(--bg-subtle);border:1px solid var(--line)" id="srvHealthBox">
      <span class="tiny">${
       isMob
        ? hasBound
-         ? '现在：已连上电脑'
-         : '现在：手机独立使用'
+         ? '当前状态：已连接电脑'
+         : '当前状态：手机独立模式'
        : hasBound
          ? '当前状态：使用自定义服务地址'
-         : '当前状态：这台电脑本地服务运行中'
+         : '当前状态：本机服务运行中'
      }</span>
     </div>
    </div>
   `,
   footHTML: `
-   <button type="button" class="btn ghost" id="btnOpenSyncTab">${isMob ? '去连接电脑同步' : '去配对手机设备'}</button>
-   <button type="button" class="btn" id="btnTestSrv">${isMob ? '测一下连接' : '检测本机服务'}</button>
-   <button type="button" class="btn primary" id="btnSaveSrv">${isMob ? '保存连接' : '保存设置'}</button>
+   <button type="button" class="btn ghost" id="btnOpenSyncTab">${isMob ? '同步面板' : '去配对手机设备'}</button>
+   <div style="display:inline-flex;gap:6px;margin-left:auto">
+    <button type="button" class="btn" id="btnTestSrv">${isMob ? '测试连接' : '检测服务'}</button>
+    <button type="button" class="btn primary" id="btnSaveSrv">${isMob ? '保存' : '保存设置'}</button>
+   </div>
   `,
   onMount: (mRoot, close) => {
    const inp = mRoot.querySelector('#srvBaseInp');
@@ -2195,6 +2315,26 @@ export function openServerConfigModal(onConnected) {
    mRoot.querySelector('#btnAutoDiscoverSrv')?.addEventListener('click', async (ev) => {
     const btn = ev.currentTarget;
     btn.disabled = true;
+    if (isNativeMobileShell()) {
+     try {
+      const { autoDiscoverAndSyncLan } = await import('./sync_manager.js?v=84');
+      const res = await autoDiscoverAndSyncLan({
+       onProgress: (msg) => {
+        box.innerHTML = `<span class="tiny">${esc(msg)}</span>`;
+       },
+      });
+      setApiBase('');
+      box.innerHTML = `<span style="color:var(--ok)">已连上电脑 ${esc(res?.serverName || '知络电脑')} 并完成同步</span>`;
+      toast(`连上电脑 ${res?.serverName || ''} 了`, '✓');
+      close();
+      onConnected?.();
+     } catch (err) {
+      box.innerHTML = `<span style="color:var(--err)">${esc(err?.message || '没找到电脑。看看手机和电脑是不是连着同一个 Wi-Fi，或者先在手机上直连大模型。')}</span>`;
+     } finally {
+      btn.disabled = false;
+     }
+     return;
+    }
     const hit = await discoverLanBackend({
      onProgress: (msg) => {
       box.innerHTML = `<span class="tiny">${esc(msg)}</span>`;
@@ -2241,7 +2381,32 @@ export function openServerConfigModal(onConnected) {
    };
    mRoot.querySelector('#btnTestSrv').onclick = runTest;
    mRoot.querySelector('#btnSaveSrv').onclick = async () => {
+    const rawCode = (inp.value || '').trim();
+    if (isNativeMobileShell() && /^KWPAIR-/i.test(rawCode)) {
+     try {
+      const { connectAndSyncLan } = await import('./sync_manager.js?v=84');
+      box.innerHTML = `<span class="tiny">正在通过配对码连接电脑并同步…</span>`;
+      const res = await connectAndSyncLan(rawCode);
+      setApiBase('');
+      const c = res?.counts || {};
+      toast(`已连好电脑！同步 ${c.notes ?? 0} 篇笔记 · ${c.kb_docs ?? 0} 份资料`, '✓', 3600);
+      close();
+      onConnected?.();
+     } catch (e) {
+      box.innerHTML = `<span style="color:var(--err)">${esc(e?.message || '配对连接失败')}</span>`;
+     }
+     return;
+    }
     const target = resolveInputTarget();
+    if (isNativeMobileShell() && target) {
+     const { res } = await runTest();
+     if (!res.ok) return;
+     setApiBase('');
+     toast('电脑局域网通道可达；请用上方扫码或配对码完成受信任同步', '✓', 3600);
+     close();
+     onConnected?.();
+     return;
+    }
     try {
      setApiBase(target);
     } catch (e) {
@@ -2492,15 +2657,15 @@ const _UTAB_PREV_RECTS = new Map();
 
 export function animateTabStageSwap(stageEl, dir = 0) {
  if (!stageEl || isReducedMotion() || typeof stageEl.animate !== 'function') return;
- const dx = dir === 0 ? 0 : Math.sign(dir) * 18;
- const dy = dir === 0 ? 8 : 0;
+ const dx = dir === 0 ? 0 : Math.sign(dir) * 16;
+ const dy = dir === 0 ? 6 : 0;
  try { stageEl._kwTabSwapAnim?.cancel?.(); } catch {}
  const anim = stageEl.animate(
   [
    { opacity: 0, transform: `translate3d(${dx}px, ${dy}px, 0)` },
    { opacity: 1, transform: 'translate3d(0, 0, 0)' },
   ],
-  { duration: scaledMs(220), easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }
+  { duration: scaledMs(200), easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }
  );
  stageEl._kwTabSwapAnim = anim;
  anim.onfinish = () => {
@@ -2524,19 +2689,25 @@ export function attachFluidUnderlineTabs(tabBarEl, { itemSelector = 'button', ac
 
  let hydrated = false;
  let lastBarW = 0;
+ let wasHidden = true;
 
  const readActiveRect = () => {
+  const barW = tabBarEl.offsetWidth || 0;
+  if (!barW) return null;
   const active = tabBarEl.querySelector(`${itemSelector}.${activeClass}`) || tabBarEl.querySelector(itemSelector);
   if (!active || !active.offsetWidth) return null;
-  return { left: active.offsetLeft, width: active.offsetWidth };
+  return { left: active.offsetLeft, width: active.offsetWidth, barW };
  };
 
  const applyRect = (r, animate = true) => {
   if (!r) {
    bar.style.opacity = '0';
+   wasHidden = true;
    return;
   }
-  if (!animate || isReducedMotion()) {
+  const shouldAnimate = animate && !wasHidden && !isReducedMotion();
+  wasHidden = false;
+  if (!shouldAnimate) {
    bar.style.transition = 'none';
    bar.style.opacity = '1';
    bar.style.width = `${r.width}px`;
@@ -2555,6 +2726,7 @@ export function attachFluidUnderlineTabs(tabBarEl, { itemSelector = 'button', ac
   const cur = readActiveRect();
   if (!cur) {
    bar.style.opacity = '0';
+   wasHidden = true;
    return;
   }
   applyRect(cur, animate);
@@ -2571,7 +2743,8 @@ export function attachFluidUnderlineTabs(tabBarEl, { itemSelector = 'button', ac
    return;
   }
   const prev = key ? _UTAB_PREV_RECTS.get(key) : null;
-  if (prev && !isReducedMotion() && (Math.abs(prev.left - cur.left) > 1 || Math.abs(prev.width - cur.width) > 1)) {
+  const sameWidth = Boolean(prev && prev.barW && Math.abs(prev.barW - cur.barW) <= 2);
+  if (prev && sameWidth && !isReducedMotion() && (Math.abs(prev.left - cur.left) > 1 || Math.abs(prev.width - cur.width) > 1)) {
    applyRect(prev, false);
    requestAnimationFrame(() => {
     hydrated = true;
@@ -2621,19 +2794,25 @@ export function attachFluidSegSlider(segEl, { itemSelector = 'button', activeCla
 
  let hydrated = false;
  let lastSegW = 0;
+ let wasHidden = true;
 
  const readActiveRect = () => {
+  const segW = segEl.offsetWidth || 0;
+  if (!segW) return null;
   const active = segEl.querySelector(`${itemSelector}.${activeClass}`) || segEl.querySelector(itemSelector);
   if (!active || !active.offsetWidth) return null;
-  return { left: active.offsetLeft, top: active.offsetTop, width: active.offsetWidth, height: active.offsetHeight };
+  return { left: active.offsetLeft, top: active.offsetTop, width: active.offsetWidth, height: active.offsetHeight, segW };
  };
 
  const applyRect = (r, animate = true) => {
   if (!r) {
    glide.style.opacity = '0';
+   wasHidden = true;
    return;
   }
-  if (!animate || isReducedMotion()) {
+  const shouldAnimate = animate && !wasHidden && !isReducedMotion();
+  wasHidden = false;
+  if (!shouldAnimate) {
    glide.style.transition = 'none';
    glide.style.opacity = '1';
    glide.style.width = `${r.width}px`;
@@ -2654,6 +2833,7 @@ export function attachFluidSegSlider(segEl, { itemSelector = 'button', activeCla
   const cur = readActiveRect();
   if (!cur) {
    glide.style.opacity = '0';
+   wasHidden = true;
    return;
   }
   applyRect(cur, animate);
@@ -2669,7 +2849,8 @@ export function attachFluidSegSlider(segEl, { itemSelector = 'button', activeCla
    return;
   }
   const prev = key ? _SEG_PREV_RECTS.get(key) : null;
-  if (prev && !isReducedMotion() && (Math.abs(prev.left - cur.left) > 1 || Math.abs(prev.width - cur.width) > 1)) {
+  const sameWidth = Boolean(prev && prev.segW && Math.abs(prev.segW - cur.segW) <= 2);
+  if (prev && sameWidth && !isReducedMotion() && (Math.abs(prev.left - cur.left) > 1 || Math.abs(prev.width - cur.width) > 1)) {
    applyRect(prev, false);
    requestAnimationFrame(() => {
     hydrated = true;
@@ -2773,12 +2954,26 @@ if (typeof document !== 'undefined') {
  document.addEventListener('change', _onRangeEvent, true);
 
  let _rangeSyncRaf = 0;
+ const _pendingSyncRoots = new Set();
+ const _syncSubtree = (root) => {
+  if (!(root instanceof Element) || !root.isConnected) return;
+  if (root.tagName === 'INPUT' && root.type === 'range') syncRangeTrack(root);
+  if (root.matches('.seg:not([data-kw-fluid-seg="1"]):not(.kw-no-glide)') && root.querySelectorAll(':scope > button').length >= 2) {
+   attachFluidSegSlider(root);
+  }
+  if (root.matches('.kw-tri-seg:not([data-kw-fluid-seg="1"]):not(.kw-no-glide)') && root.querySelectorAll(':scope > button.kw-tri-stop').length >= 2) {
+   attachFluidSegSlider(root, { itemSelector: 'button.kw-tri-stop', activeClass: 'on' });
+  }
+  syncAllRangeTracks(root);
+  syncAllFluidSegs(root);
+ };
  const _scheduleRangeSync = () => {
   if (_rangeSyncRaf) return;
   _rangeSyncRaf = requestAnimationFrame(() => {
    _rangeSyncRaf = 0;
-   syncAllRangeTracks(document);
-   syncAllFluidSegs(document);
+   const roots = Array.from(_pendingSyncRoots);
+   _pendingSyncRoots.clear();
+   for (const r of roots) _syncSubtree(r);
   });
  };
  if (typeof MutationObserver !== 'undefined') {
@@ -2787,12 +2982,17 @@ if (typeof document !== 'undefined') {
    syncAllRangeTracks(document);
    syncAllFluidSegs(document);
    const mo = new MutationObserver((records) => {
+    let added = false;
     for (const rec of records) {
-     if (rec.addedNodes && rec.addedNodes.length) {
-      _scheduleRangeSync();
-      break;
+     if (!rec.addedNodes || !rec.addedNodes.length) continue;
+     for (const n of rec.addedNodes) {
+      if (n.nodeType === 1) {
+       _pendingSyncRoots.add(n);
+       added = true;
+      }
      }
     }
+    if (added) _scheduleRangeSync();
    });
    mo.observe(document.body, { childList: true, subtree: true });
   };

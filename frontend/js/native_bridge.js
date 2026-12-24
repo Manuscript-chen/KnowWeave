@@ -6,6 +6,36 @@ if (typeof window !== 'undefined') {
     const cb = _nativeCallbacks.get(reqId);
     if (cb) cb(kind, payload);
   };
+  window.__kwOnNativeStreamBatch = (batch) => {
+    if (!Array.isArray(batch)) return;
+    for (let i = 0; i < batch.length; i++) {
+      const item = batch[i];
+      if (!Array.isArray(item) || item.length < 2) continue;
+      const cb = _nativeCallbacks.get(item[0]);
+      if (cb) cb(item[1], item[2] ?? '');
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        try {
+          window.KnowWeaveNative?.drainPendingStreamEvents?.();
+        } catch {}
+      }
+    });
+  }
+}
+
+export function setNativeBackgroundWork(active, label = '') {
+  try {
+    window.KnowWeaveNative?.setBackgroundTaskActive?.(Boolean(active), String(label || ''));
+  } catch {}
+}
+
+export function drainNativeStreamEvents() {
+  try {
+    window.KnowWeaveNative?.drainPendingStreamEvents?.();
+  } catch {}
 }
 
 export function nativeStorageSet(key, strVal) {

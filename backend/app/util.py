@@ -165,7 +165,14 @@ def rrf(rankings: list[list[str]], k: int = 60) -> list[tuple[str, float]]:
 
 
 # ---------------------------------------------------------------- thinking cleanup & JSON from LLM
-_THINK_TAG_RE = re.compile(r"<think(?:ing)?>[\s\S]*?(?:</think(?:ing)?>|$)", re.IGNORECASE)
+_THINK_TAG_RE = re.compile(
+    r"<(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>[\s\S]*?(?:</(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>|$)",
+    re.IGNORECASE,
+)
+_ORPHAN_CLOSE_THINK_RE = re.compile(
+    r"</(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>",
+    re.IGNORECASE,
+)
 _THINK_QUOTE_RE = re.compile(
     r"(?:^|\n)>\s*(?:\*\*\[?深度思考\]?\*\*|\[深度思考\])[ \t]*\n(?:>.*(?:\n|$)|[ \t]*\n(?=>))*",
     re.MULTILINE,
@@ -173,15 +180,17 @@ _THINK_QUOTE_RE = re.compile(
 
 
 def strip_thinking(text: str | None) -> str:
-    """彻底剥离模型输出中的 <think>...</think> / <thinking>...</thinking> 内部草稿，确保报告、摘要、标题与 JSON 干净无污染。"""
+    """彻底剥离模型输出中的 <think>/<thinking>/<thought>/<reasoning> 与孤立闭合标签前缀，确保正文、报告、摘要与 JSON 干净无污染。"""
     if not text:
         return ""
     cleaned = _THINK_TAG_RE.sub("", str(text))
     cleaned = _THINK_QUOTE_RE.sub("\n", cleaned)
-    # 若仅残留未闭合的 </think> 标签前缀，一并清理
-    if "</think>" in cleaned.lower():
-        idx = cleaned.lower().rfind("</think>")
-        cleaned = cleaned[idx + 8 :]
+    # 若仅残留未闭合的 </think> / </thinking> / </thought> / </reasoning> 标签前缀，一并清理
+    last_close = None
+    for m in _ORPHAN_CLOSE_THINK_RE.finditer(cleaned):
+        last_close = m
+    if last_close is not None:
+        cleaned = cleaned[last_close.end() :]
     return cleaned.strip()
 
 

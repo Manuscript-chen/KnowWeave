@@ -53,13 +53,17 @@ SKILL_DISCOVERY_HINTS: dict[str, str] = {
     "quiz_check": "出变式题、按笔记出题或核对错题时用；纯初学概念未要出题勿调",
     "summary_outline": "列本轮逻辑链薄弱点、总结沉淀或写笔记提纲时用；日常单问勿调",
     "math": "多步公式推导、定理证明或需验算时用；非数学闲聊/极简口算勿调",
-    "visual": "画图、分步白板、装置/电路/空间原理剖面、时间轴、函数图或复述对照图时主动调用；纯闲聊勿调",
+    "visual": "画图、分步白板、装置与电路及空间原理剖面、时间轴、函数图或复述对照图时主动调用；纯闲聊勿调",
     "code": "写、改、排错源码或跑代码仿真验证时用；纯概念文字笔记整理勿调",
     "exam": "明确要求按考研或竞赛真题与阅卷考点剖析时用；兴趣通识或低学段入门勿调",
     "research": "严格对照参考库、教材或笔记标 [n] 溯源，或核查笔记冲突时用；纯闲聊勿调",
+    "vault_curator": "体检、整理笔记库、修复断链、自动补双链、清理噪点标签与空目录或重复副本并同步知识网时主动调用；普通学习答疑勿调",
 }
 
 COLD_TOOL_CATALOG: dict[str, str] = {
+    "audit_vault": "只读体检本地笔记库：扫描目录树、可自动纠偏断链、高频未链接概念、噪点标签、缺学科笔记、空/套娃目录、重复副本与知识网健康度",
+    "curate_vault": "原子批量治理笔记库：一键修断链、自动补双链、清噪点标签、补学科、枢纽入图、删空目录、拆套娃目录、重复副本移回收站、散乱笔记归位并同步知识网",
+    "manage_vault_folders": "管理笔记库多级文件夹：查看目录树(list)、建目录(create)、改名/迁移目录并更新双链(rename)、批量移动笔记(move_notes)、删空目录(delete_empty)",
     "create_note": "在笔记库中新建一篇 Markdown 笔记",
     "update_note": "更新/覆盖指定路径的 Markdown 笔记",
     "append_note": "在指定笔记末尾追加内容",
@@ -441,6 +445,7 @@ _SKILL_CATALOG_EN: dict[str, tuple[str, str]] = {
     "code": ("Code Walkthrough & Sandbox", "Use when writing, debugging, or simulating code via verify_code_snippet; avoid on pure prose note edits."),
     "exam": ("Exam Preparation", "Use when explicitly asked for exam patterns, scoring rubrics, and pitfalls; avoid on casual or early-grade intuition."),
     "research": ("Multi-Source Grounded Reading", "Use for strict textbook/note citations [n] and resolving note-vs-textbook conflicts; avoid on open brainstorming."),
+    "vault_curator": ("Vault Audit, Auto-Linking & Folder Organization", "Use when auditing notes, fixing broken wikilinks, adding auto-links, cleaning noise tags/empty or wrapper folders/duplicates, organizing directories, or syncing the knowledge graph."),
     "plugin:euler-math-lab:0": ("Euler Symbolic Math", "Use for Taylor series expansion, symbolic calculus, and rigorous LaTeX formatting."),
     "plugin:feynman-mirror:0": ("Feynman Inversion Probe", "Use to probe understanding from intuition, counterexamples, and boundary degradation."),
     "plugin:strict-axiom-guard:0": ("Axiom-Level Grounding", "Use for strict premise-by-premise source verification."),
@@ -455,6 +460,7 @@ _SKILL_CATALOG_JA: dict[str, tuple[str, str]] = {
     "code": ("コード解説と実行検証", "実装・デバッグ・シミュレーションで verify_code_snippet を実行して解説する時に使用。"),
     "exam": ("試験対策スタイル", "過去問傾向・頻出論点・減点ポイントを明示要求された時に使用。"),
     "research": ("複数資料精読と出典調停", "参考ライブラリやノートの [n] 出典明示・矛盾確認が必要な時に使用。"),
+    "vault_curator": ("ノート庫診断・自動リンク・フォルダ整理", "リンク切れ修正、自動双方向リンク補完、ノイズタグ・空/重複フォルダ整理、知識グラフ同期を行う時に使用。"),
     "plugin:euler-math-lab:0": ("オイラー記号数学", "テイラー展開・記号微積分・LaTeX 整形が必要な時に使用。"),
     "plugin:feynman-mirror:0": ("ファインマン反転質問", "直感・反例・境界条件の3視点から理解を検証する時に使用。"),
     "plugin:strict-axiom-guard:0": ("公理レベル出典検証", "厳格な前提確認と出典検証が必要な時に使用。"),
@@ -671,9 +677,9 @@ def _spec_verify_code(strict: bool = False) -> ToolSpec:
 
 def _spec_search_visual_example(strict: bool = False) -> ToolSpec:
     desc = (
-        "直接检索并本机缓存权威科普事例实图（优先 Wikimedia Commons 与中英文 Wikipedia，必要时自动国内直连兜底），"
-        "返回安全路径 /api/media/visual-cache/<id> 与出处供输出三行 ```figure 实图卡。"
-        "讲解电路拓扑、硬件芯片结构、生物解剖、地理地貌、物理实验装置或经典算法示意图时主动直接调用。"
+        "仅在讲解真实实物结构（电路拓扑、硬件芯片、生物解剖、地理地貌、物理实验装置或用户明确要求配实图）时调用，"
+        "检索并本机缓存权威科普事例实图，返回安全路径 /api/media/visual-cache/<id> 供输出 ```figure 卡。"
+        "纯 SQL、代码语法、算法文字问答、数学推导或常规概念对比严禁调用本工具。"
     )
     props = {
         "query": {"type": "string", "description": "要配图的中文或英文核心概念与实物名称"},
@@ -686,7 +692,7 @@ def _spec_search_visual_example(strict: bool = False) -> ToolSpec:
 
 def _spec_discover_extra_tools(strict: bool = False, extra_names: list[str] | None = None) -> ToolSpec:
     cold_names = list(dict.fromkeys([*COLD_TOOL_CATALOG.keys(), *(extra_names or [])]))
-    desc = "按需查询或代理调用扩展工具（笔记读写、知识网、联网、工作区、停车场与子会话）；仅传 tool_name 查 Schema，附带 arguments 可直接代理执行且不改动工具列表。"
+    desc = "按需查询或代理调用扩展工具（笔记库体检整理/目录治理、笔记读写、知识网、联网、工作区、停车场与子会话）；仅传 tool_name 查 Schema，附带 arguments 可直接代理执行且不改动工具列表。"
     props = {
         "tool_name": {"type": "string", "enum": cold_names},
         "arguments": {"type": "object", "additionalProperties": True},

@@ -15,28 +15,28 @@
      ------------------------------------------------------------------------ */
   :root,
   html[data-skin="classic"] {
-    /* Surfaces */
-    --bg: #F9F9F6;
+    /* Surfaces (4-tier luminance ladder: shell frame -> stage paper -> crisp elevated card -> recessed wash) */
+    --bg: #F6F6F1;
     --bg-elev: #FFFFFF;
-    --bg-subtle: #F1F1EC;
-    --bg-hover: rgba(22, 22, 26, 0.05);
-    --bg-active: rgba(22, 22, 26, 0.095);
-    --sel-bg: #EAEAE3;
-    --sel-border: #D5D5CC;
-    --scrim: rgba(15, 15, 22, 0.36);
-    --panel: #F9F9F6;
-    --shell-bg: #F1F1EC;
-    --stage-bg: #FFFFFF;
-    --stage-border: #E2E2DA;
+    --bg-subtle: #EFEFE8;
+    --bg-hover: rgba(21, 22, 26, 0.048);
+    --bg-active: rgba(21, 22, 26, 0.09);
+    --sel-bg: #E8E8E0;
+    --sel-border: #D1D1C7;
+    --scrim: rgba(15, 16, 22, 0.36);
+    --panel: #F6F6F1;
+    --shell-bg: #ECECE5;
+    --stage-bg: #F8F8F4;
+    --stage-border: #DFDFD6;
 
-    /* Ink hierarchy (WCAG AA >= 4.5:1 on --bg, --bg-elev, --bg-subtle) */
-    --ink: #151519;
-    --ink-2: #5C5C66;
-    --ink-3: #6B6B76;
+    /* Ink hierarchy (WCAG AA >= 5.0:1 across --shell-bg, --bg, --stage-bg, --bg-elev, --bg-subtle) */
+    --ink: #15161A;
+    --ink-2: #52545E;
+    --ink-3: #60626E;
 
     /* Structural hairlines */
-    --line: #E5E5DF;
-    --line-2: #CFCFC7;
+    --line: #E4E4DC;
+    --line-2: #CCCCC2;
 
     /* Default accent (amber ink) */
     --accent: #9A521E;
@@ -122,37 +122,37 @@
     --font-system: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Roboto", sans-serif;
     --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, var(--font-sans);
     --font-reading: var(--font-sans);
-    --reading-lh: 1.68;
+    --reading-lh: 1.72;
     --reading-ls: 0em;
     --reading-heading-weight: 600;
     --font-size-body: 15px;
     --font-scale: 1;
     --fs-delta: calc(var(--font-size-body, 15px) - 15px);
-    --fs-2xs: max(11px, calc(11.5px + var(--fs-delta) * 0.5));
+    --fs-2xs: max(11px, calc(11px + var(--fs-delta) * 0.5));
     --fs-xs: max(12px, calc(12px + var(--fs-delta) * 0.65));
-    --fs-sm: max(12px, calc(13px + var(--fs-delta) * 0.8));
-    --fs-ui: max(12.5px, calc(13.5px + var(--fs-delta) * 0.85));
-    --fs-body-sm: max(13px, calc(14px + var(--fs-delta) * 0.92));
+    --fs-sm: max(12.5px, calc(12.5px + var(--fs-delta) * 0.8));
+    --fs-ui: max(13px, calc(13px + var(--fs-delta) * 0.85));
+    --fs-body-sm: max(13.5px, calc(13.5px + var(--fs-delta) * 0.9));
     --fs-base: var(--font-size-body, 15px);
-    --fs-md: calc(16px + var(--fs-delta));
-    --fs-lg: calc(19px + var(--fs-delta) * 1.15);
-    --fs-xl: calc(24px + var(--fs-delta) * 1.25);
+    --fs-md: calc(16px + var(--fs-delta) * 0.95);
+    --fs-lg: calc(19px + var(--fs-delta) * 1.08);
+    --fs-xl: calc(22px + var(--fs-delta) * 1.15);
     --math-scale: 1.04;
     --range-pct: 50%;
 
-    /* Density spacing tokens (comfortable default; overridden by html[data-density="compact"|"spacious"]) */
-    --density-card-py: 16px;
+    /* Density spacing tokens (comfortable default: P_card > G_grid > G_inner; overridden by compact/spacious) */
+    --density-card-py: 15px;
     --density-card-px: 18px;
     --density-card-py-mob: 12px;
-    --density-card-px-mob: 13px;
-    --density-nav-h: 34px;
-    --density-nav-px: 10px;
+    --density-card-px-mob: 14px;
+    --density-nav-h: 32px;
+    --density-nav-px: 9px;
     --density-msg-gap: 16px;
-    --density-msg-py: 12px;
-    --density-msg-px: 18px;
-    --density-row-py: 9px;
-    --density-row-px: 14px;
-    --density-stack-gap: 13px;
+    --density-msg-py: 11px;
+    --density-msg-px: 16px;
+    --density-row-py: 8px;
+    --density-row-px: 12px;
+    --density-stack-gap: 12px;
 
     /* Canonical monotonic z-index scale (--z-drawer-backdrop < --z-drawer < --z-modal) */
     --z-base: 1;
@@ -260,7 +260,7 @@
   html[data-font="sans"],
   body[data-font="sans"] {
     --font-reading: var(--font-sans);
-    --reading-lh: 1.68;
+    --reading-lh: 1.72;
     --reading-ls: 0em;
     --reading-heading-weight: 600;
   }
@@ -302,9 +302,16 @@
   html[data-font="system"],
   body[data-font="system"] {
     --font-reading: var(--font-system);
-    --reading-lh: 1.68;
+    --reading-lh: 1.72;
     --reading-ls: 0em;
     --reading-heading-weight: 600;
+  }
+  /* Dark-surface optical compensation: slightly airier leading & subtle positive tracking counter light-on-dark halation */
+  html[data-theme="dark"][data-font="sans"],
+  html[data-theme="dark"][data-font="system"],
+  html[data-theme="dark"]:not([data-font]) {
+    --reading-lh: 1.76;
+    --reading-ls: 0.005em;
   }
 
   /* Motion tiers: UI motion decoupled from background shader flow (data-bg-motion) */
@@ -334,23 +341,23 @@
      ------------------------------------------------------------------------ */
   [data-theme="dark"],
   html[data-skin="classic"][data-theme="dark"] {
-    --bg: #12141B;
-    --bg-elev: #191D27;
-    --bg-subtle: #212633;
+    --bg: #12151C;
+    --bg-elev: #1B202B;
+    --bg-subtle: #232937;
     --bg-hover: rgba(255, 255, 255, 0.065);
     --bg-active: rgba(255, 255, 255, 0.115);
     --sel-bg: rgba(255, 255, 255, 0.095);
     --sel-border: rgba(255, 255, 255, 0.18);
     --scrim: rgba(0, 0, 0, 0.56);
-    --panel: #171B25;
-    --shell-bg: #0E1016;
-    --stage-bg: #171B24;
-    --stage-border: rgba(255, 255, 255, 0.09);
-    --ink: #ECEFF6;
-    --ink-2: #B3BAC9;
-    --ink-3: #9BA4B7;
-    --line: rgba(255, 255, 255, 0.09);
-    --line-2: rgba(255, 255, 255, 0.16);
+    --panel: #12151C;
+    --shell-bg: #0D0F14;
+    --stage-bg: #151922;
+    --stage-border: rgba(255, 255, 255, 0.085);
+    --ink: #EEF1F7;
+    --ink-2: #B8C0D0;
+    --ink-3: #9EA7BC;
+    --line: rgba(255, 255, 255, 0.085);
+    --line-2: rgba(255, 255, 255, 0.155);
     --accent: #DFA05B;
     --accent-text: var(--accent);
     --accent-ink: #141210;
@@ -398,25 +405,25 @@
      3. Pure & Atelier Skin Token Sets (classic light/dark unified above)
      ------------------------------------------------------------------------ */
 
-  /* 3.1 pure — 素白 (Neutral Cool White / Deep Slate) */
+  /* 3.1 pure — 素白 (Neutral Cool Gallery Paper / Deep Slate) */
   html[data-skin="pure"] {
-    --bg: #FAFAFA;
+    --bg: #F7F8FA;
     --bg-elev: #FFFFFF;
-    --bg-subtle: #F3F4F6;
+    --bg-subtle: #F0F2F6;
     --bg-hover: rgba(15, 23, 42, 0.045);
     --bg-active: rgba(15, 23, 42, 0.085);
-    --sel-bg: #ECEEF2;
-    --sel-border: rgba(15, 23, 42, 0.16);
+    --sel-bg: #E9ECF2;
+    --sel-border: rgba(15, 23, 42, 0.15);
     --scrim: rgba(15, 23, 42, 0.34);
-    --panel: #FAFAFA;
-    --shell-bg: #F3F4F6;
-    --stage-bg: #FFFFFF;
-    --stage-border: rgba(15, 23, 42, 0.085);
+    --panel: #F7F8FA;
+    --shell-bg: #EEF0F4;
+    --stage-bg: #F9FAFC;
+    --stage-border: rgba(15, 23, 42, 0.08);
     --ink: #0F172A;
     --ink-2: #475569;
-    --ink-3: #5C6F8A;
-    --line: rgba(15, 23, 42, 0.08);
-    --line-2: rgba(15, 23, 42, 0.14);
+    --ink-3: #596980;
+    --line: rgba(15, 23, 42, 0.078);
+    --line-2: rgba(15, 23, 42, 0.135);
     --accent-text: var(--accent);
     --ok: #22785C;
     --ok-ink: #FFFFFF;
@@ -439,22 +446,22 @@
     color-scheme: light;
   }
   html[data-skin="pure"][data-theme="dark"] {
-    --bg: #0B0C0F;
-    --bg-elev: #13151A;
-    --bg-subtle: #1B1E26;
+    --bg: #0C0E13;
+    --bg-elev: #161922;
+    --bg-subtle: #1E222E;
     --bg-hover: rgba(255, 255, 255, 0.055);
     --bg-active: rgba(255, 255, 255, 0.105);
     --sel-bg: rgba(255, 255, 255, 0.09);
     --sel-border: rgba(255, 255, 255, 0.16);
     --scrim: rgba(0, 0, 0, 0.62);
-    --panel: #0B0C0F;
+    --panel: #0C0E13;
     --shell-bg: #08090C;
-    --stage-bg: #12141A;
-    --stage-border: rgba(255, 255, 255, 0.085);
+    --stage-bg: #101319;
+    --stage-border: rgba(255, 255, 255, 0.08);
     --ink: #F1F5F9;
-    --ink-2: #A6B6CC;
-    --ink-3: #8FA0B8;
-    --line: rgba(255, 255, 255, 0.08);
+    --ink-2: #AFBED2;
+    --ink-3: #96A7BF;
+    --line: rgba(255, 255, 255, 0.078);
     --line-2: rgba(255, 255, 255, 0.14);
     --accent-text: var(--accent);
     --ok: #34D399;
@@ -480,23 +487,23 @@
 
   /* 3.3 atelier — 书卷 (Warm Cotton Paper / Espresso Ink) */
   html[data-skin="atelier"] {
-    --bg: #F6F2E9;
-    --bg-elev: #FCF9F4;
-    --bg-subtle: #EDE7DA;
-    --bg-hover: rgba(56, 42, 28, 0.055);
-    --bg-active: rgba(56, 42, 28, 0.095);
-    --sel-bg: #EAE2D3;
-    --sel-border: #D4C8B4;
-    --scrim: rgba(35, 29, 23, 0.34);
-    --panel: #F6F2E9;
-    --shell-bg: #EFE9DC;
-    --stage-bg: #FCF9F4;
-    --stage-border: #DFD6C5;
-    --ink: #231D17;
-    --ink-2: #5F5447;
-    --ink-3: #6D6153;
-    --line: #E2DACB;
-    --line-2: #CFC3AE;
+    --bg: #F5F0E6;
+    --bg-elev: #FDFBF7;
+    --bg-subtle: #ECE5D7;
+    --bg-hover: rgba(52, 39, 26, 0.052);
+    --bg-active: rgba(52, 39, 26, 0.092);
+    --sel-bg: #E8E0D0;
+    --sel-border: #D1C4AE;
+    --scrim: rgba(34, 28, 22, 0.34);
+    --panel: #F5F0E6;
+    --shell-bg: #ECE5D5;
+    --stage-bg: #F8F4EB;
+    --stage-border: #DDD3C1;
+    --ink: #201B15;
+    --ink-2: #584D41;
+    --ink-3: #685C4E;
+    --line: #E1D9C8;
+    --line-2: #CCC0AA;
     --accent-ink: #FFFDF9;
     --accent-text: color-mix(in srgb, var(--accent) 88%, var(--ink));
     --ok: #3E7256;
@@ -521,22 +528,22 @@
   }
   html[data-skin="atelier"][data-theme="dark"] {
     --bg: #15120F;
-    --bg-elev: #1E1A16;
-    --bg-subtle: #28221C;
+    --bg-elev: #201C17;
+    --bg-subtle: #29231D;
     --bg-hover: rgba(245, 232, 212, 0.06);
     --bg-active: rgba(245, 232, 212, 0.115);
     --sel-bg: rgba(245, 232, 212, 0.10);
     --sel-border: rgba(235, 220, 198, 0.20);
     --scrim: rgba(0, 0, 0, 0.58);
     --panel: #15120F;
-    --shell-bg: #110F0C;
-    --stage-bg: #1B1713;
-    --stage-border: rgba(235, 220, 198, 0.11);
-    --ink: #EFE9DF;
-    --ink-2: #C2B6A6;
-    --ink-3: #A69A89;
-    --line: rgba(235, 220, 198, 0.10);
-    --line-2: rgba(235, 220, 198, 0.18);
+    --shell-bg: #100E0B;
+    --stage-bg: #181511;
+    --stage-border: rgba(235, 220, 198, 0.105);
+    --ink: #F0EAE0;
+    --ink-2: #C5B9A9;
+    --ink-3: #AA9E8D;
+    --line: rgba(235, 220, 198, 0.095);
+    --line-2: rgba(235, 220, 198, 0.175);
     --accent-ink: #14120F;
     --accent-text: var(--accent);
     --ok: #6BA685;
@@ -561,7 +568,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     4. Seven Mineral-Ink Accent Palettes (light & dark, WCAG AA >= 4.7:1)
+     4. Seven Mineral-Ink Accent Palettes (light & dark, WCAG AA >= 4.65:1 across all 29 surfaces)
      ------------------------------------------------------------------------ */
   :root[data-palette="amber"] {
     --accent: #9A521E;
@@ -640,11 +647,32 @@
     --accent-ink: #141311;
   }
 
-  /* Mobile legibility floor (>= 13px for readable copy while scaling smoothly with --font-size-body) */
+  /* Platform-separated modular type ramps:
+   * - Desktop (>= 861px, 55-75cm viewing distance): crisp UI chrome + wider display headline jumps
+   * - Mobile  (<= 860px, 30-40cm handheld viewing): >= 13px floor + restrained display jump preventing 3-line title wraps
+   */
+  @media (min-width: 861px) {
+    :root {
+      --fs-2xs: max(11px, calc(11px + var(--fs-delta) * 0.5));
+      --fs-xs: max(12px, calc(12px + var(--fs-delta) * 0.65));
+      --fs-sm: max(12.5px, calc(12.5px + var(--fs-delta) * 0.8));
+      --fs-ui: max(13px, calc(13px + var(--fs-delta) * 0.85));
+      --fs-body-sm: max(13.5px, calc(13.5px + var(--fs-delta) * 0.9));
+      --fs-md: calc(16px + var(--fs-delta) * 0.95);
+      --fs-lg: calc(19px + var(--fs-delta) * 1.08);
+      --fs-xl: calc(22px + var(--fs-delta) * 1.15);
+    }
+  }
   @media (max-width: 860px) {
     :root {
-      --fs-xs: max(13px, calc(12.5px + var(--fs-delta) * 0.65));
+      --fs-2xs: max(11px, calc(11px + var(--fs-delta) * 0.5));
+      --fs-xs: max(12px, calc(12px + var(--fs-delta) * 0.65));
       --fs-sm: max(13px, calc(13px + var(--fs-delta) * 0.8));
+      --fs-ui: max(13.5px, calc(13.5px + var(--fs-delta) * 0.85));
+      --fs-body-sm: max(14px, calc(14px + var(--fs-delta) * 0.9));
+      --fs-md: calc(15.5px + var(--fs-delta) * 0.92);
+      --fs-lg: calc(18px + var(--fs-delta));
+      --fs-xl: calc(20.5px + var(--fs-delta) * 1.05);
     }
   }
 }

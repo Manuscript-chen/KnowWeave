@@ -258,8 +258,8 @@
 }
 
 /* 关闭档 / 系统「减少动态效果」：按钮就在原位，只做 120ms 透明度 */
-html[data-motion="0"] .spiro-dial-item,
-html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
+html[data-ui-motion="0"] .spiro-dial-item,
+html[data-ui-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
   transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 0px))) scale(1);
   transition: opacity 120ms ease-out, border-color 120ms ease, color 120ms ease, background-color 120ms ease;
 }
@@ -382,8 +382,8 @@ html[data-motion="0"] .spiro-dial-ring.is-open .spiro-dial-item {
     transition-duration: 160ms;
   }
   /* 关闭档 / 减少动态：遮罩与画布只做 120ms 透明度 */
-  html[data-motion="0"] .spiro-dismiss-layer,
-  html[data-motion="0"] .spiro-local-canvas {
+  html[data-ui-motion="0"] .spiro-dismiss-layer,
+  html[data-ui-motion="0"] .spiro-local-canvas {
     transition: opacity 120ms ease-out;
     animation-duration: 120ms;
   }

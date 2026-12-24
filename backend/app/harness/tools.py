@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+import logging
 import math
 import re
 import tokenize
@@ -18,6 +19,8 @@ from .. import db
 from ..providers.base import ToolSpec
 from ..util import count_tokens, excerpt_around_query, truncate_tokens
 from .diagnostics import SPILL_TOKEN_THRESHOLD
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -62,11 +65,14 @@ def tool(name: str, description: str, params: dict, required: list[str] | None =
     return deco
 
 
-_NOTE_WRITE_TOOLS = {"create_note", "update_note", "append_note", "write_note_outline"}
+_NOTE_WRITE_TOOLS = {
+    "create_note", "update_note", "append_note", "write_note_outline",
+    "curate_vault", "manage_vault_folders",
+}
 
 # 纯只读无副作用工具集合：单轮并发调用时可安全并行执行，显著降低多源检索延迟
 READ_ONLY_TOOLS: frozenset[str] = frozenset({
-    "search_notes", "read_note", "search_kb", "get_concept", "expand_neighbors",
+    "search_notes", "read_note", "audit_vault", "search_kb", "get_concept", "expand_neighbors",
     "learning_path", "get_wrong_questions", "get_logic_dag", "calculate",
     "verify_math", "symbolic_series", "find_isomorphism", "web_search", "web_fetch",
     "list_user_files", "read_user_file", "list_project_files", "search_project", "read_project_file",
@@ -80,11 +86,14 @@ _NO_SPILL_TOOLS: frozenset[str] = frozenset({"read_tool_output", "read_tool_spil
 
 TOOL_TIMEOUTS: dict[str, float] = {
     "delegate_subsession": 60.0,
+    "audit_vault": 35.0,
+    "curate_vault": 60.0,
+    "manage_vault_folders": 30.0,
     "verify_code_snippet": 20.0,
     "run_project_check": 45.0,
     "web_search": 18.0,
     "web_fetch": 18.0,
-    "search_visual_example": 15.0,
+    "search_visual_example": 20.0,
     "calculate": 12.0,
     "verify_math": 12.0,
     "symbolic_series": 12.0,
@@ -141,6 +150,13 @@ def get_effective_policy(
         name == "write_note_outline"
         and base_pol == "ask"
         and str((args or {}).get("action") or "create").strip().lower() != "append"
+    ):
+        base_pol = "auto"
+    # manage_vault_folders(action="list") 为纯只读目录浏览，免审批弹窗；其余目录变更仍严格走 ask/deny
+    if (
+        name == "manage_vault_folders"
+        and base_pol == "ask"
+        and str((args or {}).get("action") or "").strip().lower() == "list"
     ):
         base_pol = "auto"
     cand_pol = base_pol
@@ -2277,17 +2293,27 @@ async def _discover_extra_tools(args, ctx):
     unlocked_names = ctx.extra.setdefault("unlocked_cold_tool_names", set())
     if isinstance(unlocked_names, set):
         unlocked_names.add(found.name)
-    paired_note = ""
-    # 解锁 web_search 时顺带解锁配套的 web_fetch（反之亦然），省去一次多轮往返
-    pair_map = {"web_search": "web_fetch", "web_fetch": "web_search"}
-    pair_name = pair_map.get(found.name)
-    if pair_name and get_policy(pair_name) != "deny":
+    paired_notes: list[str] = []
+    # 解锁高频配对工具（联网检索、笔记库体检与整理）时顺带返回配套工具 Schema，省去一次多轮往返
+    pair_map: dict[str, tuple[str, ...]] = {
+        "web_search": ("web_fetch",),
+        "web_fetch": ("web_search",),
+        "audit_vault": ("curate_vault", "manage_vault_folders"),
+        "curate_vault": ("audit_vault", "manage_vault_folders"),
+        "manage_vault_folders": ("audit_vault", "curate_vault"),
+    }
+    for pair_name in pair_map.get(found.name, ()):
+        if get_policy(pair_name) == "deny":
+            continue
         pair_spec = next((s for s in specs([pair_name]) if s.name == pair_name), None)
         if pair_spec and not any(s.name == pair_spec.name for s in unlocked):
             unlocked.append(pair_spec)
             if isinstance(unlocked_names, set):
                 unlocked_names.add(pair_spec.name)
-            paired_note = f"\n同时已配套解锁 `{pair_spec.name}`（{pair_spec.description}），Schema：{json.dumps(pair_spec.parameters, ensure_ascii=False)}。"
+            paired_notes.append(
+                f"\n同时已配套解锁 `{pair_spec.name}`（{pair_spec.description}），Schema：{json.dumps(pair_spec.parameters, ensure_ascii=False)}。"
+            )
+    paired_note = "".join(paired_notes)
     if isinstance(safe_args.get("arguments"), dict):
         return await execute(found.name, safe_args["arguments"], ctx)
     return (
@@ -2802,3 +2828,440 @@ async def _update_plan_state(args, ctx):
     return (
         f"已更新计划状态（完成 {sm.get('done', 0)}/{sm.get('total', 0)} · 当前焦点：{res.get('focus') or '按步骤推进'}）。"
     )
+
+
+def _op_touches_blocked_vault_path(store_mod: Any, op: dict[str, Any]) -> bool:
+    """检查单条笔记库治理操作是否触碰受保护的私密或隔离目录（_private / _memories / _inbox）。"""
+    cands = [
+        op.get("path"),
+        op.get("src"),
+        op.get("dst_path"),
+        op.get("folder"),
+        op.get("src_folder"),
+        op.get("target_folder"),
+        op.get("wrapper_folder"),
+        op.get("drop_path"),
+        op.get("keep_path"),
+    ]
+    return _is_ai_note_write_blocked(store_mod, *[str(c) for c in cands if c])
+
+
+def _summarize_vault_folder_tree(store_mod: Any, scope_folder: str = "", max_rows: int = 35) -> list[str]:
+    """统计笔记库多级目录树（每目录递归篇数与空目录标记，自动过滤受隔离/私密目录）。"""
+    scope_clean = str(scope_folder or "").strip().replace("\\", "/").strip("/")
+    scope_low = scope_clean.lower()
+    all_folders = [
+        f for f in store_mod.list_folders()
+        if not _is_ai_note_write_blocked(store_mod, f)
+        and (not scope_clean or f.lower() == scope_low or f.lower().startswith(scope_low + "/"))
+    ]
+    rows = db.q("SELECT path FROM notes")
+    direct_counts: dict[str, int] = {}
+    rec_counts: dict[str, int] = {}
+    root_notes = 0
+    for r in rows:
+        rel = str(r.get("path") or "").strip().replace("\\", "/").strip("/")
+        if not rel or _is_ai_note_write_blocked(store_mod, rel):
+            continue
+        if scope_clean and not (rel.lower() == scope_low or rel.lower().startswith(scope_low + "/")):
+            continue
+        if "/" not in rel:
+            root_notes += 1
+            continue
+        parts = rel.split("/")[:-1]
+        direct_f = "/".join(parts)
+        direct_counts[direct_f] = direct_counts.get(direct_f, 0) + 1
+        cur = ""
+        for seg in parts:
+            cur = f"{cur}/{seg}" if cur else seg
+            rec_counts[cur] = rec_counts.get(cur, 0) + 1
+
+    all_folder_set = sorted(set(all_folders) | set(rec_counts.keys()))
+    lines: list[str] = []
+    if not scope_clean:
+        lines.append(f"- 根目录直属笔记：{root_notes} 篇 · 可见目录总数：{len(all_folder_set)} 个")
+    shown = 0
+    for f in all_folder_set:
+        if shown >= max_rows:
+            lines.append(f"- …（其余 {len(all_folder_set) - shown} 个子目录已省略）")
+            break
+        tot = rec_counts.get(f, 0)
+        direct = direct_counts.get(f, 0)
+        empty_mark = " [空目录]" if tot == 0 else ""
+        detail = f"{tot} 篇" if tot == direct else f"共 {tot} 篇（直属 {direct} 篇）"
+        lines.append(f"- `{f}/`：{detail}{empty_mark}")
+        shown += 1
+    return lines
+
+
+@tool(
+    "audit_vault",
+    "只读体检用户的本地笔记库：扫描多级目录树、可自动纠偏断链、缺失目标断链、高频未链接概念提及、待入图枢纽笔记、噪点标签、缺失学科属性、空目录、套娃外层目录、逐字节重复副本以及知识网健康度。整理、修断链、补双链或清理目录前优先调用本工具。",
+    {
+        "scope_folder": {"type": "string", "description": "可选：仅体检指定目录（如 建模知识库）；留空表示全库体检"},
+        "limit": {"type": "integer", "description": "每类诊断明细最多返回条数（1-80，默认 30）"},
+        "include_folders": {"type": "boolean", "description": "是否附带当前多级目录树概览（默认 true）"},
+        "use_ai": {"type": "boolean", "description": "可选：是否调用模型补充语义断链匹配与孤立概念建议（默认 false，纯确定性毫秒扫描）"},
+    },
+    [],
+    "notes",
+    policy="auto",
+)
+async def _audit_vault(args, ctx):
+    from ..vault import curator_ops, store
+
+    scope = str(args.get("scope_folder") or "").strip().replace("\\", "/").strip("/")
+    if scope and _is_ai_note_write_blocked(store, scope):
+        return "[权限拦截] 目标目录位于私密或受隔离区域，按隐私保护策略禁止读取或体检。"
+    try:
+        lim = max(1, min(80, int(args.get("limit") or 30)))
+    except (TypeError, ValueError):
+        lim = 30
+    use_ai = bool(args.get("use_ai", False))
+    include_folders = bool(args.get("include_folders", True))
+
+    report = await curator_ops.audit_vault(use_ai=use_ai, scope_folder=scope, limit=lim)
+    sm = report.get("summary") or {}
+    scope_lbl = f"目录 `{scope}/`" if scope else "全库"
+    lines: list[str] = [
+        f"笔记库体检报告（范围：{scope_lbl}）：",
+        (
+            f"- 概览：共 {sm.get('total_notes', 0)} 篇笔记 · "
+            f"有效双链 {sm.get('resolved_links', 0)} 条 · "
+            f"断链 {sm.get('broken_links', 0)} 条（可自动修复 {sm.get('fixable_broken_count', 0)} / 缺失目标 {sm.get('missing_targets_count', 0)}）"
+        ),
+        (
+            f"- 待治理项：未链接概念提及 {sm.get('unlinked_mentions_count', 0)} 处 · "
+            f"高被引待入图枢纽 {sm.get('hub_tag_count', 0)} 篇 · "
+            f"噪点标签 {sm.get('noise_tags_count', 0)} 篇 · "
+            f"缺失学科 {sm.get('missing_subject_count', 0)} 篇"
+        ),
+        (
+            f"- 目录与知识网：目录治理建议 {sm.get('folder_hygiene_count', 0)} 项（空目录、套娃目录与重复副本） · "
+            f"散乱待归位笔记 {max(0, int(sm.get('organize_changed_count', 0)) - int(sm.get('folder_hygiene_count', 0)))} 篇 · "
+            f"知识网健康度 {sm.get('graph_health_score', 0)}/100（孤立概念 {sm.get('isolated_concepts_count', 0)} 个）"
+        ),
+    ]
+
+    if include_folders:
+        f_lines = _summarize_vault_folder_tree(store, scope_folder=scope, max_rows=30)
+        if f_lines:
+            lines.append("\n目录结构概览：")
+            lines.extend(f_lines)
+
+    folder_ops = (report.get("organize") or {}).get("folder_ops") or []
+    if folder_ops:
+        lines.append(f"\n目录卫生与去重建议（展示前 {min(12, len(folder_ops))} / {len(folder_ops)} 项）：")
+        for fop in folder_ops[:12]:
+            opk = fop.get("op")
+            if opk == "delete_empty_folder":
+                lines.append(f"- [空目录] 删除空文件夹 `{fop.get('folder')}`")
+            elif opk == "unwrap_folder":
+                lines.append(f"- [套娃目录] 展开 `{fop.get('src_folder')}` → `{fop.get('target_folder')}`（{fop.get('reason') or ''}）")
+            elif opk == "dedup_note":
+                lines.append(f"- [重复副本] 移入回收站 `{fop.get('drop_path')}`（保留 `{fop.get('keep_path')}`）")
+
+    fixable = (report.get("broken_links") or {}).get("fixable") or []
+    if fixable:
+        lines.append(f"\n可自动纠偏断链（展示前 {min(10, len(fixable))} / {len(fixable)} 项）：")
+        for it in fixable[:10]:
+            lines.append(f"- `{it.get('src')}`：`[[{it.get('old_target')}]]` → `[[{it.get('suggested_target')}]]`（{it.get('reason') or ''}）")
+
+    missing = (report.get("broken_links") or {}).get("missing_targets") or []
+    if missing:
+        lines.append(f"\n缺失目标断链（展示前 {min(8, len(missing))} / {len(missing)} 项）：")
+        for mt in missing[:8]:
+            lines.append(f"- `[[{mt.get('target')}]]`（被引用 {mt.get('ref_count', 0)} 次，如 `{(mt.get('sample_sources') or [''])[0]}`）")
+
+    unlinked = (report.get("auto_links") or {}).get("unlinked_mentions") or []
+    if unlinked:
+        lines.append(f"\n高频未链接概念提及（展示前 {min(10, len(unlinked))} / {len(unlinked)} 项）：")
+        for ul in unlinked[:10]:
+            lines.append(f"- `{ul.get('src')}` 提及“{ul.get('target_title')}” → 可补双链至 `{ul.get('dst_path')}`")
+
+    hubs = (report.get("auto_links") or {}).get("hub_tag_candidates") or []
+    if hubs:
+        lines.append(f"\n高被引待入图枢纽（展示前 {min(8, len(hubs))} / {len(hubs)} 项）：")
+        for hb in hubs[:8]:
+            lines.append(f"- `{hb.get('path')}` → 建议加标签 `#{hb.get('suggested_tag')}`")
+
+    noise = (report.get("corrections") or {}).get("noise_tags") or []
+    if noise:
+        lines.append(f"\n噪点标签待清理（展示前 {min(8, len(noise))} / {len(noise)} 项）：")
+        for nt in noise[:8]:
+            bad_s = ", ".join(f"#{b}" for b in (nt.get("bad_tags") or [])[:4])
+            lines.append(f"- `{nt.get('path')}`：移除 {bad_s}")
+
+    miss_subj = (report.get("corrections") or {}).get("missing_subjects") or []
+    if miss_subj:
+        lines.append(f"\n缺失学科待补齐（展示前 {min(8, len(miss_subj))} / {len(miss_subj)} 项）：")
+        for ms in miss_subj[:8]:
+            lines.append(f"- `{ms.get('path')}` → 学科“{ms.get('suggested_subject')}”")
+
+    loose = [it for it in ((report.get("organize") or {}).get("items") or []) if it.get("changed")]
+    if loose:
+        lines.append(f"\n散乱笔记归位建议（展示前 {min(8, len(loose))} / {len(loose)} 项）：")
+        for lo in loose[:8]:
+            lines.append(f"- `{lo.get('path')}` → `{lo.get('suggested_folder')}/`")
+
+    lines.append(
+        "\n下一步：向用户简要汇报以上发现，经确认后可调用 `curate_vault` 一键批量执行修复、补链、清理与知识网同步，"
+        "或调用 `manage_vault_folders` 做精细建目录、改名与批量移动笔记。"
+    )
+    return "\n".join(lines)
+
+
+@tool(
+    "curate_vault",
+    "原子执行笔记库批量纠错、自动双链补全、噪点标签清理、学科补齐、高被引枢纽入图、空/套娃目录清理、重复副本去重（移入可恢复回收站）、散乱笔记归位与知识网同步。私密目录永久受保护。",
+    {
+        "actions": {
+            "type": "array",
+            "description": "一键批量治理动作列表（自动先做确定性体检并执行对应提案）",
+            "items": {
+                "type": "string",
+                "enum": [
+                    "fix_broken_links",
+                    "insert_autolinks",
+                    "clean_noise_tags",
+                    "backfill_subjects",
+                    "promote_hub_tags",
+                    "clean_empty_folders",
+                    "unwrap_wrapper_folders",
+                    "dedup_copies",
+                    "organize_loose_notes",
+                    "rescan_and_sync",
+                ],
+            },
+        },
+        "scope_folder": {"type": "string", "description": "可选：仅治理指定文件夹（留空为全库）"},
+        "limit": {"type": "integer", "description": "每类批量治理动作最多执行条数（1-200，默认 40）"},
+        "ops": {
+            "type": "array",
+            "description": "可选：精确操作数组（如 fix_broken_link / insert_wikilink / clean_noise_tags / set_subject / promote_tag / move_note / delete_empty_folder / unwrap_folder / dedup_note / rescan_and_sync）",
+            "items": {"type": "object"},
+        },
+        "sync_graph": {"type": "boolean", "description": "执行完毕后是否自动增量同步知识网（默认 true）"},
+    },
+    [],
+    "notes",
+    policy="ask",
+)
+async def _curate_vault(args, ctx):
+    from collections import Counter
+    from ..vault import curator_ops, store
+
+    scope = str(args.get("scope_folder") or "").strip().replace("\\", "/").strip("/")
+    if scope and _is_ai_note_write_blocked(store, scope):
+        return "[权限拦截] 目标目录位于私密或受隔离区域，按隐私保护策略禁止 AI 修改。"
+
+    raw_actions = [str(a).strip().lower() for a in (args.get("actions") or []) if str(a).strip()]
+    raw_ops = [op for op in (args.get("ops") or []) if isinstance(op, dict)]
+    if not raw_actions and not raw_ops:
+        return "错误：请至少指定 `actions`（如 fix_broken_links / insert_autolinks / clean_empty_folders / unwrap_wrapper_folders / dedup_copies）或 `ops`。"
+
+    try:
+        lim = max(1, min(200, int(args.get("limit") or 40)))
+    except (TypeError, ValueError):
+        lim = 40
+    sync_graph = bool(args.get("sync_graph", True))
+
+    planned_ops: list[dict[str, Any]] = []
+    if raw_actions:
+        audit_actions = [a for a in raw_actions if a != "rescan_and_sync"]
+        if audit_actions:
+            rep = await curator_ops.audit_vault(use_ai=False, scope_folder=scope, limit=lim)
+            act_set = set(audit_actions)
+            if "fix_broken_links" in act_set:
+                planned_ops.extend(((rep.get("broken_links") or {}).get("fixable") or [])[:lim])
+            if "insert_autolinks" in act_set:
+                planned_ops.extend(((rep.get("auto_links") or {}).get("unlinked_mentions") or [])[:lim])
+            if "clean_noise_tags" in act_set:
+                planned_ops.extend(((rep.get("corrections") or {}).get("noise_tags") or [])[:lim])
+            if "backfill_subjects" in act_set:
+                planned_ops.extend(((rep.get("corrections") or {}).get("missing_subjects") or [])[:lim])
+            if "promote_hub_tags" in act_set:
+                planned_ops.extend(((rep.get("auto_links") or {}).get("hub_tag_candidates") or [])[:lim])
+            folder_ops = (rep.get("organize") or {}).get("folder_ops") or []
+            if "unwrap_wrapper_folders" in act_set:
+                planned_ops.extend([f for f in folder_ops if f.get("op") == "unwrap_folder"][:lim])
+            if "dedup_copies" in act_set:
+                planned_ops.extend([f for f in folder_ops if f.get("op") == "dedup_note"][:lim])
+            if "clean_empty_folders" in act_set:
+                planned_ops.extend([f for f in folder_ops if f.get("op") == "delete_empty_folder"][:lim])
+            if "organize_loose_notes" in act_set:
+                loose_items = [it for it in ((rep.get("organize") or {}).get("items") or []) if it.get("changed")]
+                for it in loose_items[:lim]:
+                    planned_ops.append({
+                        "op": "move_note",
+                        "path": it["path"],
+                        "target_folder": it.get("suggested_folder") or "",
+                    })
+        if "rescan_and_sync" in raw_actions:
+            planned_ops.append({"op": "rescan_and_sync"})
+
+    planned_ops.extend(raw_ops)
+
+    safe_ops: list[dict[str, Any]] = []
+    blocked_cnt = 0
+    for op in planned_ops:
+        if _op_touches_blocked_vault_path(store, op):
+            blocked_cnt += 1
+            continue
+        safe_ops.append(op)
+
+    if not safe_ops:
+        if blocked_cnt:
+            return f"[权限拦截] 所选 {blocked_cnt} 项操作全部涉及私密或受隔离目录，已按隐私保护策略拦截。"
+        return "当前范围内没有检测到需要执行的待治理条目，笔记库已是整洁状态。"
+
+    res = await curator_ops.apply_vault_curation(safe_ops, sync_graph=sync_graph)
+    applied = res.get("applied") or []
+    skipped = res.get("skipped") or []
+    if applied and ctx is not None and isinstance(getattr(ctx, "extra", None), dict):
+        ctx.extra["vault_mutated"] = True
+
+    op_labels = {
+        "fix_broken_link": "修复断链",
+        "insert_wikilink": "补全自动双链",
+        "clean_noise_tags": "清理噪点标签",
+        "batch_clean_noise_tags": "批量清理噪点标签",
+        "set_subject": "补齐学科属性",
+        "batch_set_subject": "批量补齐学科属性",
+        "promote_tag": "高被引枢纽入图",
+        "move_note": "整理移动笔记",
+        "delete_empty_folder": "删除空文件夹",
+        "unwrap_folder": "拆除套娃外层目录",
+        "dedup_note": "重复副本移入回收站",
+        "rescan_and_sync": "全库重扫与同步",
+    }
+    counts = Counter(str(x.get("op") or "other") for x in applied)
+    lines = [
+        f"笔记库治理完成：成功执行 {len(applied)} 项，跳过 {len(skipped)} 项"
+        + (f"，隐私策略拦截 {blocked_cnt} 项" if blocked_cnt else "")
+        + "。"
+    ]
+    for opk, cnt in counts.most_common():
+        lines.append(f"- {op_labels.get(opk, opk)}：{cnt} 项")
+    gs = res.get("graph_sync")
+    if isinstance(gs, dict):
+        lines.append(
+            f"- 知识网已增量同步：新增概念 {gs.get('added_concepts', 0)}，关联连边 {gs.get('added_links', 0)}"
+        )
+    if skipped:
+        sample_sk = "；".join(f"{x.get('op')}({x.get('reason')})" for x in skipped[:5])
+        lines.append(f"- 跳过原因示例：{sample_sk}")
+    return "\n".join(lines)
+
+
+@tool(
+    "manage_vault_folders",
+    "管理本地笔记库的多级文件夹结构：列出目录树（list，纯只读免审批）、新建目录（create）、重命名/移动目录并自动更新全库双链与画布引用（rename）、批量移动笔记到指定目录（move_notes）、删除空文件夹（delete_empty，永不强删非空目录）。私密目录永久受保护。",
+    {
+        "action": {
+            "type": "string",
+            "enum": ["list", "create", "rename", "move_notes", "delete_empty"],
+            "description": "目录操作类型",
+        },
+        "folder": {"type": "string", "description": "目标目录路径（list 时为可选过滤前缀；create/delete_empty 为目录路径；rename 为原目录路径）"},
+        "new_folder": {"type": "string", "description": "rename 时的新目录路径，或 move_notes 时的目标目录（留空字符串表示移回根目录）"},
+        "note_paths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "move_notes 时待移动的笔记相对路径列表（最多 100 篇）",
+        },
+        "sync_graph": {"type": "boolean", "description": "重命名或移动笔记后是否增量同步知识网（默认 true）"},
+    },
+    ["action"],
+    "notes",
+    policy="ask",
+)
+async def _manage_vault_folders(args, ctx):
+    from ..graph import auto_link
+    from ..vault import store
+
+    act = str(args.get("action") or "").strip().lower()
+    folder = str(args.get("folder") or "").strip().replace("\\", "/").strip("/")
+    new_folder = str(args.get("new_folder") or "").strip().replace("\\", "/").strip("/")
+    sync_graph = bool(args.get("sync_graph", True))
+
+    if folder and _is_ai_note_write_blocked(store, folder):
+        return "[权限拦截] 目标目录位于私密或受隔离区域，按隐私保护策略禁止操作。"
+    if new_folder and _is_ai_note_write_blocked(store, new_folder):
+        return "[权限拦截] 新目标目录位于私密或受隔离区域，按隐私保护策略禁止操作。"
+
+    if act == "list":
+        f_lines = _summarize_vault_folder_tree(store, scope_folder=folder, max_rows=60)
+        if not f_lines:
+            return "当前笔记库尚无可见子目录。"
+        hdr = f"笔记库目录树（过滤：`{folder}/`）：" if folder else "笔记库目录树："
+        return hdr + "\n" + "\n".join(f_lines)
+
+    if act == "create":
+        if not folder:
+            return "错误：创建目录需要提供 `folder` 路径（如 `运筹与建模/01-线性规划`）。"
+        created = store.create_folder(folder)
+        if ctx is not None and isinstance(getattr(ctx, "extra", None), dict):
+            ctx.extra["vault_mutated"] = True
+        return f"已创建目录：`{created}/`"
+
+    if act == "rename":
+        if not folder or not new_folder:
+            return "错误：重命名/迁移目录需要同时提供 `folder`（原路径）与 `new_folder`（新路径）。"
+        if folder == new_folder:
+            return f"原目录与目标目录相同（`{folder}`），无需改动。"
+        res = store.rename_folder(folder, new_folder)
+        if ctx is not None and isinstance(getattr(ctx, "extra", None), dict):
+            ctx.extra["vault_mutated"] = True
+        sync_txt = ""
+        if sync_graph:
+            try:
+                gs = await auto_link.sync_vault_and_kb_to_graph(include_kb=False)
+                sync_txt = f"；知识网已同步（新增概念 {gs.get('added_concepts', 0)}，连边 {gs.get('added_links', 0)}）"
+            except Exception as exc:  # noqa: BLE001
+                log.debug("manage_vault_folders rename graph sync skipped: %s", exc)
+        return f"已将目录 `{folder}/` 重命名为 `{res.get('folder') or new_folder}/`（共迁移 {res.get('moved_count', 0)} 篇笔记并自动更新双链引用{sync_txt}）。"
+
+    if act == "move_notes":
+        raw_paths = [str(p).strip().replace("\\", "/").lstrip("/") for p in (args.get("note_paths") or []) if str(p).strip()]
+        if not raw_paths:
+            return "错误：move_notes 需要提供至少一篇待移动笔记路径 `note_paths`。"
+        moved: list[str] = []
+        skipped: list[str] = []
+        for rel in raw_paths[:100]:
+            if _is_ai_note_write_blocked(store, rel):
+                skipped.append(f"{rel}（私密受保护）")
+                continue
+            try:
+                mv = store.move_note_to_folder(rel, new_folder)
+                moved.append(f"`{rel}` → `{mv['path']}`")
+            except Exception as exc:  # noqa: BLE001
+                skipped.append(f"{rel}（{type(exc).__name__}）")
+        if moved and ctx is not None and isinstance(getattr(ctx, "extra", None), dict):
+            ctx.extra["vault_mutated"] = True
+        sync_txt = ""
+        if moved and sync_graph:
+            try:
+                gs = await auto_link.sync_vault_and_kb_to_graph(include_kb=False)
+                sync_txt = f"\n- 知识网已增量同步（新增概念 {gs.get('added_concepts', 0)}，连边 {gs.get('added_links', 0)}）"
+            except Exception as exc:  # noqa: BLE001
+                log.debug("manage_vault_folders move_notes graph sync skipped: %s", exc)
+        dest_lbl = f"`{new_folder}/`" if new_folder else "根目录"
+        out_lines = [f"批量移动笔记完成（目标：{dest_lbl}）：成功 {len(moved)} 篇，跳过 {len(skipped)} 篇。"]
+        for m_line in moved[:12]:
+            out_lines.append(f"- {m_line}")
+        if len(moved) > 12:
+            out_lines.append(f"- …（其余 {len(moved) - 12} 篇已移动）")
+        if skipped:
+            out_lines.append(f"- 跳过：{'；'.join(skipped[:6])}")
+        return "\n".join(out_lines) + sync_txt
+
+    if act == "delete_empty":
+        if not folder:
+            return "错误：删除空目录需要提供 `folder` 路径。"
+        store.delete_folder(folder, mode="empty_only")
+        if ctx is not None and isinstance(getattr(ctx, "extra", None), dict):
+            ctx.extra["vault_mutated"] = True
+        return f"已删除空目录：`{folder}/`"
+
+    return f"错误：不支持的目录操作 `{act}`（支持 list / create / rename / move_notes / delete_empty）。"

@@ -663,8 +663,8 @@ class _ChatInspectorPanel {
   };
 
   const applyMobSheetHeight = (vh, collapsed = false) => {
-   const clamped = Math.max(32, Math.min(100, Math.round(vh)));
-   const isFull = !collapsed && clamped >= 90;
+   const clamped = Math.max(28, Math.min(100, Math.round(vh)));
+   const isFull = !collapsed && clamped >= 88;
    if (!collapsed && !isFull) {
     this._prevSheetVh = clamped;
    }
@@ -674,12 +674,17 @@ class _ChatInspectorPanel {
    try {
     localStorage.setItem('kw_code_sheet_h_v1', String(this.inspectorMobileHeightVh));
    } catch {}
+   el.style.removeProperty('transform');
+   el.style.removeProperty('padding-top');
+   el.style.removeProperty('border-top-left-radius');
+   el.style.removeProperty('border-top-right-radius');
    el.classList.toggle('is-collapsed-bar', this.inspectorMobileCollapsed);
-   el.classList.toggle('is-mobile-split', (this.inspectorTab === 'code' || this.inspectorTab === 'logic') && this.inspectorMobileSplit);
-   el.style.setProperty('--kw-sheet-h', isFull ? '100dvh' : `${this.inspectorMobileHeightVh}dvh`);
+   el.classList.toggle('is-fullscreen-sheet', isFull);
+   el.classList.toggle('is-mobile-split', !this.inspectorMobileCollapsed && !isFull);
+   el.style.setProperty('--kw-sheet-h', this.inspectorMobileCollapsed ? 'calc(48px + var(--kw-safe-bottom))' : isFull ? '100dvh' : `${this.inspectorMobileHeightVh}dvh`);
    const ws = this.root.querySelector('.chat-workspace');
    if (ws) {
-    const nextActiveH = this.inspectorMobileCollapsed ? 'calc(48px + var(--kw-safe-bottom))' : isFull ? '0px' : `${this.inspectorMobileHeightVh}dvh`;
+    const nextActiveH = this.inspectorMobileCollapsed ? 'calc(48px + var(--kw-safe-bottom))' : isFull ? '100dvh' : `${this.inspectorMobileHeightVh}dvh`;
     ws.style.setProperty('--kw-active-sheet-h', nextActiveH);
    }
    const bd = document.getElementById('inspBackdrop');
@@ -746,82 +751,121 @@ class _ChatInspectorPanel {
     if (e.target.closest('button')) return;
     if ((window.innerWidth || 1280) > 860) return;
     e.preventDefault();
-    const vhTotal = Math.max(360, window.innerHeight || 800);
-    const maxPx = vhTotal;
+    const ws = this.root.querySelector('.chat-workspace');
+    const vhTotal = Math.max(360, window.visualViewport?.height || window.innerHeight || 800);
+    const safeTopPx = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--kw-safe-top')) || 0;
+    const safeBotPx = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--kw-safe-bottom')) || 0;
+    const minPx = Math.round(48 + safeBotPx);
+    const maxPx = Math.round(vhTotal);
     const startY = e.clientY;
     const curRectH = el.getBoundingClientRect().height;
-    const startH = this.inspectorMobileCollapsed ? 52 : (curRectH > 44 ? curRectH : (Math.min(100, this.inspectorMobileHeightVh || 58) / 100) * vhTotal);
-    let curVh = (startH / vhTotal) * 100;
+    const wasCollapsed = this.inspectorMobileCollapsed;
+    const wasFull = !wasCollapsed && this.inspectorMobileHeightVh >= 88;
+    const startH = wasCollapsed ? minPx : (curRectH > minPx ? curRectH : (Math.min(100, this.inspectorMobileHeightVh || 54) / 100) * vhTotal);
+    const startVh = (startH / vhTotal) * 100;
+    let curPx = startH;
+    let curVh = startVh;
     let lastY = startY;
     let lastT = performance.now();
     let vy = 0; // 正值=向上拉，负值=向下收
     let dragged = false;
-    let pendingDy = 0;
+    let pendingPx = startH;
     let rafId = 0;
+    let ended = false;
+
+    // 拖动全程使用单一连续像素高度通道（同时实时同步上方 .chat-panes 的 --kw-active-sheet-h），
+    // 彻底消除全屏态锁死、transform↔height 切换跳闪与松手回弹错位。
     el.classList.add('is-dragging-sheet');
-    if (this.inspectorMobileCollapsed) {
-     el.classList.remove('is-collapsed-bar');
-    }
+    el.classList.remove('is-fullscreen-sheet', 'is-collapsed-bar');
+    el.classList.add('is-mobile-split');
+    el.style.removeProperty('transform');
     el.style.setProperty('--kw-sheet-h', `${Math.round(startH)}px`);
-    handle.setPointerCapture?.(e.pointerId);
+    if (ws) ws.style.setProperty('--kw-active-sheet-h', `${Math.round(startH)}px`);
+    try { handle.setPointerCapture?.(e.pointerId); } catch {}
+
     const flushDragFrame = () => {
      rafId = 0;
-     if (pendingDy < 0 && !this.inspectorMobileCollapsed) {
-      // 向下拖动纯 GPU translate3d，零 layout 重排，锁定 60fps 丝滑跟手
-      const maxDown = Math.max(0, startH - 52);
-      const downPx = Math.min(maxDown, -pendingDy);
-      el.style.setProperty('--kw-sheet-h', `${Math.round(startH)}px`);
-      el.style.transform = `translate3d(0, ${Math.round(downPx)}px, 0)`;
-     } else {
-      const nextPx = Math.max(52, Math.min(maxPx, startH + pendingDy));
-      el.style.removeProperty('transform');
-      el.style.setProperty('--kw-sheet-h', `${Math.round(nextPx)}px`);
-     }
+     const nextPx = Math.max(minPx, Math.min(maxPx, Math.round(pendingPx)));
+     curPx = nextPx;
+     el.style.setProperty('--kw-sheet-h', `${nextPx}px`);
+     if (ws) ws.style.setProperty('--kw-active-sheet-h', `${nextPx}px`);
+     // 逼近顶部最后 48px 平滑过渡顶栏安全区内边距与圆角，进入全屏零跳变
+     const nearFull = Math.max(0, Math.min(1, (nextPx - (maxPx - 48)) / 48));
+     el.style.paddingTop = nearFull > 0 ? `${Math.round(safeTopPx * nearFull)}px` : '0px';
+     const rad = Math.round(18 * (1 - nearFull));
+     el.style.borderTopLeftRadius = `${rad}px`;
+     el.style.borderTopRightRadius = `${rad}px`;
     };
+
     const onMove = (ev) => {
      const dy = startY - ev.clientY;
      const now = performance.now();
      const dt = Math.max(8, now - lastT);
-     vy = (lastY - ev.clientY) / dt;
+     const instantVy = (lastY - ev.clientY) / dt;
+     vy = vy * 0.45 + instantVy * 0.55;
      lastY = ev.clientY;
      lastT = now;
      if (Math.abs(dy) > 3) dragged = true;
      if (!dragged) return;
-     pendingDy = dy;
-     const nextPx = Math.max(52, Math.min(maxPx, startH + dy));
-     curVh = (nextPx / vhTotal) * 100;
+     pendingPx = Math.max(minPx, Math.min(maxPx, startH + dy));
+     curVh = (pendingPx / vhTotal) * 100;
      if (!rafId) rafId = requestAnimationFrame(flushDragFrame);
     };
-    const onUp = (ev) => {
+
+    const finishDrag = (ev) => {
+     if (ended) return;
+     ended = true;
      if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;
      }
      el.classList.remove('is-dragging-sheet');
      el.style.removeProperty('transform');
-     handle.releasePointerCapture?.(ev.pointerId);
+     el.style.removeProperty('padding-top');
+     el.style.removeProperty('border-top-left-radius');
+     el.style.removeProperty('border-top-right-radius');
+     try { if (ev?.pointerId != null) handle.releasePointerCapture?.(ev.pointerId); } catch {}
      handle.removeEventListener('pointermove', onMove);
-     handle.removeEventListener('pointerup', onUp);
-     handle.removeEventListener('pointercancel', onUp);
+     handle.removeEventListener('pointerup', finishDrag);
+     handle.removeEventListener('pointercancel', finishDrag);
+     handle.removeEventListener('lostpointercapture', finishDrag);
+
      if (!dragged) {
-      if (this.inspectorMobileCollapsed) {
-       applyMobSheetHeight(this._prevSheetVh || 58, false);
+      if (wasCollapsed) {
+       applyMobSheetHeight(this._prevSheetVh || 54, false);
+      } else {
+       applyMobSheetHeight(wasFull ? 100 : (this.inspectorMobileHeightVh || 54), false);
       }
       return;
      }
-     // 按松手速度 + 位置平滑吸附三档：收起 (48px) / 半屏 (54dvh) / 全屏 (100dvh 贴齐顶底)
-     const projectedVh = curVh + vy * 120;
-     if (projectedVh < 26 || (vy < -0.55 && curVh < 54)) {
-      applyMobSheetHeight(54, true);
-     } else if (projectedVh >= 76 || (vy > 0.55 && curVh > 48)) {
+
+     // 按手势意图平滑落位：
+     // 1) 快速上滑：逐级升档（收起 → 半屏 → 全屏）；
+     // 2) 快速下滑：逐级降档（全屏 → 半屏，半屏 → 收起，绝不越过半屏误关）；
+     // 3) 慢速精准拉伸：拉过 86% 吸顶全屏，低于 22% 收起，中间 28%–84% 精准停在用户停手的位置。
+     if (vy > 0.65) {
+      applyMobSheetHeight(wasCollapsed && curVh < 68 ? (this._prevSheetVh || 54) : 100, false);
+     } else if (vy < -0.58) {
+      if (wasFull && curVh > 34) {
+       // 从全屏下滑只向下落位（绝不反向弹回比松手位置更高的高度）
+       const prevHalf = this._prevSheetVh && this._prevSheetVh < 64 ? this._prevSheetVh : 54;
+       applyMobSheetHeight(Math.min(prevHalf, Math.max(36, Math.round(curVh))), false);
+      } else {
+       applyMobSheetHeight(this._prevSheetVh || 54, true);
+      }
+     } else if (curVh < 22) {
+      applyMobSheetHeight(this._prevSheetVh || 54, true);
+     } else if (curVh >= 86) {
       applyMobSheetHeight(100, false);
      } else {
-      applyMobSheetHeight(54, false);
+      applyMobSheetHeight(Math.max(28, Math.min(84, curVh)), false);
      }
     };
+
     handle.addEventListener('pointermove', onMove);
-    handle.addEventListener('pointerup', onUp);
-    handle.addEventListener('pointercancel', onUp);
+    handle.addEventListener('pointerup', finishDrag);
+    handle.addEventListener('pointercancel', finishDrag);
+    handle.addEventListener('lostpointercapture', finishDrag);
    });
   }
   el.querySelectorAll('[data-insp-tab]').forEach((b) => {

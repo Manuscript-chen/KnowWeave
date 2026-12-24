@@ -766,3 +766,182 @@ def test_09_bing_cn_domestic_fallback_and_airgapped_zero_outbound(monkeypatch):
         client.put("/api/system/preferences", json={"privacy": {"airgapped_offline": False}})
 
 
+def test_10_visual_relevance_gif_baidu_and_timeout_budget(monkeypatch):
+    """GIF 安全支持、双语相关性硬拦截、百度图源优先兜底、水印拦截与并行熔断超时控制。"""
+    import httpx
+    from app import net_guard
+    from app.harness import tools, visual_examples as ve
+
+    ve.reset_circuit_breaker()
+    assert tools.TOOL_TIMEOUTS["search_visual_example"] == 20.0
+
+    # 1) GIF 魔数支持与畸形/超限/MIME 伪装拦截
+    gif89 = b"GIF89a" + b"\x10\x00\x10\x00" + b"\x00" * 200
+    gif87 = b"GIF87a" + b"\x10\x00\x10\x00" + b"\x00" * 200
+    assert ve._detect_safe_image_mime(gif89, "image/gif") == "image/gif"
+    assert ve._detect_safe_image_mime(gif87, "image/gif; charset=binary") == "image/gif"
+    assert ve._detect_safe_image_mime(b"GIF89a" + b"\x00" * 16, "image/gif") is None
+    assert ve._detect_safe_image_mime(b"GIF89a" + b"\x00" * (6 * 1024 * 1024 + 32), "image/gif") is None
+    assert ve._detect_safe_image_mime(gif89, "image/png") is None
+
+    # 2) 严格主题相关性硬拒绝：真实翻车杂图全部严格 0.0 分
+    for bad_title in (
+        "京剧人物照片",
+        "筷子简笔画分步绘制图示",
+        "20个著名世界旅游胜地清单",
+        "名侦探柯南",
+        "18张电影海报设计赏析",
+    ):
+        assert ve._score_candidate_relevance(
+            {"title": bad_title, "caption": bad_title, "image_url": "https://cdn.example/a.jpg"},
+            "Dijkstra 示意图",
+            "",
+        ) == 0.0
+
+    assert ve._score_candidate_relevance(
+        {"title": "英特尔酷睿ultra 7 270k plus:d2d频率暴涨42.", "caption": "", "image_url": "https://cdn.example/cpu.jpg"},
+        "Dijkstra 算法 示意图",
+        "",
+    ) == 0.0
+    assert ve._score_candidate_relevance(
+        {"title": "鐵道模型", "caption": "鐵道模型（维基百科（中文） 示例图）", "image_url": "https://upload.wikimedia.org/wikipedia/commons/1/12/HO_Layout_1.jpg"},
+        "反相比例放大电路",
+        "inverting amplifier op-amp circuit",
+    ) == 0.0
+
+    # 真实高相关候选全部稳定 > 0.0
+    for good_dijk in (
+        {"title": "Dijkstra Animation", "image_url": "https://upload.wikimedia.org/wikipedia/commons/5/57/Dijkstra_Animation.gif"},
+        {"title": "dijkstra算法", "image_url": "https://img0.baidu.com/it/u=1.jpg"},
+        {"title": "迪杰斯特拉算法(dijkstra算法详细步骤)", "image_url": "https://img1.baidu.com/it/u=2.jpg"},
+        {"title": "MST and Dijkstra comparison - Shortest Paths Tree", "image_url": "https://cdn.example/mst.png"},
+    ):
+        assert ve._score_candidate_relevance(good_dijk, "Dijkstra 示意图", "") > 0.0
+
+    for good_opamp in (
+        {"title": "反相比例运算电路", "image_url": "https://img0.baidu.com/it/u=3.jpg"},
+        {"title": "反向放大电路", "image_url": "https://img1.baidu.com/it/u=4.jpg"},
+        {"title": "Op-Amp Inverting Amplifier", "image_url": "https://upload.wikimedia.org/wikipedia/commons/Op-Amp_Inverting_Amplifier.svg"},
+    ):
+        assert ve._score_candidate_relevance(good_opamp, "反相比例放大电路", "inverting amplifier op-amp circuit") > 0.0
+
+    assert ve._score_candidate_relevance(
+        {"title": "差分放大器电路原理图", "image_url": "https://cdn.example/diff_amp.png"},
+        "差分放大器原理图",
+        "differential amplifier",
+    ) > 0.0
+    assert ve._score_candidate_relevance(
+        {"title": "惠斯通电桥", "image_url": "https://upload.wikimedia.org/wikipedia/commons/Wheatstone_bridge.png"},
+        "惠斯通电桥",
+        "Wheatstone bridge",
+    ) > 0.0
+
+    # 3) 水印域名与 CSDN x-oss-process 水印参数拦截
+    assert ve._is_watermark_host("https://img.mksucai.com/pic/1.jpg")
+    assert ve._is_watermark_host("https://i-blog.csdnimg.cn/a.png?x-oss-process=image/watermark,type_d3F5")
+    assert not ve._is_watermark_host("https://img0.baidu.com/it/u=123456,789&fm=253&fmt=auto")
+
+    # 4) 并行 Wikimedia 超时触发熔断 + 百度公开图源兜底（拒绝京剧毒图与水印，只缓存真 Dijkstra 图）+ 下轮熔断跳过 Wikimedia
+    client = TestClient(app)
+    client.put("/api/system/preferences", json={"privacy": {"airgapped_offline": False}})
+    dijk_gif = gif89 + b"dijkstra-anim-bytes"
+    baidu_good_url = "https://img0.baidu.com/it/u=111222,333&fm=253&fmt=auto"
+    baidu_poison_url = "https://img1.baidu.com/it/u=999888,777&fm=253&fmt=auto"
+    baidu_wm_url = "https://i-blog.csdnimg.cn/dijk.png?x-oss-process=image/watermark,size_16"
+    seen_calls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, *, status_code=200, json_data=None, content=b"", headers=None, url=""):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = content
+            self.text = json.dumps(json_data, ensure_ascii=False) if json_data is not None else ""
+            self.headers = headers or {}
+            self.url = url
+
+        def json(self):
+            return self._json
+
+    async def _fake_timeout_then_baidu(cli, method, url, **kwargs):
+        seen_calls.append(url)
+        if "wikipedia.org" in url or "commons.wikimedia.org" in url:
+            await asyncio.sleep(0.10)
+            raise httpx.ConnectTimeout("simulated wiki timeout")
+        if "image.baidu.com/search/acjson" in url:
+            return _FakeResp(
+                status_code=200,
+                url=url,
+                json_data={
+                    "data": [
+                        {
+                            "middleURL": baidu_poison_url,
+                            "fromPageTitleEnc": "京剧人物照片高清壁纸",
+                            "fromURLHost": "example.cn",
+                            "width": 800,
+                            "height": 600,
+                        },
+                        {
+                            "middleURL": baidu_wm_url,
+                            "fromPageTitleEnc": "Dijkstra 最短路径示意图",
+                            "fromURLHost": "blog.csdn.net",
+                            "width": 800,
+                            "height": 500,
+                        },
+                        {
+                            "middleURL": baidu_good_url,
+                            "fromPageTitleEnc": "迪杰斯特拉算法(dijkstra算法详细步骤)",
+                            "fromURLHost": "zhihu.com",
+                            "width": 800,
+                            "height": 520,
+                        },
+                        {},
+                    ]
+                },
+            )
+        if url == baidu_good_url:
+            return _FakeResp(
+                status_code=200,
+                url=baidu_good_url,
+                content=dijk_gif,
+                headers={"content-type": "image/gif", "content-length": str(len(dijk_gif))},
+            )
+        return _FakeResp(status_code=404, url=url)
+
+    monkeypatch.setattr(net_guard, "safe_request", _fake_timeout_then_baidu)
+    try:
+        t0 = time.monotonic()
+        res1 = asyncio.run(ve.search_visual_examples("Dijkstra 示意图", en_query="Dijkstra algorithm", limit=1))
+        elapsed = time.monotonic() - t0
+        assert res1["ok"] is True
+        assert len(res1["items"]) == 1
+        assert res1["items"][0]["mime"] == "image/gif"
+        assert res1["items"][0]["source"] == "百度公开图源"
+        assert baidu_good_url in seen_calls
+        assert baidu_poison_url not in seen_calls
+        assert baidu_wm_url not in seen_calls
+        assert elapsed < 0.28, f"Expected parallel Wikimedia calls (<0.28s), took {elapsed:.3f}s"
+
+        # 校验 .gif 能经本机安全端点完整读回
+        r_gif = client.get(res1["items"][0]["url"])
+        assert r_gif.status_code == 200
+        assert r_gif.headers.get("content-type", "").startswith("image/gif")
+        assert r_gif.content == dijk_gif
+
+        # 熔断器已开启：下一次新查询应跳过全部 Wikimedia 请求，直走百度兜底
+        seen_calls.clear()
+        res2 = asyncio.run(ve.search_visual_examples("Dijkstra 最短路径", en_query="Dijkstra shortest path", limit=1))
+        assert res2["ok"] is True
+        assert not any("wikipedia.org" in u or "commons.wikimedia.org" in u for u in seen_calls)
+        assert any("image.baidu.com/search/acjson" in u for u in seen_calls)
+
+        # 纯断网下 0 出网（连百度兜底也不触发）
+        seen_calls.clear()
+        client.put("/api/system/preferences", json={"privacy": {"airgapped_offline": True}})
+        res_air = asyncio.run(ve.search_visual_examples("Dijkstra 断网测试", limit=1))
+        assert res_air["ok"] is False and res_air["offline"] is True
+        assert seen_calls == []
+    finally:
+        client.put("/api/system/preferences", json={"privacy": {"airgapped_offline": False}})
+        ve.reset_circuit_breaker()
+
+

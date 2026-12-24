@@ -1963,7 +1963,12 @@ _GRAPH_NON_NOTE_EXTS: tuple[str, ...] = (
 )
 
 
-def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) -> dict:
+def _enrich_graph_export(
+    data: dict,
+    *,
+    include_untagged_notes: bool = False,
+    raw_concept_meta: dict[str, dict] | None = None,
+) -> dict:
     """为知识网导出补充多对多笔记绑定、网课关联、双轨掌握度归因、双链引用次序、同标签共现边，
     以及三级拓扑所需的全部可见笔记节点（note_nodes）、笔记双链边（note_links）与未创建双链占位（unresolved_links）。"""
     from ..vault import store as vault_store
@@ -2082,7 +2087,8 @@ def _enrich_graph_export(data: dict, *, include_untagged_notes: bool = False) ->
     nodes = [n for n in (data.get("nodes") or []) if str(n.get("name") or "").strip()]
     valid_nids = {n["id"] for n in nodes}
     links = [l for l in (data.get("links") or []) if l.get("src") in valid_nids and l.get("dst") in valid_nids]
-    raw_concept_meta = {c["id"]: c for c in list_concepts()}
+    if raw_concept_meta is None:
+        raw_concept_meta = {c["id"]: c for c in list_concepts()}
     attr_map = batch_mastery_attribution(nodes)
     path_to_node_ids: dict[str, list[str]] = {}
     for n in nodes:
@@ -2499,12 +2505,49 @@ def confusable_pairs(limit: int = 6) -> dict:
     return {"experimental": True, "pairs": pairs[:limit]}
 
 
+_EXPORT_GRAPH_CACHE: dict[tuple[bool, bool], tuple[tuple, str]] = {}
+
+
+def _graph_export_cache_token() -> tuple | None:
+    import os
+
+    live_conn = db._conn if getattr(db, "_conn_key", None) == os.environ.get("KW_DATA") else None
+    if live_conn is None:
+        return None
+    try:
+        priv = config.get_privacy_prefs()
+        priv_on = bool(priv.get("private_vault_enabled", True))
+        raw_dirs = priv.get("private_folders")
+        priv_dirs = tuple(sorted(str(x) for x in raw_dirs)) if isinstance(raw_dirs, list) else ()
+        return (
+            os.environ.get("KW_DATA") or "",
+            os.environ.get("KW_VAULT") or "",
+            db.q,
+            id(live_conn),
+            live_conn.total_changes,
+            priv_on,
+            priv_dirs,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def export_graph(*, enriched: bool = False, include_untagged_notes: bool = False) -> dict:
     """导出整个知识网：默认返回经典 8 字段结构；enriched=True 返回完整富图谱视图（含多笔记/网课/双轨归因/双链与共现边）。"""
+    cache_key = (bool(enriched), bool(include_untagged_notes))
+    token = _graph_export_cache_token()
+    if token is not None:
+        hit = _EXPORT_GRAPH_CACHE.get(cache_key)
+        if hit is not None and hit[0] == token:
+            return config.loads(hit[1], {})
+
     nodes = []
     valid_ids: set[str] = set()
     subj: dict[str, list[float]] = defaultdict(list)
-    for c in list_concepts():
+    all_concepts = list_concepts()
+    raw_concept_meta: dict[str, dict] = {}
+    for c in all_concepts:
+        raw_concept_meta[c["id"]] = c
         cname = str(c.get("name") or "").strip()
         if not cname:
             continue
@@ -2529,8 +2572,30 @@ def export_graph(*, enriched: bool = False, include_untagged_notes: bool = False
                     for s, ms in sorted(subj.items(), key=lambda x: (-len(x[1]), x[0]))]
     data = {"nodes": nodes, "links": links, "subjects": subjects_out}
     if enriched:
-        return _enrich_graph_export(data, include_untagged_notes=include_untagged_notes)
+        data = _enrich_graph_export(
+            data,
+            include_untagged_notes=include_untagged_notes,
+            raw_concept_meta=raw_concept_meta,
+        )
+    if token is not None:
+        _EXPORT_GRAPH_CACHE[cache_key] = (token, config.dumps(data))
     return data
+
+
+def export_graph_json(*, enriched: bool = False, include_untagged_notes: bool = False) -> str:
+    """直接返回 UTF-8 JSON 字符串（命中事务级缓存时零拷贝免二次序列化，跳过 FastAPI jsonable_encoder 递归开销）。"""
+    cache_key = (bool(enriched), bool(include_untagged_notes))
+    token = _graph_export_cache_token()
+    if token is not None:
+        hit = _EXPORT_GRAPH_CACHE.get(cache_key)
+        if hit is not None and hit[0] == token:
+            return hit[1]
+    data = export_graph(enriched=enriched, include_untagged_notes=include_untagged_notes)
+    if token is not None:
+        hit = _EXPORT_GRAPH_CACHE.get(cache_key)
+        if hit is not None and hit[0] == token:
+            return hit[1]
+    return config.dumps(data)
 
 
 __all__ = [

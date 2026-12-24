@@ -4,7 +4,7 @@
 
 > **快速接手**：先读 [HANDOFF.md](./HANDOFF.md)（5 分钟了解现状、文档权威顺序、最新实测指标与待办）。
 >
-> **当前基线（v0.4.0 / 2026-12-21 核验）**：本仓库托管知络全栈业务代码（`backend/`、`frontend/`、`mobile/` 原生壳、轻量离线种子包 `knowweave-content-packs/`）、四层自动化预检门禁（[scripts/preflight.py](./scripts/preflight.py)、[.githooks/pre-commit](./.githooks/pre-commit)、[.github/workflows/preflight.yml](./.github/workflows/preflight.yml)）、代码评审规范（[CODING_STANDARDS.md](./CODING_STANDARDS.md)）、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、10 份架构决策记录（[docs/adr/0001–0010](./docs/adr/)）、产品与设计规范（[PRODUCT.md](./PRODUCT.md) 与 [DESIGN.md](./DESIGN.md)）、`docs/plans/00–21` 专项设计，以及 **27 张工单（[docs/tickets/](./docs/tickets/)：`01`–`25` 与 `27` 已关闭，`26` 已过全部自动化门禁、仅待人工 Release 签名与安卓真机验收）**。个人数据库、虚拟环境、移动端派生拷贝 `mobile/www/` 与密钥文件均由 `.gitignore` 严格隔离。
+> **当前基线（v0.4.1 / 2026-12-23 核验）**：本仓库托管知络全栈业务代码（`backend/`、`frontend/`、`mobile/` 原生壳、轻量离线种子包 `knowweave-content-packs/`）、四层自动化预检门禁（[scripts/preflight.py](./scripts/preflight.py)、[.githooks/pre-commit](./.githooks/pre-commit)、[.github/workflows/preflight.yml](./.github/workflows/preflight.yml)）、代码评审规范（[CODING_STANDARDS.md](./CODING_STANDARDS.md)）、领域词表（[GLOSSARY.md](./GLOSSARY.md)）、11 份架构决策记录（[docs/adr/0001–0011](./docs/adr/)）、产品与设计规范（[PRODUCT.md](./PRODUCT.md) 与 [DESIGN.md](./DESIGN.md)）、`docs/plans/00–21` 专项设计，以及 **27 张工单（[docs/tickets/](./docs/tickets/)：`01`–`25` 与 `27` 已关闭，`26` 已过全部自动化门禁、仅待人工 Release 签名与安卓真机验收）**。个人数据库、虚拟环境、移动端派生拷贝 `mobile/www/` 与密钥文件均由 `.gitignore` 严格隔离。
 
 ## 核心文档索引
 
@@ -12,7 +12,7 @@
 - **[产品定位与边界](./PRODUCT.md)**：公开版功能范围、七大一级导航、网课伴学、全学段资料商城、草稿箱审核与隐私红线。
 - **[视觉设计系统与令牌规范](./DESIGN.md)**：书卷、纸墨、素白 3 套纯令牌皮肤、桌面左侧栏与手机端 `≡` 统一侧滑抽屉、CSS `@layer` 分层、动效与外观设置规范。
 - **[领域词表](./GLOSSARY.md)**：全站统一业务名词与禁用歧义词对照表。
-- **[架构决策记录（ADR 0001–0010）](./docs/adr/)**：记录加密同步与外部中继拆分、双轨掌握度、单会话工程模式、V6 记忆隔离、双轨配额与本地模型锁、分步白板与 `plan_state`、合规网课与草稿箱、零构建 CSS `@layer` 与英文错误码，以及 KV 缓存 v2、双源事例图热工具、手机端方案 2 抽屉与 `MEMORY.md` 可编辑学习画像等关键决策。
+- **[架构决策记录（ADR 0001–0011）](./docs/adr/)**：记录加密同步与外部中继拆分、双轨掌握度、单会话工程模式、V6 记忆隔离、双轨配额与本地模型锁、分步白板与 `plan_state`、合规网课与草稿箱、零构建 CSS `@layer` 与英文错误码，以及 KV 缓存 v2、双源事例图热工具、手机端方案 2 抽屉、`MEMORY.md` 可编辑学习画像、手机独立端全面解耦与 `safe_stream` 流式下载队列等关键决策。
 - **[总架构与板块规划书](./docs/总架构与板块规划书.md)**：四层架构、七大板块分工、核心源码推演、全局约束红线与四层质检体系。
 - **[专项子方案（`docs/plans/00–21`）](./docs/plans/)**：按模块拆分的 22 份详细设计、全站参数字典与历史 192 条问题台账。
 - **[技术栈清单](./docs/技术栈.md)**：经实码核验的后端、C++17 加速核、零构建前端、Windows 桌面壳与 Android Capacitor 6 组件清单。
@@ -48,17 +48,17 @@ backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --hos
 HANDOFF.md                             项目交接总览（最新实测指标、文档优先级与待办）
 AGENTS.md / CODING_STANDARDS.md        Agent 导航指针、Rule ↔ Enforcer 表与代码评审规范
 GLOSSARY.md / PRODUCT.md / DESIGN.md   领域词表、产品边界与视觉设计规范
-CHANGELOG.md / version.json            统一版本真源（v0.4.0）与 Keep a Changelog 更新日志
+CHANGELOG.md / version.json            统一版本真源（v0.4.1）与 Keep a Changelog 更新日志
 docs/agents/                           工单流程、分诊标签与领域文档读取约定
 docs/总架构与板块规划书.md             全站架构总纲与核心源码推演
 docs/新版项目总规划与任务排期_20261213.md  阶段总排期与 01–27 工单映射
-docs/adr/                              10 份核心架构决策记录（ADR 0001–0010）
+docs/adr/                              11 份核心架构决策记录（ADR 0001–0011）
 docs/plans/00–21                       22 份专项设计、参数字典与历史问题台账
 docs/tickets/                          27 张垂直切片与重构工单（01–27）
 scripts/preflight.py                   四层自动化预检门禁（支持 --fast 与 --check-only）
 .githooks/ & .github/workflows/        本地 pre-commit 钩子、CI 门禁与自动发版流水线
-backend/                               Python 3.13 + FastAPI（105 模块 / 11 路由域 / 315 路由）+ C++17 kw_accel + 71 套 pytest（591 测试）与 33 项 eval_suite
-frontend/                              零构建原生 ES Modules（57 模块）+ 4 份分层 CSS（174 令牌）+ WebGL2 + WASM
+backend/                               Python 3.13 + FastAPI（107 模块 / 11 路由域 / 325 路由）+ C++17 kw_accel + 77 套 pytest 与 34 项 eval_suite
+frontend/                              零构建原生 ES Modules（57 模块）+ 4 份分层 CSS（181 令牌）+ WebGL2 + WASM
 mobile/                                Capacitor 6 Android 工程（API 23+，www/ 由 sync_web.mjs 派生）
 packaging/                             Windows Inno Setup 6 安装器脚本
 knowweave-content-packs/               轻量开源离线种子内容包（<= 8 MB）

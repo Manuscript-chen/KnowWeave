@@ -311,7 +311,7 @@ class _StudioModelsPanel {
      : {
         label: '尚未配置可用模型',
         cls: 'warn',
-        sub: '点右上角 + 接入主流平台 贴上 API 密钥即可手机直连低延迟开聊，或连接电脑借用电脑模型。',
+        sub: '',
        }
    : pcRoutedModel
    ? { label: `默认：${pcRoutedModel.name}`, cls: 'ok', sub: '' }
@@ -390,27 +390,29 @@ class _StudioModelsPanel {
   };
 
   box.innerHTML = `
-   <div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:10px;min-width:0">
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;max-width:100%">
-     <b style="font-size:15.5px">${isMobView ? '手机模型设置' : '模型服务'}</b>
+   <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;min-width:0;align-items:center">
+    <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;max-width:100%">
+     <b style="font-size:var(--fs-ui);font-weight:600">${isMobView ? '手机模型设置' : '模型服务'}</b>
      ${
-      effectiveDefaultInfo
+      effectiveDefaultInfo && !(isMobView && (isDemoModeModels || (!usableActiveDirect && !pcRoutedModel)))
        ? `<span class="chip ${effectiveDefaultInfo.cls} kw-def-model-chip" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(effectiveDefaultInfo.label)}">${esc(effectiveDefaultInfo.label)}</span>`
-       : `<span class="chip warn" id="kwModelsDemoChip">◇ 离线演示模式</span>`
+       : !isMobView && !effectiveDefaultInfo
+       ? `<span class="chip warn" id="kwModelsDemoChip">◇ 离线演示模式</span>`
+       : ''
      }
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
      ${!isMobileUnconfigured() ? `<button type="button" class="btn sm" id="btnHealthCheckAllModels" title="并发检测全部云端账号连通性与密钥状态">一键检测连通</button>` : ''}
      <button type="button" class="btn sm" id="btnOpenCustomApiModal">自定义接口${customProviders.length ? ` (${customProviders.length})` : ''}</button>
-     <button type="button" class="btn sm ${isDemoModeModels ? '' : 'primary'}" id="btnOpenThirdPartyModal">+ 接入平台</button>
+     <button type="button" class="btn sm ${isDemoModeModels && !isMobView ? '' : 'primary'}" id="btnOpenThirdPartyModal">+ 接入平台</button>
     </div>
    </div>
 
    ${
-    isDemoModeModels
-     ? `<div class="card" id="kwModelsDemoBanner" style="margin-bottom:12px;padding:12px 14px;border-color:var(--warn);background:color-mix(in srgb, var(--warn) 8%, var(--bg-elev));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+    isDemoModeModels && !isMobView
+     ? `<div class="card" id="kwModelsDemoBanner" style="margin-bottom:10px;padding:10px 13px;border-color:color-mix(in srgb, var(--warn) 42%, var(--line));background:color-mix(in srgb, var(--warn) 6%, var(--bg-elev));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
          <div style="min-width:0;flex:1 1 240px">
-          <div style="font-size:13.5px;font-weight:600;color:var(--ink)">当前为离线演示模式</div>
+          <div style="font-size:var(--fs-sm);font-weight:600;color:var(--ink)">当前为离线演示模式</div>
           <div class="tiny" style="margin-top:2px">填入任意云端模型密钥或包月套餐，即可开启真实对话与智能整理。</div>
          </div>
          <button type="button" class="btn sm primary" id="btnDemoBannerConnect">+ 立即接入</button>
@@ -457,7 +459,7 @@ class _StudioModelsPanel {
    }
 
    ${
-    isMobView && effectiveDefaultInfo?.sub
+    isMobView && effectiveDefaultInfo?.sub && !(isMobileUnconfigured() && !configuredProviders.length)
      ? `<div class="card" style="margin-bottom:12px;padding:10px 12px;background:var(--bg-subtle);font-size:12.5px;line-height:1.55;color:var(--ink-2)">
         ${esc(effectiveDefaultInfo.sub)}
        </div>`
@@ -664,7 +666,13 @@ class _StudioModelsPanel {
          </div>
         </div>`
      : isMobileUnconfigured()
-       ? `<div class="card empty-state" style="padding:24px;margin-bottom:14px">还没配直连模型，点右上角 + 接入主流平台 贴上 API 密钥就能开聊。</div>`
+       ? `<div class="card" style="padding:16px 18px;margin-bottom:14px;display:grid;gap:6px">
+           <div style="font-size:13.5px;font-weight:600;color:var(--ink)">尚未接入直连模型</div>
+           <div class="tiny" style="line-height:1.6;color:var(--ink-2)">点上方「+ 接入平台」填入 API 密钥即可在手机独立对话；也可连接同一 Wi-Fi 的电脑同步模型与笔记。</div>
+           <div style="display:flex;gap:10px;align-items:center;margin-top:2px">
+            <button type="button" class="kw-slim-link" id="btnModelsEmptyGoSync" style="padding-left:0">连接电脑同步 →</button>
+           </div>
+          </div>`
        : ''
    }
 
@@ -824,6 +832,9 @@ class _StudioModelsPanel {
 
   box.querySelector('#btnDemoBannerConnect')?.addEventListener('click', () => {
    box.querySelector('#btnOpenThirdPartyModal')?.click();
+  });
+  box.querySelector('#btnModelsEmptyGoSync')?.addEventListener('click', () => {
+   this.show?.('sync');
   });
 
   box.querySelector('#btnHealthCheckAllModels')?.addEventListener('click', async (e) => {

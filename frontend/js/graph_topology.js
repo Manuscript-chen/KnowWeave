@@ -511,24 +511,28 @@ export function buildGraphProjection(rawData, opts = {}) {
         }
       }
     } else if (keptNotesPool.length > 1) {
-      // 解耦纯笔记网：不混入学习概念节点，但把共享同一 #Tag 的笔记用「同标签」边相连
+      // 解耦纯笔记网：不混入学习概念节点，按最具体的知识 #Tag 将同专题笔记以星型锚点紧致聚合（忽略过于宽泛的单段学科大标签，避免串成杂乱长链）
       const tagBuckets = new Map();
       for (const nt of keptNotesPool) {
         const seenKeys = new Set();
         for (const rawTag of nt.tags || []) {
           const cleanTag = String(rawTag || '').trim().replace(/^#+/, '');
           if (!cleanTag) continue;
-          const k = cleanTag.toLowerCase();
+          const segs = cleanTag.split('/').map((s) => s.trim()).filter(Boolean);
+          // 若笔记已有更细的「学科/分支」多级标签，跳过纯单段宽泛学科名，避免全学科 20 篇笔记硬连成毛线团
+          if (segs.length === 1 && (nt.tags || []).length > 1 && normalizeSubjectLabel(segs[0]) !== '未分类') {
+            continue;
+          }
+          const k = (segs.length >= 2 ? segs.slice(0, 2).join('/') : cleanTag).toLowerCase();
           if (seenKeys.has(k)) continue;
           seenKeys.add(k);
-          if (!tagBuckets.has(k)) tagBuckets.set(k, { label: cleanTag, noteIds: [] });
+          if (!tagBuckets.has(k)) tagBuckets.set(k, { label: segs.length >= 2 ? segs.slice(-1)[0] : cleanTag, noteIds: [] });
           tagBuckets.get(k).noteIds.push(nt.id);
         }
       }
       for (const { label, noteIds } of tagBuckets.values()) {
-        if (noteIds.length < 2 || noteIds.length > 24) continue;
-        // <= 5 篇两两互连；更多时连成紧凑链，避免密集毛球
-        if (noteIds.length <= 5) {
+        if (noteIds.length < 2 || noteIds.length > 14) continue;
+        if (noteIds.length <= 4) {
           for (let i = 0; i < noteIds.length; i++) {
             for (let j = i + 1; j < noteIds.length; j++) {
               pushEdge({
@@ -537,19 +541,20 @@ export function buildGraphProjection(rawData, opts = {}) {
                 dst: noteIds[j],
                 type: 'relates',
                 confirmed: true,
-                reason: `同标签 · #${label}`,
+                reason: `同专题标签 · #${label}`,
               });
             }
           }
         } else {
-          for (let i = 0; i < noteIds.length - 1; i++) {
+          const hubNoteId = noteIds[0];
+          for (let i = 1; i < noteIds.length; i++) {
             pushEdge({
-              id: `nt_tag_${label}_${noteIds[i]}_${noteIds[i + 1]}`,
-              src: noteIds[i],
-              dst: noteIds[i + 1],
+              id: `nt_tag_${label}_${hubNoteId}_${noteIds[i]}`,
+              src: hubNoteId,
+              dst: noteIds[i],
               type: 'relates',
               confirmed: true,
-              reason: `同标签 · #${label}`,
+              reason: `同专题标签 · #${label}`,
             });
           }
         }
@@ -614,10 +619,47 @@ export function buildGraphProjection(rawData, opts = {}) {
   const includeAllLeaves = includeNotes && (perspective === 'fused' ? effectiveTier === 'full' : effectiveTier === 'full');
 
   // 先确定哪些 L3 笔记叶节点可见（全量展开 or 分支懒展开；解耦学习概念网不含笔记叶节点）
+  // 对未写显式 #Tag 但标题/路径与已学概念匹配的笔记，自动建立概念↔笔记双向桥接，确保「概念×笔记融合」中每篇相关笔记都能精准挂载到对应概念上
+  const conceptIdsByPathCi = new Map();
+  const conceptIdByNameCi = new Map();
+  for (const c of keptConcepts) {
+    if (!c || c.kind === 'idea') continue;
+    const cn = String(c.name || '').trim().toLowerCase();
+    if (cn && !conceptIdByNameCi.has(cn)) conceptIdByNameCi.set(cn, c.id);
+    for (const al of c.aliases || []) {
+      const ak = String(al || '').trim().toLowerCase();
+      if (ak && !conceptIdByNameCi.has(ak)) conceptIdByNameCi.set(ak, c.id);
+    }
+    const paths = [];
+    if (c.note_path) paths.push(c.note_path);
+    for (const ln of c.linked_notes || []) {
+      if (ln?.path) paths.push(ln.path);
+    }
+    for (const p of paths) {
+      const pk = String(p || '').trim().toLowerCase();
+      if (!pk) continue;
+      if (!conceptIdsByPathCi.has(pk)) conceptIdsByPathCi.set(pk, []);
+      const arr = conceptIdsByPathCi.get(pk);
+      if (!arr.includes(c.id)) arr.push(c.id);
+    }
+  }
+
   const visibleNotes = [];
   if (includeNotes) {
     for (const nt of keptNotesPool) {
-      const boundInKept = (nt.concept_ids || []).filter((cid) => keptConceptIdSet.has(cid));
+      const mergedCids = [...(nt.concept_ids || [])];
+      const pk = String(nt.path || '').trim().toLowerCase();
+      if (pk && conceptIdsByPathCi.has(pk)) {
+        for (const cid of conceptIdsByPathCi.get(pk)) {
+          if (!mergedCids.includes(cid)) mergedCids.push(cid);
+        }
+      }
+      if (!mergedCids.length) {
+        const titleKey = String(nt.title || nt.name || '').trim().toLowerCase();
+        const byTitle = titleKey ? conceptIdByNameCi.get(titleKey) : null;
+        if (byTitle) mergedCids.push(byTitle);
+      }
+      const boundInKept = mergedCids.filter((cid) => keptConceptIdSet.has(cid));
       const subj = resolveNoteSubject(nt);
       if (collapsedHubSubjects.has(subj)) continue;
       if (includeAllLeaves) {
@@ -729,7 +771,7 @@ export function buildGraphProjection(rawData, opts = {}) {
   }
 
   // 3) 写入 L3 具体笔记叶节点
-  for (const { nt, subj } of visibleNotes) {
+  for (const { nt, boundInKept, subj } of visibleNotes) {
     outNodes.push({
       id: nt.id,
       name: nt.title,
@@ -746,8 +788,8 @@ export function buildGraphProjection(rawData, opts = {}) {
       folder: nt.folder || '',
       tags: nt.tags || [],
       headings: nt.headings || [],
-      concept_ids: nt.concept_ids || [],
-      has_knowledge_tags: Boolean(nt.has_knowledge_tags),
+      concept_ids: boundInKept.length ? boundInKept : (nt.concept_ids || []),
+      has_knowledge_tags: Boolean(nt.has_knowledge_tags || boundInKept.length > 0),
       source_kind: 'note',
       note_mtime: Number(nt.mtime || 0),
       ts: _resolveNoteLogicalTs(nt),

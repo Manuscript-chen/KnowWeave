@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from datetime import date as _date, datetime, time as _time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -364,14 +365,32 @@ def get_teaching_style_prefs() -> dict[str, Any]:
 
 
 _last_privacy_prefs: dict[str, dict[str, Any]] = {}
+_privacy_fast_cache: tuple[Any, dict[str, Any]] | None = None
 
 
 def get_privacy_prefs() -> dict[str, Any]:
     """Single source of truth for reading user_preferences.privacy (fail-closed on DB error)."""
+    global _privacy_fast_cache
     defaults = PrivacyPrefs().model_dump()
     env_key = (os.environ.get("KW_DATA") or "").strip() or "__default__"
     try:
         from . import db
+
+        live_conn = db._conn if getattr(db, "_conn_key", None) == os.environ.get("KW_DATA") else None
+        cache_token = None
+        if live_conn is not None:
+            try:
+                cache_token = (
+                    env_key,
+                    db.get_setting,
+                    id(live_conn),
+                    live_conn.total_changes,
+                    int(time.monotonic() * 4),
+                )
+            except Exception:  # noqa: BLE001
+                cache_token = None
+        if cache_token is not None and _privacy_fast_cache is not None and _privacy_fast_cache[0] == cache_token:
+            return dict(_privacy_fast_cache[1])
 
         prefs = db.get_setting("user_preferences", {}) or {}
         raw = prefs.get("privacy") if isinstance(prefs, dict) else None
@@ -384,8 +403,12 @@ def get_privacy_prefs() -> dict[str, Any]:
             if "allow_lan_local_llm" in raw and "allow_lan_ollama" not in raw:
                 merged["allow_lan_ollama"] = bool(raw["allow_lan_local_llm"])
             _last_privacy_prefs[env_key] = dict(merged)
+            if cache_token is not None:
+                _privacy_fast_cache = (cache_token, dict(merged))
             return merged
         _last_privacy_prefs[env_key] = dict(defaults)
+        if cache_token is not None:
+            _privacy_fast_cache = (cache_token, dict(defaults))
         return defaults
     except Exception as exc:  # noqa: BLE001
         log.warning("Failed to read privacy preferences from settings; failing closed: %s", exc)

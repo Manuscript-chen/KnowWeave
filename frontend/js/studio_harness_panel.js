@@ -1,7 +1,7 @@
 /* 工坊子模块：Harness 扩展与知识库面板（插件 / 工具试运行 / 技能 / 人格 / 模板 / 钩子 / 上下文护栏 / 记忆实验室 / 知识库 RAG） */
 import { api, isDesktopConnected, isMobileUnconfigured } from './api.js?v=84';
 import { formatApiError, getUiLang, t } from './i18n.js?v=84';
-import { esc, toast, openModal, enhanceSelects, composeControllerMethods, renderLoadingInlineHTML } from './ui.js?v=84';
+import { esc, toast, openModal, enhanceSelects, attachFluidSegSlider, animateTabStageSwap, composeControllerMethods, renderLoadingInlineHTML } from './ui.js?v=84';
 import { renderMarkdown } from './markdown.js?v=84';
 import { MEM_PLAIN_LABELS } from './chat_view.js?v=84';
 import {
@@ -86,11 +86,12 @@ class _StudioHarnessPanel {
   nativeStorageSet('kw_nl_minitools_v1', JSON.stringify(list || []));
  }
 
- async renderPlugins(box) {
-  const plugins = await api.get('/api/harness/plugins').catch(() => []);
+ async renderPlugins(outerBox) {
+  let plugins = await api.get('/api/harness/plugins').catch(() => []);
   let packs = this._loadZeroCodePacks();
   let nlTools = this._loadNlTools();
-  const activeTier = this._pluginTier || 'tier1';
+  let activeTier = this._pluginTier || 'tier1';
+  const TIER_ORDER = ['tier1', 'tier2', 'tier3'];
 
   const getPluginSvg = (p) => {
    const id = String(p.id || '').toLowerCase();
@@ -109,11 +110,11 @@ class _StudioHarnessPanel {
    const tags = [];
    const tools = p.manifest?.tools || [];
    const cmds = p.manifest?.commands || [];
-   if (p.manifest?.ui_mount) tags.push('界面画布渲染');
-   if (cmds.length) tags.push(`对话快捷指令(${cmds.length})`);
-   if (tools.some((t) => t.kind === 'sympy' || t.kind === 'python')) tags.push('电脑端符号计算');
-   else if (tools.length) tags.push('只读学习资料辅助');
-   if (!tags.length) tags.push('仅提示词规则（零敏感权限）');
+   if (p.manifest?.ui_mount) tags.push('画布视图');
+   if (cmds.length) tags.push(`指令 ${cmds.length}`);
+   if (tools.some((t) => t.kind === 'sympy' || t.kind === 'python')) tags.push('本地计算');
+   else if (tools.length) tags.push('只读资料');
+   if (!tags.length) tags.push('纯提示词');
    return tags;
   };
 
@@ -122,28 +123,40 @@ class _StudioHarnessPanel {
    return !tools.some((t) => ['sympy', 'python', 'shell', 'compiler'].includes(String(t.kind || '').toLowerCase()));
   };
 
-  box.innerHTML = `
+  outerBox.innerHTML = `
    <div class="row-between" style="margin-bottom:14px;flex-wrap:wrap;gap:10px">
-    <b style="font-size:15.5px">扩展能力包</b>
+    <b style="font-size:15px">能力拓展</b>
     <div class="seg" id="pluginTierSeg">
-     <button type="button" data-tier="tier1" class="${activeTier === 'tier1' ? 'on' : ''}">学习包 (${packs.length})</button>
-     <button type="button" data-tier="tier2" class="${activeTier === 'tier2' ? 'on' : ''}">小工具 (${nlTools.length})</button>
-     <button type="button" data-tier="tier3" class="${activeTier === 'tier3' ? 'on' : ''}">开发者插件 (${plugins.length})</button>
+     <button type="button" data-tier="tier1" class="${activeTier === 'tier1' ? 'on' : ''}">学习包 <span class="mono" id="plCntTier1">${packs.length}</span></button>
+     <button type="button" data-tier="tier2" class="${activeTier === 'tier2' ? 'on' : ''}">小工具 <span class="mono" id="plCntTier2">${nlTools.length}</span></button>
+     <button type="button" data-tier="tier3" class="${activeTier === 'tier3' ? 'on' : ''}">插件 <span class="mono" id="plCntTier3">${plugins.length}</span></button>
     </div>
    </div>
+   <div id="pluginTierStage"></div>
+  `;
 
-   ${
+  const tierSeg = outerBox.querySelector('#pluginTierSeg');
+  if (tierSeg) {
+   attachFluidSegSlider(tierSeg, { itemSelector: 'button', activeClass: 'on' });
+  }
+
+  const renderTierContent = (dir = 0) => {
+   const stage = outerBox.querySelector('#pluginTierStage');
+   if (!stage) return;
+   const c1 = outerBox.querySelector('#plCntTier1');
+   const c2 = outerBox.querySelector('#plCntTier2');
+   const c3 = outerBox.querySelector('#plCntTier3');
+   if (c1) c1.textContent = String(packs.length);
+   if (c2) c2.textContent = String(nlTools.length);
+   if (c3) c3.textContent = String(plugins.length);
+
+   stage.innerHTML =
     activeTier === 'tier1'
-     ? `<div class="card" style="margin-bottom:14px;padding:12px 14px">
-         <div class="row-between" style="flex-wrap:wrap;gap:8px">
-          <div>
-           <b>${this._isMobileTarget() ? '零代码学习包（.kwpack.json · 手机/电脑通用）' : '零代码学习包（.kwpack.json · 本机即开即用，也可同步手机）'}</b>
-           <div class="tiny" style="margin-top:3px">打开开关就能生效专属讲解习惯，还能把配套复习卡送进草稿箱，支持单文件导出分享。</div>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-           <input type="file" id="kwPackFileInp" accept=".json,.kwpack.json" style="display:none">
-           <button type="button" class="btn sm primary" id="btnImportKwPack">+ 导入 .kwpack.json</button>
-          </div>
+     ? `<div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
+         <span class="tiny" style="color:var(--ink-2)">一键启用配套讲解规则与复习卡草稿</span>
+         <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <input type="file" id="kwPackFileInp" accept=".json,.kwpack.json" style="display:none">
+          <button type="button" class="btn sm primary" id="btnImportKwPack">${ICONS.plus}<span>导入学习包</span></button>
          </div>
         </div>
         <div class="grid-2 plugin-grid">
@@ -154,9 +167,9 @@ class _StudioHarnessPanel {
              <div style="min-width:0">
               <div class="plugin-title-line">
                <b>${esc(pk.name)}</b>
-               <span class="chip ok">${this._isMobileTarget() ? '手机/电脑通用' : '本机可用 · 可同步手机'}</span>
+               <span class="chip ok">通用</span>
               </div>
-              <div class="tiny" style="margin-top:3px">v${esc(pk.version || '1.0.0')} · 规则 ${(pk.rules || []).length} 条 · 附卡 ${(pk.cards || []).length} 张</div>
+              <div class="tiny" style="margin-top:3px">规则 ${(pk.rules || []).length} 条 · 复习卡 ${(pk.cards || []).length} 张</div>
              </div>
              <label class="switch">
               <input type="checkbox" data-toggle-pack="${esc(pk.id)}" ${pk.enabled ? 'checked' : ''}>
@@ -165,10 +178,10 @@ class _StudioHarnessPanel {
             </div>
             <p class="muted" style="font-size:13px;line-height:1.6;margin:0">${esc(pk.desc || '')}</p>
             <div class="plugin-foot">
-             <span class="chip">权限：仅提示词与草稿卡</span>
+             <span class="chip">提示词与草稿卡</span>
              <div style="margin-left:auto;display:flex;gap:4px">
-              ${(pk.cards || []).length ? `<button type="button" class="btn sm ghost" data-pack-drafts="${esc(pk.id)}">送卡片至草稿箱</button>` : ''}
-              <button type="button" class="btn sm ghost" data-export-pack="${esc(pk.id)}">导出 .kwpack</button>
+              ${(pk.cards || []).length ? `<button type="button" class="btn sm ghost" data-pack-drafts="${esc(pk.id)}">存入草稿箱</button>` : ''}
+              <button type="button" class="btn sm ghost" data-export-pack="${esc(pk.id)}">导出</button>
              </div>
             </div>
            </div>`
@@ -176,14 +189,14 @@ class _StudioHarnessPanel {
           .join('')}
         </div>`
      : activeTier === 'tier2'
-     ? `<div class="card" style="margin-bottom:14px;padding:14px 16px;display:grid;gap:10px">
-         <div>
-          <b>自然语言生成轻量学习小工具（提案 → 权限清单 → 规则静态检查 → 批准安装 → 版本回滚）</b>
-          <div class="tiny" style="margin-top:3px">描述你需要的小工具，先预览权限清单并执行规则静态检查（当前未实装独立运行时沙箱，仅检查外链、敏感词与长度），经你批准后才启用；密钥始终只存系统安全库，绝不写进工具包。</div>
+     ? `<div class="card" style="margin-bottom:14px;padding:13px 15px;display:grid;gap:10px">
+         <div class="row-between" style="flex-wrap:wrap;gap:6px">
+          <b>自定义对话小工具</b>
+          <span class="tiny" style="color:var(--ink-3)">静态校验通过后生效</span>
          </div>
          <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input class="input" id="nlToolIdeaInp" placeholder="例如：把十进制整数转成二进制/十六进制并标出位宽；或按步骤检查微积分换元法边界…" style="flex:1;min-width:220px">
-          <button type="button" class="btn primary" id="btnProposeNlTool">生成工具提案 →</button>
+          <input class="input" id="nlToolIdeaInp" placeholder="描述需要的小工具功能…" style="flex:1;min-width:200px">
+          <button type="button" class="btn primary" id="btnProposeNlTool">生成提案</button>
          </div>
          <div id="nlProposalHost"></div>
         </div>
@@ -198,9 +211,8 @@ class _StudioHarnessPanel {
                  <div class="plugin-title-line">
                   <b>${esc(nt.name)}</b>
                   <span class="chip accent mono">v${esc(nt.version || '1.0')}</span>
-                  <span class="chip ok">${this._isMobileTarget() ? '手机/电脑通用' : '本机可用 · 可同步手机'}</span>
                  </div>
-                 <div class="tiny" style="margin-top:3px">挂载入口：${esc(nt.mount_point || '对话快捷指令')} · 权限：${esc((nt.permissions || ['仅本机规则']).join(' / '))}</div>
+                 <div class="tiny" style="margin-top:3px">${esc(nt.mount_point || '对话快捷指令')}</div>
                 </div>
                 <label class="switch">
                  <input type="checkbox" data-toggle-nlt="${esc(nt.id)}" ${nt.enabled ? 'checked' : ''}>
@@ -209,19 +221,19 @@ class _StudioHarnessPanel {
                </div>
                <p class="muted" style="font-size:13px;line-height:1.6;margin:0">${esc(nt.summary || '')}</p>
                <div class="plugin-foot">
-                <button type="button" class="btn sm ghost" data-lint-nlt="${esc(nt.id)}">静态检查</button>
-                ${nt.prev_version ? `<button type="button" class="btn sm ghost" data-rollback-nlt="${esc(nt.id)}">↶ 回滚上版</button>` : ''}
+                <button type="button" class="btn sm ghost" data-lint-nlt="${esc(nt.id)}">校验</button>
+                ${nt.prev_version ? `<button type="button" class="btn sm ghost" data-rollback-nlt="${esc(nt.id)}">回滚</button>` : ''}
                 <button type="button" class="btn sm ghost danger" style="margin-left:auto" data-del-nlt="${esc(nt.id)}">卸载</button>
                </div>
               </div>`
              )
              .join('')
-           : `<div class="empty-state" style="grid-column:1/-1;padding:24px">暂未批准安装自然语言小工具。在上方输入想法即可先预览权限清单并执行规则静态检查。</div>`
+           : `<div class="empty-state" style="grid-column:1/-1;padding:22px">暂无已启用的自定义小工具</div>`
          }
         </div>`
      : `<div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
-         <span class="tiny">${this._isMobileTarget() ? '开发者扩展清单 · 已用通俗标签标出权限范围与移动端可用性' : '开发者扩展清单 · 已用好懂的标签标出本机权限与连手机可用性'}</span>
-         <button type="button" class="btn sm primary" id="btnInstallPlugin">+ 安装/编写开发者插件</button>
+         <span class="tiny" style="color:var(--ink-2)">管理工作台内置与自定义扩展</span>
+         <button type="button" class="btn sm primary" id="btnInstallPlugin">${ICONS.plus}<span>安装插件</span></button>
         </div>
         <div class="grid-2 plugin-grid">
          ${plugins
@@ -244,7 +256,7 @@ class _StudioHarnessPanel {
                 <b>${esc(p.name)}</b>
                 <span class="tiny mono">v${esc(p.version)}</span>
                </div>
-               <div class="tiny" style="margin-top:2px">${esc(p.author)} / ${p.builtin ? '内置核心' : '自定义安装'}</div>
+               <div class="tiny" style="margin-top:2px">${p.builtin ? '内置核心' : '自定义'}</div>
               </div>
              </div>
              <label class="switch">
@@ -252,15 +264,15 @@ class _StudioHarnessPanel {
               <span class="track"></span>
              </label>
             </div>
-            <p class="muted" style="font-size:13px;line-height:1.62;margin:0">${esc(cleanDesc)}</p>
+            <p class="muted" style="font-size:13px;line-height:1.6;margin:0">${esc(cleanDesc)}</p>
             <div style="display:flex;gap:5px;flex-wrap:wrap">
-             <span class="chip ${mobReady ? 'ok' : 'warn'}">${this._isMobileTarget() ? (mobReady ? '手机/电脑通用' : '仅配对电脑可用') : (mobReady ? '本机与连手机都能用' : '电脑端专属 · 本机直接运行')}</span>
+             <span class="chip ${mobReady ? 'ok' : 'warn'}">${mobReady ? '双端通用' : '桌面端'}</span>
              ${perms.map((pm) => `<span class="chip">${esc(pm)}</span>`).join('')}
             </div>
             <div class="plugin-foot">
-             ${cmdCount ? `<span class="chip accent">快捷指令 ${cmdCount} 项</span>` : ''}
-             ${toolCount ? `<span class="chip">辅助能力 ${toolCount} 项</span>` : ''}
-             ${p.manifest?.ui_mount === 'chat_logic_dag' ? `<button type="button" class="btn sm" data-open-pl-ui="${esc(p.id)}">打开画布 →</button>` : ''}
+             ${cmdCount ? `<span class="chip accent">指令 ${cmdCount}</span>` : ''}
+             ${toolCount ? `<span class="chip">工具 ${toolCount}</span>` : ''}
+             ${p.manifest?.ui_mount === 'chat_logic_dag' ? `<button type="button" class="btn sm" data-open-pl-ui="${esc(p.id)}">打开画布</button>` : ''}
              <div style="margin-left:auto;display:flex;gap:4px">
               ${p.manifest?.settings_schema?.length ? `<button type="button" class="btn sm ghost" data-cfg-pl="${esc(p.id)}">配置</button>` : ''}
               <button type="button" class="btn sm ghost" data-export-pl="${esc(p.id)}">清单</button>
@@ -270,16 +282,25 @@ class _StudioHarnessPanel {
            </div>`;
           })
           .join('')}
-        </div>`
-   }
-  `;
+        </div>`;
 
-  box.querySelector('#pluginTierSeg')?.addEventListener('click', (e) => {
+   bindTierEvents(stage);
+   if (dir !== 0) animateTabStageSwap(stage, dir);
+  };
+
+  tierSeg?.addEventListener('click', (e) => {
    const b = e.target.closest('[data-tier]');
-   if (!b) return;
-   this._pluginTier = b.dataset.tier;
-   this.renderPlugins(box);
+   if (!b || b.dataset.tier === activeTier) return;
+   const prevIdx = TIER_ORDER.indexOf(activeTier);
+   const nextIdx = TIER_ORDER.indexOf(b.dataset.tier);
+   activeTier = b.dataset.tier;
+   this._pluginTier = activeTier;
+   tierSeg.querySelectorAll('[data-tier]').forEach((x) => x.classList.toggle('on', x === b));
+   tierSeg._kwSyncGlide?.(true);
+   renderTierContent(nextIdx > prevIdx ? 1 : -1);
   });
+
+  const bindTierEvents = (box) => {
 
   // 第一层：零代码学习包事件
   const packInp = box.querySelector('#kwPackFileInp');
@@ -305,8 +326,8 @@ class _StudioHarnessPanel {
     };
     packs = [item, ...packs.filter((x) => x.id !== item.id)];
     this._saveZeroCodePacks(packs);
-    toast(this._isMobileTarget() ? `已导入学习包 ${item.name}` : `已导入学习包 ${item.name}（本机与连手机都能用）`, '✓');
-    await this.renderPlugins(box);
+    toast(`已导入学习包 ${item.name}`, '✓');
+    renderTierContent(0);
    } catch (err) {
     toast(`导入失败：${err.message}`, '✕');
    }
@@ -503,11 +524,11 @@ class _StudioHarnessPanel {
     saveLocalLearnRules(rules);
     toast(
      proposal.synced_backend
-      ? `已批准并同步到 AI 技能库：${proposal.name} v${proposal.version}`
-      : `已保存至本机规则：${proposal.name} v${proposal.version}`,
+      ? `已启用小工具：${proposal.name} v${proposal.version}`
+      : `已保存小工具：${proposal.name} v${proposal.version}`,
      '✓'
     );
-    await this.renderPlugins(box);
+    renderTierContent(0);
    };
   });
 
@@ -520,16 +541,7 @@ class _StudioHarnessPanel {
     this._saveNlTools(nlTools);
     const rules = loadLocalLearnRules().map((r) => (r.id === id ? { ...r, enabled: item.enabled } : r));
     saveLocalLearnRules(rules);
-    toast(
-     this._isMobileTarget()
-      ? item.enabled
-        ? `已开启 ${item.name}`
-        : `已关闭 ${item.name}`
-      : item.enabled
-        ? `已开启 ${item.name}`
-        : `已关闭 ${item.name}`,
-     '✓'
-    );
+    toast(item.enabled ? `已开启 ${item.name}` : `已关闭 ${item.name}`, '✓');
    };
   });
   box.querySelectorAll('[data-lint-nlt]').forEach((b) => {
@@ -539,10 +551,10 @@ class _StudioHarnessPanel {
     const res = await runStaticRuleCheck(item);
     toast(
      res.ok
-      ? `静态检查通过（未实装独立运行时沙箱）：${item.name} 无外链或敏感词`
-      : `静态检查未通过：${(res.issues || []).join('；') || res.notice}`,
+      ? `校验通过：${item.name}`
+      : `校验未通过：${(res.issues || []).join('；') || res.notice}`,
      res.ok ? '✓' : '△',
-     4200
+     3600
     );
    };
   });
@@ -553,8 +565,8 @@ class _StudioHarnessPanel {
     if (idx < 0 || !nlTools[idx].prev_version) return;
     nlTools[idx] = { ...nlTools[idx].prev_version };
     this._saveNlTools(nlTools);
-    toast(`已回滚至上一版本 v${nlTools[idx].version}`, '↶');
-    await this.renderPlugins(box);
+    toast(`已回滚至 v${nlTools[idx].version}`, '↶');
+    renderTierContent(0);
    };
   });
   box.querySelectorAll('[data-del-nlt]').forEach((b) => {
@@ -564,7 +576,7 @@ class _StudioHarnessPanel {
     this._saveNlTools(nlTools);
     saveLocalLearnRules(loadLocalLearnRules().filter((r) => r.id !== id));
     toast('已卸载该小工具', '×');
-    await this.renderPlugins(box);
+    renderTierContent(0);
    };
   });
 
@@ -628,7 +640,8 @@ class _StudioHarnessPanel {
        await this.app.chat.refreshMeta();
        close();
        toast('插件配置已保存', '✓');
-       await this.renderPlugins(box);
+       plugins = await api.get('/api/harness/plugins').catch(() => plugins);
+       renderTierContent(0);
       };
      },
     });
@@ -651,7 +664,8 @@ class _StudioHarnessPanel {
     await api.del(`/api/harness/plugins/${btn.dataset.delPl}`);
     await this.app.chat.refreshMeta();
     toast('已卸载自定义插件', '✕');
-    await this.renderPlugins(box);
+    plugins = await api.get('/api/harness/plugins').catch(() => []);
+    renderTierContent(0);
    };
   });
 
@@ -676,25 +690,25 @@ class _StudioHarnessPanel {
     },
    };
    openModal({
-    title: '安装 / 编写开发者插件 (JSON Manifest)',
-    width: 660,
-    bodyHTML: `<p class="tiny" style="margin:0 0 8px">插件可声明快捷指令、辅助工具与技能，绝不携带密钥。</p>
-     <textarea class="textarea mono" id="newPluginJson" rows="14" style="font-size:12px">${esc(JSON.stringify(sample, null, 2))}</textarea>`,
-    footHTML: `<button type="button" class="btn primary" id="confirmInstallPl">安装并启用 →</button>`,
+    title: '安装开发者插件',
+    width: 640,
+    bodyHTML: `<textarea class="textarea mono" id="newPluginJson" rows="13" style="font-size:12px">${esc(JSON.stringify(sample, null, 2))}</textarea>`,
+    footHTML: `<button type="button" class="btn primary" id="confirmInstallPl">安装并启用</button>`,
     onMount: (mRoot, close) => {
      mRoot.querySelector('#confirmInstallPl').onclick = async () => {
       try {
        const data = JSON.parse(mRoot.querySelector('#newPluginJson').value);
        const valRes = await api.post('/api/harness/plugins/validate', data).catch(() => null);
        if (valRes && !valRes.ok) {
-        toast(`插件清单静态检查未通过：${(valRes.issues || []).join('；') || valRes.notice}`, '△', 4200);
+        toast(`清单校验未通过：${(valRes.issues || []).join('；') || valRes.notice}`, '△', 4200);
         return;
        }
        await api.post('/api/harness/plugins', data);
        await this.app.chat.refreshMeta();
        close();
-       toast(`插件${data.name}安装成功`, '✓');
-       await this.renderPlugins(box);
+       toast(`插件 ${data.name} 已安装`, '✓');
+       plugins = await api.get('/api/harness/plugins').catch(() => plugins);
+       renderTierContent(0);
       } catch (e) {
        toast(`安装失败: ${e.message}`, '✕');
       }
@@ -702,6 +716,9 @@ class _StudioHarnessPanel {
     },
    });
   });
+  };
+
+  renderTierContent(0);
  }
 
  /* ==================== 3. 工具注册表、权限策略、自定义工具与试运行 ==================== */
@@ -928,12 +945,14 @@ class _StudioHarnessPanel {
   });
 
   box.querySelectorAll('[data-pol-tool]').forEach((seg) => {
+   attachFluidSegSlider(seg, { itemSelector: 'button', activeClass: 'on' });
    seg.onclick = async (e) => {
     const b = e.target.closest('[data-p]');
     if (!b) return;
     const name = seg.dataset.polTool;
-    await api.put(`/api/harness/tools/${name}`, { policy: b.dataset.p });
     seg.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+    seg._kwSyncGlide?.(true);
+    await api.put(`/api/harness/tools/${name}`, { policy: b.dataset.p });
     toast(`${name} 权限已设为：${POL_ZH[b.dataset.p] || b.dataset.p}`, '✓');
    };
   });
@@ -962,9 +981,9 @@ class _StudioHarnessPanel {
       <div class="tiny" style="margin-bottom:6px">输入参数 (JSON)</div>
       <textarea class="textarea mono" id="toolRunArgs" rows="5">${esc(JSON.stringify(sampleArgs, null, 2))}</textarea>
       <div class="tiny" style="margin:12px 0 6px">执行输出</div>
-      <div class="card prose" id="toolRunOut" style="min-height:80px;font-size:13px">点击下方运行按钮查看输出</div>
+      <div class="card prose" id="toolRunOut" style="min-height:80px;font-size:13px;color:var(--ink-3)">待运行</div>
      `,
-     footHTML: `<button type="button" class="btn primary" id="execToolNow">执行工具 →</button>`,
+     footHTML: `<button type="button" class="btn primary" id="execToolNow">执行</button>`,
      onMount: (mRoot) => {
       mRoot.querySelector('#execToolNow').onclick = async () => {
        const outEl = mRoot.querySelector('#toolRunOut');
@@ -990,15 +1009,15 @@ class _StudioHarnessPanel {
     width: 580,
     bodyHTML: `
      <div style="display:grid;gap:10px">
-      <input class="input mono" id="ctName" placeholder="英文工具标识，例如 integrate_definite">
-      <input class="input" id="ctDesc" placeholder="工具描述（供 AI 理解何时调用）">
+      <input class="input mono" id="ctName" placeholder="英文工具标识">
+      <input class="input" id="ctDesc" placeholder="工具用途说明">
       <select class="input" id="ctKind">
-       <option value="sympy">SymPy 符号数学工具（表达式模板）</option>
-       <option value="http">HTTP 外部接口工具（GET / POST）</option>
-       <option value="template">结构化文本模板工具</option>
+       <option value="sympy">SymPy 符号数学工具</option>
+       <option value="http">HTTP 接口工具</option>
+       <option value="template">文本模板工具</option>
       </select>
-      <input class="input mono" id="ctExpr" value="diff({fn}, x)" placeholder="SymPy 表达式 / URL / 模板（用 {参数名} 占位）">
-      <input class="input mono" id="ctParam" value="fn" placeholder="参数名（逗号分隔，如 fn）">
+      <input class="input mono" id="ctExpr" value="diff({fn}, x)" placeholder="表达式 / URL / 模板（{参数名}）">
+      <input class="input mono" id="ctParam" value="fn" placeholder="参数名（逗号分隔）">
      </div>
     `,
     footHTML: `<button type="button" class="btn primary" id="saveCtBtn">保存工具 →</button>`,
@@ -1070,6 +1089,9 @@ class _StudioHarnessPanel {
    verify_code_snippet: '沙箱运行',
    load_skill: '加载技能',
    discover_extra_tools: '解锁扩展',
+   audit_vault: '笔记库体检',
+   curate_vault: '自动整理修复',
+   manage_vault_folders: '管理目录',
   };
   const curProto = protoInfo?.current || 'hybrid_bc';
   const protoModes = Array.isArray(protoInfo?.modes) ? protoInfo.modes : [];

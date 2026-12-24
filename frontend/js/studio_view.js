@@ -205,23 +205,23 @@ const BG_MOTIF_OPTIONS = [
  },
  {
   id: 'golden_spiral',
-  label: '黄金螺线',
-  sub: '对数等角旋臂',
+  label: '星芒点阵',
+  sub: '游标点阵聚光',
   followable: true,
   mobileFollowable: false,
   maxMotion: 3,
-  motionNote: '极点固定，光标牵引旋臂相位并点亮近域切向弧光',
-  svg: `<svg viewBox="0 0 36 22" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M21 11.5a1.8 1.8 0 0 1 2.4-1.6 3.5 3.5 0 0 1 2.2 4.2 6.2 6.2 0 0 1-7.4 3.9 9.5 9.5 0 0 1-6.8-11.2 13 13 0 0 1 15.2-4.2"/></svg>`,
+  motionNote: '精密微点矩阵配 4×4 游标十字准星，极光相位波舒缓呼吸，光标近域触发磁力聚光与微幅排斥',
+  svg: `<svg viewBox="0 0 36 22" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M7.5 6h3M9 4.5v3M25.5 16h3M27 14.5v3"/><circle cx="15" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="21" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="27" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="9" cy="11" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="11" r="1.5" fill="currentColor" stroke="none"/><circle cx="21" cy="11" r="1.9" fill="currentColor" stroke="none"/><circle cx="27" cy="11" r="1.3" fill="currentColor" stroke="none"/><circle cx="9" cy="16" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="16" r="1.1" fill="currentColor" stroke="none"/><circle cx="21" cy="16" r="1.4" fill="currentColor" stroke="none"/></svg>`,
  },
  {
   id: 'lissajous',
-  label: '谐振波纹',
-  sub: '耦合驻波干涉',
+  label: '等距晶格',
+  sub: '测地晶脉流光',
   followable: true,
   mobileFollowable: false,
   maxMotion: 3,
-  motionNote: '光标化作谐振波源，与背景驻波实时叠加产生干涉涟漪',
-  svg: `<svg viewBox="0 0 36 22" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M3 11c4-7 8 7 12 0s8-7 12 0 4 5 6 0"/><path d="M3 15c5-5 10 5 15 0s10-5 15 0" opacity="0.5"/></svg>`,
+  motionNote: '60° 正三角测地线织络笔直稳定，微光脉冲沿三轴晶脉滑行，光标悬停点亮局部六角晶胞',
+  svg: `<svg viewBox="0 0 36 22" fill="none" stroke="currentColor" stroke-width="1.05" stroke-linecap="round" aria-hidden="true"><path d="M3 5.5h30M3 11h30M3 16.5h30" opacity="0.52"/><path d="M7 2l10.4 18M16.5 2l10.4 18M29 2L18.6 20M19.5 2L9.1 20" opacity="0.68"/><circle cx="18" cy="11" r="1.5" fill="currentColor" stroke="none"/></svg>`,
  },
  {
   id: 'polar',
@@ -398,10 +398,13 @@ function mountBgLivePreviewCanvas(canvas, getState) {
   ctx.save();
   ctx.scale(dpr, dpr);
   const cs = getComputedStyle(document.documentElement);
-  const bg = cs.getPropertyValue('--bg').trim() || '#F6F2E9';
+  const bg = cs.getPropertyValue('--stage-bg').trim() || cs.getPropertyValue('--bg').trim() || '#F6F2E9';
   const ink = cs.getPropertyValue('--ink').trim() || '#231D17';
   const accent = cs.getPropertyValue('--accent').trim() || '#9A521E';
   const isDark = document.documentElement.dataset.theme === 'dark';
+  const baseLineAlpha = isDark ? 0.11 : 0.088;
+  const baseSubAlpha = isDark ? 0.075 : 0.058;
+  const baseAccAlpha = isDark ? 0.22 : 0.18;
 
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
@@ -429,8 +432,8 @@ function mountBgLivePreviewCanvas(canvas, getState) {
    const minSide = Math.max(80, Math.min(w, h));
    ctx.lineWidth = 1;
    ctx.strokeStyle = ink;
-   ctx.globalAlpha = isDark ? 0.24 : 0.18;
-   const followAmp = allowFollowNow ? 1.0 : motion > 0 ? 0.30 : 0.0;
+   ctx.globalAlpha = baseLineAlpha;
+   const followAmp = allowFollowNow ? 1.0 : motion > 0 ? 0.26 : 0.0;
    const warpPt = (px, py) => {
     if (followAmp <= 0.001) return [px, py];
     const dx = px - fx;
@@ -438,15 +441,15 @@ function mountBgLivePreviewCanvas(canvas, getState) {
     const r2 = dx * dx + dy * dy;
     const sigma = minSide * 0.28;
     const gauss = Math.exp(-r2 / (2 * sigma * sigma));
-    const lens = 0.30 * followAmp * gauss;
-    const shear = 0.085 * followAmp * gauss * (1 - gauss);
+    const lens = 0.28 * followAmp * gauss;
+    const shear = 0.08 * followAmp * gauss * (1 - gauss);
     return [px + dx * lens - dy * shear, py + dy * lens + dx * shear];
    };
 
    if (motif === 'inversion_grid') {
-    const step = Math.max(18, Math.round(minSide * 0.145));
-    const driftX = motion > 0 ? Math.sin(t * 0.68) * 6 : 0;
-    const driftY = motion > 0 ? Math.cos(t * 0.56) * 5 : 0;
+    const step = Math.max(24, Math.round(minSide * 0.24));
+    const driftX = motion > 0 ? Math.sin(t * 0.68) * 5 : 0;
+    const driftY = motion > 0 ? Math.cos(t * 0.56) * 4 : 0;
     for (let x = -step; x <= w + step; x += step) {
      ctx.beginPath();
      for (let y = 0; y <= h; y += 5) {
@@ -465,133 +468,155 @@ function mountBgLivePreviewCanvas(canvas, getState) {
      }
      ctx.stroke();
     }
-    // 网格交点粒子微光（近域跟随指针点亮强调色）
     const sigmaNode = minSide * 0.34;
     for (let x = 0; x <= w + step; x += step) {
      for (let y = 0; y <= h + step; y += step) {
       const [wx, wy] = warpPt(x + driftX, y + driftY);
       const d2 = (wx - fx) * (wx - fx) + (wy - fy) * (wy - fy);
       const g = Math.exp(-d2 / (2 * sigmaNode * sigmaNode));
-      const pulse = 0.55 + 0.45 * Math.sin(t * 1.6 + x * 0.05 + y * 0.07);
+      const pulse = 0.58 + 0.42 * Math.sin(t * 1.4 + x * 0.05 + y * 0.07);
       ctx.fillStyle = g > 0.25 && followAmp > 0.2 ? accent : ink;
-      ctx.globalAlpha = g > 0.25 && followAmp > 0.2 ? (isDark ? 0.68 : 0.56) * g : (isDark ? 0.24 : 0.17) * pulse;
+      ctx.globalAlpha = g > 0.25 && followAmp > 0.2 ? baseAccAlpha * 1.35 * g : baseLineAlpha * 0.85 * pulse;
       ctx.beginPath();
-      ctx.arc(wx, wy, g > 0.25 && followAmp > 0.2 ? 1.85 : 1.15, 0, Math.PI * 2);
+      ctx.arc(wx, wy, g > 0.25 && followAmp > 0.2 ? 1.6 : 1.05, 0, Math.PI * 2);
       ctx.fill();
      }
     }
     if (followAmp > 0.25) {
      ctx.strokeStyle = accent;
-     ctx.globalAlpha = isDark ? 0.46 : 0.36;
+     ctx.globalAlpha = baseAccAlpha * 0.95;
      ctx.beginPath();
-     ctx.arc(fx, fy, minSide * 0.15, 0, Math.PI * 2);
+     ctx.arc(fx, fy, minSide * 0.16, 0, Math.PI * 2);
      ctx.stroke();
     }
    } else if (motif === 'golden_spiral') {
-    const ax = w * 0.618;
-    const ay = h * 0.5;
-    const followOn = motion >= 3 && !st.isMob;
-    const fDx = fx - ax;
-    const fDy = fy - ay;
-    const fDist = Math.hypot(fDx, fDy);
-    const fDenom = fDist + minSide * 0.1;
-    const fDistNorm = fDist / Math.max(minSide, 1);
-    const phaseShift = followOn ? 0.72 * (fDy / fDenom) + 0.50 * (fDx / fDenom) + 0.85 * fDistNorm : 0;
-    const spiralSigma = minSide * 0.36;
-    const bendSpiral = (px, py) => {
-     if (!followOn) return [px, py];
-     const dx = px - fx;
-     const dy = py - fy;
-     const g = Math.exp(-(dx * dx + dy * dy) / (2 * spiralSigma * spiralSigma));
-     return [px + dy * 0.15 * g + dx * 0.08 * g, py - dx * 0.15 * g + dy * 0.08 * g];
-    };
-    const rScale = minSide / 110;
-    ctx.strokeStyle = ink;
-    ctx.globalAlpha = isDark ? 0.14 : 0.11;
-    [10, 16.2, 26.2, 42.4, 68.5].forEach((rr) => {
-     ctx.beginPath();
-     ctx.arc(ax, ay, rr * rScale, 0, Math.PI * 2);
-     ctx.stroke();
-    });
-    for (let arm = 0; arm < 3; arm++) {
-     ctx.strokeStyle = ink;
-     ctx.globalAlpha = isDark ? 0.28 : 0.22;
-     ctx.lineWidth = 1.1;
-     ctx.beginPath();
-     const pts = [];
-     for (let i = 0; i <= 108; i++) {
-      const ang = i * 0.11 + t * 0.42 + phaseShift + (arm * Math.PI * 2) / 3;
-      const r = 4.0 * rScale * Math.exp(0.3063489 * i * 0.11);
-      const [wx, wy] = bendSpiral(ax + Math.cos(ang) * r, ay + Math.sin(ang) * r);
-      pts.push([wx, wy]);
-      if (i === 0) ctx.moveTo(wx, wy);
-      else ctx.lineTo(wx, wy);
+    // 星芒点阵（1:1 对齐增强版 WebGL 着色器：微点矩阵 + 4×4 游标微十字 + 高辨识极光呼吸波 + 漫游/光标聚光位移）
+    const pitch = Math.max(15, Math.round(minSide * 0.165));
+    const followWeight = motion >= 3 ? 1.0 : motion > 0 ? 0.44 : 0.0;
+    const spotSigma = minSide * 0.36;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const maxI = Math.ceil(w / (2 * pitch)) + 1;
+    const maxJ = Math.ceil(h / (2 * pitch)) + 1;
+    ctx.lineWidth = 1.15;
+    for (let i = -maxI; i <= maxI; i++) {
+     for (let j = -maxJ; j <= maxJ; j++) {
+      let px = cx + i * pitch;
+      let py = cy + j * pitch;
+      const dx = px - fx;
+      const dy = py - fy;
+      const dist = Math.hypot(dx, dy);
+      const g = followWeight > 0 ? Math.exp(-(dist * dist) / (2 * spotSigma * spotSigma)) * followWeight : 0;
+      if (g > 0.01) {
+       const push = 4.8 * g * (1 - 0.38 * g);
+       px += (dx / (dist + 1)) * push;
+       py += (dy / (dist + 1)) * push;
+      }
+      if (px < -4 || px > w + 4 || py < -4 || py > h + 4) continue;
+      const phaseWave =
+       motion > 0
+        ? 0.5 + 0.5 * Math.sin(i * 0.32 + j * 0.25 - t * 0.78) * Math.cos(i * 0.16 - j * 0.20 + t * 0.48)
+        : 0.52;
+      const gleam = phaseWave > 0.36 ? Math.min(1, (phaseWave - 0.36) / 0.56) : 0;
+      const isCross = Math.abs(i) % 4 === 0 && Math.abs(j) % 4 === 0;
+      const useAcc = g > 0.18 || gleam > 0.32;
+      const alpha = useAcc
+       ? Math.min(0.48, baseAccAlpha * (0.82 + 1.15 * Math.max(g, gleam * 0.72)))
+       : Math.min(0.32, baseLineAlpha * (1.28 + 0.45 * gleam));
+      if (isCross) {
+       const arm = 3.2 + 0.48 * gleam + 0.95 * g;
+       ctx.strokeStyle = useAcc ? accent : ink;
+       ctx.globalAlpha = Math.min(0.54, alpha * 1.12);
+       ctx.beginPath();
+       ctx.moveTo(px - arm, py);
+       ctx.lineTo(px + arm, py);
+       ctx.moveTo(px, py - arm);
+       ctx.lineTo(px, py + arm);
+       ctx.stroke();
+      } else {
+       const rad = 1.18 + 0.50 * gleam + 0.78 * g;
+       ctx.fillStyle = useAcc ? accent : ink;
+       ctx.globalAlpha = alpha;
+       ctx.beginPath();
+       ctx.arc(px, py, rad, 0, Math.PI * 2);
+       ctx.fill();
+      }
      }
-     ctx.stroke();
-     if (followOn) {
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.45;
-      for (let i = 1; i < pts.length; i++) {
-       const mx = (pts[i - 1][0] + pts[i][0]) * 0.5;
-       const my = (pts[i - 1][1] + pts[i][1]) * 0.5;
-       const d2 = (mx - fx) * (mx - fx) + (my - fy) * (my - fy);
-       const g = Math.exp(-d2 / (2 * spiralSigma * spiralSigma));
-       if (g > 0.14) {
-        ctx.globalAlpha = (isDark ? 0.72 : 0.60) * g;
-        ctx.beginPath();
-        ctx.moveTo(pts[i - 1][0], pts[i - 1][1]);
-        ctx.lineTo(pts[i][0], pts[i][1]);
-        ctx.stroke();
+    }
+   } else if (motif === 'lissajous') {
+    // 等距晶格（1:1 对齐温润版 WebGL 着色器：0°/+60°/-60° 正三角测地织络 + 舒缓彗星光脉冲 + 漫游/光标六角晶胞微辉）
+    const triH = Math.max(22, Math.round(minSide * 0.225));
+    const triSide = (2 * triH) / Math.sqrt(3);
+    const followWeight = motion >= 3 ? 1.0 : motion > 0 ? 0.42 : 0.0;
+    const hexSigma = minSide * 0.35;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+
+    const dirs = [
+     { nx: 0, ny: 1, tx: 1, ty: 0, speed: 0.68, ph: 1.7, rem: 0 },
+     { nx: 0.8660254, ny: 0.5, tx: -0.5, ty: 0.8660254, speed: -0.58, ph: 2.1, rem: 1 },
+     { nx: -0.8660254, ny: 0.5, tx: -0.5, ty: -0.8660254, speed: 0.50, ph: 1.4, rem: 2 },
+    ];
+    const maxK = Math.ceil(Math.hypot(w, h) / triH) + 1;
+    const diag = Math.hypot(w, h);
+    for (const d of dirs) {
+     for (let k = -maxK; k <= maxK; k++) {
+      const ox = cx + d.nx * (k * triH);
+      const oy = cy + d.ny * (k * triH);
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 1;
+      ctx.globalAlpha = Math.min(0.28, baseLineAlpha * 0.94);
+      ctx.beginPath();
+      ctx.moveTo(ox - d.tx * diag, oy - d.ty * diag);
+      ctx.lineTo(ox + d.tx * diag, oy + d.ty * diag);
+      ctx.stroke();
+
+      const activePulseTrack = motion > 0 && Math.abs(k + d.rem) % 3 === 0;
+      if (activePulseTrack || followWeight > 0) {
+       ctx.strokeStyle = accent;
+       ctx.lineWidth = 1.25;
+       const stepS = 9;
+       for (let s = -diag * 0.65; s < diag * 0.65; s += stepS) {
+        const x0 = ox + d.tx * s;
+        const y0 = oy + d.ty * s;
+        if (x0 < -14 || x0 > w + 14 || y0 < -14 || y0 > h + 14) continue;
+        const x1 = ox + d.tx * (s + stepS);
+        const y1 = oy + d.ty * (s + stepS);
+        const pulseCos = activePulseTrack ? Math.cos((s / triH) * 0.76 - t * d.speed + k * d.ph) : -1;
+        const pulseVal = pulseCos > 0.60 ? (pulseCos - 0.60) / 0.40 : 0;
+        const g = followWeight > 0 ? Math.exp(-((x0 - fx) ** 2 + (y0 - fy) ** 2) / (2 * hexSigma * hexSigma)) * followWeight : 0;
+        const aSeg = Math.min(0.50, Math.max(pulseVal * baseAccAlpha * 1.18, g * baseAccAlpha * 1.25));
+        if (aSeg > 0.025) {
+         ctx.globalAlpha = aSeg;
+         ctx.beginPath();
+         ctx.moveTo(x0, y0);
+         ctx.lineTo(x1, y1);
+         ctx.stroke();
+        }
        }
       }
-      ctx.lineWidth = 1;
      }
     }
-    ctx.strokeStyle = accent;
-    ctx.globalAlpha = 0.46;
-    ctx.beginPath();
-    ctx.arc(ax, ay, 8.5 * rScale, 0, Math.PI * 2);
-    ctx.stroke();
-   } else if (motif === 'lissajous') {
-    const followOn = motion >= 3 && !st.isMob;
-    const waveSigma = minSide * 0.42;
-    const rows = 6;
-    for (let row = 0; row < rows; row++) {
-     const baseY = h * (0.12 + (row / (rows - 1)) * 0.76);
-     const isMain = row === 2 || row === 3;
-     ctx.strokeStyle = isMain ? accent : ink;
-     ctx.lineWidth = isMain ? 1.2 : 0.95;
-     ctx.globalAlpha = isMain ? (isDark ? 0.36 : 0.28) : (isDark ? 0.24 : 0.18);
-     ctx.beginPath();
-     for (let x = 0; x <= w; x += 2.5) {
-      const ph = (x / Math.max(w, 1)) * 7.2;
-      let y0 =
-       baseY +
-       Math.sin(ph * 1.35 + t * 0.92 + row * 0.72) * (minSide * 0.058) +
-       Math.cos(ph * 0.75 - t * 0.65 - row * 0.42) * (minSide * 0.026);
-      if (followOn) {
-       const dist = Math.hypot(x - fx, y0 - fy);
-       const env = Math.exp(-(dist * dist) / (2 * waveSigma * waveSigma));
-       y0 += Math.cos(dist * 0.26 - t * 3.2) * (minSide * 0.068) * env;
-      }
-      if (x === 0) ctx.moveTo(x, y0);
-      else ctx.lineTo(x, y0);
-     }
-     ctx.stroke();
-    }
-    if (followOn) {
-     for (let k = 0; k < 3; k++) {
-      const maxR = minSide * 0.42;
-      const rr = ((t * 24 + k * (maxR / 3)) % maxR) + 6;
-      const env = Math.max(0, 1 - rr / maxR);
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.2;
-      ctx.globalAlpha = (isDark ? 0.56 : 0.46) * env;
+
+    const maxRow = Math.ceil(h / (2 * triH)) + 1;
+    const maxCol = Math.ceil(w / (2 * triSide)) + 2;
+    for (let r = -maxRow; r <= maxRow; r++) {
+     const vy = cy + r * triH;
+     if (vy < -3 || vy > h + 3) continue;
+     const rowShift = (Math.abs(r) % 2) * (triSide * 0.5);
+     for (let c = -maxCol; c <= maxCol; c++) {
+      const vx = cx + c * triSide + rowShift;
+      if (vx < -3 || vx > w + 3) continue;
+      const g = followWeight > 0 ? Math.exp(-((vx - fx) ** 2 + (vy - fy) ** 2) / (2 * hexSigma * hexSigma)) * followWeight : 0;
+      const vBreath = motion > 0 ? 0.68 + 0.32 * Math.sin(t * 0.95 + r * 0.9 + c * 1.1) : 0.88;
+      ctx.fillStyle = g > 0.18 ? accent : ink;
+      ctx.globalAlpha = g > 0.18 ? Math.min(0.52, baseAccAlpha * 1.32 * g) : Math.min(0.34, baseLineAlpha * 1.12 * vBreath);
       ctx.beginPath();
-      ctx.arc(fx, fy, rr, 0, Math.PI * 2);
-      ctx.stroke();
+      ctx.arc(vx, vy, g > 0.18 ? 1.55 : 1.15, 0, Math.PI * 2);
+      ctx.fill();
      }
     }
+    ctx.lineWidth = 1;
    } else if (motif === 'polar') {
     const ox = w * 0.5;
     const oy = h * 0.5;
@@ -600,15 +625,14 @@ function mountBgLivePreviewCanvas(canvas, getState) {
      const r = rUnit * ratio;
      ctx.strokeStyle = ink;
      ctx.lineWidth = 1;
-     ctx.globalAlpha = isDark ? 0.24 : 0.19;
+     ctx.globalAlpha = baseLineAlpha;
      const rr = r + (motion > 0 ? Math.sin(t * 0.8 - idx * 0.65) * 1.2 : 0);
      ctx.beginPath();
      ctx.arc(ox, oy, rr, 0, Math.PI * 2);
      ctx.stroke();
     });
-    // 12 主子午线 + 外圈 36 格游标刻度
     ctx.strokeStyle = ink;
-    ctx.globalAlpha = isDark ? 0.16 : 0.12;
+    ctx.globalAlpha = baseSubAlpha;
     for (let k = 0; k < 6; k++) {
      const a = (k * Math.PI) / 6 + t * 0.11;
      const len = Math.max(w, h) * 0.65;
@@ -620,7 +644,7 @@ function mountBgLivePreviewCanvas(canvas, getState) {
      ctx.lineTo(ox - Math.cos(a) * len, oy - Math.sin(a) * len);
      ctx.stroke();
     }
-    ctx.globalAlpha = isDark ? 0.22 : 0.16;
+    ctx.globalAlpha = baseLineAlpha * 0.85;
     for (let k = 0; k < 36; k++) {
      const a = (k * Math.PI * 2) / 36 - t * 0.06;
      const rIn = rUnit * 0.64;
@@ -630,37 +654,36 @@ function mountBgLivePreviewCanvas(canvas, getState) {
      ctx.lineTo(ox + Math.cos(a) * rOut, oy + Math.sin(a) * rOut);
      ctx.stroke();
     }
-    // 双轨反向巡航强调色星弧 + 轨道星点
     const r1 = rUnit * 0.46;
     const r2 = rUnit * 0.70;
     const a1 = t * 0.52;
     const a2 = -t * 0.36;
     ctx.strokeStyle = accent;
-    ctx.lineWidth = 1.6;
-    ctx.globalAlpha = isDark ? 0.62 : 0.52;
+    ctx.lineWidth = 1.4;
+    ctx.globalAlpha = baseAccAlpha * 1.15;
     ctx.beginPath();
     ctx.arc(ox, oy, r1, a1, a1 + Math.PI * 0.62);
     ctx.stroke();
     ctx.fillStyle = accent;
     ctx.beginPath();
-    ctx.arc(ox + Math.cos(a1 + Math.PI * 0.62) * r1, oy + Math.sin(a1 + Math.PI * 0.62) * r1, 2.3, 0, Math.PI * 2);
+    ctx.arc(ox + Math.cos(a1 + Math.PI * 0.62) * r1, oy + Math.sin(a1 + Math.PI * 0.62) * r1, 2.0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.globalAlpha = isDark ? 0.46 : 0.36;
+    ctx.globalAlpha = baseAccAlpha * 0.85;
     ctx.beginPath();
     ctx.arc(ox, oy, r2, a2, a2 + Math.PI * 0.50);
     ctx.stroke();
     ctx.beginPath();
-    ctx.arc(ox + Math.cos(a2 + Math.PI * 0.50) * r2, oy + Math.sin(a2 + Math.PI * 0.50) * r2, 2.0, 0, Math.PI * 2);
+    ctx.arc(ox + Math.cos(a2 + Math.PI * 0.50) * r2, oy + Math.sin(a2 + Math.PI * 0.50) * r2, 1.8, 0, Math.PI * 2);
     ctx.fill();
     ctx.lineWidth = 1;
    }
 
    if (allowFollowNow) {
     ctx.strokeStyle = accent;
-    ctx.globalAlpha = 0.68;
+    ctx.globalAlpha = baseAccAlpha * 1.3;
     ctx.beginPath();
-    ctx.arc(fx, fy, 3.2, 0, Math.PI * 2);
+    ctx.arc(fx, fy, 2.8, 0, Math.PI * 2);
     ctx.stroke();
    }
   }
@@ -864,7 +887,7 @@ export class StudioController {
    if (this._lastPairedPhoneCount > 0 || st.status === 'synced') return '已配对手机';
    return '等待手机配对';
   }
-  if (secId === 'about') return 'v0.4.0';
+  if (secId === 'about') return 'v0.4.1';
   return '';
  }
 
@@ -906,7 +929,6 @@ export class StudioController {
      { id: 'tools', kw: '高级 工具 权限 沙箱 tools sandbox permission' },
      { id: 'hooks', kw: '高级 自动化 触发 钩子 hooks automation' },
      { id: 'stack', kw: '高级 运行 状态 诊断 日志 崩溃 导出 diagnostics logs status' },
-     { id: 'shortcuts', kw: '快捷键 键盘 shortcuts keyboard' },
      { id: 'about', kw: '关于 版本 更新 开源 许可 about version update license' },
     ],
    },
@@ -1194,6 +1216,16 @@ export class StudioController {
    }
    const mobCustHost = this.root.querySelector('#mobCustomizeSubHost');
    if (mobCustHost) {
+    const scrollHorizIntoBar = (barEl, itemEl) => {
+     if (!barEl || !itemEl) return;
+     const left = itemEl.offsetLeft;
+     const right = left + itemEl.offsetWidth;
+     if (left < barEl.scrollLeft) {
+      barEl.scrollTo?.({ left: Math.max(0, left - 12), behavior: isReducedMotion() ? 'auto' : 'smooth' });
+     } else if (right > barEl.scrollLeft + barEl.clientWidth) {
+      barEl.scrollTo?.({ left: right - barEl.clientWidth + 12, behavior: isReducedMotion() ? 'auto' : 'smooth' });
+     }
+    };
     const nextIsCust = CUSTOMIZE_TABS.some((c) => c.id === tabId);
     const curBar = mobCustHost.querySelector('#mobCustomizeSubBar');
     if (nextIsCust && curBar) {
@@ -1201,7 +1233,7 @@ export class StudioController {
       const on = btn.dataset.mobCustomTab === tabId;
       btn.classList.toggle('on', on);
       btn.setAttribute('aria-selected', String(on));
-      if (on) btn.scrollIntoView?.({ inline: 'nearest', block: 'nearest', behavior: isReducedMotion() ? 'auto' : 'smooth' });
+      if (on) scrollHorizIntoBar(curBar, btn);
      });
     } else {
      mobCustHost.innerHTML = buildMobCustomSwitcher(tabId);
@@ -1212,12 +1244,20 @@ export class StudioController {
     const existingSubBar = deskCrumb.querySelector('#studioSubTabs');
     const sameMultiGrp = deskCrumb.dataset.curGrpId === grp.id && grp.tabs.length > 1 && Boolean(existingSubBar);
     if (sameMultiGrp) {
-     // 同分组切换子页签：原地切换激活态并驱动下划线平滑滑移，绝不销毁重建 DOM 造成跳闪与竞态
+     // 同分组切换子页签：原地切换激活态并仅在条内横向滚动，严禁调用 scrollIntoView 连带拉动外层面板纵向偏移
      existingSubBar.querySelectorAll('[data-st-subtab]').forEach((btn) => {
       const isAct = btn.dataset.stSubtab === tabId;
       btn.classList.toggle('active', isAct);
       btn.classList.toggle('on', isAct);
-      if (isAct) btn.scrollIntoView?.({ inline: 'nearest', block: 'nearest', behavior: isReducedMotion() ? 'auto' : 'smooth' });
+      if (isAct) {
+       const left = btn.offsetLeft;
+       const right = left + btn.offsetWidth;
+       if (left < existingSubBar.scrollLeft) {
+        existingSubBar.scrollTo?.({ left: Math.max(0, left - 12), behavior: isReducedMotion() ? 'auto' : 'smooth' });
+       } else if (right > existingSubBar.scrollLeft + existingSubBar.clientWidth) {
+        existingSubBar.scrollTo?.({ left: right - existingSubBar.clientWidth + 12, behavior: isReducedMotion() ? 'auto' : 'smooth' });
+       }
+      }
      });
      existingSubBar._kwSyncUtab?.(true);
     } else {
@@ -1273,29 +1313,50 @@ export class StudioController {
 
  async loadTab(tab, { dir = null } = {}) {
   const seq = (this._loadTabSeq = (this._loadTabSeq || 0) + 1);
+  this.activeTab = tab;
   const resolvedDir = dir !== null && dir !== undefined ? dir : (this._pendingSubDir || 0);
   this._pendingSubDir = 0;
   const box = this.root.querySelector('#studioContent');
   if (!box) return;
-  const existingStage = box.querySelector('.studio-tab-stage');
+  if (tab !== 'prefs' && tab !== 'set_bg') {
+   this._cleanupBgPreview?.();
+   this._cleanupMobBgPreview?.();
+  }
+  // 清理所有未结算或离屏缓冲层，仅允许在已稳定落地的旧页签之上做无闪白双缓冲，彻底消除异步加载中途连点切页的串台与半透明残影
+  box.querySelectorAll('.studio-tab-stage.is-staging, .studio-tab-stage:not([data-settled="1"])').forEach((el) => {
+   try { el._kwTabSwapAnim?.cancel?.(); } catch {}
+   el.remove();
+  });
+  const existingStage = box.querySelector('.studio-tab-stage[data-settled="1"]');
+  if (existingStage) existingStage.style.opacity = '';
   const isSameTab = this._lastLoadedTab === tab && Boolean(existingStage);
-  const scrollerEl = this.root.querySelector('.studio-scroll') || box;
+  const scrollerEl = this.root.querySelector('#studioMainScroll') || this.root.querySelector('.studio-scroll') || box;
   const prevScrollTop = isSameTab ? scrollerEl.scrollTop || 0 : 0;
   const tabSec = SECTIONS.find((s) => s.id === tab);
-  // 同分区刷新直接复用已挂载的 stageBox（零骨架闪屏且保证 isConnected=true）；跨分区切换先挂载新 stageBox
   let stageBox;
+  let slowLoadTimer = 0;
+  const useDoubleBuffer = !isSameTab && Boolean(existingStage);
   if (isSameTab && existingStage) {
    stageBox = existingStage;
   } else {
-   try { existingStage?._kwTabSwapAnim?.cancel?.(); } catch {}
    stageBox = document.createElement('div');
-   stageBox.className = 'studio-tab-stage';
-   stageBox.innerHTML = renderLoadingCardHTML({
-    title: `正在打开 ${this._getSectionLabel(tabSec) || tab}…`,
-    detail: '正在读取当前分区设置…',
-    showRail: true,
-   });
-   box.replaceChildren(stageBox);
+   stageBox.dataset.loadSeq = String(seq);
+   stageBox.className = useDoubleBuffer ? 'studio-tab-stage is-staging' : 'studio-tab-stage';
+   if (useDoubleBuffer) {
+    box.appendChild(stageBox);
+    slowLoadTimer = window.setTimeout(() => {
+     if (seq === this._loadTabSeq && stageBox.isConnected && stageBox.classList.contains('is-staging') && existingStage?.isConnected) {
+      existingStage.style.opacity = '0.58';
+     }
+    }, 180);
+   } else {
+    stageBox.innerHTML = renderLoadingCardHTML({
+     title: `正在打开 ${this._getSectionLabel(tabSec) || tab}…`,
+     detail: '读取本地设置…',
+     showRail: true,
+    });
+    box.replaceChildren(stageBox);
+   }
   }
   try {
    if (tab === 'custom_style') await this.renderCustomStyle(stageBox);
@@ -1319,30 +1380,32 @@ export class StudioController {
    else if (tab === 'kb') await this.renderKB(stageBox);
    else if (tab === 'models') await this.renderModels(stageBox);
    else if (tab === 'stack') await this.renderStack(stageBox);
-   else if (tab === 'shortcuts') await this.renderShortcuts(stageBox);
+   else if (tab === 'shortcuts') {
+    if (this._isMobileTarget()) await this.renderPrefs(stageBox, 'set_feel');
+    else await this.renderShortcuts(stageBox);
+   }
    else if (tab === 'about') await this.renderAbout(stageBox);
-   if (seq !== this._loadTabSeq || !stageBox.isConnected) return;
-   this._lastLoadedTab = tab;
-   if (!isSameTab) {
-    animateTabStageSwap(stageBox, resolvedDir);
+   clearTimeout(slowLoadTimer);
+   if (existingStage) existingStage.style.opacity = '';
+   if (seq !== this._loadTabSeq || this.activeTab !== tab || !stageBox.isConnected) {
+    if (stageBox !== existingStage) stageBox.remove();
+    return;
    }
-   enhanceSelects(stageBox);
-   if (tab === 'prefs' && this._pendingFocusSection === 'home-layout') {
-    this._pendingFocusSection = '';
-    requestAnimationFrame(() => {
-     const targetEl = stageBox.querySelector('#kwHomeLayoutSettings');
-     targetEl?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-    });
-   } else if (prevScrollTop > 0) {
-    const nextScroller = this.root.querySelector('.studio-scroll') || box;
-    if (nextScroller) nextScroller.scrollTop = prevScrollTop;
-   }
-
-   // 手机端未连接电脑且非纯本机配置页时，展示无内网地址暴露的简洁互联引导条
+   // 手机端未连接电脑且非纯本机配置页时，在进入切换动画前插入无红点、轻量细线的互联引导条（纯本机外观/语言/隐私/关于页不弹）
    const localReadyTab =
     tab === 'sync' ||
     tab === 'prefs' ||
+    tab === 'set_theme' ||
+    tab === 'set_font' ||
+    tab === 'set_bg' ||
+    tab === 'set_feel' ||
+    tab === 'set_home' ||
+    tab === 'set_lang' ||
+    tab === 'set_privacy' ||
+    tab === 'about' ||
+    tab === 'stack' ||
     tab === 'kb' ||
+    tab === 'models' ||
     tab === 'custom_style' ||
     tab === 'custom_visuals' ||
     tab === 'custom_profile' ||
@@ -1350,18 +1413,17 @@ export class StudioController {
     tab === 'habits' ||
     tab === 'skills' ||
     tab === 'personas' ||
-    tab === 'memlab' ||
-    (tab === 'models' && hasDirectModels());
+    tab === 'memlab';
    if (isMobileUnconfigured() && !localReadyTab && sessionStorage.getItem('kw_hide_studio_offline') !== '1') {
     const strip = document.createElement('div');
     strip.className = 'kw-slim-banner info';
     strip.style.marginBottom = '10px';
     strip.innerHTML = `
-     <span class="kw-slim-dot"></span>
-     <span class="kw-slim-txt" id="stOfflineTxt">${hasDirectModels() ? '现在用手机直连模型就能聊；连上电脑还能同步电脑上的扩展设置' : '还没连电脑，可以在手机上配直连模型，或者连同一 Wi-Fi 的电脑'}</span>
+     <span class="kw-slim-ico" aria-hidden="true">${ICONS.link || ICONS.info}</span>
+     <span class="kw-slim-txt" id="stOfflineTxt">${hasDirectModels() ? '当前为手机独立模式，连电脑可同步扩展项' : '尚未连接电脑，可配直连模型或连同一 Wi-Fi'}</span>
      <div class="kw-slim-acts">
-      ${!hasDirectModels() ? `<button type="button" class="btn sm primary" id="btnStudioGoDirectModel">配手机模型</button>` : ''}
-      <button type="button" class="btn sm ${hasDirectModels() ? 'primary' : ''}" id="btnStudioQuickLan">找电脑</button>
+      ${!hasDirectModels() ? `<button type="button" class="kw-slim-link" id="btnStudioGoDirectModel">配模型</button>` : ''}
+      <button type="button" class="kw-slim-link ${hasDirectModels() ? '' : 'is-muted'}" id="btnStudioQuickLan">找电脑</button>
       <button type="button" class="kw-slim-close" id="btnStudioHideOffline" aria-label="关闭提示">×</button>
      </div>
     `;
@@ -1375,21 +1437,55 @@ export class StudioController {
      const b = ev.currentTarget;
      const stTxt = strip.querySelector('#stOfflineTxt');
      b.disabled = true;
-     b.textContent = '正在找…';
+     b.textContent = '查找中…';
      try {
       await autoDiscoverAndSyncLan({ onProgress: (t) => { if (stTxt) stTxt.textContent = t; } });
       toast('找到并连上知络电脑了', '✓');
       await this.loadTab(tab);
      } catch (e) {
       toast(e.message || '没找到电脑', '△', 4000);
-      if (stTxt) stTxt.textContent = '没找到电脑，看看是不是连着同一个 Wi-Fi、有没有开拦局域网的代理';
+      if (stTxt) stTxt.textContent = '未发现同一 Wi-Fi 下的电脑服务';
       b.disabled = false;
       b.textContent = '找电脑';
      }
     });
    }
+
+   stageBox.dataset.settled = '1';
+   if (useDoubleBuffer) {
+    try { existingStage?._kwTabSwapAnim?.cancel?.(); } catch {}
+    existingStage.remove();
+    stageBox.classList.remove('is-staging');
+   }
+   // 为设置中心内所有分段器统一挂载丝滑底块滑轨，确保全分区按钮与切换动画一致
+   stageBox.querySelectorAll('.seg:not([data-no-fluid])').forEach((s) => {
+    attachFluidSegSlider(s, { itemSelector: 'button', activeClass: 'on' });
+    s._kwSyncGlide?.(false);
+   });
+   stageBox.querySelectorAll('.kw-tri-seg').forEach((s) => s._kwSyncGlide?.(false));
+   this._lastLoadedTab = tab;
+   const nextScroller = this.root.querySelector('#studioMainScroll') || this.root.querySelector('.studio-scroll') || box;
+   if (!isSameTab) {
+    if (nextScroller) nextScroller.scrollTop = 0;
+    animateTabStageSwap(stageBox, resolvedDir);
+   }
+   enhanceSelects(stageBox);
+   if (tab === 'prefs' && this._pendingFocusSection === 'home-layout') {
+    this._pendingFocusSection = '';
+    requestAnimationFrame(() => {
+     const targetEl = stageBox.querySelector('#kwHomeLayoutSettings');
+     targetEl?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    });
+   } else if (prevScrollTop > 0 && nextScroller) {
+    nextScroller.scrollTop = prevScrollTop;
+   }
   } catch (err) {
-   if (seq !== this._loadTabSeq) return;
+   clearTimeout(slowLoadTimer);
+   if (existingStage) existingStage.style.opacity = '';
+   if (seq !== this._loadTabSeq) {
+    if (stageBox?.classList?.contains('is-staging')) stageBox.remove();
+    return;
+   }
    const isMobErr = this._isMobileTarget();
    const secObj = SECTIONS.find((s) => s.id === tab);
    box.innerHTML = `
@@ -1500,7 +1596,7 @@ export class StudioController {
       <label class="kw-cg-sec-lbl" for="tsCustomInstructions">自定义指令</label>
       <span class="tiny mono kw-num" id="tsCustomCharCount">${ts.custom_instructions.length} / 4000</span>
      </div>
-     <textarea class="textarea kw-cg-custom-ta" id="tsCustomInstructions" rows="4" maxlength="4000" placeholder="补充你希望知络在讲解与辅导时一直记住的要求…">${esc(ts.custom_instructions)}</textarea>
+     <textarea class="textarea kw-cg-custom-ta" id="tsCustomInstructions" rows="4" maxlength="4000" placeholder="补充长期讲解要求…">${esc(ts.custom_instructions)}</textarea>
      <div class="kw-ts-examples">
       ${quickExamples.map((ex, i) => `<button type="button" class="btn sm ghost kw-ts-ex-pill" data-ts-ex="${i}">+ ${esc(ex.label)}</button>`).join('')}
      </div>
@@ -1509,7 +1605,7 @@ export class StudioController {
     <div class="kw-cg-list-card">
      <button type="button" class="kw-cg-row" id="btnCustomJumpHabits">
       <span class="kw-cg-row-lbl">分学科讲解习惯</span>
-      <span class="kw-cg-row-val" id="csHabitSummaryMeta">已启用 ${enabledHabitsCnt} 条 · 管理</span>
+      <span class="kw-cg-row-val" id="csHabitSummaryMeta">${enabledHabitsCnt} 条</span>
       <span class="kw-cg-row-chev" aria-hidden="true">${ICONS.chevRight}</span>
      </button>
     </div>
@@ -1650,13 +1746,13 @@ export class StudioController {
    if (blocks.length) return blocks.join('\n\n');
    return [
     '## 当前科目与目标',
-    '- 在这里记录你当前主攻的科目、考试日期与每日学习时长。',
+    '- 记录主攻科目、目标节点与每日学习时长。',
     '',
     '## 讲解与写作偏好',
-    '- 例如：先举生活或工程例子再推公式；每一步推导不要跳过。',
+    '- 记录偏好的切入顺序与推导详略程度。',
     '',
     '## 最近薄弱与关注点',
-    '- 记录你容易混淆的知识点，AI 辅导时会自动优先照顾。',
+    '- 记录易混知识点，辅导时自动优先兼顾。',
    ].join('\n');
   };
 
@@ -1668,7 +1764,7 @@ export class StudioController {
 
   const renderReadHTML = (data) => {
    if (!data) {
-    return `<div class="kw-profile-empty">暂时未能读取到记忆档案，请检查本地服务连接后点击刷新重试。</div>`;
+    return `<div class="kw-profile-empty">暂未读取到记忆档案</div>`;
    }
    const weakList = Array.isArray(data.weak_concepts) ? data.weak_concepts : [];
    const memBanner =
@@ -2218,13 +2314,31 @@ export class StudioController {
    return kind === 'plugin' ? ICONS.pluginDefault : ICONS.skill;
   };
 
-  const renderAll = (q = '') => {
-   const needle = String(q || '').trim().toLowerCase();
-   const matchIt = (name, desc) => !needle || `${name} ${desc}`.toLowerCase().includes(needle);
+  const syncEnabledSummary = () => {
    const enabledItems = [
     ...skills.filter((s) => s.enabled !== 0).map((s) => ({ kind: 'skill', id: s.id, name: cleanName(s.name || s.id), icon: pickSkillIcon(s.id, s.name, 'skill') })),
     ...plugins.filter((p) => p.enabled !== false && p.enabled !== 0).map((p) => ({ kind: 'plugin', id: p.id, name: cleanName(p.name || p.id), icon: pickSkillIcon(p.id, p.name, 'plugin') })),
    ];
+   const cntEl = box.querySelector('#kwExtEnabledCnt');
+   if (cntEl) cntEl.textContent = String(enabledItems.length);
+   const pillsEl = box.querySelector('#kwExtEnabledPillsHost');
+   if (pillsEl) {
+    pillsEl.innerHTML = enabledItems.length
+     ? enabledItems
+        .map(
+         (it) => `<span class="kw-ext-flat-pill">
+           <span class="kw-ext-flat-ico" aria-hidden="true">${it.icon}</span>
+           <span>${esc(it.name)}</span>
+          </span>`
+        )
+        .join('')
+     : `<span class="tiny" style="color:var(--ink-3)">暂无已启用项</span>`;
+   }
+  };
+
+  const renderAll = (q = '') => {
+   const needle = String(q || '').trim().toLowerCase();
+   const matchIt = (name, desc) => !needle || `${name} ${desc}`.toLowerCase().includes(needle);
    const isBuiltinSkill = (s) => Boolean(s.builtin || s.is_builtin || s.origin === 'builtin');
    const personalSkills = skills.filter((s) => !isBuiltinSkill(s)).filter((s) => matchIt(s.name, s.description));
    const builtinSkills = skills.filter((s) => isBuiltinSkill(s)).filter((s) => matchIt(s.name, s.description));
@@ -2236,7 +2350,7 @@ export class StudioController {
      <span class="kw-ext-row-ico">${pickSkillIcon(sk.id, sk.name, 'skill')}</span>
      <div class="kw-ext-row-body">
       <div class="kw-ext-row-name">${esc(cleanName(sk.name || sk.id))}</div>
-      <div class="kw-ext-row-desc">${esc(sk.description || '按需自动协助拆解与辅导')}</div>
+      <div class="kw-ext-row-desc">${esc(sk.description || '按需协助拆解与辅导')}</div>
      </div>
      <label class="switch"><input type="checkbox" data-csk-toggle="${esc(sk.id)}" ${on ? 'checked' : ''} aria-label="${esc(cleanName(sk.name || sk.id))}"><span class="track"></span></label>
     </div>`;
@@ -2247,7 +2361,7 @@ export class StudioController {
      <span class="kw-ext-row-ico">${pickSkillIcon(pl.id, pl.name, 'plugin')}</span>
      <div class="kw-ext-row-body">
       <div class="kw-ext-row-name">${esc(cleanName(pl.name || pl.id))}</div>
-      <div class="kw-ext-row-desc">${esc(pl.description || '学习工作台增强扩展')}</div>
+      <div class="kw-ext-row-desc">${esc(pl.description || '工作台增强扩展')}</div>
      </div>
      <label class="switch"><input type="checkbox" data-cpl-toggle="${esc(pl.id)}" ${on ? 'checked' : ''} aria-label="${esc(cleanName(pl.name || pl.id))}"><span class="track"></span></label>
     </div>`;
@@ -2259,28 +2373,15 @@ export class StudioController {
     <section class="kw-cg-section">
      <div class="kw-cg-sec-hd">
       <span class="kw-cg-sec-lbl">已启用</span>
-      <span class="tiny mono">${enabledItems.length}</span>
+      <span class="tiny mono" id="kwExtEnabledCnt">0</span>
      </div>
-     <div class="kw-ext-enabled-pills">
-      ${
-       enabledItems.length
-        ? enabledItems
-           .map(
-            (it) => `<span class="kw-ext-flat-pill">
-              <span class="kw-ext-flat-ico" aria-hidden="true">${it.icon}</span>
-              <span>${esc(it.name)}</span>
-             </span>`
-           )
-           .join('')
-        : `<span class="tiny" style="color:var(--ink-3)">暂无已启用项，可在下方开启</span>`
-      }
-     </div>
+     <div class="kw-ext-enabled-pills" id="kwExtEnabledPillsHost"></div>
     </section>
 
     ${
      personalSkills.length
       ? `<section class="kw-cg-section">
-          <div class="kw-cg-sec-hd"><span class="kw-cg-sec-lbl">我的自建技能</span></div>
+          <div class="kw-cg-sec-hd"><span class="kw-cg-sec-lbl">自建技能</span></div>
           <div class="kw-ext-list">${personalSkills.map(renderSkillRow).join('')}</div>
          </section>`
       : ''
@@ -2289,7 +2390,7 @@ export class StudioController {
     ${
      builtinSkills.length
       ? `<section class="kw-cg-section">
-          <div class="kw-cg-sec-hd"><span class="kw-cg-sec-lbl">内置教学技能</span></div>
+          <div class="kw-cg-sec-hd"><span class="kw-cg-sec-lbl">内置技能</span></div>
           <div class="kw-ext-list">${builtinSkills.map(renderSkillRow).join('')}</div>
          </section>`
       : ''
@@ -2298,24 +2399,27 @@ export class StudioController {
     ${
      visPlugins.length
       ? `<section class="kw-cg-section">
-          <div class="kw-cg-sec-hd"><span class="kw-cg-sec-lbl">学习扩展包</span></div>
+          <div class="kw-cg-sec-hd"><span class="kw-cg-sec-lbl">扩展包</span></div>
           <div class="kw-ext-list">${visPlugins.map(renderPluginRow).join('')}</div>
          </section>`
       : ''
     }
 
-    ${!personalSkills.length && !builtinSkills.length && !visPlugins.length ? `<div class="kw-cg-empty-search">没有找到匹配的技能或扩展</div>` : ''}
+    ${!personalSkills.length && !builtinSkills.length && !visPlugins.length ? `<div class="kw-cg-empty-search">没有匹配的技能或扩展</div>` : ''}
 
     <div class="kw-ext-manage-foot">
-     <button type="button" class="btn sm ghost" id="btnCsOpenFullSkills">${ICONS.plus}<span>新建或编辑自定义技能</span></button>
+     <button type="button" class="btn sm ghost" id="btnCsOpenFullSkills">${ICONS.plus}<span>管理自定义技能</span></button>
     </div>
    `;
+   syncEnabledSummary();
 
+   // 局部更新顶部已启用胶囊，绝不销毁 .switch 节点，保证开关滑块过渡动画与全局 100% 一致丝滑
    listHost.querySelectorAll('[data-csk-toggle]').forEach((cb) => {
     cb.onchange = async () => {
      const id = cb.dataset.cskToggle;
      const target = skills.find((x) => x.id === id);
      if (target) target.enabled = cb.checked ? 1 : 0;
+     syncEnabledSummary();
      await api.put(`/api/harness/skills/${encodeURIComponent(id)}`, { enabled: cb.checked ? 1 : 0 }).catch(() => {});
      if (!isDesktopConnected()) {
       const localList = loadLocalSkillsOffline() || [];
@@ -2328,7 +2432,6 @@ export class StudioController {
       saveLocalSkillsOffline(localList);
      }
      this.app.chat?.refreshMeta?.();
-     renderAll(box.querySelector('#kwCustomSkillsSearch')?.value || '');
     };
    });
    listHost.querySelectorAll('[data-cpl-toggle]').forEach((cb) => {
@@ -2336,9 +2439,9 @@ export class StudioController {
      const id = cb.dataset.cplToggle;
      const target = plugins.find((x) => x.id === id);
      if (target) target.enabled = cb.checked;
+     syncEnabledSummary();
      await api.put(`/api/harness/plugins/${encodeURIComponent(id)}/toggle`, { enabled: cb.checked }).catch(() => {});
      this.app.chat?.refreshMeta?.();
-     renderAll(box.querySelector('#kwCustomSkillsSearch')?.value || '');
     };
    });
    listHost.querySelector('#btnCsOpenFullSkills')?.addEventListener('click', () => this.show('skills'));
@@ -2539,7 +2642,15 @@ export class StudioController {
          ? `<div class="kw-set-row">
         <div class="kw-set-meta">
          <span class="kw-set-lbl">${isEnLang ? 'Send on Enter' : '回车发送'}</span>
-         <span class="tiny">${isEnLang ? 'IME composition guarded; when off, Enter inserts a newline and Ctrl/Cmd+Enter sends' : '开启后按 Enter 发送（中文/多语输入法选词按回车绝不误发）；关闭后 Enter 换行、Ctrl+Enter 发送'}</span>
+         <span class="tiny">${
+          isMobPrefs
+           ? isEnLang
+             ? 'Tap keyboard Send key to send; turn off to insert newlines'
+             : '点软键盘发送键直接发出；关闭后改为换行'
+           : isEnLang
+             ? 'Guarded during IME input; turn off to insert newlines instead'
+             : '中文选词期间自动防误发；关闭后改为换行'
+         }</span>
         </div>
         <label class="switch"><input type="checkbox" id="apSendOnEnter" ${curSendOnEnterDesk ? 'checked' : ''}><span class="track"></span></label>
        </div>`
@@ -2675,6 +2786,10 @@ export class StudioController {
         ${BTN_STYLE_OPTIONS.map((opt) => {
          const curBs = document.documentElement.dataset.btnStyle || ap.button_style || 'tactile';
          return `<button type="button" class="kw-btn-style-card is-style-${opt.id} ${curBs === opt.id ? 'on' : ''}" data-btn-style="${opt.id}">
+          <span class="kw-bsc-demo" aria-hidden="true">
+           <span class="kw-bsc-sample">${isEnLang ? 'Button' : '次按钮'}</span>
+           <span class="kw-bsc-sample is-pri">${isEnLang ? 'Action' : '主按钮'}</span>
+          </span>
           <span class="kw-btn-style-name">${esc(opt.label)}</span>
           <span class="kw-btn-style-desc">${esc(opt.sub)}</span>
          </button>`;
@@ -2682,13 +2797,17 @@ export class StudioController {
        </div>
       </div>
 
-      <div class="kw-set-row">
+      ${
+       isMobPrefs
+        ? `<div class="kw-set-row">
        <div class="kw-set-meta">
-        <span class="kw-set-lbl">悬浮快捷球（移动端）</span>
-        <span class="tiny">移动端默认使用左上角菜单抽屉，开启此项后可额外启用右下角圆盘快捷球</span>
+        <span class="kw-set-lbl">${isEnLang ? 'Floating Quick Ball' : '悬浮快捷球'}</span>
+        <span class="tiny">${isEnLang ? 'Drawer menu is used by default; turn on to add a bottom-right quick orb' : '默认使用左上角菜单抽屉，开启后额外启用右下角圆盘快捷球'}</span>
        </div>
-       <label class="switch"><input type="checkbox" id="apFloatingBall" ${curFloatingBall ? 'checked' : ''} aria-label="悬浮快捷球（移动端）"><span class="track"></span></label>
-      </div>
+       <label class="switch"><input type="checkbox" id="apFloatingBall" ${curFloatingBall ? 'checked' : ''} aria-label="${isEnLang ? 'Floating Quick Ball' : '悬浮快捷球'}"><span class="track"></span></label>
+      </div>`
+        : ''
+      }
 
       <div class="kw-set-row">
        <div class="kw-set-meta">
@@ -2698,13 +2817,17 @@ export class StudioController {
        <label class="switch"><input type="checkbox" id="apSlashAutocomplete" ${curSlashAutoDesk ? 'checked' : ''}><span class="track"></span></label>
       </div>
 
-      <div class="kw-set-row">
+      ${
+       !isMobPrefs
+        ? `<div class="kw-set-row">
        <div class="kw-set-meta">
         <span class="kw-set-lbl">${isEnLang ? 'Auto-Open Inspector Panel' : '自动弹出右侧参考/图解栏'}</span>
         <span class="tiny">${isEnLang ? 'Automatically expand right inspector when replies include Stepboards, sources, or logic chains' : '当 AI 回答包含分步白板、参考出处或逻辑链节点时自动展开右侧透视栏'}</span>
        </div>
        <label class="switch"><input type="checkbox" id="apAutoOpenInspector" ${curAutoInspDesk ? 'checked' : ''}><span class="track"></span></label>
-      </div>
+      </div>`
+        : ''
+      }
 
       <div class="kw-set-row">
        <div class="kw-set-meta">
@@ -2714,8 +2837,16 @@ export class StudioController {
        <label class="switch"><input type="checkbox" id="apSoundCue" ${curSoundCueDesk ? 'checked' : ''}><span class="track"></span></label>
       </div>
 
-      <details class="kw-set-fold">
-       <summary>圆盘导览球外观样式（Alt+S 显隐）</summary>
+      <details class="kw-set-fold${isMobPrefs && !curFloatingBall ? ' hidden' : ''}" id="apGuideStyleFold">
+       <summary>${
+        isMobPrefs
+         ? isEnLang
+           ? 'Floating Quick Ball Style'
+           : '悬浮快捷球外观样式'
+         : isEnLang
+           ? 'Floating Ball Visual Style (Alt+S to toggle)'
+           : '圆盘导览球外观样式（Alt+S 显隐）'
+       }</summary>
        <div class="kw-set-fold-body">
         <div class="kw-set-block" style="padding-top:10px">
          <div class="guide-style-grid" id="apGuideStyleSeg">
@@ -2738,7 +2869,15 @@ export class StudioController {
         ? `<div class="kw-set-block">
        <div class="kw-set-label-row">
         <span class="kw-set-lbl">${esc(t('set.bg_motif'))}</span>
-        <span class="tiny">${isEnLang ? 'Move cursor over the canvas to preview motion' : '移入下方画布可实时预览动效'}</span>
+        <span class="tiny">${
+         isMobPrefs
+          ? isEnLang
+            ? 'Swipe over the canvas below to preview motion'
+            : '滑动下方画布可实时预览动效'
+          : isEnLang
+            ? 'Move cursor over the canvas to preview motion'
+            : '移入下方画布可实时预览动效'
+        }</span>
        </div>
        <div class="kw-bg-set-clean">
         <div class="kw-motif-tile-grid" id="apMotifGrid">
@@ -2753,7 +2892,15 @@ export class StudioController {
         <div class="kw-bg-live-stage" id="apBgLiveCard" aria-label="${isEnLang ? 'Live background motif preview' : '背景纹理与动效实时预览'}">
          <canvas class="kw-bg-live-canvas" id="apBgLiveCanvas"></canvas>
          <span class="kw-bg-live-badge" id="apBgStatusBadge">${esc(describeBgMotionStatus(ap.canvas_motif || 'inversion_grid', this._isMobileTarget() ? (ap.mobile_motion ?? 0) : ap.motion, this._isMobileTarget()).text)}</span>
-         <span class="kw-bg-live-hint" id="apBgHintBadge">${isEnLang ? 'Interactive live preview' : '支持指针跟随与呼吸动态预览'}</span>
+         <span class="kw-bg-live-hint" id="apBgHintBadge">${
+          isMobPrefs
+           ? isEnLang
+             ? 'Touch & breathing live preview'
+             : '支持触控跟随与呼吸动态预览'
+           : isEnLang
+             ? 'Interactive live preview'
+             : '支持指针跟随与呼吸动态预览'
+         }</span>
         </div>
         <div class="kw-bg-motion-row">
          <span class="tiny" style="color:var(--ink-2);font-weight:500">${esc(t('set.bg_motion'))}</span>
@@ -2786,17 +2933,21 @@ export class StudioController {
        </div>
        <label class="switch"><input type="checkbox" id="apAnimViewMorph" ${this.app?.interactionPrefs?.anim_view_morph !== false ? 'checked' : ''}><span class="track"></span></label>
       </div>
-      <div class="kw-set-row">
+      ${
+       !isMobPrefs
+        ? `<div class="kw-set-row">
        <div class="kw-set-meta">
         <span class="kw-set-lbl">${isEnLang ? 'Smooth Sidebar Collapse' : '侧栏展开与折叠动画'}</span>
         <span class="tiny">${isEnLang ? 'Animate sidebar width smoothly on Ctrl+B (off = instant zero-reflow snap)' : '开启后侧栏折叠平滑过渡；关闭后即时切换、零逐帧重排'}</span>
        </div>
        <label class="switch"><input type="checkbox" id="apAnimSidebarSlide" ${this.app?.interactionPrefs?.anim_sidebar_slide !== false ? 'checked' : ''}><span class="track"></span></label>
-      </div>
+      </div>`
+        : ''
+      }
       <div class="kw-set-row">
        <div class="kw-set-meta">
-        <span class="kw-set-lbl">${isEnLang ? 'Expressive Micro-Animations' : '界面弹性微交互动画'}</span>
-        <span class="tiny">${isEnLang ? 'Enable tactile button press & spring dialog entrance (off = minimal fade)' : '开启后保留按钮弹性按压与浮层舒展动效；关闭则切为极简克制纯淡出风格'}</span>
+        <span class="kw-set-lbl">${isEnLang ? 'Expressive Micro-Animations' : '界面微交互动效'}</span>
+        <span class="tiny">${isEnLang ? 'Subtle button feedback and dialog transitions' : '控件按压回弹与浮层舒展过渡'}</span>
        </div>
        <label class="switch"><input type="checkbox" id="apAnimUiExpressive" ${this.app?.interactionPrefs?.anim_ui_expressive !== false ? 'checked' : ''}><span class="track"></span></label>
       </div>
@@ -2863,10 +3014,18 @@ export class StudioController {
       ? `<section class="kw-set-group" id="kwHomeLayoutSettings">
      <div class="kw-set-group-hd kw-hl-group-hd">
       <div class="kw-hl-group-title">
-       <b>今日首页模块与布局</b>
-       <span class="tiny">12 列磁吸拼图网格 · 自由控制模块显隐、固定规格尺寸与顺序</span>
+       <b>${isEnLang ? 'Today Home Modules' : '今日首页模块与布局'}</b>
+       <span class="tiny">${
+        isMobPrefs
+         ? isEnLang
+           ? 'Choose which modules appear on Today and reorder them'
+           : '自由控制今日首页展示哪些模块与上下排列顺序'
+         : isEnLang
+           ? '12-column magnetic bento grid · toggle visibility, sizes, and order'
+           : '12 列磁吸拼图网格 · 自由控制模块显隐、固定规格尺寸与顺序'
+       }</span>
       </div>
-      <button type="button" class="btn sm primary" id="btnGoDailyBentoEdit">去今日页拖拽拼接 →</button>
+      ${!isMobPrefs ? `<button type="button" class="btn sm primary" id="btnGoDailyBentoEdit">${isEnLang ? 'Drag & Arrange on Today →' : '去今日页拖拽拼接 →'}</button>` : ''}
      </div>
      <div class="kw-set-card">
       <div class="kw-set-block" id="kwHomeLayoutEditorHost"></div>
@@ -2887,7 +3046,7 @@ export class StudioController {
        <div class="kw-set-meta">
         <span class="kw-set-lbl">显示称呼</span>
        </div>
-       <input class="input" id="pfName" style="width:210px" value="${esc(p.display_name || '')}" placeholder="例如：小林">
+       <input class="input" id="pfName" style="width:210px" value="${esc(p.display_name || '')}" placeholder="输入称呼">
       </div>
 
       <div class="kw-set-row">
@@ -3203,8 +3362,9 @@ export class StudioController {
     .map((it) => {
      const meta = moduleMetaById.get(it.id) || { label: it.id, desc: '', allowedSizes: [it.size] };
      const bounds = getHomeLayoutFlatBounds(pickedHomeLayout, it.id, { visibleOnly: false });
-     const sizeCtrlHTML =
-      meta.allowedSizes.length > 1
+     const sizeCtrlHTML = isMobPrefs
+      ? ''
+      : meta.allowedSizes.length > 1
        ? `<div class="seg kw-hl-size-seg" data-fluid-key="hl-size-${esc(it.id)}" role="group" aria-label="模块规格">
            ${meta.allowedSizes
             .map((szId) => {
@@ -3239,22 +3399,42 @@ export class StudioController {
      <div class="kw-hl-presets" role="group" aria-label="首页布局预设">
       ${HOME_LAYOUT_PRESETS.map((prItem) => {
        const on = pickedHomeLayout.preset === prItem.id;
+       const prLabel =
+        isMobPrefs && prItem.id === 'balanced'
+         ? isEnLang
+           ? 'Balanced Feed'
+           : '均衡推荐'
+         : prItem.label;
+       const prDesc =
+        isMobPrefs && prItem.id === 'balanced'
+         ? isEnLang
+           ? 'Shows Today Focus, Learning Path, Queue, and Study Calendar in order'
+           : '依次展示今日主线、聚焦学习路径、跨学科观察、今日队列与学习记录月历'
+         : prItem.desc;
        return `<button type="button" class="kw-hl-preset-card ${on ? 'on' : ''}" data-hl-preset="${esc(prItem.id)}" aria-pressed="${on ? 'true' : 'false'}">
          <div class="kw-hl-preset-hd">
-          <b>${esc(prItem.label)}</b>
+          <b>${esc(prLabel)}</b>
           <span class="chip ${on ? 'accent' : ''}">${esc(prItem.badge)}</span>
          </div>
-         <div class="tiny">${esc(prItem.desc)}</div>
+         <div class="tiny">${esc(prDesc)}</div>
         </button>`;
       }).join('')}
      </div>
      <div class="row-between" style="gap:8px;flex-wrap:wrap">
-      <span class="tiny" id="kwHlPreviewCount">实时拼图预览（已开启 ${visibleCount} / ${HOME_LAYOUT_MODULES.length} 个模块${pickedHomeLayout.preset === 'custom' ? ' · 自定义方案' : ''}）</span>
+      <span class="tiny" id="kwHlPreviewCount">${
+       isMobPrefs
+        ? isEnLang
+          ? `Visible modules: ${visibleCount} / ${HOME_LAYOUT_MODULES.length}`
+          : `已开启 ${visibleCount} / ${HOME_LAYOUT_MODULES.length} 个首页模块`
+        : `实时拼图预览（已开启 ${visibleCount} / ${HOME_LAYOUT_MODULES.length} 个模块${pickedHomeLayout.preset === 'custom' ? ' · 自定义方案' : ''}）`
+      }</span>
       <button type="button" class="btn sm ghost" id="btnHomeLayoutReset">恢复默认</button>
      </div>
     </div>
 
-    <div class="kw-hl-mini-bento" aria-hidden="true">
+    ${
+     !isMobPrefs
+      ? `<div class="kw-hl-mini-bento" aria-hidden="true">
      ${
       visible.length
        ? visible
@@ -3269,7 +3449,9 @@ export class StudioController {
           .join('')
        : `<div class="tiny kw-hl-mini-empty">当前已隐藏所有首页模块</div>`
      }
-    </div>
+    </div>`
+      : ''
+    }
 
     <div class="kw-hl-list">${rowsHTML}</div>
    `;
@@ -3694,7 +3876,8 @@ export class StudioController {
   box.querySelector('#apFloatingBall')?.addEventListener('change', (e) => {
    const on = Boolean(e.target.checked);
    this.app.persistInteractionPatch?.({ floating_ball: on });
-   toast(on ? '已开启移动端悬浮快捷球' : '已关闭移动端悬浮快捷球', '✓', 1500);
+   box.querySelector('#apGuideStyleFold')?.classList.toggle('hidden', !on);
+   toast(isEnLang ? (on ? 'Floating quick ball enabled' : 'Floating quick ball disabled') : (on ? '已开启悬浮快捷球' : '已关闭悬浮快捷球'), '✓', 1500);
   });
   box.querySelector('#apAnimViewMorph')?.addEventListener('change', (e) => {
    const on = Boolean(e.target.checked);
@@ -3816,12 +3999,11 @@ export class StudioController {
     if (!b) return;
     segEl.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
     pickedMotion = normalizeBgMotion(pickedMotif, Number(b.dataset.v), this._isMobileTarget());
-    document.documentElement.dataset.bgMotif = pickedMotif;
-    document.documentElement.dataset.bgMotion = String(pickedMotion);
-    if (this._isMobileTarget()) {
-     document.documentElement.dataset.motion = String(pickedMotion);
-    } else if (!isSafeModeActive()) {
-     document.documentElement.dataset.motion = '2';
+    if (this.app?._applyMotionDatasets) {
+     this.app._applyMotionDatasets(pickedMotif, pickedMotion, this._isMobileTarget());
+    } else {
+     document.documentElement.dataset.bgMotif = pickedMotif;
+     document.documentElement.dataset.bgMotion = String(pickedMotion);
     }
     this.app.shader?.configure({ motif: pickedMotif, motion: pickedMotion });
     const motionPatch = this._isMobileTarget()
@@ -3853,12 +4035,11 @@ export class StudioController {
     host.innerHTML = renderBgMotionControlsHTML(pickedMotif, pickedMotion, this._isMobileTarget(), 'apMotionSeg');
     bindDeskMotionSeg();
    }
-   document.documentElement.dataset.bgMotif = pickedMotif;
-   document.documentElement.dataset.bgMotion = String(pickedMotion);
-   if (this._isMobileTarget()) {
-    document.documentElement.dataset.motion = String(pickedMotion);
-   } else if (!isSafeModeActive()) {
-    document.documentElement.dataset.motion = '2';
+   if (this.app?._applyMotionDatasets) {
+    this.app._applyMotionDatasets(pickedMotif, pickedMotion, this._isMobileTarget());
+   } else {
+    document.documentElement.dataset.bgMotif = pickedMotif;
+    document.documentElement.dataset.bgMotion = String(pickedMotion);
    }
    this.app.shader?.configure({ motif: pickedMotif, motion: pickedMotion });
    const motifMotionPatch = this._isMobileTarget()
@@ -4079,17 +4260,17 @@ export class StudioController {
    <div class="kw-set-stack">
     <div class="row-between" style="flex-wrap:wrap;gap:8px">
      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <b style="font-size:15px">AI 分学科讲解习惯清单</b>
+      <b style="font-size:15px">分学科讲解习惯</b>
      </div>
      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <label class="kw-habit-auto-toggle" title="开启后，AI 在对话中识别到你对某门课的稳定偏好时，可自动记入对应学科（绝不改动你锁定的条目）">
-       <span class="tiny" style="color:var(--ink-2)">AI 按学科自动微调</span>
+      <label class="kw-habit-auto-toggle" title="对话中识别到某门课的稳定偏好时自动记入对应学科（不改动锁定项）">
+       <span class="tiny" style="color:var(--ink-2)">自动微调</span>
        <span class="switch">
         <input type="checkbox" id="lpAutoAdaptToggle" ${autoAdapt ? 'checked' : ''}>
         <span class="track"></span>
        </span>
       </label>
-      <button type="button" class="btn sm ghost" id="btnHabitDedupe" title="合并同一学科下语义重复的习惯，省上下文预算">去重整理</button>
+      <button type="button" class="btn sm ghost" id="btnHabitDedupe" title="合并同一学科下语义重复的习惯">去重整理</button>
       <button type="button" class="btn sm ghost" id="btnProfileRollback">历史版本</button>
      </div>
     </div>
@@ -4097,12 +4278,11 @@ export class StudioController {
     <div id="lpSubjectTabs" class="kw-habit-subj-tabs" role="tablist" aria-label="按学科筛选习惯"></div>
 
     <div class="kw-habit-presets">
-     <span class="tiny" id="lpPresetScopeHint">套用预设：</span>
+     <span class="tiny" id="lpPresetScopeHint">预设风格</span>
      <button type="button" class="btn sm" data-habit-pack="visual">直观图解</button>
-     <button type="button" class="btn sm" data-habit-pack="code">代码与工程实战</button>
-     <button type="button" class="btn sm" data-habit-pack="math">严密数理推导</button>
-     <button type="button" class="btn sm" data-habit-pack="socratic">启发式追问</button>
-     <span class="tiny" style="margin-left:auto;color:var(--ink-3)">协同策略 ${Object.keys(bandit.strategies || {}).length} 种</span>
+     <button type="button" class="btn sm" data-habit-pack="code">工程代码</button>
+     <button type="button" class="btn sm" data-habit-pack="math">数理推导</button>
+     <button type="button" class="btn sm" data-habit-pack="socratic">启发追问</button>
     </div>
 
     <div id="lpHabitList" class="kw-habit-list"></div>
@@ -4118,19 +4298,19 @@ export class StudioController {
       <option value="节奏深度">节奏深度</option>
       <option value="专属习惯" selected>专属习惯</option>
      </select>
-     <input class="input" id="lpNewText" style="flex:1 1 200px;min-width:0" placeholder="添加讲解要求，如：数学先给严格定义再推导…">
+     <input class="input" id="lpNewText" style="flex:1 1 200px;min-width:0" placeholder="添加讲解习惯…">
      <button type="button" class="btn primary" id="btnAddHabitRule">添加</button>
     </div>
 
     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center" id="lpQuickHabitChips">
-     <span class="tiny">常用：</span>
+     <span class="tiny" style="color:var(--ink-3)">快捷添加</span>
      ${[
-      { subj: '数学', cat: '切入顺序', text: '先给严格定义与成立前提，再逐步推导，不需生活类比' },
-      { subj: '嵌入式与C++', cat: '代码规范', text: '代码示例优先使用 C++17 与寄存器时序分析并附边界注释' },
-      { subj: 'global', cat: '随堂检验', text: '每讲完一个核心概念追问一道易错边界小题' },
-      { subj: 'global', cat: '表达形式', text: '先给精炼核心结论，再展开推导细节' },
+      { label: '定义优先推导', subj: '数学', cat: '切入顺序', text: '先给严格定义与成立前提，再逐步推导，不需生活类比' },
+      { label: '工程代码注释', subj: '嵌入式与C++', cat: '代码规范', text: '代码示例优先使用 C++17 与寄存器时序分析并附边界注释' },
+      { label: '课后边界追问', subj: 'global', cat: '随堂检验', text: '每讲完一个核心概念追问一道易错边界小题' },
+      { label: '先结论后细节', subj: 'global', cat: '表达形式', text: '先给精炼核心结论，再展开推导细节' },
      ]
-      .map((item) => `<button type="button" class="chip" style="cursor:pointer" data-lp-add-subj="${esc(item.subj)}" data-lp-add-cat="${esc(item.cat)}" data-lp-add-txt="${esc(item.text)}">+ ${item.subj === 'global' ? '' : `[${esc(item.subj)}] `}${esc(item.text)}</button>`)
+      .map((item) => `<button type="button" class="btn sm ghost" data-lp-add-subj="${esc(item.subj)}" data-lp-add-cat="${esc(item.cat)}" data-lp-add-txt="${esc(item.text)}">+ ${esc(item.label)}</button>`)
       .join('')}
     </div>
    </div>
@@ -4165,15 +4345,10 @@ export class StudioController {
     });
     tabsHost.querySelector('#btnAddHabitSubject')?.addEventListener('click', () => {
      openModal({
-      title: '新增学科习惯分组',
-      width: 420,
-      bodyHTML: `
-       <div style="display:grid;gap:10px">
-        <div class="tiny">输入学科名称后，该学科下的讲解习惯将与通用底线隔离管理（例如：数学、嵌入式与C++、英语）。</div>
-        <input class="input" id="newHabitSubjInp" maxlength="24" placeholder="输入学科名称…">
-       </div>
-      `,
-      footHTML: `<button type="button" class="btn primary" id="btnConfirmHabitSubj">添加学科分组</button>`,
+      title: '新增学科分组',
+      width: 380,
+      bodyHTML: `<input class="input" id="newHabitSubjInp" maxlength="24" placeholder="输入学科名称">`,
+      footHTML: `<button type="button" class="btn primary" id="btnConfirmHabitSubj">添加</button>`,
       onMount: (mRoot, close) => {
        const inp = mRoot.querySelector('#newHabitSubjInp');
        const commit = () => {
@@ -4218,7 +4393,7 @@ export class StudioController {
    }
    const hintEl = box.querySelector('#lpPresetScopeHint');
    if (hintEl) {
-    hintEl.textContent = activeSubject === 'all' ? '套用到通用底线：' : `套用到“${subjLabel(activeSubject)}”：`;
+    hintEl.textContent = activeSubject === 'all' ? '预设风格' : `${subjLabel(activeSubject)}预设`;
    }
   };
 
@@ -4275,7 +4450,7 @@ export class StudioController {
     .filter(({ r }) => activeSubject === 'all' || normSubj(r.subject) === activeSubject);
 
    if (!visibleEntries.length) {
-    listHost.innerHTML = `<div class="empty-state" style="padding:18px">${activeSubject === 'all' ? '暂无习惯条目，可点击上方预设或下方输入添加。' : `“${esc(subjLabel(activeSubject))}”暂无专属习惯（将自动沿用通用底线）；可点上方预设或在下方为本学科添加。`}</div>`;
+    listHost.innerHTML = `<div class="empty-state" style="padding:18px">${activeSubject === 'all' ? '暂无讲解习惯条目' : `“${esc(subjLabel(activeSubject))}”暂无专属习惯，默认沿用通用底线`}</div>`;
     return;
    }
 
@@ -4308,10 +4483,10 @@ export class StudioController {
        ${metaBits.length ? `<div class="kw-habit-meta">${metaBits.join('')}</div>` : ''}
       </div>
       <div class="kw-habit-acts">
-       <button type="button" class="icon-btn sm kw-habit-pin ${isPinned ? 'is-pinned' : ''}" data-h-pin="${idx}" title="${isPinned ? '已锁定（AI 不可改动，点击解锁）' : '点击锁定（防止 AI 自动修改或覆盖）'}" aria-label="${isPinned ? '解锁习惯' : '锁定习惯'}">${lockSvg(isPinned)}</button>
-       <button type="button" class="icon-btn sm" data-h-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="上移" aria-label="上移">↑</button>
-       <button type="button" class="icon-btn sm" data-h-down="${idx}" ${idx === habitRules.length - 1 ? 'disabled' : ''} title="下移" aria-label="下移">↓</button>
-       <button type="button" class="icon-btn sm danger" data-h-del="${idx}" title="删除" aria-label="删除">×</button>
+       <button type="button" class="icon-btn sm kw-habit-pin ${isPinned ? 'is-pinned' : ''}" data-h-pin="${idx}" title="${isPinned ? '解锁习惯' : '锁定习惯'}" aria-label="${isPinned ? '解锁习惯' : '锁定习惯'}">${lockSvg(isPinned)}</button>
+       <button type="button" class="icon-btn sm" data-h-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="上移" aria-label="上移">${ICONS.arrowUp}</button>
+       <button type="button" class="icon-btn sm" data-h-down="${idx}" ${idx === habitRules.length - 1 ? 'disabled' : ''} title="下移" aria-label="下移">${ICONS.down}</button>
+       <button type="button" class="icon-btn sm danger" data-h-del="${idx}" title="删除" aria-label="删除">${ICONS.close}</button>
       </div>
      </div>`;
     })
@@ -4323,7 +4498,11 @@ export class StudioController {
      const i = Number(cb.dataset.hToggle);
      if (habitRules[i]) {
       habitRules[i].enabled = cb.checked;
-      renderHabitRules();
+      const rowEl = cb.closest('.kw-habit-item');
+      if (rowEl) {
+       rowEl.classList.toggle('is-on', cb.checked);
+       rowEl.classList.toggle('is-off', !cb.checked);
+      }
       syncHabitsToBackend(true);
      }
     };
@@ -4649,7 +4828,7 @@ export class StudioController {
    <details class="card kw-set-fold" style="margin-bottom:14px;padding:0;overflow:hidden">
     <summary>
      <b style="font-size:13.5px;color:var(--ink)">底层加速引擎明细</b>
-     <span class="tiny" style="margin-left:auto">${(bench.stack || []).length} 层引擎 · 点击查看</span>
+     <span class="tiny" style="margin-left:auto">${(bench.stack || []).length} 层引擎</span>
     </summary>
     <div class="kw-set-fold-body" style="padding:4px 14px 12px">
      <div class="kw-table-wrap" style="margin:6px 0 0">
@@ -4763,7 +4942,6 @@ export class StudioController {
      <span>${esc(isEn ? 'Study Workbench' : 'KnowWeave')}</span>
     </div>
     <div class="kw-about-version mono">${esc(versionLabel)}</div>
-    <div class="tiny" style="color:var(--ink-3);margin-top:4px">${esc(isEn ? 'Click the emblem to replay · Press Esc to return' : '点击徽标可再次重播 · 按 Esc 返回设置')}</div>
    </div>
   `;
   document.body.appendChild(overlay);

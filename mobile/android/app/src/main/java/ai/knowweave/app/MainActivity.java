@@ -60,15 +60,18 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
@@ -80,6 +83,25 @@ public class MainActivity extends BridgeActivity {
     private static final int MAX_CONSECUTIVE_BOOT_FAILURES = 2;
     private static final int MAX_RENDERER_RECOVERIES = 2;
     private static final int MAX_ERROR_BODY_BYTES = 16 * 1024;
+    private static final int MAX_PENDING_STREAM_EVENTS = 60000;
+    private static final int STREAM_FLUSH_BATCH_SIZE = 48;
+    private static final String DEFAULT_BG_STATUS_TEXT = "AI 正在后台思考回答，切回即可查看…";
+
+    static final class PendingStreamEvent {
+        final String reqId;
+        final String kind;
+        final String payload;
+
+        PendingStreamEvent(String reqId, String kind, String payload) {
+            this.reqId = reqId == null ? "" : reqId;
+            this.kind = kind == null ? "" : kind;
+            this.payload = payload == null ? "" : payload;
+        }
+    }
+
+    public static boolean isKeepAliveStreamReqId(String reqId) {
+        return reqId != null && !reqId.isEmpty() && !reqId.startsWith("nsync_");
+    }
     private static final String DEFAULT_APK_FILE_NAME = "KnowWeave-update.apk";
     private static final int MAX_APK_REDIRECT_HOPS = 5;
     private static final int APK_DOWNLOAD_BUFFER_BYTES = 32 * 1024;
@@ -111,6 +133,13 @@ public class MainActivity extends BridgeActivity {
 
     private final ExecutorService streamExecutor = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, HttpURLConnection> activeStreams = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<PendingStreamEvent> pendingStreamEvents = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger pendingStreamEventCount = new AtomicInteger(0);
+    private final AtomicBoolean flushStreamScheduled = new AtomicBoolean(false);
+    private final AtomicBoolean jsBgTaskActive = new AtomicBoolean(false);
+    private final AtomicBoolean fgServiceRunning = new AtomicBoolean(false);
+    private volatile String bgStatusLabel = DEFAULT_BG_STATUS_TEXT;
+    private volatile boolean activityPaused = false;
     private final ConcurrentHashMap<String, HttpURLConnection> activeApkDownloads = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, File> activeApkTempFiles = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicBoolean> activeApkCancelFlags = new ConcurrentHashMap<>();
@@ -681,8 +710,113 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    private boolean hasActiveBackgroundWork() {
+        if (jsBgTaskActive.get()) return true;
+        for (String reqId : activeStreams.keySet()) {
+            if (isKeepAliveStreamReqId(reqId)) return true;
+        }
+        return false;
+    }
+
+    private void syncKeepAliveService(String optionalLabel) {
+        if (optionalLabel != null && !optionalLabel.trim().isEmpty()) {
+            bgStatusLabel = optionalLabel.trim();
+        }
+        if (activityDestroyed || isFinishing() || isDestroyed()) {
+            if (fgServiceRunning.compareAndSet(true, false)) {
+                AiStreamKeepAliveService.stop(this);
+            }
+            return;
+        }
+        if (hasActiveBackgroundWork()) {
+            if (fgServiceRunning.compareAndSet(false, true)) {
+                if (!AiStreamKeepAliveService.start(this, bgStatusLabel)) {
+                    fgServiceRunning.set(false);
+                }
+            }
+        } else {
+            if (fgServiceRunning.compareAndSet(true, false)) {
+                AiStreamKeepAliveService.stop(this);
+            }
+        }
+    }
+
+    private void enqueueStreamEvent(final String reqId, final String kind, final String payload) {
+        if (activityDestroyed || isFinishing() || isDestroyed()) return;
+        boolean isTerminal = "done".equals(kind) || "http_error".equals(kind) || "error".equals(kind) || "open".equals(kind);
+        if (!isTerminal && pendingStreamEventCount.get() >= MAX_PENDING_STREAM_EVENTS) {
+            return;
+        }
+        pendingStreamEvents.add(new PendingStreamEvent(reqId, kind, payload));
+        pendingStreamEventCount.incrementAndGet();
+        if (!activityPaused) {
+            scheduleStreamFlush();
+        }
+    }
+
+    private void scheduleStreamFlush() {
+        if (activityDestroyed || isFinishing() || isDestroyed() || activityPaused) return;
+        if (flushStreamScheduled.compareAndSet(false, true)) {
+            mainHandler.post(this::flushPendingStreamEventsOnMain);
+        }
+    }
+
+    private void flushPendingStreamEventsOnMain() {
+        flushStreamScheduled.set(false);
+        if (activityDestroyed || isFinishing() || isDestroyed() || activityPaused) return;
+        WebView wv = attachedWebView;
+        if (wv == null && this.bridge != null) {
+            wv = this.bridge.getWebView();
+        }
+        if (wv == null) return;
+
+        JSONArray batch = new JSONArray();
+        int drained = 0;
+        while (drained < STREAM_FLUSH_BATCH_SIZE) {
+            PendingStreamEvent ev = pendingStreamEvents.poll();
+            if (ev == null) break;
+            pendingStreamEventCount.decrementAndGet();
+            try {
+                JSONArray item = new JSONArray();
+                item.put(ev.reqId);
+                item.put(ev.kind);
+                item.put(ev.payload);
+                batch.put(item);
+                drained++;
+            } catch (Throwable ignored) {}
+        }
+        if (drained > 0) {
+            try {
+                String batchJson = batch.toString();
+                String script = "(function(b){if(window.__kwOnNativeStreamBatch){window.__kwOnNativeStreamBatch(b);}else if(window.__kwOnNativeStream){for(var i=0;i<b.length;i++){var x=b[i];window.__kwOnNativeStream(x[0],x[1],x[2]);}}})(" + batchJson + ");";
+                wv.evaluateJavascript(script, null);
+            } catch (Throwable t) {
+                Log.w(TAG, "flushPendingStreamEventsOnMain evaluateJavascript failed", t);
+            }
+        }
+        if (!pendingStreamEvents.isEmpty() && !activityPaused) {
+            scheduleStreamFlush();
+        }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        activityPaused = false;
+        // 切回前台瞬间回放后台期间累积的全部原生流式事件，确保思考与回答一字不丢
+        if (!pendingStreamEvents.isEmpty()) {
+            scheduleStreamFlush();
+        }
+        syncKeepAliveService(null);
+    }
+
     @Override
     public void onPause() {
+        // 切后台前若正在流式思考，趁仍在 Activity 前台态确保保活前台服务已拉起（适配 Android 12-15 FGS 限制）
+        if (hasActiveBackgroundWork()) {
+            syncKeepAliveService(bgStatusLabel);
+        }
+        activityPaused = true;
         // Normal backgrounding / pause never counts as an unclean startup crash.
         clearPendingOnCleanExit();
         super.onPause();
@@ -760,6 +894,12 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         activityDestroyed = true;
+        activityPaused = true;
+        jsBgTaskActive.set(false);
+        fgServiceRunning.set(false);
+        AiStreamKeepAliveService.stop(this);
+        pendingStreamEvents.clear();
+        pendingStreamEventCount.set(0);
         clearPendingOnCleanExit();
         mainHandler.removeCallbacksAndMessages(null);
 
@@ -1177,17 +1317,23 @@ public class MainActivity extends BridgeActivity {
         }
 
         private void emitToJs(final String reqId, final String kind, final String payload) {
-            if (webView == null || activityDestroyed || isFinishing() || isDestroyed()) return;
-            final String safeReq = JSONObject.quote(reqId == null ? "" : reqId);
-            final String safeKind = JSONObject.quote(kind == null ? "" : kind);
-            final String safePayload = JSONObject.quote(payload == null ? "" : payload);
-            mainHandler.post(() -> {
-                if (activityDestroyed || isFinishing() || isDestroyed()) return;
-                try {
-                    String script = "window.__kwOnNativeStream&&window.__kwOnNativeStream(" + safeReq + "," + safeKind + "," + safePayload + ");";
-                    webView.evaluateJavascript(script, null);
-                } catch (Throwable ignored) {}
-            });
+            if (activityDestroyed || isFinishing() || isDestroyed()) return;
+            enqueueStreamEvent(reqId, kind, payload);
+        }
+
+        @JavascriptInterface
+        public void setBackgroundTaskActive(boolean active, String label) {
+            if (!isTrustedWebViewOrigin()) return;
+            jsBgTaskActive.set(active);
+            syncKeepAliveService(active ? label : null);
+        }
+
+        @JavascriptInterface
+        public void drainPendingStreamEvents() {
+            if (!isTrustedWebViewOrigin()) return;
+            if (!activityPaused && !pendingStreamEvents.isEmpty()) {
+                scheduleStreamFlush();
+            }
         }
 
         @JavascriptInterface
@@ -1195,6 +1341,7 @@ public class MainActivity extends BridgeActivity {
             if (!isTrustedWebViewOrigin()) return;
             if (reqId == null) return;
             HttpURLConnection conn = activeStreams.remove(reqId);
+            syncKeepAliveService(null);
             if (conn != null) {
                 try {
                     streamExecutor.execute(() -> {
@@ -1228,9 +1375,12 @@ public class MainActivity extends BridgeActivity {
                                 prev.disconnect();
                             } catch (Throwable ignored) {}
                         }
+                        if (isKeepAliveStreamReqId(reqId)) {
+                            syncKeepAliveService(null);
+                        }
                         conn.setRequestMethod(method == null || method.isEmpty() ? "POST" : method);
                         conn.setConnectTimeout(15000);
-                        conn.setReadTimeout(95000);
+                        conn.setReadTimeout(180000);
                         conn.setUseCaches(false);
                         if (headersJson != null && !headersJson.isEmpty()) {
                             JSONObject hdrs = new JSONObject(headersJson);
@@ -1302,6 +1452,9 @@ public class MainActivity extends BridgeActivity {
                             try {
                                 conn.disconnect();
                             } catch (Throwable ignored) {}
+                        }
+                        if (isKeepAliveStreamReqId(reqId)) {
+                            syncKeepAliveService(null);
                         }
                     }
                 });

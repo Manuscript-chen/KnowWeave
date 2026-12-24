@@ -3226,19 +3226,16 @@ def get_today_queue(limit: int = 40):
             "concept": c,
         })
 
-    # 4. 到期复习笔记（从笔记实体读取 frontmatter 中的 next_review）
+    # 4. 到期复习笔记（直接走 SQLite notes 索引读取 status 与 frontmatter.next_review，零磁盘 N+1 重读）
     note_count = 0
-    for n in vstore.list_notes():
-        p = n.get("path") or ""
-        if p.startswith(("_memories/", "_inbox/")) or vstore.is_private_path(p):
+    note_rows = db.q("SELECT path, title, status, frontmatter FROM notes ORDER BY updated DESC")
+    for n in note_rows:
+        p = str(n.get("path") or "")
+        if not p or p.startswith(("_memories/", "_inbox/")) or vstore.is_isolated_path(p):
             continue
-        fm = n.get("frontmatter") or {}
-        if not fm and p:
-            try:
-                full_n = vstore.read_note(p)
-                fm = (full_n or {}).get("frontmatter") or {}
-            except Exception:  # noqa: BLE001
-                fm = {}
+        fm = config.loads(n.get("frontmatter"), {})
+        if not isinstance(fm, dict):
+            fm = {}
         st = str(fm.get("status") or n.get("status") or "new")
         next_rev = str(fm.get("next_review") or "")
         is_due = bool(next_rev and next_rev <= eff_today_str)

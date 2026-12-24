@@ -76,6 +76,9 @@ export class NotesController {
   this.drafts = [];
   this.archivedCollapsed = true;
   this.collapsedFolders = new Set();
+  this._folderAutoInitDone = false;
+  this._expandedLargeFolders = new Set();
+  this._justOpenedFolder = null;
   this.inlineNewFolderOpen = false;
   this.inlineNoteTargetFolder = null;
   this.currentPath = '';
@@ -144,6 +147,87 @@ export class NotesController {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
    window.addEventListener('beforeunload', () => this._snapshotCurrentDraft());
   }
+ }
+
+ _expandAncestorsOfPath(relPath) {
+  const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = clean.split('/').filter(Boolean);
+  if (parts.length <= 1) return;
+  let cur = '';
+  for (let i = 0; i < parts.length - 1; i++) {
+   cur = cur ? `${cur}/${parts[i]}` : parts[i];
+   this.collapsedFolders.delete(cur);
+  }
+ }
+
+ _buildNestedFolderTree(foldersList, activeNotes, uiLang = 'zh-CN') {
+  const root = { name: '', fullPath: '', children: new Map(), files: [], totalCount: 0 };
+  const ensureFolder = (folderPath) => {
+   const segs = String(folderPath || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== '根目录');
+   let cur = root;
+   let acc = '';
+   for (const seg of segs) {
+    acc = acc ? `${acc}/${seg}` : seg;
+    if (!cur.children.has(seg)) {
+     cur.children.set(seg, { name: seg, fullPath: acc, children: new Map(), files: [], totalCount: 0 });
+    }
+    cur = cur.children.get(seg);
+   }
+   return cur;
+  };
+  for (const f of foldersList || []) {
+   if (f && f !== '根目录') ensureFolder(f);
+  }
+  const rootFiles = [];
+  for (const n of activeNotes || []) {
+   const parts = String(n.path || '').split('/').filter(Boolean);
+   if (parts.length <= 1) {
+    rootFiles.push(n);
+   } else {
+    const parentNode = ensureFolder(parts.slice(0, -1).join('/'));
+    parentNode.files.push(n);
+   }
+  }
+  const allFolderPaths = [];
+  const allFolderMeta = [];
+  const finalize = (node, depth) => {
+   node.sortedFiles = sortNotesEntriesByLang(node.files, (x) => x.title || x.path, uiLang);
+   const kids = Array.from(node.children.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, uiLang, { numeric: true, sensitivity: 'base' })
+   );
+   node.sortedChildren = kids;
+   let sum = node.sortedFiles.length;
+   for (const ch of kids) {
+    sum += finalize(ch, depth + 1);
+   }
+   node.totalCount = sum;
+   if (node.fullPath) {
+    allFolderPaths.push(node.fullPath);
+    allFolderMeta.push({
+     fullPath: node.fullPath,
+     depth,
+     directFiles: node.sortedFiles.length,
+     childCount: kids.length,
+     totalCount: sum,
+    });
+   }
+   return sum;
+  };
+  const topFolders = Array.from(root.children.values()).sort((a, b) =>
+   a.name.localeCompare(b.name, uiLang, { numeric: true, sensitivity: 'base' })
+  );
+  for (const tf of topFolders) finalize(tf, 0);
+  this._lastTreeFolderPaths = allFolderPaths;
+  return {
+   topFolders,
+   rootFiles: sortNotesEntriesByLang(rootFiles, (x) => x.title || x.path, uiLang),
+   allFolderPaths,
+   allFolderMeta,
+  };
  }
 
  _stripFrontmatter(raw) {
@@ -922,6 +1006,7 @@ export class NotesController {
    if (seq !== this._loadNoteSeq) return;
    this.offline = false;
    this.currentPath = note.path;
+   this._expandAncestorsOfPath(note.path);
    const unsaved = this._unsavedDrafts.get(note.path);
    if (typeof unsaved === 'string' && unsaved !== (note.content || '')) {
     this.currentNote = {
@@ -965,7 +1050,7 @@ export class NotesController {
   const prevSamePath = this._lastRenderedNotePath === this.currentPath;
   const prevPreviewScroll = prevSamePath ? this.root.querySelector('.vault-preview')?.scrollTop || 0 : 0;
   const prevLinksScroll = prevSamePath ? this.root.querySelector('.vault-backlinks')?.scrollTop || 0 : 0;
-  const prevEditor = prevSamePath ? this.root.querySelector('#noteEditor') : null;
+  const prevEditor = prevSamePath ? this.root.querySelector('#noteSourceArea') : null;
   const prevEditorSnap = prevEditor
    ? {
       scrollTop: prevEditor.scrollTop,
@@ -997,28 +1082,28 @@ export class NotesController {
    : [];
   const curTags = this.backlinks?.tags || this.currentNote?.tags || [];
   const sameTagNotes = this.backlinks?.same_tag_notes || [];
-  const byFolder = new Map();
-  for (const f of this.folders || []) {
-   if (f && !byFolder.has(f)) byFolder.set(f, []);
-  }
-  for (const n of activeNotes) {
-   const parts = n.path.split('/');
-   const folder = parts.length > 1 ? parts.slice(0, -1).join('/') : '根目录';
-   if (!byFolder.has(folder)) byFolder.set(folder, []);
-   byFolder.get(folder).push(n);
-  }
 
-  const sortedFolderEntries = Array.from(byFolder.entries())
-   .map(([folder, items]) => [folder, sortNotesEntriesByLang(items, (n) => n.title || n.path, uiLang)])
-   .sort((a, b) => {
-    if (a[0] === '根目录') return 1;
-    if (b[0] === '根目录') return -1;
-    return a[0].localeCompare(b[0], uiLang, { numeric: true, sensitivity: 'base' });
-   });
+  // 构建真实多级嵌套文件夹树（彻底替代扁平 "A/B/C/D" 列表，消除父目录误报 (0) 空文件夹与千行 DOM 卡顿）
+  const folderTree = this._buildNestedFolderTree(this.folders || [], activeNotes, uiLang);
+  if (!this._folderAutoInitDone && activeNotes.length > 40 && folderTree.allFolderPaths.length > 1) {
+   this._folderAutoInitDone = true;
+   for (const info of folderTree.allFolderMeta) {
+    if (info.depth >= 1 || (info.depth === 0 && info.directFiles > 30 && info.childCount === 0)) {
+     this.collapsedFolders.add(info.fullPath);
+    }
+   }
+   if (this.currentPath) {
+    this._expandAncestorsOfPath(this.currentPath);
+   }
+  }
+  const hasCollapsibleFolders = folderTree.allFolderPaths.length >= 2;
+  const allFoldersCollapsed =
+   hasCollapsibleFolders && folderTree.allFolderPaths.every((fp) => this.collapsedFolders.has(fp));
 
+  const isMobNotes = isNativeMobileShell() || (window.innerWidth || 1280) <= 860;
   const folderIco = ICONS.folder;
   const renderNoteRow = (it, idx, isArchived = false) => `
-   <div class="tree-file kw-num-row ${it.path === this.currentPath ? 'active' : ''}${isArchived ? ' is-archived-note' : ''}${it.pinned && !isArchived ? ' is-pinned-note' : ''}" data-path="${esc(it.path)}" title="右键或点右侧图标可置顶、归档、重命名、永久删除">
+   <div class="tree-file kw-num-row ${it.path === this.currentPath ? 'active' : ''}${isArchived ? ' is-archived-note' : ''}${it.pinned && !isArchived ? ' is-pinned-note' : ''}" data-path="${esc(it.path)}" title="${esc(it.path)}${isMobNotes ? '' : ' · 右键或点右侧图标可置顶、归档、重命名、永久删除'}">
     <span class="kw-num-dash" aria-hidden="true"></span>
     <span class="kw-num-idx kw-num">${String(idx + 1).padStart(2, '0')}</span>
     ${it.status && it.status !== 'new' ? `<span class="kw-note-dot is-${esc(it.status)}" title="${esc({ learning: '学习中', review: '待巩固', mastered: '已掌握' }[it.status] || '')}"></span>` : ''}
@@ -1044,22 +1129,38 @@ export class NotesController {
     </div>`
    : '';
 
-  const treeHTML = sortedFolderEntries
-   .map(([folder, items]) => {
-    const collapsed = this.collapsedFolders.has(folder);
-    const isAddingHere = this.inlineNoteTargetFolder === folder;
-    const isRootFolder = folder === '根目录';
-    return `
-    <div class="tree-folder-group">
-     <div class="tree-folder" ${isRootFolder ? '' : `data-folder-row="${esc(folder)}"`} style="justify-content:space-between;padding:7px 6px 4px;border-radius:6px">
-      <button type="button" data-toggle-folder="${esc(folder)}" style="display:inline-flex;align-items:center;gap:5px;min-width:0;flex:1;text-align:left;color:var(--ink-2);font-weight:500">
-       <span style="width:12px;display:inline-grid;place-items:center;opacity:0.7;transform:rotate(${collapsed ? '-90deg' : '0deg'});transition:transform .16s">${ICONS.chevDown}</span>
-       <span style="color:var(--accent);display:inline-flex">${folderIco}</span>
-       <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(folder)}</span>
-       <span class="tiny mono" style="margin-left:2px;opacity:0.75">(${items.length})</span>
+  const justOpenedFolder = this._justOpenedFolder;
+  this._justOpenedFolder = null;
+  const FOLDER_FILE_PAGE = 60;
+  const renderFolderGroup = (node, depth = 0) => {
+   const folder = node.fullPath;
+   const isRootFolder = Boolean(node.isRootGroup);
+   const collapsed = this.collapsedFolders.has(folder);
+   const isAddingHere = this.inlineNoteTargetFolder === folder;
+   const subNodes = node.sortedChildren || [];
+   const files = node.sortedFiles || [];
+   const hasChildrenOrFiles = subNodes.length > 0 || files.length > 0;
+   const showAllFiles = this._expandedLargeFolders.has(folder) || files.length <= FOLDER_FILE_PAGE;
+   let visibleFiles = showAllFiles ? files : files.slice(0, FOLDER_FILE_PAGE);
+   if (!showAllFiles && this.currentPath) {
+    const curHit = files.find((it) => it.path === this.currentPath);
+    if (curHit && !visibleFiles.includes(curHit)) {
+     visibleFiles = [...visibleFiles, curHit];
+    }
+   }
+   const hiddenFilesCount = Math.max(0, files.length - visibleFiles.length);
+   const itemsAnimCls = justOpenedFolder && justOpenedFolder === folder ? ' is-just-opened' : '';
+   return `
+    <div class="tree-folder-group${depth > 0 ? ' is-nested' : ''}" data-folder-depth="${depth}">
+     <div class="tree-folder" ${isRootFolder ? '' : `data-folder-row="${esc(folder)}"`} title="${esc(folder)} (${node.totalCount} 篇)">
+      <button type="button" data-toggle-folder="${esc(folder)}" style="display:inline-flex;align-items:center;gap:5px;min-width:0;flex:1;height:100%;text-align:left;color:var(--ink-2);font-weight:${depth === 0 ? 600 : 500}">
+       <span style="width:12px;flex:none;display:inline-grid;place-items:center;opacity:0.7;transform:rotate(${collapsed ? '-90deg' : '0deg'});transition:transform .16s">${ICONS.chevDown}</span>
+       <span style="color:var(--accent);flex:none;display:inline-flex">${folderIco}</span>
+       <span class="tree-folder-lbl" data-no-i18n="1">${esc(node.name)}</span>
+       <span class="tiny mono" style="margin-left:2px;opacity:0.72;flex:none">(${node.totalCount})</span>
       </button>
       <span class="tree-folder-actions">
-       <button type="button" class="icon-btn" data-add-in-folder="${esc(folder)}" title="在 ${esc(folder)} 内新建笔记" aria-label="在 ${esc(folder)} 内新建笔记" style="width:22px;height:22px">${ICONS.plus}</button>
+       <button type="button" class="icon-btn" data-add-in-folder="${esc(folder)}" title="在 ${esc(folder)} 内新建笔记" aria-label="在 ${esc(folder)} 内新建笔记">${ICONS.plus}</button>
        ${isRootFolder ? '' : `<button type="button" class="icon-btn tree-folder-more" data-folder-more="${esc(folder)}" title="重命名或删除文件夹 ${esc(folder)}" aria-label="更多文件夹操作：${esc(folder)}">${ICONS.more}</button>`}
       </span>
      </div>
@@ -1074,14 +1175,36 @@ export class NotesController {
      ${
       collapsed
        ? ''
-       : items.length
-       ? `<div class="tree-folder-items">${items.map((it, idx) => renderNoteRow(it, idx, false)).join('')}</div>`
+       : hasChildrenOrFiles
+       ? `<div class="tree-folder-items${itemsAnimCls}">${subNodes.map((child) => renderFolderGroup(child, depth + 1)).join('')}${visibleFiles.map((it, idx) => renderNoteRow(it, idx, false)).join('')}${
+          hiddenFilesCount > 0
+           ? `<button type="button" class="tree-more-files-btn tiny" data-expand-folder-files="${esc(folder)}">展开其余 ${hiddenFilesCount} 篇（共 ${files.length} 篇）…</button>`
+           : ''
+         }</div>`
        : `<div class="tiny" style="padding:3px 8px 6px 26px;opacity:0.65">空文件夹 · 点击右侧新建笔记</div>`
      }
     </div>
    `;
-   })
-   .join('');
+  };
+
+  const treeTopNodes = [...folderTree.topFolders];
+  if (folderTree.rootFiles.length) {
+   treeTopNodes.push({
+    name: '根目录',
+    fullPath: '根目录',
+    isRootGroup: true,
+    sortedChildren: [],
+    sortedFiles: folderTree.rootFiles,
+    totalCount: folderTree.rootFiles.length,
+   });
+  }
+  const treeControlBarHTML = hasCollapsibleFolders
+   ? `<div class="tree-ctrl-bar">
+       <span class="tiny" style="color:var(--ink-3)">${activeNotes.length} 篇 · ${folderTree.allFolderPaths.length} 个目录</span>
+       <button type="button" class="kw-text-link tiny" id="btnToggleAllFolders" title="${allFoldersCollapsed ? '展开全部子目录' : '收起全部子目录'}">${allFoldersCollapsed ? '全部展开' : '全部折叠'}</button>
+      </div>`
+   : '';
+  const treeHTML = treeControlBarHTML + treeTopNodes.map((nd) => renderFolderGroup(nd, 0)).join('');
 
   const archivedSectionHTML = archivedNotes.length
    ? `<div class="tree-archived-section">
@@ -1113,7 +1236,8 @@ export class NotesController {
      <div class="row-between" style="padding:2px 4px 8px;gap:6px;flex-wrap:nowrap">
       <b style="font-size:13.5px;white-space:nowrap;flex:none">笔记</b>
       <div style="display:flex;gap:4px;align-items:center">
-       <button type="button" class="btn sm ghost" id="btnToggleNewFolder" title="新建自定义文件夹">${ICONS.folder}<span>文件夹</span></button>
+       <button type="button" class="icon-btn" id="btnToggleNewFolder" style="width:28px;height:28px" data-tip="新建文件夹" aria-label="新建文件夹">${ICONS.folder}</button>
+       <button type="button" class="btn sm ghost" id="btnImportNotes" title="导入本地笔记（.md / .txt / .docx / .pdf / .html / .zip 或文件夹）">${ICONS.upload}<span>导入</span></button>
        <button type="button" class="btn sm primary" id="btnNewNote" title="新建笔记">${ICONS.plus}<span>笔记</span></button>
        <button type="button" class="icon-btn mobile-bar" id="btnCloseVaultTree" title="关闭" aria-label="关闭目录">${ICONS.close}</button>
       </div>
@@ -1121,7 +1245,7 @@ export class NotesController {
      <div class="search-box" style="margin-bottom:8px">
       <span style="display:inline-flex;opacity:0.65">${ICONS.search}</span>
       <input id="vaultSearchInp" placeholder="搜索笔记（回车混合检索）">
-      <button type="button" class="icon-btn" id="btnOrganizeNotes" style="width:24px;height:24px;margin-right:-6px" title="按学科归类整理与批量收纳笔记 (${activeNotes.length})" aria-label="整理笔记">${ICONS.folder}</button>
+      <button type="button" class="icon-btn" id="btnOrganizeNotes" style="width:24px;height:24px;margin-right:-6px" title="笔记 AI 体检、自动链接、纠错与目录整理 (${activeNotes.length})" aria-label="笔记体检与整理">${ICONS.sparkles}</button>
      </div>
      ${
       this.inlineNewFolderOpen
@@ -1198,7 +1322,7 @@ export class NotesController {
      ${renderMobTopbarHTML({
       title: note?.title || (note?.path ? note.path.split('/').pop().replace(/\.md$/i, '') : '') || '笔记',
       titleAttr: note ? 'data-no-i18n="1"' : '',
-      rightHTML: `<button type="button" class="icon-btn kw-mob-circle-btn" id="btnMobNotesDir" title="笔记目录" aria-label="笔记目录">${ICONS.folder}</button>${
+      rightHTML: `<button type="button" class="icon-btn kw-mob-circle-btn" id="btnMobNotesDir" title="笔记目录" aria-label="笔记目录">${ICONS.listTree}</button>${
        note
         ? `<button type="button" class="icon-btn kw-mob-circle-btn" id="btnMobNotesMore" title="笔记更多操作" aria-label="笔记更多操作">${ICONS.more}</button>`
         : `<button type="button" class="icon-btn kw-mob-circle-btn" id="btnMobNotesNew" title="新建笔记" aria-label="新建笔记">${ICONS.plus}</button>`
@@ -1237,7 +1361,7 @@ export class NotesController {
        <button type="button" class="btn sm hide-on-mobile" id="btnVaultAiMenu" title="AI 深讲、理解自测与逻辑链提炼">
         ${ICONS.sparkles}<span>AI 助学</span>
        </button>
-       <button type="button" class="btn sm ${note._hasUnsavedDraft ? 'primary' : ''}" id="btnSaveNote" title="保存修改 (Ctrl+S)">${note._hasUnsavedDraft ? '保存 •' : '保存'}</button>
+       <button type="button" class="btn sm ${note._hasUnsavedDraft ? 'primary' : ''}" id="btnSaveNote" title="${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '保存修改' : '保存修改 (Ctrl+S)'}">${note._hasUnsavedDraft ? '保存 •' : '保存'}</button>
        <button type="button" class="icon-btn" id="btnMobileVaultMore" title="更多笔记操作（脉络叠览、反向链接、移动、复制、删除）" aria-label="更多笔记操作">${ICONS.more}</button>
        <div class="hidden" aria-hidden="true">
         <button type="button" id="btnToggleVaultGraph"></button>
@@ -1373,6 +1497,7 @@ export class NotesController {
             }</div>
             <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
              <button type="button" class="btn sm primary" id="btnEmptyNewNote">+ 新建笔记</button>
+             <button type="button" class="btn sm" id="btnEmptyImportNote">${ICONS.upload}<span>导入本地笔记</span></button>
              <button type="button" class="btn sm" id="btnEmptySyncPc">${isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '⇄ 连接电脑同步笔记' : '⇄ 连接手机同步笔记'}</button>
             </div>
            </div>
@@ -1540,16 +1665,16 @@ export class NotesController {
   `;
 
   this.bindEvents();
-  // 打开或切换文档时给主编辑/阅读区补齐平滑滑入动效（同篇原地刷新不闪烁）
+  // 切换不同篇笔记时仅对正文编辑/阅读区做轻淡入（零位移、绝不晃动顶栏 .vault-bar 与左侧目录树）
   if (!prevSamePath && note && document.documentElement.dataset.uiMotion !== '0') {
-   const docStage = this.root.querySelector('.vault-main');
+   const docStage = this.root.querySelector('.vault-editor-split');
    if (docStage && typeof docStage.animate === 'function') {
     docStage.animate(
      [
-      { opacity: 0.01, transform: 'translate3d(0, 10px, 0)' },
-      { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+      { opacity: 0.78 },
+      { opacity: 1 },
      ],
-     { duration: 220, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+     { duration: 130, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
     );
    }
   }
@@ -1566,7 +1691,7 @@ export class NotesController {
    if (nextLinks) nextLinks.scrollTop = prevLinksScroll;
   }
   if (prevEditorSnap) {
-   const nextEd = this.root.querySelector('#noteEditor');
+   const nextEd = this.root.querySelector('#noteSourceArea');
    if (nextEd) {
     nextEd.scrollTop = prevEditorSnap.scrollTop;
     if (prevEditorSnap.wasFocused) {
@@ -1676,6 +1801,8 @@ export class NotesController {
     { value: 'toggle_mode', icon: ICONS.file, label: effMode === 'source' ? '切换到阅读视图' : '编辑源码 (Markdown)', sub: effMode === 'source' ? '返回渲染阅读排版' : '编辑原文与公式' },
     { value: 'save', icon: ICONS.check, label: '保存笔记', sub: '保存当前修改到笔记库' },
     { value: 'new_note', icon: ICONS.plus, label: '新建笔记', sub: '创建一篇新的 Markdown 笔记' },
+    { value: 'import_notes', icon: ICONS.upload, label: '导入本地笔记…', sub: '支持 .md / .txt / .docx / .pdf / .canvas / .zip' },
+    { value: 'ai_audit', icon: ICONS.sparkles, label: 'AI 体检与自动链接…', sub: '断链纠偏、未链接补链、噪点清理与整理' },
     { value: 'review', icon: ICONS.sparkles, label: this.reviewStripOpen ? '收起掌握度与复习条' : '掌握度与复习排期', sub: '调整掌握进度与下次复习安排' },
     { value: 'tutor', icon: ICONS.modeTutor, label: 'AI 分步深讲', sub: '围绕本篇笔记开启导师带学' },
     { value: 'understand', icon: ICONS.think, label: '理解自测与梳理', sub: '先答理解题再生成梳理笔记' },
@@ -1698,6 +1825,8 @@ export class NotesController {
       this.render();
      } else if (act === 'save') this.root.querySelector('#btnSaveNote')?.click();
      else if (act === 'new_note') this.root.querySelector('#btnNewNote')?.click();
+     else if (act === 'import_notes') this.openImportNotesModal?.();
+     else if (act === 'ai_audit') this.openOrganizeModal?.(null, 'audit');
      else if (act === 'review') {
       this.reviewStripOpen = !this.reviewStripOpen;
       if (this.reviewStripOpen && this.mode === 'source') this.mode = 'preview';
@@ -1852,7 +1981,12 @@ export class NotesController {
     if (e.target.closest('[data-note-act]')) return;
     this.mobileTreeOpen = false;
     this.mobileLinksOpen = false;
-    this.loadNote(el.dataset.path);
+    const nextPath = el.dataset.path;
+    if (nextPath && nextPath !== this.currentPath && el.classList.contains('tree-file')) {
+     this.root.querySelectorAll('.vault-tree .tree-file.active').forEach((n) => n.classList.remove('active'));
+     el.classList.add('active');
+    }
+    this.loadNote(nextPath);
    };
    el.addEventListener('contextmenu', (e) => {
     e.preventDefault();
@@ -2516,9 +2650,41 @@ export class NotesController {
   this.root.querySelectorAll('[data-toggle-folder]').forEach((btn) => {
    btn.onclick = () => {
     const f = btn.dataset.toggleFolder;
-    if (this.collapsedFolders.has(f)) this.collapsedFolders.delete(f);
-    else this.collapsedFolders.add(f);
+    this._folderAutoInitDone = true;
+    if (this.collapsedFolders.has(f)) {
+     this.collapsedFolders.delete(f);
+     this._justOpenedFolder = f;
+    } else {
+     this.collapsedFolders.add(f);
+     this._justOpenedFolder = null;
+    }
     this.render();
+   };
+  });
+
+  this.root.querySelector('#btnToggleAllFolders')?.addEventListener('click', () => {
+   this._folderAutoInitDone = true;
+   const allPaths = Array.from(this.root.querySelectorAll('[data-toggle-folder]'))
+    .map((el) => el.dataset.toggleFolder)
+    .filter(Boolean);
+   const nestedPaths = this._lastTreeFolderPaths || allPaths;
+   const allClosed = nestedPaths.length > 0 && nestedPaths.every((fp) => this.collapsedFolders.has(fp));
+   if (allClosed) {
+    this.collapsedFolders.clear();
+   } else {
+    for (const fp of nestedPaths) this.collapsedFolders.add(fp);
+   }
+   this.render();
+  });
+
+  this.root.querySelectorAll('[data-expand-folder-files]').forEach((btn) => {
+   btn.onclick = (e) => {
+    e.stopPropagation();
+    const f = btn.dataset.expandFolderFiles;
+    if (f) {
+     this._expandedLargeFolders.add(f);
+     this.render();
+    }
    };
   });
 
@@ -2646,6 +2812,8 @@ export class NotesController {
         { value: 'logic', icon: ICONS.pluginLogicDag, label: '嵌入交互逻辑链', sub: '自动提炼标题层级并插入交互逻辑链' },
        ]
      : []),
+    { value: 'import_notes', icon: ICONS.upload, label: '导入本地笔记…', sub: '从本机导入 .md / .txt / .docx / .pdf / .canvas / .zip 或文件夹' },
+    { value: 'ai_audit', icon: ICONS.sparkles, label: 'AI 体检 · 自动链接与纠错整理…', sub: '诊断断链、自动补双链、清理噪点标签与结构保护整理' },
     { value: 'kb', icon: ICONS.kb, label: '参考资料库（教材 / PDF）', sub: '搜索、导入或挂载参考资料库（教材、讲义、笔记库）' },
     { value: 'store', icon: ICONS.archive, label: '资料商城（下载开放讲义）', sub: '浏览并一键导入开源讲义与 PDF 练习册' },
     { value: 'graph', icon: ICONS.navGraph, label: this.graphOverlayOpen ? '收起脉络叠览窗' : '知识脉络叠览窗', sub: '在笔记右下角叠览关联概念节点' },
@@ -2663,7 +2831,9 @@ export class NotesController {
     menuItems,
     null,
     (act) => {
-     if (act === 'kb') openNotesKb();
+     if (act === 'import_notes') this.openImportNotesModal?.();
+     else if (act === 'ai_audit') this.openOrganizeModal?.(null, 'audit');
+     else if (act === 'kb') openNotesKb();
      else if (act === 'store') openNotesStore();
      else if (act === 'review') {
       this.reviewStripOpen = !this.reviewStripOpen;
@@ -2778,6 +2948,13 @@ export class NotesController {
   };
   this.root.querySelector('#btnNewNote')?.addEventListener('click', openNewNoteDialog);
   this.root.querySelector('#btnEmptyNewNote')?.addEventListener('click', openNewNoteDialog);
+  this.root.querySelector('#btnImportNotes')?.addEventListener('click', () => {
+   this.openImportNotesModal?.();
+  });
+  this.root.querySelector('#btnEmptyImportNote')?.addEventListener('click', () => {
+   this.openImportNotesModal?.();
+  });
+  this.bindVaultDropImport?.();
   this.root.querySelector('#btnEmptySyncPc')?.addEventListener('click', () => {
    this.app.switchView('studio', 'sync');
   });

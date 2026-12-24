@@ -1590,8 +1590,22 @@ const _VISUAL_WATERMARK_HOSTS = [
   'istockphoto.com', 'shutterstock.com', 'gettyimages.com', 'dreamstime.com', 'alamy.com',
   '123rf.com', 'depositphotos.com', 'vcg.com', '58pic.com', 'nipic.com', '699pic.com',
   'veer.com', 'huaban.com', 'ibaotu.com', 'tukuppt.com',
+  'mksucai.com', 'xmcdw.com', 'logo800.cn', 'canva.cn', 'nximg.cn', 'sj51.net', 'iqiyipic.com',
 ];
+const _VISUAL_CJK_MODIFIER_RE = /(?:示意图|原理图|电路图|结构图|流程图|图解|图示|照片|图片|示例图|步骤|过程|详解|介绍|比例|模型)/g;
+const _VISUAL_EN_STOPWORDS = new Set([
+  'diagram', 'schematic', 'image', 'photo', 'picture', 'chart', 'graph', 'plot',
+  'figure', 'illustration', 'example', 'tutorial', 'overview', 'principle', 'structure',
+  'animation', 'process', 'the', 'and', 'for', 'with', 'of', 'in', 'on', 'to', 'by',
+  'a', 'an', 'is', 'are', 'from', 'as', 'at', 'or', 'vs',
+]);
+const _VISUAL_BROAD_CJK_TOKENS = new Set([
+  '电路', '算法', '系统', '网络', '结构', '原理', '方法', '技术', '问题', '概念',
+  '知识', '学习', '课程', '应用', '函数', '方程', '矩阵', '数据', '程序', '代码',
+  '实验', '分析', '设计', '控制', '通信', '计算', '物理', '化学', '生物', '数学',
+]);
 const _directVisualQueryCache = new Map();
+let _wikiUnreachableUntil = 0;
 
 export function loadLocalTeachingStylePrefs() {
   let rawTs = {};
@@ -1948,11 +1962,113 @@ export function gradeLocalRuleQuestion(q, givenRaw = '') {
 
 function _isWatermarkHost(url) {
   try {
-    const host = new URL(url).hostname.toLowerCase();
+    const raw = String(url || '');
+    if (/x-oss-process=image\/watermark/i.test(raw)) return true;
+    const host = new URL(raw).hostname.toLowerCase();
     return _VISUAL_WATERMARK_HOSTS.some((wm) => host === wm || host.endsWith('.' + wm));
   } catch {
     return true;
   }
+}
+
+function _extractVisualAnchors(qNorm, enNorm) {
+  const specific = new Set();
+  const broad = new Set();
+
+  const enSource = `${String(enNorm || '')} ${String(qNorm || '')}`;
+  const enMatches = enSource.match(/[a-z0-9][a-z0-9+_-]{1,}/gi) || [];
+  for (const rawTok of enMatches) {
+    const tok = rawTok.toLowerCase();
+    if (!_VISUAL_EN_STOPWORDS.has(tok) && tok.length >= 2) {
+      specific.add(tok);
+    }
+    if (tok.includes('-') || tok.includes('_')) {
+      for (const part of tok.split(/[-_]+/)) {
+        if (part.length >= 3 && !_VISUAL_EN_STOPWORDS.has(part)) specific.add(part);
+      }
+    }
+  }
+
+  const cjkCleaned = String(qNorm || '').replace(_VISUAL_CJK_MODIFIER_RE, ' ');
+  const cjkSegs = cjkCleaned.match(/[\u4e00-\u9fff]{2,}/g) || [];
+  for (const seg of cjkSegs) {
+    if (_VISUAL_BROAD_CJK_TOKENS.has(seg)) {
+      broad.add(seg);
+    } else {
+      specific.add(seg);
+    }
+    if (seg.length >= 4) {
+      for (let i = 0; i <= seg.length - 2; i += 2) {
+        const bi = seg.slice(i, i + 2);
+        if (bi.length === 2) {
+          if (_VISUAL_BROAD_CJK_TOKENS.has(bi)) broad.add(bi);
+          else specific.add(bi);
+        }
+      }
+      if (seg.length % 2 === 1) {
+        const tail = seg.slice(seg.length - 2);
+        if (_VISUAL_BROAD_CJK_TOKENS.has(tail)) broad.add(tail);
+        else specific.add(tail);
+      }
+      for (let i = 0; i <= seg.length - 3; i += 1) {
+        const tri = seg.slice(i, i + 3);
+        if (tri.length === 3 && !_VISUAL_BROAD_CJK_TOKENS.has(tri)) specific.add(tri);
+      }
+    }
+  }
+
+  return {
+    core: specific.size > 0 ? [...specific] : [...broad],
+    bonus: specific.size > 0 ? [...broad] : [],
+  };
+}
+
+export function _scoreDirectVisualRelevance(cand, qNorm = '', enNorm = '') {
+  const { core, bonus } = _extractVisualAnchors(qNorm, enNorm);
+  if (!core.length) return 0;
+
+  let decodedFilename = '';
+  try {
+    const uObj = new URL(String(cand?.url || ''));
+    const tail = uObj.pathname.split('/').pop() || '';
+    decodedFilename = decodeURIComponent(tail);
+  } catch {
+    decodedFilename = '';
+  }
+
+  const hay = `${String(cand?.title || '')} ${String(cand?.caption || '')} ${decodedFilename}`
+    .replace(/[_-]+/g, ' ')
+    .toLowerCase();
+  if (!hay.trim()) return 0;
+
+  let coreHits = 0;
+  let score = 0;
+  for (const tok of core) {
+    if (!tok) continue;
+    const isAscii = /^[a-z0-9+]+$/i.test(tok);
+    let matched = false;
+    if (isAscii && tok.length <= 3) {
+      const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      matched = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(hay);
+    } else {
+      matched = hay.includes(tok);
+    }
+    if (matched) {
+      coreHits += 1;
+      score += tok.length >= 4 ? 5 : tok.length === 3 ? 4 : 3;
+    }
+  }
+
+  if (coreHits === 0) return 0;
+
+  for (const tok of bonus) {
+    if (tok && hay.includes(tok)) score += 1;
+  }
+
+  const src = String(cand?.source || '').toLowerCase();
+  if (src.includes('wiki')) score += 2;
+  if (/\.(?:svg|gif)(?:[?#]|$)/i.test(String(cand?.url || ''))) score += 1;
+  return score;
 }
 
 export async function searchDirectVisualExamples(query, { enQuery = '', limit = 2 } = {}) {
@@ -1967,84 +2083,148 @@ export async function searchDirectVisualExamples(query, { enQuery = '', limit = 
   const cached = _directVisualQueryCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 600000) return cached.res;
 
-  const items = [];
+  const candidates = [];
   const seen = new Set();
   const pushCandidate = (cand) => {
     const u = String(cand?.url || '').trim();
-    if (!u || !u.startsWith('https://') || seen.has(u)) return;
-    if (_VISUAL_JUNK_RE.test(u) || _VISUAL_JUNK_RE.test(String(cand.title || ''))) return;
-    if (_isWatermarkHost(u)) return;
+    if (!u || !u.startsWith('https://') || seen.has(u)) return false;
+    if (_VISUAL_JUNK_RE.test(u) || _VISUAL_JUNK_RE.test(String(cand.title || ''))) return false;
+    if (_isWatermarkHost(u)) return false;
+    const score = _scoreDirectVisualRelevance(cand, qNorm, enNorm);
+    if (score <= 0) return false;
     seen.add(u);
-    registerVerifiedDirectFigureUrl(u);
-    items.push({
+    candidates.push({
       url: u,
       title: String(cand.title || qNorm || enNorm || '事例实图').slice(0, 80),
       caption: String(cand.caption || cand.title || qNorm).slice(0, 160),
       source: String(cand.source || 'Wikimedia Commons'),
       source_url: String(cand.source_url || u),
       license: String(cand.license || 'CC / Open'),
+      _score: score,
     });
+    return true;
   };
 
   const fetchWiki = async (host, term) => {
-    if (!term || items.length >= lim) return;
-    const url = `https://${host}/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(term)}&gsrlimit=4&prop=pageimages|info&piprop=thumbnail|original&pithumbsize=960&inprop=url&format=json&origin=*`;
+    if (!term) return { reachable: true };
+    const url = `https://${host}/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(term)}&gsrlimit=5&prop=pageimages|info&piprop=thumbnail|original&pithumbsize=960&inprop=url&format=json&origin=*`;
     try {
-      const resp = await nativeSafeFetch({ url, method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 6500 });
-      if (!resp?.ok || !resp.text) return;
+      const resp = await nativeSafeFetch({ url, method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 2400 });
+      if (!resp?.ok || !resp.text) return { reachable: Boolean(resp && Number(resp.status || 0) > 0) };
       const data = JSON.parse(resp.text);
       const pages = Object.values(data?.query?.pages || {});
       for (const p of pages) {
-        if (items.length >= lim) break;
         const imgUrl = p?.thumbnail?.source || p?.original?.source || '';
         const w = Number(p?.thumbnail?.width || p?.original?.width || 0);
         if (!imgUrl || (w > 0 && w < 160)) continue;
         pushCandidate({
           url: imgUrl,
-          title: p?.title || term,
-          caption: p?.title || term,
+          title: String(p?.title || '').trim(),
+          caption: String(p?.title || '').trim(),
           source: host.startsWith('zh.') ? '维基百科 (ZH)' : 'Wikipedia (EN)',
           source_url: p?.fullurl || `https://${host}/wiki/${encodeURIComponent(p?.title || term)}`,
           license: 'Wikimedia / CC',
         });
       }
-    } catch {}
+      return { reachable: true };
+    } catch {
+      return { reachable: false };
+    }
   };
 
   const fetchCommons = async (term) => {
-    if (!term || items.length >= lim) return;
-    const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(term)}&gsrlimit=6&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=960&format=json&origin=*`;
+    if (!term) return { reachable: true };
+    const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(term)}&gsrlimit=8&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=960&format=json&origin=*`;
     try {
-      const resp = await nativeSafeFetch({ url, method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 6500 });
-      if (!resp?.ok || !resp.text) return;
+      const resp = await nativeSafeFetch({ url, method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 2400 });
+      if (!resp?.ok || !resp.text) return { reachable: Boolean(resp && Number(resp.status || 0) > 0) };
       const data = JSON.parse(resp.text);
       const pages = Object.values(data?.query?.pages || {});
       for (const p of pages) {
-        if (items.length >= lim) break;
         const info = Array.isArray(p?.imageinfo) ? p.imageinfo[0] : null;
         if (!info) continue;
         const mime = String(info.mime || '').toLowerCase();
-        if (!/image\/(?:jpeg|png|webp|svg\+xml)/.test(mime)) continue;
-        const imgUrl = info.thumburl || info.url || '';
+        if (!/image\/(?:jpeg|png|webp|gif|svg\+xml)/.test(mime)) continue;
+        const isAnimatedGif = mime === 'image/gif' && Number(info.size || 0) > 0 && Number(info.size || 0) <= 4 * 1024 * 1024;
+        const imgUrl = isAnimatedGif ? info.url || info.thumburl || '' : info.thumburl || info.url || '';
         if (!imgUrl) continue;
         const desc = String(info.extmetadata?.ImageDescription?.value || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
         const lic = String(info.extmetadata?.LicenseShortName?.value || 'Wikimedia Commons').trim();
         const cleanTitle = String(p?.title || '').replace(/^File:/i, '').replace(/\.[^.]+$/, '').replace(/_/g, ' ').trim();
         pushCandidate({
           url: imgUrl,
-          title: cleanTitle || term,
-          caption: desc.slice(0, 140) || cleanTitle || term,
+          title: cleanTitle,
+          caption: desc.slice(0, 140) || cleanTitle,
           source: 'Wikimedia Commons',
           source_url: info.descriptionurl || imgUrl,
           license: lic,
+        });
+      }
+      return { reachable: true };
+    } catch {
+      return { reachable: false };
+    }
+  };
+
+  const fetchBaiduImageFallback = async (term) => {
+    if (!term) return;
+    const url = `https://image.baidu.com/search/acjson?tn=resultjson_com&ipn=rj&ct=201326592&fp=result&word=${encodeURIComponent(term)}&pn=0&rn=10`;
+    try {
+      const resp = await nativeSafeFetch({
+        url,
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+          Referer: 'https://image.baidu.com/',
+        },
+        timeoutMs: 2600,
+      });
+      if (!resp?.ok || !resp.text) return;
+      let data = null;
+      try {
+        data = JSON.parse(resp.text);
+      } catch {
+        data = JSON.parse(resp.text.replace(/\\'/g, "'"));
+      }
+      const rows = Array.isArray(data?.data) ? data.data : [];
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        const rawCandidate = String(row.middleURL || row.thumbURL || '').trim();
+        const imgUrl = rawCandidate.startsWith('https://')
+          ? rawCandidate
+          : rawCandidate.startsWith('http://') && /(?:baidu\.com|bdimg\.com)/i.test(rawCandidate)
+          ? rawCandidate.replace(/^http:\/\//i, 'https://')
+          : '';
+        if (!imgUrl.startsWith('https://')) continue;
+        if (!/\.(?:jpg|jpeg|png|webp|gif)(?:[?#]|$)/i.test(imgUrl) && !/(?:baidu\.com|bdimg\.com)/i.test(imgUrl)) continue;
+        const w = Number(row.width || 0);
+        const h = Number(row.height || 0);
+        if (w > 0 && h > 0) {
+          if (w < 220 || h < 160) continue;
+          const ar = w / h;
+          if (ar < 0.22 || ar > 4.5) continue;
+        }
+        const titleTxt = String(row.fromPageTitleEnc || row.fromPageTitle || '')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const pageUrl = String(row.fromURLHost || '').trim();
+        pushCandidate({
+          url: imgUrl,
+          title: titleTxt,
+          caption: titleTxt,
+          source: '百度公开科普图库',
+          source_url: pageUrl ? `https://${pageUrl.replace(/^https?:\/\//i, '')}` : imgUrl,
+          license: '公开检索参考',
         });
       }
     } catch {}
   };
 
   const fetchBingCnFallback = async (term) => {
-    if (!term || items.length >= lim) return;
-    const url = `https://cn.bing.com/images/async?q=${encodeURIComponent(term + ' 原理图 示意图')}&first=1&count=8&mmasync=1`;
+    if (!term) return;
+    const url = `https://cn.bing.com/images/async?q=${encodeURIComponent(term)}&first=1&count=8&mmasync=1`;
     try {
       const resp = await nativeSafeFetch({
         url,
@@ -2053,22 +2233,22 @@ export async function searchDirectVisualExamples(query, { enQuery = '', limit = 
           Accept: 'text/html,application/xhtml+xml',
           'Accept-Language': 'zh-CN,zh;q=0.9',
         },
-        timeoutMs: 6500,
+        timeoutMs: 2600,
       });
       if (!resp?.ok || !resp.text) return;
       const mRe = /\bm="([^"]+)"/g;
       let match;
-      while ((match = mRe.exec(resp.text)) !== null && items.length < lim) {
+      while ((match = mRe.exec(resp.text)) !== null) {
         try {
           const decoded = match[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&#39;/g, "'");
           const obj = JSON.parse(decoded);
           const murl = String(obj?.murl || '').trim();
           if (!murl.startsWith('https://')) continue;
-          if (!/\.(?:jpg|jpeg|png|webp)(?:[?#]|$)/i.test(murl) && !/bing\.net|wikimedia\.org|baike\.com|bdimg\.com|zhimg\.com/i.test(murl)) continue;
+          if (!/\.(?:jpg|jpeg|png|webp|gif)(?:[?#]|$)/i.test(murl) && !/bing\.net|wikimedia\.org|baike\.com|bdimg\.com|zhimg\.com/i.test(murl)) continue;
           pushCandidate({
             url: murl,
-            title: String(obj?.t || term).replace(/<[^>]+>/g, '').trim() || term,
-            caption: String(obj?.desc || obj?.t || term).replace(/<[^>]+>/g, '').trim() || term,
+            title: String(obj?.t || '').replace(/<[^>]+>/g, '').trim(),
+            caption: String(obj?.desc || obj?.t || '').replace(/<[^>]+>/g, '').trim(),
             source: 'Bing 公开科普检索',
             source_url: String(obj?.purl || murl).startsWith('https://') ? obj.purl : murl,
             license: '公开检索参考',
@@ -2079,14 +2259,50 @@ export async function searchDirectVisualExamples(query, { enQuery = '', limit = 
   };
 
   const hasCjk = /[\u4e00-\u9fff]/.test(qNorm);
-  if (hasCjk) await fetchWiki('zh.wikipedia.org', qNorm);
   const enTerm = enNorm || (!hasCjk ? qNorm : '');
-  if (enTerm && items.length < lim) await fetchWiki('en.wikipedia.org', enTerm);
-  if (items.length < lim) await fetchCommons(enNorm || qNorm);
-  if (!items.length) await fetchBingCnFallback(qNorm || enNorm);
 
-  const res = items.length
-    ? { ok: true, offline: false, items: items.slice(0, lim), fallback_hint: '' }
+  const wikiEligible = Date.now() >= _wikiUnreachableUntil;
+  const wikiTasks = [];
+  if (wikiEligible) {
+    if (hasCjk) wikiTasks.push(fetchWiki('zh.wikipedia.org', qNorm));
+    if (enTerm) wikiTasks.push(fetchWiki('en.wikipedia.org', enTerm));
+    wikiTasks.push(fetchCommons(enNorm || qNorm));
+  }
+
+  // 中文检索与国内网络环境下并行拉起百度科普图兜底，避免傻等不可达的维基超时 4 秒后再串行补查
+  const parallelTasks = [...wikiTasks];
+  const runBaiduParallel = hasCjk;
+  if (runBaiduParallel) {
+    parallelTasks.push(fetchBaiduImageFallback(qNorm || enNorm));
+  }
+  if (parallelTasks.length) {
+    const settled = await Promise.allSettled(parallelTasks);
+    if (wikiEligible && wikiTasks.length > 0) {
+      const wikiSettled = settled.slice(0, wikiTasks.length);
+      const anyReachable = wikiSettled.some((s) => s.status === 'fulfilled' && s.value?.reachable);
+      if (!anyReachable) {
+        _wikiUnreachableUntil = Date.now() + 5 * 60 * 1000;
+      } else {
+        _wikiUnreachableUntil = 0;
+      }
+    }
+  }
+
+  if (!runBaiduParallel && candidates.length < lim) {
+    await fetchBaiduImageFallback(qNorm || enNorm);
+  }
+  if (!candidates.length) {
+    await fetchBingCnFallback(enNorm || qNorm);
+  }
+
+  candidates.sort((a, b) => Number(b._score || 0) - Number(a._score || 0));
+  const finalItems = candidates.slice(0, lim).map(({ _score, ...clean }) => {
+    registerVerifiedDirectFigureUrl(clean.url);
+    return clean;
+  });
+
+  const res = finalItems.length
+    ? { ok: true, offline: false, items: finalItems, fallback_hint: '' }
     : { ok: false, offline: false, items: [], fallback_hint: '未检索到匹配实图，请直接输出 ```stepboard 分步白板、```plot 或 ```mermaid 直观展示，切勿编造图片链接。' };
   _directVisualQueryCache.set(cacheKey, { ts: Date.now(), res });
   if (_directVisualQueryCache.size > 48) {
@@ -2192,7 +2408,7 @@ export function buildDirectTeachingStyleSection(tsPrefs = null, { uiLang = getUi
     lines.push(
       '- 图解与事例密度（每讲必配）：主动配合具体工程或生活事例讲解' +
         (stepboardOn ? '，空间结构、时间轴或原理演化优先输出闭合 ```stepboard 互动白板' : '') +
-        (figureOn ? '，实物装置/电路/生物/经典图主动调 `search_visual_example` 配 ```figure 实图卡' : '') +
+        (figureOn ? '，实物装置、电路、生物或经典图主动调 `search_visual_example` 配 ```figure 实图卡' : '') +
         '，参数关系优先配带 `params` 滑块的 ```plot 互动图（严禁画 ASCII 字符图）。'
     );
   }
@@ -2202,20 +2418,20 @@ export function buildDirectTeachingStyleSection(tsPrefs = null, { uiLang = getUi
   return lines.join('\n');
 }
 
-const _VISUAL_CUE_RE = /(白板|边讲边画|分步图|画一张|画个图|画张图|画图|你的图|配图|给图|来张图|图和实例|示意图|图示|图解|时间轴|发展史|演变|结构图|原理图|装置|剖面|实物|事例|实例|演示|长什么样|照片|stepboard|whiteboard|diagram|timeline|visual|apparatus|circuit|anatomy|図解|ホワイトボード)/i;
+const _VISUAL_CUE_RE = /(白板|边讲边画|分步图|画一张|画个图|画张图|画图|你的图|配图|给图|来张图|图和实例|示意图|图示|图解|时间轴|发展史|结构图|原理图|装置|剖面|实物|长什么样|照片|stepboard|whiteboard|diagram|timeline|visual|apparatus|circuit|anatomy|図解|ホワイトボード)/i;
 
 export function resolveDirectActiveSkills(pinnedSkills = [], userContent = '', tsPrefs = null, quickToggles = null) {
   const ts = tsPrefs && typeof tsPrefs === 'object' ? tsPrefs : loadLocalTeachingStylePrefs();
   const pinSet = new Set(Array.isArray(pinnedSkills) ? pinnedSkills : []);
   const q = String(userContent || '');
   const suppressVisual = ts.visual_density === 'minimal' || ts.stepboard_enabled === false;
+  const explicitCue = _VISUAL_CUE_RE.test(q);
+  const pureCodeSql = _DIRECT_PURE_CODE_SQL_RE.test(q) && !explicitCue;
   const wantVisual =
     !suppressVisual &&
     (pinSet.has('visual') ||
-      Boolean(quickToggles?.visual_examples) ||
-      ts.visual_density === 'rich' ||
-      ts.visual_examples === 'more' ||
-      _VISUAL_CUE_RE.test(q));
+      explicitCue ||
+      (!pureCodeSql && (Boolean(quickToggles?.visual_examples) || ts.visual_density === 'rich' || ts.visual_examples === 'more')));
   if (wantVisual) {
     pinSet.add('visual');
   } else if (suppressVisual) {
@@ -2278,7 +2494,7 @@ export function buildDirectPromptParts({
   rules = [],
   ragSnippets = [],
   logicChain = null,
-  effort = 'medium',
+  effort = 'low',
   activeSkills = [],
   visualContinuity = [],
   teachingStyle = null,
@@ -2399,7 +2615,7 @@ export function buildDirectPromptParts({
       if (ts.figure_cards_enabled !== false) {
         parts.push(
           canSearchImages
-            ? '- 真实事例图片卡 ```figure（三行单行 JSON）：讲物理装置、电路硬件、生物解剖、地理地貌或经典实物时，**主动调用 `search_visual_example` 工具**获取真实核验 URL 后再输出 `{"url":"工具返回的url","title":"标题","caption":"通俗图注","source":"来源","source_url":"https://...","concept":"概念"}`；严禁凭空编造任何外部图片 URL，搜不到时直接改画 ```stepboard 或 ```plot。'
+            ? '- 真实事例图片卡 ```figure（三行单行 JSON）：仅在讲物理装置、电路硬件、生物解剖、地理地貌或用户明确要实图时调用 `search_visual_example` 获取真实核验 URL 后输出 `{"url":"工具返回的url","title":"标题","caption":"通俗图注","source":"来源","source_url":"https://...","concept":"概念"}`；纯 SQL、代码语法、算法文字问答或数学推导严禁调用 `search_visual_example`，直接讲解或改画 ```stepboard / ```plot；严禁编造外部图片 URL。'
             : '- 真实事例图片卡 ```figure（三行单行 JSON）：仅当 `<visual_candidates>` 提供了已核验 URL 时输出 `{"url":"...","title":"...","caption":"...","source":"...","source_url":"...","concept":"..."}`；严禁编造外部图片链接，无实图时改画 ```stepboard 或 ```plot。'
         );
       }
@@ -2496,10 +2712,12 @@ ${buildVisualToolkitEn()}
   const summaryBlock = convSummary ? `\n<conversation_summary>\n${convSummary}\n</conversation_summary>` : '';
   const effortHint =
     effort === 'off' || effort === 'minimal'
-      ? '\n请简明直出核心结论，无需冗长铺垫。'
+      ? '\n请直奔核心结论、关键原理与具体例子，语言凝练但绝不省略关键步骤与准确性。'
+      : effort === 'low'
+      ? '\n思考与质量要求：内部思考请高度凝练（3–5 条要点即可，绝不逐字复述或翻译题干），迅速进入正式正文并保证回答结论准确、推导清晰、例子具体。'
       : effort === 'high' || effort === 'max'
       ? '\n面对推导、证明或复杂代码问题时，请仔细核查边界条件与反例后再给出严密结论。'
-      : '';
+      : '\n思考与质量要求：内部思考精炼克制（不复述题干），把完整深度与清晰结构留给面向学习者的正式正文。';
 
   const staticSystem = `你是知络（KnowWeave）中的专属 ${tutorName}。
 表达语言与版面约束（人话教学与标点规范）：
@@ -2750,7 +2968,7 @@ const _SEARCH_VISUAL_TOOL_OPENAI = {
   function: {
     name: 'search_visual_example',
     description:
-      '检索权威科普事例实图（Wikimedia Commons / 中英文 Wikipedia / 公开科普图源），返回经核验的 HTTPS 图片链接与出处供输出三行 ```figure 实图卡。讲解物理装置、电路硬件、生物解剖、地理地貌或经典实物结构时主动调用。',
+      '仅在讲解真实实物结构（物理装置、电路硬件、生物解剖、地理地貌或用户明确要求配实图）时调用，检索权威科普事例实图供输出三行 ```figure 卡。纯 SQL、代码语法、算法文字问答或数学推导严禁调用本工具。',
     parameters: {
       type: 'object',
       properties: {
@@ -2926,6 +3144,30 @@ export async function completeDirectJsonTurn({
   return { text: cleanText, json: _extractFirstJson(cleanText) };
 }
 
+const _DIRECT_FIGURE_NEED_RE =
+  /(?:配图|配张图|找.*图|事例图|实图|照片|实物图|原理图|电路图|结构图|解剖图|示意图|实验装置|实验器材|仪器|硬件|芯片|引脚|电路|示波器|显微镜|地貌|解剖|生物|物理实验|波形图|接线图|模型图|看看图|你的图|给.*图|anatomy|circuit|hardware|apparatus|photo|picture|image|figure|diagram|microscope|landform)/i;
+const _DIRECT_PURE_CODE_SQL_RE =
+  /(?:\b(?:select\b[\s\S]*\bfrom|insert\s+into|update\s+\w+\s+set|delete\s+from|create\s+table|alter\s+table|group\s+by|order\s+by|where\s+\w+|sql|mysql|ssms|sqlite|postgres|like\s+'|index\s+scan|key\s+lookup)\b|```(?:sql|python|py|c|cpp|java|js|ts|go|rust)\b)/i;
+
+function _resolveDirectThinkingBudgets(effort = 'low', round = 0) {
+  const eff = String(effort || 'low').trim().toLowerCase();
+  const isFollowup = round > 0;
+  const anthropicMap = { off: 0, minimal: 0, low: 1024, medium: 2048, high: 6144, max: 12000 };
+  const geminiMap = { off: 0, minimal: 256, low: 512, medium: 1536, high: 4096, max: 12000 };
+  const qwenMap = { off: 0, minimal: 256, low: 384, medium: 1024, high: 3072, max: 8192 };
+  let antBudget = anthropicMap[eff] ?? 1024;
+  let gemBudget = geminiMap[eff] ?? 512;
+  let qwenBudget = qwenMap[eff] ?? 384;
+  let wireEffort = eff === 'max' ? 'high' : eff === 'minimal' ? 'low' : eff;
+  if (isFollowup) {
+    antBudget = Math.min(antBudget, 1024);
+    gemBudget = Math.min(gemBudget, 384);
+    qwenBudget = Math.min(qwenBudget, 384);
+    if (wireEffort === 'medium' || wireEffort === 'high') wireEffort = 'low';
+  }
+  return { eff, antBudget, gemBudget, qwenBudget, wireEffort };
+}
+
 export async function streamDirectChatTurn({
   session,
   historyMessages = [],
@@ -2936,7 +3178,7 @@ export async function streamDirectChatTurn({
   quickToggles = null,
   modelEntry,
   tutorName = 'AI 导师',
-  effort = 'medium',
+  effort = 'low',
   logicChain = null,
   signal,
   onEvent,
@@ -2962,11 +3204,17 @@ export async function streamDirectChatTurn({
   const appliedHabits = filterLocalLearnRulesForSession(rules, session);
   const tsPrefs = loadLocalTeachingStylePrefs();
   const privacyPrefs = loadLocalPrivacyPrefs();
-  const canSearchImages =
+  const figureFeatureAllowed =
     tsPrefs.figure_cards_enabled !== false &&
     tsPrefs.visual_density !== 'minimal' &&
     !privacyPrefs.airgapped_offline &&
     !modelEntry.isOnDevice;
+  const rawUserForGate = String(userContent || '');
+  const explicitlyWantsFigure = _DIRECT_FIGURE_NEED_RE.test(rawUserForGate);
+  const looksPureCodeOrSql = _DIRECT_PURE_CODE_SQL_RE.test(rawUserForGate) && !explicitlyWantsFigure;
+  // 仅当用户显式要图/涉及实物装置解剖电路，或开启配图开关且非纯 SQL/代码问答时才挂载实图工具，避免纯 SQL 问答白白空跑搜图与二次思考
+  const canSearchImages =
+    figureFeatureAllowed && (explicitlyWantsFigure || (Boolean(quickToggles?.visual_examples) && !looksPureCodeOrSql));
   const activeSkills = resolveDirectActiveSkills(skills, userContent, tsPrefs, quickToggles);
   const visualActive = activeSkills.some((s) => s.id === 'visual');
   if (activeSkills.length) {
@@ -2981,7 +3229,7 @@ export async function streamDirectChatTurn({
     rules,
     ragSnippets: rag.snippets,
     logicChain,
-    effort: visualActive && (effort === 'minimal' || effort === 'low') ? 'medium' : effort,
+    effort,
     activeSkills,
     visualContinuity,
     teachingStyle: tsPrefs,
@@ -3027,18 +3275,33 @@ export async function streamDirectChatTurn({
     },
   });
 
-  // 组装上下文历史（按会话窗口预算裁剪，严格钳制在当前模型原生上下文上限内）
+  // 组装上下文历史：严格剥离历史助手消息中的 <think>/<thought> 旧思维链，并压缩 2 轮之前的巨型白板 SVG，
+  // 既大幅降低首字延迟与输入体积，又避免旧草稿诱导模型反复长思考、反过来提升多轮回答质量。
   const modelMaxWin = Math.max(4096, Number(modelEntry.context_window || 64000));
   const rawSessWin = Number(session?.settings?.context_window || 0);
   const winLimit = Math.max(4096, rawSessWin > 0 ? Math.min(rawSessWin, modelMaxWin) : modelMaxWin);
-  const charBudget = Math.floor(winLimit * 1.15);
+  const charBudget = rawSessWin > 0 ? Math.floor(winLimit * 1.15) : Math.min(Math.floor(winLimit * 1.15), 32000);
   const cleanHist = [];
   let usedChars = 0;
   const prior = historyMessages.filter((m) => (m.role === 'user' || m.role === 'assistant') && m.id !== 'temp-u');
+  const sanitizePriorAssistant = (raw, turnsFromEnd) => {
+    let s = String(raw || '');
+    s = s.replace(/<(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>[\s\S]*?(?:<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>|$)/gi, '');
+    s = s.replace(/^[\s\S]*?<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>/i, '');
+    if (turnsFromEnd >= 4) {
+      s = s.replace(/```(?:stepboard|whiteboard)[ \t]*\r?\n([\s\S]*?)```/gi, (_full, body) => {
+        const tm = String(body || '').match(/(?:^|\n)\s*title\s*[:：]\s*([^\n]+)/i);
+        return `[前序互动白板：${tm ? tm[1].trim() : '图示'}]`;
+      });
+    }
+    return s.trim();
+  };
   for (let i = prior.length - 1; i >= 0; i--) {
-    const c = String(prior[i].content || '').trim();
+    const turnsFromEnd = prior.length - 1 - i;
+    const rawC = String(prior[i].content || '').trim();
+    const c = prior[i].role === 'assistant' ? sanitizePriorAssistant(rawC, turnsFromEnd) : rawC;
     if (!c) continue;
-    if (usedChars + c.length > charBudget && cleanHist.length >= 2) break;
+    if (usedChars + c.length > charBudget && cleanHist.length >= 4) break;
     usedChars += c.length;
     cleanHist.unshift({ role: prior[i].role, content: c });
   }
@@ -3078,6 +3341,62 @@ export async function streamDirectChatTurn({
   let realOutputTokens = 0;
   let realCachedTokens = 0;
   const roundAnswers = [];
+
+  const stripLiteralThinkTags = (s) =>
+    String(s || '').replace(/<\/?(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>/gi, '');
+
+  const emitThinkDelta = (chunk) => {
+    const cleanChunk = stripLiteralThinkTags(chunk);
+    if (!cleanChunk) return;
+    if (!thinkingOpened) {
+      thinkingOpened = true;
+      onEvent?.('text', { delta: '<think>' });
+    }
+    reasoningBuf += cleanChunk;
+    onEvent?.('text', { delta: cleanChunk });
+  };
+
+  const closeThinkBlock = () => {
+    if (thinkingOpened) {
+      thinkingOpened = false;
+      onEvent?.('text', { delta: '</think>\n\n' });
+    }
+  };
+
+  const extractOpenAiReasoningDelta = (obj) => {
+    if (!obj || typeof obj !== 'object') return '';
+    const direct = obj.reasoning_content || obj.reasoning || obj.thinking || obj.thought || '';
+    if (typeof direct === 'string' && direct) return direct;
+    if (Array.isArray(obj.reasoning_details)) {
+      return obj.reasoning_details
+        .map((d) => (typeof d === 'string' ? d : d?.text || d?.summary || d?.content || ''))
+        .filter(Boolean)
+        .join('');
+    }
+    return '';
+  };
+
+  const stripInlineThinkFromAnswer = (raw) => {
+    let s = String(raw || '');
+    s = s.replace(
+      /<(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>([\s\S]*?)(?:<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>|$)/gi,
+      (_full, body) => {
+        const cleaned = stripLiteralThinkTags(body).trim();
+        if (cleaned && !reasoningBuf.includes(cleaned.slice(0, 48))) {
+          reasoningBuf += (reasoningBuf ? '\n' : '') + cleaned;
+        }
+        return '\n';
+      }
+    );
+    s = s.replace(/^([\s\S]*?)<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>/i, (_full, orphan) => {
+      const cleaned = stripLiteralThinkTags(orphan).trim();
+      if (cleaned && !reasoningBuf.includes(cleaned.slice(0, 48))) {
+        reasoningBuf += (reasoningBuf ? '\n' : '') + cleaned;
+      }
+      return '\n';
+    });
+    return s.replace(/<\/(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>/gi, '').trim();
+  };
 
   const _isRewriteOverlap = (prevTxt, nextTxt) => {
     const cleanNorm = (s) =>
@@ -3149,69 +3468,78 @@ export async function streamDirectChatTurn({
     }
     userBlocks.push({ type: 'text', text: userPayloadText || fallbackAnalyzeText });
     const antMsgs = [...cleanHist, { role: 'user', content: userBlocks }];
+    let antAllowThinking = true;
     for (let round = 0; round < 3; round++) {
       const toolCalls = [];
       let curTool = null;
       let roundText = '';
-      await streamHttpLines({
-        url: `${base}/v1/messages`,
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-          'x-api-key': key,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: modelEntry.model,
-          system: [{ type: 'text', text: sysPrompt, cache_control: { type: 'ephemeral' } }],
-          max_tokens: visualActive ? (activeSkills.length > 1 || rag.sources.length > 0 ? 20480 : 16384) : 6144,
-          stream: true,
-          ...(canSearchImages && round < 2 ? { tools: [_SEARCH_VISUAL_TOOL_ANTHROPIC] } : {}),
-          messages: antMsgs,
-        }),
-        signal,
-        onLine: (ln) => {
-          if (!ln.startsWith('data:')) return;
-          const raw = ln.slice(5).trim();
-          if (!raw) return;
-          try {
-            const ev = JSON.parse(raw);
-            if (ev.type === 'message_start' && ev.message?.usage) {
-              const u = ev.message.usage;
-              realInputTokens += Number(u.input_tokens || 0) + Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
-              realCachedTokens += Number(u.cache_read_input_tokens || 0);
-            } else if (ev.type === 'message_delta' && ev.usage) {
-              realOutputTokens += Number(ev.usage.output_tokens || 0);
-            } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
-              curTool = { id: ev.content_block.id || `tc_${Date.now()}`, name: ev.content_block.name || 'search_visual_example', inputStr: '' };
-              toolCalls.push(curTool);
-            } else if (ev.type === 'content_block_stop') {
-              curTool = null;
-            } else if (ev.type === 'content_block_delta') {
-              if (ev.delta?.type === 'input_json_delta' && curTool) {
-                curTool.inputStr += ev.delta.partial_json || '';
-              } else if (ev.delta?.type === 'thinking_delta' && ev.delta.thinking) {
-                if (!thinkingOpened) {
-                  thinkingOpened = true;
-                  onEvent?.('text', { delta: '<think>' });
-                }
-                reasoningBuf += ev.delta.thinking;
-                onEvent?.('text', { delta: ev.delta.thinking });
-              } else if (ev.delta?.text) {
-                if (thinkingOpened) {
-                  thinkingOpened = false;
-                  onEvent?.('text', { delta: '</think>\n\n' });
-                }
-                roundText += ev.delta.text;
-                if (round === 0) {
-                  fullAnswer += ev.delta.text;
-                  onEvent?.('text', { delta: ev.delta.text });
+      const { antBudget } = _resolveDirectThinkingBudgets(effort, round);
+      const baseMaxToks = visualActive ? (activeSkills.length > 1 || rag.sources.length > 0 ? 20480 : 16384) : 6144;
+      const antReqBody = {
+        model: modelEntry.model,
+        system: [{ type: 'text', text: sysPrompt, cache_control: { type: 'ephemeral' } }],
+        max_tokens: antAllowThinking && antBudget > 0 ? Math.max(baseMaxToks, antBudget + 4096) : baseMaxToks,
+        stream: true,
+        ...(antAllowThinking && antBudget > 0 ? { thinking: { type: 'enabled', budget_tokens: antBudget }, temperature: 1 } : {}),
+        ...(canSearchImages && round < 2 ? { tools: [_SEARCH_VISUAL_TOOL_ANTHROPIC] } : {}),
+        messages: antMsgs,
+      };
+      try {
+        await streamHttpLines({
+          url: `${base}/v1/messages`,
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            'x-api-key': key,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify(antReqBody),
+          signal,
+          onLine: (ln) => {
+            if (!ln.startsWith('data:')) return;
+            const raw = ln.slice(5).trim();
+            if (!raw) return;
+            try {
+              const ev = JSON.parse(raw);
+              if (ev.type === 'message_start' && ev.message?.usage) {
+                const u = ev.message.usage;
+                realInputTokens += Number(u.input_tokens || 0) + Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
+                realCachedTokens += Number(u.cache_read_input_tokens || 0);
+              } else if (ev.type === 'message_delta' && ev.usage) {
+                realOutputTokens += Number(ev.usage.output_tokens || 0);
+              } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
+                closeThinkBlock();
+                curTool = { id: ev.content_block.id || `tc_${Date.now()}`, name: ev.content_block.name || 'search_visual_example', inputStr: '' };
+                toolCalls.push(curTool);
+              } else if (ev.type === 'content_block_stop') {
+                curTool = null;
+              } else if (ev.type === 'content_block_delta') {
+                if (ev.delta?.type === 'input_json_delta' && curTool) {
+                  curTool.inputStr += ev.delta.partial_json || '';
+                } else if (ev.delta?.type === 'thinking_delta' && ev.delta.thinking) {
+                  emitThinkDelta(ev.delta.thinking);
+                } else if (ev.delta?.text) {
+                  closeThinkBlock();
+                  roundText += ev.delta.text;
+                  if (round === 0) {
+                    fullAnswer += ev.delta.text;
+                    onEvent?.('text', { delta: ev.delta.text });
+                  }
                 }
               }
-            }
-          } catch {}
-        },
-      });
+            } catch {}
+          },
+        });
+      } catch (antErr) {
+        closeThinkBlock();
+        if (antAllowThinking && antBudget > 0 && !roundText && /(?:400|422|thinking|budget_tokens)/i.test(String(antErr?.message || ''))) {
+          antAllowThinking = false;
+          round -= 1;
+          continue;
+        }
+        throw antErr;
+      }
+      closeThinkBlock();
       if (roundText.trim()) {
         if (round > 0) {
           const prevLen = roundAnswers.length;
@@ -3250,58 +3578,84 @@ export async function streamDirectChatTurn({
     contents.push({ role: 'user', parts: uParts });
 
     const gemUrl = `${base}/models/${encodeURIComponent(modelEntry.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(key)}`;
+    const gemModelLow = String(modelEntry.model || '').toLowerCase();
+    const gemSupportsThinking = /(?:2\.5|3\.0|3-|thinking)/i.test(gemModelLow);
+    let gemThinkingMode = gemSupportsThinking ? 'budget' : 'none'; // 'budget' | 'min128' | 'none'
     for (let round = 0; round < 3; round++) {
       const fnCalls = [];
       let roundText = '';
-      await streamHttpLines({
-        url: gemUrl,
-        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: sysPrompt }] },
-          ...(canSearchImages && round < 2 ? { tools: [_SEARCH_VISUAL_TOOL_GEMINI] } : {}),
-          contents,
-        }),
-        signal,
-        onLine: (ln) => {
-          if (!ln.startsWith('data:')) return;
-          const raw = ln.slice(5).trim();
-          if (!raw) return;
-          try {
-            const ev = JSON.parse(raw);
-            if (ev.usageMetadata) {
-              realInputTokens = Number(ev.usageMetadata.promptTokenCount || realInputTokens);
-              realOutputTokens = Number(ev.usageMetadata.candidatesTokenCount || realOutputTokens);
-              realCachedTokens = Number(ev.usageMetadata.cachedContentTokenCount || realCachedTokens);
+      const { gemBudget } = _resolveDirectThinkingBudgets(effort, round);
+      const effectiveGemBudget = gemThinkingMode === 'min128' ? Math.max(128, gemBudget) : gemBudget;
+      const gemBody = {
+        system_instruction: { parts: [{ text: sysPrompt }] },
+        ...(canSearchImages && round < 2 ? { tools: [_SEARCH_VISUAL_TOOL_GEMINI] } : {}),
+        ...(gemThinkingMode !== 'none'
+          ? {
+              generationConfig: {
+                thinkingConfig: {
+                  thinkingBudget: effectiveGemBudget,
+                  includeThoughts: effectiveGemBudget > 0,
+                },
+              },
             }
-            const parts = ev?.candidates?.[0]?.content?.parts || [];
-            for (const pt of parts) {
-              if (pt?.functionCall?.name) {
-                fnCalls.push({ id: `gtc_${Date.now()}_${fnCalls.length}`, name: pt.functionCall.name, args: pt.functionCall.args || {} });
-                continue;
+          : {}),
+        contents,
+      };
+      try {
+        await streamHttpLines({
+          url: gemUrl,
+          headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+          body: JSON.stringify(gemBody),
+          signal,
+          onLine: (ln) => {
+            if (!ln.startsWith('data:')) return;
+            const raw = ln.slice(5).trim();
+            if (!raw) return;
+            try {
+              const ev = JSON.parse(raw);
+              if (ev.usageMetadata) {
+                realInputTokens = Number(ev.usageMetadata.promptTokenCount || realInputTokens);
+                realOutputTokens = Number(ev.usageMetadata.candidatesTokenCount || realOutputTokens);
+                realCachedTokens = Number(ev.usageMetadata.cachedContentTokenCount || realCachedTokens);
               }
-              if (!pt?.text) continue;
-              if (pt.thought) {
-                if (!thinkingOpened) {
-                  thinkingOpened = true;
-                  onEvent?.('text', { delta: '<think>' });
+              const parts = ev?.candidates?.[0]?.content?.parts || [];
+              for (const pt of parts) {
+                if (pt?.functionCall?.name) {
+                  closeThinkBlock();
+                  fnCalls.push({ id: `gtc_${Date.now()}_${fnCalls.length}`, name: pt.functionCall.name, args: pt.functionCall.args || {} });
+                  continue;
                 }
-                reasoningBuf += pt.text;
-                onEvent?.('text', { delta: pt.text });
-              } else {
-                if (thinkingOpened) {
-                  thinkingOpened = false;
-                  onEvent?.('text', { delta: '</think>\n\n' });
-                }
-                roundText += pt.text;
-                if (round === 0) {
-                  fullAnswer += pt.text;
-                  onEvent?.('text', { delta: pt.text });
+                if (!pt?.text) continue;
+                if (pt.thought) {
+                  emitThinkDelta(pt.text);
+                } else {
+                  closeThinkBlock();
+                  roundText += pt.text;
+                  if (round === 0) {
+                    fullAnswer += pt.text;
+                    onEvent?.('text', { delta: pt.text });
+                  }
                 }
               }
-            }
-          } catch {}
-        },
-      });
+            } catch {}
+          },
+        });
+      } catch (gemErr) {
+        closeThinkBlock();
+        const msg = String(gemErr?.message || '');
+        if (gemThinkingMode === 'budget' && effectiveGemBudget === 0 && !roundText && /(?:400|422|budget|thinking)/i.test(msg)) {
+          gemThinkingMode = 'min128';
+          round -= 1;
+          continue;
+        }
+        if (gemThinkingMode !== 'none' && !roundText && /(?:400|422|thinkingConfig|thinkingBudget|includeThoughts|unknown name)/i.test(msg)) {
+          gemThinkingMode = 'none';
+          round -= 1;
+          continue;
+        }
+        throw gemErr;
+      }
+      closeThinkBlock();
       if (roundText.trim()) {
         if (round > 0) {
           const prevLen = roundAnswers.length;
@@ -3337,7 +3691,14 @@ export async function streamDirectChatTurn({
     }
 
     const mLow = String(modelEntry.model || '').toLowerCase();
-    const isQwen3 = /(?:^|\/)qwen3|qwq/i.test(mLow);
+    const baseLow = String(base || '').toLowerCase();
+    const isQwen3 = /(?:^|\/)qwen3|qwq|dashscope|qianwen/i.test(`${mLow} ${baseLow}`);
+    const isGlm = /glm|bigmodel\.cn/i.test(`${mLow} ${baseLow}`);
+    const isGeminiCompat = /gemini/i.test(mLow);
+    const isReasonerCompat =
+      isGlm ||
+      isGeminiCompat ||
+      /\b(?:o1|o3|o4|gpt-5)|deepseek-r|reasoner|thinking|kimi-k2|claude-(?:3-7|sonnet-4|opus-4)|minimax|doubao/i.test(mLow);
     const hdrs = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
     if (key) {
       hdrs.Authorization = `Bearer ${key}`;
@@ -3345,7 +3706,9 @@ export async function streamDirectChatTurn({
     }
 
     let allowTools = canSearchImages;
+    let allowThinkingKnob = true;
     for (let round = 0; round < 3; round++) {
+      const { eff: curEff, qwenBudget, wireEffort } = _resolveDirectThinkingBudgets(effort, round);
       const reqBody = {
         model: modelEntry.model,
         messages: oaMsgs,
@@ -3356,15 +3719,32 @@ export async function streamDirectChatTurn({
         reqBody.tools = [_SEARCH_VISUAL_TOOL_OPENAI];
         reqBody.tool_choice = 'auto';
       }
-      if (/\b(?:o1|o3|o4|gpt-5)/i.test(mLow) && ['low', 'medium', 'high'].includes(effort)) {
-        reqBody.reasoning_effort = effort;
-      } else if (isQwen3) {
-        if (effort === 'off') {
-          reqBody.enable_thinking = false;
-        } else {
-          const tbMap = { minimal: 256, low: 512, medium: 768, high: 2048, max: 4096 };
-          reqBody.enable_thinking = true;
-          reqBody.thinking_budget = tbMap[effort] || 768;
+      if (allowThinkingKnob) {
+        const isOpenRouter = /openrouter\.ai/i.test(baseLow);
+        if (isOpenRouter) {
+          const { gemBudget } = _resolveDirectThinkingBudgets(effort, round);
+          if (curEff === 'off') {
+            reqBody.reasoning = { enabled: false };
+          } else {
+            reqBody.reasoning = { effort: wireEffort, max_tokens: gemBudget };
+          }
+        } else if (isQwen3) {
+          if (curEff === 'off') {
+            reqBody.enable_thinking = false;
+          } else {
+            reqBody.enable_thinking = true;
+            reqBody.thinking_budget = qwenBudget;
+          }
+        } else if (isGlm) {
+          reqBody.reasoning_effort = curEff === 'off' ? 'minimal' : wireEffort;
+        } else if (isGeminiCompat) {
+          reqBody.reasoning_effort = curEff === 'off' ? 'none' : wireEffort;
+        } else if (isReasonerCompat) {
+          if (curEff === 'off') {
+            reqBody.reasoning_effort = 'low';
+          } else if (['low', 'medium', 'high'].includes(wireEffort)) {
+            reqBody.reasoning_effort = wireEffort;
+          }
         }
       }
       if (/^https:\/\/api\.openai\.com\b/i.test(base) && session?.id) {
@@ -3405,7 +3785,8 @@ export async function streamDirectChatTurn({
                 );
               }
               const deltaObj = ev?.choices?.[0]?.delta || {};
-              if (Array.isArray(deltaObj.tool_calls)) {
+              if (Array.isArray(deltaObj.tool_calls) && deltaObj.tool_calls.length) {
+                closeThinkBlock();
                 for (const dtc of deltaObj.tool_calls) {
                   const idx = Number(dtc.index ?? 0);
                   if (!tcMap.has(idx)) {
@@ -3417,21 +3798,13 @@ export async function streamDirectChatTurn({
                   if (dtc.function?.arguments) rec.arguments += dtc.function.arguments;
                 }
               }
-              const rDelta = deltaObj.reasoning_content || deltaObj.reasoning || '';
+              const rDelta = extractOpenAiReasoningDelta(deltaObj);
               const cDelta = deltaObj.content || '';
               if (rDelta) {
-                if (!thinkingOpened) {
-                  thinkingOpened = true;
-                  onEvent?.('text', { delta: '<think>' });
-                }
-                reasoningBuf += rDelta;
-                onEvent?.('text', { delta: rDelta });
+                emitThinkDelta(rDelta);
               }
               if (cDelta) {
-                if (thinkingOpened) {
-                  thinkingOpened = false;
-                  onEvent?.('text', { delta: '</think>\n\n' });
-                }
+                closeThinkBlock();
                 roundContent += cDelta;
                 if (round === 0) {
                   fullAnswer += cDelta;
@@ -3442,7 +3815,14 @@ export async function streamDirectChatTurn({
           },
         });
       } catch (toolErr) {
-        if (allowTools && round === 0 && !roundContent && /(?:400|422|tool|function)/i.test(String(toolErr?.message || ''))) {
+        closeThinkBlock();
+        const errTxt = String(toolErr?.message || '');
+        if (allowThinkingKnob && !roundContent && /(?:400|422|reasoning|thinking_budget|enable_thinking|unrecognized|unknown field)/i.test(errTxt)) {
+          allowThinkingKnob = false;
+          round -= 1;
+          continue;
+        }
+        if (allowTools && round === 0 && !roundContent && /(?:400|422|tool|function)/i.test(errTxt)) {
           allowTools = false;
           // 网关不支持 tools 参数时平滑回退：若本轮带视觉/实图诉求则预先检索核验实图注入上下文
           if (canSearchImages && (_VISUAL_CUE_RE.test(finalUserText) || quickToggles?.visual_examples)) {
@@ -3500,11 +3880,11 @@ export async function streamDirectChatTurn({
               });
             });
           }
-          const rTxt = msgObj.reasoning_content || msgObj.reasoning || '';
+          const rTxt = extractOpenAiReasoningDelta(msgObj);
           const cTxt = msgObj.content || '';
           if (rTxt) {
-            reasoningBuf += rTxt;
-            onEvent?.('text', { delta: `<think>${rTxt}</think>\n\n` });
+            emitThinkDelta(rTxt);
+            closeThinkBlock();
           }
           if (cTxt) {
             roundContent += cTxt;
@@ -3516,15 +3896,21 @@ export async function streamDirectChatTurn({
         } catch {}
       }
 
+      // 每轮结束（特别是进入工具调用前）必须闭合 <think>，防止下一轮的 reasoning_content 缺少 <think> 开头直接泄进正文输出框
+      closeThinkBlock();
+
       if (roundContent.trim()) {
+        const cleanRound = stripInlineThinkFromAnswer(roundContent);
         if (round > 0) {
-          const prevLen = roundAnswers.length;
-          commitRoundText(roundContent);
-          if (roundAnswers.length > prevLen) {
-            onEvent?.('text', { delta: (prevLen > 0 ? '\n\n' : '') + roundContent.trim() });
+          if (cleanRound) {
+            const prevLen = roundAnswers.length;
+            commitRoundText(cleanRound);
+            if (roundAnswers.length > prevLen) {
+              onEvent?.('text', { delta: (prevLen > 0 ? '\n\n' : '') + cleanRound });
+            }
           }
         } else {
-          roundAnswers.push(roundContent.trim());
+          roundAnswers.push(cleanRound);
         }
       }
 
@@ -3548,18 +3934,38 @@ export async function streamDirectChatTurn({
     }
   }
 
-  if (thinkingOpened) {
-    thinkingOpened = false;
-    onEvent?.('text', { delta: '</think>\n\n' });
+  closeThinkBlock();
+
+  // 彻底清理正文中内嵌的 <think>/<thought>/孤立闭合标签，以及外泄的纯文本英文 CoT 剖析草稿
+  fullAnswer = stripInlineThinkFromAnswer(fullAnswer);
+  if (fullAnswer) {
+    const leakedHdr = /^(?:Thinking Process|Thought Process|Chain of Thought|Internal Reasoning|Internal Monologue)\s*[:：][ \t]*\r?\n([\s\S]*)$/i.exec(fullAnswer);
+    const leakedEnUser =
+      !leakedHdr &&
+      /^(?:User(?:'s)?\s+(?:question|query|request|prompt|message)|The user(?:'s)?\s+(?:is asking|asks|wants|provided|sent))\s*[:：]?/i.test(fullAnswer) &&
+      /(?:What they(?:'re| are) asking|Their questions?\s*:|Let(?:'s| me)\s+(?:analyze|break down|check|structure|draft|formulate)|I need to\s+(?:explain|answer|address))/i.test(fullAnswer);
+    if (leakedHdr || leakedEnUser) {
+      const splitM = /\r?\n[ \t]*(?:(?:\*\*)?(?:Final Answer|Final Response|Response|正式回答|最终回答|回复如下|给学生的回复)(?:\*\*)?\s*[:：][ \t]*\r?\n?|---+[ \t]*\r?\n(?=[\u4e00-\u9fff]))/i.exec(fullAnswer);
+      if (splitM) {
+        const cotPrefix = fullAnswer.slice(0, splitM.index).trim();
+        if (cotPrefix) reasoningBuf += (reasoningBuf ? '\n' : '') + cotPrefix;
+        fullAnswer = fullAnswer.slice(splitM.index + splitM[0].length).trim();
+        onEvent?.('text_replace', { text: fullAnswer });
+      } else {
+        reasoningBuf += (reasoningBuf ? '\n' : '') + fullAnswer.trim();
+        fullAnswer = '';
+        onEvent?.('text_replace', { text: '' });
+      }
+    }
   }
 
-  // 空正文（仅思考无正文）自动静默续写守卫：关闭思考重试 1 步，绝不落库空白回复气泡
+  // 空正文（仅思考无正文，或正文整段为外泄 CoT 被拦下）自动静默续写守卫：关闭思考重试 1 步，绝不落库空白回复或裸思维链
   if (!fullAnswer.trim() && reasoningBuf.trim() && !signal?.aborted) {
     try {
       const recoveryPrompt =
         uiLang === 'en'
           ? `The previous internal reasoning did not emit a learner-facing answer. Based on the learner's message below, output the complete final answer directly now (no <think> tags):\n\n${finalUserText}`
-          : `刚才的内部思考未向学习者输出正式正文。请直接针对学习者下面的问题输出完整、清晰的最终回答（不要再输出思考标签）：\n\n${finalUserText}`;
+          : `刚才的内部思考未向学习者输出正式正文。请直接针对学习者下面的问题输出完整、清晰的最终回答（不要再输出思考标签或英文自言自语）：\n\n${finalUserText}`;
       const recRes = await completeDirectJsonTurn({
         systemPrompt: sysPrompt,
         userPrompt: recoveryPrompt,
@@ -3567,10 +3973,10 @@ export async function streamDirectChatTurn({
         maxTokens: 4096,
         signal,
       });
-      const recTxt = String(recRes?.text || '').trim();
+      const recTxt = stripInlineThinkFromAnswer(recRes?.text || '');
       if (recTxt) {
         fullAnswer = recTxt;
-        onEvent?.('text', { delta: fullAnswer });
+        onEvent?.('text_replace', { text: fullAnswer });
       }
     } catch {}
     if (!fullAnswer.trim()) {
@@ -3578,7 +3984,7 @@ export async function streamDirectChatTurn({
         uiLang === 'en'
           ? '(Thinking finished without emitting a final answer. Please retry or rephrase your question.)'
           : '（本轮思考完成后暂未生成正文，请点击重新生成或换个问法继续。）';
-      onEvent?.('text', { delta: fullAnswer });
+      onEvent?.('text_replace', { text: fullAnswer });
     }
   }
 
@@ -3589,7 +3995,8 @@ export async function streamDirectChatTurn({
     onEvent?.('text_replace', { text: fullAnswer });
   }
 
-  const combinedAssistant = reasoningBuf ? `<think>${reasoningBuf}</think>\n\n${fullAnswer}` : fullAnswer;
+  const safeReasoningBuf = stripLiteralThinkTags(reasoningBuf).trim();
+  const combinedAssistant = safeReasoningBuf ? `<think>${safeReasoningBuf}</think>\n\n${fullAnswer}` : fullAnswer;
   const inTokens = realInputTokens || Math.ceil((sysPrompt.length + usedChars + userPayloadText.length) * 0.62);
   const outTokens = realOutputTokens || Math.ceil(combinedAssistant.length * 0.62);
   const sysTokens = Math.ceil(sysPrompt.length * 0.62);

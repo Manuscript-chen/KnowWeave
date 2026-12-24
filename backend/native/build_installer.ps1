@@ -88,13 +88,20 @@ try {
         }
     }
 
+    $PrivateBackendData = [System.IO.Path]::GetFullPath((Join-Path $RootDir "backend\data"))
+    $PrivateBackendVault = [System.IO.Path]::GetFullPath((Join-Path $RootDir "backend\vault"))
+
     function Copy-FilteredTree($srcDir, $dstDir) {
         if (-not (Test-Path $srcDir)) { return }
         New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
         Get-ChildItem -Path $srcDir -Force | ForEach-Object {
             $name = $_.Name
             $low = $name.ToLowerInvariant()
-            if ($name -in @("__pycache__", ".pytest_cache", ".pytest_tmp", ".git", ".scratch", "node_modules", ".venv", "data", "vault", "tests", ".cache")) {
+            $fullResolved = [System.IO.Path]::GetFullPath($_.FullName)
+            if ($fullResolved -eq $PrivateBackendData -or $fullResolved -eq $PrivateBackendVault) {
+                return
+            }
+            if ($name -in @("__pycache__", ".pytest_cache", ".pytest_tmp", ".git", ".scratch", "node_modules", ".venv", "tests", ".cache")) {
                 return
             }
             if (
@@ -118,6 +125,12 @@ try {
     Copy-FilteredTree (Join-Path $RootDir "frontend") (Join-Path $StageAppDir "frontend")
     Copy-FilteredTree (Join-Path $RootDir "backend\app") (Join-Path $StageAppDir "backend\app")
     Copy-FilteredTree (Join-Path $RootDir "knowweave-content-packs") (Join-Path $StageAppDir "knowweave-content-packs")
+
+    foreach ($reqRel in @("frontend\index.html", "backend\app\main.py", "backend\app\vault\store.py", "backend\app\vault\importer.py", "backend\app\vault\curator_ops.py")) {
+        if (-not (Test-Path (Join-Path $StageAppDir $reqRel))) {
+            throw "Release payload sanity check failed: missing required file $reqRel"
+        }
+    }
 
     # 仅保留运行必需的 native 二进制与图标（不把 .cs/.ps1/.cpp/.bat/webview2 开发源码打进发布包）
     $StageNativeDir = Join-Path $StageAppDir "backend\native"

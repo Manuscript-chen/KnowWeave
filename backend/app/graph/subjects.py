@@ -118,6 +118,10 @@ _ALIAS_EXACT: dict[str, str] = {
     "运筹学": "运筹与建模",
     "运筹与建模": "运筹与建模",
     "数学建模": "运筹与建模",
+    "建模": "运筹与建模",
+    "数据可视化": "数据可视化",
+    "可视化": "数据可视化",
+    "图表可视化": "数据可视化",
     # 408 / 计算机核心课
     "操作系统": "操作系统",
     "操作系统原理": "操作系统",
@@ -208,7 +212,8 @@ _SUBJECT_LABEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"线性代数|^线代", re.I), "线性代数"),
     (re.compile(r"概率论|概率统计|数理统计", re.I), "概率统计"),
     (re.compile(r"离散数学", re.I), "离散数学"),
-    (re.compile(r"运筹|数学建模", re.I), "运筹与建模"),
+    (re.compile(r"运筹|数学建模|^建模$", re.I), "运筹与建模"),
+    (re.compile(r"数据可视化|可视化|图表设计", re.I), "数据可视化"),
     (re.compile(r"(?:408)?操作系统", re.I), "操作系统"),
     (re.compile(r"(?:408)?(?:计算机组成|计组)", re.I), "计算机组成原理"),
     (re.compile(r"(?:408)?(?:数据结构|算法与图论)", re.I), "数据结构与算法"),
@@ -339,6 +344,11 @@ _TEXT_INFER_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         re.I,
     ), "生物与医学"),
     (re.compile(
+        r"热力图|箱线图|小提琴图|散点图|直方图|密度图|柱状图|条形图|折线图|面积图|饼图|环形图|雷达图|平行坐标|蜂群图|"
+        r"桑基图|词云图|相关性热力图|数据可视化|可视化|matplotlib|seaborn|plotly",
+        re.I,
+    ), "数据可视化"),
+    (re.compile(
         r"经济学|宏观经济|微观经济|供需|边际效用|博弈论|金融|会计|资产定价|货币政策",
         re.I,
     ), "经管与金融"),
@@ -353,6 +363,7 @@ _SUBJECT_FAMILY_MAP: dict[str, str] = {
     "概率论": "math",
     "离散数学": "math",
     "运筹与建模": "math",
+    "数据可视化": "cs",
     "物理": "physics",
     "化学": "chem",
     "生物": "bio",
@@ -460,7 +471,13 @@ def normalize_subject(
     if "/" in np_clean:
         folder0 = np_clean.split("/", 1)[0].strip()
         if folder0 and folder0 not in _NON_SUBJECT_FOLDERS and folder0.casefold() not in _NON_SUBJECT_FOLDERS:
-            f_lbl = normalize_subject_label(folder0) or infer_subject_from_text(folder0)
+            # 剥离导入笔记库常见根目录容器后缀（如「建模知识库」→「建模」→「运筹与建模」，「可视化知识库」→「数据可视化」）
+            folder_core = re.sub(r"(?:知识库|笔记库|资料库|专题库)$", "", folder0).strip() or folder0
+            f_lbl = (
+                normalize_subject_label(folder0)
+                or normalize_subject_label(folder_core)
+                or infer_subject_from_text(folder_core)
+            )
             if f_lbl:
                 return f_lbl
     if session_hint:

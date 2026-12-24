@@ -1022,7 +1022,7 @@ export async function recordLocalStudyPlanForSync({
         concept_id: linkedIds[idx] || c.id,
         concept_name: c.name,
         subject: c.subject,
-        detail: c.summary || `围绕「${c.name}」完成直觉理解与例题检验`,
+        detail: c.summary || `围绕“${c.name}”完成直觉理解与例题检验`,
         minutes: Math.max(10, Math.round(safeMinutes / Math.max(1, Math.min(4, normConcepts.length)))),
         done: false,
       }))
@@ -1049,7 +1049,7 @@ export async function recordLocalStudyPlanForSync({
           topic: firstNode.name,
           concept_id: linkedIds[0] || firstNode.id,
           subject: firstNode.subject,
-          summary: firstNode.summary || `围绕「${cleanTitle}」稳步推进今日主线`,
+          summary: firstNode.summary || `围绕“${cleanTitle}”稳步推进今日主线`,
           source: 'goal',
         }
       : null,

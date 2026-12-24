@@ -29,9 +29,20 @@ const LOCAL_PREFS_KEY = 'kw_local_prefs_v1';
 const LOCAL_STORE_INSTALLED_KEY = 'kw_local_store_installed_v1';
 
 let _syncNoteOpHook = null;
+const _nativeJsonCache = new Map();
+let _syncedBundleCacheRaw = '';
+let _syncedBundleCacheObj = null;
 
 export function registerSyncNoteOpHook(fn) {
   _syncNoteOpHook = typeof fn === 'function' ? fn : null;
+}
+
+function _cloneFast(val) {
+  if (!val || typeof val !== 'object') return val;
+  if (typeof structuredClone === 'function') {
+    try { return structuredClone(val); } catch {}
+  }
+  return JSON.parse(JSON.stringify(val));
 }
 
 function _readNativeJson(key, fallback) {
@@ -40,8 +51,16 @@ function _readNativeJson(key, fallback) {
       (typeof window !== 'undefined' && window.KnowWeaveNative?.getItem?.(key)) ||
       (typeof localStorage !== 'undefined' ? localStorage.getItem(key) : '') ||
       '';
-    if (!raw) return fallback;
+    if (!raw) {
+      _nativeJsonCache.delete(key);
+      return fallback;
+    }
+    const hit = _nativeJsonCache.get(key);
+    if (hit && hit.raw === raw) {
+      return hit.parsed !== undefined && hit.parsed !== null ? _cloneFast(hit.parsed) : fallback;
+    }
     const parsed = JSON.parse(raw);
+    _nativeJsonCache.set(key, { raw, parsed });
     return parsed ?? fallback;
   } catch {
     return fallback;
@@ -51,6 +70,7 @@ function _readNativeJson(key, fallback) {
 function _writeNativeJson(key, val) {
   try {
     const str = JSON.stringify(val);
+    _nativeJsonCache.set(key, { raw: str, parsed: _cloneFast(val) });
     if (typeof localStorage !== 'undefined') localStorage.setItem(key, str);
     if (typeof window !== 'undefined' && window.KnowWeaveNative?.setItem) {
       window.KnowWeaveNative.setItem(key, str);
@@ -64,7 +84,17 @@ export function readSyncedBundleSync() {
   }
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(SYNC_BUNDLE_LS_KEY) : '';
-    return raw ? JSON.parse(raw) : null;
+    if (!raw) {
+      _syncedBundleCacheRaw = '';
+      _syncedBundleCacheObj = null;
+      return null;
+    }
+    if (raw === _syncedBundleCacheRaw && _syncedBundleCacheObj) {
+      return _syncedBundleCacheObj;
+    }
+    _syncedBundleCacheRaw = raw;
+    _syncedBundleCacheObj = JSON.parse(raw);
+    return _syncedBundleCacheObj;
   } catch {
     return null;
   }
@@ -1047,6 +1077,154 @@ const _LOCAL_WRITE_HANDLERS = {
     _writeNativeJson(LOCAL_FOLDERS_KEY, (Array.isArray(folders) ? folders : []).filter((f) => f !== folder && !f.startsWith(`${folder}/`)));
     return { ok: true, folder, mode, affected: inside.length };
   },
+  'POST /api/notes/organize-plan': ({ b, bundle }) => {
+    const onlyRoot = Boolean(b.only_root);
+    const all = _getMergedNotesAll(bundle);
+    const moves = [];
+    for (const n of all) {
+      const p = String(n?.path || '');
+      if (!p || p.startsWith('_')) continue;
+      const inRoot = !p.includes('/');
+      if (onlyRoot && !inRoot) continue;
+      if (inRoot) {
+        const folder = String(n.subject || (Array.isArray(n.tags) && n.tags[0] ? String(n.tags[0]).split('/')[0] : '') || '').trim();
+        if (folder && folder !== '未分类') {
+          moves.push({ path: p, title: n.title || p, target_folder: folder, reason: '按笔记学科或首标签归入对应目录' });
+        }
+      }
+    }
+    return { ok: true, total_notes: all.length, moves, count: moves.length, offline_local: true };
+  },
+  'POST /api/notes/organize-apply': ({ b, bundle }) => {
+    const moves = Array.isArray(b.moves) ? b.moves : [];
+    let moved = 0;
+    for (const m of moves) {
+      const oldP = String(m?.path || '').trim();
+      const targetF = String(m?.target_folder || '').trim().replace(/^\/+|\/+$/g, '');
+      if (!oldP) continue;
+      const baseName = oldP.split('/').pop();
+      const newP = targetF ? `${targetF}/${baseName}` : baseName;
+      if (newP === oldP) continue;
+      const res = _renameOrMoveNoteLocal({ old: oldP, new: newP }, bundle);
+      if (res?.ok) moved += 1;
+    }
+    _dispatchLocalEvent('kw:learning-updated', { source: 'local_organize_apply', moved });
+    return { ok: true, moved, skipped: Math.max(0, moves.length - moved) };
+  },
+  'POST /api/notes/ai-audit': ({ bundle }) => {
+    const all = _getMergedNotesAll(bundle);
+    const rootLoose = all.filter((n) => n?.path && !String(n.path).includes('/') && !String(n.path).startsWith('_'));
+    const untagged = all.filter((n) => !Array.isArray(n?.tags) || n.tags.length === 0);
+    return {
+      ok: true,
+      offline_local: true,
+      total_notes: all.length,
+      broken_links: [],
+      unlinked_mentions: [],
+      noisy_tags: [],
+      duplicate_notes: [],
+      empty_folders: [],
+      nested_single_folders: [],
+      root_loose_count: rootLoose.length,
+      untagged_count: untagged.length,
+      suggestions: [],
+    };
+  },
+  'POST /api/notes/ai-apply': () => ({ ok: true, applied: 0, offline_local: true }),
+  'POST /api/notes/import': async ({ b, rawBody }) => {
+    const fd = typeof FormData !== 'undefined' && rawBody instanceof FormData ? rawBody : null;
+    if (!fd) {
+      return { ok: true, imported_notes: 0, copied_assets: 0, skipped: 0, notes: [] };
+    }
+    const targetFolder = String(fd.get('target_folder') || b.target_folder || '').trim().replace(/^\/+|\/+$/g, '');
+    const rawFiles = fd.getAll('files');
+    const relPaths = fd.getAll('rel_paths').map((x) => String(x || ''));
+    const imported = [];
+    let skipped = 0;
+    for (let i = 0; i < rawFiles.length; i++) {
+      const f = rawFiles[i];
+      if (!f || typeof f.text !== 'function') {
+        skipped += 1;
+        continue;
+      }
+      const rawName = String(relPaths[i] || f.webkitRelativePath || f.name || `导入笔记_${i + 1}.md`)
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '');
+      if (!/\.(md|markdown|txt|csv|json)$/i.test(rawName)) {
+        skipped += 1;
+        continue;
+      }
+      const text = await f.text();
+      const mdPath = /\.(md|markdown)$/i.test(rawName) ? rawName : `${rawName.replace(/\.[^.]+$/, '')}.md`;
+      const finalPath = targetFolder && !mdPath.startsWith(`${targetFolder}/`) ? `${targetFolder}/${mdPath}` : mdPath;
+      const stem = finalPath.split('/').pop().replace(/\.md$/i, '');
+      const content = /\.(md|markdown)$/i.test(rawName) ? text : `# ${stem}\n\n\`\`\`\n${text}\n\`\`\`\n`;
+      const rec = _upsertLocalNoteRec(finalPath, content, { title: stem, subject: targetFolder || finalPath.split('/')[0], _opType: 'create' });
+      imported.push(rec?.path || finalPath);
+    }
+    if (imported.length) {
+      _dispatchLocalEvent('kw:learning-updated', { source: 'local_note_import', count: imported.length });
+    }
+    return {
+      ok: true,
+      imported_notes: imported.length,
+      copied_assets: 0,
+      skipped,
+      notes: imported,
+      offline_local: true,
+    };
+  },
+  'POST /api/graph/concepts/event-by-name': ({ b, bundle, nowIso }) => {
+    const cname = String(b.concept_name || b.name || '').trim();
+    if (!cname) return { ok: false, matched: false };
+    const g = _readLocalGraph();
+    const merged = _buildMergedGraph(bundle).nodes;
+    let idx = g.nodes.findIndex((n) => String(n?.name || '').toLowerCase() === cname.toLowerCase());
+    if (idx < 0) {
+      const hit = merged.find((n) => String(n?.name || '').toLowerCase() === cname.toLowerCase());
+      if (!hit) return { ok: true, matched: false };
+      g.nodes.unshift({ ...hit, updated: nowIso });
+      idx = 0;
+    }
+    if (b.mastery !== undefined) g.nodes[idx].mastery = Math.max(0, Math.min(1, Number(b.mastery) || 0));
+    if (b.status) g.nodes[idx].status = String(b.status);
+    g.nodes[idx].updated = nowIso;
+    _writeLocalGraph(g);
+    return { ok: true, matched: true, concept: g.nodes[idx] };
+  },
+  'POST /api/graph/suggest-tags': ({ b, bundle }) => {
+    const targetPath = String(b.path || '').trim();
+    const all = _getMergedNotesAll(bundle);
+    const hit = all.find((n) => n.path === targetPath);
+    const existing = new Set((hit?.tags || []).map((t) => String(t).toLowerCase()));
+    const pool = new Map();
+    for (const n of all) {
+      for (const tg of n.tags || []) {
+        const clean = String(tg || '').trim();
+        if (clean && !existing.has(clean.toLowerCase())) {
+          pool.set(clean, (pool.get(clean) || 0) + 1);
+        }
+      }
+    }
+    const tags = [...pool.entries()]
+      .sort((a, b2) => b2[1] - a[1])
+      .slice(0, 6)
+      .map(([tag]) => tag);
+    return { ok: true, tags, suggested: tags };
+  },
+  'POST /api/store/downloads/clear': () => ({ ok: true, cleared: 0 }),
+  'PUT /api/harness/settings': ({ b }) => {
+    const cur = _readNativeJson('kw_local_harness_settings_v1', {});
+    const next = { ...(cur && typeof cur === 'object' ? cur : {}), ...b };
+    _writeNativeJson('kw_local_harness_settings_v1', next);
+    return { ok: true, ...next };
+  },
+  'PUT /api/system/budget': ({ b }) => {
+    const cur = _readNativeJson('kw_local_budget_v1', {});
+    const next = { ...(cur && typeof cur === 'object' ? cur : {}), ...b };
+    _writeNativeJson('kw_local_budget_v1', next);
+    return { ok: true, ...next };
+  },
   'POST /api/graph/concepts': ({ b, nowIso }) => {
     const name = String(b.name || '').trim();
     if (!name) return undefined;
@@ -1325,7 +1503,7 @@ function _handleLocalWrite(method, pathname, params, body, bundle) {
     .replace(/^\/api\/graph\/curate\/apply$/, '/api/graph/patches/apply');
   const normMethod = normPath.endsWith('/folders/rename') && method === 'PUT' ? 'POST' : method;
   const staticFn = _LOCAL_WRITE_HANDLERS[`${normMethod} ${normPath}`];
-  if (staticFn) return staticFn({ b, params, bundle, nowIso });
+  if (staticFn) return staticFn({ b, params, bundle, nowIso, rawBody: body });
 
   // 动态路径写路由
   const conceptMasteryM = normPath.match(/^\/api\/graph\/concepts\/([^/]+)\/mastery$/);
@@ -1685,6 +1863,9 @@ export function synthesizeOfflineFallback(method, path, { cacheGet, mergeUserPre
   if (pathname === '/api/store/packs/upgrade-status') {
     return { pending_upgrades: [], up_to_date: true, offline_seed: true };
   }
+  if (pathname === '/api/store/downloads') {
+    return { jobs: [], active_count: 0 };
+  }
   const storePackDetailM = pathname.match(/^\/api\/store\/packs\/([^/]+)$/);
   if (storePackDetailM) {
     const pid = decodeURIComponent(storePackDetailM[1]);
@@ -1835,6 +2016,35 @@ export function synthesizeOfflineFallback(method, path, { cacheGet, mergeUserPre
   }
   if (pathname === '/api/graph/insights') {
     return [];
+  }
+  if (pathname === '/api/graph/health') {
+    const g = _buildMergedGraph(bundle);
+    return {
+      ok: true,
+      concept_count: (g.nodes || []).length,
+      link_count: (g.edges || []).length,
+      orphan_count: 0,
+      unconfirmed_links: 0,
+      offline_local: true,
+    };
+  }
+  if (pathname === '/api/graph/summaries') {
+    return [];
+  }
+  if (pathname === '/api/graph/confusable-pairs') {
+    return { experimental: true, pairs: [] };
+  }
+  if (pathname === '/api/media/capabilities') {
+    return cached || {
+      ffmpeg: false,
+      yt_dlp: false,
+      whisper_local: false,
+      cloud_asr: false,
+      offline_local: true,
+    };
+  }
+  if (pathname === '/api/media/lessons') {
+    return Array.isArray(cached) ? cached : cached?.lessons ? cached : [];
   }
 
   // -------- 草稿 / 题集 / 错题 / 闪卡 / 目标 / 停车场 / 计划 / 月历 / 周报 --------
@@ -2015,6 +2225,55 @@ export function synthesizeOfflineFallback(method, path, { cacheGet, mergeUserPre
   if (pathname === '/api/learn/prereq-diagnostics') {
     return { anchor: null, nodes: [], red_nodes: [], yellow_nodes: [], green_nodes: [], proposed_nodes: [], gaps: [], items: [] };
   }
+  if (pathname === '/api/learn/bandit') {
+    return cached || { strategies: {} };
+  }
+  if (pathname === '/api/learn/profile/snapshots') {
+    return Array.isArray(cached) ? cached : [];
+  }
+  if (pathname === '/api/kb/embed-status') {
+    return cached || { active: false, pending: 0, embedded: 0, total: 0 };
+  }
+  if (pathname === '/api/harness/commands') {
+    return Array.isArray(cached) ? cached : [];
+  }
+  if (pathname === '/api/harness/templates') {
+    return Array.isArray(cached) ? cached : [];
+  }
+  if (pathname === '/api/harness/settings') {
+    return _readNativeJson('kw_local_harness_settings_v1', cached || { max_tool_steps: 8, strict_citations: false });
+  }
+  if (pathname === '/api/harness/protocols') {
+    return Array.isArray(cached) ? cached : [];
+  }
+  if (pathname === '/api/harness/hooks') {
+    return Array.isArray(cached) ? cached : [];
+  }
+  if (pathname === '/api/harness/traces') {
+    return Array.isArray(cached) ? cached : [];
+  }
+  if (pathname === '/api/system/models') {
+    return Array.isArray(cached) ? cached : [];
+  }
+  if (pathname === '/api/system/budget') {
+    return _readNativeJson('kw_local_budget_v1', cached || {
+      subscription_daily_call_limit: 0,
+      subscription_daily_token_limit: 0,
+      payg_daily_usd_limit: 0,
+      aux_daily_call_limit: 0,
+      aux_use_paid_model: true,
+      price_table: {},
+    });
+  }
+  if (pathname === '/api/system/usage') {
+    return cached || { today: { calls: 0, tokens_in: 0, tokens_out: 0, cost_usd: 0 }, by_model: [], daily: [] };
+  }
+  if (pathname === '/api/system/about') {
+    return cached || { name: 'KnowWeave', cn_name: '知络', version: '0.4.1', offline_local: true };
+  }
+  if (pathname === '/api/system/stack') {
+    return cached || { ok: true, version: '0.4.1', offline_local: true, capabilities: {} };
+  }
 
   // -------- Harness 技能 / 人格 / 插件 / 工具 / 记忆 --------
   if (pathname === '/api/harness/skills') {
@@ -2036,6 +2295,9 @@ export function synthesizeOfflineFallback(method, path, { cacheGet, mergeUserPre
   if (pathname === '/api/harness/tools') {
     return cached || [
       { name: 'search_notes', category: '本地笔记检索', builtin: true, policy: 'auto', description: '在已保存的学习笔记与同步资料中检索相关段落' },
+      { name: 'audit_vault', category: '笔记', builtin: true, policy: 'auto', read_only: true, description: '只读体检笔记库：扫描目录树、断链、未链接概念、噪点标签与重复副本' },
+      { name: 'curate_vault', category: '笔记', builtin: true, policy: 'ask', description: '批量修复断链、补全自动双链、清理噪点标签与套娃/空目录并同步知识网' },
+      { name: 'manage_vault_folders', category: '笔记', builtin: true, policy: 'ask', description: '列出、新建、重命名、移动笔记或安全删除笔记库空文件夹' },
       { name: 'build_quiz_card', category: '互动练习', builtin: true, policy: 'auto', description: '生成可交互选择题与随堂检验卡片' },
       { name: 'code_sandbox', category: '代码编译沙箱', builtin: true, policy: 'auto', description: '连接电脑后端时调用隔离编译环境验证多语言代码输出' },
     ];

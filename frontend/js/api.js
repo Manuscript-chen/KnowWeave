@@ -1,13 +1,7 @@
-/* 知络 KnowWeave · 完整后端 API、无线自动发现与离线回退客户端
- * - 桌面端默认同源请求 ('')
- * - 手机 Capacitor 壳绝不默认填回环地址，并自动清理历史残留的回环配置
- * - 支持同一无线网络或热点下自动发现电脑后端，绝不在前端界面暴露内网数字地址
- * - 成功同步后提供离线只读回退缓存，断网或未连电脑时仍可浏览已同步的笔记、记忆、资料库、目标与题库
- */
-
+/* 知络 KnowWeave · 完整后端 API、无线自动发现与离线回退客户端（桌面同源 / 手机局域网断路器与独立离线回退） */
 import { formatApiError, getUiLang } from './i18n.js?v=84';
+import { streamHttpLines } from './native_bridge.js?v=84';
 import { synthesizeOfflineFallback as _synthesizeOfflineFallback } from './offline_api.js?v=84';
-
 export { formatApiError };
 
 const STORAGE_BASE_KEY = 'kw_api_base';
@@ -15,26 +9,14 @@ const LAST_LAN_KEY = 'kw_last_lan_url';
 const TRUSTED_PEERS_KEY = 'kw_trusted_peers_v1';
 const CACHE_PREFIX = 'kw_cache:';
 
-// 移动端局域网断路器（借鉴 LocalSend / LiveSync 容错模式）：电脑休眠或离开 Wi-Fi 时立即走本地离线缓存，零卡顿不挂起，后台静默探测自动恢复
 let _lanCircuitDownUntil = 0;
 let _lanRecoveryProbeInFlight = false;
 let _directAiProbe = null;
 
-export function registerDirectAiProbe(fn) {
-  _directAiProbe = typeof fn === 'function' ? fn : null;
-}
-
-export function resetLanCircuit() {
-  _lanCircuitDownUntil = 0;
-}
-
-export function isLanCircuitOpen() {
-  return Date.now() < _lanCircuitDownUntil;
-}
-
-export function isDesktopConnected() {
-  return !isMobileUnconfigured() && !isLanCircuitOpen();
-}
+export function registerDirectAiProbe(fn) { _directAiProbe = typeof fn === 'function' ? fn : null; }
+export function resetLanCircuit() { _lanCircuitDownUntil = 0; }
+export function isLanCircuitOpen() { return Date.now() < _lanCircuitDownUntil; }
+export function isDesktopConnected() { return !isMobileUnconfigured() && !isLanCircuitOpen(); }
 
 export function hasLocalOrDirectAi(directReadyFn = null) {
   if (isDesktopConnected()) return true;
@@ -209,18 +191,25 @@ export function apiUrl(path) {
   return base ? `${base}${path.startsWith('/') ? path : '/' + path}` : path;
 }
 
+const _MEM_CACHE = new Map();
+
 export function cacheSet(key, value) {
   try {
-    localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ ts: Date.now(), data: value }));
+    const raw = JSON.stringify({ ts: Date.now(), data: value });
+    _MEM_CACHE.set(key, { raw, data: value });
+    localStorage.setItem(CACHE_PREFIX + key, raw);
   } catch {}
 }
 
 export function cacheGet(key) {
   try {
     const raw = localStorage.getItem(CACHE_PREFIX + key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed?.data ?? null;
+    if (!raw) { _MEM_CACHE.delete(key); return null; }
+    const hit = _MEM_CACHE.get(key);
+    if (hit && hit.raw === raw) return hit.data ?? null;
+    const data = JSON.parse(raw)?.data ?? null;
+    _MEM_CACHE.set(key, { raw, data });
+    return data;
   } catch {
     return null;
   }
@@ -628,7 +617,7 @@ async function request(method, path, body, isForm = false, reqOpts = null) {
     }
     extSignal.addEventListener('abort', onExtAbort, { once: true });
   }
-  const timeoutMs = isNativeMobileShell() ? (method === 'GET' ? 2800 : 12000) : 0;
+  const timeoutMs = isNativeMobileShell() ? (isForm ? 60000 : method === 'GET' ? 2800 : 12000) : 0;
   const timer = timeoutMs ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
 
   const opts = { method, headers: {}, signal: ctrl.signal };
@@ -663,15 +652,26 @@ async function request(method, path, body, isForm = false, reqOpts = null) {
     const ct = res.headers.get('content-type') || '';
     const data = ct.includes('application/json') ? await res.json() : await res.text();
     if (method === 'GET' && ct.includes('application/json')) {
-      cacheSet(path, data);
+      const skipBigGraphCache =
+        path.startsWith('/api/graph') &&
+        data &&
+        typeof data === 'object' &&
+        ((Array.isArray(data.note_links) && data.note_links.length > 400) ||
+          (Array.isArray(data.note_nodes) && data.note_nodes.length > 220));
+      if (!skipBigGraphCache) {
+        cacheSet(path, data);
+      }
     }
     return data;
   } catch (e) {
     if (extSignal?.aborted) {
       throw e;
     }
-    // 手机访问局域网电脑发生网络中断或超时（非 HTTP 4xx/5xx 业务错误）时，开启 18 秒断路保护，避免后续多个请求连续卡顿
-    if (isNativeMobileShell() && !e?.status) {
+    // 手机访问局域网电脑发生网络中断/超时，或命中桌面回环安全墙 HTTP 403（非同步路由按 ADR-0011 拒绝远程调用）时，立即开启断路保护并切回手机离线自治层
+    const isLanLoopbackBlocked =
+      isNativeMobileShell() &&
+      (e?.status === 403 || e?.errorCode === 'ERR_FORBIDDEN' || e?.errorCode === 'ERR_LOCAL_CLIENT_ONLY');
+    if (isNativeMobileShell() && (!e?.status || isLanLoopbackBlocked)) {
       _lanCircuitDownUntil = Date.now() + 18000;
       const offline = synthesizeOfflineFallback(method, path, body);
       if (offline !== undefined) return offline;
@@ -708,7 +708,64 @@ export const api = {
       err.isOffline = true;
       throw err;
     }
-    const res = await fetch(apiUrl(path), {
+    const emitBlock = (raw) => {
+      if (!raw || !raw.trim()) return;
+      let evType = 'message';
+      const dataLines = [];
+      for (const rawLn of raw.split(/\r?\n/)) {
+        if (rawLn.startsWith('event:')) evType = rawLn.slice(6).trim();
+        else if (rawLn.startsWith('data:')) dataLines.push(rawLn.slice(5).trim());
+      }
+      if (!dataLines.length) return;
+      try {
+        const payload = JSON.parse(dataLines.join('\n'));
+        const kind = payload?.type || evType;
+        if (payload && typeof payload === 'object' && (payload.error_code || payload.notice_code)) {
+          const formatted = formatApiError(payload, getUiLang());
+          if (formatted) {
+            if (payload.message !== undefined && payload.raw_message === undefined) {
+              payload.raw_message = payload.message;
+            }
+            payload.message = formatted;
+          }
+        }
+        onEvent(kind, payload);
+      } catch {}
+    };
+
+    // 手机原生壳下优先走 Java 原生后台流通道 + 前台保活服务，切后台或息屏时连接不断、事件完整缓存，切回即刻回放
+    const targetUrl = apiUrl(path);
+    if (
+      isNativeMobileShell() &&
+      /^https?:\/\//i.test(targetUrl) &&
+      typeof window !== 'undefined' &&
+      Boolean(window.KnowWeaveNative?.startStream)
+    ) {
+      let curBlockLines = [];
+      await streamHttpLines({
+        url: targetUrl,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify(body ?? {}),
+        signal,
+        onLine: (ln) => {
+          if (ln === '') {
+            if (curBlockLines.length) {
+              emitBlock(curBlockLines.join('\n'));
+              curBlockLines = [];
+            }
+          } else {
+            curBlockLines.push(ln);
+          }
+        },
+      });
+      if (curBlockLines.length) {
+        emitBlock(curBlockLines.join('\n'));
+      }
+      return;
+    }
+
+    const res = await fetch(targetUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body ?? {}),
@@ -736,37 +793,34 @@ export const api = {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf('\n\n')) !== -1) {
-        const raw = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        let evType = 'message';
-        const dataLines = [];
-        for (const ln of raw.split('\n')) {
-          if (ln.startsWith('event:')) evType = ln.slice(6).trim();
-          else if (ln.startsWith('data:')) dataLines.push(ln.slice(5).trim());
-        }
-        if (dataLines.length) {
-          try {
-            const payload = JSON.parse(dataLines.join('\n'));
-            const kind = payload?.type || evType;
-            if (payload && typeof payload === 'object' && (payload.error_code || payload.notice_code)) {
-              const formatted = formatApiError(payload, getUiLang());
-              if (formatted) {
-                if (payload.message !== undefined && payload.raw_message === undefined) {
-                  payload.raw_message = payload.message;
-                }
-                payload.message = formatted;
-              }
-            }
-            onEvent(kind, payload);
-          } catch {}
-        }
+    const drainEvents = () => {
+      while (true) {
+        const m = /\r?\n\r?\n/.exec(buf);
+        if (!m) break;
+        const raw = buf.slice(0, m.index);
+        buf = buf.slice(m.index + m[0].length);
+        emitBlock(raw);
       }
+    };
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          buf += decoder.decode();
+          drainEvents();
+          if (buf.trim()) {
+            emitBlock(buf);
+            buf = '';
+          }
+          break;
+        }
+        buf += decoder.decode(value, { stream: true });
+        drainEvents();
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {}
     }
   },
 };

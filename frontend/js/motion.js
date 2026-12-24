@@ -62,7 +62,7 @@ export function isSystemReducedMotion() {
 export function isReducedMotion() {
   if (typeof document !== 'undefined') {
     const ds = document.documentElement?.dataset;
-    if (ds?.safeMode === '1' || ds?.uiMotion === '0') return true;
+    if (ds?.safeMode === '1' || ds?.uiMotion === '0' || ds?.animExpressive === '0') return true;
   }
   return isSystemReducedMotion();
 }

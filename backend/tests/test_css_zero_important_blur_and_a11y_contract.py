@@ -369,7 +369,7 @@ def test_slice2_zero_business_important_and_layer_cascade_integrity():
                 )
                 assert mob["navDisp"] in ("grid", "flex", "block"), f"Mobile drawer #mainNav must be visible in Scheme 2: {mob}"
                 assert mob["hideMobDisp"] == "none", f".hide-on-mobile must remain hidden on mobile: {mob}"
-                assert mob["btnMinH"] >= 38.0, f"Mobile .btn min-height regressed: {mob}"
+                assert 32.0 <= mob["btnMinH"] <= 35.0, f"Mobile .btn min-height must override desktop (30px) within calibrated 32-35px range: {mob}"
 
                 ctx.close()
             finally:

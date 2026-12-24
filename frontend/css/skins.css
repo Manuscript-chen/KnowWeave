@@ -10,17 +10,23 @@
 
 @layer skins {
 /* ==========================================================================
-   一、三套皮肤共享底座（统一四档圆角 6 / 10 / 16 / 999、单一焦点、无玻璃模糊）
+   一、三套皮肤共享底座（同心曲率体系 16 > 12 > 10 > 8 > 6、单一焦点、无玻璃模糊）
    ========================================================================== */
 html[data-skin] {
   --skin-chip-radius: 6px;
-  --skin-card-radius: 6px;
-  --skin-btn-radius: 10px;
-  --skin-ctrl-radius: 10px;
+  --skin-card-radius: 12px;
+  --skin-btn-radius: 8px;
+  --skin-ctrl-radius: 8px;
   --skin-comp-radius: 16px;
+  --skin-btn-shadow: 0 1px 1.5px rgba(15, 18, 28, 0.035);
+  --skin-btn-primary-shadow: 0 1px 2px color-mix(in srgb, var(--accent) 22%, rgba(15, 18, 28, 0.12));
+}
+html[data-skin][data-theme="dark"] {
+  --skin-btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.34);
+  --skin-btn-primary-shadow: 0 1px 3px rgba(0, 0, 0, 0.42);
 }
 
-/* 1. 统一四档圆角：6（卡片/标签小件）/ 10（按钮、输入）/ 16（浮层/输入舱）/ 999（胶囊/圆钮） */
+/* 1. 同心圆角阶梯：16（舞台/抽屉）> 12（外层卡片）> 10（标准按钮/输入）> 8（紧凑按钮/图标钮/内嵌块）> 6（标签小件） */
 html[data-skin] .input,
 html[data-skin] .select,
 html[data-skin] select,
@@ -34,17 +40,17 @@ html[data-skin] .textarea {
 }
 
 html[data-skin] .btn,
-html[data-skin] .btn.sm,
 html[data-skin] .btn.lg,
 html[data-skin] .new-chat-group,
 html[data-skin] .pill-select,
-html[data-skin] .m-preset-pill,
-html[data-skin] .starter-refresh-btn {
+html[data-skin] .m-preset-pill {
   border-radius: var(--skin-btn-radius);
 }
 
-html[data-skin] .icon-btn {
-  border-radius: var(--skin-btn-radius);
+html[data-skin] .btn.sm,
+html[data-skin] .icon-btn,
+html[data-skin] .starter-refresh-btn {
+  border-radius: max(6px, calc(var(--skin-btn-radius) - 2px));
 }
 html[data-skin] .icon-btn.kw-mob-circle-btn,
 html[data-skin] .icon-btn.composer-voice-btn,
@@ -59,7 +65,7 @@ html[data-skin] .seg {
 }
 html[data-skin] .seg button,
 html[data-skin] .insp-tabs button {
-  border-radius: calc(var(--skin-btn-radius) - 3px);
+  border-radius: max(5px, calc(var(--skin-btn-radius) - 3px));
 }
 
 html[data-skin] .chip,
@@ -82,13 +88,13 @@ html[data-skin] .chip[role="button"] {
   color: var(--ink);
   font-weight: 500;
   cursor: pointer;
-  box-shadow: 0 1.5px 0 color-mix(in srgb, var(--line-2) 82%, var(--ink) 18%);
-  transition: border-color 120ms ease, background 120ms ease, transform 95ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 95ms cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow: 0 1px 1.5px rgba(15, 18, 28, 0.035);
+  transition: border-color 115ms var(--ease-micro), background-color 115ms var(--ease-micro), color 115ms var(--ease-micro), transform 110ms var(--ease-micro), box-shadow 110ms var(--ease-micro);
 }
 html[data-skin][data-theme="dark"] button.chip,
 html[data-skin][data-theme="dark"] a.chip,
 html[data-skin][data-theme="dark"] .chip[role="button"] {
-  box-shadow: 0 1.5px 0 rgba(0, 0, 0, 0.48);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
 }
 @media (hover: hover) and (pointer: fine) {
   html[data-skin] button.chip:hover,
@@ -102,8 +108,8 @@ html[data-skin][data-theme="dark"] .chip[role="button"] {
 html[data-skin] button.chip:active,
 html[data-skin] a.chip:active,
 html[data-skin] .chip[role="button"]:active {
-  transform: translateY(1.25px);
-  box-shadow: 0 0.25px 0 color-mix(in srgb, var(--line-2) 78%, var(--ink) 22%);
+  transform: scale(0.98);
+  box-shadow: none;
 }
 
 html[data-skin] span.chip:not([role="button"]):not([data-act]),
@@ -162,15 +168,18 @@ html[data-skin] .chip.idea {
 }
 
 html[data-skin] .card,
+html[data-skin] .daily-hero,
 html[data-skin] .starter-card,
 html[data-skin] .widget-card,
-html[data-skin] .code-wrap,
-html[data-skin] .kw-table-wrap,
-html[data-skin] .prose > table,
-html[data-skin] .math-display,
 html[data-skin] .model-row-card,
 html[data-skin] .kw-mgroup-card {
   border-radius: var(--skin-card-radius);
+}
+html[data-skin] .code-wrap,
+html[data-skin] .kw-table-wrap,
+html[data-skin] .prose > table,
+html[data-skin] .math-display {
+  border-radius: max(6px, calc(var(--skin-card-radius) - 4px));
 }
 
 /* 移除旧卡片四角与圆角打架的直角准星刻线 */
@@ -187,6 +196,14 @@ html[data-skin] .tree-file {
   border-radius: var(--skin-btn-radius);
 }
 
+html[data-skin] .nav-btn.active {
+  background: var(--sel-bg);
+  color: var(--ink);
+  font-weight: 600;
+}
+html[data-skin] .nav-btn.active svg {
+  color: var(--accent);
+}
 html[data-skin] .studio-tab.active {
   background: var(--sel-bg);
   color: var(--ink);
@@ -217,16 +234,13 @@ html[data-skin] .new-chat-mode {
   border-left: 1px solid var(--line);
 }
 
-/* 哑光微厚度按钮触感：无顶边白色反光，保留 1.5px 实体下缘厚度；按下平顺下压闭合键程，严格尊重减少动态效果 */
+/* 精致微浮层按钮触感：告别粗黑玩具下底边，用克制细边线与微阴影统一预览与全局实效 */
 html[data-skin] .btn:not(.ghost) {
-  box-shadow: 0 1.5px 0 color-mix(in srgb, var(--line-2) 80%, var(--ink) 20%);
-  transition: border-color 120ms ease, background 120ms ease, color 120ms ease, transform 95ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 95ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-html[data-skin][data-theme="dark"] .btn:not(.ghost) {
-  box-shadow: 0 1.5px 0 rgba(0, 0, 0, 0.54);
+  box-shadow: var(--skin-btn-shadow);
+  transition: border-color 115ms var(--ease-micro), background-color 115ms var(--ease-micro), color 115ms var(--ease-micro), transform 110ms var(--ease-micro), box-shadow 110ms var(--ease-micro);
 }
 html[data-skin] .btn.primary {
-  box-shadow: 0 1.5px 0 color-mix(in srgb, var(--accent) 68%, #000);
+  box-shadow: var(--skin-btn-primary-shadow);
 }
 html[data-skin] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn)) {
   border-color: var(--line-2);
@@ -283,9 +297,12 @@ html[data-skin][data-theme="dark"] .btn:active {
   box-shadow: 0 0 0 transparent;
 }
 
-/* 按钮风格档位：tactile（实体微凸 2px 键程）/ crisp（6px 尺规细线）/ soft（13px 温润柔角） */
+/* 按钮风格档位：tactile（微浮实体 9px）/ crisp（6px 尺规平线）/ soft（13px 温润柔角）——与设置预览共享同一套变量 */
 html[data-skin][data-btn-style="crisp"] {
   --skin-btn-radius: 6px;
+  --skin-ctrl-radius: 6px;
+  --skin-btn-shadow: none;
+  --skin-btn-primary-shadow: none;
 }
 html[data-skin][data-btn-style="crisp"] .btn:not(.ghost) {
   box-shadow: none;
@@ -298,19 +315,22 @@ html[data-skin][data-btn-style="crisp"] .btn:not(.ghost) {
   }
 }
 html[data-skin][data-btn-style="crisp"] .btn:active {
-  transform: translateY(1px);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 18%, transparent);
+  transform: scale(0.985);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent);
 }
 html[data-skin][data-btn-style="soft"] {
   --skin-btn-radius: 13px;
+  --skin-ctrl-radius: 12px;
+  --skin-btn-shadow: 0 1px 3px rgba(15, 18, 28, 0.05);
+  --skin-btn-primary-shadow: 0 2px 7px color-mix(in srgb, var(--accent) 26%, transparent);
 }
 html[data-skin][data-btn-style="soft"] .btn:where(:not(.primary):not(.accent):not(.danger):not(.ghost):not(.kw-ob-chip):not(.kw-adapt-ai-btn)) {
-  background: color-mix(in srgb, var(--bg-elev) 62%, var(--bg-subtle));
+  background: color-mix(in srgb, var(--bg-elev) 66%, var(--bg-subtle));
   border-color: var(--line);
-  box-shadow: 0 1px 3px rgba(15, 18, 28, 0.05);
+  box-shadow: var(--skin-btn-shadow);
 }
 html[data-skin][data-btn-style="soft"] .btn.primary {
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 28%, transparent);
+  box-shadow: var(--skin-btn-primary-shadow);
 }
 
 /* 代码练习暗色工作台按钮：在浅色/深色全皮肤下均保持 ≥11:1 高对比度与清晰按压态 */
@@ -342,70 +362,37 @@ html[data-skin] .vsc-ide-card .vsc-action-left .btn.vsc-act-btn:active {
   transform: translateY(1px) scale(0.985);
   box-shadow: inset 0 1.5px 3.5px rgba(0, 0, 0, 0.5);
 }
-/* 界面弹性微交互开关（置于 @layer skins .btn:active 之后，凌驾于皮肤默认按压态） */
+/* 界面统一交互反馈（置于 @layer skins .btn:active 之后，所有按钮、选择器、导航项、卡片共用中心微缩无位移手感） */
 @keyframes kwStudioPopIn {
-  0% { opacity: 0; transform: scale(0.91, 0.89) translateY(12px); }
-  68% { opacity: 1; transform: scale(1.008, 1.01) translateY(-1px); }
-  100% { opacity: 1; transform: scale(1, 1) translateY(0); }
+  0% { opacity: 0; transform: scale(0.95) translateY(8px); }
+  70% { opacity: 1; transform: scale(1.004) translateY(-0.5px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
 }
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .btn:active,
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .pill-select:active {
-  transform: scale(0.97) translateY(1px);
-  box-shadow: 0 0 0 transparent;
-  transition: transform 120ms cubic-bezier(0.32, 0.72, 0, 1), border-color 140ms ease, background 140ms ease;
+html[data-skin] :is(.btn, .pill-select, .kw-select-btn, .kw-topic-pill, .kw-lside-act, .kw-slim-link, .seg button, .kw-tri-stop, .kw-habit-subj-tab, .kw-subtab-btn, .kw-mob-custom-pill, .kw-utab, .nav-btn, .studio-tab, .kw-cg-row) {
+  transition: background-color 115ms var(--ease-micro), border-color 115ms var(--ease-micro), color 115ms var(--ease-micro), box-shadow 115ms var(--ease-micro), transform 110ms var(--ease-micro);
+}
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) :is(.btn:not(:disabled), .pill-select:not(:disabled), .kw-select-btn:not(:disabled), .kw-topic-pill:not(:disabled), .kw-lside-act:not(:disabled), .kw-slim-link:not(:disabled), .seg button:not(:disabled), .kw-tri-stop:not(:disabled), .kw-habit-subj-tab:not(:disabled), .kw-subtab-btn:not(:disabled), .kw-mob-custom-pill:not(:disabled), .kw-utab:not(:disabled), .nav-btn:not(:disabled), .studio-tab:not(:disabled)):active {
+  transform: scale(0.98);
 }
 html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .new-chat-group:active {
   transform: none;
   box-shadow: none;
 }
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .icon-btn:active {
-  transform: scale(0.92);
-  transition: transform 90ms var(--ease-spring), background 140ms ease;
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .icon-btn:not(:disabled):active {
+  transform: scale(0.93);
 }
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) button.chip:active,
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .kw-btn-style-card:active,
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .kw-skin-tile:active,
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .kw-mood-card:active,
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .kw-font-cmp-card:active,
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .starter-card:active,
-html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .daily-rec-card:active {
-  transform: scale(0.975) translateY(1px);
-  transition: transform 90ms var(--ease-spring), border-color 140ms ease, background 140ms ease;
+html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) :is(button.chip, .kw-btn-style-card, .kw-skin-tile, .kw-mood-card, .kw-font-cmp-card, .starter-card, .daily-rec-card, .kw-cg-row, .qa-opt):active {
+  transform: scale(0.985);
 }
 html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) .nav-btn.active svg {
-  transform: scale(1.06);
-  transition: transform var(--dur-fast) var(--ease-spring);
+  transform: scale(1.04);
+  transition: transform var(--dur-fast) var(--ease-micro);
 }
 html[data-skin][data-anim-expressive="1"]:not([data-safe-mode="1"]):not([data-ui-motion="0"]) #view-studio.is-modal-overlay:not(.is-closing) > .studio-layout {
   animation: kwStudioPopIn var(--dur-comp) var(--ease-spring) both;
 }
 
-html[data-skin][data-anim-expressive="0"] .btn:active,
-html[data-skin][data-anim-expressive="0"] .icon-btn:active,
-html[data-skin][data-anim-expressive="0"] .pill-select:active,
-html[data-skin][data-anim-expressive="0"] .new-chat-group:active,
-html[data-skin][data-anim-expressive="0"] button.chip:active,
-html[data-skin][data-anim-expressive="0"] .kw-btn-style-card:active,
-html[data-skin][data-anim-expressive="0"] .kw-skin-tile:active,
-html[data-skin][data-anim-expressive="0"] .kw-mood-card:active,
-html[data-skin][data-anim-expressive="0"] .kw-font-cmp-card:active,
-html[data-skin][data-anim-expressive="0"] .starter-card:active,
-html[data-skin][data-anim-expressive="0"] .daily-rec-card:active,
-html[data-skin][data-anim-expressive="0"] .vsc-ide-card .vsc-action-left .btn:not(.primary):active,
-html[data-skin][data-safe-mode="1"] .btn:active,
-html[data-skin][data-safe-mode="1"] .icon-btn:active,
-html[data-skin][data-safe-mode="1"] .pill-select:active,
-html[data-skin][data-safe-mode="1"] .new-chat-group:active,
-html[data-skin][data-safe-mode="1"] button.chip:active,
-html[data-skin][data-safe-mode="1"] .kw-btn-style-card:active,
-html[data-skin][data-safe-mode="1"] .vsc-ide-card .vsc-action-left .btn:not(.primary):active,
-html[data-skin][data-ui-motion="0"] .btn:active,
-html[data-skin][data-ui-motion="0"] .icon-btn:active,
-html[data-skin][data-ui-motion="0"] .pill-select:active,
-html[data-skin][data-ui-motion="0"] .new-chat-group:active,
-html[data-skin][data-ui-motion="0"] button.chip:active,
-html[data-skin][data-ui-motion="0"] .kw-btn-style-card:active,
-html[data-skin][data-ui-motion="0"] .vsc-ide-card .vsc-action-left .btn:not(.primary):active {
+html[data-skin]:is([data-anim-expressive="0"], [data-safe-mode="1"], [data-ui-motion="0"]) :is(.btn, .icon-btn, .pill-select, .kw-select-btn, .kw-topic-pill, .kw-lside-act, .kw-slim-link, .seg button, .kw-tri-stop, .kw-habit-subj-tab, .kw-subtab-btn, .kw-mob-custom-pill, .kw-utab, .nav-btn, .studio-tab, .new-chat-group, button.chip, .kw-btn-style-card, .kw-skin-tile, .kw-mood-card, .kw-font-cmp-card, .starter-card, .daily-rec-card, .kw-cg-row, .qa-opt, .vsc-ide-card .vsc-action-left .btn:not(.primary)):active {
   transform: none;
 }
 html[data-skin][data-anim-expressive="0"] .nav-btn.active svg {
@@ -652,14 +639,22 @@ html[data-skin="atelier"] .prose h2 {
   border-bottom: 1px solid var(--line-2);
 }
 
-/* 暖纸卡片：均匀 1px 四边细线，无单侧粗边、无投影 */
+/* 暖纸卡片与内嵌块分层：外层卡片立于清朗抬升纸面 (--bg-elev)，引用/公式/提示块微退半阶形成同心明度层次 */
+html[data-skin="atelier"] .card,
 html[data-skin="atelier"] .daily-hero,
-html[data-skin="atelier"] .widget-card,
+html[data-skin="atelier"] .widget-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+html[data-skin="atelier"] .daily-hero {
+  border-color: color-mix(in srgb, var(--line-2) 72%, var(--line));
+}
 html[data-skin="atelier"] .math-display,
 html[data-skin="atelier"] .callout-box,
 html[data-skin="atelier"] .prose blockquote {
-  background: color-mix(in srgb, var(--bg-elev) 82%, var(--bg-subtle));
-  border: 1px solid var(--line-2);
+  background: color-mix(in srgb, var(--bg-elev) 74%, var(--bg-subtle));
+  border: 1px solid var(--line);
   box-shadow: none;
 }
 

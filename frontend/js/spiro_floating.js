@@ -562,6 +562,9 @@ export class FloatingSpiroWidget {
     }
     this.switchDock.classList.toggle('is-hidden', disabledOnMob);
     this.switchDock.classList.toggle('is-minimized', !this.visible && !disabledOnMob);
+    if (this.visible) {
+      this.engine?.wake?.();
+    }
     if (!animate) {
       this.root.style.transition = 'none';
       requestAnimationFrame(() => {

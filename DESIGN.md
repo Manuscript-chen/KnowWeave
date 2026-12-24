@@ -6,51 +6,51 @@ colors:
   amber-accent-dark: "#DFA05B"
   indigo-accent: "#3B52A4"
   indigo-accent-dark: "#8BA1F2"
-  paper-bg: "#F6F2E9"
-  paper-elevated: "#FBF8F1"
-  paper-subtle: "#ECE6D8"
-  ink-primary: "#1C1A17"
-  ink-secondary: "#57524A"
-  ink-muted: "#6B655B"
-  hairline: "#DDD6C7"
-  hairline-strong: "#C5BCAE"
-  obsidian-paper: "#161513"
-  obsidian-elevated: "#1E1C19"
-  obsidian-subtle: "#26231F"
-  ink-light: "#ECE7DD"
-  ink-light-secondary: "#AFA79B"
-  ink-light-muted: "#8C8478"
-  status-ok: "#1F6E54"
-  status-warn: "#9B6428"
-  status-err: "#B83B33"
-  status-idea: "#6E42A8"
+  paper-bg: "#F5F0E6"
+  paper-elevated: "#FDFBF7"
+  paper-subtle: "#ECE5D7"
+  ink-primary: "#201B15"
+  ink-secondary: "#584D41"
+  ink-muted: "#685C4E"
+  hairline: "#E1D9C8"
+  hairline-strong: "#CCC0AA"
+  obsidian-paper: "#15120F"
+  obsidian-elevated: "#201C17"
+  obsidian-subtle: "#29231D"
+  ink-light: "#F0EAE0"
+  ink-light-secondary: "#C5B9A9"
+  ink-light-muted: "#AA9E8D"
+  status-ok: "#3E7256"
+  status-warn: "#925B20"
+  status-err: "#B0493F"
+  status-idea: "#70558A"
   emerald-accent: "#1F6E54"
   cyan-accent: "#186980"
-  violet-accent: "#6E42A8"
-  rose-accent: "#B83B33"
-  graphite-accent: "#434A54"
+  violet-accent: "#6B469B"
+  rose-accent: "#A83E4B"
+  graphite-accent: "#33302C"
 typography:
   display:
     fontFamily: "Inter, HarmonyOS Sans SC, PingFang SC, Noto Sans CJK SC, sans-serif"
-    fontSize: "24px"
+    fontSize: "25px"
     fontWeight: 650
     lineHeight: 1.26
-    letterSpacing: "-0.02em"
+    letterSpacing: "-0.022em"
   headline:
     fontFamily: "Inter, HarmonyOS Sans SC, PingFang SC, Noto Sans CJK SC, sans-serif"
-    fontSize: "19px"
+    fontSize: "20px"
     fontWeight: 600
     lineHeight: 1.32
-    letterSpacing: "-0.015em"
+    letterSpacing: "-0.018em"
   title:
     fontFamily: "Inter, HarmonyOS Sans SC, PingFang SC, Noto Sans CJK SC, sans-serif"
-    fontSize: "16px"
+    fontSize: "16.5px"
     fontWeight: 600
-    lineHeight: 1.4
+    lineHeight: 1.38
     letterSpacing: "-0.01em"
   body:
     fontFamily: "Inter, HarmonyOS Sans SC, PingFang SC, Noto Sans CJK SC, sans-serif"
-    fontSize: "14.5px"
+    fontSize: "15px"
     fontWeight: 400
     lineHeight: 1.72
     letterSpacing: "0em"
@@ -68,7 +68,9 @@ typography:
     letterSpacing: "0.02em"
 rounded:
   sm: "6px"
+  compact: "8px"
   md: "10px"
+  card: "12px"
   lg: "16px"
   pill: "999px"
 spacing:
@@ -83,34 +85,34 @@ components:
     textColor: "{colors.paper-elevated}"
     typography: "{typography.label}"
     rounded: "{rounded.md}"
-    padding: "0 14px"
-    height: "32px"
+    padding: "0 15px"
+    height: "34px"
   button-secondary:
     backgroundColor: "{colors.paper-elevated}"
     textColor: "{colors.ink-primary}"
     typography: "{typography.label}"
     rounded: "{rounded.md}"
-    padding: "0 12px"
-    height: "32px"
+    padding: "0 15px"
+    height: "34px"
   button-ghost:
     backgroundColor: "transparent"
     textColor: "{colors.ink-secondary}"
     typography: "{typography.label}"
     rounded: "{rounded.md}"
-    padding: "0 10px"
-    height: "32px"
+    padding: "0 12px"
+    height: "34px"
   card-surface:
     backgroundColor: "{colors.paper-elevated}"
     textColor: "{colors.ink-primary}"
-    rounded: "{rounded.sm}"
-    padding: "14px 16px"
+    rounded: "{rounded.card}"
+    padding: "18px 20px"
   input-field:
     backgroundColor: "{colors.paper-elevated}"
     textColor: "{colors.ink-primary}"
     typography: "{typography.body}"
     rounded: "{rounded.md}"
     padding: "0 12px"
-    height: "36px"
+    height: "35px"
   chip-neutral:
     backgroundColor: "{colors.paper-subtle}"
     textColor: "{colors.ink-secondary}"
@@ -187,14 +189,14 @@ KnowWeave pairs warm archival paper neutrals (and deep ink-slate dark equivalent
 **Reading Serif (Optional / 书卷 Skin):** Source Han Serif SC, Noto Serif SC, and Songti SC with Georgia fallback.
 **Code & Tabular Font:** JetBrains Mono with Cascadia Code and Consolas fallback.
 
-**Character:** Clean geometric Latin proportions harmonized with high-legibility Chinese humanist sans-serifs; monospace is reserved for two-digit list indices, code blocks, timestamps, and live progress counters using `font-variant-numeric: tabular-nums`. Both body font size and math formula scale respond smoothly across desktop and mobile.
+**Character:** Clean geometric Latin proportions harmonized with high-legibility Chinese humanist sans-serifs, with native `text-autospace: normal` inserting subtle `1/8 em` breathing room at CJK–Latin/numeral script boundaries (explicitly disabled via `text-autospace: no-autospace` inside `pre`, `code`, `.mono`, and `.vault-source`). Monospace is reserved for two-digit list indices, code blocks, timestamps, and live progress counters using `font-variant-numeric: tabular-nums`. Dark surfaces apply optical halation compensation (`--reading-lh: 1.76`, `--reading-ls: 0.005em`) so light-on-dark CJK strokes remain airy. Both body font size and math formula scale respond smoothly across desktop and mobile.
 
 ### Hierarchy
-- **Display** (650 weight, 24px, 1.26 line-height): Welcome greeting headlines and primary study hero titles.
-- **Headline** (600 weight, 19px, 1.32 line-height): Mobile page greetings and major section headings.
-- **Title** (600 weight, 16px, 1.40 line-height): Modal titles, card headers, and settings view titles.
-- **Body** (400 weight, 14.5px desktop / 15px mobile default, user-scalable, 1.72 line-height): AI dialogue prose, Markdown notes (`deep_logic` default), and question stems, constrained to a 780px reading column.
-- **Label** (500 weight, 13px desktop / 14px mobile, 1.40 line-height): Navigation destinations, buttons, list item titles, and tab labels.
+- **Display** (650 weight, 25px, 1.26 line-height): Welcome greeting headlines and primary study hero titles.
+- **Headline** (600 weight, 20px, 1.32 line-height): Mobile page greetings and major section headings.
+- **Title** (600 weight, 16.5px, 1.38 line-height): Modal titles, card headers, and settings view titles.
+- **Body** (400 weight, 15px default, user-scalable, 1.72 light / 1.76 dark line-height): AI dialogue prose, Markdown notes (`deep_logic` default, `74ch` reading column in full preview), and question stems, constrained to a 780px chat column.
+- **Label** (500 weight, 13px desktop / 13.5px–14px mobile, 1.40 line-height): Navigation destinations, buttons, list item titles, and tab labels.
 - **Mono / Meta** (500 weight, 12px desktop / 13px mobile, 1.40 line-height): Two-digit numbered list prefixes (`01`), duration markers (`15′`), mastery percentages, and subtle timestamps.
 
 ### Named Rules
@@ -227,11 +229,13 @@ Surfaces are **flat by default**. Depth between structural regions (sidebar, wor
 
 ## Shapes
 
-Corners follow a strict **4-step radius scale** shared identically across all three skins:
-- **Small (`6px`):** Cards, status chips, compact badges, table wrappers, and code blocks.
-- **Medium (`10px`):** Buttons, segmented controls, text inputs, selects, and sidebar list items.
-- **Large (`16px`):** Floating panels, modals, desktop material mini-window, chat composer dock, and mobile bottom sheets.
-- **Pill (`999px`):** Function ball core, circular icon controls, and status dots.
+Corners follow a **concentric curvature scale** ($R_{\text{outer}} \ge R_{\text{inner}}$) shared identically across all three skins:
+- **Small (`6px`):** Status chips, compact badges, inline code spans, and blockquotes.
+- **Compact (`8px`):** Compact buttons (`.btn.sm`), square toolbar `.icon-btn` controls, segmented-control buttons, and inner code/table/math containers nested inside cards.
+- **Medium (`10px`):** Standard buttons, segmented-control rails, text inputs, selects, and sidebar list items.
+- **Card (`12px`):** Resting cards (`.card`, `.daily-hero`, `.starter-card`, `.widget-card`), keeping outer containers rounder than the `8–10px` controls inside them.
+- **Large (`16px`):** Inset `#mainStage` canvas, floating panels, modals, desktop material mini-window, chat composer dock, and mobile bottom sheets.
+- **Pill (`999px`):** Function ball core, circular mobile topbar triggers, and status dots.
 
 Line weights follow a strict **3-step stroke grammar**: `1px` for structural borders, tree trunk guides, and list dividers; `1.5px` for all geometric SVG icons (`icons.js`) and progress rings; `2px` exclusively for `:focus-visible` keyboard rings and active tab underlines.
 
@@ -243,7 +247,7 @@ Line weights follow a strict **3-step stroke grammar**: `1px` for structural bor
 Every component prioritizes quiet tactile clarity: visual `:hover` feedback stays strictly inside `@media (hover: hover) and (pointer: fine)` (changing color only, never shifting or lifting elements, and never sticking on touchscreens), exit transitions run equal to or faster than entrances, and motion degrades to 120ms opacity-only under `data-motion="0"` or `prefers-reduced-motion: reduce`.
 
 ### Buttons
-- **Shape:** Medium corners (`10px` radius); height `32px` desktop (`.sm` `28px`, `.lg` `36px`; mobile `>= 38px`, compact `.sm` `>= 36px`, with transparent touch-target expansion to `44×44px` on high-frequency mobile controls).
+- **Shape & Platform-Separated Proportions:** Medium corners (`8px` radius on `.btn`, `6.5px` concentric radius on `.btn.sm`); desktop (`>= 861px`) fine-pointer controls use `30px` height (`padding: 0 11.5px`, leading-icon optical nudge `10px`), `.sm` `27px` (`0 9.5px`), `.lg` `34px` (`0 15px`), and `28×28px` toolbar `.icon-btn`; mobile (`<= 860px`) thumb controls scale separately to `33px` `.btn` (`0 12px`), `29px` `.btn.sm` (`0 9.5px`, keeping dense header strips and modal actions crisp without oversized brick buttons), `34×34px` circular topbar buttons (`.kw-mob-circle-btn`), `34px` inputs with `13px` placeholders, and unified `14px` horizontal page gutters across all 7 destinations.
 - **Primary:** Solid `--accent` fill with high-contrast `--accent-ink` text; strictly one per screen.
 - **Secondary / Ghost:** `--bg-elev` surface with 1px `--line` stroke (secondary) or transparent fill transitioning to `--bg-hover` on hover (ghost).
 - **Focus:** `2px solid var(--accent)` outline with `2px` offset shown solely on `:focus-visible`.

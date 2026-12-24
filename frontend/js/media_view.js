@@ -671,7 +671,7 @@ export class MediaController {
           : `<div style="display:grid;gap:10px">
               <div class="tiny">当前时间点 <span class="media-ts-chip mono">[${esc(fmtTs(this.activeSec))}]</span></div>
               <div class="media-qa-input-row">
-                <input class="input" id="mediaQaInp" value="${esc(this._qaDraftText || '')}" placeholder="写下卡壳的地方，或点字幕右侧「卡点」填入时间戳…" style="flex:1;min-width:160px" ${this._qaGenerating ? 'disabled' : ''}>
+                <input class="input" id="mediaQaInp" value="${esc(this._qaDraftText || '')}" placeholder="写下卡壳的地方，或点字幕右侧“卡点”填入时间戳…" style="flex:1;min-width:160px" ${this._qaGenerating ? 'disabled' : ''}>
                 <button type="button" class="btn sm voice-btn" id="btnMediaQaVoice" title="语音提问" ${this._qaGenerating ? 'disabled' : ''}>语音</button>
                 <button type="button" class="btn sm accent" id="btnMediaQaSend" ${this._qaGenerating ? 'disabled' : this._desktopBtnAttrs(desktopUnavailable && !hasConfiguredDirectModel())}>${this._qaGenerating ? '精讲中…' : '卡点精讲'}</button>
               </div>
@@ -758,7 +758,7 @@ export class MediaController {
         this._updateActiveTimestampUI(targetSec);
         const tsLbl = fmtTs(targetSec);
         this._qaDraftText = cueText
-          ? `围绕 [${tsLbl}]「${cueText.slice(0, 26)}${cueText.length > 26 ? '…' : ''}」，这里没太听懂：`
+          ? `围绕 [${tsLbl}]“${cueText.slice(0, 26)}${cueText.length > 26 ? '…' : ''}”，这里没太听懂：`
           : `围绕 [${tsLbl}] 这段讲稿，请帮我讲清关键推导和易错点：`;
         this.panelTab = 'qa';
         this._renderRightPanel(1);

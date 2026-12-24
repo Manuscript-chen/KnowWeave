@@ -128,9 +128,12 @@ class AnthropicProvider(Provider):
             "temperature": req.temperature,
         }
         eff = (req.reasoning_effort or "").strip().lower()
+        has_tool_history = any(m.role == "tool" for m in (req.messages or []))
         interactive_chat = (not req.json_mode) and (req.purpose in ("chat", "tutor", "feynman", "quiz", "reading"))
         if interactive_chat and eff in ("low", "medium", "high", "max"):
-            b_toks = {"low": 2048, "medium": 6144, "high": 16000, "max": 24000}[eff]
+            b_toks = {"low": 1024, "medium": 2560, "high": 6144, "max": 14000}[eff]
+            if has_tool_history:
+                b_toks = min(b_toks, 1024)
             body["thinking"] = {"type": "enabled", "budget_tokens": b_toks}
             body["max_tokens"] = max(int(body["max_tokens"]), b_toks + 4096)
             body["temperature"] = 1.0
@@ -191,7 +194,7 @@ class AnthropicProvider(Provider):
                         if d.get("type") == "text_delta":
                             yield {"type": "text", "delta": d.get("text", "")}
                         elif d.get("type") == "thinking_delta":
-                            th = d.get("thinking", "")
+                            th = re.sub(r"</?(?:think|thinking|thought|reasoning)>", "", str(d.get("thinking") or ""), flags=re.I)
                             if th:
                                 yield {"type": "text", "delta": th}
                         elif d.get("type") == "input_json_delta":

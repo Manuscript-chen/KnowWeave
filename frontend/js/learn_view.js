@@ -198,6 +198,10 @@ const NOTE_DRAFT_STYLES = [
   } else if (typeof param === 'string' && ['practice', 'overview', 'wrong', 'drafts'].includes(param)) {
    this.tab = param;
   }
+  const hasWarmState = Boolean(this._hasHydratedLearn && this.data && Array.isArray(this.data.sets));
+  if (hasWarmState && this.root?.isConnected) {
+   this.render();
+  }
   try {
    const [plan, cards, wrong, sets, parking, goals, recs, banksRes, draftsRes] = await Promise.all([
     api.get('/api/learn/plan'),
@@ -264,7 +268,11 @@ const NOTE_DRAFT_STYLES = [
    };
   }
   if (mySeq !== this._showSeq || !this.root?.isConnected) return;
-  this.render();
+  this._hasHydratedLearn = true;
+  const activeFocusedInp = document.activeElement?.id === 'practiceTopicInp';
+  if (!activeFocusedInp) {
+   this.render();
+  }
   this._syncLearnNavBadge();
   if (this.tab === 'practice') {
    const sets = this.data?.sets || [];
@@ -877,10 +885,13 @@ const NOTE_DRAFT_STYLES = [
   const validLast = cleanLast && !/^(?:\d+\s*[道张题]|道错题|重做)/.test(cleanLast) && !/(?:道错题|张闪卡|到期卡)/.test(cleanLast) ? cleanLast : '';
   const defaultTopic = validLast;
 
+  const isMobLearn = isNativeMobileShell() || (typeof window !== 'undefined' && (window.innerWidth || 1280) <= 860);
+  const completelyEmptySidebar = !sets.length && !banks.length;
+
   return `
    <div class="kw-learn-workbench">
-    <aside class="kw-learn-sidebar" data-edge-fade="y">
-     <div class="kw-lside-section">
+    <aside class="kw-learn-sidebar ${completelyEmptySidebar ? 'hide-on-mobile' : ''}" data-edge-fade="y">
+     <div class="kw-lside-section ${!sets.length ? 'hide-on-mobile' : ''}">
       <div class="kw-lside-hd">
        <span>${esc(t('learn.my_sets'))}</span>
        <span class="kw-lside-cnt">${sets.length}</span>
@@ -905,13 +916,14 @@ const NOTE_DRAFT_STYLES = [
         : `<div class="kw-lside-empty">
             <span>${esc(t('learn.empty_sets'))}</span>
             ${notInstalledCount ? `<button type="button" class="btn sm" id="btnEmptyStarterPack">导入官方基础题库</button>` : ''}
+            ${!banks.length ? `<button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;justify-content:center">${ICONS.archive}<span>资料商城 →</span></button>` : ''}
            </div>`
       }
      </div>
 
      ${
       banks.length
-       ? `<details class="kw-lside-section kw-lside-banks-fold" ${(window.innerWidth || 1280) > 860 ? 'open' : ''}>
+       ? `<details class="kw-lside-section kw-lside-banks-fold" ${!isMobLearn ? 'open' : ''}>
            <summary class="kw-lside-hd">
             <span>${esc(t('learn.official_banks'))}</span>
             ${notInstalledCount ? `<button type="button" class="kw-lside-link" id="btnInstallAllBanks">${esc(t('learn.install_all'))}</button>` : `<span class="kw-lside-cnt">${esc(t('learn.ready'))}</span>`}
@@ -935,9 +947,11 @@ const NOTE_DRAFT_STYLES = [
            </div>
            <button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;margin-top:8px;justify-content:center">${ICONS.archive}<span>资料商城 →</span></button>
           </details>`
-       : `<div class="kw-lside-section">
-           <button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;justify-content:center">${ICONS.archive}<span>资料商城 →</span></button>
-          </div>`
+       : sets.length
+         ? `<div class="kw-lside-section">
+             <button type="button" class="btn sm ghost" id="btnSidebarGoStore" style="width:100%;justify-content:center">${ICONS.archive}<span>资料商城 →</span></button>
+            </div>`
+         : ''
      }
     </aside>
 
@@ -945,7 +959,7 @@ const NOTE_DRAFT_STYLES = [
      <div class="kw-cmd-gen-bar">
       <div class="kw-cmd-gen-row">
        <input class="input kw-cmd-gen-inp" id="practiceTopicInp" value="${esc(defaultTopic)}" placeholder="${esc(t('learn.topic_ph'))}">
-       <select class="select" id="practiceTopicCount" style="width:82px" aria-label="生成题量">
+       <select class="select" id="practiceTopicCount" style="width:80px" aria-label="生成题量">
         <option value="3">3 题</option>
         <option value="4" selected>4 题</option>
         <option value="6">6 题</option>
@@ -967,7 +981,15 @@ const NOTE_DRAFT_STYLES = [
 
      <div class="kw-question-arena" id="questionArena">
       <div class="kw-arena-empty">
-       <div class="muted">${sets.length ? (isNativeMobileShell() || (window.innerWidth || 1280) <= 860 ? '点选上方题集，或在上方输入主题出题' : '选择左侧题集，或在上方输入主题出题') : '导入题库，或在上方输入主题开始练习'}</div>
+       <div class="muted">${sets.length ? (isMobLearn ? '点选下方题集，或在上方输入主题出题' : '选择左侧题集，或在上方输入主题出题') : '输入任意主题出题，或从资料商城导入开放题库'}</div>
+       ${
+        !sets.length
+         ? `<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px">
+             ${notInstalledCount ? `<button type="button" class="btn sm" id="btnArenaStarterPack">导入官方基础题库</button>` : ''}
+             <button type="button" class="btn sm ghost" id="btnArenaGoStore">${ICONS.archive}<span>浏览资料商城 →</span></button>
+            </div>`
+         : ''
+       }
       </div>
      </div>
     </section>
@@ -1069,6 +1091,7 @@ const NOTE_DRAFT_STYLES = [
    this.app.switchView?.('store', { fullView: true, tab: 'all', returnView: 'learn' }, e, fromSiblingTab ? { fast: true } : {});
   };
   this.root.querySelector('#btnSidebarGoStore')?.addEventListener('click', (e) => goFullStore(e));
+  this.root.querySelector('#btnArenaGoStore')?.addEventListener('click', (e) => goFullStore(e));
   this.root.querySelector('#btnCardEditGoal')?.addEventListener('click', openGoals);
 
   const LEARN_TAB_ORDER = ['practice', 'overview', 'wrong', 'drafts', 'store'];
@@ -1398,8 +1421,8 @@ const NOTE_DRAFT_STYLES = [
      const curBody = String(edits?.payload?.body ?? target?.payload?.body ?? target?.payload?.content ?? '').trim();
      const curTitle = String(edits?.title ?? target?.payload?.title ?? target?.title ?? '学习笔记').trim();
      const { json, text } = await completeDirectJsonTurn({
-      systemPrompt: `你是知络 Markdown 笔记排版导师。请将用户提供的学习笔记改写为「${styleLbl}」（${styleMeta?.sub || ''}）体裁，保留全部核心概念、公式与 [[双链]]，结构清晰易读。严格返回 JSON：{"title":"笔记标题","body":"改写后的完整 Markdown 正文"}。`,
-      userPrompt: `原笔记标题：${curTitle}\n\n原笔记正文：\n${curBody.slice(0, 5000)}\n\n请按「${styleLbl}」重新组织并返回严格 JSON。`,
+      systemPrompt: `你是知络 Markdown 笔记排版导师。请将用户提供的学习笔记改写为“${styleLbl}”（${styleMeta?.sub || ''}）体裁，保留全部核心概念、公式与 [[双链]]，结构清晰易读。严格返回 JSON：{"title":"笔记标题","body":"改写后的完整 Markdown 正文"}。`,
+      userPrompt: `原笔记标题：${curTitle}\n\n原笔记正文：\n${curBody.slice(0, 5000)}\n\n请按“${styleLbl}”重新组织并返回严格 JSON。`,
       maxTokens: 3200,
      });
      const nextBody = String(json?.body || text || curBody).trim();
@@ -1785,6 +1808,7 @@ const NOTE_DRAFT_STYLES = [
   };
   this.root.querySelector('#btnInstallAllBanks')?.addEventListener('click', () => installBanks('all'));
   this.root.querySelector('#btnEmptyStarterPack')?.addEventListener('click', () => installBanks('all'));
+  this.root.querySelector('#btnArenaStarterPack')?.addEventListener('click', () => installBanks('all'));
   this.root.querySelectorAll('[data-install-bank]').forEach((btn) => {
    btn.onclick = () => installBanks(btn.dataset.installBank);
   });

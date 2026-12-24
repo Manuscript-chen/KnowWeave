@@ -346,9 +346,9 @@ export function sanitizeRecommendationReason(reason, targetConcept, anchorConcep
   const defaultFb =
     fallback ||
     (anchor
-      ? `从「${anchor}」自然延伸到「${target || '下一主题'}」的核心机理与边界`
+      ? `从“${anchor}”自然延伸到“${target || '下一主题'}”的核心机理与边界`
       : target
-      ? `围绕「${target}」梳理核心机制、适用条件与典型反例`
+      ? `围绕“${target}”梳理核心机制、适用条件与典型反例`
       : '沿着已有知识脉络向外延伸 1 步。');
   if (!raw) return defaultFb;
   if (isReasonRelevantToConcept(raw, target, anchor)) return raw;

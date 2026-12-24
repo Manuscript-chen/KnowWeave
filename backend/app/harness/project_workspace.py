@@ -1193,19 +1193,19 @@ def build_project_context_block(session_id: str | None = None) -> str:
 
     if tmode == "explain_only":
         mode_rule = (
-            "协作模式：【只看只教（只读）】\n"
+            "协作模式：只看只教（只读）\n"
             "- 你可以自由调用 `list_project_files` / `search_project` / `read_project_file` 查看真实源码并引用具体文件路径与行号；\n"
             "- 禁止直接改写本地项目文件，请用清晰的小步引导和代码片段示范，带学习者自己动手完成修改。"
         )
     elif tmode == "direct":
         mode_rule = (
-            "协作模式：【直接修改并总结】\n"
+            "协作模式：直接修改并总结\n"
             "- 先用 `list_project_files` / `search_project` / `read_project_file` 读清真实代码，再用 `edit_project_file`（务必传 `reason` 写清修改理由）精准修改；\n"
             "- 每次写盘须经红绿差异预览确认（自动留存字节级一键撤回快照），严禁尝试读写 `.env` / `secrets.json` / 私钥 / `.git/**`。"
         )
     else:
         mode_rule = (
-            "协作模式：【项目中边做边教（单会话工程项目模式）】\n"
+            "协作模式：项目中边做边教（单会话工程项目模式）\n"
             "1. 先读真实代码再动手：先调 `list_project_files` / `search_project` / `read_project_file` 摸清项目结构和上下文，绝不猜文件或编造代码。\n"
             "2. 边做边讲三拍节奏：每次改动一个小步（1 个功能点或 1 个 Bug），严格按：\n"
             "   - ① 设计意图与原理：先用 2–3 句讲清楚为什么要改这里、涉及什么核心原理或工程坑点；\n"

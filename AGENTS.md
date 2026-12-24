@@ -8,6 +8,7 @@
 - **Reviewing diffs**: apply judgement-call standards in `CODING_STANDARDS.md` (mechanical checks live in `scripts/preflight.py`).
 - **Editing UI or CSS**: follow visual tokens, `@layer` hierarchy, and desktop/mobile ergonomics in `DESIGN.md`.
 - **Verifying features live**: drive isolated desktop (`1440x900`) and mobile (`390x844`) sessions via `.agents/skills/verify-knowweave/SKILL.md` and `.agents/skills/verify-knowweave/features/README.md`.
+- **9-persona 30-day live campaign lab**: read `campaign_30d_lab/README.md` and `campaign_30d_lab/STATUS.json` for full progress, pause state (currently paused cleanly at P03 Day 24), portable relative-path scripts, and strict actor isolation rules.
 
 ## Environment & Gate Commands
 

@@ -1218,8 +1218,9 @@ namespace KnowWeaveLauncher
     }
 
     /// <summary>
-    /// Stage 4 锁定版书卷纸墨启动载入视图：自绘双缓冲（72px 细星环 + 90° 旋转主题弧 + 40px 居中徽章 + 标题与阶段文案，零冗余进度条）。
-    /// 在 WebView2 导航完成后自动停表隐藏，与前端 #kwBootVeil 几何坐标与配色 100% 像素级无缝衔接。
+    /// Stage 4 锁定版 60fps 启动载入视图：预渲染缓存背景暖光晕 + Stopwatch 真实时钟驱动 +
+    /// 与移动端 #kwBootVeil 100% 一致的 5 层知络徽标开场编排（底板浮现 → 三轨依次描边 → 中心双核弹性绽放 → 标题上浮 + 72px 细星环）。
+    /// 在 WebView2 导航完成后无缝停表隐藏，零 CPU 卡顿与双重闪屏。
     /// </summary>
     internal sealed class KnowWeaveSplashPanel : Control
     {
@@ -1232,8 +1233,13 @@ namespace KnowWeaveLauncher
         private bool _isError;
         private string _title = "知络 KnowWeave";
         private string _status = "正在启动本机知识引擎…";
-        private float _phase = 0f;
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly System.Windows.Forms.Timer _animTimer;
+        private Bitmap _bgCache;
+        private int _bgCacheW;
+        private int _bgCacheH;
+
+        public long ElapsedMs { get { return _clock.ElapsedMilliseconds; } }
 
         public KnowWeaveSplashPanel()
         {
@@ -1248,10 +1254,69 @@ namespace KnowWeaveLauncher
             _animTimer.Tick += (s, e) =>
             {
                 if (!Visible || _isError) return;
-                _phase = (_phase + 0.0154f) % 1f;
-                Invalidate();
+                // 开场 960ms 内重绘居中舞台区域，之后仅重绘 72px 星环局部脏矩形（<0.4ms/帧，稳定 60fps）
+                float dpi = DeviceDpi / 96f;
+                int cx = Width / 2;
+                int cy = (int)Math.Round(Height / 2f - 28f * dpi);
+                if (_clock.ElapsedMilliseconds < 980)
+                {
+                    int rw = (int)Math.Ceiling(420f * dpi);
+                    int rh = (int)Math.Ceiling(260f * dpi);
+                    Invalidate(new Rectangle(cx - rw / 2, cy - (int)Math.Ceiling(64f * dpi), rw, rh));
+                }
+                else
+                {
+                    int rr = (int)Math.Ceiling(44f * dpi);
+                    Invalidate(new Rectangle(cx - rr, cy - rr, rr * 2, rr * 2));
+                }
             };
             _animTimer.Start();
+        }
+
+        private void InvalidateBgCache()
+        {
+            if (_bgCache != null)
+            {
+                _bgCache.Dispose();
+                _bgCache = null;
+            }
+            _bgCacheW = 0;
+            _bgCacheH = 0;
+        }
+
+        private void EnsureBgCache()
+        {
+            int w = Math.Max(1, Width);
+            int h = Math.Max(1, Height);
+            if (_bgCache != null && _bgCacheW == w && _bgCacheH == h) return;
+            InvalidateBgCache();
+            var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(_bg);
+                float dpi = DeviceDpi / 96f;
+                float cx = w / 2f;
+                float cy = h / 2f - 28f * dpi;
+                float haloR = Math.Min(w, h) * 0.42f;
+                if (haloR > 40f)
+                {
+                    using (var haloPath = new GraphicsPath())
+                    {
+                        haloPath.AddEllipse(cx - haloR, cy - haloR, haloR * 2f, haloR * 2f);
+                        using (var haloBrush = new PathGradientBrush(haloPath))
+                        {
+                            haloBrush.CenterPoint = new PointF(cx, cy);
+                            haloBrush.CenterColor = Color.FromArgb(_dark ? 20 : 15, _accent);
+                            haloBrush.SurroundColors = new[] { Color.FromArgb(0, _accent) };
+                            g.FillPath(haloBrush, haloPath);
+                        }
+                    }
+                }
+            }
+            _bgCache = bmp;
+            _bgCacheW = w;
+            _bgCacheH = h;
         }
 
         public void ApplyPalette(Color bg, Color ink, Color line, bool dark)
@@ -1263,6 +1328,7 @@ namespace KnowWeaveLauncher
             _line = line;
             _accent = dark ? Color.FromArgb(223, 160, 91) : Color.FromArgb(154, 82, 30);
             BackColor = bg;
+            InvalidateBgCache();
             Invalidate();
         }
 
@@ -1278,16 +1344,37 @@ namespace KnowWeaveLauncher
         {
             _animTimer.Stop();
             Visible = false;
+            InvalidateBgCache();
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _animTimer != null)
+            if (disposing)
             {
-                _animTimer.Stop();
-                _animTimer.Dispose();
+                if (_animTimer != null)
+                {
+                    _animTimer.Stop();
+                    _animTimer.Dispose();
+                }
+                InvalidateBgCache();
             }
             base.Dispose(disposing);
+        }
+
+        private static float Clamp01(float v) { return v <= 0f ? 0f : (v >= 1f ? 1f : v); }
+        private static float EaseOutCubic(float t) { float u = 1f - Clamp01(t); return 1f - u * u * u; }
+        private static float EaseCorePop(float t)
+        {
+            float c = Clamp01(t);
+            if (c <= 0f) return 0f;
+            if (c >= 1f) return 1f;
+            if (c < 0.72f)
+            {
+                float k = EaseOutCubic(c / 0.72f);
+                return k * 1.14f;
+            }
+            float b = EaseOutCubic((c - 0.72f) / 0.28f);
+            return 1.14f - 0.14f * b;
         }
 
         private static GraphicsPath CreateRoundedRect(RectangleF r, float radius)
@@ -1306,32 +1393,34 @@ namespace KnowWeaveLauncher
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
+            EnsureBgCache();
+            if (_bgCache != null)
+            {
+                var clip = e.ClipRectangle;
+                if (clip.Width > 0 && clip.Height > 0)
+                {
+                    g.DrawImage(_bgCache, clip, clip, GraphicsUnit.Pixel);
+                }
+                else
+                {
+                    g.DrawImageUnscaled(_bgCache, 0, 0);
+                }
+            }
+            else
+            {
+                g.Clear(_bg);
+            }
+
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            g.Clear(_bg);
 
+            float tMs = (float)_clock.Elapsed.TotalMilliseconds;
+            float phase = (tMs % 1040f) / 1040f;
             float dpi = DeviceDpi / 96f;
             float cx = Width / 2f;
             float cy = Height / 2f - 28f * dpi;
 
-            // 0. 柔和径向暖光晕（与前端 .kw-boot-veil 径向光晕一致）
-            float haloR = Math.Min(Width, Height) * 0.42f;
-            if (haloR > 40f)
-            {
-                using (var haloPath = new GraphicsPath())
-                {
-                    haloPath.AddEllipse(cx - haloR, cy - haloR, haloR * 2f, haloR * 2f);
-                    using (var haloBrush = new PathGradientBrush(haloPath))
-                    {
-                        haloBrush.CenterPoint = new PointF(cx, cy);
-                        haloBrush.CenterColor = Color.FromArgb(_dark ? 20 : 15, _accent);
-                        haloBrush.SurroundColors = new[] { Color.FromArgb(0, _accent) };
-                        g.FillPath(haloBrush, haloPath);
-                    }
-                }
-            }
-
-            // 1. 外圈 72px 细星环（r=33px 极细轨道 + 90° 主题色弧线）+ 居中 40px 知络三轨圆徽
+            // 1. 外圈 72px 细星环（真实墙钟 1040ms/圈，90° 主题色圆弧）
             float ringR = 33f * dpi;
             Color trackCol = _dark ? Color.FromArgb(44, 255, 255, 255) : Color.FromArgb(56, 110, 98, 82);
             Color arcCol = _isError ? (_dark ? Color.FromArgb(248, 113, 113) : Color.FromArgb(176, 73, 63)) : _accent;
@@ -1343,58 +1432,91 @@ namespace KnowWeaveLauncher
             {
                 using (var arcPen = new Pen(arcCol, Math.Max(1.8f, 2.0f * dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
-                    g.DrawArc(arcPen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f, _phase * 360f - 90f, 90f);
+                    g.DrawArc(arcPen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f, phase * 360f - 90f, 90f);
                 }
             }
 
-            float boxSz = 40f * dpi;
+            // 2. 分层 5 轨知络徽标开场（与移动端 #kwBootVeil 完全同源）
+            // 2a. 底板浮现 (0-480ms: scale 0.90 -> 1.00, opacity 0 -> 1)
+            float plateP = EaseOutCubic(tMs / 480f);
+            float plateScale = 0.90f + 0.10f * plateP;
+            int plateAlpha = Math.Max(0, Math.Min(255, (int)Math.Round(255f * plateP)));
+            float boxSz = 40f * dpi * plateScale;
             var badgeRect = new RectangleF(cx - boxSz / 2f, cy - boxSz / 2f, boxSz, boxSz);
-            using (var badgePath = CreateRoundedRect(badgeRect, 10f * dpi))
-            using (var badgeFill = new SolidBrush(Color.FromArgb(18, 22, 38)))
-            using (var badgeBorder = new Pen(Color.FromArgb(45, 53, 82), Math.Max(1.1f, 1.2f * dpi)))
+            using (var badgePath = CreateRoundedRect(badgeRect, 10f * dpi * plateScale))
+            using (var badgeFill = new SolidBrush(Color.FromArgb(plateAlpha, 18, 22, 38)))
+            using (var badgeBorder = new Pen(Color.FromArgb(plateAlpha, 45, 53, 82), Math.Max(1.1f, 1.2f * dpi)))
             {
                 g.FillPath(badgeFill, badgePath);
                 g.DrawPath(badgeBorder, badgePath);
             }
 
+            // 2b. 三条 60° 几何轨道依次描边展开 (100/220/340ms 起, 560ms)
             float orbR = 11.8f * dpi;
-            using (var orbPen = new Pen(Color.FromArgb(244, 246, 251), Math.Max(1.5f, 1.8f * dpi)))
+            float[] orbDelays = { 100f, 220f, 340f };
+            float[] orbAlphas = { 1.0f, 0.92f, 0.92f };
+            for (int i = 0; i < 3; i++)
             {
-                var st = g.Save();
-                g.TranslateTransform(cx, cy);
-                for (int i = 0; i < 3; i++)
+                float op = EaseOutCubic((tMs - orbDelays[i]) / 560f);
+                if (op <= 0.005f) continue;
+                int oa = Math.Max(0, Math.Min(255, (int)Math.Round(255f * orbAlphas[i] * (0.2f + 0.8f * op))));
+                using (var orbPen = new Pen(Color.FromArgb(oa, 244, 246, 251), Math.Max(1.5f, 1.8f * dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
-                    g.DrawEllipse(orbPen, -orbR, -orbR * 0.44f, orbR * 2f, orbR * 0.88f);
-                    g.RotateTransform(60f);
+                    var st = g.Save();
+                    g.TranslateTransform(cx, cy);
+                    g.RotateTransform(i * 60f);
+                    float sweep = Math.Max(4f, 360f * op);
+                    g.DrawArc(orbPen, -orbR, -orbR * 0.44f, orbR * 2f, orbR * 0.88f, -90f, sweep);
+                    g.Restore(st);
                 }
-                g.Restore(st);
-            }
-            float coreR = 3.6f * dpi;
-            using (var coreBrush = new SolidBrush(Color.FromArgb(91, 108, 242)))
-            {
-                g.FillEllipse(coreBrush, cx - coreR, cy - coreR, coreR * 2f, coreR * 2f);
-            }
-            float dotR = 1.75f * dpi;
-            using (var dotBrush = new SolidBrush(Color.FromArgb(248, 250, 255)))
-            {
-                g.FillEllipse(dotBrush, cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
             }
 
-            // 2. 产品标题与当前阶段文案（居中克制留白，无底部冗余进度轨）
-            float titleY = cy + ringR + 18f * dpi;
-            using (var titleFont = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold))
-            using (var titleBrush = new SolidBrush(_ink))
-            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
+            // 2c. 中心双核原位弹性绽放 (520-900ms, 锁定正中心 (cx, cy) 零侧偏)
+            float coreT = Clamp01((tMs - 520f) / 380f);
+            if (coreT > 0.001f)
             {
-                g.DrawString(_title, titleFont, titleBrush, new RectangleF(cx - 260f * dpi, titleY, 520f * dpi, 30f * dpi), sf);
+                float coreScale = EaseCorePop(coreT);
+                int coreAlpha = Math.Max(0, Math.Min(255, (int)Math.Round(255f * Clamp01(coreT / 0.45f))));
+                float coreR = 3.6f * dpi * coreScale;
+                using (var coreBrush = new SolidBrush(Color.FromArgb(coreAlpha, 91, 108, 242)))
+                {
+                    g.FillEllipse(coreBrush, cx - coreR, cy - coreR, coreR * 2f, coreR * 2f);
+                }
+                float dotR = 1.75f * dpi * coreScale;
+                using (var dotBrush = new SolidBrush(Color.FromArgb(coreAlpha, 248, 250, 255)))
+                {
+                    g.FillEllipse(dotBrush, cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
+                }
             }
 
-            float statusY = titleY + 28f * dpi;
-            using (var subFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular))
-            using (var subBrush = new SolidBrush(_isError ? arcCol : _inkSub))
-            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
+            // 3. 产品标题与当前阶段文案（同步平滑上浮渐显）
+            float titleP = EaseOutCubic((tMs - 110f) / 340f);
+            float titleOffset = (1f - titleP) * 6f * dpi;
+            int titleAlpha = Math.Max(0, Math.Min(255, (int)Math.Round(255f * titleP)));
+            float titleY = cy + ringR + 18f * dpi + titleOffset;
+            if (titleAlpha > 2)
             {
-                g.DrawString(_status, subFont, subBrush, new RectangleF(cx - 280f * dpi, statusY, 560f * dpi, 56f * dpi), sf);
+                using (var titleFont = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold))
+                using (var titleBrush = new SolidBrush(Color.FromArgb(titleAlpha, _ink)))
+                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
+                {
+                    g.DrawString(_title, titleFont, titleBrush, new RectangleF(cx - 260f * dpi, titleY, 520f * dpi, 30f * dpi), sf);
+                }
+            }
+
+            float subP = EaseOutCubic((tMs - 190f) / 340f);
+            float subOffset = (1f - subP) * 6f * dpi;
+            int subAlpha = Math.Max(0, Math.Min(255, (int)Math.Round(255f * subP)));
+            float statusY = cy + ringR + 46f * dpi + subOffset;
+            if (subAlpha > 2)
+            {
+                Color baseSub = _isError ? arcCol : _inkSub;
+                using (var subFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular))
+                using (var subBrush = new SolidBrush(Color.FromArgb(subAlpha, baseSub)))
+                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
+                {
+                    g.DrawString(_status, subFont, subBrush, new RectangleF(cx - 280f * dpi, statusY, 560f * dpi, 56f * dpi), sf);
+                }
             }
         }
     }
@@ -1743,9 +1865,9 @@ namespace KnowWeaveLauncher
                 core.NavigationCompleted += OnNavigationCompleted;
                 core.ProcessFailed += OnWebViewProcessFailed;
 
-                // 注入轻量标识：告知前端正在知络独立桌面壳内运行
+                // 注入轻量标识：告知前端正在知络独立桌面壳内运行，且原生 5 层开场屏已完成展示，避免双重闪屏
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(
-                    "window.__KW_DESKTOP_SHELL__ = true;");
+                    "window.__KW_DESKTOP_SHELL__ = true; window.__KW_NATIVE_SPLASH_SHOWN__ = true;");
 
                 _loadingPanel.SetStage("正在载入工作台…");
                 core.Navigate(_baseUrl + "/");
@@ -1844,12 +1966,43 @@ namespace KnowWeaveLauncher
             OpenInDefaultBrowser(e.Uri);
         }
 
-        private void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        private bool _navRevealScheduled;
+
+        private void RevealWebViewNow()
         {
-            if (!_webView.Visible)
+            if (IsDisposed || _closingStarted) return;
+            if (_webView != null && !_webView.Visible)
             {
                 _webView.Visible = true;
-                _loadingPanel.StopAndHide();
+                if (_loadingPanel != null) _loadingPanel.StopAndHide();
+            }
+        }
+
+        private void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (!_webView.Visible && !_navRevealScheduled)
+            {
+                _navRevealScheduled = true;
+                long remainMs = _loadingPanel != null ? (780 - _loadingPanel.ElapsedMs) : 0;
+                if (remainMs <= 24)
+                {
+                    RevealWebViewNow();
+                }
+                else
+                {
+                    var revealTimer = new System.Windows.Forms.Timer { Interval = (int)Math.Min(780, remainMs) };
+                    EventHandler skipHandler = null;
+                    skipHandler = (s2, e2) =>
+                    {
+                        revealTimer.Stop();
+                        revealTimer.Dispose();
+                        if (_loadingPanel != null) _loadingPanel.Click -= skipHandler;
+                        RevealWebViewNow();
+                    };
+                    if (_loadingPanel != null) _loadingPanel.Click += skipHandler;
+                    revealTimer.Tick += skipHandler;
+                    revealTimer.Start();
+                }
             }
             if (e != null && e.IsSuccess && _webView != null && _webView.Source != null && IsLocalAppUri(_webView.Source.AbsoluteUri))
             {

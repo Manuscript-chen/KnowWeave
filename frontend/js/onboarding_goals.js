@@ -125,21 +125,21 @@ function _renderDemoChrome() {
    sbBtn.dataset.demoRenderKey = renderKey;
    if (isDesktopCollapsed) {
     sbBtn.style.cssText =
-     'margin:6px auto 4px;padding:0;width:38px;height:38px;border-radius:999px;border:1px solid var(--warn);' +
-     'background:color-mix(in srgb, var(--warn) 10%, var(--bg-elev));color:var(--warn);' +
+     'margin:4px auto;padding:0;width:36px;height:36px;border-radius:10px;border:1px solid var(--line);' +
+     'background:color-mix(in srgb, var(--bg-elev) 72%, transparent);color:var(--warn);' +
      'display:flex;align-items:center;justify-content:center;cursor:pointer;' +
-     'font-size:15px;font-weight:700;line-height:1;flex:none;transition:background var(--dur-micro) ease,transform var(--dur-micro) ease;';
+     'font-size:13.5px;font-weight:600;line-height:1;flex:none;transition:background var(--dur-micro) ease,transform var(--dur-micro) ease;';
     sbBtn.setAttribute('data-tip', tx('离线演示模式 · 配置云端模型', 'Offline Demo Mode · Setup Model', 'オフラインデモ · モデル設定'));
     sbBtn.innerHTML = '<span aria-hidden="true">◇</span>';
    } else {
     sbBtn.style.cssText =
-     'margin:6px 10px 4px;padding:7px 10px;border-radius:10px;border:1px solid var(--warn);' +
-     'background:color-mix(in srgb, var(--warn) 10%, var(--bg-elev));color:var(--ink);' +
+     'margin:4px 10px 2px;padding:5px 9px;border-radius:8px;border:1px solid color-mix(in srgb, var(--line-2) 68%, transparent);' +
+     'background:color-mix(in srgb, var(--bg-elev) 58%, transparent);color:var(--ink-2);' +
      'display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:pointer;' +
-     'font-size:12px;line-height:1.35;text-align:left;flex:none;width:calc(100% - 20px);';
-    sbBtn.innerHTML = `<span style="display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden">
+     'font-size:11.5px;line-height:1.35;text-align:left;flex:none;width:calc(100% - 20px);';
+    sbBtn.innerHTML = `<span style="display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden">
      <span style="color:var(--warn);font-weight:700;flex:none">◇</span>
-     <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600">${esc(tx('离线演示模式', 'Offline Demo Mode', 'オフラインデモ'))}</span>
+     <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500">${esc(tx('离线演示', 'Demo Mode', 'オフラインデモ'))}</span>
     </span>
     <span style="color:var(--accent);font-size:11px;white-space:nowrap;flex:none">${esc(tx('配模型 →', 'Setup →', '設定 →'))}</span>`;
    }
@@ -552,12 +552,12 @@ function buildDeterministicLocalPlan({
   concepts = subjectPool.slice(0, 4).map((subj, idx) => ({
    name: idx === 0 ? `${subj} · 核心概念与框架` : idx === 1 ? `${subj} · 关键原理推导` : idx === 2 ? `${subj} · 典型例题实战` : `${subj} · 综合巩固复盘`,
    subject: subj,
-   summary: `围绕${stage || ''}${grade || ''}阶段「${subj}」建立清晰脉络并完成针对性练习。`,
+   summary: `围绕${stage || ''}${grade || ''}阶段“${subj}”建立清晰脉络并完成针对性练习。`,
   }));
  } else {
   const stem = major || cleanTitle.replace(/核心学习计划|学习计划|Core Study Plan/gi, '').trim() || primarySubj;
   concepts = [
-   { name: `${stem} · 核心概念与直觉`, subject: primarySubj, summary: `梳理「${stem}」的基础定义、适用前提与直观模型。` },
+   { name: `${stem} · 核心概念与直觉`, subject: primarySubj, summary: `梳理“${stem}”的基础定义、适用前提与直观模型。` },
    { name: `${stem} · 关键机制与推导`, subject: primarySubj, summary: `拆解核心公式或运行机制的因果链条与关键假设。` },
    { name: `${stem} · 典型题型拆解`, subject: primarySubj, summary: `结合代表性例题完成分步演练，形成稳定解题动作。` },
    { name: `${stem} · 易错边界与复盘`, subject: primarySubj, summary: `排查高频混淆点与边界反例，沉淀成长期复习卡。` },
@@ -573,7 +573,7 @@ function buildDeterministicLocalPlan({
    title: c.name,
    concept_name: c.name,
    subject: c.subject,
-   detail: c.summary || `按今日节奏推进「${c.name}」`,
+   detail: c.summary || `按今日节奏推进“${c.name}”`,
    minutes: mins,
    done: false,
   };
@@ -805,8 +805,12 @@ export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals
  }
  if (!selectedSubjects.size && initSt.majors[0]) selectedSubjects.add(initSt.majors[0]);
 
- let activeTab = initialTab === 'profile' ? 'profile' : 'goals';
+ const isPreviewOnboarding = typeof location !== 'undefined' && new URLSearchParams(location.search || '').get('kw_preview_onboarding') === '1';
+ const isFirstOnboarding = (initialTab === 'profile' && savedProfile.onboarded === false) || isPreviewOnboarding;
+ let activeTab = isFirstOnboarding || initialTab === 'profile' ? 'profile' : 'goals';
  let actionCommitted = false;
+ let customSubjExpanded = !isFirstOnboarding;
+ let obStep = 1;
  const activeGoalsCnt = (goals || []).filter((g) => g && g.active !== false).length;
  const savedEduTag = [savedProfile.grade || learnerProf.grade, savedProfile.major || learnerProf.major].filter(Boolean).join(' · ');
  const initialNickVal = (() => {
@@ -815,11 +819,73 @@ export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals
  })();
 
  openModal({
-  title: tx('目标与学习计划', 'Goals & Study Plan', '目標と学習計画'),
-  width: 580,
+  title: isFirstOnboarding
+   ? tx('欢迎使用知络', 'Welcome to KnowWeave', 'KnowWeave へようこそ')
+   : tx('目标与学习计划', 'Goals & Study Plan', '目標と学習計画'),
+  width: isFirstOnboarding ? 420 : 560,
+  hideHeader: isFirstOnboarding,
+  ariaLabel: isFirstOnboarding ? tx('欢迎使用知络', 'Welcome to KnowWeave', 'KnowWeave へようこそ') : '',
   backdropClass: 'is-mob-dialog-backdrop',
-  boxClass: 'is-mob-dialog',
-  bodyHTML: `
+  boxClass: isFirstOnboarding ? 'is-mob-dialog is-ob-minimal' : 'is-mob-dialog',
+  bodyHTML: isFirstOnboarding
+   ? `
+   <div class="kw-ob2-shell" id="goalPaneProfile">
+    <div class="kw-ob2-top">
+     <div class="kw-ob2-dots" aria-hidden="true">
+      <span class="kw-ob2-dot is-on" data-ob-dot="1"></span>
+      <span class="kw-ob2-dot" data-ob-dot="2"></span>
+      <span class="kw-ob2-step-num kw-num" id="obStepNumLbl">1 / 2</span>
+     </div>
+     <button type="button" class="kw-ob2-skip" id="btnObSkip">${esc(tx('跳过', 'Skip', 'スキップ'))}</button>
+    </div>
+
+    <div class="kw-ob2-pane" id="obStepPane1">
+     <h2 class="kw-ob2-title">${esc(tx('选择当前学习阶段', 'Choose your learning stage', '現在の学習段階を選択'))}</h2>
+     <p class="kw-ob2-sub">${esc(tx('按阶段匹配推导深度与示例难度，随时可在设置修改', 'Tailors derivation depth and examples — change anytime', '段階に合わせて解説の深さを調整します（後から変更可）'))}</p>
+     <div class="kw-ob2-stage-grid" id="obStageBox"></div>
+     <div class="kw-ob2-grade-seg" id="obGradeBox" role="radiogroup" aria-label="${esc(tx('年级或进度', 'Grade or level', '学年・レベル'))}"></div>
+     <div class="kw-ob2-foot">
+      <button type="button" class="btn primary kw-ob2-next" id="btnObNextStep">${esc(tx('下一步 →', 'Continue →', '次へ →'))}</button>
+     </div>
+    </div>
+
+    <div class="kw-ob2-pane hidden" id="obStepPane2">
+     <h2 class="kw-ob2-title">${esc(tx('最近主攻什么方向？', 'What are you focusing on?', '現在注力している分野は？'))}</h2>
+     <p class="kw-ob2-sub">${esc(tx('点选常用方向，或直接输入任意自定义学科按回车添加', 'Pick suggestions or type any custom subject and press Enter', '候補から選ぶか、自由に入力してEnterで追加できます'))}</p>
+
+     <div class="kw-ob2-tagbox" id="obTagComposerBox">
+      <div class="kw-ob2-tags" id="obSelectedSubjectsBar"></div>
+      <div class="kw-ob2-inp-row" id="obCustomSubjRow">
+       <input class="kw-ob2-inp" id="obCustomSubjectInp" placeholder="${esc(tx('输入自定义学科，回车添加…', 'Type custom subject & press Enter…', 'カスタム科目を入力してEnter…'))}" autocomplete="off">
+       <button type="button" class="kw-ob2-add-btn" id="btnObAddSubject">${esc(tx('+ 添加', '+ Add', '+ 追加'))}</button>
+      </div>
+     </div>
+
+     <div class="kw-ob2-chips" id="obSubjectBox"></div>
+
+     <div class="kw-ob2-pace-row">
+      <span class="kw-ob2-pace-lbl">${esc(tx('每日目标', 'Daily goal', '1日の目標'))}</span>
+      <div class="seg kw-ob2-min-seg" id="obMinSeg">
+       ${[30, 60, 90, 120]
+        .map((m) => `<button type="button" data-min="${m}" class="${m === pickedMin ? 'on' : ''}">${m}${esc(tx('分', 'm', '分'))}</button>`)
+        .join('')}
+      </div>
+     </div>
+     <input type="hidden" id="obCustomMinutes" value="${pickedMin}">
+     <input type="hidden" id="obName" value="${esc(initialNickVal)}">
+     <div class="field-err hidden" id="obMinErr"></div>
+     <div class="tiny" id="obStatusMsg" style="color:var(--accent)"></div>
+
+     <div class="kw-ob2-foot is-split">
+      <button type="button" class="btn ghost" id="btnObPrevStep">${esc(tx('← 上一步', '← Back', '← 戻る'))}</button>
+      <button type="button" class="btn primary" id="btnObAiStart">${esc(tx('开始使用 →', 'Get Started →', 'はじめる →'))}</button>
+     </div>
+     <button type="button" class="hidden" id="btnObDemo" tabindex="-1" aria-hidden="true"></button>
+     <button type="button" class="hidden" id="btnObBlank" tabindex="-1" aria-hidden="true"></button>
+    </div>
+   </div>
+  `
+   : `
    <div style="display:grid;gap:14px">
     <div class="kw-goal-modal-tabs">
      <div class="seg" id="goalUnifiedSeg" role="tablist" aria-label="${esc(tx('目标与学段切换', 'Goals and study stage tabs', '目標と学習段階の切替'))}">
@@ -873,26 +939,26 @@ export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals
 
     <section id="goalPaneProfile" class="kw-goal-pane is-profile ${activeTab === 'profile' ? '' : 'hidden'}">
      <div>
-      <div class="tiny" style="margin-bottom:6px;color:var(--ink-2)">${esc(tx('学习阶段', 'Stage', '学習段階'))}</div>
+      <div class="tiny" style="margin-bottom:6px;color:var(--ink-2)">${esc(tx('学段', 'Stage', '学習段階'))}</div>
       <div style="display:flex;flex-wrap:wrap;gap:6px" id="obStageBox"></div>
      </div>
 
      <div>
-      <div class="tiny" style="margin-bottom:6px;color:var(--ink-2)">${esc(tx('年级 / 进度', 'Grade / Level', '学年・レベル'))}</div>
+      <div class="tiny" style="margin-bottom:6px;color:var(--ink-2)">${esc(tx('年级 / 进度', 'Level', '学年・レベル'))}</div>
       <div style="display:flex;flex-wrap:wrap;gap:6px" id="obGradeBox"></div>
      </div>
 
      <div>
       <div class="row-between" style="margin-bottom:6px;gap:8px">
-       <div class="tiny" style="color:var(--ink-2)">${esc(tx('在学学科（可多选，支持同时添加多个）', 'Subjects (multi-select & custom)', '学習科目（複数選択・自由追加可）'))}</div>
+       <div class="tiny" style="color:var(--ink-2)">${esc(tx('在学学科（可多选）', 'Subjects (multi-select)', '学習科目（複数選択可）'))}</div>
        <span class="tiny kw-num" id="obSelectedCountLbl" style="color:var(--accent)"></span>
       </div>
       <div class="kw-ob-sel-bar" id="obSelectedSubjectsBar"></div>
-      <div style="display:flex;gap:6px;margin:8px 0">
-       <input class="input" id="obCustomSubjectInp" style="flex:1;min-width:0" placeholder="${esc(tx('输入学科按回车添加，支持逗号一次输多个（如：高等数学, 模拟电子）', 'Type subjects separated by commas, press Enter to add', '科目を入力してEnterで追加（カンマ区切りで複数可）'))}" autocomplete="off">
-       <button type="button" class="btn sm" id="btnObAddSubject">${esc(tx('+ 添加', '+ Add', '+ 追加'))}</button>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px" id="obSubjectBox"></div>
+      <div id="obCustomSubjRow" class="kw-u-flex" style="gap:6px;margin-top:8px;align-items:center">
+       <input class="input" id="obCustomSubjectInp" style="flex:1;min-width:0;height:32px;min-height:32px" placeholder="${esc(tx('自定义学科，回车添加（可逗号分隔）', 'Custom subjects, press Enter to add', 'カスタム科目を入力してEnter'))}" autocomplete="off">
+       <button type="button" class="btn sm" id="btnObAddSubject" style="height:32px;min-height:32px">${esc(tx('+ 添加', '+ Add', '+ 追加'))}</button>
       </div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px" id="obSubjectBox"></div>
      </div>
 
      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));gap:12px;align-items:start">
@@ -922,7 +988,9 @@ export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals
     </section>
    </div>
   `,
-  footHTML: `
+  footHTML: isFirstOnboarding
+   ? ''
+   : `
    <div id="goalFootGoals" class="kw-ob-foot-wrap ${activeTab === 'goals' ? '' : 'hidden'}">
     <div class="kw-ob-foot-primary" style="width:100%;justify-content:flex-end">
      <button type="button" class="btn ghost" id="btnManualCreateGoal">${esc(tx('仅保存目标', 'Save Goal Only', '目標のみ保存'))}</button>
@@ -997,20 +1065,37 @@ export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals
     renderSelectors();
    };
 
+   const setObStep = (stepNum) => {
+    obStep = stepNum === 2 ? 2 : 1;
+    mRoot.querySelector('#obStepPane1')?.classList.toggle('hidden', obStep !== 1);
+    mRoot.querySelector('#obStepPane2')?.classList.toggle('hidden', obStep !== 2);
+    const numLbl = mRoot.querySelector('#obStepNumLbl');
+    if (numLbl) numLbl.textContent = `${obStep} / 2`;
+    mRoot.querySelectorAll('[data-ob-dot]').forEach((d) => {
+     d.classList.toggle('is-on', Number(d.dataset.obDot) <= obStep);
+    });
+    if (obStep === 2) {
+     requestAnimationFrame(() => mRoot.querySelector('#obMinSeg')?._kwSyncGlide?.(false));
+    }
+   };
+   mRoot.querySelector('#btnObNextStep')?.addEventListener('click', () => setObStep(2));
+   mRoot.querySelector('#btnObPrevStep')?.addEventListener('click', () => setObStep(1));
+
    const renderSelectors = () => {
     const stObj = getStageObj();
     if (!stObj.grades.includes(pickedGrade)) pickedGrade = stObj.grades[0];
 
     stageBox.innerHTML = EDUCATION_TAXONOMY.map((s) => {
      const sv = getLocalizedStageView(s, uiLang);
-     return `<button type="button" class="btn sm kw-ob-chip ${s.id === pickedStage ? 'on' : ''}" data-pick-stage="${esc(s.id)}">${esc(sv.label)}</button>`;
+     const cls = isFirstOnboarding ? `kw-ob2-stage-tile ${s.id === pickedStage ? 'on' : ''}` : `btn sm kw-ob-chip ${s.id === pickedStage ? 'on' : ''}`;
+     return `<button type="button" class="${cls}" data-pick-stage="${esc(s.id)}">${esc(sv.label)}</button>`;
     }).join('');
 
     gradeBox.innerHTML = stObj.grades
-     .map(
-      (g) =>
-       `<button type="button" class="btn sm kw-ob-chip ${g === pickedGrade ? 'on' : ''}" data-pick-grade="${esc(g)}">${esc(g)}</button>`
-     )
+     .map((g) => {
+      const cls = isFirstOnboarding ? `kw-ob2-grade-btn ${g === pickedGrade ? 'on' : ''}` : `btn sm kw-ob-chip ${g === pickedGrade ? 'on' : ''}`;
+      return `<button type="button" class="${cls}" data-pick-grade="${esc(g)}">${esc(g)}</button>`;
+     })
      .join('');
 
     const selList = Array.from(selectedSubjects);
@@ -1019,6 +1104,7 @@ export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals
       ? tx(`已选 ${selList.length} 科`, `${selList.length} selected`, `${selList.length}科目選択`)
       : '';
     }
+    const stageMajors = stObj.majors || [];
     if (selectedBar) {
      selectedBar.classList.toggle('hidden', !selList.length);
      selectedBar.innerHTML = selList
@@ -1034,13 +1120,25 @@ export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals
      });
     }
 
-    const presetPool = Array.from(new Set([...(stObj.majors || []), ...localizedTracks]));
-    subjectBox.innerHTML = presetPool
-     .map(
-      (mj) =>
-       `<button type="button" class="btn sm kw-ob-chip ${selectedSubjects.has(mj) ? 'on' : ''}" data-toggle-subj="${esc(mj)}">${esc(mj)}</button>`
-     )
-     .join('');
+    const rawPool = customSubjExpanded
+     ? Array.from(new Set([...stageMajors, ...localizedTracks]))
+     : stageMajors.slice(0, 6);
+    const basePool = isFirstOnboarding ? rawPool.filter((mj) => !selectedSubjects.has(mj)) : rawPool;
+    const chipCls = isFirstOnboarding ? 'kw-ob2-sug-pill' : 'btn sm kw-ob-chip';
+    subjectBox.innerHTML =
+     basePool
+      .map(
+       (mj) =>
+        `<button type="button" class="${chipCls} ${selectedSubjects.has(mj) ? 'on' : ''}" data-toggle-subj="${esc(mj)}">${esc(mj)}</button>`
+      )
+      .join('') +
+     (!customSubjExpanded
+      ? `<button type="button" class="${chipCls} is-more" id="btnObExpandSubjects">${esc(tx('+ 更多', '+ More', '+ その他'))}</button>`
+      : '');
+    subjectBox.querySelector('#btnObExpandSubjects')?.addEventListener('click', () => {
+     customSubjExpanded = true;
+     renderSelectors();
+    });
 
     stageBox.querySelectorAll('[data-pick-stage]').forEach((b) => {
      b.onclick = () => {
@@ -1287,7 +1385,7 @@ export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals
      await onChanged?.();
     } catch (err) {
      btn.disabled = false;
-     btn.textContent = tx('保存并生成计划', 'Save & Build Plan', '保存して計画作成');
+     btn.textContent = tx(isFirstOnboarding ? '开始使用 →' : '保存并生成计划', isFirstOnboarding ? 'Get Started →' : 'Save & Build Plan', isFirstOnboarding ? 'はじめる →' : '保存して計画作成');
      if (statusEl) {
       statusEl.textContent = tx(
        `生成提示：${err.message || '可先点击保存直接进入'}`,
@@ -1330,6 +1428,7 @@ export async function openGoalPlannerModal(app, onChanged, { initialTab = 'goals
 
    /* ---------- Tab 1: 制定目标与计划管理 ---------- */
    const listBox = mRoot.querySelector('#goalListBox');
+   if (!listBox) return;
 
    const renderGoals = () => {
     const activeCnt = (goals || []).filter((g) => g && g.active !== false).length;

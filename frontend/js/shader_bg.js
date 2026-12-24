@@ -5,7 +5,7 @@ void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
 
 const MOTIF_MAP = { inversion_grid: 0, golden_spiral: 1, lissajous: 2, polar: 3, none: -1 };
 const MOTIF_MAX_MOTION = { none: 0, inversion_grid: 3, golden_spiral: 3, lissajous: 3, polar: 2 };
-const MOTIF_MOBILE_FOLLOW = { inversion_grid: true };
+const MOTIF_MOBILE_FOLLOW = { inversion_grid: true, golden_spiral: true, lissajous: true };
 
 function hexRgb(hex) {
  const s = (hex || '#16161a').replace('#', '').trim();
@@ -69,7 +69,7 @@ export class MathematicalShaderCanvas {
   }
   let fragSrc;
   try {
-   fragSrc = await fetch(new URL('../shaders/mathematical_field.frag?v=84', import.meta.url)).then(r => r.text());
+   fragSrc = await fetch(new URL('../shaders/mathematical_field.frag?v=86', import.meta.url)).then(r => r.text());
   } catch {
    return false;
   }
@@ -100,9 +100,20 @@ export class MathematicalShaderCanvas {
 
   if (!this._eventsBound) {
    this._eventsBound = true;
-   addEventListener('resize', () => this.resize());
+   const scheduleResize = () => {
+    clearTimeout(this._resizeDeferTimer);
+    const sh = document.getElementById('shell');
+    const isSbMoving = Boolean(sh && (sh.classList.contains('is-sb-collapsing') || sh.classList.contains('is-sb-expanding')));
+    // 桌面侧栏伸缩期间严禁逐帧重建 WebGL 帧缓冲，待 320ms 动画落地后一次性重算尺寸，保证 60fps 丝滑无卡顿
+    const delayMs = isSbMoving ? 320 : 90;
+    this._resizeDeferTimer = setTimeout(() => {
+     this._resizeDeferTimer = 0;
+     this.resize();
+    }, delayMs);
+   };
+   addEventListener('resize', scheduleResize);
    if (typeof ResizeObserver === 'function' && this.canvas?.parentElement) {
-    this._ro = new ResizeObserver(() => this.resize());
+    this._ro = new ResizeObserver(scheduleResize);
     this._ro.observe(this.canvas.parentElement);
    }
    const trackPoint = (clientX, clientY, boost = 0) => {
@@ -168,11 +179,15 @@ export class MathematicalShaderCanvas {
    document.addEventListener('visibilitychange', () => this._syncLoop());
    this._rmMq = window.matchMedia?.('(prefers-reduced-motion: reduce)') || null;
    this._rmMq?.addEventListener?.('change', () => this._syncLoop());
-   // 监听专注模式与安全修复模式切换，立即隐藏并暂停背景着色器
+   // 监听专注模式、安全修复模式、窗口失焦及知识网激活态，立即隐藏或休眠背景着色器避免双画布争抢 GPU
    this._focusMo = new MutationObserver(() => this._syncLoop());
-   this._focusMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-focus', 'data-safe-mode'] });
+   this._focusMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-focus', 'data-safe-mode', 'data-bg-motion', 'class'] });
    if (document.body) {
     this._focusMo.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-focus'] });
+   }
+   const graphEl = document.getElementById('view-graph');
+   if (graphEl) {
+    this._focusMo.observe(graphEl, { attributes: true, attributeFilter: ['class'] });
    }
   }
   this.resize();
@@ -324,6 +339,7 @@ export class MathematicalShaderCanvas {
   }
   const isMob = innerWidth <= 860;
   const graphActive = document.getElementById('view-graph')?.classList.contains('active');
+  const winInactive = !isMob && document.documentElement.classList.contains('is-window-inactive');
   if (graphActive) {
    return;
   }
@@ -333,15 +349,17 @@ export class MathematicalShaderCanvas {
   // 1 轻柔：慢速低功耗微动（桌面 45ms，手机 72ms）；
   // 2 标准流动：桌面正常流动 (1.05×)；
   // 3 跟随交互：桌面跟随鼠标；手机仅「圆反演网格」支持触控跟随（松手回弹后自动休眠省电）
-  const shouldAnimate = effMotion > 0;
+  const shouldAnimate = effMotion > 0 && !winInactive;
   if (shouldAnimate) {
    const timeScale = isMob ? (effMotion >= 3 ? 0.65 : 0.38) : effMotion >= 3 ? 1.35 : effMotion === 2 ? 1.05 : 0.48;
    let lastDrawAt = 0;
    const tick = (now) => {
     const effNow = this._effectiveMotion();
-    if (effNow <= 0 || document.hidden || this._isFocusMode()) {
+    const graphNow = document.getElementById('view-graph')?.classList.contains('active');
+    const inactiveNow = !isMob && document.documentElement.classList.contains('is-window-inactive');
+    if (effNow <= 0 || document.hidden || this._isFocusMode() || graphNow || inactiveNow) {
      this.raf = 0;
-     this.renderOnce();
+     if (!graphNow) this.renderOnce();
      return;
     }
     const dist = Math.hypot(this.targetPointer[0] - this.pointer[0], this.targetPointer[1] - this.pointer[1]);

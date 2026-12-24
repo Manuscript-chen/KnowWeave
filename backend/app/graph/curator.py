@@ -344,6 +344,29 @@ def find_prereq_cycles() -> list[list[str]]:
     return cycles
 
 
+_SERIES_INDEX_RE = re.compile(
+    r"(?:(?:ch|chapter|vol|part|lec|lecture|section|sec|unit|第)\.?\s*\d+|\b(?:i|ii|iii|iv|v|vi|vii|viii|ix|x)\b|\d+)",
+    re.I,
+)
+
+
+def _differs_only_in_series_index(name_a: str, name_b: str) -> bool:
+    """区分同系列不同章节/分卷（如 ch1 vs ch8、Vol.1 vs Vol.2、卷一 vs 卷二），严禁误判为重复标签。"""
+    toks_a = [m.group(0).casefold() for m in _SERIES_INDEX_RE.finditer(name_a or "")]
+    toks_b = [m.group(0).casefold() for m in _SERIES_INDEX_RE.finditer(name_b or "")]
+    if toks_a and toks_b and toks_a != toks_b:
+        skel_a = _SERIES_INDEX_RE.sub("#", (name_a or "").casefold())
+        skel_b = _SERIES_INDEX_RE.sub("#", (name_b or "").casefold())
+        if _lexical_sim(skel_a, skel_b) >= 0.72:
+            return True
+    # 同步检查中文卷次/册次差异（上册/中册/下册、卷一/卷二）
+    cn_a = re.findall(r"(?:[上中下]册|卷[一二三四五六七八九十]|第[一二三四五六七八九十]+[章节卷])", name_a or "")
+    cn_b = re.findall(r"(?:[上中下]册|卷[一二三四五六七八九十]|第[一二三四五六七八九十]+[章节卷])", name_b or "")
+    if cn_a and cn_b and cn_a != cn_b:
+        return True
+    return False
+
+
 def find_duplicate_tag_candidates(limit: int = 10, *, concept_ids: set[str] | None = None) -> list[dict[str, Any]]:
     """基于归一化字符与 2-gram 相似度，识别同学科/未分类下的近义重复 Tag 候选对。"""
     concepts = [
@@ -359,6 +382,8 @@ def find_duplicate_tag_candidates(limit: int = 10, *, concept_ids: set[str] | No
             b = concepts[j]
             sb = str(b.get("subject") or "").strip().casefold()
             if sa and sb and sa != sb:
+                continue
+            if _differs_only_in_series_index(a["name"], b["name"]):
                 continue
             sim = _lexical_sim(a["name"], b["name"])
             if sim >= 0.68:

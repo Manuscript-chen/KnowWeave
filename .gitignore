@@ -58,3 +58,7 @@ hook.cache.json
 backend/playground/
 backend/searxng/
 backend/native/webview2/
+
+# === 30 天多角色实战测试运行态与隔离存档（文档、角色卡与脚本可入库，运行态与备份仅留本地） ===
+campaign_30d_lab/runs/
+campaign_30d_lab/sandboxes/

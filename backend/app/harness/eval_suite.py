@@ -209,7 +209,7 @@ async def _check_async_behaviors() -> list[EvalCaseResult]:
     from . import mcp_client, tools
 
     out: list[EvalCaseResult] = []
-    # 15. 配对冷工具解锁（web_search -> web_fetch）
+    # 15. 配对冷工具解锁（web_search -> web_fetch；audit_vault -> curate_vault + manage_vault_folders）
     ctx = tools.ToolContext()
     disc = await tools.execute("discover_extra_tools", {"tool_name": "web_search"}, ctx)
     unlocked = [s.name for s in ctx.extra.get("unlocked_cold_tools", [])]
@@ -217,6 +217,29 @@ async def _check_async_behaviors() -> list[EvalCaseResult]:
     out.append(EvalCaseResult(
         "protocol_web_paired_unlock", "protocol", "解锁 web_search 自动配套解锁 web_fetch",
         pair_ok, f"unlocked={unlocked}",
+    ))
+
+    # 15b. 内置 AI 笔记库体检/整理/目录治理工具与技能契约（只读边界 + 配对解锁）
+    from . import permissions, protocol
+    vctx = tools.ToolContext()
+    vdisc = await tools.execute("discover_extra_tools", {"tool_name": "audit_vault"}, vctx)
+    v_unlocked = [s.name for s in vctx.extra.get("unlocked_cold_tools", [])]
+    v_ro_ok = (
+        tools.is_read_only("audit_vault")
+        and not tools.is_read_only("curate_vault")
+        and not tools.is_read_only("manage_vault_folders")
+        and permissions.is_write_disk_tool("curate_vault", {})
+        and permissions.is_write_disk_tool("manage_vault_folders", {"action": "rename"})
+        and not permissions.is_write_disk_tool("manage_vault_folders", {"action": "list"})
+        and "vault_curator" in protocol.SKILL_DISCOVERY_HINTS
+        and "audit_vault" in v_unlocked
+        and "curate_vault" in v_unlocked
+        and "manage_vault_folders" in v_unlocked
+        and "curate_vault" in vdisc
+    )
+    out.append(EvalCaseResult(
+        "builtin_ai_vault_curator_capability", "harness", "内置 AI 笔记库体检/整理/目录治理工具与只读安全边界",
+        v_ro_ok, f"unlocked={v_unlocked}",
     ))
 
     # 16. 单工具超时护栏

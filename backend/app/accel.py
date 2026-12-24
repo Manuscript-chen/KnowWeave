@@ -197,7 +197,13 @@ def fsrs_retrievability_batch(elapsed_days: np.ndarray, stability: np.ndarray) -
     return out
 
 
-def benchmark(n_vecs: int = 4000, dim: int = 256) -> dict[str, Any]:
+_BENCH_CACHE: dict[tuple[int, int, bool], dict[str, Any]] = {}
+
+
+def benchmark(n_vecs: int = 4000, dim: int = 256, *, force: bool = False) -> dict[str, Any]:
+    cache_key = (int(n_vecs), int(dim), is_native_loaded())
+    if not force and cache_key in _BENCH_CACHE:
+        return dict(_BENCH_CACHE[cache_key])
     rng = np.random.default_rng(42)
     mat = rng.standard_normal((n_vecs, dim)).astype(np.float32)
     qv = rng.standard_normal(dim).astype(np.float32)
@@ -232,7 +238,7 @@ def benchmark(n_vecs: int = 4000, dim: int = 256) -> dict[str, Any]:
         py_count_tokens_ref(sample_doc)
     tok_py_ms = round((time.perf_counter() - tb1) * 1000 / 3, 3)
 
-    return {
+    result = {
         "native_loaded": is_native_loaded(),
         "abi_version": native_abi_version(),
         "utf8_tokenizer_native": bool(_lib is not None and _has_utf8_tok),
@@ -285,3 +291,5 @@ def benchmark(n_vecs: int = 4000, dim: int = 256) -> dict[str, Any]:
             },
         ],
     }
+    _BENCH_CACHE[cache_key] = result
+    return dict(result)

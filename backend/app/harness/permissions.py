@@ -66,7 +66,8 @@ _FILE_TOOLS = {
     "project_write_file", "project_edit_file", "project_patch_file", "project_delete_file",
     "write_practice_file",
     "read_user_file", "create_note", "update_note", "append_note", "write_note_outline",
-    "patch_note", "delete_note", "write_file", "edit_file", "patch_file", "delete_file",
+    "patch_note", "delete_note", "audit_vault", "curate_vault", "manage_vault_folders",
+    "write_file", "edit_file", "patch_file", "delete_file",
 }
 _CMD_TOOLS = {"run_project_check", "project_run_check"}
 
@@ -78,6 +79,7 @@ WRITE_DISK_TOOLS: frozenset[str] = frozenset({
     "patch_note",
     "delete_note",
     "write_note_outline",
+    "curate_vault",
     "write_practice_file",
     "edit_project_file",
     "run_project_check",
@@ -214,6 +216,9 @@ def is_write_disk_tool(tool_name: str | None, args: dict[str, Any] | None = None
     if tn in ("memory", "memory_write", "save_memory"):
         cmd = str((args or {}).get("command") or "").strip().lower()
         return (not cmd) or (cmd in _MEMORY_WRITE_COMMANDS)
+    if tn == "manage_vault_folders":
+        act = str((args or {}).get("action") or "").strip().lower()
+        return (not act) or (act != "list")
     return False
 
 
@@ -258,10 +263,28 @@ def _extract_arg_target(tool_name: str, args: dict[str, Any] | None) -> str:
 def _extract_all_path_candidates(tool_name: str, args: dict[str, Any] | None) -> list[str]:
     a = args or {}
     out: list[str] = []
-    for key in ("path", "target_path", "file_path", "subdir", "dir", "directory", "from_path", "to_path"):
+    for key in (
+        "path", "target_path", "file_path", "subdir", "dir", "directory",
+        "from_path", "to_path", "scope_folder", "folder", "new_folder",
+    ):
         val = str(a.get(key) or "").strip()
         if val:
             out.append(val)
+    note_paths = a.get("note_paths")
+    if isinstance(note_paths, list):
+        for p in note_paths:
+            ps = str(p or "").strip()
+            if ps:
+                out.append(ps)
+    ops_list = a.get("ops")
+    if isinstance(ops_list, list):
+        for op in ops_list:
+            if not isinstance(op, dict):
+                continue
+            for key in ("path", "src", "dst_path", "folder", "src_folder", "target_folder", "wrapper_folder", "drop_path", "keep_path"):
+                val = str(op.get(key) or "").strip()
+                if val:
+                    out.append(val)
     return out
 
 

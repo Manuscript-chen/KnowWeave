@@ -81,107 +81,99 @@ void main() {
         float nearNodes = nodes * gauss * (0.95 + 0.45 * u_pulse);
         accentAlpha = clamp((ring1 * 0.42 + ring2 * 0.20 + nearNodes * 0.72) * max(u_follow, 0.18), 0.0, 0.95);
     } else if (u_motif == 1) {
-        // 1. 黄金对数螺线：极点锚定黄金分割点，3 条解析抗锯齿主旋臂 + 等比参照环 + 正交微弧
-        vec2 goldenPoint = vec2(u_res.x * 0.618, u_res.y * 0.5);
-        vec2 fVec = u_focus - goldenPoint;
-        float fDist = length(fVec);
-        vec2 fDir = fVec / (fDist + minDim * 0.08);
-        float fDistNorm = fDist / minDim;
+        // 1. 星芒点阵（对标 Figma / Vercel Geist / Aceternity 点阵聚光画布）：精密微点矩阵 + 4x4 游标十字准星 + 清晰极光呼吸波 + 漫游/光标聚光位移
+        float dotPitch = clamp(floor(minDim * 0.036 + 0.5), 26.0, 34.0);
+        // 标准流动 (u_follow=0.26) 自动唤醒 0.44 漫游聚光场，跟随交互 (u_follow=1.0) 满幅响应光标
+        float followGate = clamp(u_follow * 1.70, 0.0, 1.0);
+        float cursorGate = smoothstep(0.32, 1.0, u_follow);
+        float spotSigma = minDim * 0.22;
+        float gSpot = exp(-(rFocus * rFocus) / (2.0 * spotSigma * spotSigma));
 
-        float spiralSigma = minDim * 0.26;
-        float gSp = exp(-(rFocus * rFocus) / (2.0 * spiralSigma * spiralSigma));
-        float followGate = smoothstep(0.30, 1.0, u_follow);
-        vec2 swirlDir = vec2(-dFocus.y, dFocus.x);
-        vec2 uvSp = uv - swirlDir * (0.14 * (1.0 + 0.30 * u_pulse) * gSp * followGate)
-                       - dFocus * (0.10 * (1.0 + 0.22 * u_pulse) * gSp * followGate);
+        // 聚光磁力柔性排斥场（近域微点外推回弹，标准流动也有轻柔呼吸位移）
+        vec2 dirF = dFocus / (rFocus + 1.0);
+        vec2 disp = dirF * (7.6 * (1.0 + 0.38 * u_pulse) * gSpot * (1.0 - 0.38 * gSpot) * followGate);
+        vec2 pDot = (uv - center) - disp;
 
-        vec2 q = uvSp - goldenPoint;
-        float r = length(q) + 1.0;
-        float poleFade = smoothstep(minDim * 0.028, minDim * 0.11, r);
-        float safeQx = (abs(q.x) < 1e-4 && abs(q.y) < 1e-4) ? 1e-4 : q.x;
-        float th = atan(q.y, safeQx);
-        vec2 eR = q / r;
-        vec2 eT = vec2(-q.y, q.x) / r;
-        vec2 dqdx = dFdx(q);
-        vec2 dqdy = dFdy(q);
+        vec2 cellIdx = floor(pDot / dotPitch + 0.5);
+        vec2 local = pDot - cellIdx * dotPitch;
+        float dCenter = length(local);
 
-        float cursorPhase = (0.68 * fDir.y + 0.46 * fDir.x + 0.80 * fDistNorm) * followGate;
-        float b = 0.3063489; // 2 * ln(phi) / pi
-        float logR = log(r);
+        // 对角双相极光呼吸波：从容舒缓掠过画布，既有呼吸韵律又不抢占正文视觉焦点
+        float phaseWave = 0.5 + 0.5 * sin(cellIdx.x * 0.27 + cellIdx.y * 0.21 - u_time * 0.78)
+                                    * cos(cellIdx.x * 0.13 - cellIdx.y * 0.18 + u_time * 0.48);
+        float gleam = smoothstep(0.36, 0.92, phaseWave);
 
-        // 3 条主黄金等角螺臂（解析屏幕导数严格 1.25px 抗锯齿，零 ±π 接缝、零模糊）
-        float armPhase = (logR / b - (th + u_time * 0.20 + cursorPhase)) * 1.5;
-        vec2 gradArmQ = 1.5 * ((1.0 / b) * eR - eT) / r;
-        float dArmPx = length(vec2(dot(gradArmQ, dqdx), dot(gradArmQ, dqdy)));
-        float dArm = abs(sin(armPhase)) / max(dArmPx, 0.0005);
-        float primaryArms = (1.0 - smoothstep(0.0, 1.30, dArm)) * poleFade;
+        // 每 4x4 主格点绘制精密游标微十字 (+)，其余绘制饱满抗锯齿圆微点
+        vec2 mod4 = abs(mod(cellIdx + vec2(2.0), 4.0) - vec2(2.0));
+        float isCross = step(1.5, mod4.x) * step(1.5, mod4.y);
 
-        // 精细等角正交共轭轨迹
-        float orthoPhase = (logR * b + (th - u_time * 0.07 - cursorPhase * 0.30)) * 1.5;
-        vec2 gradOrthoQ = 1.5 * (b * eR + eT) / r;
-        float dOrthoPx = length(vec2(dot(gradOrthoQ, dqdx), dot(gradOrthoQ, dqdy)));
-        float dOrtho = abs(sin(orthoPhase)) / max(dOrthoPx, 0.0005);
-        float orthoArcs = (1.0 - smoothstep(0.0, 1.10, dOrtho)) * poleFade * 0.32;
+        float dotRadius = 1.24 + 0.54 * gleam + (0.86 + 0.30 * u_pulse) * gSpot * followGate;
+        float circleDot = (1.0 - smoothstep(dotRadius - 0.55, dotRadius + 0.55, dCenter)) * (1.0 - isCross);
 
-        // 黄金比例等比同心环 r_k = r0 * phi^k（精确径向像素距离）
-        float phiScale = (logR - log(minDim * 0.062)) / LN_PHI - u_time * 0.045;
-        float dPhiPx = abs(fract(phiScale) - 0.5) * (r * LN_PHI);
-        float phiRings = (1.0 - smoothstep(0.0, 1.15, dPhiPx)) * poleFade * 0.38;
+        float armLen = 4.6 + 0.65 * gleam + 1.15 * gSpot * followGate;
+        float crossH = (1.0 - smoothstep(0.0, 0.98, abs(local.y))) * (1.0 - smoothstep(armLen - 0.60, armLen + 0.60, abs(local.x)));
+        float crossV = (1.0 - smoothstep(0.0, 0.98, abs(local.x))) * (1.0 - smoothstep(armLen - 0.60, armLen + 0.60, abs(local.y)));
+        float vernierCross = max(crossH, crossV) * isCross;
 
-        lineAlpha = clamp(max(primaryArms * 0.90, max(orthoArcs, phiRings)), 0.0, 0.94);
+        float markShape = max(circleDot * (0.82 + 0.18 * gleam), vernierCross * 0.94);
+        float fieldVeil = gSpot * 0.07 * followGate + gleam * 0.032;
+        lineAlpha = clamp(max(markShape, fieldVeil * 0.40), 0.0, 0.94);
 
-        // 强调色：极点金环 + 沿螺臂推进的微光脉冲 + 光标近域沿臂高光
-        float poleRing = (1.0 - smoothstep(0.0, 1.5, abs(r - minDim * 0.075))) * 0.36;
-        float armPulse = primaryArms * (0.20 + 0.32 * smoothstep(0.45, 0.98, cos(logR * 1.8 - u_time * 0.85)));
-        float armHighlight = primaryArms * gSp * (0.82 + 0.32 * u_pulse) * followGate;
-        accentAlpha = clamp(poleRing + armPulse + armHighlight, 0.0, 0.95);
+        float ripple = (0.5 + 0.5 * cos(rFocus * (20.0 / minDim) - u_time * 2.8)) * gSpot * u_pulse * cursorGate;
+        float spotGlow = markShape * (gSpot * (0.88 + 0.28 * u_pulse) * followGate + gleam * 0.56) + fieldVeil * 0.48;
+        accentAlpha = clamp(spotGlow + ripple * markShape * 0.50, 0.0, 0.94);
     } else if (u_motif == 2) {
-        // 2. 谐振波纹（解析梯度精确抗锯齿，彻底消除 fwidth 拐点模糊块！）
-        float invScale = 1.0 / (minDim * 0.24);
-        vec2 q = (uv - center) * invScale;
-        float followGate = smoothstep(0.30, 1.0, u_follow);
+        // 2. 等距晶格（对标 Stripe / Linear 60° 轴测测地线织络）：正三角细线晶格 + 舒缓彗星流光 + 漫游/光标六角晶胞微辉
+        float triPitch = clamp(minDim * 0.080, 52.0, 72.0);
+        float followGate = clamp(u_follow * 1.65, 0.0, 1.0);
+        float hexSigma = minDim * 0.22;
+        float gHex = exp(-(rFocus * rFocus) / (2.0 * hexSigma * hexSigma));
 
-        float p1 = 2.05 * q.x + 0.52 * q.y + u_time * 0.48;
-        float p2 = 1.65 * q.y - 0.62 * q.x - u_time * 0.36;
-        float bgField = 0.56 * sin(p1) + 0.44 * cos(p2);
-        // 背景波场的解析屏幕像素梯度（绝不依赖 2x2 quad 离散 fwidth）
-        vec2 gradBg = vec2(
-            0.56 * cos(p1) * 2.05 + 0.44 * sin(p2) * 0.62,
-            0.56 * cos(p1) * 0.52 - 0.44 * sin(p2) * 1.65
-        ) * invScale;
+        vec2 p = uv - center;
+        float u1 = p.y / triPitch;
+        float u2 = (0.8660254 * p.x + 0.5 * p.y) / triPitch;
+        float u3 = (-0.8660254 * p.x + 0.5 * p.y) / triPitch;
 
-        // 光标谐振波源（平滑径向干涉行波 + 解析梯度）
-        float waveSigma = minDim * 0.34;
-        float invSig2 = 1.0 / (2.0 * waveSigma * waveSigma);
-        float rSmooth = sqrt(rFocus * rFocus + 25.0);
-        float srcEnv = exp(-(rFocus * rFocus) * invSig2);
-        float kWave = 26.0 / minDim;
-        float wPh = rSmooth * kWave - u_time * 2.8;
-        float srcAmp = (0.88 + 0.38 * u_pulse) * followGate;
-        float srcWave = cos(wPh) * srcEnv * srcAmp;
-        vec2 dirR = dFocus / rSmooth;
-        float dSrcDr = srcAmp * srcEnv * (-sin(wPh) * kWave - cos(wPh) * (rFocus / (waveSigma * waveSigma)));
-        vec2 gradSrc = dirR * dSrcDr;
+        float d1 = abs(fract(u1 + 0.5) - 0.5) * triPitch;
+        float d2 = abs(fract(u2 + 0.5) - 0.5) * triPitch;
+        float d3 = abs(fract(u3 + 0.5) - 0.5) * triPitch;
 
-        float totalField = bgField + srcWave;
-        vec2 totalGrad = gradBg + gradSrc;
-        float gradLen = max(length(totalGrad), 0.0012);
+        float l1 = 1.0 - smoothstep(0.0, 1.08, d1);
+        float l2 = 1.0 - smoothstep(0.0, 1.08, d2);
+        float l3 = 1.0 - smoothstep(0.0, 1.08, d3);
+        float latticeLines = max(l1, max(l2, l3)) * 0.76;
 
-        // 用真实距离 dPx = |sin(k * F)| / (k * |∇F|) 渲染锐利均匀等相波纹，绝不在波峰波谷发糊
-        float kContour = PI * 1.75;
-        float dWavePx = abs(sin(totalField * kContour)) / (kContour * gradLen);
-        float waveLines = (1.0 - smoothstep(0.0, 1.25, dWavePx)) * smoothstep(0.0012, 0.0032, gradLen);
+        // 正三角晶格六向交汇顶点晶珠（随时间轻柔呼吸）
+        float dVertex = sqrt(d1 * d1 + d2 * d2) * 0.80;
+        float idx1 = floor(u1 + 0.5);
+        float idx2 = floor(u2 + 0.5);
+        float idx3 = floor(u3 + 0.5);
+        float vBreath = 0.68 + 0.32 * sin(u_time * 0.95 + idx1 * 0.9 + idx2 * 1.1);
+        float vertices = (1.0 - smoothstep(1.15, 2.55, dVertex)) * 0.88 * vBreath;
 
-        // 主零势节线（更清晰一层骨架）
-        float dNodePx = abs(totalField) / gradLen;
-        float nodeLine = (1.0 - smoothstep(0.0, 1.35, dNodePx)) * smoothstep(0.0012, 0.0030, gradLen);
+        // 沿三组晶轴滑行的流光彗星脉冲（每 3 条轨道激活 1 条，留白呼吸不抢视线）
+        float s1 = p.x / triPitch;
+        float s2 = (-0.5 * p.x + 0.8660254 * p.y) / triPitch;
+        float s3 = (-0.5 * p.x - 0.8660254 * p.y) / triPitch;
 
-        lineAlpha = clamp(max(waveLines * 0.78, nodeLine * 0.92), 0.0, 0.92);
+        float act1 = 1.0 - step(0.5, abs(mod(idx1, 3.0)));
+        float act2 = 1.0 - step(0.5, abs(mod(idx2 + 1.0, 3.0)));
+        float act3 = 1.0 - step(0.5, abs(mod(idx3 + 2.0, 3.0)));
 
-        // 强调色：光标近域清晰扩散涟漪 + 主节线微亮
-        float rippleRing = (1.0 - smoothstep(0.0, 1.45, abs(sin(wPh * 0.5)) / max(kWave * 0.5, 0.001))) * srcEnv * followGate;
-        float focusCore = (1.0 - smoothstep(0.0, 1.6, abs(rFocus - minDim * 0.042))) * 0.42 * followGate;
-        accentAlpha = clamp(nodeLine * 0.24 + rippleRing * (0.62 + 0.28 * u_pulse) + focusCore, 0.0, 0.95);
+        float w1 = 1.0 - smoothstep(0.0, 1.55, d1);
+        float w2 = 1.0 - smoothstep(0.0, 1.55, d2);
+        float w3 = 1.0 - smoothstep(0.0, 1.55, d3);
+        float pulse1 = w1 * act1 * smoothstep(0.60, 0.995, cos(s1 * 0.76 - u_time * 0.68 + idx1 * 1.7));
+        float pulse2 = w2 * act2 * smoothstep(0.64, 0.995, cos(s2 * 0.76 + u_time * 0.58 + idx2 * 2.1));
+        float pulse3 = w3 * act3 * smoothstep(0.68, 0.995, cos(s3 * 0.76 - u_time * 0.50 + idx3 * 1.4));
+        float glidingPulses = max(pulse1, max(pulse2, pulse3)) * 0.84;
+
+        // 晶胞内部微光呼吸与漫游/光标灯笼提亮
+        float cellBreath = (0.5 + 0.5 * sin(idx1 * 0.65 - idx2 * 0.55 + u_time * 0.65)) * gHex * 0.11 * followGate;
+        lineAlpha = clamp(max(max(latticeLines, vertices), cellBreath * 0.45), 0.0, 0.92);
+
+        float lanternGlow = max(latticeLines * 1.15, vertices * 1.12) * gHex * (0.82 + 0.28 * u_pulse) * followGate;
+        accentAlpha = clamp(glidingPulses + lanternGlow + vertices * glidingPulses * 0.52 + cellBreath * 0.75, 0.0, 0.94);
     } else if (u_motif == 3) {
         // 3. 极坐标星环：天文星盘同心轨道 + 反向岁差刻度 + 双轨巡航强调弧与星点
         vec2 qp = uv - center;
@@ -228,13 +220,14 @@ void main() {
         accentAlpha = clamp(orbit1 * (0.16 + 0.56 * arc1) + orbit2 * (0.12 + 0.46 * arc2) + dot1 * 0.85 + dot2 * 0.72, 0.0, 0.95);
     }
 
-    // 清晰而不夺目：阅读中心适度柔化，外围几何与强调色星弧/交点层次分明
+    // 层次温润清晰而不抢占阅读视野：中心正文阅读区自然退让 (edgeWeight 0.68->1.0)，四周渐显呼吸节律，四款纹样亮度体系融为一体
     vec2 norm = (uv / max(u_res, vec2(1.0))) - vec2(0.5);
-    float edgeWeight = mix(0.72, 1.0, smoothstep(0.16, 0.58, length(norm)));
-    float baseOpacity = (u_dark == 1 ? 0.082 : 0.068) * edgeWeight;
-    float accentOpacity = (u_dark == 1 ? 0.148 : 0.122) * edgeWeight;
-    vec3 col = mix(u_ink, u_accent, clamp(accentAlpha * 1.9, 0.0, 1.0));
-    float maxAlpha = mix(0.088, 0.155, clamp(accentAlpha, 0.0, 1.0));
+    bool isBoostedMotif = (u_motif == 1 || u_motif == 2);
+    float edgeWeight = mix(0.68, 1.0, smoothstep(0.12, 0.58, length(norm)));
+    float baseOpacity = (isBoostedMotif ? (u_dark == 1 ? 0.104 : 0.086) : (u_dark == 1 ? 0.094 : 0.078)) * edgeWeight;
+    float accentOpacity = (isBoostedMotif ? (u_dark == 1 ? 0.184 : 0.152) : (u_dark == 1 ? 0.165 : 0.138)) * edgeWeight;
+    vec3 col = mix(u_ink, u_accent, clamp(accentAlpha * 1.75, 0.0, 1.0));
+    float maxAlpha = mix(isBoostedMotif ? 0.106 : 0.098, isBoostedMotif ? 0.192 : 0.175, clamp(accentAlpha, 0.0, 1.0));
     float a = clamp(lineAlpha * baseOpacity + accentAlpha * accentOpacity, 0.0, maxAlpha);
     // 预乘 Alpha 输出，彻底消除 Windows WebGL2 DirectComposition 黑边/闪烁杂色
     fragColor = vec4(col * a, a);

@@ -167,6 +167,19 @@ class KnowWeaveApp {
   }
 
   this.bindGlobalShell();
+  // 防御 Android WebView / 桌面浏览器在浮层入场位移动画或输入法收起期间把外层非滚动框拉出非零 scrollTop 导致整屏莫名上移
+  const lockOuterFramesScrollZero = () => {
+   if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
+   for (const el of [document.documentElement, document.body, document.getElementById('shell'), document.querySelector('.stage')]) {
+    if (el && (el.scrollTop || el.scrollLeft)) {
+     el.scrollTop = 0;
+     el.scrollLeft = 0;
+    }
+   }
+  };
+  document.addEventListener('focusout', () => setTimeout(lockOuterFramesScrollZero, 60), { passive: true });
+  window.visualViewport?.addEventListener?.('resize', lockOuterFramesScrollZero, { passive: true });
+  window.visualViewport?.addEventListener?.('scroll', lockOuterFramesScrollZero, { passive: true });
   applyStaticI18n(document);
   this.bindAndroidBackHandler();
   // 安全模式下先完成后端第三方插件停用同步，再初始化 chat/命令与插件面板，避免竞态加载已停用插件
@@ -220,6 +233,8 @@ class KnowWeaveApp {
   });
   window.addEventListener('kw:notes-changed', () => {
    this._cmdNotesCache = null;
+   cacheSet('/api/notes', null);
+   cacheSet('/api/graph', null);
   });
   if (getPendingSyncConflicts().length > 0) {
    this.chat?.syncConflictBadge?.();
@@ -531,6 +546,7 @@ class KnowWeaveApp {
   root.dataset.animViewMorph = next.anim_view_morph ? '1' : '0';
   root.dataset.animSidebar = next.anim_sidebar_slide ? '1' : '0';
   root.dataset.animExpressive = next.anim_ui_expressive ? '1' : '0';
+  root.dataset.uiMotion = isSafeModeActive() || !next.anim_ui_expressive ? '0' : '1';
   root.dataset.bootStyle = next.boot_style;
   root.dataset.floatingBall = next.floating_ball ? '1' : '0';
   this.spiroWidget?.setFloatingBallPref?.(Boolean(next.floating_ball));
@@ -597,13 +613,14 @@ class KnowWeaveApp {
  _applyMotionDatasets(motif, effBgMotion, isMob) {
   const root = document.documentElement;
   const safe = isSafeModeActive();
+  const uiOff = safe || this.interactionPrefs?.anim_ui_expressive === false;
   const cleanMotif = motif || 'inversion_grid';
   const cleanBg = safe ? 0 : Math.max(0, Math.min(3, Number(effBgMotion) || 0));
   root.dataset.bgMotif = cleanMotif;
   root.dataset.bgMotion = String(cleanBg);
-  root.dataset.uiMotion = safe ? '0' : '1';
+  root.dataset.uiMotion = uiOff ? '0' : '1';
   // 桌面端绝不让纯色背景或关闭背景纹理流动把界面动效 data-motion 归零；移动端保留首启零耗电契约，界面微交互由 data-ui-motion 独立驱动
-  root.dataset.motion = safe ? '0' : (isMob ? String(cleanBg) : '2');
+  root.dataset.motion = safe ? '0' : (isMob ? String(cleanBg) : (uiOff ? '0' : '2'));
  }
 
  _resolveEffectiveMotion(ap = {}, isMob = false) {
@@ -817,9 +834,13 @@ class KnowWeaveApp {
    this.persistAppearancePatch({ ui_skin: valid }, { delayMs: 0 });
   }
 
-  const motion = Number(root.dataset.motion ?? 2);
-  const reduced = motion === 0 || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  const reduced = isReducedMotion();
   if (interactive && skinChanged && document.startViewTransition && !reduced && !isNativeMobileShell()) {
+   const vtToken = (this._themeVtSeq = (this._themeVtSeq || 0) + 1);
+   if (this._activeThemeVt) {
+    try { this._activeThemeVt.skipTransition?.(); } catch {}
+    this._activeThemeVt = null;
+   }
    root.style.setProperty('--vt-x', `${Math.round(clientX)}px`);
    root.style.setProperty('--vt-y', `${Math.round(clientY)}px`);
    root.style.setProperty(
@@ -828,9 +849,15 @@ class KnowWeaveApp {
    );
    root.classList.add('theme-inverting');
    const vt = document.startViewTransition(commit);
+   this._activeThemeVt = vt;
    vt.ready?.catch(() => {});
    vt.updateCallbackDone?.catch(() => {});
-   vt.finished.catch(() => {}).finally(() => root.classList.remove('theme-inverting'));
+   vt.finished.catch(() => {}).finally(() => {
+    if (vtToken === this._themeVtSeq) {
+     this._activeThemeVt = null;
+     root.classList.remove('theme-inverting');
+    }
+   });
   } else {
    commit();
   }
@@ -942,14 +969,14 @@ class KnowWeaveApp {
   if (root.dataset.theme === theme) return;
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   const skinBgMap = {
-   atelier: { light: '#F6F2E9', dark: '#15120F' },
-   classic: { light: '#F9F9F6', dark: '#12141B' },
-   pure: { light: '#FAFAFA', dark: '#0B0C0F' },
+   atelier: { light: '#ECE5D5', dark: '#100E0B' },
+   classic: { light: '#ECECE5', dark: '#0D0F14' },
+   pure: { light: '#EEF0F4', dark: '#08090C' },
   };
   const commit = () => {
    root.dataset.theme = theme;
    const sk = root.dataset.skin || 'atelier';
-   if (metaTheme) metaTheme.content = (skinBgMap[sk] && skinBgMap[sk][theme]) || (theme === 'dark' ? '#15120F' : '#F6F2E9');
+   if (metaTheme) metaTheme.content = (skinBgMap[sk] && skinBgMap[sk][theme]) || (theme === 'dark' ? '#100E0B' : '#ECE5D5');
    const l = document.getElementById('hljsLight');
    const d = document.getElementById('hljsDark');
    const isDark = theme === 'dark';
@@ -962,10 +989,14 @@ class KnowWeaveApp {
    this.shader.syncTheme();
    this.syncHostChrome();
   };
-  const motion = Number(root.dataset.motion ?? 2);
-  const reduced = motion === 0 || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  const reduced = isReducedMotion();
   // Android WebView 内禁用 ViewTransition 避免主题反演瞬闪，改用平滑 CSS 变量过渡；冷启非交互应用不触发 ViewTransition
   if (interactive && document.startViewTransition && !reduced && !isNativeMobileShell()) {
+   const vtToken = (this._themeVtSeq = (this._themeVtSeq || 0) + 1);
+   if (this._activeThemeVt) {
+    try { this._activeThemeVt.skipTransition?.(); } catch {}
+    this._activeThemeVt = null;
+   }
    root.style.setProperty('--vt-x', `${Math.round(clientX)}px`);
    root.style.setProperty('--vt-y', `${Math.round(clientY)}px`);
    root.style.setProperty(
@@ -974,9 +1005,15 @@ class KnowWeaveApp {
    );
    root.classList.add('theme-inverting');
    const vt = document.startViewTransition(commit);
+   this._activeThemeVt = vt;
    vt.ready?.catch(() => {});
    vt.updateCallbackDone?.catch(() => {});
-   vt.finished.catch(() => {}).finally(() => root.classList.remove('theme-inverting'));
+   vt.finished.catch(() => {}).finally(() => {
+    if (vtToken === this._themeVtSeq) {
+     this._activeThemeVt = null;
+     root.classList.remove('theme-inverting');
+    }
+   });
   } else {
    commit();
   }
@@ -1157,6 +1194,7 @@ class KnowWeaveApp {
    sec.classList.toggle('active', sec.id === `view-${back}`);
   });
   this.syncNavShape();
+  this.shader?._syncLoop?.();
   try {
    const reloadAndRenderDaily = () => {
     if (!this.daily?.load) return;
@@ -1230,7 +1268,7 @@ class KnowWeaveApp {
   clearTimeout(this._sbBdCloseTimer);
   if (bd) {
    bd.classList.remove('show', 'open');
-   if (!immediate && wasOpen && (window.innerWidth || 1280) <= 860 && document.documentElement.dataset.uiMotion !== '0') {
+   if (!immediate && wasOpen && (window.innerWidth || 1280) <= 860 && !isReducedMotion()) {
     bd.classList.add('is-closing');
     this._sbBdCloseTimer = setTimeout(() => {
      bd.classList.remove('is-closing');
@@ -1487,18 +1525,36 @@ class KnowWeaveApp {
   if (fast || isMob) {
    cancelMorphTransition();
    commitView();
-   if (isMob && !fast && incomingEl && typeof incomingEl.animate === 'function' && document.documentElement.dataset.uiMotion !== '0') {
+   if (
+    isMob &&
+    !fast &&
+    incomingEl &&
+    typeof incomingEl.animate === 'function' &&
+    !isReducedMotion() &&
+    document.documentElement.dataset.animViewMorph !== '0'
+   ) {
     try { incomingEl._kwMobEnterAnim?.cancel?.(); } catch {}
     const mobAnim = incomingEl.animate(
-     [
-      { opacity: 0.01, transform: 'translate3d(0, 12px, 0) scale(0.99)' },
-      { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
-     ],
-     { duration: scaledMs(220), easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'none' }
+     [{ opacity: 0.01 }, { opacity: 1 }],
+     { duration: scaledMs(170), easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'none' }
     );
     incomingEl._kwMobEnterAnim = mobAnim;
     mobAnim.onfinish = () => { if (incomingEl._kwMobEnterAnim === mobAnim) incomingEl._kwMobEnterAnim = null; };
     mobAnim.oncancel = () => { if (incomingEl._kwMobEnterAnim === mobAnim) incomingEl._kwMobEnterAnim = null; };
+    const mobBody =
+     incomingEl.id !== 'view-graph'
+      ? incomingEl.querySelector(':scope > .scroll-page, :scope > .home-morph-host, :scope > .vault-layout, :scope > .studio-layout')
+      : null;
+    if (mobBody instanceof HTMLElement && typeof mobBody.animate === 'function') {
+     let isFixed = false;
+     try { isFixed = getComputedStyle(mobBody).position === 'fixed'; } catch {}
+     if (!isFixed) {
+      mobBody.animate(
+       [{ transform: 'translate3d(0, 6px, 0)' }, { transform: 'translate3d(0, 0, 0)' }],
+       { duration: scaledMs(170), easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'none' }
+      );
+     }
+    }
    }
    if (afterSwapLoad) await afterSwapLoad;
    return;
@@ -2106,6 +2162,8 @@ class KnowWeaveApp {
    );
   } else if (curView === 'notes') {
    contextActions.push(
+    { group: '当前页面', sym: '↑', label: '导入本地笔记（Markdown / Word / PDF / Canvas / ZIP）', keywords: ['import', 'daoru', 'dr', 'md', 'obsidian', 'docx', 'pdf', 'zip', 'canvas', 'local'], run: () => this.notes.openImportNotesModal?.() },
+    { group: '当前页面', sym: '✦', label: '笔记 AI 体检、自动链接与纠错整理', keywords: ['audit', 'autolink', 'organize', 'tijian', 'zhengli', 'lianjie', 'ai'], run: () => this.notes.openOrganizeModal?.(null, 'audit') },
     { group: '当前页面', sym: '□', label: '在知识网查看当前笔记关联', keys: 'Mod+4', keywords: ['graph', 'zhishiwang', 'zsw'], run: () => this.switchView('graph') },
     { group: '当前页面', sym: '↓', label: '打开资料商城（开放题库与讲义下载）', keywords: ['store', 'ziliao', 'zl', 'shangcheng'], run: () => this.switchView('store', { tab: 'docs' }) }
    );
@@ -2115,14 +2173,15 @@ class KnowWeaveApp {
    );
   }
 
-  // 3) 全局跳转、设置与外观
+  // 3) 全局跳转、设置与外观（移动端不展示电脑键盘快捷键角标）
   const globalActions = [
-   { group: '跳转与常用', sym: '◈', label: '前往今日', keys: 'Mod+1', keywords: ['today', 'daily', 'jinri', 'jr'], run: () => this.switchView('daily') },
-   { group: '跳转与常用', sym: '◇', label: '前往对话', keys: 'Mod+2', keywords: ['chat', 'duihua', 'dh'], run: () => this.switchView('chat') },
-   { group: '跳转与常用', sym: '□', label: '打开笔记', keys: 'Mod+3', keywords: ['notes', 'vault', 'biji', 'bj'], run: () => this.switchView('notes') },
-   { group: '跳转与常用', sym: '○', label: '打开知识网', keys: 'Mod+4', keywords: ['graph', 'zhishiwang', 'zsw', 'tupu'], run: () => this.switchView('graph') },
-   { group: '跳转与常用', sym: '△', label: '打开练习', keys: 'Mod+5', keywords: ['learn', 'practice', 'lianxi', 'lx', 'shuati'], run: () => this.switchView('learn') },
-   { group: '跳转与常用', sym: '▶', label: '打开网课字幕与听记', keys: 'Mod+6', keywords: ['media', 'course', 'wangke', 'wk'], run: () => this.switchView('media') },
+   { group: '跳转与常用', sym: '◈', label: '前往今日', keys: isMob ? '' : 'Mod+1', keywords: ['today', 'daily', 'jinri', 'jr'], run: () => this.switchView('daily') },
+   { group: '跳转与常用', sym: '◇', label: '前往对话', keys: isMob ? '' : 'Mod+2', keywords: ['chat', 'duihua', 'dh'], run: () => this.switchView('chat') },
+   { group: '跳转与常用', sym: '□', label: '打开笔记', keys: isMob ? '' : 'Mod+3', keywords: ['notes', 'vault', 'biji', 'bj'], run: () => this.switchView('notes') },
+   { group: '跳转与常用', sym: '↑', label: '导入本地笔记（Markdown / Word / PDF / ZIP）', keywords: ['import', 'daoru', 'dr', 'note', 'biji', 'md', 'obsidian', 'docx', 'pdf', 'zip'], run: async () => { await this.switchView('notes', null, null, { fast: true }); this.notes.openImportNotesModal?.(); } },
+   { group: '跳转与常用', sym: '○', label: '打开知识网', keys: isMob ? '' : 'Mod+4', keywords: ['graph', 'zhishiwang', 'zsw', 'tupu'], run: () => this.switchView('graph') },
+   { group: '跳转与常用', sym: '△', label: '打开练习', keys: isMob ? '' : 'Mod+5', keywords: ['learn', 'practice', 'lianxi', 'lx', 'shuati'], run: () => this.switchView('learn') },
+   { group: '跳转与常用', sym: '▶', label: '打开网课字幕与听记', keys: isMob ? '' : 'Mod+6', keywords: ['media', 'course', 'wangke', 'wk'], run: () => this.switchView('media') },
    { group: '跳转与常用', sym: '↓', label: '打开资料商城（开放题库与讲义下载）', keywords: ['store', 'pack', 'ziliao', 'zl', 'shangcheng'], run: () => this.switchView('store', { tab: 'all' }) },
    ...(!isMob ? [{ group: '跳转与常用', sym: '?', label: '查看全部快捷键速查表', keys: 'Mod+/', keywords: ['shortcut', 'help', 'kuaijiejian', 'kjj'], run: () => openShortcutsModal() }] : []),
    ...(this.spiroWidget
@@ -2202,6 +2261,21 @@ class KnowWeaveApp {
 
   let paletteBoxEl = null;
   let paletteBodyEl = null;
+  let openBoxAnim = null;
+  let openBodyAnim = null;
+  let closeBoxAnim = null;
+  let closeBodyAnim = null;
+  const cancelCmdAnims = () => {
+   for (const anim of [openBoxAnim, openBodyAnim, closeBoxAnim, closeBodyAnim]) {
+    try {
+     anim?.cancel();
+    } catch {}
+   }
+   openBoxAnim = null;
+   openBodyAnim = null;
+   closeBoxAnim = null;
+   closeBodyAnim = null;
+  };
 
   openModal({
    title: isMob ? '快捷入口' : '快捷命令',
@@ -2234,57 +2308,71 @@ class KnowWeaveApp {
    `,
    onBeforeClose: ({ host, box, reason }) => {
     this._cmdPaletteClose = null;
-    if (!isAnchored || !expressive || reason === 'execute' || !box) {
+    cancelCmdAnims();
+    host?.classList.remove('is-cmd-open');
+    triggerEl?.classList.remove('is-palette-open');
+    if (!isAnchored) {
+     return isReducedMotion() ? overlayExitMs() : scaledMs(155);
+    }
+    if (!expressive || !box) {
      return overlayExitMs();
     }
     host?.classList.add('is-fold-closing');
+    if (reason === 'execute') {
+     const execDur = scaledMs(110);
+     closeBoxAnim = box.animate(
+      [
+       { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+       { opacity: 0, transform: 'translate3d(0, -3px, 0) scale(0.975)' },
+      ],
+      {
+       duration: execDur,
+       easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
+       fill: 'forwards',
+      }
+     );
+     return execDur;
+    }
     const curRect = box.getBoundingClientRect();
     const livePill = triggerEl ? triggerEl.getBoundingClientRect() : null;
-    const toW = livePill && livePill.width >= 80 ? Math.round(livePill.width) : pillW;
-    const toH = livePill && livePill.height >= 20 ? Math.round(livePill.height) : pillH;
     const toDx = livePill ? Math.round((livePill.left + livePill.width / 2) - (curRect.left + curRect.width / 2)) : 0;
     const toDy = livePill ? Math.round(livePill.top - curRect.top) : 0;
-    const closeDur = scaledMs(200);
-    box.style.width = `${Math.round(curRect.width)}px`;
-    box.style.height = `${Math.round(curRect.height)}px`;
-    box.animate(
+    const closeDur = scaledMs(165);
+    closeBoxAnim = box.animate(
      [
       {
-       width: `${Math.round(curRect.width)}px`,
-       height: `${Math.round(curRect.height)}px`,
-       borderRadius: '14px',
-       transform: 'translate3d(0, 0, 0)',
-       boxShadow: 'var(--shadow-pop)',
+       opacity: 1,
+       transform: 'translate3d(0, 0, 0) scale(1)',
       },
       {
-       width: `${toW}px`,
-       height: `${toH}px`,
-       borderRadius: '999px',
-       transform: `translate3d(${toDx}px, ${toDy}px, 0)`,
-       boxShadow: 'var(--shadow-sm)',
+       opacity: 0,
+       transform: `translate3d(${toDx}px, ${toDy - 4}px, 0) scale(0.93)`,
       },
      ],
      {
       duration: closeDur,
-      easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
       fill: 'forwards',
      }
     );
-    paletteBodyEl?.animate(
-     [
-      { opacity: 1, transform: 'translateY(0)' },
-      { opacity: 0, transform: 'translateY(-4px)' },
-     ],
-     {
-      duration: scaledMs(85),
-      easing: 'cubic-bezier(0.2, 0, 0, 1)',
-      fill: 'forwards',
-     }
-    );
+    if (paletteBodyEl) {
+     closeBodyAnim = paletteBodyEl.animate(
+      [
+       { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+       { opacity: 0, transform: 'translate3d(0, -5px, 0)' },
+      ],
+      {
+       duration: scaledMs(95),
+       easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
+       fill: 'forwards',
+      }
+     );
+    }
     return closeDur;
    },
    onClose: () => {
     this._cmdPaletteClose = null;
+    cancelCmdAnims();
     triggerEl?.classList.remove('is-palette-open');
    },
    onMount: (mRoot, close) => {
@@ -2317,7 +2405,12 @@ class KnowWeaveApp {
       const isAct = idx === activeIdx;
       el.classList.toggle('active', isAct);
       el.setAttribute('aria-selected', isAct ? 'true' : 'false');
-      if (isAct && scroll) el.scrollIntoView?.({ block: 'nearest' });
+      if (isAct && scroll && listEl) {
+       const eTop = el.offsetTop;
+       const eBot = eTop + el.offsetHeight;
+       if (eTop < listEl.scrollTop) listEl.scrollTop = eTop;
+       else if (eBot > listEl.scrollTop + listEl.clientHeight) listEl.scrollTop = eBot - listEl.clientHeight;
+      }
      });
      return items;
     };
@@ -2427,7 +2520,7 @@ class KnowWeaveApp {
      inp.value = '';
      ftsNoteActions = [];
      draw('');
-     inp.focus();
+     inp.focus({ preventScroll: true });
     });
     escBtn?.addEventListener('click', () => {
      paletteAlive = false;
@@ -2437,56 +2530,56 @@ class KnowWeaveApp {
 
     draw();
 
-    // 桌面顶栏搜索舱原位丝滑拉伸展开：精确对齐 #kwTopSearchTrigger 中心与尺寸，无跳动、无闪烁地扩宽伸展
+    // 触发纯 GPU 遮罩淡入（CSS transition 自动支持半途打断无缝回退）
+    if (isReducedMotion()) {
+     mRoot.classList.add('is-cmd-open');
+    } else {
+     requestAnimationFrame(() => {
+      if (paletteAlive && !mRoot.classList.contains('is-closing')) {
+       mRoot.classList.add('is-cmd-open');
+      }
+     });
+    }
+
+    // 桌面顶栏搜索舱原位纯 GPU 60fps 舒展展开（仅驱动 transform + opacity，零布局回流/阴影重绘/高度回弹）
     if (isAnchored && expressive && paletteBoxEl && rawRect) {
      const targetRect = paletteBoxEl.getBoundingClientRect();
-     const targetH = Math.max(pillH + 72, Math.round(targetRect.height));
      const dx = Math.round((rawRect.left + rawRect.width / 2) - (targetRect.left + targetRect.width / 2));
      const dy = Math.round(rawRect.top - targetRect.top);
-     const openDur = scaledMs(290);
-     paletteBoxEl.animate(
+     const openDur = scaledMs(220);
+     openBoxAnim = paletteBoxEl.animate(
       [
        {
-        width: `${pillW}px`,
-        height: `${pillH}px`,
-        borderRadius: '999px',
-        transform: `translate3d(${dx}px, ${dy}px, 0)`,
-        boxShadow: 'var(--shadow-sm)',
+        opacity: 0,
+        transform: `translate3d(${dx}px, ${dy - 4}px, 0) scale(0.93)`,
        },
        {
-        width: `${targetW}px`,
-        height: `${targetH}px`,
-        borderRadius: '14px',
-        transform: 'translate3d(0, 0, 0)',
-        boxShadow: 'var(--shadow-pop)',
+        opacity: 1,
+        transform: 'translate3d(0, 0, 0) scale(1)',
        },
       ],
       {
        duration: openDur,
-       easing: 'cubic-bezier(0.22, 1.04, 0.36, 1)',
+       easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
       }
      );
-     if (searchBar) {
-      searchBar.animate(
-       [{ height: `${pillH}px` }, { height: '44px' }],
-       { duration: scaledMs(220), easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+     if (paletteBodyEl) {
+      openBodyAnim = paletteBodyEl.animate(
+       [
+        { opacity: 0, transform: 'translate3d(0, -8px, 0)' },
+        { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+       ],
+       {
+        duration: scaledMs(190),
+        delay: scaledMs(24),
+        easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+        fill: 'backwards',
+       }
       );
      }
-     paletteBodyEl?.animate(
-      [
-       { opacity: 0, transform: 'translateY(-8px)' },
-       { opacity: 1, transform: 'translateY(0)' },
-      ],
-      {
-       duration: scaledMs(210),
-       delay: scaledMs(55),
-       easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
-       fill: 'backwards',
-      }
-     );
     }
 
-    inp.focus();
+    inp.focus({ preventScroll: true });
     inp.oninput = () => {
      const qNow = inp.value;
      ftsNoteActions = [];

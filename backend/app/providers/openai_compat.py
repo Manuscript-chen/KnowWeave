@@ -24,11 +24,11 @@ def _to_wire_tool_name(name: str) -> str:
     return _WIRE_TOOL_INVALID_RE.sub("_", s.replace(":", "__"))[:64]
 
 EFFORT_BUDGET_MAP: dict[str, int] = {
-    "minimal": 1024,
-    "low": 2048,
-    "medium": 6144,
-    "high": 16384,
-    "max": 32768,
+    "minimal": 384,
+    "low": 768,
+    "medium": 2048,
+    "high": 6144,
+    "max": 14000,
 }
 
 
@@ -187,6 +187,14 @@ class OpenAICompatProvider(Provider):
             body["prompt_cache_key"] = f"kw-{req.session_id[:24]}"
         is_qwen_family = "qwen" in m_id or "qwq" in m_id or "qianwenaiapi.com" in base_u or "dashscope" in base_u
         is_glm_family = "glm" in m_id or "bigmodel.cn" in base_u
+        is_gemini_family = "gemini" in m_id
+        is_known_reasoner = bool(
+            is_qwen_family
+            or is_glm_family
+            or is_gemini_family
+            or re.search(r"\b(?:o1|o3|o4|gpt-5)|deepseek-r|reasoner|thinking|kimi-k2|claude-(?:3-7|sonnet-4|opus-4)", m_id)
+        )
+        has_tool_history = any(m.role == "tool" for m in (req.messages or []))
         aux_purposes = (
             "title",
             "compact",
@@ -219,6 +227,9 @@ class OpenAICompatProvider(Provider):
                     body["enable_thinking"] = False
         else:
             eff = (req.reasoning_effort or "").strip().lower()
+            # 工具结果回传后的收口步自动收紧思考上限，防止多步工具调用把思考耗时放大 3 倍
+            if has_tool_history and eff in ("medium", "high"):
+                eff = "low" if eff == "medium" else "medium"
             if eff == "off":
                 if is_glm_family or extra.get("thinking_restricted_true"):
                     body.pop("enable_thinking", None)
@@ -227,6 +238,8 @@ class OpenAICompatProvider(Provider):
                 elif is_qwen_family and not extra.get("no_disable_thinking"):
                     body["enable_thinking"] = False
                     body.pop("thinking_budget", None)
+                elif is_gemini_family and not extra.get("no_reasoning_effort"):
+                    body["reasoning_effort"] = "none"
                 else:
                     body.pop("reasoning_effort", None)
                     if "enable_thinking" in body and not extra.get("no_disable_thinking"):
@@ -236,7 +249,10 @@ class OpenAICompatProvider(Provider):
                     if not extra.get("no_enable_thinking"):
                         body["enable_thinking"] = True
                     if not extra.get("no_thinking_budget"):
-                        body["thinking_budget"] = EFFORT_BUDGET_MAP[eff]
+                        tb_val = EFFORT_BUDGET_MAP[eff]
+                        if has_tool_history:
+                            tb_val = min(tb_val, 768)
+                        body["thinking_budget"] = tb_val
                 elif is_glm_family:
                     body.pop("enable_thinking", None)
                     if not extra.get("no_reasoning_effort"):
@@ -246,8 +262,8 @@ class OpenAICompatProvider(Provider):
                         wire_eff = "high" if eff == "max" else ("low" if eff == "minimal" else eff)
                         body["reasoning_effort"] = wire_eff
             else:
-                # 未手动选择思考深度（默认自动）时，为 Qwen3/QwQ 交互对话设定合理默认思考上限，
-                # 防止云端默认无上限思考消耗 3000-5000 隐藏 token 导致每轮 30-50 秒卡顿。
+                # 未手动选择思考深度（默认自动）时，为思考型模型设定轻快默认上限（约 5-15 秒出正文），
+                # 防止云端默认无上限思考空耗数千 token 导致每轮卡顿 1-3 分钟。
                 if (
                     is_qwen_family
                     and ("qwen" in m_id or "qwq" in m_id)
@@ -256,13 +272,15 @@ class OpenAICompatProvider(Provider):
                 ):
                     if not extra.get("no_enable_thinking"):
                         body["enable_thinking"] = True
-                    has_tool_history = any(m.role == "tool" for m in (req.messages or []))
-                    if has_tool_history:
-                        body["thinking_budget"] = 2048
-                    elif req.purpose in ("tutor", "quiz", "subsession_solver"):
-                        body["thinking_budget"] = 1536
-                    else:
-                        body["thinking_budget"] = 1024
+                    body["thinking_budget"] = 384 if has_tool_history else 768
+                elif (
+                    is_known_reasoner
+                    and body.get("enable_thinking") is not False
+                    and "reasoning_effort" not in body
+                    and "thinking_budget" not in body
+                    and not extra.get("no_reasoning_effort")
+                ):
+                    body["reasoning_effort"] = "low"
 
         if extra.get("thinking_restricted_true") and body.get("enable_thinking") is False:
             body.pop("enable_thinking", None)
@@ -404,18 +422,29 @@ class OpenAICompatProvider(Provider):
                         interactive_chat = (not req.json_mode) and (req.purpose in ("chat", "tutor", "feynman", "quiz", "reading"))
                         for ch in obj.get("choices") or []:
                             delta = ch.get("delta") or {}
-                            rc = delta.get("reasoning_content") or delta.get("reasoning")
+                            rc = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or delta.get("thought")
+                            if not rc and isinstance(delta.get("reasoning_details"), list):
+                                rc = "".join(
+                                    (d if isinstance(d, str) else str(d.get("text") or d.get("summary") or d.get("content") or ""))
+                                    for d in delta.get("reasoning_details")
+                                    if isinstance(d, (str, dict))
+                                )
                             if rc and interactive_chat:
-                                if not in_reasoning:
-                                    in_reasoning = True
-                                    yield {"type": "text", "delta": "<think>"}
-                                yield {"type": "text", "delta": str(rc)}
+                                safe_rc = re.sub(r"</?(?:think|thinking|thought|reasoning)>", "", str(rc), flags=re.I)
+                                if safe_rc:
+                                    if not in_reasoning:
+                                        in_reasoning = True
+                                        yield {"type": "text", "delta": "<think>"}
+                                    yield {"type": "text", "delta": safe_rc}
                             if delta.get("content"):
                                 if in_reasoning:
                                     in_reasoning = False
                                     yield {"type": "text", "delta": "</think>\n\n"}
                                 yielded_chars += len(delta["content"])
                                 yield {"type": "text", "delta": delta["content"]}
+                            if delta.get("tool_calls") and in_reasoning:
+                                in_reasoning = False
+                                yield {"type": "text", "delta": "</think>\n\n"}
                             for tc in delta.get("tool_calls") or []:
                                 slot = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
                                 if tc.get("id"):

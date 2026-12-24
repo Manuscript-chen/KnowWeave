@@ -336,13 +336,24 @@ class _Resolver:
             for a in config.loads(r.get("aliases"), []) or []:
                 self.by_alias.setdefault(str(a).strip().lower(), []).append(p)
 
+    _cache: dict[bool, tuple[Any, "_Resolver"]] = {}
+
     @classmethod
     def load(cls, *, include_private: bool = False) -> "_Resolver":
+        c = db.conn()
+        priv_on = False if include_private else config.is_private_vault_enabled()
+        priv_dirs = () if (include_private or not priv_on) else tuple(private_folders())
+        token = (os.environ.get("KW_DATA"), id(c), c.total_changes, priv_on, priv_dirs, int(time.monotonic() * 2))
+        cached = cls._cache.get(include_private)
+        if cached is not None and cached[0] == token:
+            return cached[1]
         rows = [
             r for r in db.q("SELECT path, aliases FROM notes")
             if not is_isolated_path(r.get("path"), include_private=include_private)
         ]
-        return cls(rows)
+        inst = cls(rows)
+        cls._cache[include_private] = (token, inst)
+        return inst
 
     def resolve(self, target: str | None, from_path: str = "") -> tuple[str | None, str]:
         """返回 ``(路径或 None, 命中方式)``；命中方式 ∈ self / path / name / alias / none。"""
@@ -558,43 +569,45 @@ def scan(full: bool = False) -> dict:
     seen: set[str] = set()
     added = updated = 0
     root = vault_root()
-    for rel, fullp in _walk((NOTE_EXT,)):
-        if not _is_safe_vault_entry(fullp, root):
-            continue
-        seen.add(rel)
-        isolated_index = is_conflict_path(rel) or _is_internal_path(rel) or is_private_path(rel)
-        try:
-            st = fullp.stat()
-            row = existing.get(rel)
-            if row and not full and row["mtime"] == st.st_mtime and row["size"] == st.st_size:
-                if isolated_index:
-                    if rel in fts_paths or rel in emb_paths:
-                        _purge_search_index(rel)
-                    continue
-                if rel in fts_paths:
-                    continue
-            data = fullp.read_bytes()
-            if row and not full and hashlib.sha1(data).hexdigest() == row["hash"]:
-                db.exec("UPDATE notes SET mtime=?, size=? WHERE path=?", (st.st_mtime, st.st_size, rel))
-                if isolated_index:
-                    if rel in fts_paths or rel in emb_paths:
-                        _purge_search_index(rel)
-                    continue
-                if rel in fts_paths:
-                    continue
-            _index_file(rel, data=data)
-        except (OSError, UnicodeError, sqlite3.Error) as e:
-            log.warning("索引笔记失败 %s: %s", rel, e)
-            continue
-        if row:
-            updated += 1
-        else:
-            added += 1
-    removed = [p for p in existing if p not in seen]
-    for p in removed:
-        _remove_index(p)
-    if added or updated or removed:
-        _relink()
+    walked = _walk((NOTE_EXT,))
+    with db.tx():
+        for rel, fullp in walked:
+            if not _is_safe_vault_entry(fullp, root):
+                continue
+            seen.add(rel)
+            isolated_index = is_conflict_path(rel) or _is_internal_path(rel) or is_private_path(rel)
+            try:
+                st = fullp.stat()
+                row = existing.get(rel)
+                if row and not full and row["mtime"] == st.st_mtime and row["size"] == st.st_size:
+                    if isolated_index:
+                        if rel in fts_paths or rel in emb_paths:
+                            _purge_search_index(rel)
+                        continue
+                    if rel in fts_paths:
+                        continue
+                data = fullp.read_bytes()
+                if row and not full and hashlib.sha1(data).hexdigest() == row["hash"]:
+                    db.exec("UPDATE notes SET mtime=?, size=? WHERE path=?", (st.st_mtime, st.st_size, rel))
+                    if isolated_index:
+                        if rel in fts_paths or rel in emb_paths:
+                            _purge_search_index(rel)
+                        continue
+                    if rel in fts_paths:
+                        continue
+                _index_file(rel, data=data)
+            except (OSError, UnicodeError, sqlite3.Error) as e:
+                log.warning("索引笔记失败 %s: %s", rel, e)
+                continue
+            if row:
+                updated += 1
+            else:
+                added += 1
+        removed = [p for p in existing if p not in seen]
+        for p in removed:
+            _remove_index(p)
+        if added or updated or removed:
+            _relink()
     return {"added": added, "updated": updated, "removed": len(removed)}
 
 
@@ -658,12 +671,13 @@ def read_note(path: str) -> dict | None:
 
 
 def write_note(path: str, content: str | None = None, *, frontmatter: dict | None = None,
-               body: str | None = None, origin: str = "user") -> dict:
+               body: str | None = None, origin: str = "user", relink: bool = True) -> dict:
     """写入笔记并立即重建该文件索引，返回 read_note 结果；自动创建目录。
 
     - 提供 ``content``：整篇覆盖写入；
     - 否则用 ``frontmatter`` / ``body`` 组合（未提供的部分沿用现有文件内容）。
     - 索引中的 origin：frontmatter.origin 优先，其次参数 ``origin``。
+    - 批量导入时可传 ``relink=False``，全部写完后再统一执行一次 ``_relink(None)`` 以消除 O(N²) 放大。
     """
     rel = _canonical(_norm_rel(path, NOTE_EXT))
     full = _abs(rel)
@@ -685,7 +699,8 @@ def write_note(path: str, content: str | None = None, *, frontmatter: dict | Non
     _atomic_write(full, raw_bytes)
     _notify_self_write(rel, raw_bytes)
     info = _index_file(rel, origin=origin or "user", data=raw_bytes)
-    _relink(None if (info["new"] or info["aliases_changed"]) else [rel])
+    if relink:
+        _relink(None if (info["new"] or info["aliases_changed"]) else [rel])
     note = read_note(rel)
     assert note is not None
     return note
@@ -906,6 +921,31 @@ def rename_note(old: str, new: str) -> dict:
 
 
 # ================================================================ 列表 / 树
+_LIST_NOTES_CACHE: dict[tuple[str, bool, bool, bool], tuple[tuple[Any, ...], str]] = {}
+
+
+def _vault_db_cache_token() -> tuple[Any, ...] | None:
+    live_conn = db._conn if getattr(db, "_conn_key", None) == os.environ.get("KW_DATA") else None
+    if live_conn is None:
+        return None
+    try:
+        priv = config.get_privacy_prefs()
+        priv_on = bool(priv.get("private_vault_enabled", True))
+        raw_dirs = priv.get("private_folders")
+        priv_dirs = tuple(sorted(str(x) for x in raw_dirs)) if isinstance(raw_dirs, list) else ()
+        return (
+            os.environ.get("KW_DATA") or "",
+            os.environ.get("KW_VAULT") or "",
+            db.q,
+            id(live_conn),
+            live_conn.total_changes,
+            priv_on,
+            priv_dirs,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def list_notes(
     folder: str | None = None,
     *,
@@ -919,6 +959,12 @@ def list_notes(
     显式传入 ``folder="_memories"`` 或 ``folder="_inbox"`` 时保留对应内部目录以兼容 V2 记忆。
     """
     folder_rel = _norm_rel(folder or "", allow_empty=True)
+    cache_key = (folder_rel, bool(include_private), bool(include_internal), bool(include_conflicts))
+    token = _vault_db_cache_token()
+    if token is not None:
+        hit = _LIST_NOTES_CACHE.get(cache_key)
+        if hit is not None and hit[0] == token:
+            return json.loads(hit[1])
     eff_internal = include_internal
     if folder_rel:
         fl = folder_rel.lower()
@@ -943,6 +989,10 @@ def list_notes(
         r["archived"] = bool(fm.get("archived"))
         r["pinned"] = bool(fm.get("pinned")) and not r["archived"]
         filtered.append(r)
+    if token is not None:
+        if len(_LIST_NOTES_CACHE) >= 16:
+            _LIST_NOTES_CACHE.clear()
+        _LIST_NOTES_CACHE[cache_key] = (token, config.dumps(filtered))
     return filtered
 
 
@@ -1541,10 +1591,48 @@ _SUBJECT_RULES: list[tuple[str, str, str]] = [
 ]
 
 
+_UNORGANIZED_FOLDERS: frozenset[str] = frozenset({
+    "", "学习笔记", "通用学习笔记", "未分类", "默认", "杂项", "草稿", "我的笔记", "临时", "inbox", "uncategorized",
+})
+_STRUCTURED_DIR_RE = re.compile(r"^(?:\d{1,3}[\-_.、\s]|第[0-9一二三四五六七八九十]+|附件$|资源|模块|专题)")
+
+
+def _is_structured_folder(cur_folder: str, structured_roots: set[str]) -> bool:
+    """判断笔记是否已位于结构化多级知识库目录（如 01-xxx/02-xxx 或多子目录知识库），避免误拆原有秩序。"""
+    if not cur_folder:
+        return False
+    low = cur_folder.strip().casefold()
+    if low in _UNORGANIZED_FOLDERS:
+        return False
+    segs = [s for s in cur_folder.split("/") if s]
+    if len(segs) >= 2:
+        return True
+    if segs[0] in structured_roots:
+        return True
+    if any(_STRUCTURED_DIR_RE.match(s) for s in segs):
+        return True
+    return False
+
+
 def suggest_organization(only_root: bool = False) -> list[dict]:
-    """扫描笔记并按内容主题、标签与现有文件夹结构生成整理收纳建议。"""
+    """扫描笔记并按内容主题、标签与现有文件夹结构生成整理收纳建议（自动保护已结构化的多级 Obsidian 目录）。"""
     notes = list_notes()
     existing_folders = list_folders()
+    # 统计拥有子目录的一级根目录，视为已建立体系的结构化知识库（如 可视化知识库/、建模知识库/）
+    structured_roots: set[str] = {
+        ef.split("/", 1)[0] for ef in existing_folders if "/" in ef
+    }
+    fm_by_path: dict[str, dict] = {}
+    for r in db.q("SELECT path, frontmatter FROM notes"):
+        rp = str(r.get("path") or "")
+        if rp:
+            parsed_fm = config.loads(r.get("frontmatter"), {})
+            fm_by_path[rp] = parsed_fm if isinstance(parsed_fm, dict) else {}
+    body_by_path: dict[str, str] = {
+        str(r["path"]): str(r.get("sample") or "")
+        for r in db.q("SELECT path, substr(body, 1, 1200) AS sample FROM notes_fts")
+        if r.get("path")
+    }
     suggestions: list[dict] = []
     for n in notes:
         rel = n["path"]
@@ -1552,9 +1640,25 @@ def suggest_organization(only_root: bool = False) -> list[dict]:
         cur_folder = "/".join(parts[:-1]) if len(parts) > 1 else ""
         if only_root and cur_folder:
             continue
-        full_note = read_note(rel) or {}
-        fm = full_note.get("frontmatter") or {}
-        body_sample = (full_note.get("body") or "")[:1200]
+        if _is_structured_folder(cur_folder, structured_roots):
+            suggestions.append({
+                "path": rel,
+                "title": n.get("title") or _stem(rel),
+                "current_folder": cur_folder,
+                "suggested_folder": cur_folder,
+                "changed": False,
+                "reason": "已位于结构化目录，保持原层级",
+            })
+            continue
+
+        fm = fm_by_path.get(rel)
+        body_sample = body_by_path.get(rel)
+        if fm is None or body_sample is None:
+            full_note = read_note(rel) or {}
+            if fm is None:
+                fm = full_note.get("frontmatter") or {}
+            if body_sample is None:
+                body_sample = (full_note.get("body") or "")[:1200]
         probe = f"{n.get('title') or ''} {' '.join(n.get('tags') or [])} {fm.get('subject') or ''} {fm.get('category') or ''} {body_sample}"
 
         target = ""
@@ -1867,9 +1971,8 @@ def _snippet(body: str, terms: list[str], width: int = _SNIPPET_WIDTH) -> str:
 def private_folders() -> list[str]:
     """读取用户隐私配置中的私密目录列表（默认包含 _private），检索与 AI 上下文将自动排除这些目录。"""
     try:
-        prefs = db.get_setting("user_preferences", {}) or {}
-        priv = (prefs.get("privacy") or {}) if isinstance(prefs, dict) else {}
-        raw = priv.get("private_folders")
+        priv = config.get_privacy_prefs()
+        raw = priv.get("private_folders") if isinstance(priv, dict) else None
         if raw is None:
             return ["_private"]
         if isinstance(raw, str):

@@ -5,7 +5,7 @@
  * 3. DSH 风格模型家族自适应思考程度滑块：零跳变跟手抓取、磁吸档位阻尼、流光尾焰、按模型自动记忆档位，以及像素对齐的 7 大模型家族 16 帧双向奔跑角色 / 纯白圆点一键切换。
  */
 import { api, isMobileUnconfigured } from './api.js?v=84';
-import { t } from './i18n.js?v=84';
+import { getUiLang, t } from './i18n.js?v=84';
 import { esc, toast } from './ui.js?v=84';
 
 const EFFORT_MEM_PREFIX = 'kw_effort_mem_v1:';
@@ -42,12 +42,55 @@ export function getSupportedEffortLevels(modelObj = {}) {
       { id: 'high', label: '深度思考', desc: '复杂数学证明与算法规划' },
     ];
   }
+  const uiLang = getUiLang();
+  const isEn = uiLang === 'en';
+  const isJa = uiLang === 'ja';
   return [
-    { id: 'off', label: '关闭直出', desc: '不生成思考链，秒级直出回答' },
-    { id: 'low', label: '轻量思考', desc: '简短快速构思（约 2K 思考预算）' },
-    { id: 'medium', label: '均衡推演', desc: '兼顾速度与严密推导（约 6K 思考预算）' },
-    { id: 'high', label: '深度思考', desc: '深入多步推导与反例核查（约 16K 思考预算）' },
-    { id: 'max', label: '极限推演', desc: '全力展开长链条数学证明与难题攻坚（32K 预算）' },
+    {
+      id: 'off',
+      label: '关闭直出',
+      desc: isEn
+        ? 'Direct answer without a thinking chain'
+        : isJa
+        ? '思考チェーンなしで即座に回答'
+        : '不生成思考链，秒级直出回答',
+    },
+    {
+      id: 'low',
+      label: '轻量思考',
+      desc: isEn
+        ? 'Fast, focused reasoning (recommended default · ~1K budget)'
+        : isJa
+        ? '要点に絞った高速思考（標準推奨・約 1K 予算）'
+        : '快节奏直击重点（默认推荐 · 约 1K 思考预算）',
+    },
+    {
+      id: 'medium',
+      label: '均衡推演',
+      desc: isEn
+        ? 'Balanced speed and step-by-step rigor (~2.5K budget)'
+        : isJa
+        ? '速度と厳密な推論のバランス（約 2.5K 予算）'
+        : '兼顾速度与严密推导（约 2.5K 思考预算）',
+    },
+    {
+      id: 'high',
+      label: '深度思考',
+      desc: isEn
+        ? 'Deep multi-step derivation and edge-case checks (~6K budget)'
+        : isJa
+        ? '深い多段推論と反例チェック（約 6K 予算）'
+        : '深入多步推导与反例核查（约 6K 思考预算）',
+    },
+    {
+      id: 'max',
+      label: '极限推演',
+      desc: isEn
+        ? 'Extended long-chain proof and hard-problem reasoning (~16K budget)'
+        : isJa
+        ? '長鎖証明と難問攻略向けの最大推論（約 16K 予算）'
+        : '长链条数学证明与难题攻坚（约 16K 预算）',
+    },
   ];
 }
 
@@ -66,10 +109,10 @@ export function getRememberedModelEffort(modelObj = {}, sessionSettings = {}) {
     const mem = modelObj?.id ? localStorage.getItem(EFFORT_MEM_PREFIX + modelObj.id) : null;
     if (mem && levels.some((l) => l.id === mem)) return mem;
   } catch {}
-  // 默认档位：若模型旧配置中 enable_thinking 为 false 则显示 off，否则默认 medium（GLM-5 默认 low）
+  // 默认档位：若模型旧配置中 enable_thinking 为 false 则显示 off，否则默认轻量思考（low）保障快节奏响应
   const extraBody = modelObj?.extra?.body || {};
   if (extraBody.enable_thinking === false && levels.some((l) => l.id === 'off')) return 'off';
-  return levels.find((l) => l.id === 'medium')?.id || levels[1]?.id || levels[0].id;
+  return levels.find((l) => l.id === 'low')?.id || levels[1]?.id || levels[0].id;
 }
 
 export function getEffortShortLabel(modelObj = {}, sessionSettings = {}) {

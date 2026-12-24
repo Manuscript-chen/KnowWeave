@@ -1,4 +1,4 @@
-# 知络 KnowWeave · 项目交接总览（2026-12-22）
+# 知络 KnowWeave · 项目交接总览（2026-12-23）
 
 本文件是仓库的统一交接入口，用于让接手人或 Agent 在五分钟内摸清当前代码真值、文档优先级、已解决与待办事项，以及开发和发版门禁。
 
@@ -6,17 +6,17 @@
 
 知络（KnowWeave）是一款本地优先、中英双语（`zh-CN` / `en`）的个人 AI 学习与笔记工作台，同一套零构建前端同时跑在 **Windows 独立桌面壳**（`知络 KnowWeave.exe`，WinForms + WebView2）、**桌面浏览器**和 **Android 6.0+ 手机壳**（Capacitor 6）上。用户所有笔记直接以标准 Markdown 存在本机硬盘（与 Obsidian 双向互通），AI 聊天、复习计划、三级知识网、练习商城和网课伴学共用同一份本地 SQLite 数据库。
 
-## 2. 当前实测基线（2026-12-22 核验）
+## 2. 当前实测基线（2026-12-23 核验）
 
 | 维度 | 现行真实状态 | 核验来源 |
 |---|---|---|
 | **版本号** | `v0.4.1`（Android `versionCode = 5`） | `version.json`、`scripts/sync_version.py` |
-| **后端服务** | Python 3.13 + FastAPI：`11` 组路由共 `322` 条 OpenAPI 接口（前端 `636` 处调用全对齐）、`net_guard.safe_stream()` 流式出网网关、C++17 加速核 `kw_accel.dll` | `scripts/preflight.py` Layer 3D / 3I |
-| **本地数据库** | SQLite WAL：`52` 张业务表（含 FTS5 影子表共 `67` 张），`PRAGMA user_version = 4` | `backend/app/db.py`、Layer 1A |
-| **零构建前端** | `57` 个原生 ES Modules（`800` 条具名导入）、`4` 份分层 CSS（`11` 个 `@layer`、`181` 个令牌、`0` 生效毛玻璃、`0` 业务 `!important`） | Layer 3C / 3E |
+| **后端服务** | Python 3.13 + FastAPI：`107` 个 Python 模块、`11` 组路由共 `325` 条 OpenAPI 路径与 `390` 个方法（前端 `662` 处调用全对齐）、`net_guard.safe_stream()` 流式出网网关、`total_changes` 事务级内存读缓存、C++17 加速核 `kw_accel.dll` | `scripts/preflight.py` Layer 3D / 3I |
+| **本地数据库** | SQLite WAL：`52` 张业务表（含 FTS5 影子表共 `67` 张），`PRAGMA user_version = 4`（含高频大小写与归档复合索引） | `backend/app/db.py`、Layer 1A |
+| **零构建前端** | `57` 个原生 ES Modules（`812` 条具名导入）与 `21` 份本地第三方库、`4` 份分层 CSS（`11` 个 `@layer`、`181` 个令牌、`0` 生效毛玻璃、`0` 业务 `!important`） | Layer 3C / 3E |
 | **双端资源同步** | `frontend/`、`mobile/www/` 与 `mobile/android/app/src/main/assets/public/` 共 `189` 份文件 SHA-256 完全一致（含 `mobile_seed_catalog.json`） | Layer 3B |
-| **错误码与双语** | `535` 个后端 + `14` 个前端 `ERR_*` 错误码（共 `556` 条映射），后端 `0` 中文异常，`i18n_phrases.js` SHA-256 冻结锁定 | Layer 3G |
-| **测试与评测** | `76` 个 pytest 测试文件（`620 passed, 1 skipped, 0 failed`）、`33/33` 项 Harness 离线评测 `eval_suite`、28 站双端 `U1–U12` `0 error / 0 warning`、静默异常棘轮 `59/87` | `pytest`、Layer 2 / 3I-3 / 4 |
+| **错误码与双语** | `535` 个后端 + `16` 个前端 `ERR_*` 错误码（共 `556` 条映射），后端 `0` 中文异常，`i18n_phrases.js` SHA-256 冻结锁定 | Layer 3G |
+| **测试与评测** | `77` 个 pytest 测试文件、`34/34` 项 Harness 离线评测 `eval_suite`、28 站双端 `U1–U12` 巡检 `0 error`、静默异常棘轮 `59/87` | `pytest`、Layer 2 / 3I-3 / 4 |
 | **工单完成度** | 主仓 `27` 张工单中 `01`–`25` 与 `27` 已验收关闭；`26` 全部自动化门禁通过，仅待人工 Release 签名与安卓真机实测 | `docs/tickets/README.md` |
 
 ## 3. 文档权威顺序（出现分歧以靠前者为准）
@@ -58,6 +58,7 @@
 - **Git 工作树现状**：当前本地工作树在 `9338ad8` 之上包含 2026-12-20 至 12-22 的完整迭代（v0.4.0 桌面发版与检查更新、`motion.js` / `shortcuts.js`、ADR-0009 KV 缓存 v2 与个性化风格、ADR-0010 全站 7 页视觉一致性与移动端方案 2 抽屉 / `MEMORY.md` / 双源热搜图、Round 3 全量收口含手机独立端解耦 / 无框实图 / 输入舱防跳 / 5 档双端个性化，以及 ADR-0011 `net_guard.safe_stream` 与电脑端 3 处下载提速重构），全部 4 层门禁与 28 站 `U1–U12` 巡检均已签发 PASS，尚未统一 commit，改动时注意避免误覆盖无关更改。
 - **唯一待人工完成的发版步骤（工单 26）**：配置正式 `.jks` 签名证书后执行 `mobile\build_apk.bat release`，并在一台实体 Android 6.0+（API 23+）手机上完成安装、硬件 Keystore 读写与扫码配对同步验证。
 - **独立外部子工程（不阻塞客户端发版）**：官方公网中继服务器 `EXT-01`（详见 [立项交接书](./docs/官方公网中继外部子工程立项书_20261213.md)）。
+- **9 角色 30 天实战测试工程（可无缝接手续跑）**：全部角色卡、纯相对路径脚本与本地隔离存档已独立收纳至 [campaign_30d_lab/README.md](./campaign_30d_lab/README.md) 与 [campaign_30d_lab/STATUS.json](./campaign_30d_lab/STATUS.json)（已完成 P01/P02/P07，当前安全暂停于 P03 林同学 Day 24，其他 AI 打开即续跑）。
 
 ## 6. 日常开发与验收命令
 

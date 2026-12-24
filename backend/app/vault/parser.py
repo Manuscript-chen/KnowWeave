@@ -645,20 +645,39 @@ def _valid_tag(tag: str) -> bool:
     s = str(tag or "").strip().strip("/")
     if not s or re.search(r"[^\d/\-_]", s) is None:
         return False
+    # 拒绝单字符孤立符号/OCR 噪点（如 #Š、#a），保留多字符或带路径标签
+    if len(s) < 2:
+        return False
+    # 拒绝正文编号引用误判为标签（如 #3评价、#11反问题），保留 #408操作系统 / #3D图
+    if re.match(r"^\d{1,2}[\u4e00-\u9fff]", s):
+        return False
     low = s.casefold()
     if low in _PLACEHOLDER_TAGS or low in _CODE_DIRECTIVE_TAGS:
         return False
-    if (
-        len(low) in (6, 8)
-        and _HEX_COLOR_TAG_RE.fullmatch(low)
-        and any(c.isdigit() for c in low)
-        and any(c.isalpha() for c in low)
-    ):
-        return False
+    # 拒绝 6/8 位十六进制色码（含纯大写/重复字符色码如 #FFFFFF/#EEEEEE/#AAAAAA 与字母数字混合色码）
+    if len(low) in (6, 8) and _HEX_COLOR_TAG_RE.fullmatch(low):
+        if (
+            (any(c.isdigit() for c in low) and any(c.isalpha() for c in low))
+            or s.isupper()
+            or len(set(low)) <= 2
+        ):
+            return False
     segs = [seg.strip().casefold() for seg in s.split("/") if seg.strip()]
     if not segs or segs[-1] in _PLACEHOLDER_TAGS:
         return False
     return True
+
+
+def _iter_fm_strings(val: Any) -> Iterator[str]:
+    """递归遍历 frontmatter 中的字符串标量（供提取 Obsidian Properties 内的 [[双链]]）。"""
+    if isinstance(val, str):
+        yield val
+    elif isinstance(val, (list, tuple)):
+        for it in val:
+            yield from _iter_fm_strings(it)
+    elif isinstance(val, dict):
+        for v in val.values():
+            yield from _iter_fm_strings(v)
 
 
 def _dedupe(items: list[str]) -> list[str]:
@@ -729,6 +748,22 @@ def parse_markdown(text: str, path: str = "") -> dict:
     fm_tags = [_clean_tag_token(t) for t in _as_list(fm.get("tags", fm.get("tag")), split_spaces=True)]
     tags = _dedupe([t for t in fm_tags if _valid_tag(t)] + body_tags)
     aliases = _dedupe(_as_list(fm.get("aliases", fm.get("alias")), split_spaces=False))
+
+    # 同步索引 Obsidian YAML frontmatter 属性内的 [[双链]]（如 核心方法: "[[多目标优化]]"、建模逻辑: "[[...]]"）
+    seen_fm_links: set[tuple[str, str | None, str]] = set()
+    for fm_str in _iter_fm_strings(fm):
+        if "[[" not in fm_str:
+            continue
+        for m in _LINK_RE.finditer(fm_str):
+            target, anchor, alias, _ts, _te = split_link_inner(m.group(2))
+            if not target:
+                continue
+            kind = "embed" if m.group(1) else "link"
+            sig = (target.casefold(), (anchor or "").casefold() or None, kind)
+            if sig in seen_fm_links:
+                continue
+            seen_fm_links.add(sig)
+            links.append({"target": target, "anchor": anchor, "alias": alias, "kind": kind, "line": 1})
 
     title = fm.get("title")
     if not isinstance(title, (str, int, float)) or isinstance(title, bool) or not str(title).strip():

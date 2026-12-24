@@ -825,23 +825,27 @@ export function mountVSCodeIDE(
       e.stopPropagation();
       const startY = e.clientY;
       const startH = editorSurface.getBoundingClientRect().height;
-      splitBar.setPointerCapture?.(e.pointerId);
+      const cardRect = hostEl.querySelector('.vsc-ide-card')?.getBoundingClientRect();
+      const dynMaxH = cardRect && cardRect.height > 220 ? Math.min(520, Math.max(140, Math.round(cardRect.height - 136))) : 420;
+      try { splitBar.setPointerCapture?.(e.pointerId); } catch {}
       const onMove = (ev) => {
-        const nextH = Math.max(92, Math.min(520, Math.round(startH + (ev.clientY - startY))));
+        const nextH = Math.max(92, Math.min(dynMaxH, Math.round(startH + (ev.clientY - startY))));
         editorSurface.style.height = `${nextH}px`;
         editorSurface.style.minHeight = `${nextH}px`;
         editorSurface.style.flex = '0 0 auto';
         syncScroll();
       };
       const onUp = (ev) => {
-        splitBar.releasePointerCapture?.(ev.pointerId);
+        try { if (ev?.pointerId != null) splitBar.releasePointerCapture?.(ev.pointerId); } catch {}
         splitBar.removeEventListener('pointermove', onMove);
         splitBar.removeEventListener('pointerup', onUp);
         splitBar.removeEventListener('pointercancel', onUp);
+        splitBar.removeEventListener('lostpointercapture', onUp);
       };
       splitBar.addEventListener('pointermove', onMove);
       splitBar.addEventListener('pointerup', onUp);
       splitBar.addEventListener('pointercancel', onUp);
+      splitBar.addEventListener('lostpointercapture', onUp);
     });
   }
 

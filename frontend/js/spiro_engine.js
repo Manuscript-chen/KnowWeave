@@ -202,19 +202,26 @@ export class SpiroOrganismEngine {
   this.stateStart = performance.now();
   this.stateDuration = durationMs;
   this.onStateChange?.(next);
+  this.wake?.();
  }
 
  // 关闭档 / 系统「减少动态效果」：画布状态立即到位，不播展开 / 收拢过程
  _isReducedMotion() {
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  return motion === 0 || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  const ds = document.documentElement.dataset;
+  return (
+   ds.safeMode === '1' ||
+   ds.uiMotion === '0' ||
+   ds.animExpressive === '0' ||
+   Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+  );
  }
 
  // 手机功能球：展开时只画一条细线轨道，不叠加涟漪环和加速旋转，把焦点留给按钮弹出
  _isCalmDial() {
   if (!this.localized) return false;
+  if (this._isReducedMotion()) return true;
   const motion = Number(document.documentElement.dataset.motion ?? 2);
-  return (window.innerWidth || 1280) <= 860 || motion <= 1;
+  return (window.innerWidth || 1280) <= 860 || motion === 1;
  }
 
  triggerMorphToNext(now = performance.now()) {
@@ -312,8 +319,32 @@ export class SpiroOrganismEngine {
   return null;
  }
 
+ _isHostHidden() {
+  if (!this.canvas?.isConnected || document.hidden) return true;
+  if (this.embedded) {
+   const hostLayer = this.canvas.closest('.home-layer');
+   const hostView = this.canvas.closest('.view');
+   if ((hostLayer && !hostLayer.classList.contains('active')) || (hostView && !hostView.classList.contains('active'))) {
+    return true;
+   }
+  } else {
+   const floatRoot = this.canvas.closest('.spiro-float-root');
+   if (floatRoot && floatRoot.classList.contains('is-hidden')) {
+    return true;
+   }
+  }
+  return false;
+ }
+
+ wake() {
+  if (!this._tickFn || this._raf || this._isHostHidden()) return;
+  this._lastNow = performance.now();
+  this._raf = requestAnimationFrame(this._tickFn);
+ }
+
  start() {
   cancelAnimationFrame(this._raf);
+  this._raf = 0;
   this._lastNow = performance.now();
   this._lastPaintNow = 0;
   this._colorCacheAt = 0;
@@ -325,39 +356,43 @@ export class SpiroOrganismEngine {
    this._resizeBound = () => {
     this._cachedW = 0;
     this._cachedH = 0;
+    this.wake();
    };
    window.addEventListener('resize', this._resizeBound, { passive: true });
   }
+  if (!this._visBound) {
+   this._visBound = () => this.wake();
+   document.addEventListener('visibilitychange', this._visBound);
+  }
+  if (!this._hostMo && typeof MutationObserver === 'function') {
+   this._hostMo = new MutationObserver(() => this.wake());
+   const floatRoot = this.canvas.closest('.spiro-float-root');
+   const hostLayer = this.canvas.closest('.home-layer');
+   const hostView = this.canvas.closest('.view');
+   if (floatRoot) this._hostMo.observe(floatRoot, { attributes: true, attributeFilter: ['class'] });
+   if (hostLayer) this._hostMo.observe(hostLayer, { attributes: true, attributeFilter: ['class'] });
+   if (hostView) this._hostMo.observe(hostView, { attributes: true, attributeFilter: ['class'] });
+   this._hostMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ui-motion', 'data-safe-mode'] });
+  }
   const tick = (now) => {
-   if (!this.canvas.isConnected) return;
-   if (document.hidden) {
-    this._raf = requestAnimationFrame(tick);
+   this._raf = 0;
+   if (!this.canvas.isConnected) {
+    this.stop();
     return;
    }
-   // 当内嵌或角落旋轮所在视图处于隐藏状态时零开销跳过绘制
-   if (this.embedded) {
-    const hostLayer = this.canvas.closest('.home-layer');
-    const hostView = this.canvas.closest('.view');
-    if ((hostLayer && !hostLayer.classList.contains('active')) || (hostView && !hostView.classList.contains('active'))) {
-     this._raf = requestAnimationFrame(tick);
-     return;
-    }
-   } else {
-    const floatRoot = this.canvas.closest('.spiro-float-root');
-    if (floatRoot && floatRoot.classList.contains('is-hidden')) {
-     this._raf = requestAnimationFrame(tick);
-     return;
-    }
+   if (this._isHostHidden()) {
+    return;
    }
 
    const isMob = (window.innerWidth || 1280) <= 860;
+   const reduced = this._isReducedMotion();
    const isSteadyIdle =
     this.state === 'idle' &&
     !this.isAutoMorphing &&
     !this.pointerLocal.inside &&
     (this.localized || Math.hypot(this.targetCenter.x - this.center.x, this.targetCenter.y - this.center.y) < 0.5);
    const minIdleGap = isMob ? 54 : 36;
-   if (isSteadyIdle && now - this._lastPaintNow < minIdleGap) {
+   if (!reduced && isSteadyIdle && now - this._lastPaintNow < minIdleGap) {
     this._raf = requestAnimationFrame(tick);
     return;
    }
@@ -366,23 +401,36 @@ export class SpiroOrganismEngine {
    this._lastNow = now;
    this._step(now, dt);
    this._render(now);
+   // 减少动态效果且处于平稳静息态时绘完单帧即休眠，彻底零后台空转
+   if (reduced && isSteadyIdle) {
+    return;
+   }
    this._raf = requestAnimationFrame(tick);
   };
-  this._raf = requestAnimationFrame(tick);
+  this._tickFn = tick;
+  this.wake();
  }
 
  stop() {
   cancelAnimationFrame(this._raf);
   this._raf = 0;
+  this._tickFn = null;
   if (this._resizeBound) {
    window.removeEventListener('resize', this._resizeBound);
    this._resizeBound = null;
   }
+  if (this._visBound) {
+   document.removeEventListener('visibilitychange', this._visBound);
+   this._visBound = null;
+  }
+  if (this._hostMo) {
+   this._hostMo.disconnect();
+   this._hostMo = null;
+  }
  }
 
  _step(now, dt) {
-  const motion = Number(document.documentElement.dataset.motion ?? 2);
-  const reduced = motion === 0 || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  const reduced = this._isReducedMotion();
   const baseRad = ((Number(this.params.speed) || 8) * Math.PI) / 180;
   const elapsed = now - this.stateStart;
   const p = this.stateDuration > 0 ? Math.min(1, elapsed / this.stateDuration) : 1;

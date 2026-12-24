@@ -94,6 +94,7 @@ PROMPTS = [  # 斜杠命令
     ("summary", "/总结", "把我们目前的对话总结成 5 条要点。"),
     ("feynman", "/费曼", "我现在用自己的话讲一遍{input}，请你挑出讲得不清楚或错误的地方。"),
     ("plan", "/计划", "根据我的目标和掌握情况，给出接下来一周的学习计划：{input}"),
+    ("curate_vault", "/整理笔记库", "请先帮我体检本地笔记库（目录结构、断链、高频未链接概念、噪点标签、重复副本与知识网健康度），给出清晰诊断清单并按需帮我修复整理与同步知识网：{input}"),
 ]
 
 SKILLS = [
@@ -163,6 +164,13 @@ SKILLS = [
      "1) 先检索再开口：回答事实、定理、文献或个人笔记前，先查 `<sources>` 或调 `search_kb`（多库可传 `kb_name`）/ `search_notes` / `read_note` 拿真实片段，关键事实逐条标 `[n]`；\n"
      "2) 忠实边界与冲突裁决：个人笔记与权威参考库矛盾时按系统冲突裁决规则同时标 `[n]` 并以反例纠偏；若 `<sources>` 加最多 1–2 次补充检索仍无片段，立刻停搜并如实说明“当前参考资料未覆盖”；与 `visual` 同开时白板只画有据可查的机制，正文保留完整 `[n]`。",
      ["search_kb", "search_notes", "read_note"], "资料|出处|根据教材|文献|原文|参考库|citation|textbook|according to my notes|reference|出典|教科書|資料に基"),
+    ("vault_curator", "笔记库体检、自动双链与目录治理", "用户要求体检笔记库、修断链、自动补双链、清噪点标签、整理多级文件夹、删空目录、拆套娃目录、去重或同步知识网时使用",
+     "笔记库体检与自动化治理工作流（安全、可审计、零破坏）：\n"
+     "1) 先查后改：先通过 `discover_extra_tools` 调用 `audit_vault`（纯只读）全面体检目录树、可修复断链、未链接提及、噪点标签、缺失学科、空目录、套娃外层目录、逐字节重复副本与知识网健康度；绝不凭猜测编造路径或统计数字。\n"
+     "2) 清晰汇报与一键落库：若用户只是问“有什么问题/帮我看看”，先分条列出核心发现与建议方案；若用户已明确要求直接整理、修断链、补双链、清目录或去重，调用 `curate_vault`（按需勾选 actions 如 `fix_broken_links`、`insert_autolinks`、`clean_noise_tags`、`backfill_subjects`、`promote_hub_tags`、`unwrap_wrapper_folders`、`dedup_copies`、`clean_empty_folders`、`organize_loose_notes`、`rescan_and_sync`）并开启 `sync_graph=true`。\n"
+     "3) 精细目录编排：遇到“新建某目录、重命名文件夹、把某批笔记移到指定目录、删除空文件夹”等请求，调用 `manage_vault_folders`（支持 `list` / `create` / `rename` / `move_notes` / `delete_empty`，重命名与移动会自动改写全库双链并同步知识网）。\n"
+     "4) 隐私与可恢复底线：私密与隔离目录永久不可触碰；重复副本仅移入可恢复回收站，空目录清理永不强删非空目录；完成后用自然中文汇报实际执行的条数与知识网同步结果（不暴露内部字段黑话）。",
+     ["audit_vault", "curate_vault", "manage_vault_folders"], "整理笔记|体检笔记|笔记库|整理文件夹|整理目录|空文件夹|空目录|套娃目录|重复笔记|去重|修断链|修复断链|断链|自动链接|自动双链|补双链|噪点标签|清理标签|同步知识网|audit vault|curate vault|broken links|auto.?link|organize folders|clean folders|dedup notes|ノート整理|リンク切れ"),
 ]
 
 HOOKS = [
@@ -177,7 +185,8 @@ HOOKS = [
 ]
 
 TOOL_POLICIES = {"create_note": "ask", "update_note": "ask", "append_note": "auto", "web_search": "auto",
-                 "web_fetch": "auto", "delete_note": "deny"}
+                 "web_fetch": "auto", "delete_note": "deny", "audit_vault": "auto", "curate_vault": "ask",
+                 "manage_vault_folders": "ask"}
 
 
 def on_startup() -> None:

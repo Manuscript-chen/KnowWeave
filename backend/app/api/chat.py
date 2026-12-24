@@ -1,9 +1,13 @@
 """对话 API：会话 CRUD、流式发送（SSE）、重新生成、编辑、取消、工具审批、结束总结、草稿、学习信号。"""
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import logging
 import re
+import time
+from dataclasses import dataclass, field
 
 from fastapi import APIRouter, Request, UploadFile
 from fastapi.responses import PlainTextResponse, StreamingResponse
@@ -13,18 +17,119 @@ from ..errors import AppError, DomainValueError, reraise_app_error
 from ..harness import agent, context as ctxeng, session_end, sessions
 from ..rag import ingest
 
+log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
+_BG_RUN_TTL_S = 300.0
+_BG_RUN_MAX_ENTRIES = 32
+_BG_RUN_MAX_EVENTS = 12000
 
-def _sse(gen):
-    async def stream():
+
+@dataclass
+class _BackgroundRunRecord:
+    session_id: str
+    run_id: str = ""
+    events: list[dict] = field(default_factory=list)
+    done: bool = False
+    created_at: float = field(default_factory=time.monotonic)
+    finished_at: float = 0.0
+    updated: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task | None = None
+
+
+_BG_RUNS_BY_ID: dict[str, _BackgroundRunRecord] = {}
+_BG_LATEST_BY_SESSION: dict[str, _BackgroundRunRecord] = {}
+
+
+def _prune_background_runs() -> None:
+    now = time.monotonic()
+    expired = [
+        rid
+        for rid, rec in list(_BG_RUNS_BY_ID.items())
+        if rec.done and rec.finished_at > 0 and (now - rec.finished_at) > _BG_RUN_TTL_S
+    ]
+    for rid in expired:
+        rec = _BG_RUNS_BY_ID.pop(rid, None)
+        if rec and _BG_LATEST_BY_SESSION.get(rec.session_id) is rec:
+            _BG_LATEST_BY_SESSION.pop(rec.session_id, None)
+    if len(_BG_RUNS_BY_ID) > _BG_RUN_MAX_ENTRIES:
+        finished = sorted(
+            (r for r in _BG_RUNS_BY_ID.values() if r.done),
+            key=lambda r: r.finished_at or r.created_at,
+        )
+        for rec in finished[: max(0, len(_BG_RUNS_BY_ID) - _BG_RUN_MAX_ENTRIES)]:
+            _BG_RUNS_BY_ID.pop(rec.run_id, None)
+            if _BG_LATEST_BY_SESSION.get(rec.session_id) is rec:
+                _BG_LATEST_BY_SESSION.pop(rec.session_id, None)
+
+
+def _start_detached_run(gen, session_id: str) -> _BackgroundRunRecord:
+    _prune_background_runs()
+    rec = _BackgroundRunRecord(session_id=session_id)
+    if session_id:
+        _BG_LATEST_BY_SESSION[session_id] = rec
+
+    def _wake() -> None:
+        rec.updated.set()
+        rec.updated = asyncio.Event()
+
+    async def _pump() -> None:
         try:
             async for ev in gen:
-                yield f"event: {ev.get('type', 'message')}\ndata: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
+                if isinstance(ev, dict):
+                    if ev.get("type") == "run" and ev.get("run_id"):
+                        rec.run_id = str(ev["run_id"])
+                        _BG_RUNS_BY_ID[rec.run_id] = rec
+                    if len(rec.events) < _BG_RUN_MAX_EVENTS or ev.get("type") in ("done", "error", "cancelled", "usage"):
+                        rec.events.append(ev)
+                    _wake()
+        except asyncio.CancelledError:
+            log.info("Background chat run %s cancelled", rec.run_id or session_id)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Unhandled error in detached chat run %s", rec.run_id or session_id)
+            rec.events.append({"type": "error", "error_code": "ERR_UNKNOWN", "message": str(exc)})
+            _wake()
         finally:
-            await gen.aclose()
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+            rec.done = True
+            rec.finished_at = time.monotonic()
+            _wake()
+            try:
+                await gen.aclose()
+            except Exception as close_exc:  # noqa: BLE001
+                log.debug("Generator close ignored for run %s: %s", rec.run_id or session_id, close_exc)
+
+    rec.task = asyncio.create_task(_pump())
+    return rec
+
+
+def _sse(gen, session_id: str = ""):
+    rec = _start_detached_run(gen, session_id)
+
+    async def stream():
+        cursor = 0
+        try:
+            while True:
+                while cursor < len(rec.events):
+                    ev = rec.events[cursor]
+                    cursor += 1
+                    yield f"event: {ev.get('type', 'message')}\ndata: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
+                if rec.done:
+                    break
+                waiter = rec.updated
+                if cursor < len(rec.events) or rec.done:
+                    continue
+                await waiter.wait()
+        except (asyncio.CancelledError, GeneratorExit):
+            # Client disconnected (e.g., mobile app went to background or network switched).
+            # Keep the detached background task running so the AI finishes and persists the full reply.
+            return
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 class SessionIn(BaseModel):
@@ -524,7 +629,8 @@ async def send(sid: str, body: SendIn):
             skills=body.skills,
             logic_parent_id=body.logic_parent_id,
             quick_toggles=body.quick_toggles,
-        )
+        ),
+        session_id=sid,
     )
 
 
@@ -533,9 +639,9 @@ async def regenerate(sid: str):
     try:
         from ..harness import context as _ctx
         _ctx.invalidate(sid)
-    except Exception:  # noqa: BLE001
-        pass
-    return _sse(agent.run_turn(sid, regenerate=True))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Context invalidate skipped on regenerate for %s: %s", sid, exc)
+    return _sse(agent.run_turn(sid, regenerate=True), session_id=sid)
 
 
 class EditIn(BaseModel):
@@ -545,7 +651,46 @@ class EditIn(BaseModel):
 
 @router.post("/sessions/{sid}/edit")
 async def edit(sid: str, body: EditIn):
-    return _sse(agent.run_turn(sid, body.content, edit_message_id=body.message_id))
+    return _sse(agent.run_turn(sid, body.content, edit_message_id=body.message_id), session_id=sid)
+
+
+@router.get("/sessions/{sid}/active-run")
+def get_session_active_run(sid: str):
+    _prune_background_runs()
+    rec = _BG_LATEST_BY_SESSION.get(sid)
+    if not rec:
+        return {"active": False, "run_id": None, "done": True, "events_count": 0}
+    return {
+        "active": not rec.done,
+        "run_id": rec.run_id or None,
+        "done": rec.done,
+        "events_count": len(rec.events),
+    }
+
+
+@router.get("/runs/{run_id}/events")
+def poll_run_events(run_id: str, after: int = 0):
+    _prune_background_runs()
+    rec = _BG_RUNS_BY_ID.get(run_id)
+    if not rec:
+        return {
+            "found": False,
+            "run_id": run_id,
+            "session_id": "",
+            "done": True,
+            "next_cursor": max(0, int(after or 0)),
+            "events": [],
+        }
+    start_idx = max(0, min(int(after or 0), len(rec.events)))
+    chunk = rec.events[start_idx : start_idx + 250]
+    return {
+        "found": True,
+        "run_id": rec.run_id,
+        "session_id": rec.session_id,
+        "done": rec.done,
+        "next_cursor": start_idx + len(chunk),
+        "events": chunk,
+    }
 
 
 @router.post("/runs/{run_id}/cancel")
@@ -861,7 +1006,7 @@ async def compact_session_history(sid: str):
 
 
 @router.post("/sessions/{sid}/signal")
-async def signal(sid: str, body: SignalIn):
+def signal(sid: str, body: SignalIn):
     """前端交互信号（小测作答、没听懂、太简单）→ 学习者模型与掌握度。"""
     if sessions.is_incognito_session(sid):
         return {"ok": True, "incognito": True}

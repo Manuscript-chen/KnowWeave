@@ -1001,14 +1001,14 @@ def _mock_compact(req) -> str:
         gm = re.search(r"学习目标[：:]\s*([^\n]+)", prev_txt)
         if gm and gm.group(1).strip():
             raw_g = gm.group(1).strip()
-            raw_g = re.sub(r"^围绕「|」推进理解与推导$", "", raw_g).strip()
+            raw_g = re.sub(r'^围绕[「“"]|[」”"]推进理解与推导$', "", raw_g).strip()
             if raw_g:
                 goal = raw_g
     constraints = extract_learner_constraints(pseudo_rows, prev_summary=prev_txt)
     formulas = extract_key_formulas(pseudo_rows, prev_summary=prev_txt)
     pending_qs = extract_unanswered_questions(pseudo_rows, prev_summary=prev_txt)
     recent_ai = next((r["content"] for r in reversed(pseudo_rows) if r["role"] == "assistant"), "")
-    lines = [f"- 学习目标：围绕「{goal[:36]}」推进理解与推导"]
+    lines = [f"- 学习目标：围绕“{goal[:36]}”推进理解与推导"]
     if constraints:
         lines.append(f"- 学习者明确提出的要求：{'；'.join(constraints)}")
     if recent_ai:
@@ -1018,12 +1018,12 @@ def _mock_compact(req) -> str:
         lines.append(f"- 关键公式或代码结论：{'；'.join(formulas)}")
     if pending_qs:
         lines.append(f"- 当前卡点与尚未回答的提问：{'；'.join(pending_qs)}")
-    lines.append(f"- 下一步推进计划：承接「{goal[:28]}」继续检验边界条件或回答遗留问题")
+    lines.append(f"- 下一步推进计划：承接“{goal[:28]}”继续检验边界条件或回答遗留问题")
     return _truncate_summary_boundary("\n".join(lines), 2200)
 
 
 def _mock_chat(req) -> str:
-    """离线模拟对话协奏：完整支持分步白板 + 深度多段推导 + RAG [1] 引用 + 协同技能（随堂测验/代码题），同时保持日常闲聊自然无伪教学套话。"""
+    """离线模拟对话引擎：完整支持分步白板、深度多段推导、RAG [1] 引用与协同技能（随堂测验和代码题），同时保持日常闲聊自然无套话。"""
     from ..providers import mock as _mock_mod
 
     user = _mock_mod._last_user(req)
@@ -1875,6 +1875,18 @@ _COT_STRONG_META_RE = re.compile(
     r"|下面按规范写给学生的回复)",
     re.I,
 )
+_COT_EXPLICIT_EN_HEADER_RE = re.compile(
+    r"^\s*(?:Thinking Process|Thought Process|Chain of Thought|Internal Reasoning|Internal Monologue)\s*[:：]",
+    re.I,
+)
+_COT_THIRD_PERSON_EN_RE = re.compile(
+    r"^\s*(?:User(?:'s)?\s+(?:question|query|request|prompt|message)|The user(?:'s)?\s+(?:is asking|asks|wants|provided|sent))\s*[:：]?",
+    re.I,
+)
+_COT_THIRD_PERSON_EN_CUE_RE = re.compile(
+    r"(?:What they(?:'re| are) asking|Their questions?\s*:|Let(?:'s| me)\s+(?:analyze|break down|check|structure|draft|formulate)|I need to\s+(?:explain|answer|address)|Now\s+(?:let's\s+)?(?:write|draft|formulate)\s+(?:the\s+)?(?:response|reply|answer))",
+    re.I,
+)
 _COT_WEAK_PLAN_RE = re.compile(
     r"(?:^|\n)\s*(?:让我先(?:想一想|算一下|理一下|验证一下|确认一下)|好，先(?:算|核对|确认|规划)|接下来写回复|写正式回复)",
     re.I,
@@ -1887,10 +1899,14 @@ _QUIZ_SELF_CORRECT_RE = re.compile(
 
 
 def _looks_like_cot_leak(text: str | None) -> tuple[bool, str]:
-    """检测剥离 <think> 后仍残留的内部元指令草稿或未闭合残缺围栏，防止思考草稿直接暴露给学生或污染逻辑链。"""
+    """检测剥离 <think> 后仍残留的内部元指令草稿、英文第三人称思维链外泄或未闭合残缺围栏，防止思考草稿直接暴露给学生或污染逻辑链。"""
     s = str(text or "").strip()
     if not s:
         return False, ""
+    if _COT_EXPLICIT_EN_HEADER_RE.search(s):
+        return True, "cot_explicit_header_leak"
+    if _COT_THIRD_PERSON_EN_RE.search(s) and _COT_THIRD_PERSON_EN_CUE_RE.search(s):
+        return True, "cot_en_third_person_leak"
     prose_only = re.sub(r"```[a-zA-Z0-9_-]*[ \t]*\r?\n[\s\S]*?\r?\n```", "", s)
     prose_len = len(re.sub(r"\s+", "", prose_only))
     if _COT_STRONG_META_RE.search(s) and prose_len < 320:
@@ -2395,23 +2411,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
         has_rag_sources = bool(ctx.sources)
         if visual_active:
             # 分步白板多能力协奏（ADR 0006）：
-            # 1) 始终为“思考 + 闭合 SVG + 多段深度正文 + 引文 + 协同技能”预留充裕输出上限，避免末尾截断；
-            # 2) 对千问/QwQ/DashScope 等容易触发超长隐藏思考（且部分端点不严格截断 thinking_budget）的模型，
-            #    学习者未手动设定思考深度时不再强行抬升至 medium，避免画一张白板隐藏思考空耗 70 秒。
-            m_info = llm.model if isinstance(getattr(llm, "model", None), dict) else {}
-            m_name = str(m_info.get("model") or "").lower()
-            m_base = str(m_info.get("base_url") or "").lower()
-            m_extra = config.loads(m_info.get("extra"), {}) or {}
-            is_unbounded_thinker = (
-                "qwen" in m_name
-                or "qwq" in m_name
-                or "dashscope" in m_base
-                or "qianwenaiapi.com" in m_base
-                or bool(m_extra.get("no_thinking_budget"))
-            )
-            cur_eff = (eff_reasoning_effort or "").strip().lower()
-            if cur_eff in ("", "minimal", "low") and not is_unbounded_thinker:
-                eff_reasoning_effort = "medium"
+            # 始终为“思考 + 闭合 SVG + 多段深度正文 + 引文 + 协同技能”预留充裕输出上限，避免末尾截断；
+            # 尊重用户当前思考深度设定，不再强行从 low/minimal 抬升至 medium 导致每轮白板空耗思考时间。
             min_headroom = 20480 if (has_co_skills or has_rag_sources) else 16384
             if not eff_max_output or eff_max_output < min_headroom:
                 eff_max_output = min_headroom
@@ -2689,6 +2690,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             calls = []
             purpose = mode if mode in ("tutor", "feynman", "quiz", "reading") else "chat"
             cur_step_reasoning = step_reasoning_override if step_reasoning_override is not None else eff_reasoning_effort
+            if step > 0 and step_reasoning_override is None and (cur_step_reasoning or "").strip().lower() in ("", "medium", "low"):
+                cur_step_reasoning = "low"
             step_reasoning_override = None
             if step == 0:
                 step_dynamic = turn_dynamic
@@ -2735,10 +2738,26 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                 elif ev["type"] == "notice":
                     yield ev
             raw_text = "".join(text_buf)
-            # 剥离 <think>...</think> 推理链后再保存历史与执行后置清洗/核查，避免思考链污染对话历史与误报
+            # 剥离 <think>/<thought>/<reasoning> 推理链及孤立闭合前缀后再保存历史与执行后置清洗/核查，避免思考链污染对话历史与误报
             from ..util import strip_thinking
-            thinking_blocks = re.findall(r"<think(?:ing)?>([\s\S]*?)(?:</think(?:ing)?>|$)", raw_text, flags=re.I)
+            thinking_blocks = re.findall(
+                r"<(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>([\s\S]*?)(?:</(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>|$)",
+                raw_text,
+                flags=re.I,
+            )
             thinking_parts = [t.strip() for t in thinking_blocks if t.strip()]
+            orphan_m = re.match(
+                r"^([\s\S]*?)</(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>",
+                re.sub(
+                    r"<(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>[\s\S]*?</(?:think|thinking|thought|reasoning|internal_thought|\|thought\|)>",
+                    "",
+                    raw_text,
+                    flags=re.I,
+                ),
+                flags=re.I,
+            )
+            if orphan_m and orphan_m.group(1).strip():
+                thinking_parts.insert(0, orphan_m.group(1).strip())
             if extra_thinking_buf:
                 extra_joined = "".join(extra_thinking_buf).strip()
                 if extra_joined and extra_joined not in thinking_parts:
@@ -2747,7 +2766,7 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
             thinking_ms = 0
             if thinking_txt and think_started_at is not None:
                 thinking_ms = max(100, int(((think_ended_at or time.monotonic()) - think_started_at) * 1000))
-            text = strip_thinking(raw_text) if thinking_txt else raw_text
+            text = strip_thinking(raw_text)
             if leaked_thinking_carry:
                 thinking_txt = "\n".join([*leaked_thinking_carry, *([thinking_txt] if thinking_txt else [])]).strip()
                 leaked_thinking_carry.clear()
@@ -3052,6 +3071,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                                         un_set.add(ut.name)
                             if tctx.extra.pop("skills_mutated", False):
                                 yield {"type": "skills_updated"}
+                            if tctx.extra.pop("vault_mutated", False):
+                                yield {"type": "vault_updated"}
                         if st.cancelled:
                             break
                         continue
@@ -3204,6 +3225,8 @@ async def run_turn(session_id: str, user_text: str | None = None, *, images: lis
                             un_set.add(ut.name)
                 if tctx.extra.pop("skills_mutated", False):
                     yield {"type": "skills_updated"}
+                if tctx.extra.pop("vault_mutated", False):
+                    yield {"type": "vault_updated"}
                 if eff_name == "update_plan_state" and "plan_state_updated" in tctx.extra:
                     upd_plan = tctx.extra.pop("plan_state_updated")
                     if isinstance(upd_plan, dict):

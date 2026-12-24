@@ -290,4 +290,22 @@ public class SecurityContractTest {
             assertTrue("Method must carry @JavascriptInterface: " + m.getName(), m.isAnnotationPresent(JavascriptInterface.class));
         }
     }
+
+    @Test
+    public void nativeBridgeExposesBackgroundThinkingKeepAliveInterfaces() throws Exception {
+        Class<?> bridgeCls = MainActivity.KnowWeaveNativeBridge.class;
+        Method setBg = bridgeCls.getDeclaredMethod("setBackgroundTaskActive", boolean.class, String.class);
+        Method drain = bridgeCls.getDeclaredMethod("drainPendingStreamEvents");
+        assertTrue(Modifier.isPublic(setBg.getModifiers()));
+        assertTrue(setBg.isAnnotationPresent(JavascriptInterface.class));
+        assertTrue(Modifier.isPublic(drain.getModifiers()));
+        assertTrue(drain.isAnnotationPresent(JavascriptInterface.class));
+
+        // Short metadata probes ("nsync_*") should not flash a foreground notification,
+        // whereas AI streaming requests ("nreq_*") MUST keep the foreground service alive.
+        assertTrue(MainActivity.isKeepAliveStreamReqId("nreq_1700000_abc12"));
+        assertFalse(MainActivity.isKeepAliveStreamReqId("nsync_1700000_abc12"));
+        assertFalse(MainActivity.isKeepAliveStreamReqId(""));
+        assertFalse(MainActivity.isKeepAliveStreamReqId(null));
+    }
 }

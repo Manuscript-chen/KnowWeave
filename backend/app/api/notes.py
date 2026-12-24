@@ -14,12 +14,16 @@ from typing import Any, Callable, Literal
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.datastructures import UploadFile
 
 from .. import config, db, util
 from ..errors import AppError, reraise_app_error
 from ..providers.mock import register_mock
 from ..providers.registry import llm_for
+from ..rag import ingest
 from ..util import truncate_tokens
+from ..vault import curator_ops as vault_curator
+from ..vault import importer as vault_importer
 from ..vault import store, watcher
 
 log = logging.getLogger("kw.api.notes")
@@ -263,6 +267,127 @@ async def create(body: CreateIn) -> dict:
         body_text=str(res.get("body") or body.body or ""),
     )
     return res
+
+
+@router.post("/import")
+async def import_notes(request: Request) -> dict[str, Any]:
+    """从本地上传导入一篇或多篇笔记（.md / .markdown / .txt / .docx / .pdf / .html / .csv / .json / .canvas / .zip）。"""
+    ctype = (request.headers.get("content-type") or "").lower()
+    if not ctype.startswith("multipart/form-data"):
+        raise AppError("ERR_KB_UPLOAD_MISSING", status_code=400)
+
+    form = await request.form(max_files=2500, max_fields=2500)
+    uploads = [v for key in ("files", "file") for v in form.getlist(key) if isinstance(v, UploadFile)]
+    if not uploads:
+        raise AppError("ERR_KB_UPLOAD_MISSING", status_code=400)
+
+    folder_raw = form.get("folder")
+    folder = folder_raw if isinstance(folder_raw, str) else ""
+    preserve_raw = form.get("preserve_structure")
+    preserve_structure = str(preserve_raw if preserve_raw is not None else "1").strip().lower() not in ("0", "false", "no")
+    conflict_raw = form.get("conflict")
+    conflict = str(conflict_raw if isinstance(conflict_raw, str) and conflict_raw.strip() else "rename").strip().lower()
+    defer_finalize = str(form.get("defer_finalize") or "0").strip().lower() in ("1", "true", "yes")
+    finalize_all = str(form.get("finalize_all") or "0").strip().lower() in ("1", "true", "yes")
+
+    rel_paths: list[str] = []
+    rel_raw = form.get("rel_paths")
+    if isinstance(rel_raw, str) and rel_raw.strip():
+        try:
+            parsed_rels = json.loads(rel_raw)
+            if isinstance(parsed_rels, list):
+                rel_paths = [str(x or "") for x in parsed_rels]
+        except ValueError:
+            rel_paths = []
+
+    raw_items: list[tuple[str, str, bytes]] = []
+    pre_errors: list[dict[str, Any]] = []
+    for idx, up in enumerate(uploads):
+        fname = up.filename or f"note_{idx + 1}.md"
+        rel_hint = rel_paths[idx] if idx < len(rel_paths) and rel_paths[idx] else fname
+        try:
+            data = await up.read(ingest.MAX_BYTES + 1)
+            if len(data) > ingest.MAX_BYTES:
+                pre_errors.append({
+                    "source": rel_hint,
+                    "error_code": "ERR_FILE_TOO_LARGE",
+                    "params": {"max_mb": ingest.MAX_BYTES // (1024 * 1024)},
+                })
+                continue
+            raw_items.append((fname, rel_hint, data))
+        finally:
+            await up.close()
+
+    res = _call(
+        vault_importer.import_uploaded_items,
+        raw_items,
+        target_folder=folder,
+        preserve_structure=preserve_structure,
+        conflict=conflict,
+        defer_relink=defer_finalize,
+    )
+    if pre_errors:
+        res["errors"] = [*pre_errors, *(res.get("errors") or [])]
+
+    imported_list = res.get("imported") or []
+    if not defer_finalize and not finalize_all and not imported_list and not (res.get("skipped") or []) and res.get("errors"):
+        first_err = res["errors"][0]
+        err_code = str(first_err.get("error_code") or "ERR_INVALID_REQUEST")
+        err_params = first_err.get("params") if isinstance(first_err.get("params"), dict) else {}
+        raise AppError(err_code, status_code=400, params=err_params)
+
+    if not defer_finalize:
+        if finalize_all:
+            store._relink(None)
+        if finalize_all or len(imported_list) > 25:
+            try:
+                from ..graph.auto_link import sync_vault_and_kb_to_graph
+                await sync_vault_and_kb_to_graph(include_kb=False)
+            except Exception:  # noqa: BLE001
+                log.warning("Failed bulk graph sync after note import", exc_info=True)
+        else:
+            for item in imported_list:
+                if item.get("kind") == "canvas":
+                    continue
+                imp_path = str(item.get("path") or "").strip()
+                if not imp_path:
+                    continue
+                try:
+                    from ..graph.auto_link import sync_note_to_graph
+                    await sync_note_to_graph(imp_path, defer_embed=True)
+                except Exception:  # noqa: BLE001
+                    log.warning("Failed to sync imported note %s to graph", imp_path, exc_info=True)
+                _emit_note_written_event(imp_path, str(item.get("title") or ""))
+
+    return res
+
+
+class VaultAuditIn(BaseModel):
+    use_ai: bool = False
+    scope_folder: str = ""
+    limit: int = Field(default=80, ge=10, le=300)
+
+
+class VaultCurateApplyIn(BaseModel):
+    ops: list[dict[str, Any]] = Field(default_factory=list)
+    sync_graph: bool = True
+
+
+@router.post("/ai-audit")
+async def post_vault_ai_audit(body: VaultAuditIn | None = None) -> dict[str, Any]:
+    """扫描笔记库：诊断断链/缺失文件、发现未链接提及、清理噪点标签、补齐规范学科并生成结构保护的目录整理方案。"""
+    b = body or VaultAuditIn()
+    return await vault_curator.audit_vault(
+        use_ai=bool(b.use_ai),
+        scope_folder=str(b.scope_folder or "").strip(),
+        limit=int(b.limit),
+    )
+
+
+@router.post("/ai-apply")
+async def post_vault_ai_apply(body: VaultCurateApplyIn) -> dict[str, Any]:
+    """原子执行用户确认的断链纠偏、自动补链、噪点清理、学科补齐与目录整理操作，并同步知识网。"""
+    return await vault_curator.apply_vault_curation(body.ops, sync_graph=bool(body.sync_graph))
 
 
 @router.post("/append")

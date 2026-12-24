@@ -1,14 +1,16 @@
-"""权威科普事例实图检索与本机缓存引擎（Wikimedia Commons + 中/英文 Wikipedia）。
+"""权威科普事例实图检索与本机缓存引擎（Wikimedia Commons + 中/英文 Wikipedia + 国内百度/必应兜底）。
 
 安全与隐私契约：
 - 入口强制检查 `net_guard.get_privacy_flags()["airgapped"]`，纯断网模式零网络请求立即回退；
-- 仅放行 4 个白名单 HTTPS 域名（commons.wikimedia.org / upload.wikimedia.org / zh.wikipedia.org / en.wikipedia.org）；
-- 全部出网请求经 `httpx.AsyncClient(follow_redirects=False)` + `net_guard.safe_request(...)` 逐跳防 SSRF；
-- 强制核验响应 MIME 与文件魔数（jpeg/png/webp/svg+xml）、单图 <= 6 MB、SVG 零脚本/外联；
+- 主源仅放行 4 个白名单 HTTPS 域名（commons.wikimedia.org / upload.wikimedia.org / zh.wikipedia.org / en.wikipedia.org）；
+- 国内兜底（百度公开图源优先、必应中国次之）全部严格经 `httpx.AsyncClient(follow_redirects=False)` + `net_guard.safe_request(...)` 逐跳防 SSRF，并经相关性打分硬门控；
+- 强制核验响应 MIME 与文件魔数（jpeg/png/webp/gif/svg+xml）、单图 <= 6 MB、SVG 零脚本/外联；
 - 以内容 SHA-256 前 32 位落盘 `config.data_dir() / "visual_cache"` 并执行 200 文件 LRU 自动清理与 7 天查询缓存。
 """
 from __future__ import annotations
 
+import asyncio
+from contextvars import ContextVar
 import hashlib
 import html
 import json
@@ -18,7 +20,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import httpx
 
@@ -36,6 +38,7 @@ _ALLOWED_MIME_EXT: dict[str, str] = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
     "image/webp": ".webp",
+    "image/gif": ".gif",
     "image/svg+xml": ".svg",
 }
 _MAX_IMAGE_BYTES = 6 * 1024 * 1024
@@ -43,7 +46,16 @@ _MIN_IMAGE_BYTES = 128
 _MAX_CACHE_FILES = 200
 _QUERY_CACHE_TTL_S = 7 * 86400
 _QUERY_CACHE_MAX_ENTRIES = 256
+_WALL_CLOCK_BUDGET_S = 10.5
+_WIKI_CIRCUIT_COOLDOWN_S = 300.0
+_WIKI_CIRCUIT_OPEN_UNTIL: float = 0.0
+_WIKI_NET_ERRS: ContextVar[list[str] | None] = ContextVar("kw_visual_wiki_net_errs", default=None)
+
 _USER_AGENT = "KnowWeave/0.4 (Local AI Study Workbench; https://github.com/knowweave)"
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 _BING_WATERMARK_HOSTS: tuple[str, ...] = (
     "istockphoto.com",
     "shutterstock.com",
@@ -60,6 +72,18 @@ _BING_WATERMARK_HOSTS: tuple[str, ...] = (
     "huaban.com",
     "ibaotu.com",
     "tukuppt.com",
+    "mksucai.com",
+    "xmcdw.com",
+    "logo800.cn",
+    "canva.cn",
+    "nximg.cn",
+    "sj51.net",
+    "iqiyipic.com",
+    "51miz.com",
+    "88tph.com",
+    "ooopic.com",
+    "qiantu.com",
+    "sucai.com",
 )
 _BING_M_ATTR_RE = re.compile(r'\bm="([^"]+)"|\bm=\'([^\']+)\'')
 
@@ -72,6 +96,47 @@ _JUNK_FILENAME_RE = re.compile(
 _EXPLICIT_FLAG_QUERY_RE = re.compile(r"国旗|旗帜|徽章|校徽|国徽|标志|logo|flag|coat\s+of\s+arms|emblem", re.I)
 _DANGEROUS_SVG_RE = re.compile(r"<\s*script\b|javascript\s*:|<\s*foreignObject\b|\bon[a-z]+\s*=", re.I)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+_REL_EN_STOPWORDS: frozenset[str] = frozenset({
+    "diagram", "diagrams", "schematic", "schematics", "image", "images",
+    "photo", "photos", "picture", "pictures", "chart", "charts", "graph",
+    "graphs", "plot", "plots", "figure", "figures", "illustration",
+    "illustrations", "example", "examples", "tutorial", "overview",
+    "principle", "principles", "working", "structure", "structures",
+    "architecture", "animation", "flowchart", "workflow", "step", "steps",
+    "process", "concept", "concepts", "model", "models", "circuit",
+    "circuits", "algorithm", "algorithms", "curve", "curves",
+    "the", "and", "for", "with", "from", "into", "that", "this", "how",
+    "what", "why", "of", "in", "on", "to", "by", "vs", "an", "is", "are",
+    "png", "jpg", "jpeg", "svg", "gif", "webp", "wiki", "wikipedia",
+    "file", "commons", "thumb", "px", "hd", "free",
+})
+_REL_EN_TINY_STOPWORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "with", "from", "into", "that", "this", "how",
+    "what", "why", "of", "in", "on", "to", "by", "vs", "an", "is", "are",
+    "png", "jpg", "jpeg", "svg", "gif", "webp",
+})
+_REL_ZH_FILLER_RE = re.compile(
+    r"电路原理图|工作原理|工作过程|示意图|原理图|电路图|结构图|流程图|波形图|拓扑图|示例图|曲线图|"
+    r"图解|图示|图片|照片|实图|详解|介绍|概念|分析|教程|步骤|过程|演示|高清|素材|模板|简笔画|"
+    r"对比|区别|是什么|怎么|如何|基本|经典|常见|应用|模型|算法|曲线|电路"
+)
+_REL_ZH_GENERIC_2CHAR: frozenset[str] = frozenset({
+    "比例", "问题", "方法", "原理", "结构", "系统", "理论", "分析", "规律",
+    "电路", "算法", "曲线", "模型", "概念", "过程", "步骤", "关系", "特点",
+    "作用", "功能", "类型", "分类", "定义", "公式", "推导", "计算", "设计",
+    "实验", "装置", "器件", "元件", "信号", "参数", "特性", "状态", "控制",
+    "变化", "运动", "效应", "定律", "定理", "方程", "函数", "图像", "图形",
+    "演示", "示例", "案例", "教学", "学习", "基础", "核心", "关键", "详细",
+    "完整", "主要", "一般", "标准", "常见", "经典", "基本", "简单", "动态",
+    "相比", "以下", "以上", "之一", "之间", "其中", "可以", "进行", "使用",
+})
+
+
+def reset_circuit_breaker() -> None:
+    """重置 Wikimedia 熔断器状态（供测试与手动恢复调用）。"""
+    global _WIKI_CIRCUIT_OPEN_UNTIL
+    _WIKI_CIRCUIT_OPEN_UNTIL = 0.0
 
 
 def visual_cache_dir() -> Path:
@@ -102,20 +167,160 @@ def _is_safe_https_url(url: str) -> bool:
 
 def _is_watermark_host(url: str) -> bool:
     try:
-        host = (urlparse(str(url or "").strip()).hostname or "").lower().rstrip(".")
+        p = urlparse(str(url or "").strip())
+        host = (p.hostname or "").lower().rstrip(".")
+        query_low = (p.query or "").lower()
     except ValueError:
         return True
-    return any(host == wm or host.endswith("." + wm) for wm in _BING_WATERMARK_HOSTS)
+    if any(host == wm or host.endswith("." + wm) for wm in _BING_WATERMARK_HOSTS):
+        return True
+    if "x-oss-process=image/watermark" in query_low or "watermark" in query_low:
+        return True
+    return False
 
 
 def _clean_html_text(raw: Any, max_len: int = 180) -> str:
     txt = _HTML_TAG_RE.sub(" ", str(raw or ""))
+    txt = html.unescape(txt)
     txt = re.sub(r"\s+", " ", txt).strip()
     return txt[:max_len]
 
 
+def _extract_relevance_tokens(query: str, en_query: str = "") -> dict[str, Any]:
+    """提取中英双语核心主题锚点，剔除泛视觉/修饰词，用于严格过滤无关配图。"""
+    combined_raw = f"{query or ''} {en_query or ''}".strip()
+
+    en_anchors: list[str] = []
+    seen_en: set[str] = set()
+
+    def _add_en(tok: str) -> None:
+        t = tok.strip("-_ ").lower()
+        if len(t) < 2 or t in _REL_EN_STOPWORDS or t in seen_en:
+            return
+        if t.isdigit():
+            return
+        seen_en.add(t)
+        en_anchors.append(t)
+
+    for raw_tok in re.findall(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*", combined_raw):
+        low = raw_tok.lower()
+        _add_en(low)
+        if "-" in low:
+            for part in low.split("-"):
+                if len(part) >= 3:
+                    _add_en(part)
+
+    zh_phrases: list[str] = []
+    zh_trigrams: list[str] = []
+    zh_bigrams: list[str] = []
+    seen_zh_p: set[str] = set()
+    seen_zh_t: set[str] = set()
+    seen_zh_b: set[str] = set()
+
+    raw_cjk_only = " ".join(re.findall(r"[\u4e00-\u9fff]+", combined_raw))
+    stripped_cjk = _REL_ZH_FILLER_RE.sub(" ", raw_cjk_only)
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", stripped_cjk):
+        if len(seg) >= 3:
+            if seg not in seen_zh_p:
+                seen_zh_p.add(seg)
+                zh_phrases.append(seg)
+            if len(seg) >= 4:
+                for tri in (seg[:3], seg[-3:]):
+                    if tri not in seen_zh_t:
+                        seen_zh_t.add(tri)
+                        zh_trigrams.append(tri)
+            # 非重叠 2 字核心词段（加奇数长度尾段），避免产生“相比”类跨词伪 bigram
+            pairs = [seg[i : i + 2] for i in range(0, len(seg) - 1, 2)]
+            if len(seg) % 2 == 1:
+                pairs.append(seg[-2:])
+            for bi in pairs:
+                if bi not in _REL_ZH_GENERIC_2CHAR and bi not in seen_zh_b:
+                    seen_zh_b.add(bi)
+                    zh_bigrams.append(bi)
+        elif seg not in _REL_ZH_GENERIC_2CHAR and seg not in seen_zh_b:
+            seen_zh_b.add(seg)
+            zh_bigrams.append(seg)
+
+    # 极短纯泛词查询（剥离后 0 锚点）时回退保留原查询非虚词，避免误杀合法短查询
+    if not en_anchors and not zh_phrases and not zh_trigrams and not zh_bigrams:
+        for raw_tok in re.findall(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*", combined_raw):
+            low = raw_tok.lower()
+            if len(low) >= 2 and low not in _REL_EN_TINY_STOPWORDS and low not in seen_en:
+                seen_en.add(low)
+                en_anchors.append(low)
+        for seg in re.findall(r"[\u4e00-\u9fff]{2,}", raw_cjk_only):
+            clean_seg = re.sub(r"示意图|原理图|结构图|流程图|图片|照片|图解|图示", "", seg)
+            if len(clean_seg) >= 2 and clean_seg not in seen_zh_p:
+                seen_zh_p.add(clean_seg)
+                zh_phrases.append(clean_seg)
+
+    return {
+        "en_anchors": en_anchors,
+        "zh_phrases": zh_phrases,
+        "zh_trigrams": zh_trigrams,
+        "zh_bigrams": zh_bigrams,
+    }
+
+
+def _score_candidate_relevance(
+    cand: dict[str, Any],
+    query: str,
+    en_query: str = "",
+    *,
+    tokens: dict[str, Any] | None = None,
+) -> float:
+    """确定性双语主题相关性打分（<= 0.0 表示无关噪声，必须硬拒绝）。"""
+    toks = tokens if tokens is not None else _extract_relevance_tokens(query, en_query)
+    title = str(cand.get("title") or "").strip()
+    caption = str(cand.get("caption") or "").strip()
+    img_url = str(cand.get("image_url") or "").strip()
+    src_url = str(cand.get("source_url") or "").strip()
+
+    fname = ""
+    if img_url:
+        try:
+            fname = unquote(urlparse(img_url).path.rsplit("/", 1)[-1])
+        except ValueError:
+            fname = ""
+    wiki_slug = ""
+    if src_url and "/wiki/" in src_url:
+        try:
+            wiki_slug = unquote(urlparse(src_url).path.split("/wiki/", 1)[-1])
+        except ValueError:
+            wiki_slug = ""
+
+    hay_low = f"{title} {caption} {fname} {wiki_slug}".casefold()
+    if not hay_low.strip():
+        return 0.0
+    hay_compact = re.sub(r"[\s_\-·•.,;:()（）【】\[\]/]+", "", hay_low)
+
+    score = 0.0
+    for phrase in toks["zh_phrases"]:
+        if phrase in hay_low or phrase in hay_compact:
+            score += 4.0
+
+    for tok in toks["en_anchors"]:
+        if "-" in tok:
+            parts = [re.escape(p) for p in tok.split("-") if p]
+            pat = r"(?<![a-z0-9])" + r"[\s_\-]?".join(parts) + r"(?![a-z0-9])"
+        else:
+            pat = r"(?<![a-z0-9])" + re.escape(tok) + r"(?![a-z0-9])"
+        if re.search(pat, hay_low):
+            score += 2.5
+
+    for tri in toks["zh_trigrams"]:
+        if tri in hay_low or tri in hay_compact:
+            score += 2.5
+
+    for bi in toks["zh_bigrams"]:
+        if bi in hay_low or bi in hay_compact:
+            score += 1.2
+
+    return round(score, 2)
+
+
 def _detect_safe_image_mime(data: bytes, header_mime: str = "") -> str | None:
-    """结合文件魔数与响应头核验允许的 4 种图片类型，并对 SVG 做脚本/事件安全扫描。"""
+    """结合文件魔数与响应头核验允许的 5 种图片类型（含安全 GIF），并对 SVG 做脚本/事件安全扫描。"""
     if not data or len(data) < _MIN_IMAGE_BYTES or len(data) > _MAX_IMAGE_BYTES:
         return None
     norm_hdr = str(header_mime or "").split(";", 1)[0].strip().lower()
@@ -129,6 +334,8 @@ def _detect_safe_image_mime(data: bytes, header_mime: str = "") -> str | None:
         magic_mime = "image/png"
     elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         magic_mime = "image/webp"
+    elif len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
+        magic_mime = "image/gif"
     else:
         head_txt = data[:1024].decode("utf-8", errors="ignore").lstrip()
         if "<svg" in head_txt.lower():
@@ -327,6 +534,12 @@ def resolve_cached_visual(cache_id: str) -> tuple[Path, str] | None:
     return img_path, mime
 
 
+def _note_wiki_net_error(label: str) -> None:
+    sink = _WIKI_NET_ERRS.get()
+    if sink is not None:
+        sink.append(label)
+
+
 async def _fetch_wikipedia_candidates(
     client: httpx.AsyncClient,
     host: str,
@@ -359,6 +572,10 @@ async def _fetch_wikipedia_candidates(
             max_redirects=3,
             check_airgapped=True,
         )
+    except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        _note_wiki_net_error(f"{host}:{type(exc).__name__}")
+        log.debug("Wikipedia network/timeout error on %s for %r: %s", host, query, exc)
+        return []
     except (net_guard.AirgappedBlockedError, net_guard.UnsafeOutboundUrlError, httpx.HTTPError) as exc:
         log.debug("Wikipedia search failed on %s for %r: %s", host, query, exc)
         return []
@@ -397,6 +614,7 @@ async def _fetch_wikipedia_candidates(
             "license": "CC BY-SA / Public Domain",
             "width": w,
             "height": h,
+            "source_priority": 3,
         })
     return out
 
@@ -430,6 +648,10 @@ async def _fetch_commons_candidates(
             max_redirects=3,
             check_airgapped=True,
         )
+    except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        _note_wiki_net_error(f"commons:{type(exc).__name__}")
+        log.debug("Wikimedia Commons network/timeout error for %r: %s", query, exc)
+        return []
     except (net_guard.AirgappedBlockedError, net_guard.UnsafeOutboundUrlError, httpx.HTTPError) as exc:
         log.debug("Wikimedia Commons search failed for %r: %s", query, exc)
         return []
@@ -480,7 +702,130 @@ async def _fetch_commons_candidates(
             "license": lic,
             "width": w,
             "height": h,
+            "source_priority": 3,
         })
+    return out
+
+
+def _parse_baidu_json(resp: Any) -> dict[str, Any]:
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            return data
+    except ValueError:
+        log.debug("Baidu JSON direct parse failed, attempting escape sanitization")
+    raw_txt = resp.text if hasattr(resp, "text") else (getattr(resp, "content", b"") or b"").decode("utf-8", errors="ignore")
+    if not raw_txt:
+        return {}
+    cleaned = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", raw_txt)
+    try:
+        data = json.loads(cleaned, strict=False)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        log.debug("Baidu JSON sanitized parse failed")
+        return {}
+
+
+async def _fetch_baidu_image_candidates(
+    client: httpx.AsyncClient,
+    query: str,
+    limit: int = 8,
+    *,
+    allow_flag: bool = False,
+) -> list[dict[str, Any]]:
+    """国内直连主兜底（百度图片 JSON 接口，经 net_guard 严格防 SSRF 与断网拦截）。"""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    url = "https://image.baidu.com/search/acjson"
+    params = {
+        "tn": "resultjson_com",
+        "ipn": "rj",
+        "ct": "201326592",
+        "fp": "result",
+        "word": q,
+        "pn": "0",
+        "rn": "10",
+    }
+    headers = {
+        "User-Agent": _BROWSER_USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Referer": "https://image.baidu.com/",
+    }
+    try:
+        resp = await net_guard.safe_request(
+            client,
+            "GET",
+            url,
+            params=params,
+            headers=headers,
+            allow_lan=False,
+            allow_loopback=False,
+            max_redirects=3,
+            check_airgapped=True,
+        )
+    except (net_guard.AirgappedBlockedError, net_guard.UnsafeOutboundUrlError, httpx.HTTPError) as exc:
+        log.debug("Baidu CN fallback image search failed for %r: %s", q, exc)
+        return []
+    if resp.status_code != 200:
+        return []
+    data = _parse_baidu_json(resp)
+    rows = data.get("data")
+    if not isinstance(rows, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or not row:
+            continue
+        img_url = ""
+        for key in ("middleURL", "thumbURL", "hoverURL"):
+            cand_u = str(row.get(key) or "").strip()
+            if cand_u and _is_safe_https_url(cand_u) and not _is_watermark_host(cand_u):
+                img_url = cand_u
+                break
+        if not img_url or img_url in seen:
+            continue
+        from_host = str(row.get("fromURLHost") or "").strip().lower()
+        if from_host and _is_watermark_host(f"https://{from_host}/"):
+            continue
+        title = _clean_html_text(row.get("fromPageTitleEnc") or row.get("fromPageTitle") or "", 80)
+        if not title:
+            continue
+        if not allow_flag:
+            fname_seg = urlparse(img_url).path.rsplit("/", 1)[-1]
+            if _JUNK_FILENAME_RE.search(title) or _JUNK_FILENAME_RE.search(fname_seg):
+                continue
+        try:
+            w = int(row.get("width") or 0)
+            h = int(row.get("height") or 0)
+        except (TypeError, ValueError):
+            w, h = 0, 0
+        if (w > 0 and w < 220) or (h > 0 and h < 160):
+            continue
+        if w > 0 and h > 0:
+            aspect = w / float(h)
+            if aspect > 4.5 or aspect < 0.22:
+                continue
+        src_url = f"https://{from_host}/" if (from_host and _is_safe_https_url(f"https://{from_host}/")) else "https://image.baidu.com/"
+        seen.add(img_url)
+        out.append({
+            "image_url": img_url,
+            "title": title,
+            "caption": f"{title}（百度公开图源示例）",
+            "source": "百度公开图源",
+            "source_url": src_url,
+            "license": "公开网络示例图",
+            "width": w,
+            "height": h,
+            "require_wikimedia_host": False,
+            "download_referer": "https://image.baidu.com/",
+            "source_priority": 2,
+        })
+        if len(out) >= max(1, int(limit or 8)):
+            break
     return out
 
 
@@ -491,7 +836,7 @@ async def _fetch_bing_cn_candidates(
     *,
     allow_flag: bool = False,
 ) -> list[dict[str, Any]]:
-    """国内直连图片检索兜底（仅在 Wikimedia/Wikipedia 主源 0 命中或不可达时触发，严格经 net_guard 防 SSRF 与纯断网拦截）。"""
+    """国内直连次级兜底（仅在 Wikimedia 与百度图源均 0 命中时触发，严格经 net_guard 与相关性硬门控）。"""
     q = str(query or "").strip()
     if not q:
         return []
@@ -501,7 +846,14 @@ async def _fetch_bing_cn_candidates(
         "first": "1",
         "count": "12",
         "adlt": "strict",
+        "mmasync": "1",
         "qft": "+filterui:imagesize-medium",
+    }
+    headers = {
+        "User-Agent": _BROWSER_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Referer": "https://cn.bing.com/images",
     }
     try:
         resp = await net_guard.safe_request(
@@ -509,6 +861,7 @@ async def _fetch_bing_cn_candidates(
             "GET",
             url,
             params=params,
+            headers=headers,
             allow_lan=False,
             allow_loopback=False,
             max_redirects=3,
@@ -541,7 +894,9 @@ async def _fetch_bing_cn_candidates(
         purl = str(obj.get("purl") or "").strip()
         if purl and _is_watermark_host(purl):
             continue
-        title = _clean_html_text(obj.get("t") or obj.get("desc") or q, 80) or q[:80]
+        title = _clean_html_text(obj.get("t") or obj.get("desc") or "", 80)
+        if not title:
+            continue
         if not allow_flag:
             fname_seg = urlparse(murl).path.rsplit("/", 1)[-1]
             if _JUNK_FILENAME_RE.search(title) or _JUNK_FILENAME_RE.search(fname_seg):
@@ -570,6 +925,8 @@ async def _fetch_bing_cn_candidates(
             "width": w,
             "height": h,
             "require_wikimedia_host": False,
+            "download_referer": "https://cn.bing.com/",
+            "source_priority": 1,
         })
         if len(out) >= max(1, int(limit or 6)):
             break
@@ -588,11 +945,16 @@ async def _download_and_cache_image(
             return None
     elif not _is_safe_https_url(img_url) or _is_watermark_host(img_url):
         return None
+    dl_headers: dict[str, str] = {"User-Agent": _USER_AGENT if require_wm else _BROWSER_USER_AGENT}
+    dl_ref = str(cand.get("download_referer") or "").strip()
+    if dl_ref and not require_wm:
+        dl_headers["Referer"] = dl_ref
     try:
         resp = await net_guard.safe_request(
             client,
             "GET",
             img_url,
+            headers=dl_headers,
             allow_lan=False,
             allow_loopback=False,
             max_redirects=3,
@@ -662,6 +1024,47 @@ async def _download_and_cache_image(
     }
 
 
+async def _download_ranked_candidates(
+    client: httpx.AsyncClient,
+    cands: list[dict[str, Any]],
+    cache_dir: Path,
+    *,
+    need: int,
+    seen_cids: set[str],
+    deadline: float,
+) -> list[dict[str, Any]]:
+    """按相关性降序并发下载并缓存前若干候选图，按原排序取回有效结果。"""
+    if not cands or need <= 0:
+        return []
+    rem = deadline - time.monotonic()
+    if rem <= 0.4:
+        return []
+    batch = cands[: min(len(cands), max(4, need * 2))]
+    dl_tasks = [asyncio.create_task(_download_and_cache_image(client, c, cache_dir)) for c in batch]
+    try:
+        done_list = await asyncio.wait_for(asyncio.gather(*dl_tasks, return_exceptions=True), timeout=min(4.5, rem))
+    except asyncio.TimeoutError:
+        for t in dl_tasks:
+            if not t.done():
+                t.cancel()
+        done_list = [
+            t.result() if (t.done() and not t.cancelled() and t.exception() is None) else None
+            for t in dl_tasks
+        ]
+    out: list[dict[str, Any]] = []
+    for res in done_list:
+        if not isinstance(res, dict):
+            continue
+        cid = str(res.get("cache_id") or "")
+        if not cid or cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+        out.append(res)
+        if len(out) >= need:
+            break
+    return out
+
+
 async def search_visual_examples(
     query: str,
     *,
@@ -669,6 +1072,8 @@ async def search_visual_examples(
     limit: int = 2,
 ) -> dict[str, Any]:
     """检索权威科普示例图并下载缓存至本机 visual_cache，返回本机安全相对路径 `/api/media/visual-cache/<id>`。"""
+    global _WIKI_CIRCUIT_OPEN_UNTIL
+
     q_norm = re.sub(r"\s+", " ", str(query or "")).strip()[:120]
     en_norm = re.sub(r"\s+", " ", str(en_query or "")).strip()[:120]
     lim = max(1, min(3, int(limit or 2)))
@@ -705,76 +1110,157 @@ async def search_visual_examples(
 
     allow_flag = bool(_EXPLICIT_FLAG_QUERY_RE.search(f"{q_norm} {en_norm}"))
     has_cjk = bool(re.search(r"[\u4e00-\u9fff]", q_norm))
-    candidates: list[dict[str, Any]] = []
+    en_term = en_norm or (q_norm if not has_cjk else "")
+    commons_term = en_norm or q_norm
+    fallback_queries = _generate_fallback_queries(en_term, q_norm)
+    rel_tokens = _extract_relevance_tokens(q_norm, en_norm)
+    deadline = time.monotonic() + _WALL_CLOCK_BUDGET_S
+
     seen_urls: set[str] = set()
 
-    def _extend_unique(new_cands: list[dict[str, Any]]) -> None:
-        for c in new_cands:
+    def _filter_and_rank(raw_cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        kept: list[dict[str, Any]] = []
+        for c in raw_cands:
             u = str(c.get("image_url") or "")
-            if u and u not in seen_urls:
-                seen_urls.add(u)
-                candidates.append(c)
+            if not u or u in seen_urls:
+                continue
+            rel = _score_candidate_relevance(c, q_norm, en_norm, tokens=rel_tokens)
+            if rel <= 0.0:
+                log.debug("Rejected irrelevant visual candidate %r (score=%.2f) for %r", c.get("title"), rel, q_norm)
+                continue
+            seen_urls.add(u)
+            item_c = dict(c)
+            item_c["_rel_score"] = rel
+            kept.append(item_c)
+        kept.sort(key=lambda x: (float(x.get("_rel_score") or 0.0), int(x.get("source_priority") or 0)), reverse=True)
+        return kept
+
+    items: list[dict[str, Any]] = []
+    seen_cids: set[str] = set()
 
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(12.0, connect=5.0),
+        timeout=httpx.Timeout(4.5, connect=2.5),
         follow_redirects=False,
         headers={"User-Agent": _USER_AGENT},
     ) as client:
-        if has_cjk and q_norm:
-            _extend_unique(await _fetch_wikipedia_candidates(client, "zh.wikipedia.org", q_norm, allow_flag=allow_flag))
-        en_term = en_norm or (q_norm if not has_cjk else "")
-        if en_term and len(candidates) < lim * 2:
-            _extend_unique(await _fetch_wikipedia_candidates(client, "en.wikipedia.org", en_term, allow_flag=allow_flag))
-        commons_term = en_norm or q_norm
-        if commons_term and len(candidates) < lim * 3:
-            _extend_unique(await _fetch_commons_candidates(client, commons_term, allow_flag=allow_flag))
+        wiki_open = time.monotonic() < _WIKI_CIRCUIT_OPEN_UNTIL
+        wiki_candidates: list[dict[str, Any]] = []
+        wiki_all_net_failed = False
 
-        # 长专业短语首次未命中时自动缩词逐级重试（严格限额 <= 4 次额外请求控制延迟）
-        fallback_queries = _generate_fallback_queries(en_term, q_norm)
-        if not candidates and fallback_queries:
-            fb_reqs = 0
-            for fb_q in fallback_queries:
-                if fb_reqs >= 4 or len(candidates) >= lim * 2:
+        if not wiki_open:
+            err_sink: list[str] = []
+            tok_cv = _WIKI_NET_ERRS.set(err_sink)
+            try:
+                primary_tasks: list[Any] = []
+                if has_cjk and q_norm:
+                    primary_tasks.append(_fetch_wikipedia_candidates(client, "zh.wikipedia.org", q_norm, allow_flag=allow_flag))
+                if en_term:
+                    primary_tasks.append(_fetch_wikipedia_candidates(client, "en.wikipedia.org", en_term, allow_flag=allow_flag))
+                if commons_term:
+                    primary_tasks.append(_fetch_commons_candidates(client, commons_term, allow_flag=allow_flag))
+
+                if primary_tasks:
+                    try:
+                        raw_batches = await asyncio.wait_for(
+                            asyncio.gather(*primary_tasks, return_exceptions=True),
+                            timeout=max(1.0, min(5.0, deadline - time.monotonic())),
+                        )
+                    except asyncio.TimeoutError:
+                        raw_batches = []
+                        err_sink.extend(["timeout"] * len(primary_tasks))
+                    merged: list[dict[str, Any]] = []
+                    for batch in raw_batches:
+                        if isinstance(batch, list):
+                            merged.extend(batch)
+                    wiki_candidates = _filter_and_rank(merged)
+                    if len(err_sink) >= len(primary_tasks):
+                        wiki_all_net_failed = True
+                        _WIKI_CIRCUIT_OPEN_UNTIL = time.monotonic() + _WIKI_CIRCUIT_COOLDOWN_S
+                        log.info("Wikimedia unreachable (%d/%d network errors); opening %ds circuit breaker", len(err_sink), len(primary_tasks), int(_WIKI_CIRCUIT_COOLDOWN_S))
+
+                # 仅在 Wikimedia 可达、首次 0 命中且预算充裕时，并发运行 1 批（最多 2 个缩词）
+                if not wiki_candidates and not wiki_all_net_failed and fallback_queries and time.monotonic() < deadline - 4.0:
+                    fb_tasks: list[Any] = []
+                    for fb_q in fallback_queries[:2]:
+                        if len(fb_tasks) >= 3:
+                            break
+                        if re.search(r"[\u4e00-\u9fff]", fb_q):
+                            fb_tasks.append(_fetch_wikipedia_candidates(client, "zh.wikipedia.org", fb_q, allow_flag=allow_flag))
+                        else:
+                            fb_tasks.append(_fetch_wikipedia_candidates(client, "en.wikipedia.org", fb_q, allow_flag=allow_flag))
+                            if len(fb_tasks) < 3:
+                                fb_tasks.append(_fetch_commons_candidates(client, fb_q, allow_flag=allow_flag))
+                    if fb_tasks:
+                        try:
+                            fb_batches = await asyncio.wait_for(
+                                asyncio.gather(*fb_tasks, return_exceptions=True),
+                                timeout=max(1.0, min(4.0, deadline - time.monotonic() - 2.0)),
+                            )
+                        except asyncio.TimeoutError:
+                            fb_batches = []
+                        fb_merged: list[dict[str, Any]] = []
+                        for batch in fb_batches:
+                            if isinstance(batch, list):
+                                fb_merged.extend(batch)
+                        wiki_candidates = _filter_and_rank(fb_merged)
+            finally:
+                _WIKI_NET_ERRS.reset(tok_cv)
+
+        if wiki_candidates:
+            got = await _download_ranked_candidates(
+                client,
+                wiki_candidates,
+                cache_dir,
+                need=lim,
+                seen_cids=seen_cids,
+                deadline=deadline,
+            )
+            items.extend(got)
+
+        # 国内直连主兜底：百度公开图源（需严格通过主题相关性硬门控）
+        if len(items) < lim and time.monotonic() < deadline - 1.5:
+            baidu_q = q_norm or en_norm
+            baidu_raw = await _fetch_baidu_image_candidates(
+                client,
+                baidu_q,
+                limit=max(8, lim * 4),
+                allow_flag=allow_flag,
+            )
+            baidu_ranked = _filter_and_rank(baidu_raw)
+            if baidu_ranked:
+                got_bd = await _download_ranked_candidates(
+                    client,
+                    baidu_ranked,
+                    cache_dir,
+                    need=lim - len(items),
+                    seen_cids=seen_cids,
+                    deadline=deadline,
+                )
+                items.extend(got_bd)
+
+        # 国内直连次级兜底：仅在 Wikimedia 与百度均 0 命中时启用必应中国（优先英文词防反爬污染，严格相关性门控）
+        if not items and time.monotonic() < deadline - 1.0:
+            bing_queries = [q for q in dict.fromkeys([en_norm, q_norm, *(fallback_queries[:1])]) if q]
+            for bing_q in bing_queries[:2]:
+                if time.monotonic() >= deadline - 0.8:
                     break
-                if re.search(r"[\u4e00-\u9fff]", fb_q):
-                    _extend_unique(await _fetch_wikipedia_candidates(client, "zh.wikipedia.org", fb_q, allow_flag=allow_flag))
-                    fb_reqs += 1
-                else:
-                    _extend_unique(await _fetch_wikipedia_candidates(client, "en.wikipedia.org", fb_q, allow_flag=allow_flag))
-                    fb_reqs += 1
-                    if len(candidates) < lim and fb_reqs < 4:
-                        _extend_unique(await _fetch_commons_candidates(client, fb_q, allow_flag=allow_flag))
-                        fb_reqs += 1
-
-        items: list[dict[str, Any]] = []
-        seen_cids: set[str] = set()
-        for cand in candidates[: max(6, lim * 3)]:
-            saved = await _download_and_cache_image(client, cand, cache_dir)
-            if not saved or saved["cache_id"] in seen_cids:
-                continue
-            seen_cids.add(saved["cache_id"])
-            items.append(saved)
-            if len(items) >= lim:
-                break
-
-        # 国内直连兜底：仅在 Wikimedia / Wikipedia 主源返回 0 张可用真图时自动启用 Bing CN 检索并本地安全缓存
-        if not items:
-            bing_queries = [q for q in dict.fromkeys([q_norm or en_norm, *(fallback_queries[:1])]) if q]
-            for bing_q in bing_queries:
-                bing_cands = await _fetch_bing_cn_candidates(
+                bing_raw = await _fetch_bing_cn_candidates(
                     client,
                     bing_q,
-                    limit=max(6, lim * 3),
+                    limit=max(8, lim * 3),
                     allow_flag=allow_flag,
                 )
-                for cand in bing_cands:
-                    saved = await _download_and_cache_image(client, cand, cache_dir)
-                    if not saved or saved["cache_id"] in seen_cids:
-                        continue
-                    seen_cids.add(saved["cache_id"])
-                    items.append(saved)
-                    if len(items) >= lim:
-                        break
+                bing_ranked = _filter_and_rank(bing_raw)
+                if bing_ranked:
+                    got_bg = await _download_ranked_candidates(
+                        client,
+                        bing_ranked,
+                        cache_dir,
+                        need=lim - len(items),
+                        seen_cids=seen_cids,
+                        deadline=deadline,
+                    )
+                    items.extend(got_bg)
                 if items:
                     break
 
@@ -788,5 +1274,5 @@ async def search_visual_examples(
         "offline": False,
         "cached": False,
         "items": [],
-        "fallback_hint": "未检索到足够清晰且符合规范的科普示例图，请改用 plot / stepboard / mermaid 直观展示，切勿编造外部图片链接。",
+        "fallback_hint": "未检索到足够清晰且与主题高度匹配的科普示例图，请改用 plot / stepboard / mermaid 直观展示，切勿编造外部图片链接。",
     }
